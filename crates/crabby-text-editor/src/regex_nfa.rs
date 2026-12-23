@@ -194,6 +194,13 @@ impl Parser {
         if matches!(self.peek(), Some('*' | '+' | '?')) {
             return Err(self.err("double quantifier"));
         }
+        if self.peek() == Some('{') {
+            let save = self.pos;
+            if self.try_parse_braces()?.is_some() {
+                return Err(self.err("double quantifier"));
+            }
+            self.pos = save;
+        }
         Ok(Ast::Repeat {
             node: Box::new(atom),
             min,
@@ -206,14 +213,26 @@ impl Parser {
         // At '{'. Only a quantifier if it parses as {m}, {m,} or {m,n}.
         let save = self.pos;
         self.pos += 1;
-        let read_num = |p: &mut Parser| -> Option<usize> {
+        // Ok(None): not a number. Err: a number, but over
+        // MAX_REPEAT — that must be an error, not a silent
+        // fall back to matching "{1001}" literally.
+        let read_num = |p: &mut Parser| -> Result<Option<usize>, String> {
             let start = p.pos;
             let mut value: usize = 0;
+            let mut over_cap = false;
             while let Some(c) = p.peek() {
                 if let Some(d) = c.to_digit(10) {
-                    value = value.checked_mul(10)?.checked_add(d as usize)?;
-                    if value > MAX_REPEAT {
-                        return None;
+                    match value
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(d as usize))
+                    {
+                        Some(v) => {
+                            value = v;
+                            if value > MAX_REPEAT {
+                                over_cap = true;
+                            }
+                        }
+                        None => over_cap = true,
                     }
                     p.pos += 1;
                 } else {
@@ -221,12 +240,14 @@ impl Parser {
                 }
             }
             if p.pos == start {
-                None
+                Ok(None)
+            } else if over_cap {
+                Err(p.err("repeat count exceeds cap"))
             } else {
-                Some(value)
+                Ok(Some(value))
             }
         };
-        let min = match read_num(self) {
+        let min = match read_num(self)? {
             Some(v) => v,
             None => {
                 self.pos = save;
@@ -237,7 +258,7 @@ impl Parser {
             if self.peek() == Some('}') {
                 None
             } else {
-                match read_num(self) {
+                match read_num(self)? {
                     Some(v) => Some(v),
                     None => {
                         self.pos = save;
@@ -309,6 +330,13 @@ impl Parser {
                     }
                     if name.is_empty() {
                         return Err(self.err("empty group name"));
+                    }
+                    if self
+                        .names
+                        .iter()
+                        .any(|n| n.as_deref() == Some(name.as_str()))
+                    {
+                        return Err(self.err("duplicate group name"));
                     }
                     capture = Some(Some(name));
                 }
@@ -388,6 +416,12 @@ impl Parser {
                 match self.parse_escape(true)? {
                     Ast::Pred(Pred::Class { items: sub, .. }) => {
                         items.extend(sub);
+                        // Escape items bypassed the size cap
+                        // below: [\D x4000] built a 4000-item
+                        // class scanned per position (proof13).
+                        if items.len() > 1_024 {
+                            return Err(self.err("character class too large"));
+                        }
                         continue;
                     }
                     Ast::Pred(Pred::Char(ch)) => ch,
@@ -618,7 +652,11 @@ pub struct Regex {
     pattern: String,
 }
 
-type Captures = Vec<Option<usize>>;
+/// Capture slots shared between threads by Rc: cloning a
+/// 130-slot Vec at every split made matching cost
+/// O(text x threads x groups); copy-on-write at Save keeps
+/// the common path to a refcount bump.
+type Captures = std::rc::Rc<Vec<Option<usize>>>;
 
 #[derive(Clone)]
 struct Thread {
@@ -724,7 +762,7 @@ impl Regex {
                 Inst::Save(slot) => {
                     let mut caps = caps;
                     if *slot < caps.len() {
-                        caps[*slot] = Some(byte_pos);
+                        std::rc::Rc::make_mut(&mut caps)[*slot] = Some(byte_pos);
                     }
                     stack.push((pc + 1, caps));
                 }
@@ -770,7 +808,7 @@ impl Regex {
         while let Some(byte_pos) = positions.next() {
             generation = generation.wrapping_add(1);
             if matched.is_none() {
-                let caps = vec![None; slot_count];
+                let caps: Captures = std::rc::Rc::new(vec![None; slot_count]);
                 // Seed into a scratch list, then append after existing
                 // threads: earlier starts outrank later starts.
                 let mut seeded = Vec::new();
@@ -883,14 +921,66 @@ impl Regex {
     }
 
     pub fn count(&self, text: &str) -> usize {
-        self.find_iter(text, MAX_MATCHES).len()
+        // Exact count, not find_iter's storage cap reported
+        // as the total (proof11). Counting stores nothing;
+        // work stays bounded by the input cap.
+        if text.len() > MAX_INPUT_BYTES {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut from = 0usize;
+        while from <= text.len() {
+            match self.find_from(text, from) {
+                Some(m) => {
+                    count += 1;
+                    from = if m.end > m.start {
+                        m.end
+                    } else {
+                        text[m.end..]
+                            .chars()
+                            .next()
+                            .map(|c| m.end + c.len_utf8())
+                            .unwrap_or(text.len() + 1)
+                    };
+                }
+                None => break,
+            }
+        }
+        count
     }
 
     /// Replace all matches; `$1`..`$9`, `$0`, `$$` and `${name}` in
     /// the replacement expand to captures (missing groups expand to
     /// nothing). Output is capped.
     pub fn replace_all(&self, text: &str, replacement: &str) -> String {
+        // Over-cap input: find_iter would report no matches
+        // and the tail-append below would echo the whole
+        // oversized text as if replaced. Return it unchanged
+        // explicitly — same bytes, honest path, no scan.
+        if text.len() > MAX_INPUT_BYTES {
+            return text.to_string();
+        }
         let matches = self.find_iter(text, MAX_MATCHES);
+        if matches.len() >= MAX_MATCHES {
+            // One more match past the cap means replacing only
+            // the capped prefix would return a partially
+            // replaced document as success (proof11); refuse
+            // whole by returning the input unchanged.
+            if let Some(last) = matches.last() {
+                let from = if last.end > last.start {
+                    last.end
+                } else {
+                    text[last.end..]
+                        .chars()
+                        .next()
+                        .map(|c| last.end + c.len_utf8())
+                        .unwrap_or(text.len() + 1)
+                };
+                if from <= text.len() && self.find_from(text, from).is_some() {
+                    return text.to_string();
+                }
+            }
+        }
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0usize;
         for m in &matches {
@@ -901,7 +991,10 @@ impl Regex {
             self.expand_replacement(replacement, text, m, &mut out);
             cursor = m.end;
             if out.len() > MAX_INPUT_BYTES {
-                break;
+                // Output cap hit mid-expansion: a truncated
+                // result is not a successful replace; refuse
+                // whole with the input unchanged (proof11).
+                return text.to_string();
             }
         }
         out.push_str(&text[cursor.min(text.len())..]);
@@ -911,6 +1004,13 @@ impl Regex {
     fn expand_replacement(&self, repl: &str, text: &str, m: &Match, out: &mut String) {
         let mut chars = repl.chars().peekable();
         while let Some(c) = chars.next() {
+            // Bound expansion itself: one match with a huge
+            // replacement (or $0 of a huge match, repeated)
+            // must not allocate past the output cap before
+            // the caller's post-match check runs.
+            if out.len() > MAX_INPUT_BYTES {
+                return;
+            }
             if c != '$' {
                 out.push(c);
                 continue;
@@ -989,8 +1089,38 @@ impl RegexReport {
 
 pub fn search_report(pattern: &str, text: &str, cap: usize) -> Result<RegexReport, String> {
     let re = Regex::new(pattern)?;
+    if text.len() > MAX_INPUT_BYTES {
+        // No scan happened; never report that as "0 matches,
+        // all clear".
+        return Ok(RegexReport {
+            matches: 0,
+            first_start: None,
+            first_end: None,
+            groups: re.group_count(),
+            instructions: re.instruction_count(),
+            truncated: true,
+        });
+    }
     let matches = re.find_iter(text, cap.saturating_add(1));
-    let truncated = matches.len() > cap;
+    let mut truncated = matches.len() > cap;
+    if !truncated && matches.len() >= MAX_MATCHES {
+        // find_iter itself capped: probe for one more match
+        // past the last reported one before claiming complete.
+        if let Some(last) = matches.last() {
+            let from = if last.end > last.start {
+                last.end
+            } else {
+                text[last.end..]
+                    .chars()
+                    .next()
+                    .map(|c| last.end + c.len_utf8())
+                    .unwrap_or(text.len() + 1)
+            };
+            if from <= text.len() && re.find_from(text, from).is_some() {
+                truncated = true;
+            }
+        }
+    }
     let first = matches.first();
     Ok(RegexReport {
         matches: matches.len().min(cap),
@@ -1228,5 +1358,40 @@ mod tests {
         let m = re.find("aaab").unwrap();
         assert_eq!((m.start, m.end), (0, 4));
         assert_eq!(m.group("aaab", 1), Some("aa"));
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_count_and_replace_not_silently_capped() {
+        let re = Regex::new("a").unwrap();
+        let text = "a".repeat(MAX_MATCHES + 5);
+        assert_eq!(
+            re.count(&text),
+            MAX_MATCHES + 5,
+            "count capped but reported exact"
+        );
+        // Replace past the match cap must refuse whole (unchanged),
+        // not return a partially-replaced document as success.
+        let out = re.replace_all(&text, "b");
+        assert!(
+            out == text || out == "b".repeat(MAX_MATCHES + 5),
+            "partial replace: {} b's",
+            out.matches('b').count()
+        );
+        // Ordinary replace still works.
+        assert_eq!(re.replace_all("banana", "o"), "bonono");
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_class_escape_flood_capped() {
+        let pattern = format!("[{}]", r"\D".repeat(4000));
+        assert!(Regex::new(&pattern).is_err());
     }
 }

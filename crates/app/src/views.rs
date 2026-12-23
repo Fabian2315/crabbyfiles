@@ -202,6 +202,28 @@ impl App {
             });
         }
         self.columns = columns;
+        // Ancestor columns are listed outside the loader, so
+        // scan their child folders' customization once each
+        // (the deepest column was scanned on load completion).
+        let ancestors: Vec<(PathBuf, Vec<PathBuf>)> = self
+            .columns
+            .iter()
+            .take(self.columns.len().saturating_sub(1))
+            .filter(|col| !self.folder_custom_scanned.contains(&col.dir))
+            .map(|col| {
+                (
+                    col.dir.clone(),
+                    col.entries
+                        .iter()
+                        .filter(|e| e.is_dir)
+                        .map(|e| e.path.clone())
+                        .collect(),
+                )
+            })
+            .collect();
+        for (dir, child_dirs) in ancestors {
+            self.refresh_folder_custom_cache(&dir, &child_dirs);
+        }
     }
 
     fn content_rect(&self, w: f32, h: f32) -> Rect {
@@ -371,7 +393,8 @@ impl App {
                         true,
                     );
                 } else {
-                    let fitted = text.fit(&entry.name, 13.0, rect.width() - 76.0);
+                    let fitted =
+                        text.fit(&self.entry_display_name(entry), 13.0, rect.width() - 76.0);
                     let name_w = text.width(&fitted, 13.0);
                     text.draw(p, &fitted, rect.left() + 40.0, y + 20.0, 13.0, t.text);
                     let used = self.draw_entry_marks(
@@ -787,7 +810,7 @@ impl App {
             }
         }
         // Caption: name, meta, counter, prev/next hints
-        let name = text.fit(&entry.name, 17.0, card.width() - 220.0);
+        let name = text.fit(&self.entry_display_name(&entry), 17.0, card.width() - 220.0);
         text.draw(
             p,
             &name,
@@ -920,7 +943,7 @@ impl App {
                     }
                 }
             });
-            let name = text.fit(&e.name, 11.0, tile.width() - 8.0);
+            let name = text.fit(&self.entry_display_name(e), 11.0, tile.width() - 8.0);
             let tw = text.width(&name, 11.0);
             text.draw(
                 p,

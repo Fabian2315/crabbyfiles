@@ -216,6 +216,8 @@ impl FontFace {
             }
             range.1 = range.1.min(0x10_FFFF);
         }
+        // Ranges entirely past Unicode claim no coverage.
+        coverage.retain(|&(lo, hi)| lo <= hi && lo <= 0x10_FFFF);
         coverage.sort_unstable();
         // Merge overlapping/adjacent ranges.
         let mut merged: Vec<(u32, u32)> = Vec::new();
@@ -236,17 +238,14 @@ impl FontFace {
     }
     pub fn covers(&self, c: char) -> bool {
         let cp = c as u32;
+        // Fields are public: a forged face may carry unsorted
+        // or overlapping ranges the constructor would have
+        // normalised. A bounded linear scan cannot be lied
+        // to by ordering (proof 12).
         self.coverage
-            .binary_search_by(|&(lo, hi)| {
-                if cp < lo {
-                    std::cmp::Ordering::Greater
-                } else if cp > hi {
-                    std::cmp::Ordering::Less
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
-            .is_ok()
+            .iter()
+            .take(MAX_RANGES)
+            .any(|&(lo, hi)| lo <= cp && cp <= hi)
     }
     /// A cluster is covered when its base scalar is covered;
     /// combining marks / ZWJ / selectors are presentation glue a

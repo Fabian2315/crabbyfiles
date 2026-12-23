@@ -17,11 +17,47 @@ pub enum Locale {
 
 impl Locale {
     pub fn parse(s: &str) -> Option<Self> {
-        let head = s
-            .split(['_', '-', '.'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        // Exact locale grammar: `lang[_TERRITORY][.codeset]
+        // [@modifier]` (or `lang-TERRITORY`). Padding and
+        // empty segments are not repaired.
+        if s.is_empty() || s.trim() != s {
+            return None;
+        }
+        let (main, modifier) = match s.split_once('@') {
+            Some((main, modifier)) => (main, Some(modifier)),
+            None => (s, None),
+        };
+        if modifier.is_some_and(|m| {
+            m.is_empty()
+                || !m
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        }) {
+            return None;
+        }
+        // Segment grammar, not just non-emptiness:
+        // lang[-/_territory][.codeset], each segment
+        // alphanumeric (codeset may carry '-'), at most
+        // one codeset dot. `fr_!!!` and
+        // `fr_FR.UTF-8.extra` are not French.
+        let (lang_terr, codeset) = match main.split_once('.') {
+            Some((lt, cs)) => (lt, Some(cs)),
+            None => (main, None),
+        };
+        if codeset.is_some_and(|cs| {
+            cs.is_empty() || !cs.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        }) {
+            return None;
+        }
+        let mut parts = lang_terr.split(['_', '-']);
+        let head = parts.next().unwrap_or("").to_ascii_lowercase();
+        let territory = parts.next();
+        if parts.next().is_some()
+            || territory
+                .is_some_and(|t| t.is_empty() || !t.chars().all(|c| c.is_ascii_alphanumeric()))
+        {
+            return None;
+        }
         match head.as_str() {
             "en" => Some(Self::En),
             "fr" => Some(Self::Fr),
@@ -32,11 +68,32 @@ impl Locale {
     }
 
     pub fn from_env() -> Self {
-        for key in ["CRABBY_ARCHIVE_LOCALE", "LANG"] {
-            if let Ok(v) = std::env::var(key) {
-                if let Some(l) = Self::parse(&v) {
-                    return l;
+        Self::from_env_with(|key| std::env::var(key).ok())
+    }
+
+    /// Locale resolution with an injectable environment:
+    /// explicit `CRABBY_ARCHIVE_LOCALE` wins, and an
+    /// explicitly-set unknown value means English (the
+    /// documented rule), not a fallthrough to `LANG`.
+    /// Otherwise `LC_ALL`, then `LANG`.
+    pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Self {
+        if let Some(v) = get("CRABBY_ARCHIVE_LOCALE") {
+            // Empty is unset, like LC_ALL below: it must
+            // not block the LANG fallback.
+            if !v.is_empty() {
+                return Self::parse(&v).unwrap_or(Self::En);
+            }
+        }
+        // POSIX precedence: LC_ALL, then LC_MESSAGES, then
+        // LANG. A set-but-unknown LC_ALL (including `C`)
+        // outranks the rest and means English; it does not
+        // fall through. Empty values are unset.
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Some(v) = get(key) {
+                if v.is_empty() {
+                    continue;
                 }
+                return Self::parse(&v).unwrap_or(Self::En);
             }
         }
         Self::En

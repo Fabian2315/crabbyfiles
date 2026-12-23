@@ -15,7 +15,7 @@
 //! whole seconds; same-second order falls back to id.
 
 use crate::bundle::fnv1a64;
-use crate::model::{Entry, EntryKind, History, Source};
+use crate::model::{Entry, EntryKind, History, Source, MAX_ENTRY_BYTES};
 use std::collections::HashMap;
 
 /// Bound on entries examined in one reconstruction. History
@@ -23,6 +23,11 @@ use std::collections::HashMap;
 /// keeps a hand-built history from making the O(n log n)
 /// sort and chain grouping unbounded.
 pub const MAX_FORENSIC_ENTRIES: usize = 10_000;
+/// Byte budget for entry text charged before the
+/// sensitivity scan in one reconstruction (flag-set
+/// sensitive entries are O(1) and charged nothing;
+/// over-cap entries are truncated from length alone).
+pub const MAX_FORENSIC_SCAN_BYTES: usize = 4 << 20;
 /// Default idle gap that splits one copying session from
 /// the next (30 minutes).
 pub const DEFAULT_SESSION_GAP_SECS: i64 = 30 * 60;
@@ -348,7 +353,19 @@ pub fn reconstruct_timeline(
     let mut withheld = 0usize;
     let mut truncated = 0usize;
     let mut entries: Vec<&Entry> = Vec::new();
-    for entry in &history.entries {
+    let mut charged = 0usize;
+    for (index, entry) in history.entries.iter().enumerate() {
+        if entry.sensitive {
+            withheld += 1;
+            continue;
+        }
+        if entry.text.len() > MAX_ENTRY_BYTES
+            || charged.saturating_add(entry.text.len()) > MAX_FORENSIC_SCAN_BYTES
+        {
+            truncated += history.entries.len() - index;
+            break;
+        }
+        charged = charged.saturating_add(entry.text.len());
         if entry.is_sensitive() {
             withheld += 1;
         } else if entries.len() < MAX_FORENSIC_ENTRIES {
@@ -436,7 +453,7 @@ pub fn reconstruct_timeline(
         let p90_index = ((n as f64 * 0.90).ceil() as usize).clamp(1, n) - 1;
         report.inter_arrival = Some(InterArrival {
             samples: n,
-            mean_secs: deltas.iter().sum::<i64>() as f64 / n as f64,
+            mean_secs: deltas.iter().map(|d| *d as f64).sum::<f64>() / n as f64,
             median_secs: median,
             p90_secs: sorted[p90_index] as f64,
             max_secs: sorted[n - 1],

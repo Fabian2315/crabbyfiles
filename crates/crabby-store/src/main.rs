@@ -195,6 +195,208 @@ struct App {
     /// Update channel policy (engine channels module).
     channel: Channel,
     channel_dialog: bool,
+    /// Host-conditions dialog (Leap-27 GUI wiring of the
+    /// Leap-7 probe): observed battery/AC/link facts with
+    /// unknowns named, never guessed. Read-only; opening it
+    /// downloads and installs nothing.
+    host_dialog: bool,
+    host_probe: Option<HostProbe>,
+    /// Artifact picker dialog (Leap-29): install the selected
+    /// app from a local file that verifies exactly against
+    /// the signature-verified manifest entry. Two-step:
+    /// Verify arms the confirm, Confirm installs through the
+    /// journaled verified path. Never executes the artifact.
+    artifact_dialog: bool,
+    artifact_path: String,
+    artifact_note: String,
+    /// (app id, path) verified and awaiting Confirm install.
+    artifact_pending: Option<(String, String)>,
+    /// Update-plan dialog (Leap-30): aggregated updates
+    /// report over the verified manifest (security first,
+    /// held named, download/delta totals). Read-only.
+    updates_dialog: bool,
+    /// Library detail dialog (Leap-31): full bounded audit
+    /// findings with the two-step reclaim inside the modal.
+    library_dialog: bool,
+    /// Wishlist / collections dialog (Leap-32): local-only
+    /// wished apps grouped by collection, persisted in the
+    /// store home; wishing installs/transmits nothing.
+    wishlist_dialog: bool,
+    wishlist: Wishlist,
+    wishlist_blocked: Option<String>,
+    wishlist_collection: String,
+    wishlist_demo: bool,
+    /// Ratings/reviews dialog (Leap-33): local-only
+    /// reviews with moderation states, persisted in the
+    /// store home; nothing is published.
+    reviews_dialog: bool,
+    reviews: Reviews,
+    reviews_blocked: Option<String>,
+    reviews_demo: bool,
+    /// Download-queue dialog (Leap-33): persisted queue
+    /// state with pause/resume/retry + integrity states.
+    /// State only; bytes move via the verified path.
+    queue_dialog: bool,
+    queue: DownloadQueue,
+    queue_blocked: Option<String>,
+    queue_demo: bool,
+    /// Storage usage / clear-cache dialog (Leap-34):
+    /// live-measured sizes by category; confirmed clear
+    /// removes cache/logs contents only.
+    storage_dialog: bool,
+    usage: StorageUsage,
+    usage_blocked: Option<String>,
+    storage_demo: bool,
+    storage_plan_armed: bool,
+    /// Gift / redeem dialog (Leap-34): format check +
+    /// redeem plan; codes never stored or logged.
+    gift_dialog: bool,
+    gift_plans: GiftPlans,
+    gift_blocked: Option<String>,
+    gift_demo: bool,
+    gift_plan_armed: bool,
+    /// Sharing dialog (Leap-35): owned/shared/borrowed
+    /// records + share plan; local only, no backend.
+    sharing_dialog: bool,
+    sharing: Sharing,
+    sharing_blocked: Option<String>,
+    sharing_demo: bool,
+    sharing_plan_armed: bool,
+    /// Bundles dialog (Leap-35): recorded bundles +
+    /// complete-my-bundle quote/plan; no checkout.
+    bundles_dialog: bool,
+    bundles: Bundles,
+    bundles_blocked: Option<String>,
+    bundles_demo: bool,
+    bundles_plan_armed: bool,
+    /// Price history dialog (Leap-36): recorded
+    /// observations + sale alerts; local only, no feed.
+    price_dialog: bool,
+    price_history: PriceHistory,
+    price_blocked: Option<String>,
+    price_demo: bool,
+    price_plan_armed: bool,
+    /// App detail media + declarations dialog (Leap-37):
+    /// recorded gallery/permissions/privacy; no backend.
+    media_dialog: bool,
+    app_detail: AppDetail,
+    media_blocked: Option<String>,
+    media_demo: bool,
+    media_plan_armed: bool,
+    /// Install size + device compatibility dialog
+    /// (Leap-38): recorded requirements vs recorded
+    /// device; no probe, no download/install.
+    compat_dialog: bool,
+    compat_book: CompatBook,
+    compat_blocked: Option<String>,
+    compat_demo: bool,
+    compat_plan_armed: bool,
+    /// Editorial collections dialog (Leap-39): recorded
+    /// curated collections; local only, no server.
+    editorial_dialog: bool,
+    editorial_book: EditorialBook,
+    editorial_blocked: Option<String>,
+    editorial_demo: bool,
+    editorial_plan_armed: bool,
+    /// Parental controls dialog (Leap-39): recorded
+    /// profiles/ratings/approvals; local gate only.
+    parental_dialog: bool,
+    parental_book: ParentalBook,
+    parental_blocked: Option<String>,
+    parental_demo: bool,
+    parental_plan_armed: bool,
+    /// Pre-orders dialog (Leap-40): recorded offers +
+    /// reservations; local only, nothing charged.
+    preorder_dialog: bool,
+    preorder_book: PreorderBook,
+    preorder_blocked: Option<String>,
+    preorder_demo: bool,
+    preorder_plan_armed: bool,
+    /// Add-ons dialog (Leap-40): recorded catalog +
+    /// ownership; local only, nothing bought.
+    addons_dialog: bool,
+    addons_book: AddonsBook,
+    addons_blocked: Option<String>,
+    addons_demo: bool,
+    addons_plan_armed: bool,
+    /// Update-notes diff dialog (Leap-41): recorded notes
+    /// for two versions; local only, nothing installed.
+    notes_diff_dialog: bool,
+    notes_diff_book: UpdateNotesDiffBook,
+    notes_diff_blocked: Option<String>,
+    notes_diff_demo: bool,
+    notes_diff_plan_armed: bool,
+    /// Sandbox grants dialog (Leap-41): recorded per-app
+    /// permission grants; local decisions only.
+    grants_dialog: bool,
+    grants_book: SandboxGrantsBook,
+    grants_blocked: Option<String>,
+    grants_demo: bool,
+    grants_plan_armed: bool,
+    /// Developer responses dialog (Leap-42): recorded
+    /// response lifecycle; local only, nothing published.
+    responses_dialog: bool,
+    responses_book: DevResponsesBook,
+    responses_blocked: Option<String>,
+    responses_demo: bool,
+    responses_plan_armed: bool,
+    /// Search facets dialog (Leap-42): recorded catalog
+    /// filters/facet counts; no server searched.
+    facets_dialog: bool,
+    facets_book: SearchFacetsBook,
+    facets_blocked: Option<String>,
+    facets_demo: bool,
+    facets_plan_armed: bool,
+    /// Leap-43 bundle_depth dialog: recorded local
+    /// model only.
+    bundle_depth_dialog: bool,
+    bundle_depth_book: BundleDepthBook,
+    bundle_depth_blocked: Option<String>,
+    bundle_depth_demo: bool,
+    bundle_depth_plan_armed: bool,
+    /// Leap-43 region_pricing dialog: recorded local
+    /// model only.
+    region_pricing_dialog: bool,
+    region_pricing_book: RegionPricingBook,
+    region_pricing_blocked: Option<String>,
+    region_pricing_demo: bool,
+    region_pricing_plan_armed: bool,
+    /// Leap-44 subscriptions dialog: recorded local
+    /// model only.
+    subscriptions_dialog: bool,
+    subscriptions_book: SubscriptionsBook,
+    subscriptions_blocked: Option<String>,
+    subscriptions_demo: bool,
+    subscriptions_plan_armed: bool,
+    /// Leap-45 family_approvals dialog: recorded local model only.
+    family_approvals_dialog: bool,
+    family_approvals_book: FamilyApprovalsBook,
+    family_approvals_blocked: Option<String>,
+    family_approvals_demo: bool,
+    family_approvals_plan_armed: bool,
+    /// Leap-45 update_scheduling dialog: recorded local model only.
+    update_scheduling_dialog: bool,
+    update_scheduling_book: UpdateSchedulingBook,
+    update_scheduling_blocked: Option<String>,
+    update_scheduling_demo: bool,
+    update_scheduling_plan_armed: bool,
+    /// Leap-46 download_history dialog: recorded local model only.
+    download_history_dialog: bool,
+    download_history_book: DownloadHistoryBook,
+    download_history_blocked: Option<String>,
+    download_history_demo: bool,
+    download_history_plan_armed: bool,
+    ratings_histogram_dialog: bool,
+    ratings_histogram_book: RatingsHistogramBook,
+    ratings_histogram_blocked: Option<String>,
+    ratings_histogram_demo: bool,
+    ratings_histogram_plan_armed: bool,
+    /// Leap-46 developer_verification dialog: recorded local model only.
+    developer_verification_dialog: bool,
+    developer_verification_book: DeveloperVerificationBook,
+    developer_verification_blocked: Option<String>,
+    developer_verification_demo: bool,
+    developer_verification_plan_armed: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -466,6 +668,113 @@ impl App {
             ),
         };
         let channel = state.channel.clone();
+        let (wishlist, wishlist_blocked) = match load_wishlist(&home) {
+            Ok(w) => (w.unwrap_or_default(), None),
+            Err(e) => (Wishlist::default(), Some(e)),
+        };
+        let (reviews, reviews_blocked) = match load_reviews(&home) {
+            Ok(r) => (r.unwrap_or_default(), None),
+            Err(e) => (Reviews::default(), Some(e)),
+        };
+        let (queue, queue_blocked) = match load_queue(&home) {
+            Ok(q) => (q.unwrap_or_default(), None),
+            Err(e) => (DownloadQueue::default(), Some(e)),
+        };
+        let (usage, usage_blocked) = match load_usage(&home) {
+            Ok(u) => (u.unwrap_or_default(), None),
+            Err(e) => (StorageUsage::default(), Some(e)),
+        };
+        let (gift_plans, gift_blocked) = match load_gift_plans(&home) {
+            Ok(g) => (g.unwrap_or_default(), None),
+            Err(e) => (GiftPlans::default(), Some(e)),
+        };
+        let (sharing, sharing_blocked) = match load_sharing(&home) {
+            Ok(s) => (s.unwrap_or_default(), None),
+            Err(e) => (Sharing::default(), Some(e)),
+        };
+        let (bundles, bundles_blocked) = match load_bundles(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (Bundles::default(), Some(e)),
+        };
+        let (price_history, price_blocked) = match load_price_history(&home) {
+            Ok(p) => (p.unwrap_or_default(), None),
+            Err(e) => (PriceHistory::default(), Some(e)),
+        };
+        let (app_detail, media_blocked) = match load_app_detail(&home) {
+            Ok(d) => (d.unwrap_or_default(), None),
+            Err(e) => (AppDetail::default(), Some(e)),
+        };
+        let (compat_book, compat_blocked) = match load_compat(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (CompatBook::default(), Some(e)),
+        };
+        let (editorial_book, editorial_blocked) = match load_editorial(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (EditorialBook::default(), Some(e)),
+        };
+        let (parental_book, parental_blocked) = match load_parental(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (ParentalBook::default(), Some(e)),
+        };
+        let (preorder_book, preorder_blocked) = match load_preorder(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (PreorderBook::default(), Some(e)),
+        };
+        let (addons_book, addons_blocked) = match load_addons(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (AddonsBook::default(), Some(e)),
+        };
+        let (notes_diff_book, notes_diff_blocked) = match load_update_notes_diff(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (UpdateNotesDiffBook::default(), Some(e)),
+        };
+        let (grants_book, grants_blocked) = match load_sandbox_grants(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (SandboxGrantsBook::default(), Some(e)),
+        };
+        let (responses_book, responses_blocked) = match load_dev_responses(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (DevResponsesBook::default(), Some(e)),
+        };
+        let (facets_book, facets_blocked) = match load_search_facets(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (SearchFacetsBook::default(), Some(e)),
+        };
+        let (bundle_depth_book, bundle_depth_blocked) = match load_bundle_depth(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (BundleDepthBook::default(), Some(e)),
+        };
+        let (region_pricing_book, region_pricing_blocked) = match load_region_pricing(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (RegionPricingBook::default(), Some(e)),
+        };
+        let (subscriptions_book, subscriptions_blocked) = match load_subscriptions(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (SubscriptionsBook::default(), Some(e)),
+        };
+        let (family_approvals_book, family_approvals_blocked) = match load_family_approvals(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (FamilyApprovalsBook::default(), Some(e)),
+        };
+        let (update_scheduling_book, update_scheduling_blocked) =
+            match load_update_scheduling(&home) {
+                Ok(b) => (b.unwrap_or_default(), None),
+                Err(e) => (UpdateSchedulingBook::default(), Some(e)),
+            };
+        let (download_history_book, download_history_blocked) = match load_download_history(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (DownloadHistoryBook::default(), Some(e)),
+        };
+        let (ratings_histogram_book, ratings_histogram_blocked) =
+            match load_ratings_histogram(&home) {
+                Ok(b) => (b.unwrap_or_default(), None),
+                Err(e) => (RatingsHistogramBook::default(), Some(e)),
+            };
+        let (developer_verification_book, developer_verification_blocked) =
+            match load_developer_verification(&home) {
+                Ok(b) => (b.unwrap_or_default(), None),
+                Err(e) => (DeveloperVerificationBook::default(), Some(e)),
+            };
         let remote_config = remote_config_from_env().ok().flatten();
         let status = match (&state_note, &remote_config) {
             (Some(note), _) if state_blocked => note.clone(),
@@ -509,6 +818,142 @@ impl App {
             checking: false,
             channel,
             channel_dialog: false,
+            host_dialog: false,
+            host_probe: None,
+            artifact_dialog: false,
+            updates_dialog: false,
+            library_dialog: false,
+            wishlist_dialog: false,
+            wishlist,
+            wishlist_blocked,
+            wishlist_collection: DEFAULT_COLLECTION.to_string(),
+            wishlist_demo: false,
+            reviews_dialog: false,
+            reviews,
+            reviews_blocked,
+            reviews_demo: false,
+            queue_dialog: false,
+            queue,
+            queue_blocked,
+            queue_demo: false,
+            storage_dialog: false,
+            usage,
+            usage_blocked,
+            storage_demo: false,
+            storage_plan_armed: false,
+            gift_dialog: false,
+            gift_plans,
+            gift_blocked,
+            gift_demo: false,
+            gift_plan_armed: false,
+            sharing_dialog: false,
+            sharing,
+            sharing_blocked,
+            sharing_demo: false,
+            sharing_plan_armed: false,
+            bundles_dialog: false,
+            bundles,
+            bundles_blocked,
+            bundles_demo: false,
+            bundles_plan_armed: false,
+            price_dialog: false,
+            price_history,
+            price_blocked,
+            price_demo: false,
+            price_plan_armed: false,
+            media_dialog: false,
+            app_detail,
+            media_blocked,
+            media_demo: false,
+            media_plan_armed: false,
+            compat_dialog: false,
+            compat_book,
+            compat_blocked,
+            compat_demo: false,
+            compat_plan_armed: false,
+            editorial_dialog: false,
+            editorial_book,
+            editorial_blocked,
+            editorial_demo: false,
+            editorial_plan_armed: false,
+            parental_dialog: false,
+            parental_book,
+            parental_blocked,
+            parental_demo: false,
+            parental_plan_armed: false,
+            preorder_dialog: false,
+            preorder_book,
+            preorder_blocked,
+            preorder_demo: false,
+            preorder_plan_armed: false,
+            addons_dialog: false,
+            addons_book,
+            addons_blocked,
+            addons_demo: false,
+            addons_plan_armed: false,
+            notes_diff_dialog: false,
+            notes_diff_book,
+            notes_diff_blocked,
+            notes_diff_demo: false,
+            notes_diff_plan_armed: false,
+            grants_dialog: false,
+            grants_book,
+            grants_blocked,
+            grants_demo: false,
+            grants_plan_armed: false,
+            responses_dialog: false,
+            responses_book,
+            responses_blocked,
+            responses_demo: false,
+            responses_plan_armed: false,
+            facets_dialog: false,
+            facets_book,
+            facets_blocked,
+            facets_demo: false,
+            facets_plan_armed: false,
+            bundle_depth_dialog: false,
+            bundle_depth_book,
+            bundle_depth_blocked,
+            bundle_depth_demo: false,
+            bundle_depth_plan_armed: false,
+            region_pricing_dialog: false,
+            region_pricing_book,
+            region_pricing_blocked,
+            region_pricing_demo: false,
+            region_pricing_plan_armed: false,
+            subscriptions_dialog: false,
+            subscriptions_book,
+            subscriptions_blocked,
+            subscriptions_demo: false,
+            subscriptions_plan_armed: false,
+            family_approvals_dialog: false,
+            family_approvals_book,
+            family_approvals_blocked,
+            family_approvals_demo: false,
+            family_approvals_plan_armed: false,
+            update_scheduling_dialog: false,
+            update_scheduling_book,
+            update_scheduling_blocked,
+            update_scheduling_demo: false,
+            update_scheduling_plan_armed: false,
+            download_history_dialog: false,
+            download_history_book,
+            download_history_blocked,
+            download_history_demo: false,
+            download_history_plan_armed: false,
+            ratings_histogram_dialog: false,
+            ratings_histogram_book,
+            ratings_histogram_blocked,
+            ratings_histogram_demo: false,
+            ratings_histogram_plan_armed: false,
+            developer_verification_dialog: false,
+            developer_verification_book,
+            developer_verification_blocked,
+            developer_verification_demo: false,
+            developer_verification_plan_armed: false,
+            artifact_path: String::new(),
+            artifact_note: String::new(),
+            artifact_pending: None,
             rollback_consent: None,
             rollback_demo: false,
             plan_demo: false,
@@ -777,7 +1222,7 @@ impl App {
     fn set_query(&mut self, query: String) {
         self.query = query
             .chars()
-            .filter(|c| !c.is_control())
+            .filter(|c| !c.is_control() && !is_format_char(*c))
             .take(128)
             .collect();
         self.scroll_rows = 0;
@@ -840,6 +1285,1147 @@ impl App {
     /// register, over a disabled Dialog node for the surface.
     fn register_hits(&mut self, w: f32, h: f32) {
         self.hits.clear();
+        if self.artifact_dialog {
+            let d = artifact_dialog_rect(self, w, h);
+            self.hits.push_semantic(
+                d,
+                "artifact-dialog",
+                HitMeta::button(self.t("artifact_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 76.0),
+                "artifact-summary",
+                HitMeta::button(format!(
+                    "{} {}",
+                    self.artifact_manifest_line(),
+                    self.t("artifact_note")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let (candidates, _total) = self.artifact_candidates();
+            for (i, rect) in artifact_picker_rects(d, candidates.len())
+                .into_iter()
+                .enumerate()
+            {
+                let path = &candidates[i];
+                self.hits.push_semantic(
+                    rect,
+                    format!("artifact-pick:{i}"),
+                    HitMeta::button(format!("Pick artifact file {path}"))
+                        .role(ui::Role::ListItem)
+                        .group(self.t("artifact_path_label"))
+                        .selected(path == self.artifact_path.trim()),
+                );
+            }
+            self.hits.push_semantic(
+                artifact_field_rect(d),
+                "artifact-path",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("artifact_path_label"),
+                    self.artifact_path
+                ))
+                .role(ui::Role::TextField),
+            );
+            if !self.artifact_note.is_empty() {
+                self.hits.push_semantic(
+                    Rect::new(d.x() + 24.0, d.bottom() - 118.0, d.width() - 48.0, 52.0),
+                    "artifact-note",
+                    HitMeta::button(self.artifact_note.clone())
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                );
+            }
+            let rects = artifact_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "artifact-verify",
+                HitMeta::button(self.t("artifact_verify")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "artifact-confirm",
+                HitMeta::button(self.t("artifact_confirm"))
+                    .disabled(self.artifact_pending.is_none()),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "artifact-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.updates_dialog {
+            let d = updates_dialog_rect(self, w, h);
+            self.hits.push_semantic(
+                d,
+                "updates-dialog",
+                HitMeta::button(self.t("updates_plan_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(
+                    d.x() + 24.0,
+                    d.y() + 56.0,
+                    d.width() - 48.0,
+                    (d.height() - 130.0).max(24.0),
+                ),
+                "updates-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("updates_plan_title"),
+                    self.updates_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            self.hits.push_semantic(
+                updates_close_rect(d),
+                "updates-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.library_dialog {
+            let d = library_dialog_rect(self, w, h);
+            self.hits.push_semantic(
+                d,
+                "library-dialog",
+                HitMeta::button(self.t("library_detail_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(
+                    d.x() + 24.0,
+                    d.y() + 56.0,
+                    d.width() - 48.0,
+                    (d.height() - 130.0).max(24.0),
+                ),
+                "library-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("library_detail_title"),
+                    self.library_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let (reclaim, close) = library_button_rects(d);
+            let reclaim_label = if self.reclaim_armed {
+                self.t("confirm_reclaim").to_string()
+            } else {
+                match &self.library_audit {
+                    Some(a) if a.reclaimable_bytes > 0 => {
+                        format!("Reclaim {}", format_bytes(a.reclaimable_bytes))
+                    }
+                    _ => self.t("reclaim_space").to_string(),
+                }
+            };
+            self.hits
+                .push_semantic(reclaim, "library-reclaim", HitMeta::button(reclaim_label));
+            self.hits.push_semantic(
+                close,
+                "library-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.reviews_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "reviews-dialog",
+                HitMeta::button(self.t("reviews_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "reviews-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("reviews_title"),
+                    self.reviews_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "reviews-submit",
+                HitMeta::button(self.t("reviews_submit")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "reviews-approve",
+                HitMeta::button(self.t("reviews_approve")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "reviews-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.queue_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "queue-dialog",
+                HitMeta::button(self.t("queue_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "queue-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("queue_title"),
+                    self.queue_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "queue-enqueue",
+                HitMeta::button(self.t("queue_enqueue")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "queue-pause-resume",
+                HitMeta::button(self.t("queue_pause_resume")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "queue-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.storage_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "storage-dialog",
+                HitMeta::button(self.t("storage_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "storage-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("storage_title"),
+                    self.storage_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "storage-record",
+                HitMeta::button(self.t("storage_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "storage-plan",
+                HitMeta::button(self.t("storage_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "storage-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.gift_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "gift-dialog",
+                HitMeta::button(self.t("gift_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "gift-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("gift_title"),
+                    self.gift_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "gift-validate",
+                HitMeta::button(self.t("gift_validate")),
+            );
+            self.hits
+                .push_semantic(rects[1], "gift-plan", HitMeta::button(self.t("gift_plan")));
+            self.hits.push_semantic(
+                rects[2],
+                "gift-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.sharing_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "sharing-dialog",
+                HitMeta::button(self.t("sharing_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "sharing-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("sharing_title"),
+                    self.sharing_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "sharing-record",
+                HitMeta::button(self.t("sharing_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "sharing-plan",
+                HitMeta::button(self.t("sharing_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "sharing-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.bundles_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "bundles-dialog",
+                HitMeta::button(self.t("bundles_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "bundles-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("bundles_title"),
+                    self.bundles_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "bundles-quote",
+                HitMeta::button(self.t("bundles_quote")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "bundles-plan",
+                HitMeta::button(self.t("bundles_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "bundles-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.price_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "price-dialog",
+                HitMeta::button(self.t("price_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "price-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("price_title"),
+                    self.price_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "price-record",
+                HitMeta::button(self.t("price_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "price-plan",
+                HitMeta::button(self.t("price_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "price-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.media_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "media-dialog",
+                HitMeta::button(self.t("detail_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "media-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("detail_title"),
+                    self.media_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "media-record",
+                HitMeta::button(self.t("detail_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "media-plan",
+                HitMeta::button(self.t("detail_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "media-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.compat_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "compat-dialog",
+                HitMeta::button(self.t("compat_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "compat-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("compat_title"),
+                    self.compat_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "compat-record",
+                HitMeta::button(self.t("compat_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "compat-plan",
+                HitMeta::button(self.t("compat_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "compat-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+
+        if self.editorial_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "editorial-dialog",
+                HitMeta::button(self.t("editorial_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "editorial-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("editorial_title"),
+                    self.editorial_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "editorial-record",
+                HitMeta::button(self.t("editorial_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "editorial-plan",
+                HitMeta::button(self.t("editorial_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "editorial-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.parental_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "parental-dialog",
+                HitMeta::button(self.t("parental_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "parental-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("parental_title"),
+                    self.parental_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "parental-record",
+                HitMeta::button(self.t("parental_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "parental-plan",
+                HitMeta::button(self.t("parental_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "parental-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.preorder_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "preorder-dialog",
+                HitMeta::button(self.t("preorder_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "preorder-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("preorder_title"),
+                    self.preorder_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "preorder-record",
+                HitMeta::button(self.t("preorder_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "preorder-plan",
+                HitMeta::button(self.t("preorder_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "preorder-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.addons_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "addons-dialog",
+                HitMeta::button(self.t("addons_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "addons-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("addons_title"),
+                    self.addons_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "addons-record",
+                HitMeta::button(self.t("addons_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "addons-plan",
+                HitMeta::button(self.t("addons_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "addons-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.notes_diff_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "notes-diff-dialog",
+                HitMeta::button(self.t("notes_diff_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "notes-diff-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("notes_diff_title"),
+                    self.notes_diff_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "notes-diff-record",
+                HitMeta::button(self.t("notes_diff_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "notes-diff-plan",
+                HitMeta::button(self.t("notes_diff_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "notes-diff-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.grants_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "grants-dialog",
+                HitMeta::button(self.t("grants_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "grants-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("grants_title"),
+                    self.grants_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "grants-record",
+                HitMeta::button(self.t("grants_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "grants-plan",
+                HitMeta::button(self.t("grants_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "grants-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.responses_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "responses-dialog",
+                HitMeta::button(self.t("responses_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "responses-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("responses_title"),
+                    self.responses_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "responses-record",
+                HitMeta::button(self.t("responses_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "responses-plan",
+                HitMeta::button(self.t("responses_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "responses-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.facets_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "facets-dialog",
+                HitMeta::button(self.t("facets_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "facets-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("facets_title"),
+                    self.facets_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "facets-record",
+                HitMeta::button(self.t("facets_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "facets-plan",
+                HitMeta::button(self.t("facets_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "facets-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.bundle_depth_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "bundle-depth-dialog",
+                HitMeta::button(self.t("bundle_depth_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "bundle-depth-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("bundle_depth_title"),
+                    self.bundle_depth_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "bundle-depth-record",
+                HitMeta::button(self.t("bundle_depth_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "bundle-depth-plan",
+                HitMeta::button(self.t("bundle_depth_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "bundle-depth-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.region_pricing_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "region-dialog",
+                HitMeta::button(self.t("region_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "region-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("region_title"),
+                    self.region_pricing_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "region-record",
+                HitMeta::button(self.t("region_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "region-plan",
+                HitMeta::button(self.t("region_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "region-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.subscriptions_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "subs-dialog",
+                HitMeta::button(self.t("subs_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "subs-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("subs_title"),
+                    self.subscriptions_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "subs-record",
+                HitMeta::button(self.t("subs_record")),
+            );
+            self.hits
+                .push_semantic(rects[1], "subs-plan", HitMeta::button(self.t("subs_plan")));
+            self.hits.push_semantic(
+                rects[2],
+                "subs-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.update_scheduling_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "upd-sched-dialog",
+                HitMeta::button(self.t("upd_sched_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "upd-sched-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("upd_sched_title"),
+                    self.update_scheduling_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "upd-sched-record",
+                HitMeta::button(self.t("upd_sched_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "upd-sched-plan",
+                HitMeta::button(self.t("upd_sched_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "upd-sched-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.download_history_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "dl-hist-dialog",
+                HitMeta::button(self.t("dl_hist_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "dl-hist-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("dl_hist_title"),
+                    self.download_history_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "dl-hist-record",
+                HitMeta::button(self.t("dl_hist_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "dl-hist-plan",
+                HitMeta::button(self.t("dl_hist_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "dl-hist-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.ratings_histogram_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "ratings-hist-dialog",
+                HitMeta::button(self.t("ratings_hist_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "ratings-hist-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("ratings_hist_title"),
+                    self.ratings_histogram_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "ratings-hist-record",
+                HitMeta::button(self.t("ratings_hist_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "ratings-hist-plan",
+                HitMeta::button(self.t("ratings_hist_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "ratings-hist-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.developer_verification_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "dev-verif-dialog",
+                HitMeta::button(self.t("dev_verif_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "dev-verif-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("dev_verif_title"),
+                    self.developer_verification_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "dev-verif-record",
+                HitMeta::button(self.t("dev_verif_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "dev-verif-plan",
+                HitMeta::button(self.t("dev_verif_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "dev-verif-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.family_approvals_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "family-approvals-dialog",
+                HitMeta::button(self.t("fam_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "family-approvals-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("fam_title"),
+                    self.family_approvals_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "family-approvals-record",
+                HitMeta::button(self.t("fam_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "family-approvals-plan",
+                HitMeta::button(self.t("fam_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "family-approvals-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.wishlist_dialog {
+            let d = picker_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "wishlist-dialog",
+                HitMeta::button(self.t("wishlist_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 64.0),
+                "wishlist-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("wishlist_title"),
+                    self.wishlist_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            for (i, (id, label)) in self.wishlist_candidates().iter().take(8).enumerate() {
+                let rect = picker_row_rect(d, i);
+                let wished = self.wishlist.contains(id);
+                self.hits.push_semantic(
+                    rect,
+                    format!("wishlist-toggle:{id}"),
+                    HitMeta::button(format!("{} {label}", if wished { "[x]" } else { "[ ]" }))
+                        .selected(wished),
+                );
+            }
+            let rects = picker_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "wishlist-collection",
+                HitMeta::button(
+                    self.t("wishlist_collection")
+                        .replace("{name}", &self.wishlist_collection),
+                ),
+            );
+            self.hits.push_semantic(
+                rects[3],
+                "wishlist-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.batch_dialog {
             let d = batch_dialog_rect(w, h);
             self.hits.push_semantic(
@@ -916,6 +2502,44 @@ impl App {
                 close_btn,
                 "batch-close",
                 HitMeta::button(self.t("close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.host_dialog {
+            let d = host_dialog_rect(self, w, h);
+            self.hits.push_semantic(
+                d,
+                "host-dialog",
+                HitMeta::button(self.t("host_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(
+                    d.x() + 24.0,
+                    d.y() + 56.0,
+                    d.width() - 48.0,
+                    (d.height() - 130.0).max(24.0),
+                ),
+                "host-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("host_title"),
+                    self.host_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let (refresh, close) = host_button_rects(d);
+            self.hits.push_semantic(
+                refresh,
+                "host-refresh",
+                HitMeta::button(self.t("host_refresh")),
+            );
+            self.hits.push_semantic(
+                close,
+                "host-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
             );
             return;
         }
@@ -1113,7 +2737,7 @@ impl App {
                 }
                 if let Some(entry) = self.catalog.get(&self.selected).cloned() {
                     let state = self.store.state(&entry.id);
-                    let header = Rect::new(cx, top_h() + 58.0, cw, 150.0);
+                    let header = Rect::new(cx, top_h() + 58.0, cw, 196.0);
                     self.hits.push_semantic(
                         header,
                         "detail-summary",
@@ -1146,6 +2770,197 @@ impl App {
                                 HitMeta::button(format!("Uninstall {}", entry.name)),
                             );
                         }
+                    }
+                    if let Some(btn) = lay.detail_wishlist {
+                        self.hits.push_semantic(
+                            btn,
+                            "wishlist-open",
+                            HitMeta::button(format!("{} {}", self.t("wishlist_open"), entry.name))
+                                .access_key('w'),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_reviews {
+                        self.hits.push_semantic(
+                            btn,
+                            "reviews-open",
+                            HitMeta::button(format!("{} {}", self.t("reviews_open"), entry.name)),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_queue {
+                        self.hits.push_semantic(
+                            btn,
+                            "queue-open",
+                            HitMeta::button(self.t("queue_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_storage {
+                        self.hits.push_semantic(
+                            btn,
+                            "storage-open",
+                            HitMeta::button(self.t("storage_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_gift {
+                        self.hits.push_semantic(
+                            btn,
+                            "gift-open",
+                            HitMeta::button(self.t("gift_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_sharing {
+                        self.hits.push_semantic(
+                            btn,
+                            "sharing-open",
+                            HitMeta::button(self.t("sharing_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_bundles {
+                        self.hits.push_semantic(
+                            btn,
+                            "bundles-open",
+                            HitMeta::button(self.t("bundles_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_price {
+                        self.hits.push_semantic(
+                            btn,
+                            "price-open",
+                            HitMeta::button(self.t("price_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_media {
+                        self.hits.push_semantic(
+                            btn,
+                            "media-open",
+                            HitMeta::button(self.t("detail_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_compat {
+                        self.hits.push_semantic(
+                            btn,
+                            "compat-open",
+                            HitMeta::button(self.t("compat_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_editorial {
+                        self.hits.push_semantic(
+                            btn,
+                            "editorial-open",
+                            HitMeta::button(self.t("editorial_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_parental {
+                        self.hits.push_semantic(
+                            btn,
+                            "parental-open",
+                            HitMeta::button(self.t("parental_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_preorder {
+                        self.hits.push_semantic(
+                            btn,
+                            "preorder-open",
+                            HitMeta::button(self.t("preorder_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_addons {
+                        self.hits.push_semantic(
+                            btn,
+                            "addons-open",
+                            HitMeta::button(self.t("addons_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_notes_diff {
+                        self.hits.push_semantic(
+                            btn,
+                            "notes-diff-open",
+                            HitMeta::button(self.t("notes_diff_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_grants {
+                        self.hits.push_semantic(
+                            btn,
+                            "grants-open",
+                            HitMeta::button(self.t("grants_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_responses {
+                        self.hits.push_semantic(
+                            btn,
+                            "responses-open",
+                            HitMeta::button(self.t("responses_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_facets {
+                        self.hits.push_semantic(
+                            btn,
+                            "facets-open",
+                            HitMeta::button(self.t("facets_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_bundle_depth {
+                        self.hits.push_semantic(
+                            btn,
+                            "bundle-depth-open",
+                            HitMeta::button(self.t("bundle_depth_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_region_pricing {
+                        self.hits.push_semantic(
+                            btn,
+                            "region-open",
+                            HitMeta::button(self.t("region_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_subscriptions {
+                        self.hits.push_semantic(
+                            btn,
+                            "subs-open",
+                            HitMeta::button(self.t("subs_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_family_approvals {
+                        self.hits.push_semantic(
+                            btn,
+                            "family-approvals-open",
+                            HitMeta::button(self.t("fam_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_update_scheduling {
+                        self.hits.push_semantic(
+                            btn,
+                            "upd-sched-open",
+                            HitMeta::button(self.t("upd_sched_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_download_history {
+                        self.hits.push_semantic(
+                            btn,
+                            "dl-hist-open",
+                            HitMeta::button(self.t("dl_hist_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_ratings_histogram {
+                        self.hits.push_semantic(
+                            btn,
+                            "ratings-hist-open",
+                            HitMeta::button(self.t("ratings_hist_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_developer_verification {
+                        self.hits.push_semantic(
+                            btn,
+                            "dev-verif-open",
+                            HitMeta::button(self.t("dev_verif_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_artifact {
+                        self.hits.push_semantic(
+                            btn,
+                            "artifact-open",
+                            HitMeta::button(format!("{} {}", self.t("artifact_open"), entry.name))
+                                .access_key('f'),
+                        );
                     }
                     self.hits.push_semantic(
                         Rect::new(cx, header.bottom() + 16.0, (cw - 280.0).max(80.0), 220.0),
@@ -1187,6 +3002,20 @@ impl App {
                         .access_key('u'),
                     );
                 }
+                if let Some(btn) = lay.host_btn {
+                    self.hits.push_semantic(
+                        btn,
+                        "host-open",
+                        HitMeta::button(self.t("host_title")).access_key('h'),
+                    );
+                }
+                if let Some(btn) = lay.updates_btn {
+                    self.hits.push_semantic(
+                        btn,
+                        "updates-open",
+                        HitMeta::button(self.t("updates_plan_open")).access_key('p'),
+                    );
+                }
                 if let Some(btn) = lay.check_updates {
                     self.hits.push_semantic(
                         btn,
@@ -1198,6 +3027,20 @@ impl App {
                         })
                         .access_key('c')
                         .disabled(self.checking),
+                    );
+                }
+                if let Some(btn) = lay.audit_btn {
+                    self.hits.push_semantic(
+                        btn,
+                        "library-open",
+                        HitMeta::button(self.t("library_detail_open")).access_key('a'),
+                    );
+                }
+                if let Some(btn) = lay.batch_btn {
+                    self.hits.push_semantic(
+                        btn,
+                        "batch-open",
+                        HitMeta::button(self.t("batch_open")).access_key('b'),
                     );
                 }
                 if let Some(btn) = lay.verify_btn {
@@ -1220,13 +3063,6 @@ impl App {
                     };
                     self.hits
                         .push_semantic(btn, "reclaim-library", HitMeta::button(label));
-                }
-                if let Some(btn) = lay.batch_btn {
-                    self.hits.push_semantic(
-                        btn,
-                        "batch-open",
-                        HitMeta::button(self.t("batch_title")).access_key('t'),
-                    );
                 }
                 for (id, btn) in &lay.portability_btns {
                     let label = match *id {
@@ -1396,6 +3232,40 @@ impl App {
                 self.pending_focus = Some("detail-action".into());
             }
             "check-updates" => self.start_check(),
+            "updates-open" => self.open_updates_dialog(),
+            "updates-close" => {
+                self.updates_dialog = false;
+                self.pending_focus = Some("updates-open".into());
+            }
+            "host-open" => self.open_host_dialog(),
+            "host-refresh" => {
+                self.host_probe = Some(probe_real_host_conditions());
+                self.status = self.t("host_open_status").to_string();
+            }
+            "host-close" => {
+                self.host_dialog = false;
+                self.pending_focus = Some("host-open".into());
+            }
+            "artifact-open" => self.open_artifact_dialog(),
+            "artifact-close" => {
+                self.artifact_dialog = false;
+                self.artifact_pending = None;
+                self.pending_focus = Some("artifact-open".into());
+            }
+            "artifact-verify" => self.artifact_verify_action(),
+            "artifact-confirm" => self.artifact_confirm_action(),
+            _ if id.starts_with("artifact-pick:") => {
+                if let Some(i) = parse_canonical_u64(&id["artifact-pick:".len()..])
+                    .and_then(|n| usize::try_from(n).ok())
+                {
+                    let (candidates, _) = self.artifact_candidates();
+                    if let Some(path) = candidates.get(i) {
+                        self.artifact_path = path.clone();
+                        self.artifact_pending = None;
+                        self.pending_focus = Some("artifact-path".into());
+                    }
+                }
+            }
             "channel-open" => {
                 self.open_channel_dialog();
                 self.pending_focus = Some(
@@ -1428,6 +3298,228 @@ impl App {
             "batch-execute" => self.execute_batch_gui(),
             "batch-recover" => self.recover_batch_gui(),
             "batch-apps" | "batch-manifest" | "batch-pubkey" | "batch-artifacts" => {}
+            "wishlist-open" => self.open_wishlist_dialog(),
+            "wishlist-close" => {
+                self.wishlist_dialog = false;
+                self.pending_focus = Some("wishlist-open".into());
+            }
+            "wishlist-collection" => {
+                let collections = ["Later", "Work", "Personal"];
+                let i = collections
+                    .iter()
+                    .position(|c| *c == self.wishlist_collection)
+                    .unwrap_or(0);
+                self.wishlist_collection = collections[(i + 1) % collections.len()].to_string();
+            }
+            _ if id.starts_with("wishlist-toggle:") => {
+                let app_id = id["wishlist-toggle:".len()..].to_string();
+                self.wishlist_toggle_gui(&app_id);
+            }
+            "reviews-open" => self.open_reviews_dialog(),
+            "reviews-close" => {
+                self.reviews_dialog = false;
+                self.pending_focus = Some("reviews-open".into());
+            }
+            "reviews-submit" => self.reviews_submit_gui(),
+            "reviews-approve" => self.reviews_approve_gui(),
+            "queue-open" => self.open_queue_dialog(),
+            "queue-close" => {
+                self.queue_dialog = false;
+                self.pending_focus = Some("queue-open".into());
+            }
+            "queue-enqueue" => self.queue_enqueue_gui(),
+            "storage-open" => self.open_storage_dialog(),
+            "storage-close" => {
+                self.storage_dialog = false;
+                self.storage_plan_armed = false;
+                self.pending_focus = Some("storage-open".into());
+            }
+            "storage-record" => self.storage_record_gui(),
+            "storage-plan" => self.storage_plan_gui(),
+            "gift-open" => self.open_gift_dialog(),
+            "gift-close" => {
+                self.gift_dialog = false;
+                self.gift_plan_armed = false;
+                self.pending_focus = Some("gift-open".into());
+            }
+            "gift-validate" => self.gift_validate_gui(),
+            "gift-plan" => self.gift_plan_gui(),
+            "sharing-open" => self.open_sharing_dialog(),
+            "sharing-close" => {
+                self.sharing_dialog = false;
+                self.sharing_plan_armed = false;
+                self.pending_focus = Some("sharing-open".into());
+            }
+            "sharing-record" => self.sharing_record_gui(),
+            "sharing-plan" => self.sharing_plan_gui(),
+            "bundles-open" => self.open_bundles_dialog(),
+            "bundles-close" => {
+                self.bundles_dialog = false;
+                self.bundles_plan_armed = false;
+                self.pending_focus = Some("bundles-open".into());
+            }
+            "bundles-quote" => self.bundles_quote_gui(),
+            "bundles-plan" => self.bundles_plan_gui(),
+            "price-open" => self.open_price_dialog(),
+            "price-close" => {
+                self.price_dialog = false;
+                self.price_plan_armed = false;
+                self.pending_focus = Some("price-open".into());
+            }
+            "price-record" => self.price_record_gui(),
+            "price-plan" => self.price_plan_gui(),
+            "media-open" => self.open_media_dialog(),
+            "media-close" => {
+                self.media_dialog = false;
+                self.media_plan_armed = false;
+                self.pending_focus = Some("media-open".into());
+            }
+            "media-record" => self.media_record_gui(),
+            "media-plan" => self.media_plan_gui(),
+            "compat-open" => self.open_compat_dialog(),
+            "compat-close" => {
+                self.compat_dialog = false;
+                self.compat_plan_armed = false;
+                self.pending_focus = Some("compat-open".into());
+            }
+            "compat-record" => self.compat_record_gui(),
+            "compat-plan" => self.compat_plan_gui(),
+            "editorial-open" => self.open_editorial_dialog(),
+            "editorial-close" => {
+                self.editorial_dialog = false;
+                self.editorial_plan_armed = false;
+                self.pending_focus = Some("editorial-open".into());
+            }
+            "editorial-record" => self.editorial_record_gui(),
+            "editorial-plan" => self.editorial_plan_gui(),
+            "parental-open" => self.open_parental_dialog(),
+            "parental-close" => {
+                self.parental_dialog = false;
+                self.parental_plan_armed = false;
+                self.pending_focus = Some("parental-open".into());
+            }
+            "parental-record" => self.parental_record_gui(),
+            "parental-plan" => self.parental_plan_gui(),
+            "preorder-open" => self.open_preorder_dialog(),
+            "preorder-close" => {
+                self.preorder_dialog = false;
+                self.preorder_plan_armed = false;
+                self.pending_focus = Some("preorder-open".into());
+            }
+            "preorder-record" => self.preorder_record_gui(),
+            "preorder-plan" => self.preorder_plan_gui(),
+            "addons-open" => self.open_addons_dialog(),
+            "addons-close" => {
+                self.addons_dialog = false;
+                self.addons_plan_armed = false;
+                self.pending_focus = Some("addons-open".into());
+            }
+            "addons-record" => self.addons_record_gui(),
+            "addons-plan" => self.addons_plan_gui(),
+            "notes-diff-open" => self.open_notes_diff_dialog(),
+            "notes-diff-close" => {
+                self.notes_diff_dialog = false;
+                self.notes_diff_plan_armed = false;
+                self.pending_focus = Some("notes-diff-open".into());
+            }
+            "notes-diff-record" => self.notes_diff_record_gui(),
+            "notes-diff-plan" => self.notes_diff_plan_gui(),
+            "grants-open" => self.open_grants_dialog(),
+            "grants-close" => {
+                self.grants_dialog = false;
+                self.grants_plan_armed = false;
+                self.pending_focus = Some("grants-open".into());
+            }
+            "grants-record" => self.grants_record_gui(),
+            "grants-plan" => self.grants_plan_gui(),
+            "responses-open" => self.open_responses_dialog(),
+            "responses-close" => {
+                self.responses_dialog = false;
+                self.responses_plan_armed = false;
+                self.pending_focus = Some("responses-open".into());
+            }
+            "responses-record" => self.responses_record_gui(),
+            "responses-plan" => self.responses_plan_gui(),
+            "facets-open" => self.open_facets_dialog(),
+            "facets-close" => {
+                self.facets_dialog = false;
+                self.facets_plan_armed = false;
+                self.pending_focus = Some("facets-open".into());
+            }
+            "facets-record" => self.facets_record_gui(),
+            "facets-plan" => self.facets_plan_gui(),
+            "bundle-depth-open" => self.open_bundle_depth_dialog(),
+            "bundle-depth-close" => {
+                self.bundle_depth_dialog = false;
+                self.bundle_depth_plan_armed = false;
+                self.pending_focus = Some("bundle-depth-open".into());
+            }
+            "bundle-depth-record" => self.bundle_depth_record_gui(),
+            "bundle-depth-plan" => self.bundle_depth_plan_gui(),
+            "region-open" => self.open_region_pricing_dialog(),
+            "region-close" => {
+                self.region_pricing_dialog = false;
+                self.region_pricing_plan_armed = false;
+                self.pending_focus = Some("region-open".into());
+            }
+            "region-record" => self.region_pricing_record_gui(),
+            "region-plan" => self.region_pricing_plan_gui(),
+            "subs-open" => self.open_subscriptions_dialog(),
+            "subs-close" => {
+                self.subscriptions_dialog = false;
+                self.subscriptions_plan_armed = false;
+                self.pending_focus = Some("subs-open".into());
+            }
+            "subs-record" => self.subscriptions_record_gui(),
+            "subs-plan" => self.subscriptions_plan_gui(),
+            "family-approvals-open" => self.open_family_approvals_dialog(),
+            "family-approvals-close" => {
+                self.family_approvals_dialog = false;
+                self.family_approvals_plan_armed = false;
+                self.pending_focus = Some("family-approvals-open".into());
+            }
+            "family-approvals-record" => self.family_approvals_record_gui(),
+            "family-approvals-plan" => self.family_approvals_plan_gui(),
+            "upd-sched-open" => self.open_update_scheduling_dialog(),
+            "upd-sched-close" => {
+                self.update_scheduling_dialog = false;
+                self.update_scheduling_plan_armed = false;
+                self.pending_focus = Some("upd-sched-open".into());
+            }
+            "upd-sched-record" => self.update_scheduling_record_gui(),
+            "upd-sched-plan" => self.update_scheduling_plan_gui(),
+            "dl-hist-open" => self.open_download_history_dialog(),
+            "dl-hist-close" => {
+                self.download_history_dialog = false;
+                self.download_history_plan_armed = false;
+                self.pending_focus = Some("dl-hist-open".into());
+            }
+            "dl-hist-record" => self.download_history_record_gui(),
+            "dl-hist-plan" => self.download_history_plan_gui(),
+            "ratings-hist-open" => self.open_ratings_histogram_dialog(),
+            "ratings-hist-close" => {
+                self.ratings_histogram_dialog = false;
+                self.ratings_histogram_plan_armed = false;
+                self.pending_focus = Some("ratings-hist-open".into());
+            }
+            "ratings-hist-record" => self.ratings_histogram_record_gui(),
+            "ratings-hist-plan" => self.ratings_histogram_plan_gui(),
+            "dev-verif-open" => self.open_developer_verification_dialog(),
+            "dev-verif-close" => {
+                self.developer_verification_dialog = false;
+                self.developer_verification_plan_armed = false;
+                self.pending_focus = Some("dev-verif-open".into());
+            }
+            "dev-verif-record" => self.developer_verification_record_gui(),
+            "dev-verif-plan" => self.developer_verification_plan_gui(),
+            "queue-pause-resume" => self.queue_pause_resume_gui(),
+            "library-open" => self.open_library_dialog(),
+            "library-close" => {
+                self.library_dialog = false;
+                self.reclaim_armed = false;
+                self.pending_focus = Some("library-open".into());
+            }
+            "library-reclaim" => self.reclaim_library_gui(),
             "verify-library" => self.verify_library(),
             "reclaim-library" => self.reclaim_library_gui(),
             "portability-export" => self.export_state_gui(),
@@ -1516,8 +3608,68 @@ impl App {
         };
         match key {
             Key::Escape => {
-                if self.batch_dialog {
+                if self.artifact_dialog {
+                    self.activate("artifact-close");
+                } else if self.reviews_dialog {
+                    self.activate("reviews-close");
+                } else if self.queue_dialog {
+                    self.activate("queue-close");
+                } else if self.storage_dialog {
+                    self.activate("storage-close");
+                } else if self.gift_dialog {
+                    self.activate("gift-close");
+                } else if self.sharing_dialog {
+                    self.activate("sharing-close");
+                } else if self.bundles_dialog {
+                    self.activate("bundles-close");
+                } else if self.price_dialog {
+                    self.activate("price-close");
+                } else if self.media_dialog {
+                    self.activate("media-close");
+                } else if self.compat_dialog {
+                    self.activate("compat-close");
+                } else if self.editorial_dialog {
+                    self.activate("editorial-close");
+                } else if self.parental_dialog {
+                    self.activate("parental-close");
+                } else if self.preorder_dialog {
+                    self.activate("preorder-close");
+                } else if self.addons_dialog {
+                    self.activate("addons-close");
+                } else if self.notes_diff_dialog {
+                    self.activate("notes-diff-close");
+                } else if self.grants_dialog {
+                    self.activate("grants-close");
+                } else if self.responses_dialog {
+                    self.activate("responses-close");
+                } else if self.facets_dialog {
+                    self.activate("facets-close");
+                } else if self.bundle_depth_dialog {
+                    self.activate("bundle-depth-close");
+                } else if self.region_pricing_dialog {
+                    self.activate("region-close");
+                } else if self.update_scheduling_dialog {
+                    self.activate("upd-sched-close");
+                } else if self.download_history_dialog {
+                    self.activate("dl-hist-close");
+                } else if self.ratings_histogram_dialog {
+                    self.activate("ratings-hist-close");
+                } else if self.developer_verification_dialog {
+                    self.activate("dev-verif-close");
+                } else if self.family_approvals_dialog {
+                    self.activate("family-approvals-close");
+                } else if self.subscriptions_dialog {
+                    self.activate("subs-close");
+                } else if self.wishlist_dialog {
+                    self.activate("wishlist-close");
+                } else if self.batch_dialog {
                     self.activate("batch-close");
+                } else if self.library_dialog {
+                    self.activate("library-close");
+                } else if self.updates_dialog {
+                    self.activate("updates-close");
+                } else if self.host_dialog {
+                    self.activate("host-close");
                 } else if self.channel_dialog {
                     self.activate("channel-close");
                 } else if self.view == View::Detail {
@@ -1528,6 +3680,11 @@ impl App {
                 true
             }
             Key::Backspace => {
+                if self.artifact_dialog && self.a11y.focused_id() == Some("artifact-path") {
+                    self.artifact_path.pop();
+                    self.artifact_pending = None;
+                    return true;
+                }
                 if let Some(id) = batch_field.as_deref() {
                     let mut value = self.batch_field_value(id).to_string();
                     value.pop();
@@ -1563,7 +3720,12 @@ impl App {
                 if (modifiers.ctrl || modifiers.meta)
                     && c.eq_ignore_ascii_case(&'f')
                     && !self.channel_dialog
-                    && !self.batch_dialog =>
+                    && !self.host_dialog
+                    && !self.updates_dialog
+                    && !self.library_dialog
+                    && !self.batch_dialog
+                    && !self.wishlist_dialog
+                    && !self.artifact_dialog =>
             {
                 if self.a11y.focus("search") {
                     self.view = View::Home;
@@ -1581,9 +3743,43 @@ impl App {
                 false
             }
             Key::PageUp | Key::PageDown
-                if !self.channel_dialog && !self.batch_dialog && self.view != View::Detail =>
+                if !self.channel_dialog
+                    && !self.host_dialog
+                    && !self.updates_dialog
+                    && !self.library_dialog
+                    && !self.batch_dialog
+                    && !self.wishlist_dialog
+                    && !self.artifact_dialog
+                    && self.view != View::Detail =>
             {
                 self.scroll_by(if key == Key::PageDown { 3 } else { -3 });
+                true
+            }
+            Key::Down | Key::Up
+                if self.artifact_dialog && self.a11y.focused_id() == Some("artifact-path") =>
+            {
+                let (candidates, _) = self.artifact_candidates();
+                if !candidates.is_empty() {
+                    let current = candidates
+                        .iter()
+                        .position(|c| c == self.artifact_path.trim());
+                    let next = match (key, current) {
+                        (Key::Down, Some(i)) => (i + 1) % candidates.len(),
+                        (Key::Down, None) => 0,
+                        (_, Some(0)) | (_, None) => candidates.len() - 1,
+                        (_, Some(i)) => i - 1,
+                    };
+                    self.artifact_path = candidates[next].clone();
+                    self.artifact_pending = None;
+                }
+                true
+            }
+            Key::Enter
+                if self.artifact_dialog && self.a11y.focused_id() == Some("artifact-path") =>
+            {
+                // Safe default in the path field: verify
+                // (installs nothing), never confirm.
+                self.artifact_verify_action();
                 true
             }
             Key::Left
@@ -1665,7 +3861,14 @@ impl App {
                     }
                 }
                 ui::A11yCommand::SetText { action_id, text } => {
-                    if self.batch_dialog
+                    if action_id == "artifact-path" && self.artifact_dialog {
+                        self.artifact_path = text
+                            .chars()
+                            .filter(|c| !c.is_control() && !is_format_char(*c))
+                            .take(1024)
+                            .collect();
+                        self.artifact_pending = None;
+                    } else if self.batch_dialog
                         && matches!(
                             action_id.as_str(),
                             "batch-apps" | "batch-manifest" | "batch-pubkey" | "batch-artifacts"
@@ -1673,7 +3876,12 @@ impl App {
                     {
                         self.set_batch_field(&action_id, text);
                         self.a11y.focus(&action_id);
-                    } else if action_id == "search" && !self.channel_dialog && !self.batch_dialog {
+                    } else if action_id == "search"
+                        && !self.channel_dialog
+                        && !self.host_dialog
+                        && !self.artifact_dialog
+                        && !self.batch_dialog
+                    {
                         self.set_query(text);
                         self.view = View::Home;
                         self.a11y.focus("search");
@@ -2166,6 +4374,2993 @@ impl App {
         self.channel_dialog = false;
     }
 
+    /// Host-conditions lines for the dialog: the probe's own
+    /// observed/unknown account plus the scheduling consequence
+    /// under the default policy (Notify: automatic work never
+    /// runs, whatever the host facts are).
+    fn host_lines(&self) -> Vec<String> {
+        let Some(probe) = &self.host_probe else {
+            return vec![self.t("host_not_probed").to_string()];
+        };
+        let mut lines = probe.lines();
+        lines.push(format!(
+            "{}: {}",
+            self.t("host_pending"),
+            self.store.updates_pending()
+        ));
+        lines.push(self.t("host_policy_note").to_string());
+        lines
+    }
+
+    fn updates_lines(&self) -> Vec<String> {
+        let Some(manifest) = &self.remote_manifest else {
+            return vec![self.t("updates_plan_none").to_string()];
+        };
+        let installed: Vec<(String, Version)> = self
+            .store
+            .installed()
+            .into_iter()
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect();
+        let offers = check_updates(&installed, manifest);
+        let mut policy = self.state.update_policy_for_manifest(manifest);
+        policy.channel = self.channel.clone();
+        let evaluated = evaluate_offers(
+            &offers,
+            &Channel::parse(&manifest.channel),
+            &policy,
+            now_unix(),
+        );
+        let report = build_updates_report(&evaluated);
+        let mut lines = vec![self.t("updates_plan_note").to_string()];
+        lines.extend(report.report_lines(10));
+        lines
+    }
+    fn open_updates_dialog(&mut self) {
+        self.updates_dialog = true;
+        self.status = self.t("updates_plan_status").to_string();
+        self.pending_focus = Some("updates-close".into());
+    }
+    fn library_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("library_detail_note").to_string()];
+        match &self.library_audit {
+            Some(audit) => {
+                lines.push(audit.summary());
+                if self.remote_manifest.is_none() && !self.audit_demo {
+                    lines.push(
+                        "No signature-verified manifest loaded: current artifacts checked for self-consistency only."
+                            .into(),
+                    );
+                }
+                lines.extend(audit.findings.iter().take(12).map(|f| f.label()));
+                if audit.findings.len() > 12 {
+                    lines.push(format!(
+                        "... and {} more finding(s) (full list: --audit-library)",
+                        audit.findings.len() - 12
+                    ));
+                }
+            }
+            None => lines.push(self.t("library_detail_none").to_string()),
+        }
+        lines
+    }
+    fn open_library_dialog(&mut self) {
+        if self.library_audit.is_none() {
+            self.verify_library();
+        }
+        self.library_dialog = true;
+        self.status = self.t("library_detail_status").to_string();
+        self.pending_focus = Some("library-reclaim".into());
+    }
+    fn open_wishlist_dialog(&mut self) {
+        self.wishlist_dialog = true;
+        self.status = self.t("wishlist_status").to_string();
+        self.pending_focus = Some("wishlist-collection".into());
+    }
+
+    fn wishlist_candidates(&self) -> Vec<(String, String)> {
+        self.catalog
+            .apps
+            .iter()
+            .map(|e| {
+                let suffix = match self.wishlist.entries.get(&e.id) {
+                    Some(c) => format!(" ({c})"),
+                    None => String::new(),
+                };
+                (e.id.clone(), format!("{}{suffix}", e.name))
+            })
+            .collect()
+    }
+
+    fn wishlist_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("wishlist_note").to_string()];
+        if let Some(blocked) = &self.wishlist_blocked {
+            lines.push(format!(
+                "Wishlist file refused ({blocked}); toggles will not overwrite it."
+            ));
+        }
+        if self.wishlist.entries.is_empty() {
+            lines.push(self.t("wishlist_empty").to_string());
+        } else {
+            for (collection, apps) in self.wishlist.collections() {
+                lines.push(format!("{collection}: {}", apps.join(", ")));
+            }
+        }
+        lines
+    }
+
+    fn wishlist_toggle_gui(&mut self, app_id: &str) {
+        if self.wishlist_demo {
+            self.status =
+                "Demo wishlist preview (in-memory only): toggles are disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.wishlist_blocked {
+            self.status = format!("Wishlist file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let collection = self.wishlist_collection.clone();
+        match self.wishlist.toggle(app_id, &collection) {
+            Ok(wished) => match save_wishlist(&self.home.clone(), &self.wishlist) {
+                Ok(_) => {
+                    self.status = format!(
+                        "{app_id} {} {collection} (local only; {})",
+                        if wished { "wished in" } else { "removed from" },
+                        self.wishlist.summary()
+                    );
+                }
+                Err(e) => {
+                    // Roll back the in-memory toggle: disk is truth.
+                    let _ = self.wishlist.toggle(app_id, &collection);
+                    self.status = format!("Could not save wishlist: {e}");
+                }
+            },
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn seed_wishlist_demo(&mut self) {
+        self.persisted = false;
+        self.wishlist_demo = true;
+        self.wishlist = Wishlist::default();
+        let _ = self.wishlist.toggle("com.crabbyfiles.notes", "Later");
+        let _ = self.wishlist.toggle("com.crabbyfiles.mail", "Work");
+        let _ = self.wishlist.toggle("com.crabbyfiles.office", "Work");
+        self.view = View::Detail;
+        self.open_wishlist_dialog();
+        self.status =
+            "Demo wishlist preview (in-memory only): toggles are disabled and nothing persists"
+                .into();
+    }
+
+    fn open_reviews_dialog(&mut self) {
+        self.reviews_dialog = true;
+        self.status = self.t("reviews_status").to_string();
+        self.pending_focus = Some("reviews-submit".into());
+    }
+
+    fn reviews_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("reviews_note").to_string()];
+        if let Some(blocked) = &self.reviews_blocked {
+            lines.push(format!(
+                "Reviews file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.reviews.lines(Some(&self.selected), 6));
+        lines
+    }
+
+    fn reviews_submit_gui(&mut self) {
+        if self.reviews_demo {
+            self.status =
+                "Demo reviews preview (in-memory only): submitting is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.reviews_blocked {
+            self.status = format!("Reviews file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let app_id = self.selected.clone();
+        match self.reviews.submit(
+            &app_id,
+            "You",
+            5,
+            "Works well",
+            "Submitted from the local store; pending moderation, not published.",
+            now,
+        ) {
+            Ok(review) => match save_reviews(&self.home.clone(), &self.reviews) {
+                Ok(_) => {
+                    self.status = format!(
+                        "Review {} submitted pending (local only; not published)",
+                        review.id
+                    );
+                }
+                Err(e) => {
+                    self.reviews.entries.retain(|r| r.id != review.id);
+                    self.status = format!("Could not save reviews: {e}");
+                }
+            },
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn reviews_approve_gui(&mut self) {
+        if self.reviews_demo {
+            self.status =
+                "Demo reviews preview (in-memory only): moderation is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.reviews_blocked {
+            self.status = format!("Reviews file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let Some(id) = self
+            .reviews
+            .entries
+            .iter()
+            .find(|r| r.state == ReviewState::Pending)
+            .map(|r| r.id.clone())
+        else {
+            self.status = "No pending review to approve.".into();
+            return;
+        };
+        match self.reviews.moderate(&id, ReviewState::Approved) {
+            Ok(review) => match save_reviews(&self.home.clone(), &self.reviews) {
+                Ok(_) => {
+                    self.status = format!("Review {} approved (local only)", review.id);
+                }
+                Err(e) => {
+                    let _ = self.reviews.moderate(&id, ReviewState::Flagged);
+                    self.status = format!("Could not save reviews: {e}");
+                }
+            },
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn seed_reviews_demo(&mut self) {
+        self.persisted = false;
+        self.reviews_demo = true;
+        self.reviews = Reviews::default();
+        let app = self.selected.clone();
+        let _ = self.reviews.submit(
+            &app,
+            "Ada",
+            5,
+            "Fast and calm",
+            "Works offline, no telemetry.",
+            1_700_000_000,
+        );
+        let _ = self.reviews.submit(
+            &app,
+            "Bo",
+            4,
+            "Solid",
+            "Good defaults; wants more themes.",
+            1_700_100_000,
+        );
+        if let Some(first) = self.reviews.entries.first().map(|r| r.id.clone()) {
+            let _ = self.reviews.moderate(&first, ReviewState::Approved);
+            let _ = self.reviews.mark_helpful(&first);
+        }
+        self.view = View::Detail;
+        self.open_reviews_dialog();
+        self.status =
+            "Demo reviews preview (in-memory only): moderation is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_queue_dialog(&mut self) {
+        self.queue_dialog = true;
+        self.status = self.t("queue_status").to_string();
+        self.pending_focus = Some("queue-enqueue".into());
+    }
+
+    fn queue_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("queue_note").to_string()];
+        if let Some(blocked) = &self.queue_blocked {
+            lines.push(format!(
+                "Download-queue file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.queue.lines(8));
+        lines
+    }
+
+    fn queue_apply_gui(&mut self, action: &str) {
+        if self.queue_demo {
+            self.status =
+                "Demo download-queue preview (in-memory only): changes are disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.queue_blocked {
+            self.status = format!("Download-queue file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let before = self.queue.clone();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        match self.queue.apply(action, now) {
+            Ok(entry) => match save_queue(&self.home.clone(), &self.queue) {
+                Ok(_) => self.status = format!("Queue: {}", entry.label()),
+                Err(e) => {
+                    self.queue = before;
+                    self.status = format!("Could not save download queue: {e}");
+                }
+            },
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn queue_enqueue_gui(&mut self) {
+        let version = self
+            .catalog
+            .get(&self.selected)
+            .map(|e| e.version_label())
+            .unwrap_or_else(|| "0.2.0".into());
+        let version = version.trim_start_matches('v').to_string();
+        let action = format!("enqueue:{}:{}:4200000", self.selected, version);
+        self.queue_apply_gui(&action);
+    }
+
+    fn queue_pause_resume_gui(&mut self) {
+        let Some(entry) = self
+            .queue
+            .entries
+            .iter()
+            .find(|e| !e.state.is_terminal())
+            .cloned()
+        else {
+            self.status = "Download queue has no active entry to pause or resume.".into();
+            return;
+        };
+        let action = match entry.state {
+            QueueState::Active => format!("pause:{}", entry.app_id),
+            QueueState::Paused | QueueState::Failed => format!("resume:{}", entry.app_id),
+            QueueState::Queued => format!("start:{}", entry.app_id),
+            other => {
+                self.status = format!(
+                    "{} is {}; nothing to pause or resume.",
+                    entry.app_id,
+                    other.token()
+                );
+                return;
+            }
+        };
+        self.queue_apply_gui(&action);
+    }
+
+    fn seed_queue_demo(&mut self) {
+        self.persisted = false;
+        self.queue_demo = true;
+        self.queue = DownloadQueue::default();
+        let _ = self.queue.enqueue(
+            "com.crabbyfiles.notes",
+            "0.2.0",
+            4_200_000,
+            10,
+            3,
+            1_700_000_000,
+        );
+        let _ = self.queue.enqueue(
+            "com.crabbyfiles.mail",
+            "0.2.0",
+            6_800_000,
+            0,
+            3,
+            1_700_000_100,
+        );
+        let _ = self.queue.enqueue(
+            "com.crabbyfiles.office",
+            "0.2.0",
+            12_400_000,
+            0,
+            3,
+            1_700_000_200,
+        );
+        let _ = self.queue.start("com.crabbyfiles.notes", 2);
+        let _ = self.queue.progress("com.crabbyfiles.notes", 2_600_000);
+        let _ = self.queue.start("com.crabbyfiles.mail", 2);
+        let _ = self.queue.progress("com.crabbyfiles.mail", 900_000);
+        let _ = self.queue.pause("com.crabbyfiles.mail");
+        self.view = View::Detail;
+        self.open_queue_dialog();
+        self.status =
+            "Demo download-queue preview (in-memory only): changes are disabled and nothing persists"
+                .into();
+    }
+
+    fn open_storage_dialog(&mut self) {
+        self.storage_dialog = true;
+        self.storage_plan_armed = false;
+        self.status = self.t("storage_status").to_string();
+        self.pending_focus = Some("storage-record".into());
+    }
+
+    fn storage_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("storage_note").to_string()];
+        if let Some(blocked) = &self.usage_blocked {
+            lines.push(format!(
+                "Storage-usage file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.usage.lines(None, 6));
+        if self.storage_plan_armed {
+            match self.usage.clear_cache_plan(Some(&self.selected), true) {
+                Ok(plan) => lines.extend(plan.lines()),
+                Err(e) => lines.push(e),
+            }
+        }
+        lines
+    }
+
+    fn storage_record_gui(&mut self) {
+        if self.storage_demo {
+            self.status =
+                "Demo storage preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.usage_blocked {
+            self.status = format!("Storage-usage file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        // Live measurement of the canonical per-app roots
+        // under the store home; missing roots are reported
+        // absent, never invented from the catalog.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let app_id = self.selected.clone();
+        let before = self.usage.clone();
+        match measure_and_record(&mut self.usage, &self.home.clone(), &app_id, now) {
+            Ok((recorded, _)) => match save_usage(&self.home.clone(), &self.usage) {
+                Ok(_) => {
+                    self.storage_plan_armed = false;
+                    self.status = format!("Measured live: {}", recorded.label());
+                }
+                Err(e) => {
+                    self.usage = before;
+                    self.status = format!("Could not save storage usage: {e}");
+                }
+            },
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn storage_plan_gui(&mut self) {
+        if self.storage_demo {
+            self.status =
+                "Demo storage preview (in-memory only): planning is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        // Two-step: first click arms and shows the exact
+        // cache/log targets for the selected app; second
+        // click executes the safe executor (cache/logs
+        // contents only, preflighted, symlinks refuse).
+        if !self.storage_plan_armed {
+            match self.usage.clear_cache_plan(Some(&self.selected), false) {
+                Ok(plan) => {
+                    self.storage_plan_armed = true;
+                    self.status = format!(
+                        "{}; review the exact targets, then confirm to clear cache/logs only",
+                        plan.summary()
+                    );
+                }
+                Err(e) => self.status = e,
+            }
+            return;
+        }
+        self.storage_plan_armed = false;
+        match execute_clear_cache(&self.home.clone(), Some(&self.selected), true) {
+            Ok(report) => {
+                // Refresh the snapshot so sizes stay truthful.
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let app_id = self.selected.clone();
+                if measure_and_record(&mut self.usage, &self.home.clone(), &app_id, now).is_ok() {
+                    let _ = save_usage(&self.home.clone(), &self.usage);
+                }
+                self.status = report.summary();
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn seed_storage_demo(&mut self) {
+        self.persisted = false;
+        self.storage_demo = true;
+        self.usage = StorageUsage::default();
+        let _ = self.usage.record(
+            "com.crabbyfiles.notes",
+            parse_sizes("app=10485760,cache=2097152,logs=65536,data=524288,documents=131072")
+                .unwrap_or_default(),
+            1_700_000_000,
+        );
+        let _ = self.usage.record(
+            "com.crabbyfiles.mail",
+            parse_sizes("app=15728640,cache=5242880,logs=131072,data=2097152,downloads=1048576")
+                .unwrap_or_default(),
+            1_700_000_100,
+        );
+        self.view = View::Detail;
+        self.open_storage_dialog();
+        self.storage_plan_armed = true;
+        self.status =
+            "Demo storage preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_gift_dialog(&mut self) {
+        self.gift_dialog = true;
+        self.gift_plan_armed = false;
+        self.status = self.t("gift_status").to_string();
+        self.pending_focus = Some("gift-validate".into());
+    }
+
+    fn gift_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("gift_note").to_string()];
+        if let Some(blocked) = &self.gift_blocked {
+            lines.push(format!(
+                "Gift-plans file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.gift_plans.lines(6));
+        lines
+    }
+
+    fn gift_validate_gui(&mut self) {
+        // Validates a labelled demo code so the format
+        // check is visible without typing a real code
+        // into a screenshot; real codes go through the
+        // CLI/agent and are never stored or logged.
+        match code_from_payload("DEM01234567").and_then(|code| validate_code(&code)) {
+            Ok(masked) => {
+                self.status = format!(
+                    "Demo code {masked} is well-formed (format + checksum only; nothing redeemed)"
+                );
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn gift_plan_gui(&mut self) {
+        if self.gift_demo {
+            self.status =
+                "Demo gift preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.gift_blocked {
+            self.status = format!("Gift-plans file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        // Two-step arm/confirm, but the GUI never accepts
+        // a typed code: recording a real plan is CLI/agent
+        // only so codes stay out of screenshots and logs.
+        if !self.gift_plan_armed {
+            self.gift_plan_armed = true;
+            self.status =
+                "Review: recording keeps only the masked code. Confirm to see how to record."
+                    .into();
+            return;
+        }
+        self.gift_plan_armed = false;
+        self.status =
+            "Record a real plan with: crabby-store --gift-plan <code> --denomination <label> (masked only; nothing redeemed)"
+                .into();
+    }
+
+    fn seed_gift_demo(&mut self) {
+        self.persisted = false;
+        self.gift_demo = true;
+        self.gift_plans = GiftPlans::default();
+        if let Ok(code) = code_from_payload("AB12CD34EF5") {
+            let _ = self
+                .gift_plans
+                .plan(&code, "25 USD gift card", 1_700_000_000);
+        }
+        if let Ok(code) = code_from_payload("ZZ99YY88XX7") {
+            if let Ok(plan) = self
+                .gift_plans
+                .plan(&code, "10 USD gift card", 1_700_100_000)
+            {
+                let _ = self
+                    .gift_plans
+                    .move_state(&plan.id, RedeemState::RedeemedElsewhere);
+            }
+        }
+        self.view = View::Detail;
+        self.open_gift_dialog();
+        self.status =
+            "Demo gift preview (in-memory only): recording is disabled and nothing persists".into();
+    }
+
+    fn open_sharing_dialog(&mut self) {
+        self.sharing_dialog = true;
+        self.sharing_plan_armed = false;
+        self.status = self.t("sharing_status").to_string();
+        self.pending_focus = Some("sharing-record".into());
+    }
+
+    fn sharing_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("sharing_note").to_string()];
+        if let Some(blocked) = &self.sharing_blocked {
+            lines.push(format!(
+                "Sharing file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.sharing.lines(8));
+        if self.sharing_plan_armed {
+            if let Ok(plan) = self.sharing.share_plan(&self.selected, "Family member") {
+                lines.extend(plan);
+            }
+        }
+        lines
+    }
+
+    fn sharing_record_gui(&mut self) {
+        if self.sharing_demo {
+            self.status =
+                "Demo sharing preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.sharing_blocked {
+            self.status = format!("Sharing file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        match self
+            .sharing
+            .record(
+                &self.selected.clone(),
+                "You",
+                ShareState::Owned,
+                Vec::new(),
+                now,
+            )
+            .and_then(|line| save_sharing(&self.home, &self.sharing).map(|_| line))
+        {
+            Ok(line) => self.status = format!("Recorded {line} (local record only)"),
+            Err(e) => self.status = format!("Sharing refused: {e}"),
+        }
+    }
+
+    fn sharing_plan_gui(&mut self) {
+        if self.sharing_demo {
+            self.status =
+                "Demo sharing preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.sharing_blocked {
+            self.status = format!("Sharing file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        if !self.sharing_plan_armed {
+            match self.sharing.share_plan(&self.selected, "Family member") {
+                Ok(_) => {
+                    self.sharing_plan_armed = true;
+                    self.status =
+                        "Review the share plan, then confirm to record it locally. Nobody is invited or granted access."
+                            .into();
+                }
+                Err(e) => self.status = format!("Sharing refused: {e}"),
+            }
+            return;
+        }
+        self.sharing_plan_armed = false;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let entry = self.sharing.get(&self.selected).cloned();
+        let result = entry
+            .ok_or_else(|| "no sharing record for selected app".to_string())
+            .and_then(|entry| {
+                let mut members = entry.members.clone();
+                members.push("Family member".into());
+                self.sharing.record(
+                    &self.selected.clone(),
+                    &entry.owner_label,
+                    ShareState::SharedOut,
+                    members,
+                    now,
+                )
+            })
+            .and_then(|line| save_sharing(&self.home, &self.sharing).map(|_| line));
+        match result {
+            Ok(line) => {
+                self.status =
+                    format!("Recorded share plan {line} (local only; nobody granted access)")
+            }
+            Err(e) => self.status = format!("Sharing refused: {e}"),
+        }
+    }
+
+    fn seed_sharing_demo(&mut self) {
+        self.persisted = false;
+        self.sharing_demo = true;
+        self.sharing = Sharing::demo();
+        self.view = View::Detail;
+        self.open_sharing_dialog();
+        self.sharing_plan_armed = false;
+        self.status =
+            "Demo sharing preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_bundles_dialog(&mut self) {
+        self.bundles_dialog = true;
+        self.bundles_plan_armed = false;
+        self.status = self.t("bundles_status").to_string();
+        self.pending_focus = Some("bundles-quote".into());
+    }
+
+    fn bundles_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("bundles_note").to_string()];
+        if let Some(blocked) = &self.bundles_blocked {
+            lines.push(format!(
+                "Bundles file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.bundles.lines(8));
+        if let Some(first) = self.bundles.bundles.first() {
+            if let Ok(quote) = first.quote(&[self.selected.clone()]) {
+                lines.extend(quote.lines());
+            }
+        }
+        lines
+    }
+
+    fn bundles_quote_gui(&mut self) {
+        match self.bundles.bundles.first() {
+            Some(bundle) => match bundle.quote(&[self.selected.clone()]) {
+                Ok(quote) => {
+                    self.status = format!(
+                        "Quote {}: complete for {} (quote only; nothing bought)",
+                        bundle.id,
+                        bundle_money(quote.complete_price_cents, &quote.currency)
+                    )
+                }
+                Err(e) => self.status = format!("Bundles refused: {e}"),
+            },
+            None => {
+                self.status =
+                    "No bundles recorded yet: record one with crabby-store --bundle-record <spec>"
+                        .into()
+            }
+        }
+    }
+
+    fn bundles_plan_gui(&mut self) {
+        if self.bundles_demo {
+            self.status =
+                "Demo bundles preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.bundles_blocked {
+            self.status = format!("Bundles file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let Some(bundle_id) = self.bundles.bundles.first().map(|b| b.id.clone()) else {
+            self.status =
+                "No bundles recorded yet: record one with crabby-store --bundle-record <spec>"
+                    .into();
+            return;
+        };
+        if !self.bundles_plan_armed {
+            self.bundles_plan_armed = true;
+            self.status =
+                "Review the complete-my-bundle quote, then confirm to record the plan locally. Nothing is bought."
+                    .into();
+            return;
+        }
+        self.bundles_plan_armed = false;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        match self
+            .bundles
+            .record_plan(&bundle_id, &[self.selected.clone()], now)
+            .and_then(|quote| save_bundles(&self.home, &self.bundles).map(|_| quote))
+        {
+            Ok(quote) => {
+                self.status = format!(
+                    "Recorded complete-my-bundle plan for {} ({}; nothing bought)",
+                    bundle_id,
+                    bundle_money(quote.complete_price_cents, &quote.currency)
+                )
+            }
+            Err(e) => self.status = format!("Bundles refused: {e}"),
+        }
+    }
+
+    fn seed_bundles_demo(&mut self) {
+        self.persisted = false;
+        self.bundles_demo = true;
+        self.bundles = Bundles::demo();
+        self.selected = "com.crabbyfiles.notes".into();
+        self.view = View::Detail;
+        self.open_bundles_dialog();
+        self.status =
+            "Demo bundles preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_price_dialog(&mut self) {
+        self.price_dialog = true;
+        self.price_plan_armed = false;
+        self.status = self.t("price_status").to_string();
+        self.pending_focus = Some("price-record".into());
+    }
+
+    fn price_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("price_note").to_string()];
+        if let Some(blocked) = &self.price_blocked {
+            lines.push(format!(
+                "Price-history file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.price_history.lines(8));
+        if let Ok(plan) = self.price_history.alert_plan(&self.selected, "USD", 0) {
+            lines.extend(plan);
+        }
+        lines
+    }
+
+    fn price_record_gui(&mut self) {
+        if self.price_demo {
+            self.status =
+                "Demo price preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.price_blocked {
+            self.status = format!("Price-history file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // Suite catalog apps are free; record exactly that,
+        // labelled with its source. No invented prices.
+        let result = self
+            .price_history
+            .record_observation(PriceObservation {
+                app_id: self.selected.clone(),
+                currency: "USD".into(),
+                price_cents: 0,
+                source: "catalog (free)".into(),
+                observed_unix: now,
+            })
+            .and_then(|lines| save_price_history(&self.home, &self.price_history).map(|_| lines));
+        match result {
+            Ok(lines) => self.status = lines.join(" "),
+            Err(e) => self.status = format!("Price history refused: {e}"),
+        }
+    }
+
+    fn price_plan_gui(&mut self) {
+        if self.price_demo {
+            self.status =
+                "Demo price preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.price_blocked {
+            self.status = format!("Price-history file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        if !self.price_plan_armed {
+            match self.price_history.alert_plan(&self.selected, "USD", 0) {
+                Ok(_) => {
+                    self.price_plan_armed = true;
+                    self.status =
+                        "Review the sale-alert plan, then confirm to record it locally. Nobody is notified and nothing is bought."
+                            .into();
+                }
+                Err(e) => self.status = format!("Price history refused: {e}"),
+            }
+            return;
+        }
+        self.price_plan_armed = false;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let result = self
+            .price_history
+            .record_alert(SaleAlert {
+                app_id: self.selected.clone(),
+                currency: "USD".into(),
+                target_cents: 0,
+                state: AlertState::Armed,
+                created_unix: now,
+                expires_unix: None,
+            })
+            .and_then(|line| save_price_history(&self.home, &self.price_history).map(|_| line));
+        match result {
+            Ok(line) => {
+                self.status =
+                    format!("Recorded {line} (local only; nobody notified, nothing bought)")
+            }
+            Err(e) => self.status = format!("Price history refused: {e}"),
+        }
+    }
+
+    fn seed_price_demo(&mut self) {
+        self.persisted = false;
+        self.price_demo = true;
+        self.price_history = PriceHistory::demo();
+        self.selected = "com.example.photo-editor".into();
+        self.view = View::Detail;
+        self.open_price_dialog();
+        self.status =
+            "Demo price preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_media_dialog(&mut self) {
+        self.media_dialog = true;
+        self.media_plan_armed = false;
+        self.status = self.t("detail_status").to_string();
+        self.pending_focus = Some("media-record".into());
+    }
+
+    fn media_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("detail_note").to_string()];
+        if let Some(blocked) = &self.media_blocked {
+            lines.push(format!(
+                "App-detail file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.app_detail.lines(8));
+        if let Ok(plan) = self.app_detail.declare_plan(&self.selected) {
+            lines.extend(plan);
+        }
+        lines
+    }
+
+    fn media_record_gui(&mut self) {
+        if self.media_demo {
+            self.status =
+                "Demo media preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.media_blocked {
+            self.status = format!("App-detail file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let result = self
+            .app_detail
+            .record_media(MediaItem {
+                app_id: self.selected.clone(),
+                kind: MediaKind::Icon,
+                label: "app-icon.png".into(),
+                alt_text: format!("{} app icon", self.selected),
+                width: 512,
+                height: 512,
+            })
+            .and_then(|line| save_app_detail(&self.home, &self.app_detail).map(|_| line));
+        match result {
+            Ok(line) => {
+                self.status =
+                    format!("Recorded {line} (declaration only; nothing verified or published)")
+            }
+            Err(e) => self.status = format!("App detail refused: {e}"),
+        }
+    }
+
+    fn media_plan_gui(&mut self) {
+        if self.media_demo {
+            self.status =
+                "Demo media preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.media_blocked {
+            self.status = format!("App-detail file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        if !self.media_plan_armed {
+            match self.app_detail.declare_plan(&self.selected) {
+                Ok(_) => {
+                    self.media_plan_armed = true;
+                    self.status = format!(
+                        "Review the declaration plan for {}, then confirm to record a telemetry not-collected privacy declaration locally. Nothing is verified, published or granted.",
+                        self.selected
+                    );
+                }
+                Err(e) => self.status = format!("App detail refused: {e}"),
+            }
+            return;
+        }
+        self.media_plan_armed = false;
+        let result = self
+            .app_detail
+            .record_privacy(PrivacyDeclaration {
+                app_id: self.selected.clone(),
+                category: "telemetry".into(),
+                use_: PrivacyUse::NotCollected,
+                purpose: String::new(),
+            })
+            .and_then(|line| save_app_detail(&self.home, &self.app_detail).map(|_| line));
+        match result {
+            Ok(line) => {
+                self.status =
+                    format!("Recorded {line} (declaration only; nothing verified or granted)")
+            }
+            Err(e) => self.status = format!("App detail refused: {e}"),
+        }
+    }
+
+    fn seed_media_demo(&mut self) {
+        self.persisted = false;
+        self.media_demo = true;
+        self.app_detail = AppDetail::demo();
+        self.selected = "com.example.photo-editor".into();
+        self.view = View::Detail;
+        self.open_media_dialog();
+        self.status =
+            "Demo media preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_compat_dialog(&mut self) {
+        self.compat_dialog = true;
+        self.compat_plan_armed = false;
+        self.status = self.t("compat_status").to_string();
+        self.pending_focus = Some("compat-record".into());
+    }
+
+    fn compat_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("compat_note").to_string()];
+        if let Some(blocked) = &self.compat_blocked {
+            lines.push(format!(
+                "Compat file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.push(self.compat_book.summary());
+        if let Some(device) = &self.compat_book.device {
+            lines.push(device.line());
+        }
+        for requirements in &self.compat_book.requirements {
+            let verdict = match &self.compat_book.device {
+                Some(device) if requirements.is_compatible(device) => {
+                    "compatible on recorded facts"
+                }
+                Some(_) => "not compatible (see check for blockers)",
+                None => "no device recorded",
+            };
+            lines.push(format!("{}: {verdict}", requirements.app_id));
+        }
+        if let Ok(plan) = self.compat_book.check_plan(&self.selected) {
+            lines.extend(plan);
+        }
+        lines
+    }
+
+    fn compat_record_gui(&mut self) {
+        if self.compat_demo {
+            self.status =
+                "Demo compat preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.compat_blocked {
+            self.status = format!("Compat file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        // Record the catalog size as both download and
+        // install size (labelled as such); exact
+        // requirements and the device profile arrive via
+        // the CLI/agent over the same model. An unknown
+        // catalog size refuses rather than inventing one.
+        let Some(bytes) = self
+            .catalog
+            .get(&self.selected)
+            .and_then(|e| e.size_bytes)
+            .filter(|b| *b > 0)
+        else {
+            self.status = format!(
+                "Compat refused: catalog size for {} is unknown; record exact requirements via --compat-require",
+                self.selected
+            );
+            return;
+        };
+        let result = self
+            .compat_book
+            .record_requirements(AppRequirements {
+                app_id: self.selected.clone(),
+                os: "CrabbyOS".into(),
+                min_os_version: (0, 1, 0),
+                archs: vec!["x86_64".into(), "aarch64".into()],
+                download_bytes: bytes,
+                install_bytes: bytes,
+                min_ram_mb: 512,
+                min_display_w: 1024,
+                min_display_h: 600,
+                requires_touch: false,
+            })
+            .and_then(|line| save_compat(&self.home, &self.compat_book).map(|_| line));
+        match result {
+            Ok(line) => {
+                self.status = format!(
+                    "Recorded {line} (catalog size for download and install; refine via --compat-require, nothing downloaded or installed)"
+                )
+            }
+            Err(e) => self.status = format!("Compat refused: {e}"),
+        }
+    }
+
+    fn compat_plan_gui(&mut self) {
+        if self.compat_demo {
+            self.status =
+                "Demo compat preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.compat_blocked {
+            self.status = format!("Compat file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        if !self.compat_plan_armed {
+            match self.compat_book.check_plan(&self.selected) {
+                Ok(_) => {
+                    self.compat_plan_armed = true;
+                    self.status = format!(
+                        "Review the compatibility check for {}, then confirm to show the verdict. Recorded facts only; nothing is downloaded, installed or probed.",
+                        self.selected
+                    );
+                }
+                Err(e) => self.status = format!("Compat refused: {e}"),
+            }
+            return;
+        }
+        self.compat_plan_armed = false;
+        match self.compat_book.check_plan(&self.selected) {
+            Ok(lines) => {
+                self.status = lines
+                    .iter()
+                    .find(|l| {
+                        l.starts_with("Compatible on recorded facts")
+                            || l.starts_with("Not compatible")
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| lines.join(" "));
+            }
+            Err(e) => self.status = format!("Compat refused: {e}"),
+        }
+    }
+
+    fn seed_compat_demo(&mut self) {
+        self.persisted = false;
+        self.compat_demo = true;
+        self.compat_book = CompatBook::demo();
+        self.selected = "com.example.photo-editor".into();
+        self.view = View::Detail;
+        self.open_compat_dialog();
+        self.status =
+            "Demo compat preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_editorial_dialog(&mut self) {
+        self.editorial_dialog = true;
+        self.editorial_plan_armed = false;
+        self.status = self.t("editorial_status").to_string();
+        self.pending_focus = Some("editorial-record".into());
+    }
+
+    fn editorial_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("editorial_note").to_string()];
+        if let Some(blocked) = &self.editorial_blocked {
+            lines.push(format!(
+                "Editorial file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.editorial_book.lines(6));
+        lines
+    }
+
+    /// Add the selected app to the local "field-work"
+    /// draft, creating that draft first when absent.
+    /// Demo refuses; nothing is published.
+    fn editorial_record_gui(&mut self) {
+        if self.editorial_demo {
+            self.status =
+                "Demo editorial preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.editorial_blocked {
+            self.status = format!("Editorial file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        if self.editorial_book.get("field-work").is_none() {
+            if let Err(e) = self.editorial_book.record(Collection {
+                id: "field-work".into(),
+                title: "Field work".into(),
+                curator: "Local editor".into(),
+                blurb: String::new(),
+                app_ids: Vec::new(),
+                featured: false,
+                state: CollectionState::Draft,
+            }) {
+                self.status = format!("Editorial refused: {e}");
+                return;
+            }
+        }
+        let selected = self.selected.clone();
+        let result = self
+            .editorial_book
+            .add_app("field-work", &selected)
+            .and_then(|lines| save_editorial(&self.home, &self.editorial_book).map(|_| lines));
+        match result {
+            Ok(lines) => {
+                self.status = format!(
+                    "{} (local draft only; nothing published)",
+                    lines.first().cloned().unwrap_or_default()
+                )
+            }
+            Err(e) => self.status = format!("Editorial refused: {e}"),
+        }
+    }
+
+    /// Two-step publish plan for the first draft (or first
+    /// collection). Demo refuses; plan only.
+    fn editorial_plan_gui(&mut self) {
+        if self.editorial_demo {
+            self.status =
+                "Demo editorial preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.editorial_blocked {
+            self.status = format!("Editorial file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let Some(collection) = self
+            .editorial_book
+            .collections
+            .iter()
+            .find(|c| c.state == CollectionState::Draft)
+            .or_else(|| self.editorial_book.collections.first())
+        else {
+            self.status =
+                "Editorial refused: no collections recorded yet; record one via --editorial-record"
+                    .into();
+            return;
+        };
+        let id = collection.id.clone();
+        if !self.editorial_plan_armed {
+            match self.editorial_book.publish_plan(&id) {
+                Ok(_) => {
+                    self.editorial_plan_armed = true;
+                    self.status = format!(
+                        "Review the publish plan for collection {id:?}, then confirm to show readiness. Local only; nothing is published to a server."
+                    );
+                }
+                Err(e) => self.status = format!("Editorial refused: {e}"),
+            }
+            return;
+        }
+        self.editorial_plan_armed = false;
+        match self.editorial_book.publish_plan(&id) {
+            Ok(lines) => {
+                self.status = lines
+                    .iter()
+                    .find(|l| l.starts_with("Ready") || l.starts_with("Not ready"))
+                    .cloned()
+                    .unwrap_or_else(|| lines.join(" "));
+            }
+            Err(e) => self.status = format!("Editorial refused: {e}"),
+        }
+    }
+
+    fn seed_editorial_demo(&mut self) {
+        self.persisted = false;
+        self.editorial_demo = true;
+        self.editorial_book = EditorialBook::demo();
+        self.selected = "com.example.photo-editor".into();
+        self.view = View::Detail;
+        self.open_editorial_dialog();
+        self.status =
+            "Demo editorial preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_parental_dialog(&mut self) {
+        self.parental_dialog = true;
+        self.parental_plan_armed = false;
+        self.status = self.t("parental_status").to_string();
+        self.pending_focus = Some("parental-record".into());
+    }
+
+    fn parental_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("parental_note").to_string()];
+        if let Some(blocked) = &self.parental_blocked {
+            lines.push(format!(
+                "Parental file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.parental_book.lines(6));
+        if let Some(profile) = self.parental_book.profiles.first() {
+            if let Ok(check) = self.parental_book.check(&profile.name, &self.selected) {
+                lines.extend(check);
+            }
+        }
+        lines
+    }
+
+    /// Request approval for the selected app under the
+    /// first recorded profile. Demo refuses; a missing
+    /// profile/rating refuses rather than inventing one.
+    fn parental_record_gui(&mut self) {
+        if self.parental_demo {
+            self.status =
+                "Demo parental preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.parental_blocked {
+            self.status = format!("Parental file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let Some(profile) = self.parental_book.profiles.first().map(|p| p.name.clone()) else {
+            self.status =
+                "Parental refused: no family profile recorded; record one via --parental-profile"
+                    .into();
+            return;
+        };
+        let selected = self.selected.clone();
+        let result = self
+            .parental_book
+            .request_approval(&profile, &selected)
+            .and_then(|lines| save_parental(&self.home, &self.parental_book).map(|_| lines));
+        match result {
+            Ok(lines) => {
+                self.status = lines.first().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Parental refused: {e}"),
+        }
+    }
+
+    /// Two-step gate check for the selected app under the
+    /// first recorded profile. Demo refuses.
+    fn parental_plan_gui(&mut self) {
+        if self.parental_demo {
+            self.status =
+                "Demo parental preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.parental_blocked {
+            self.status = format!("Parental file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let Some(profile) = self.parental_book.profiles.first().map(|p| p.name.clone()) else {
+            self.status =
+                "Parental refused: no family profile recorded; record one via --parental-profile"
+                    .into();
+            return;
+        };
+        if !self.parental_plan_armed {
+            match self.parental_book.check(&profile, &self.selected) {
+                Ok(_) => {
+                    self.parental_plan_armed = true;
+                    self.status = format!(
+                        "Review the parental check for {} under profile {profile:?}, then confirm to show the verdict. Recorded facts only; nothing is installed or bought.",
+                        self.selected
+                    );
+                }
+                Err(e) => self.status = format!("Parental refused: {e}"),
+            }
+            return;
+        }
+        self.parental_plan_armed = false;
+        match self.parental_book.check(&profile, &self.selected) {
+            Ok(lines) => {
+                self.status = lines
+                    .iter()
+                    .find(|l| l.starts_with("Allowed") || l.starts_with("Blocked"))
+                    .cloned()
+                    .unwrap_or_else(|| lines.join(" "));
+            }
+            Err(e) => self.status = format!("Parental refused: {e}"),
+        }
+    }
+
+    fn seed_parental_demo(&mut self) {
+        self.persisted = false;
+        self.parental_demo = true;
+        self.parental_book = ParentalBook::demo();
+        self.selected = "com.example.arena".into();
+        self.view = View::Detail;
+        self.open_parental_dialog();
+        self.status =
+            "Demo parental preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_preorder_dialog(&mut self) {
+        self.preorder_dialog = true;
+        self.preorder_plan_armed = false;
+        self.status = self.t("preorder_status").to_string();
+        self.pending_focus = Some("preorder-record".into());
+    }
+
+    fn preorder_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("preorder_note").to_string()];
+        if let Some(blocked) = &self.preorder_blocked {
+            lines.push(format!(
+                "Preorder file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.preorder_book.lines(6));
+        lines
+    }
+
+    /// Reserve the selected app, recording a local open
+    /// offer for it first when none exists. Demo refuses;
+    /// nothing is charged.
+    fn preorder_record_gui(&mut self) {
+        if self.preorder_demo {
+            self.status =
+                "Demo preorder preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.preorder_blocked {
+            self.status = format!("Preorder file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let selected = self.selected.clone();
+        if self.preorder_book.get(&selected).is_none() {
+            if let Err(e) = self.preorder_book.record_offer(Offer {
+                app_id: selected.clone(),
+                title: selected.clone(),
+                release_date: "2027-06-01".into(),
+                price_cents: 1999,
+                deposit_cents: 0,
+                currency: "USD".into(),
+                state: OfferState::Open,
+            }) {
+                self.status = format!("Preorder refused: {e}");
+                return;
+            }
+        }
+        let result = self
+            .preorder_book
+            .reserve(&selected, "standard", false)
+            .and_then(|lines| save_preorder(&self.home, &self.preorder_book).map(|_| lines));
+        match result {
+            Ok(lines) => {
+                self.status = lines.first().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Preorder refused: {e}"),
+        }
+    }
+
+    /// Two-step release plan for the selected app (or the
+    /// first offer). Demo refuses; plan only.
+    fn preorder_plan_gui(&mut self) {
+        if self.preorder_demo {
+            self.status =
+                "Demo preorder preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.preorder_blocked {
+            self.status = format!("Preorder file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let Some(offer) = self
+            .preorder_book
+            .get(&self.selected)
+            .or_else(|| self.preorder_book.offers.first())
+        else {
+            self.status =
+                "Preorder refused: no offers recorded yet; record one via --preorder-offer".into();
+            return;
+        };
+        let app_id = offer.app_id.clone();
+        // Civil date from unix days (Howard Hinnant's
+        // algorithm), so the plan compares against today.
+        let days = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() / 86_400)
+            .unwrap_or(0)) as i64;
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if month <= 2 { y + 1 } else { y };
+        let today = format!("{year:04}-{month:02}-{day:02}");
+        if !self.preorder_plan_armed {
+            match self.preorder_book.release_plan(&app_id, &today) {
+                Ok(_) => {
+                    self.preorder_plan_armed = true;
+                    self.status = format!(
+                        "Review the release plan for {app_id:?}, then confirm to show readiness. Local only; nothing is charged or downloaded."
+                    );
+                }
+                Err(e) => self.status = format!("Preorder refused: {e}"),
+            }
+            return;
+        }
+        self.preorder_plan_armed = false;
+        match self.preorder_book.release_plan(&app_id, &today) {
+            Ok(lines) => {
+                self.status = lines
+                    .iter()
+                    .find(|l| l.contains("due on release") || l.contains("No live"))
+                    .cloned()
+                    .unwrap_or_else(|| lines.join(" "));
+            }
+            Err(e) => self.status = format!("Preorder refused: {e}"),
+        }
+    }
+
+    fn seed_preorder_demo(&mut self) {
+        self.persisted = false;
+        self.preorder_demo = true;
+        self.preorder_book = PreorderBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_preorder_dialog();
+        self.status =
+            "Demo preorder preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_addons_dialog(&mut self) {
+        self.addons_dialog = true;
+        self.addons_plan_armed = false;
+        self.status = self.t("addons_status").to_string();
+        self.pending_focus = Some("addons-record".into());
+    }
+
+    fn addons_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("addons_note").to_string()];
+        if let Some(blocked) = &self.addons_blocked {
+            lines.push(format!(
+                "Addons file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.addons_book.lines(6));
+        lines
+    }
+
+    /// Wishlist the first listed addon for the selected
+    /// app, recording one first when none exists. Demo
+    /// refuses; nothing is bought.
+    fn addons_record_gui(&mut self) {
+        if self.addons_demo {
+            self.status =
+                "Demo addons preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.addons_blocked {
+            self.status = format!("Addons file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let selected = self.selected.clone();
+        if !self
+            .addons_book
+            .addons
+            .iter()
+            .any(|a| a.app_id.eq_ignore_ascii_case(&selected))
+        {
+            if let Err(e) = self.addons_book.record_addon(Addon {
+                id: format!("{selected}-extra"),
+                app_id: selected.clone(),
+                title: "Extra content".into(),
+                kind: AddonKind::ContentPack,
+                price_cents: 499,
+                currency: "USD".into(),
+                requires_version: "1.0".into(),
+                state: AddonState::Listed,
+            }) {
+                self.status = format!("Addons refused: {e}");
+                return;
+            }
+        }
+        let Some(addon_id) = self
+            .addons_book
+            .addons
+            .iter()
+            .find(|a| a.app_id.eq_ignore_ascii_case(&selected) && a.state == AddonState::Listed)
+            .map(|a| a.id.clone())
+        else {
+            self.status =
+                "Addons refused: no listed addon for the selected app; record one via --addon-record"
+                    .into();
+            return;
+        };
+        let result = self
+            .addons_book
+            .set_ownership(&addon_id, OwnershipState::Wishlist)
+            .and_then(|lines| save_addons(&self.home, &self.addons_book).map(|_| lines));
+        match result {
+            Ok(lines) => {
+                self.status = lines.first().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Addons refused: {e}"),
+        }
+    }
+
+    /// Two-step complete-the-collection quote for the
+    /// selected app (or the first addon's base app).
+    /// Demo refuses; quote only.
+    fn addons_plan_gui(&mut self) {
+        if self.addons_demo {
+            self.status =
+                "Demo addons preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.addons_blocked {
+            self.status = format!("Addons file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let app_id = if self
+            .addons_book
+            .addons
+            .iter()
+            .any(|a| a.app_id.eq_ignore_ascii_case(&self.selected))
+        {
+            self.selected.clone()
+        } else if let Some(first) = self.addons_book.addons.first() {
+            first.app_id.clone()
+        } else {
+            self.status =
+                "Addons refused: no addons recorded yet; record one via --addon-record".into();
+            return;
+        };
+        if !self.addons_plan_armed {
+            match self.addons_book.collection_quote(&app_id) {
+                Ok(_) => {
+                    self.addons_plan_armed = true;
+                    self.status = format!(
+                        "Review the collection quote for {app_id:?}, then confirm to show the total. Local only; nothing is bought."
+                    );
+                }
+                Err(e) => self.status = format!("Addons refused: {e}"),
+            }
+            return;
+        }
+        self.addons_plan_armed = false;
+        match self.addons_book.collection_quote(&app_id) {
+            Ok(lines) => {
+                self.status = lines
+                    .iter()
+                    .find(|l| {
+                        l.starts_with("Total to complete") || l.starts_with("Collection complete")
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| lines.join(" "));
+            }
+            Err(e) => self.status = format!("Addons refused: {e}"),
+        }
+    }
+
+    fn seed_addons_demo(&mut self) {
+        self.persisted = false;
+        self.addons_demo = true;
+        self.addons_book = AddonsBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_addons_dialog();
+        self.status =
+            "Demo addons preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_notes_diff_dialog(&mut self) {
+        self.notes_diff_dialog = true;
+        self.notes_diff_plan_armed = false;
+        self.status = self.t("notes_diff_status").to_string();
+        self.pending_focus = Some("notes-diff-record".into());
+    }
+
+    fn notes_diff_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("notes_diff_note").to_string()];
+        if let Some(blocked) = &self.notes_diff_blocked {
+            lines.push(format!(
+                "Update-notes-diff file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.notes_diff_book.lines(8));
+        lines
+    }
+
+    /// Record an example feature note on the new side.
+    /// Demo refuses; nothing is downloaded or installed.
+    fn notes_diff_record_gui(&mut self) {
+        if self.notes_diff_demo {
+            self.status =
+                "Demo notes-diff preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.notes_diff_blocked {
+            self.status =
+                format!("Update-notes-diff file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let result = self
+            .notes_diff_book
+            .apply_record("feature|Panel check note")
+            .and_then(|lines| {
+                save_update_notes_diff(&self.home, &self.notes_diff_book).map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Notes diff refused: {e}"),
+        }
+    }
+
+    /// Two-step diff summary. Demo refuses; summary only.
+    fn notes_diff_plan_gui(&mut self) {
+        if self.notes_diff_demo {
+            self.status =
+                "Demo notes-diff preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if !self.notes_diff_plan_armed {
+            self.notes_diff_plan_armed = true;
+            self.status = format!(
+                "Review the notes diff for {:?} {} -> {}, then confirm to show the summary. Local only; nothing is installed.",
+                self.notes_diff_book.app_id,
+                self.notes_diff_book.from_version,
+                self.notes_diff_book.to_version
+            );
+            return;
+        }
+        self.notes_diff_plan_armed = false;
+        self.status = self.notes_diff_book.summary();
+    }
+
+    fn seed_notes_diff_demo(&mut self) {
+        self.persisted = false;
+        self.notes_diff_demo = true;
+        self.notes_diff_book = UpdateNotesDiffBook::demo();
+        self.selected = "com.example.field-notes".into();
+        self.view = View::Detail;
+        self.open_notes_diff_dialog();
+        self.status =
+            "Demo notes-diff preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_grants_dialog(&mut self) {
+        self.grants_dialog = true;
+        self.grants_plan_armed = false;
+        self.status = self.t("grants_status").to_string();
+        self.pending_focus = Some("grants-record".into());
+    }
+
+    fn grants_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("grants_note").to_string()];
+        if let Some(blocked) = &self.grants_blocked {
+            lines.push(format!(
+                "Sandbox-grants file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.grants_book.lines(8));
+        lines
+    }
+
+    /// Request (pending) location access for the selected
+    /// app. Demo refuses; no live host grant is issued.
+    fn grants_record_gui(&mut self) {
+        if self.grants_demo {
+            self.status =
+                "Demo sandbox-grants preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.grants_blocked {
+            self.status = format!("Sandbox-grants file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = format!("{}|location|read|pending|0", self.selected);
+        let result = self
+            .grants_book
+            .apply_record(&spec)
+            .and_then(|lines| save_sandbox_grants(&self.home, &self.grants_book).map(|_| lines));
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Sandbox grants refused: {e}"),
+        }
+    }
+
+    /// Two-step grant findings. Demo refuses; findings only.
+    fn grants_plan_gui(&mut self) {
+        if self.grants_demo {
+            self.status =
+                "Demo sandbox-grants preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if !self.grants_plan_armed {
+            self.grants_plan_armed = true;
+            self.status =
+                "Review the recorded sandbox grants, then confirm to show findings. Local decisions only; no live grant."
+                    .into();
+            return;
+        }
+        self.grants_plan_armed = false;
+        let findings = self.grants_book.findings(0);
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.grants_book.summary());
+    }
+
+    fn seed_grants_demo(&mut self) {
+        self.persisted = false;
+        self.grants_demo = true;
+        self.grants_book = SandboxGrantsBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_grants_dialog();
+        self.status =
+            "Demo sandbox-grants preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_responses_dialog(&mut self) {
+        self.responses_dialog = true;
+        self.responses_plan_armed = false;
+        self.status = self.t("responses_status").to_string();
+        self.pending_focus = Some("responses-record".into());
+    }
+
+    fn responses_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("responses_note").to_string()];
+        if let Some(blocked) = &self.responses_blocked {
+            lines.push(format!(
+                "Developer-responses file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.responses_book.lines(8));
+        lines
+    }
+
+    /// Draft a fix-coming response to the oldest
+    /// unanswered review. Demo refuses; nothing publishes.
+    fn responses_record_gui(&mut self) {
+        if self.responses_demo {
+            self.status =
+                "Demo developer-responses preview (in-memory only): recording is disabled and nothing persists or publishes"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.responses_blocked {
+            self.status =
+                format!("Developer-responses file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let Some(entry) = self
+            .responses_book
+            .entries
+            .iter()
+            .find(|e| e.state == "unanswered")
+        else {
+            self.status = "No unanswered review recorded; nothing to draft.".into();
+            return;
+        };
+        let spec = format!("respond:{}:fix-coming:-", entry.review_id);
+        let result = self
+            .responses_book
+            .apply_record(&spec)
+            .and_then(|lines| save_dev_responses(&self.home, &self.responses_book).map(|_| lines));
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Developer responses refused: {e}"),
+        }
+    }
+
+    /// Two-step response audit. Demo refuses.
+    fn responses_plan_gui(&mut self) {
+        if self.responses_demo {
+            self.status =
+                "Demo developer-responses preview (in-memory only): recording is disabled and nothing persists or publishes"
+                    .into();
+            return;
+        }
+        if !self.responses_plan_armed {
+            self.responses_plan_armed = true;
+            self.status =
+                "Review the recorded developer responses, then confirm to show the audit. Local only; nothing publishes."
+                    .into();
+            return;
+        }
+        self.responses_plan_armed = false;
+        let findings = self.responses_book.findings();
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.responses_book.summary());
+    }
+
+    fn seed_responses_demo(&mut self) {
+        self.persisted = false;
+        self.responses_demo = true;
+        self.responses_book = DevResponsesBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_responses_dialog();
+        self.status =
+            "Demo developer-responses preview (in-memory only): recording is disabled and nothing persists or publishes"
+                .into();
+    }
+
+    fn open_facets_dialog(&mut self) {
+        self.facets_dialog = true;
+        self.facets_plan_armed = false;
+        self.status = self.t("facets_status").to_string();
+        self.pending_focus = Some("facets-record".into());
+    }
+
+    fn facets_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("facets_note").to_string()];
+        if let Some(blocked) = &self.facets_blocked {
+            lines.push(format!(
+                "Search-facets file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.facets_book.lines(8));
+        lines
+    }
+
+    /// Record the selected app as a facet entry. Demo
+    /// refuses; no server is searched.
+    fn facets_record_gui(&mut self) {
+        if self.facets_demo {
+            self.status =
+                "Demo search-facets preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.facets_blocked {
+            self.status = format!("Search-facets file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = format!(
+            "{}|productivity|45|0|50|everyone|windows,linux",
+            self.selected
+        );
+        let result = self
+            .facets_book
+            .apply_record(&spec)
+            .and_then(|lines| save_search_facets(&self.home, &self.facets_book).map(|_| lines));
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Search facets refused: {e}"),
+        }
+    }
+
+    /// Two-step facet counts. Demo refuses.
+    fn facets_plan_gui(&mut self) {
+        if self.facets_demo {
+            self.status =
+                "Demo search-facets preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if !self.facets_plan_armed {
+            self.facets_plan_armed = true;
+            self.status =
+                "Review the recorded catalog entries, then confirm to show facet counts. Local model only; no server searched."
+                    .into();
+            return;
+        }
+        self.facets_plan_armed = false;
+        let counts = self.facets_book.facet_counts(&FacetFilter::default());
+        self.status = counts
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.facets_book.summary());
+    }
+
+    fn seed_facets_demo(&mut self) {
+        self.persisted = false;
+        self.facets_demo = true;
+        self.facets_book = SearchFacetsBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_facets_dialog();
+        self.status =
+            "Demo search-facets preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_bundle_depth_dialog(&mut self) {
+        self.bundle_depth_dialog = true;
+        self.bundle_depth_plan_armed = false;
+        self.status = self.t("bundle_depth_status").to_string();
+        self.pending_focus = Some("bundle-depth-record".into());
+    }
+
+    fn bundle_depth_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("bundle_depth_note").to_string()];
+        if let Some(blocked) = &self.bundle_depth_blocked {
+            lines.push(format!(
+                "Bundle-depth file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.bundle_depth_book.lines(8));
+        lines
+    }
+
+    /// Record the next step. Demo refuses; local model only; no checkout, refund or gift executed.
+    fn bundle_depth_record_gui(&mut self) {
+        if self.bundle_depth_demo {
+            self.status = "Demo bundle-depth preview (in-memory only): recording is disabled and nothing persists, charges, refunds or gifts".into();
+            return;
+        }
+        if let Some(blocked) = &self.bundle_depth_blocked {
+            self.status = format!("Bundle-depth file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = if let Some(entry) = self
+            .bundle_depth_book
+            .entries
+            .iter()
+            .find(|e| e.state == "update-pending")
+        {
+            format!("apply-update:{}", entry.bundle_id)
+        } else if let Some(entry) = self
+            .bundle_depth_book
+            .entries
+            .iter()
+            .find(|e| e.state == "gift-pending")
+        {
+            format!("confirm-gift:{}", entry.bundle_id)
+        } else {
+            self.status = "No pending bundle update or gift recorded; nothing to apply.".into();
+            return;
+        };
+        let result = self
+            .bundle_depth_book
+            .apply_record(&spec)
+            .and_then(|lines| {
+                save_bundle_depth(&self.home, &self.bundle_depth_book).map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Bundle depth refused: {e}"),
+        }
+    }
+
+    /// Two-step audit. Demo refuses.
+    fn bundle_depth_plan_gui(&mut self) {
+        if self.bundle_depth_demo {
+            self.status = "Demo bundle-depth preview (in-memory only): recording is disabled and nothing persists, charges, refunds or gifts".into();
+            return;
+        }
+        if !self.bundle_depth_plan_armed {
+            self.bundle_depth_plan_armed = true;
+            self.status = "Review the recorded bundles, then confirm to show the bundle audit. Local model only; nothing is charged, refunded or sent.".into();
+            return;
+        }
+        self.bundle_depth_plan_armed = false;
+        let findings = self.bundle_depth_book.findings();
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.bundle_depth_book.summary());
+    }
+
+    fn seed_bundle_depth_demo(&mut self) {
+        self.persisted = false;
+        self.bundle_depth_demo = true;
+        self.bundle_depth_book = BundleDepthBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_bundle_depth_dialog();
+        self.status = "Demo bundle-depth preview (in-memory only): recording is disabled and nothing persists, charges, refunds or gifts".into();
+    }
+
+    fn open_region_pricing_dialog(&mut self) {
+        self.region_pricing_dialog = true;
+        self.region_pricing_plan_armed = false;
+        self.status = self.t("region_status").to_string();
+        self.pending_focus = Some("region-record".into());
+    }
+
+    fn region_pricing_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("region_note").to_string()];
+        if let Some(blocked) = &self.region_pricing_blocked {
+            lines.push(format!(
+                "Region-pricing file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.region_pricing_book.lines(8));
+        lines
+    }
+
+    /// Record the next step. Demo refuses; local model only; conversions are estimates, nothing charged.
+    fn region_pricing_record_gui(&mut self) {
+        if self.region_pricing_demo {
+            self.status = "Demo region-pricing preview (in-memory only): recording is disabled and nothing persists or charges".into();
+            return;
+        }
+        if let Some(blocked) = &self.region_pricing_blocked {
+            self.status = format!("Region-pricing file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = format!("{}|IN|INR|149900|yes|yes|12", self.selected);
+        let result = self
+            .region_pricing_book
+            .apply_record(&spec)
+            .and_then(|lines| {
+                save_region_pricing(&self.home, &self.region_pricing_book).map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Region pricing refused: {e}"),
+        }
+    }
+
+    /// Two-step audit. Demo refuses.
+    fn region_pricing_plan_gui(&mut self) {
+        if self.region_pricing_demo {
+            self.status = "Demo region-pricing preview (in-memory only): recording is disabled and nothing persists or charges".into();
+            return;
+        }
+        if !self.region_pricing_plan_armed {
+            self.region_pricing_plan_armed = true;
+            self.status = "Review the recorded region prices, then confirm to show the price audit. Local model only; conversions are estimates.".into();
+            return;
+        }
+        self.region_pricing_plan_armed = false;
+        let findings = self.region_pricing_book.findings();
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.region_pricing_book.summary());
+    }
+
+    fn seed_region_pricing_demo(&mut self) {
+        self.persisted = false;
+        self.region_pricing_demo = true;
+        self.region_pricing_book = RegionPricingBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_region_pricing_dialog();
+        self.status = "Demo region-pricing preview (in-memory only): recording is disabled and nothing persists or charges".into();
+    }
+
+    fn open_subscriptions_dialog(&mut self) {
+        self.subscriptions_dialog = true;
+        self.subscriptions_plan_armed = false;
+        self.status = self.t("subs_status").to_string();
+        self.pending_focus = Some("subs-record".into());
+    }
+
+    fn subscriptions_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("subs_note").to_string()];
+        if let Some(blocked) = &self.subscriptions_blocked {
+            lines.push(format!(
+                "Subscriptions file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.subscriptions_book.lines(8));
+        lines
+    }
+
+    /// Record the next step. Demo refuses; local model
+    /// only; nothing charged, renewed or cancelled.
+    fn subscriptions_record_gui(&mut self) {
+        if self.subscriptions_demo {
+            self.status = "Demo subscriptions preview (in-memory only): recording is disabled and nothing persists, charges or renews".into();
+            return;
+        }
+        if let Some(blocked) = &self.subscriptions_blocked {
+            self.status = format!("Subscriptions file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = format!("{}|Pro|monthly|999|USD|active|21000|yes|1", self.selected);
+        let result = self
+            .subscriptions_book
+            .apply_record(&spec)
+            .and_then(|lines| {
+                save_subscriptions(&self.home, &self.subscriptions_book).map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Subscriptions refused: {e}"),
+        }
+    }
+
+    /// Two-step audit. Demo refuses.
+    fn subscriptions_plan_gui(&mut self) {
+        if self.subscriptions_demo {
+            self.status = "Demo subscriptions preview (in-memory only): recording is disabled and nothing persists, charges or renews".into();
+            return;
+        }
+        if !self.subscriptions_plan_armed {
+            self.subscriptions_plan_armed = true;
+            self.status = "Review the recorded subscriptions, then confirm to show the lifecycle audit. Local model only; nothing is charged or renewed.".into();
+            return;
+        }
+        self.subscriptions_plan_armed = false;
+        let findings = self.subscriptions_book.findings();
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.subscriptions_book.summary());
+    }
+
+    fn seed_subscriptions_demo(&mut self) {
+        self.persisted = false;
+        self.subscriptions_demo = true;
+        self.subscriptions_book = SubscriptionsBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_subscriptions_dialog();
+        self.status = "Demo subscriptions preview (in-memory only): recording is disabled and nothing persists, charges or renews".into();
+    }
+
+    fn open_update_scheduling_dialog(&mut self) {
+        self.update_scheduling_dialog = true;
+        self.update_scheduling_plan_armed = false;
+        self.status = self.t("upd_sched_status").to_string();
+        self.pending_focus = Some("upd-sched-record".into());
+    }
+
+    fn update_scheduling_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("upd_sched_note").to_string()];
+        if let Some(blocked) = &self.update_scheduling_blocked {
+            lines.push(format!(
+                "Update scheduling file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.update_scheduling_book.lines(8));
+        lines
+    }
+
+    /// Record the next step. Demo refuses; local model only.
+    fn update_scheduling_record_gui(&mut self) {
+        if self.update_scheduling_demo {
+            self.status = "Demo update-scheduling preview (in-memory only): recording is disabled and nothing persists, downloads or installs".into();
+            return;
+        }
+        if let Some(blocked) = &self.update_scheduling_blocked {
+            self.status =
+                format!("Update scheduling file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = format!("{}|02:00-04:00|block|50|auto|21011", self.selected);
+        let result = self
+            .update_scheduling_book
+            .apply_record(&spec)
+            .and_then(|lines| {
+                save_update_scheduling(&self.home, &self.update_scheduling_book).map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Update scheduling refused: {e}"),
+        }
+    }
+
+    /// Two-step audit. Demo refuses.
+    fn update_scheduling_plan_gui(&mut self) {
+        if self.update_scheduling_demo {
+            self.status = "Demo update-scheduling preview (in-memory only): recording is disabled and nothing persists, downloads or installs".into();
+            return;
+        }
+        if !self.update_scheduling_plan_armed {
+            self.update_scheduling_plan_armed = true;
+            self.status = "Review the recorded update schedules, then confirm to show the scheduling audit. Local model only; nothing is downloaded or installed.".into();
+            return;
+        }
+        self.update_scheduling_plan_armed = false;
+        let findings = self.update_scheduling_book.findings();
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.update_scheduling_book.summary());
+    }
+
+    fn seed_update_scheduling_demo(&mut self) {
+        self.persisted = false;
+        self.update_scheduling_demo = true;
+        self.update_scheduling_book = UpdateSchedulingBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_update_scheduling_dialog();
+        self.status = "Demo update-scheduling preview (in-memory only): recording is disabled and nothing persists, downloads or installs".into();
+    }
+
+    fn open_download_history_dialog(&mut self) {
+        self.download_history_dialog = true;
+        self.download_history_plan_armed = false;
+        self.status = self.t("dl_hist_status").to_string();
+        self.pending_focus = Some("dl-hist-record".into());
+    }
+
+    fn download_history_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("dl_hist_note").to_string()];
+        if let Some(blocked) = &self.download_history_blocked {
+            lines.push(format!(
+                "Download history file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.download_history_book.lines(8));
+        lines
+    }
+
+    /// Record the next step. Demo refuses; local model only.
+    fn download_history_record_gui(&mut self) {
+        if self.download_history_demo {
+            self.status = "Demo download-history preview (in-memory only): recording is disabled and nothing persists, is downloaded or deleted".into();
+            return;
+        }
+        if let Some(blocked) = &self.download_history_blocked {
+            self.status = format!("Download history file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = format!("{}|1.0.0|21020|64|completed|yes", self.selected);
+        let result = self
+            .download_history_book
+            .apply_record(&spec)
+            .and_then(|lines| {
+                save_download_history(&self.home, &self.download_history_book).map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Download history refused: {e}"),
+        }
+    }
+
+    /// Two-step audit. Demo refuses.
+    fn download_history_plan_gui(&mut self) {
+        if self.download_history_demo {
+            self.status = "Demo download-history preview (in-memory only): recording is disabled and nothing persists, is downloaded or deleted".into();
+            return;
+        }
+        if !self.download_history_plan_armed {
+            self.download_history_plan_armed = true;
+            self.status = "Review the recorded download history, then confirm to show the history audit. Local model only; nothing is downloaded or deleted.".into();
+            return;
+        }
+        self.download_history_plan_armed = false;
+        let findings = self.download_history_book.findings();
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.download_history_book.summary());
+    }
+
+    fn seed_download_history_demo(&mut self) {
+        self.persisted = false;
+        self.download_history_demo = true;
+        self.download_history_book = DownloadHistoryBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_download_history_dialog();
+        self.status = "Demo download-history preview (in-memory only): recording is disabled and nothing persists, is downloaded or deleted".into();
+    }
+
+    fn open_ratings_histogram_dialog(&mut self) {
+        self.ratings_histogram_dialog = true;
+        self.ratings_histogram_plan_armed = false;
+        self.status = self.t("ratings_hist_status").to_string();
+        self.pending_focus = Some("ratings-hist-record".into());
+    }
+    fn ratings_histogram_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("ratings_hist_note").to_string()];
+        if let Some(blocked) = &self.ratings_histogram_blocked {
+            lines.push(format!(
+                "Ratings histogram file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.ratings_histogram_book.lines(8));
+        lines
+    }
+    fn ratings_histogram_record_gui(&mut self) {
+        if self.ratings_histogram_demo {
+            self.status = "Demo ratings-histogram preview (in-memory only): recording is disabled and nothing persists or is fetched".into();
+            return;
+        }
+        if let Some(blocked) = &self.ratings_histogram_blocked {
+            self.status =
+                format!("Ratings histogram file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = format!("{}|1|2|5|20|60|current", self.selected);
+        let result = self
+            .ratings_histogram_book
+            .apply_record(&spec)
+            .and_then(|lines| {
+                save_ratings_histogram(&self.home, &self.ratings_histogram_book).map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Ratings histogram refused: {e}"),
+        }
+    }
+    fn ratings_histogram_plan_gui(&mut self) {
+        if self.ratings_histogram_demo {
+            self.status = "Demo ratings-histogram preview (in-memory only): recording is disabled and nothing persists or is fetched".into();
+            return;
+        }
+        if !self.ratings_histogram_plan_armed {
+            self.ratings_histogram_plan_armed = true;
+            self.status = "Review the recorded ratings histogram, then confirm to show the histogram audit. Local model only; no rating is fetched.".into();
+            return;
+        }
+        self.ratings_histogram_plan_armed = false;
+        self.status = self
+            .ratings_histogram_book
+            .findings()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.ratings_histogram_book.summary());
+    }
+    fn seed_ratings_histogram_demo(&mut self) {
+        self.persisted = false;
+        self.ratings_histogram_demo = true;
+        self.ratings_histogram_book = RatingsHistogramBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_ratings_histogram_dialog();
+        self.status = "Demo ratings-histogram preview (in-memory only): recording is disabled and nothing persists or is fetched".into();
+    }
+    fn open_developer_verification_dialog(&mut self) {
+        self.developer_verification_dialog = true;
+        self.developer_verification_plan_armed = false;
+        self.status = self.t("dev_verif_status").to_string();
+        self.pending_focus = Some("dev-verif-record".into());
+    }
+
+    fn developer_verification_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("dev_verif_note").to_string()];
+        if let Some(blocked) = &self.developer_verification_blocked {
+            lines.push(format!(
+                "Developer verification file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.developer_verification_book.lines(8));
+        lines
+    }
+
+    /// Record the next step. Demo refuses; local model only.
+    fn developer_verification_record_gui(&mut self) {
+        if self.developer_verification_demo {
+            self.status = "Demo developer-verification preview (in-memory only): recording is disabled and nothing persists or is submitted".into();
+            return;
+        }
+        if let Some(blocked) = &self.developer_verification_blocked {
+            self.status =
+                format!("Developer verification file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = "privacy|privacy-page-label|submitted|0|trust-safety".to_string();
+        let result = self
+            .developer_verification_book
+            .apply_record(&spec)
+            .and_then(|lines| {
+                save_developer_verification(&self.home, &self.developer_verification_book)
+                    .map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Developer verification refused: {e}"),
+        }
+    }
+
+    /// Two-step audit. Demo refuses.
+    fn developer_verification_plan_gui(&mut self) {
+        if self.developer_verification_demo {
+            self.status = "Demo developer-verification preview (in-memory only): recording is disabled and nothing persists or is submitted".into();
+            return;
+        }
+        if !self.developer_verification_plan_armed {
+            self.developer_verification_plan_armed = true;
+            self.status = "Review the recorded verification checklist, then confirm to show the verification audit. Local model only; nothing is submitted.".into();
+            return;
+        }
+        self.developer_verification_plan_armed = false;
+        let findings = self.developer_verification_book.findings();
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.developer_verification_book.summary());
+    }
+
+    fn seed_developer_verification_demo(&mut self) {
+        self.persisted = false;
+        self.developer_verification_demo = true;
+        self.developer_verification_book = DeveloperVerificationBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_developer_verification_dialog();
+        self.status = "Demo developer-verification preview (in-memory only): recording is disabled and nothing persists or is submitted".into();
+    }
+
+    fn open_family_approvals_dialog(&mut self) {
+        self.family_approvals_dialog = true;
+        self.family_approvals_plan_armed = false;
+        self.status = self.t("fam_status").to_string();
+        self.pending_focus = Some("family-approvals-record".into());
+    }
+
+    fn family_approvals_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("fam_note").to_string()];
+        if let Some(blocked) = &self.family_approvals_blocked {
+            lines.push(format!(
+                "Family approvals file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.family_approvals_book.lines(8));
+        lines
+    }
+
+    /// Record the next step. Demo refuses; local model only.
+    fn family_approvals_record_gui(&mut self) {
+        if self.family_approvals_demo {
+            self.status = "Demo family-approvals preview (in-memory only): recording is disabled and nothing persists or is charged".into();
+            return;
+        }
+        if let Some(blocked) = &self.family_approvals_blocked {
+            self.status = format!("Family approvals file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = format!("req-gui|kid|{}|parent|pending|21010|21017|0", self.selected);
+        let result = self
+            .family_approvals_book
+            .apply_record(&spec)
+            .and_then(|lines| {
+                save_family_approvals(&self.home, &self.family_approvals_book).map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Family approvals refused: {e}"),
+        }
+    }
+
+    /// Two-step audit. Demo refuses.
+    fn family_approvals_plan_gui(&mut self) {
+        if self.family_approvals_demo {
+            self.status = "Demo family-approvals preview (in-memory only): recording is disabled and nothing persists or is charged".into();
+            return;
+        }
+        if !self.family_approvals_plan_armed {
+            self.family_approvals_plan_armed = true;
+            self.status = "Review the recorded approval requests, then confirm to show the approvals audit. Local model only; nothing is charged.".into();
+            return;
+        }
+        self.family_approvals_plan_armed = false;
+        let findings = self.family_approvals_book.findings();
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.family_approvals_book.summary());
+    }
+
+    fn seed_family_approvals_demo(&mut self) {
+        self.persisted = false;
+        self.family_approvals_demo = true;
+        self.family_approvals_book = FamilyApprovalsBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_family_approvals_dialog();
+        self.status = "Demo family-approvals preview (in-memory only): recording is disabled and nothing persists or is charged".into();
+    }
+
+    fn open_host_dialog(&mut self) {
+        self.host_probe = Some(probe_real_host_conditions());
+        self.host_dialog = true;
+        self.status = self.t("host_open_status").to_string();
+        self.pending_focus = Some("host-refresh".into());
+    }
+
+    fn artifact_set_note(&mut self, note: String) {
+        self.status = note.clone();
+        self.artifact_note = note;
+    }
+
+    fn artifact_downloads_dir() -> Option<PathBuf> {
+        // HOME on Unix/macOS, USERPROFILE on Windows.
+        ["HOME", "USERPROFILE"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .find(|home| !home.is_empty())
+            .map(|home| PathBuf::from(home).join("Downloads"))
+    }
+
+    fn open_artifact_dialog(&mut self) {
+        self.artifact_pending = None;
+        self.artifact_note = String::new();
+        if self.artifact_path.trim().is_empty() {
+            if let Some(downloads) = Self::artifact_downloads_dir() {
+                self.artifact_path = downloads.display().to_string();
+            }
+        }
+        self.artifact_dialog = true;
+        self.status = self.t("artifact_open_status").to_string();
+        self.pending_focus = Some("artifact-path".into());
+    }
+
+    /// What the verified manifest says about the selected
+    /// app, or the honest blocker when there is none.
+    fn artifact_manifest_line(&self) -> String {
+        let name = self
+            .catalog
+            .get(&self.selected)
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| self.selected.clone());
+        match self
+            .remote_manifest
+            .as_ref()
+            .and_then(|m| m.entry(&self.selected))
+        {
+            Some(entry) => format!(
+                "{name} v{}: {} byte(s), sha256 {}…",
+                entry.version,
+                entry.size_bytes,
+                &entry.sha256_hex[..entry.sha256_hex.len().min(16)]
+            ),
+            None => format!(
+                "{name}: no signature-verified manifest entry yet (check for updates first); a local file alone is never trusted."
+            ),
+        }
+    }
+
+    /// Picker candidates: regular files in ~/Downloads,
+    /// newest first, filtered by the typed text when it does
+    /// not already name an existing file. Bounded scan.
+    fn artifact_candidates(&self) -> (Vec<String>, usize) {
+        let Some(downloads) = Self::artifact_downloads_dir() else {
+            return (Vec::new(), 0);
+        };
+        let typed = self.artifact_path.trim().to_string();
+        let filter = if typed.is_empty()
+            || std::path::Path::new(&typed).is_file()
+            || typed == downloads.display().to_string()
+        {
+            String::new()
+        } else {
+            // Filter on the last path component typed.
+            typed
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        };
+        let mut rows: Vec<(std::time::SystemTime, String)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&downloads) {
+            for entry in entries.flatten().take(512) {
+                let path = entry.path();
+                let Ok(md) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if md.file_type().is_symlink() || !md.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !filter.is_empty() && !name.to_ascii_lowercase().contains(&filter) {
+                    continue;
+                }
+                rows.push((
+                    md.modified().unwrap_or(std::time::UNIX_EPOCH),
+                    path.display().to_string(),
+                ));
+            }
+        }
+        rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let total = rows.len();
+        (
+            rows.into_iter().take(5).map(|(_, path)| path).collect(),
+            total,
+        )
+    }
+
+    /// Verify the picked file against the signed manifest
+    /// entry and every install gate. Installs nothing; a
+    /// pass arms Confirm install for exactly this app+path.
+    fn artifact_verify_action(&mut self) {
+        self.artifact_pending = None;
+        let app_id = self.selected.clone();
+        let path_text = self.artifact_path.trim().to_string();
+        if path_text.is_empty() {
+            self.artifact_set_note("artifact refused: the file path is empty".into());
+            return;
+        }
+        let Some(manifest) = self.remote_manifest.clone() else {
+            self.artifact_set_note(
+                "artifact refused: no signature-verified manifest loaded; check for updates first. A local file alone is never trusted."
+                    .into(),
+            );
+            return;
+        };
+        let Some(entry) = manifest.entry(&app_id).cloned() else {
+            self.artifact_set_note(format!(
+                "artifact refused: the verified manifest does not list {app_id}."
+            ));
+            return;
+        };
+        if entry.offered_revoked() {
+            self.artifact_set_note(format!(
+                "artifact refused: {} v{} was revoked by the publisher.",
+                app_id, entry.version
+            ));
+            return;
+        }
+        if let Some(installed) = self.state.installed.get(&app_id) {
+            if entry.version <= *installed {
+                self.artifact_set_note(format!(
+                    "artifact refused: manifest v{} is not newer than installed v{installed} (no downgrade or reinstall from file).",
+                    entry.version
+                ));
+                return;
+            }
+            // Pin/skip/hold/rollout gate updates here too.
+            let offer = UpdateOffer {
+                app_id: app_id.clone(),
+                installed: installed.clone(),
+                available: entry.version.clone(),
+                size_bytes: entry.size_bytes,
+                release_notes: entry.release_notes.clone(),
+                delta_size_bytes: None,
+                security_floor: entry.security_floor.clone(),
+                installed_revocation: entry.revocation(installed).map(|r| r.reason.clone()),
+            };
+            let mut policy = self.state.update_policy_for_manifest(&manifest);
+            policy.channel = self.channel.clone();
+            let decision = evaluate_offer(
+                &offer,
+                &Channel::parse(&manifest.channel),
+                &policy,
+                now_unix(),
+            );
+            if !decision.is_offer() {
+                self.artifact_set_note(format!(
+                    "artifact refused: update held by policy: {}",
+                    decision.label()
+                ));
+                return;
+            }
+        }
+        let installed_set: Vec<(String, Version)> = self
+            .state
+            .installed
+            .iter()
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect();
+        let blockers = signed_install_blockers(&entry, &installed_set);
+        if !blockers.is_empty() {
+            self.artifact_set_note(format!(
+                "artifact refused: signed relations block install: {}",
+                blockers.join("; ")
+            ));
+            return;
+        }
+        let path = PathBuf::from(&path_text);
+        let md = match std::fs::symlink_metadata(&path) {
+            Ok(md) => md,
+            Err(e) => {
+                self.artifact_set_note(format!("artifact refused: cannot stat {path_text}: {e}"));
+                return;
+            }
+        };
+        if md.file_type().is_symlink() || !md.is_file() {
+            self.artifact_set_note(format!(
+                "artifact refused: {path_text} is not a regular file (symlinks are not followed)."
+            ));
+            return;
+        }
+        if md.len() != entry.size_bytes {
+            self.artifact_set_note(format!(
+                "artifact refused: {path_text} is {} byte(s), manifest entry is {} byte(s).",
+                md.len(),
+                entry.size_bytes
+            ));
+            return;
+        }
+        // Stream the hash: a signed entry may name a large
+        // artifact, and verification must not load it whole.
+        let digest = match (|| -> std::io::Result<(String, u64)> {
+            use std::io::Read as _;
+            let mut file = std::fs::File::open(&path)?;
+            let mut hasher = foundation::crypto::Sha256::new();
+            let mut buffer = [0u8; 64 * 1024];
+            let mut total = 0u64;
+            loop {
+                let read = file.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                total = total.saturating_add(read as u64);
+                if total > entry.size_bytes {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+            }
+            Ok((hex_encode(&hasher.finalize()), total))
+        })() {
+            Ok((digest, total)) if total == entry.size_bytes => digest,
+            Ok((_, total)) => {
+                self.artifact_set_note(format!(
+                    "artifact refused: {path_text} changed while reading ({total} byte(s) read, manifest entry is {} byte(s)).",
+                    entry.size_bytes
+                ));
+                return;
+            }
+            Err(e) => {
+                self.artifact_set_note(format!("artifact refused: cannot read {path_text}: {e}"));
+                return;
+            }
+        };
+        if digest != entry.sha256_hex.to_ascii_lowercase() {
+            self.artifact_set_note(format!(
+                "artifact refused: SHA-256 mismatch for {path_text} (file {digest}, manifest {}).",
+                entry.sha256_hex.to_ascii_lowercase()
+            ));
+            return;
+        }
+        self.artifact_pending = Some((app_id.clone(), path_text.clone()));
+        self.artifact_set_note(format!(
+            "verified: {path_text} matches {app_id} v{} ({} byte(s), SHA-256 ok). Press Confirm install to install it; the file is re-verified before staging and is never executed.",
+            entry.version, entry.size_bytes
+        ));
+    }
+
+    fn artifact_confirm_action(&mut self) {
+        let Some((app_id, path_text)) = self.artifact_pending.clone() else {
+            self.artifact_set_note(
+                "verify the file first; confirm installs only a verified file.".into(),
+            );
+            return;
+        };
+        if app_id != self.selected || path_text != self.artifact_path.trim() {
+            self.artifact_pending = None;
+            self.artifact_set_note("app or file changed since verification; verify again.".into());
+            return;
+        }
+        // Re-run every gate at confirm time: manifest, policy,
+        // relations, version and file bytes may have changed
+        // since the first verification armed this confirm.
+        self.artifact_verify_action();
+        if self.artifact_pending.as_ref() != Some(&(app_id.clone(), path_text.clone())) {
+            return;
+        }
+        self.artifact_pending = None;
+        if self.plan_demo || self.rollback_demo {
+            self.artifact_set_note(
+                "artifact preview only: nothing was installed or persisted.".into(),
+            );
+            return;
+        }
+        let Some(entry) = self
+            .remote_manifest
+            .as_ref()
+            .and_then(|m| m.entry(&app_id))
+            .cloned()
+        else {
+            self.artifact_set_note(
+                "artifact refused: the verified manifest entry is gone; check for updates again."
+                    .into(),
+            );
+            return;
+        };
+        if self.start_verified_local_file(entry, PathBuf::from(&path_text)) {
+            self.artifact_dialog = false;
+            self.pending_focus = Some("detail-action".into());
+        }
+    }
+
+    /// Journaled verified install from a local file: same
+    /// transaction journal, state machine and completion
+    /// recording as the download path; the worker re-reads
+    /// and re-verifies the file before staging.
+    fn start_verified_local_file(&mut self, entry: ManifestEntry, path: PathBuf) -> bool {
+        if self.checking || !self.real_downloading.is_empty() {
+            self.artifact_set_note(
+                "another store operation is already in progress; wait for it to finish.".into(),
+            );
+            return false;
+        }
+        if self.state_blocked {
+            self.artifact_set_note(
+                "store state file is malformed; refusing to install until it is fixed.".into(),
+            );
+            return false;
+        }
+        let app_id = entry.app_id.clone();
+        let target = entry.version.clone();
+        let journal_from = self.state.installed.get(&app_id).cloned();
+        let txn = InstallTxn {
+            app_id: app_id.clone(),
+            from_version: journal_from,
+            to_version: target.clone(),
+            sha256_hex: entry.sha256_hex.to_ascii_lowercase(),
+            size_bytes: entry.size_bytes,
+            started_unix: now_unix(),
+        };
+        if let Err(e) = begin_install(&self.home, &txn) {
+            self.artifact_set_note(format!(
+                "refusing to start install for {app_id} v{target}: {e}"
+            ));
+            return false;
+        }
+        if let Err(e) = self.store.apply(
+            &app_id,
+            StoreEvent::RequestInstall {
+                target: target.clone(),
+                total_bytes: entry.size_bytes,
+            },
+        ) {
+            let _ = abort_install(&self.home, &app_id, &target);
+            self.artifact_set_note(format!(
+                "refusing to start install for {app_id} v{target}: {e}"
+            ));
+            return false;
+        }
+        let _ = self.store.apply(&app_id, StoreEvent::DownloadStarted);
+        self.download_secs.insert(app_id.clone(), 0.0);
+        self.real_downloading.insert(app_id.clone());
+        self.cancel_download.store(false, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        self.remote_rx = Some(rx);
+        let home = self.home.clone();
+        self.status = format!(
+            "Installing {app_id} v{target} from local file (SHA-256 re-verified before staging)"
+        );
+        std::thread::spawn(move || {
+            let result = std::fs::read(&path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))
+                .and_then(|bytes| {
+                    stage_artifact_bytes(&entry, &bytes, &home.join("stage"), "local-file")
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|_staged| {
+                    install_staged(&home.join("stage"), &home.join("install"), &entry)
+                        .map(|i| i.installed_path.display().to_string())
+                        .map_err(|e| e.to_string())
+                });
+            let _ = tx.send(RemoteMsg::Downloaded(app_id, DownloadKind::Install, result));
+        });
+        true
+    }
+
     fn open_channel_dialog(&mut self) {
         self.rollback_consent = None;
         self.channel_dialog = true;
@@ -2181,6 +7376,32 @@ impl App {
             || self.policy_demo
             || self.rollout_demo
             || self.security_demo
+            || self.wishlist_demo
+            || self.reviews_demo
+            || self.queue_demo
+            || self.storage_demo
+            || self.gift_demo
+            || self.sharing_demo
+            || self.bundles_demo
+            || self.price_demo
+            || self.media_demo
+            || self.compat_demo
+            || self.editorial_demo
+            || self.parental_demo
+            || self.preorder_demo
+            || self.addons_demo
+            || self.notes_diff_demo
+            || self.grants_demo
+            || self.responses_demo
+            || self.facets_demo
+            || self.bundle_depth_demo
+            || self.region_pricing_demo
+            || self.subscriptions_demo
+            || self.update_scheduling_demo
+            || self.download_history_demo
+            || self.ratings_histogram_demo
+            || self.developer_verification_demo
+            || self.family_approvals_demo
     }
 
     fn pending_journals(&self) -> Vec<&'static str> {
@@ -2304,7 +7525,7 @@ impl App {
     fn set_batch_field(&mut self, id: &str, value: String) {
         let value: String = value
             .chars()
-            .filter(|c| !c.is_control())
+            .filter(|c| !c.is_control() && !is_format_char(*c))
             .take(1024)
             .collect();
         match id {
@@ -3276,7 +8497,12 @@ impl App {
     fn preview_import_gui(&mut self) {
         let path = self.bundle_path();
         let result = std::fs::read_to_string(&path)
-            .map_err(|e| format!("reading {}: {e} (place a bundle there, or Export state first)", path.display()))
+            .map_err(|e| {
+                format!(
+                    "reading {}: {e} (place a bundle there, or Export state first)",
+                    path.display()
+                )
+            })
             .and_then(|text| parse_bundle(&text));
         match result {
             Ok(bundle) => {
@@ -4088,11 +9314,41 @@ struct Layout {
     back: Option<Rect>,
     detail_action: Option<Rect>,
     detail_uninstall: Option<Rect>,
+    detail_artifact: Option<Rect>,
+    detail_wishlist: Option<Rect>,
+    detail_reviews: Option<Rect>,
+    detail_queue: Option<Rect>,
+    detail_storage: Option<Rect>,
+    detail_gift: Option<Rect>,
+    detail_sharing: Option<Rect>,
+    detail_bundles: Option<Rect>,
+    detail_price: Option<Rect>,
+    detail_media: Option<Rect>,
+    detail_compat: Option<Rect>,
+    detail_editorial: Option<Rect>,
+    detail_parental: Option<Rect>,
+    detail_preorder: Option<Rect>,
+    detail_addons: Option<Rect>,
+    detail_notes_diff: Option<Rect>,
+    detail_grants: Option<Rect>,
+    detail_responses: Option<Rect>,
+    detail_facets: Option<Rect>,
+    detail_bundle_depth: Option<Rect>,
+    detail_region_pricing: Option<Rect>,
+    detail_subscriptions: Option<Rect>,
+    detail_family_approvals: Option<Rect>,
+    detail_update_scheduling: Option<Rect>,
+    detail_download_history: Option<Rect>,
+    detail_developer_verification: Option<Rect>,
+    detail_ratings_histogram: Option<Rect>,
     check_updates: Option<Rect>,
+    updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
+    host_btn: Option<Rect>,
+    audit_btn: Option<Rect>,
+    batch_btn: Option<Rect>,
     verify_btn: Option<Rect>,
     reclaim_btn: Option<Rect>,
-    batch_btn: Option<Rect>,
     portability_btns: Vec<(&'static str, Rect)>,
 }
 
@@ -4117,7 +9373,12 @@ fn portability_panel_h(app: &App) -> f32 {
 }
 
 fn portability_panel_rect(app: &App, cx: f32, cw: f32) -> Rect {
-    Rect::new(cx, top_h() + 58.0 + audit_panel_h(app), cw, portability_panel_h(app) - 14.0)
+    Rect::new(
+        cx,
+        top_h() + 58.0 + audit_panel_h(app),
+        cw,
+        portability_panel_h(app) - 14.0,
+    )
 }
 
 fn layout(app: &App, w: f32, h: f32) -> Layout {
@@ -4147,11 +9408,41 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut back = None;
     let mut detail_action = None;
     let mut detail_uninstall = None;
+    let mut detail_artifact = None;
+    let mut detail_wishlist = None;
+    let mut detail_reviews = None;
+    let mut detail_queue = None;
+    let mut detail_storage = None;
+    let mut detail_gift = None;
+    let mut detail_sharing = None;
+    let mut detail_bundles = None;
+    let mut detail_price = None;
+    let mut detail_media = None;
+    let mut detail_compat = None;
+    let mut detail_editorial = None;
+    let mut detail_parental = None;
+    let mut detail_preorder = None;
+    let mut detail_addons = None;
+    let mut detail_notes_diff = None;
+    let mut detail_grants = None;
+    let mut detail_responses = None;
+    let mut detail_facets = None;
+    let mut detail_bundle_depth = None;
+    let mut detail_region_pricing = None;
+    let mut detail_subscriptions = None;
+    let mut detail_family_approvals = None;
+    let mut detail_update_scheduling = None;
+    let mut detail_download_history = None;
+    let mut detail_developer_verification = None;
+    let mut detail_ratings_histogram = None;
     let mut check_updates = None;
+    let mut updates_btn = None;
     let mut channel_btn = None;
+    let mut host_btn = None;
+    let mut audit_btn = None;
+    let mut batch_btn = None;
     let mut verify_btn = None;
     let mut reclaim_btn = None;
-    let mut batch_btn = None;
     let mut portability_btns: Vec<(&'static str, Rect)> = Vec::new();
     let mut scroll_up = None;
     let mut scroll_down = None;
@@ -4162,6 +9453,45 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         back = Some(Rect::new(cx, top_h() + 14.0, 86.0, 32.0));
         detail_action = Some(Rect::new(cx + 128.0, top_h() + 158.0, 168.0, 38.0));
         detail_uninstall = Some(Rect::new(cx + 308.0, top_h() + 158.0, 128.0, 38.0));
+        detail_artifact = Some(Rect::new(cx + 448.0, top_h() + 158.0, 176.0, 38.0));
+        detail_wishlist = Some(Rect::new(cx + 640.0, top_h() + 158.0, 150.0, 38.0));
+        detail_reviews = Some(Rect::new(cx + 128.0, top_h() + 204.0, 150.0, 38.0));
+        detail_queue = Some(Rect::new(cx + 290.0, top_h() + 204.0, 190.0, 38.0));
+        detail_storage = Some(Rect::new(cx + 492.0, top_h() + 204.0, 150.0, 38.0));
+        detail_gift = Some(Rect::new(cx + 654.0, top_h() + 204.0, 150.0, 38.0));
+        detail_sharing = Some(Rect::new(cx + 128.0, top_h() + 250.0, 150.0, 38.0));
+        detail_bundles = Some(Rect::new(cx + 290.0, top_h() + 250.0, 150.0, 38.0));
+        detail_price = Some(Rect::new(cx + 452.0, top_h() + 250.0, 170.0, 38.0));
+        detail_media = Some(Rect::new(cx + 634.0, top_h() + 250.0, 170.0, 38.0));
+        detail_compat = Some(Rect::new(cx + 128.0, top_h() + 296.0, 220.0, 38.0));
+        detail_editorial = Some(Rect::new(cx + 360.0, top_h() + 296.0, 220.0, 38.0));
+        detail_parental = Some(Rect::new(cx + 592.0, top_h() + 296.0, 212.0, 38.0));
+        // Four across at 160px inside the 804px content
+        // column: a fifth row would overlap the About /
+        // What's-new text below the header.
+        detail_preorder = Some(Rect::new(cx + 128.0, top_h() + 342.0, 160.0, 38.0));
+        detail_addons = Some(Rect::new(cx + 296.0, top_h() + 342.0, 160.0, 38.0));
+        detail_notes_diff = Some(Rect::new(cx + 464.0, top_h() + 342.0, 160.0, 38.0));
+        detail_grants = Some(Rect::new(cx + 632.0, top_h() + 342.0, 160.0, 38.0));
+        // Leap-42 sixth row; the About body shifts down
+        // by the same 46px in draw_detail.
+        detail_responses = Some(Rect::new(cx + 128.0, top_h() + 388.0, 160.0, 38.0));
+        detail_facets = Some(Rect::new(cx + 296.0, top_h() + 388.0, 160.0, 38.0));
+        // Leap-43 fills the two free sixth-row slots.
+        detail_bundle_depth = Some(Rect::new(cx + 464.0, top_h() + 388.0, 160.0, 38.0));
+        detail_region_pricing = Some(Rect::new(cx + 632.0, top_h() + 388.0, 160.0, 38.0));
+        // Leap-44 seventh row; the About body shifts down
+        // by the same 46px in draw_detail.
+        detail_subscriptions = Some(Rect::new(cx + 128.0, top_h() + 434.0, 160.0, 38.0));
+        // Leap-45 fills the free seventh-row slots.
+        detail_family_approvals = Some(Rect::new(cx + 464.0, top_h() + 434.0, 160.0, 38.0));
+        // Leap-45 fills the free seventh-row slots.
+        detail_update_scheduling = Some(Rect::new(cx + 296.0, top_h() + 434.0, 160.0, 38.0));
+        // Leap-46 fills the free seventh-row slot and adds
+        // an eighth row; the About body shifts down 46px.
+        detail_download_history = Some(Rect::new(cx + 632.0, top_h() + 434.0, 160.0, 38.0));
+        detail_developer_verification = Some(Rect::new(cx + 128.0, top_h() + 480.0, 160.0, 38.0));
+        detail_ratings_histogram = Some(Rect::new(cx + 296.0, top_h() + 480.0, 160.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -4192,24 +9522,37 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     } else {
         // Updates / Library: full-width rows.
         if app.view == View::Updates {
-            check_updates = Some(Rect::new(cx + cw - 176.0, top_h() + 12.0, 176.0, 34.0));
-            channel_btn = Some(Rect::new(cx + cw - 364.0, top_h() + 12.0, 176.0, 34.0));
+            check_updates = Some(Rect::new(cx + cw - 150.0, top_h() + 12.0, 150.0, 34.0));
+            channel_btn = Some(Rect::new(cx + cw - 332.0, top_h() + 12.0, 170.0, 34.0));
+            host_btn = Some(Rect::new(cx + cw - 474.0, top_h() + 12.0, 130.0, 34.0));
+            updates_btn = Some(Rect::new(cx + cw - 606.0, top_h() + 12.0, 120.0, 34.0));
+            batch_btn = Some(Rect::new(cx + cw - 738.0, top_h() + 12.0, 120.0, 34.0));
         }
         if app.view == View::Library {
+            audit_btn = Some(Rect::new(cx + cw - 522.0, top_h() + 12.0, 150.0, 34.0));
+            batch_btn = Some(Rect::new(cx + cw - 684.0, top_h() + 12.0, 150.0, 34.0));
             verify_btn = Some(Rect::new(cx + cw - 364.0, top_h() + 12.0, 176.0, 34.0));
             reclaim_btn = Some(Rect::new(cx + cw - 176.0, top_h() + 12.0, 176.0, 34.0));
             let panel = portability_panel_rect(app, cx, cw);
-            for (i, id) in ["portability-export", "portability-import", "portability-apply"]
-                .into_iter()
-                .enumerate()
+            for (i, id) in [
+                "portability-export",
+                "portability-import",
+                "portability-apply",
+            ]
+            .into_iter()
+            .enumerate()
             {
                 portability_btns.push((
                     id,
-                    Rect::new(panel.origin.x + 16.0 + i as f32 * 164.0, panel.origin.y + 46.0, 152.0, 32.0),
+                    Rect::new(
+                        panel.origin.x + 16.0 + i as f32 * 164.0,
+                        panel.origin.y + 46.0,
+                        152.0,
+                        32.0,
+                    ),
                 ));
             }
         }
-        batch_btn = Some(Rect::new(cx + cw - 552.0, top_h() + 12.0, 176.0, 34.0));
         let top = top_h() + 14.0 + 44.0 + audit_panel_h(app) + portability_panel_h(app);
         let visible = app.visible();
         let total = visible.len();
@@ -4241,11 +9584,41 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         back,
         detail_action,
         detail_uninstall,
+        detail_artifact,
+        detail_wishlist,
+        detail_reviews,
+        detail_queue,
+        detail_storage,
+        detail_gift,
+        detail_sharing,
+        detail_bundles,
+        detail_price,
+        detail_media,
+        detail_compat,
+        detail_editorial,
+        detail_parental,
+        detail_preorder,
+        detail_addons,
+        detail_notes_diff,
+        detail_grants,
+        detail_responses,
+        detail_facets,
+        detail_bundle_depth,
+        detail_region_pricing,
+        detail_subscriptions,
+        detail_family_approvals,
+        detail_update_scheduling,
+        detail_download_history,
+        detail_developer_verification,
+        detail_ratings_histogram,
         check_updates,
+        updates_btn,
         channel_btn,
+        host_btn,
+        audit_btn,
+        batch_btn,
         verify_btn,
         reclaim_btn,
-        batch_btn,
         portability_btns,
     }
 }
@@ -4504,8 +9877,98 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.channel_dialog {
         draw_channel_dialog(app, text, &mut p, w, h);
     }
+    if app.host_dialog {
+        draw_host_dialog(app, text, &mut p, w, h);
+    }
+    if app.updates_dialog {
+        draw_updates_dialog(app, text, &mut p, w, h);
+    }
+    if app.library_dialog {
+        draw_library_dialog(app, text, &mut p, w, h);
+    }
+    if app.artifact_dialog {
+        draw_artifact_dialog(app, text, &mut p, w, h);
+    }
     if app.batch_dialog {
         draw_batch_dialog(app, text, &mut p, w, h);
+    }
+    if app.wishlist_dialog {
+        draw_wishlist_dialog(app, text, &mut p, w, h);
+    }
+    if app.reviews_dialog {
+        draw_reviews_dialog(app, text, &mut p, w, h);
+    }
+    if app.queue_dialog {
+        draw_queue_dialog(app, text, &mut p, w, h);
+    }
+    if app.storage_dialog {
+        draw_storage_dialog(app, text, &mut p, w, h);
+    }
+    if app.gift_dialog {
+        draw_gift_dialog(app, text, &mut p, w, h);
+    }
+    if app.sharing_dialog {
+        draw_sharing_dialog(app, text, &mut p, w, h);
+    }
+    if app.bundles_dialog {
+        draw_bundles_dialog(app, text, &mut p, w, h);
+    }
+    if app.price_dialog {
+        draw_price_dialog(app, text, &mut p, w, h);
+    }
+    if app.media_dialog {
+        draw_media_dialog(app, text, &mut p, w, h);
+    }
+    if app.compat_dialog {
+        draw_compat_dialog(app, text, &mut p, w, h);
+    }
+    if app.editorial_dialog {
+        draw_editorial_dialog(app, text, &mut p, w, h);
+    }
+    if app.parental_dialog {
+        draw_parental_dialog(app, text, &mut p, w, h);
+    }
+    if app.preorder_dialog {
+        draw_preorder_dialog(app, text, &mut p, w, h);
+    }
+    if app.addons_dialog {
+        draw_addons_dialog(app, text, &mut p, w, h);
+    }
+    if app.notes_diff_dialog {
+        draw_notes_diff_dialog(app, text, &mut p, w, h);
+    }
+    if app.grants_dialog {
+        draw_grants_dialog(app, text, &mut p, w, h);
+    }
+    if app.responses_dialog {
+        draw_responses_dialog(app, text, &mut p, w, h);
+    }
+    if app.facets_dialog {
+        draw_facets_dialog(app, text, &mut p, w, h);
+    }
+    if app.bundle_depth_dialog {
+        draw_bundle_depth_dialog(app, text, &mut p, w, h);
+    }
+    if app.region_pricing_dialog {
+        draw_region_pricing_dialog(app, text, &mut p, w, h);
+    }
+    if app.subscriptions_dialog {
+        draw_subscriptions_dialog(app, text, &mut p, w, h);
+    }
+    if app.family_approvals_dialog {
+        draw_family_approvals_dialog(app, text, &mut p, w, h);
+    }
+    if app.update_scheduling_dialog {
+        draw_update_scheduling_dialog(app, text, &mut p, w, h);
+    }
+    if app.download_history_dialog {
+        draw_download_history_dialog(app, text, &mut p, w, h);
+    }
+    if app.ratings_histogram_dialog {
+        draw_ratings_histogram_dialog(app, text, &mut p, w, h);
+    }
+    if app.developer_verification_dialog {
+        draw_developer_verification_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -4514,6 +9977,1026 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if let (Some(node), _issues) = app.a11y.publish("Crabby Store", Rect::new(0.0, 0.0, w, h)) {
         app.a11y_shared.set(node);
     }
+}
+
+fn artifact_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
+    let candidates = app.artifact_candidates().0.len().max(1);
+    let dw = (w - 160.0).min(740.0);
+    let dh = (360.0 + candidates as f32 * 32.0).min(h - 40.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+fn artifact_field_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.bottom() - 172.0, d.width() - 48.0, 38.0)
+}
+fn artifact_picker_rects(d: Rect, count: usize) -> Vec<Rect> {
+    let field = artifact_field_rect(d);
+    let count = count.min(5);
+    let start = field.y() - 36.0 - count as f32 * 32.0;
+    (0..count)
+        .map(|i| {
+            Rect::new(
+                d.x() + 24.0,
+                start + i as f32 * 32.0,
+                d.width() - 48.0,
+                28.0,
+            )
+        })
+        .collect()
+}
+fn artifact_button_rects(d: Rect) -> [Rect; 3] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 150.0, 36.0),
+        Rect::new(d.x() + 186.0, y, 170.0, 36.0),
+        Rect::new(d.right() - 134.0, y, 110.0, 36.0),
+    ]
+}
+
+fn draw_artifact_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let theme = &app.theme;
+    let pal = app.a11y.palette(theme.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = artifact_dialog_rect(app, w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Opaque dialog surface in every theme (Glass included).
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        app.t("artifact_title"),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        theme.text,
+    );
+    text.draw_right(
+        p,
+        app.t("esc_close"),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        theme.text_muted,
+    );
+    let mut ly = d.y() + 74.0;
+    for line in text.wrap(&app.artifact_manifest_line(), 13.0, d.width() - 48.0, 2) {
+        text.draw(p, &line, d.x() + 24.0, ly, 13.0, theme.text);
+        ly += 20.0;
+    }
+    for line in text.wrap(app.t("artifact_note"), 12.0, d.width() - 48.0, 3) {
+        text.draw(p, &line, d.x() + 24.0, ly, 12.0, theme.text_muted);
+        ly += 19.0;
+    }
+    // Picker rows above the path field.
+    let (candidates, _total) = app.artifact_candidates();
+    let rects = artifact_picker_rects(d, candidates.len());
+    if candidates.is_empty() {
+        text.draw(
+            p,
+            app.t("artifact_pick_none"),
+            d.x() + 24.0,
+            artifact_field_rect(d).y() - 44.0,
+            12.5,
+            theme.text_muted,
+        );
+    }
+    for (i, rect) in rects.iter().enumerate() {
+        let path = &candidates[i];
+        let selected = path == app.artifact_path.trim();
+        p.rounded_rect(
+            *rect,
+            7.0,
+            if selected {
+                theme.accent.with_alpha(36)
+            } else {
+                pal.paper
+            },
+        );
+        p.border(
+            *rect,
+            7.0,
+            if selected { 1.6 } else { 1.0 },
+            if selected { theme.accent } else { theme.border },
+        );
+        let shown = text.wrap(path, 12.5, rect.width() - 24.0, 1);
+        if let Some(line) = shown.first() {
+            text.draw(
+                p,
+                line,
+                rect.x() + 12.0,
+                rect.center().y + 4.0,
+                12.5,
+                theme.text,
+            );
+        }
+    }
+    let field = artifact_field_rect(d);
+    text.draw(
+        p,
+        app.t("artifact_path_label"),
+        field.x(),
+        field.y() - 10.0,
+        12.0,
+        theme.text_muted,
+    );
+    let focused = app.a11y.focused_id() == Some("artifact-path");
+    p.rounded_rect(field, 8.0, pal.paper);
+    p.border(
+        field,
+        8.0,
+        if focused { 2.0 } else { 1.0 },
+        if focused { theme.accent } else { theme.border },
+    );
+    let shown = text.wrap(&app.artifact_path, 13.0, field.width() - 24.0, 1);
+    if let Some(line) = shown.first() {
+        text.draw(
+            p,
+            line,
+            field.x() + 12.0,
+            field.center().y + 5.0,
+            13.0,
+            theme.text,
+        );
+    }
+    if !app.artifact_note.is_empty() {
+        let mut ny = d.bottom() - 104.0;
+        for line in text.wrap(&app.artifact_note, 12.5, d.width() - 48.0, 2) {
+            text.draw(p, &line, d.x() + 24.0, ny, 12.5, theme.text);
+            ny += 19.0;
+        }
+    }
+    let rects = artifact_button_rects(d);
+    draw_button(p, text, app, rects[0], app.t("artifact_verify"), false);
+    draw_button(
+        p,
+        text,
+        app,
+        rects[1],
+        app.t("artifact_confirm"),
+        app.artifact_pending.is_some(),
+    );
+    draw_button(p, text, app, rects[2], app.t("host_close"), false);
+}
+
+fn updates_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
+    let wrapped: usize = app
+        .updates_lines()
+        .iter()
+        .take(14)
+        .map(|l| l.chars().count().div_ceil(92).clamp(1, 2))
+        .sum();
+    let dw = (w - 160.0).min(760.0);
+    let dh = (190.0 + wrapped as f32 * 25.0).min(h - 60.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+fn updates_close_rect(d: Rect) -> Rect {
+    Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0)
+}
+fn draw_updates_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let theme = &app.theme;
+    let pal = app.a11y.palette(theme.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = updates_dialog_rect(app, w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Opaque dialog surface in every theme (Glass included).
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        app.t("updates_plan_title"),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        theme.text,
+    );
+    text.draw_right(
+        p,
+        app.t("esc_close"),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        theme.text_muted,
+    );
+    let mut ly = d.y() + 78.0;
+    for line in app.updates_lines().iter().take(14) {
+        if ly > d.bottom() - 76.0 {
+            break;
+        }
+        for wrapped in text.wrap(line, 12.5, d.width() - 48.0, 2) {
+            if ly > d.bottom() - 76.0 {
+                break;
+            }
+            text.draw(p, &wrapped, d.x() + 24.0, ly, 12.5, theme.text);
+            ly += 21.0;
+        }
+        ly += 4.0;
+    }
+    draw_button(
+        p,
+        text,
+        app,
+        updates_close_rect(d),
+        app.t("host_close"),
+        false,
+    );
+}
+
+fn library_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
+    let wrapped: usize = app
+        .library_lines()
+        .iter()
+        .take(16)
+        .map(|l| l.chars().count().div_ceil(92).clamp(1, 3))
+        .sum();
+    let dw = (w - 160.0).min(760.0);
+    let dh = (190.0 + wrapped as f32 * 25.0).min(h - 60.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+fn library_button_rects(d: Rect) -> (Rect, Rect) {
+    (
+        Rect::new(d.right() - 314.0, d.bottom() - 56.0, 170.0, 36.0),
+        Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
+    )
+}
+fn draw_library_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let theme = &app.theme;
+    let pal = app.a11y.palette(theme.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = library_dialog_rect(app, w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Opaque dialog surface in every theme (Glass included).
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        app.t("library_detail_title"),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        theme.text,
+    );
+    text.draw_right(
+        p,
+        app.t("esc_close"),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        theme.text_muted,
+    );
+    let mut ly = d.y() + 78.0;
+    for line in app.library_lines().iter().take(16) {
+        if ly > d.bottom() - 76.0 {
+            break;
+        }
+        for wrapped in text.wrap(line, 12.5, d.width() - 48.0, 3) {
+            if ly > d.bottom() - 76.0 {
+                break;
+            }
+            text.draw(p, &wrapped, d.x() + 24.0, ly, 12.5, theme.text);
+            ly += 21.0;
+        }
+        ly += 4.0;
+    }
+    let (reclaim, close) = library_button_rects(d);
+    let reclaim_label = if app.reclaim_armed {
+        app.t("confirm_reclaim").to_string()
+    } else {
+        match &app.library_audit {
+            Some(a) if a.reclaimable_bytes > 0 => {
+                format!("Reclaim {}", format_bytes(a.reclaimable_bytes))
+            }
+            _ => app.t("reclaim_space").to_string(),
+        }
+    };
+    draw_button(p, text, app, reclaim, &reclaim_label, app.reclaim_armed);
+    draw_button(p, text, app, close, app.t("host_close"), false);
+}
+
+fn lines_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(760.0);
+    let dh = 470.0f32.min(h - 60.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+fn lines_button_rects(d: Rect) -> [Rect; 3] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 210.0, 36.0),
+        Rect::new(d.x() + 246.0, y, 200.0, 36.0),
+        Rect::new(d.right() - 134.0, y, 110.0, 36.0),
+    ]
+}
+fn picker_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(760.0);
+    let dh = 580.0f32.min(h - 60.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+fn picker_row_rect(d: Rect, i: usize) -> Rect {
+    Rect::new(
+        d.x() + 24.0,
+        d.y() + 150.0 + i as f32 * 34.0,
+        d.width() - 48.0,
+        30.0,
+    )
+}
+fn picker_button_rects(d: Rect) -> [Rect; 4] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 190.0, 36.0),
+        Rect::new(d.x() + 226.0, y, 140.0, 36.0),
+        Rect::new(d.x() + 378.0, y, 160.0, 36.0),
+        Rect::new(d.right() - 134.0, y, 110.0, 36.0),
+    ]
+}
+
+fn draw_lines_dialog(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    title_key: &'static str,
+    note_key: &'static str,
+    lines: &[String],
+    buttons: [(&str, bool); 3],
+) {
+    let theme = &app.theme;
+    let pal = app.a11y.palette(theme.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = lines_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Opaque dialog surface in every theme (Glass included).
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        app.t(title_key),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        theme.text,
+    );
+    text.draw_right(
+        p,
+        app.t("esc_close"),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        theme.text_muted,
+    );
+    let mut ly = d.y() + 72.0;
+    for wrapped in text.wrap(app.t(note_key), 12.5, d.width() - 48.0, 3) {
+        text.draw(p, &wrapped, d.x() + 24.0, ly, 12.5, theme.text_muted);
+        ly += 19.0;
+    }
+    ly += 10.0;
+    for line in lines.iter().skip(1) {
+        if ly > d.bottom() - 76.0 {
+            break;
+        }
+        for wrapped in text.wrap(line, 12.5, d.width() - 48.0, 2) {
+            if ly > d.bottom() - 76.0 {
+                break;
+            }
+            text.draw(p, &wrapped, d.x() + 24.0, ly, 12.5, theme.text);
+            ly += 19.0;
+        }
+    }
+    let rects = lines_button_rects(d);
+    draw_button(p, text, app, rects[0], buttons[0].0, buttons[0].1);
+    draw_button(p, text, app, rects[1], buttons[1].0, buttons[1].1);
+    draw_button(p, text, app, rects[2], buttons[2].0, buttons[2].1);
+}
+
+fn draw_reviews_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "reviews_title",
+        "reviews_note",
+        &app.reviews_lines(),
+        [
+            (app.t("reviews_submit"), false),
+            (app.t("reviews_approve"), false),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_queue_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "queue_title",
+        "queue_note",
+        &app.queue_lines(),
+        [
+            (app.t("queue_enqueue"), false),
+            (app.t("queue_pause_resume"), false),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_storage_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "storage_title",
+        "storage_note",
+        &app.storage_lines(),
+        [
+            (app.t("storage_record"), false),
+            (app.t("storage_plan"), app.storage_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_gift_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "gift_title",
+        "gift_note",
+        &app.gift_lines(),
+        [
+            (app.t("gift_validate"), false),
+            (app.t("gift_plan"), app.gift_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_sharing_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "sharing_title",
+        "sharing_note",
+        &app.sharing_lines(),
+        [
+            (app.t("sharing_record"), false),
+            (app.t("sharing_plan"), app.sharing_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_bundles_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "bundles_title",
+        "bundles_note",
+        &app.bundles_lines(),
+        [
+            (app.t("bundles_quote"), false),
+            (app.t("bundles_plan"), app.bundles_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_price_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "price_title",
+        "price_note",
+        &app.price_lines(),
+        [
+            (app.t("price_record"), false),
+            (app.t("price_plan"), app.price_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_media_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "detail_title",
+        "detail_note",
+        &app.media_lines(),
+        [
+            (app.t("detail_record"), false),
+            (app.t("detail_plan"), app.media_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_compat_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "compat_title",
+        "compat_note",
+        &app.compat_lines(),
+        [
+            (app.t("compat_record"), false),
+            (app.t("compat_plan"), app.compat_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_editorial_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "editorial_title",
+        "editorial_note",
+        &app.editorial_lines(),
+        [
+            (app.t("editorial_record"), false),
+            (app.t("editorial_plan"), app.editorial_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_parental_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "parental_title",
+        "parental_note",
+        &app.parental_lines(),
+        [
+            (app.t("parental_record"), false),
+            (app.t("parental_plan"), app.parental_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_preorder_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "preorder_title",
+        "preorder_note",
+        &app.preorder_lines(),
+        [
+            (app.t("preorder_record"), false),
+            (app.t("preorder_plan"), app.preorder_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_addons_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "addons_title",
+        "addons_note",
+        &app.addons_lines(),
+        [
+            (app.t("addons_record"), false),
+            (app.t("addons_plan"), app.addons_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_notes_diff_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "notes_diff_title",
+        "notes_diff_note",
+        &app.notes_diff_lines(),
+        [
+            (app.t("notes_diff_record"), false),
+            (app.t("notes_diff_plan"), app.notes_diff_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_grants_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "grants_title",
+        "grants_note",
+        &app.grants_lines(),
+        [
+            (app.t("grants_record"), false),
+            (app.t("grants_plan"), app.grants_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_responses_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "responses_title",
+        "responses_note",
+        &app.responses_lines(),
+        [
+            (app.t("responses_record"), false),
+            (app.t("responses_plan"), app.responses_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_facets_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "facets_title",
+        "facets_note",
+        &app.facets_lines(),
+        [
+            (app.t("facets_record"), false),
+            (app.t("facets_plan"), app.facets_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_bundle_depth_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "bundle_depth_title",
+        "bundle_depth_note",
+        &app.bundle_depth_lines(),
+        [
+            (app.t("bundle_depth_record"), false),
+            (app.t("bundle_depth_plan"), app.bundle_depth_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_region_pricing_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "region_title",
+        "region_note",
+        &app.region_pricing_lines(),
+        [
+            (app.t("region_record"), false),
+            (app.t("region_plan"), app.region_pricing_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_subscriptions_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "subs_title",
+        "subs_note",
+        &app.subscriptions_lines(),
+        [
+            (app.t("subs_record"), false),
+            (app.t("subs_plan"), app.subscriptions_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_update_scheduling_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "upd_sched_title",
+        "upd_sched_note",
+        &app.update_scheduling_lines(),
+        [
+            (app.t("upd_sched_record"), false),
+            (app.t("upd_sched_plan"), app.update_scheduling_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_download_history_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "dl_hist_title",
+        "dl_hist_note",
+        &app.download_history_lines(),
+        [
+            (app.t("dl_hist_record"), false),
+            (app.t("dl_hist_plan"), app.download_history_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_ratings_histogram_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "ratings_hist_title",
+        "ratings_hist_note",
+        &app.ratings_histogram_lines(),
+        [
+            (app.t("ratings_hist_record"), false),
+            (app.t("ratings_hist_plan"), app.ratings_histogram_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+fn draw_developer_verification_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "dev_verif_title",
+        "dev_verif_note",
+        &app.developer_verification_lines(),
+        [
+            (app.t("dev_verif_record"), false),
+            (
+                app.t("dev_verif_plan"),
+                app.developer_verification_plan_armed,
+            ),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_family_approvals_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "fam_title",
+        "fam_note",
+        &app.family_approvals_lines(),
+        [
+            (app.t("fam_record"), false),
+            (app.t("fam_plan"), app.family_approvals_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_wishlist_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let theme = &app.theme;
+    let pal = app.a11y.palette(theme.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = picker_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Opaque dialog surface in every theme (Glass included).
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        app.t("wishlist_title"),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        theme.text,
+    );
+    text.draw_right(
+        p,
+        app.t("esc_close"),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        theme.text_muted,
+    );
+    let mut ly = d.y() + 72.0;
+    for wrapped in text.wrap(app.t("wishlist_note"), 12.5, d.width() - 48.0, 3) {
+        text.draw(p, &wrapped, d.x() + 24.0, ly, 12.5, theme.text_muted);
+        ly += 19.0;
+    }
+    let candidates = app.wishlist_candidates();
+    for (i, (id, label)) in candidates.iter().take(8).enumerate() {
+        let rect = picker_row_rect(d, i);
+        let wished = app.wishlist.contains(id);
+        draw_button(
+            p,
+            text,
+            app,
+            rect,
+            &format!("{} {label}", if wished { "[x]" } else { "[ ]" }),
+            wished,
+        );
+    }
+    if candidates.len() > 8 {
+        text.draw(
+            p,
+            &format!("... and {} more (first 8 shown)", candidates.len() - 8),
+            d.x() + 24.0,
+            d.y() + 150.0 + 8.0 * 34.0 + 16.0,
+            12.0,
+            theme.text_muted,
+        );
+    }
+    let mut ly = d.y() + 466.0;
+    for line in app.wishlist_lines().iter().skip(1).take(4) {
+        if ly > d.bottom() - 70.0 {
+            break;
+        }
+        for wrapped in text.wrap(line, 12.0, d.width() - 48.0, 2) {
+            if ly > d.bottom() - 70.0 {
+                break;
+            }
+            text.draw(p, &wrapped, d.x() + 24.0, ly, 12.0, theme.text);
+            ly += 17.0;
+        }
+    }
+    let rects = picker_button_rects(d);
+    draw_button(
+        p,
+        text,
+        app,
+        rects[0],
+        &app.t("wishlist_collection")
+            .replace("{name}", &app.wishlist_collection),
+        false,
+    );
+    draw_button(p, text, app, rects[3], app.t("host_close"), false);
+}
+
+fn host_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
+    // Wrapped probe/policy lines take two rows each; budget
+    // for that so the policy note is never cut off.
+    let wrapped: usize = app
+        .host_lines()
+        .iter()
+        .take(14)
+        .map(|l| l.chars().count().div_ceil(92).clamp(1, 2))
+        .sum();
+    let dw = (w - 160.0).min(720.0);
+    let dh = (190.0 + wrapped as f32 * 25.0).min(h - 60.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+
+fn host_button_rects(d: Rect) -> (Rect, Rect) {
+    (
+        Rect::new(d.right() - 274.0, d.bottom() - 56.0, 130.0, 36.0),
+        Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
+    )
+}
+
+fn draw_host_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let theme = &app.theme;
+    let pal = app.a11y.palette(theme.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = host_dialog_rect(app, w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Opaque dialog surface in every theme (Glass included).
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        app.t("host_title"),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        theme.text,
+    );
+    text.draw_right(
+        p,
+        app.t("esc_close"),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        theme.text_muted,
+    );
+    let mut ly = d.y() + 78.0;
+    for line in app.host_lines().iter().take(14) {
+        if ly > d.bottom() - 76.0 {
+            break;
+        }
+        // Wrap long probe lines instead of truncating facts.
+        for wrapped in text.wrap(line, 12.5, d.width() - 48.0, 2) {
+            if ly > d.bottom() - 76.0 {
+                break;
+            }
+            text.draw(p, &wrapped, d.x() + 24.0, ly, 12.5, theme.text);
+            ly += 21.0;
+        }
+        ly += 4.0;
+    }
+    let (refresh, close) = host_button_rects(d);
+    draw_button(p, text, app, refresh, app.t("host_refresh"), false);
+    draw_button(p, text, app, close, app.t("host_close"), false);
 }
 
 fn channel_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
@@ -5077,9 +11560,6 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
         _ => (app.t("nav_library"), app.t("nothing_installed")),
     };
     text.draw(p, title, cx, top_h() + 40.0, 22.0, theme.text);
-    if let Some(btn) = lay.batch_btn {
-        draw_button(p, text, app, btn, app.t("batch"), false);
-    }
     if let Some(btn) = lay.check_updates {
         draw_button(
             p,
@@ -5100,9 +11580,21 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             text,
             app,
             btn,
-            &format!("{}: {}...", app.t("update_channel"), app.channel.name()),
+            &format!("{}: {}", app.t("update_channel"), app.channel.name()),
             false,
         );
+    }
+    if let Some(btn) = lay.updates_btn {
+        draw_button(p, text, app, btn, app.t("updates_plan_open"), false);
+    }
+    if let Some(btn) = lay.host_btn {
+        draw_button(p, text, app, btn, app.t("host_title"), false);
+    }
+    if let Some(btn) = lay.audit_btn {
+        draw_button(p, text, app, btn, app.t("library_detail_open"), false);
+    }
+    if let Some(btn) = lay.batch_btn {
+        draw_button(p, text, app, btn, app.t("batch_open"), false);
     }
     if let Some(btn) = lay.verify_btn {
         draw_button(p, text, app, btn, app.t("verify_library"), true);
@@ -5124,7 +11616,14 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
         let panel = portability_panel_rect(app, cx, cw);
         p.rounded_rect(panel, 12.0, theme.dialog_card());
         p.border(panel, 12.0, 1.0, theme.border);
-        text.draw(p, "STATE PORTABILITY", cx + 16.0, panel.origin.y + 20.0, 10.5, theme.text_faint);
+        text.draw(
+            p,
+            "STATE PORTABILITY",
+            cx + 16.0,
+            panel.origin.y + 20.0,
+            10.5,
+            theme.text_faint,
+        );
         let note = app.portability_note.clone().unwrap_or_else(|| {
             format!(
                 "Bundle file: {} (export writes it, import previews it; device id never exported)",
@@ -5132,7 +11631,14 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             )
         });
         for (i, line) in text.wrap(&note, 12.5, cw - 32.0, 1).iter().enumerate() {
-            text.draw(p, line, cx + 16.0, panel.origin.y + 38.0 + i as f32 * 16.0, 12.5, theme.text);
+            text.draw(
+                p,
+                line,
+                cx + 16.0,
+                panel.origin.y + 38.0 + i as f32 * 16.0,
+                12.5,
+                theme.text,
+            );
         }
         for (id, btn) in &lay.portability_btns {
             let (label, primary) = match *id {
@@ -5362,7 +11868,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         draw_button(p, text, app, back, &format!("< {}", app.t("back")), false);
     }
     // header card (opaque even in Glass)
-    let header = Rect::new(cx, top_h() + 58.0, cw, 150.0);
+    let header = Rect::new(cx, top_h() + 58.0, cw, 196.0);
     p.rounded_rect(header, 12.0, theme.dialog_card());
     p.border(header, 12.0, 1.0, theme.border);
     let tile = Rect::new(cx + 24.0, header.origin.y + 24.0, 80.0, 80.0);
@@ -5409,6 +11915,87 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
             draw_button(p, text, app, btn, app.t("uninstall"), false);
         }
     }
+    if let Some(btn) = lay.detail_artifact {
+        draw_button(p, text, app, btn, app.t("artifact_open"), false);
+    }
+    if let Some(btn) = lay.detail_wishlist {
+        draw_button(p, text, app, btn, app.t("wishlist_open"), false);
+    }
+    if let Some(btn) = lay.detail_reviews {
+        draw_button(p, text, app, btn, app.t("reviews_open"), false);
+    }
+    if let Some(btn) = lay.detail_queue {
+        draw_button(p, text, app, btn, app.t("queue_open"), false);
+    }
+    if let Some(btn) = lay.detail_storage {
+        draw_button(p, text, app, btn, app.t("storage_open"), false);
+    }
+    if let Some(btn) = lay.detail_gift {
+        draw_button(p, text, app, btn, app.t("gift_open"), false);
+    }
+    if let Some(btn) = lay.detail_sharing {
+        draw_button(p, text, app, btn, app.t("sharing_open"), false);
+    }
+    if let Some(btn) = lay.detail_bundles {
+        draw_button(p, text, app, btn, app.t("bundles_open"), false);
+    }
+    if let Some(btn) = lay.detail_price {
+        draw_button(p, text, app, btn, app.t("price_open"), false);
+    }
+    if let Some(btn) = lay.detail_media {
+        draw_button(p, text, app, btn, app.t("detail_open"), false);
+    }
+    if let Some(btn) = lay.detail_compat {
+        draw_button(p, text, app, btn, app.t("compat_open"), false);
+    }
+    if let Some(btn) = lay.detail_editorial {
+        draw_button(p, text, app, btn, app.t("editorial_open"), false);
+    }
+    if let Some(btn) = lay.detail_parental {
+        draw_button(p, text, app, btn, app.t("parental_open"), false);
+    }
+    if let Some(btn) = lay.detail_preorder {
+        draw_button(p, text, app, btn, app.t("preorder_open"), false);
+    }
+    if let Some(btn) = lay.detail_addons {
+        draw_button(p, text, app, btn, app.t("addons_open"), false);
+    }
+    if let Some(btn) = lay.detail_notes_diff {
+        draw_button(p, text, app, btn, app.t("notes_diff_open"), false);
+    }
+    if let Some(btn) = lay.detail_grants {
+        draw_button(p, text, app, btn, app.t("grants_open"), false);
+    }
+    if let Some(btn) = lay.detail_responses {
+        draw_button(p, text, app, btn, app.t("responses_open"), false);
+    }
+    if let Some(btn) = lay.detail_facets {
+        draw_button(p, text, app, btn, app.t("facets_open"), false);
+    }
+    if let Some(btn) = lay.detail_bundle_depth {
+        draw_button(p, text, app, btn, app.t("bundle_depth_open"), false);
+    }
+    if let Some(btn) = lay.detail_region_pricing {
+        draw_button(p, text, app, btn, app.t("region_open"), false);
+    }
+    if let Some(btn) = lay.detail_subscriptions {
+        draw_button(p, text, app, btn, app.t("subs_open"), false);
+    }
+    if let Some(btn) = lay.detail_family_approvals {
+        draw_button(p, text, app, btn, app.t("fam_open"), false);
+    }
+    if let Some(btn) = lay.detail_update_scheduling {
+        draw_button(p, text, app, btn, app.t("upd_sched_open"), false);
+    }
+    if let Some(btn) = lay.detail_download_history {
+        draw_button(p, text, app, btn, app.t("dl_hist_open"), false);
+    }
+    if let Some(btn) = lay.detail_ratings_histogram {
+        draw_button(p, text, app, btn, app.t("ratings_hist_open"), false);
+    }
+    if let Some(btn) = lay.detail_developer_verification {
+        draw_button(p, text, app, btn, app.t("dev_verif_open"), false);
+    }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
         draw_progress(
@@ -5427,8 +12014,10 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         );
     }
 
-    // body: about + facts + release notes
-    let mut y = header.origin.y + header.size.height + 30.0;
+    // body: about + facts + release notes. The five detail
+    // button rows run 126px past the header card, so the
+    // body starts below them instead of under the buttons.
+    let mut y = header.origin.y + header.size.height + 264.0;
     text.draw(p, app.t("about"), cx, y, 16.0, theme.text);
     y += 22.0;
     for line in text.wrap(&entry.description, 13.5, cw - 280.0, 4) {
@@ -5633,12 +12222,317 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|batch]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental|preorder|addons|notes-diff|grants|responses|facets|bundle-depth|region-pricing|subscriptions|update-scheduling|family-approvals|download-history|developer-verification|ratings-histogram]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
   crabby-store --import-state <file> [--policy replace|merge-newer|policy-only]
                [--apply] [--home <dir>]  (preview unless --apply)
+  crabby-store --wishlist [--home <dir>]
+               (Leap-32 local wishlist grouped by collection;
+               read-only, transmits nothing)
+  crabby-store --wishlist-toggle <app-id> [--collection <name>]
+               [--home <dir>]  (wish/unwish locally)
+  crabby-store --reviews [--app-id <id>] [--home <dir>]
+               (Leap-33 local ratings/reviews + moderation
+               states; read-only, nothing published)
+  crabby-store --review-submit <app-id> --author <name>
+               --stars <1-5> --title <text> --body <text>
+               [--home <dir>]  (lands pending, local only)
+  crabby-store --review-moderate <review-id>
+               --state pending|approved|flagged|rejected
+               [--home <dir>]
+  crabby-store --download-queue [--home <dir>]
+               (Leap-33 download-queue state; read-only)
+  crabby-store --download-queue-apply <action> [--home <dir>]
+               (enqueue:<app>:<version>:<bytes>, start[:<app>],
+               pause/resume/retry/cancel:<app>,
+               progress:<app>:<bytes>, fail:<app>:<reason>,
+               verify-ok/verify-bad:<app>; state only, bytes
+               move via the verified-manifest path)
+  crabby-store --storage [--app-id <id>] [--home <dir>]
+               (Leap-34 per-app storage usage by category
+               with safe/unsafe clear classification;
+               read-only, deletes nothing)
+  crabby-store --storage-record <app-id>
+               --sizes app=N,cache=N,logs=N,data=N,
+               documents=N,downloads=N [--home <dir>]
+               (record measured sizes locally)
+  crabby-store --storage-clear-plan [--app-id <id>]
+               [--confirm] [--home <dir>]
+               (two-step clear-cache plan naming exact
+               cache/log targets and bytes; plan only,
+               deletes nothing)
+  crabby-store --storage-measure <app-id> [--home <dir>]
+               (live-measure canonical per-app storage
+               roots, bounded, symlinks never followed;
+               records present categories)
+  crabby-store --storage-clear [--app-id <id>]
+               [--confirm] [--home <dir>]
+               (safe executor: without --confirm prints
+               the live-measured dry-run plan and deletes
+               nothing; with --confirm clears cache/logs
+               contents only, preflighted, symlinks and
+               escapes refuse; data/documents/downloads
+               and app binaries are never touched)
+  crabby-store --gift-validate <code>
+               (Leap-34 gift code format + checksum
+               check only; code never stored or logged,
+               nothing redeemed)
+  crabby-store --gift-plan <code> --denomination <label>
+               [--home <dir>]  (record a redeem plan,
+               masked code only, awaiting a backend)
+  crabby-store --gift-plans [--home <dir>]
+  crabby-store --sharing [--home <dir>]
+               (Leap-35 library/family sharing records:
+               owned/shared-out/shared-in/borrowed;
+               local only, no family backend)
+  crabby-store --sharing-record <app-id>
+               --owner <label> --state owned|shared-out|
+               shared-in|borrowed|revoked
+               [--members Ada,Bo] [--home <dir>]
+  crabby-store --sharing-plan <app-id> --member <label>
+               [--confirm] [--home <dir>]
+               (two-step share plan naming exact app
+               and member; --confirm records it locally,
+               nobody is invited or granted access)
+  crabby-store --bundles [--home <dir>]
+               (Leap-35 recorded app bundles + plans;
+               local only, no checkout or payment)
+  crabby-store --bundle-record <id|title|USD|cents|
+               app:cents,app:cents> [--home <dir>]
+  crabby-store --bundle-quote <bundle-id>
+               [--owned app,app] [--home <dir>]
+               (complete-my-bundle quote: owned credit,
+               exact missing apps, saving)
+  crabby-store --bundle-plan <bundle-id>
+               [--owned app,app] [--confirm]
+               [--home <dir>]  (two-step; --confirm
+               records the plan, buys nothing)
+  crabby-store --price-history [--home <dir>]
+               (Leap-36 recorded price observations +
+               sale alerts; local only, no price feed
+               or notification backend, buys nothing)
+  crabby-store --price-record <app-id> --currency USD
+               --price-cents <n> [--source <label>]
+               [--home <dir>]  (record an observation;
+               a triggered alert is named)
+  crabby-store --price-alert <app-id> --currency USD
+               --target-cents <n> [--confirm]
+               [--home <dir>]  (two-step sale-alert
+               plan; --confirm records it locally,
+               nobody is notified)
+  crabby-store --app-detail [--app-id <id>] [--home <dir>]
+               (Leap-37 recorded media gallery +
+               permission/privacy declarations; local
+               only, nothing verified/published/granted)
+  crabby-store --detail-media <app-id> --kind
+               screenshot|video|icon|banner --label <name>
+               --alt <text> --width <n> --height <n>
+               [--home <dir>]  (record a media item;
+               remote URLs refuse, nothing is fetched)
+  crabby-store --detail-permission <app-id> --name <name>
+               --purpose <text> [--required] [--home <dir>]
+  crabby-store --detail-privacy <app-id> --category <name>
+               --use collected|shared|not-collected
+               [--purpose <text>] [--home <dir>]
+  crabby-store --detail-plan <app-id> [--home <dir>]
+               (declaration completeness plan with gaps
+               named; plan only, records nothing)
+  crabby-store --compat [--app-id <id>] [--home <dir>]
+               (Leap-38 recorded install size + device
+               compatibility; recorded facts only, no
+               device probed, nothing downloaded)
+  crabby-store --compat-device <spec> [--home <dir>]
+               (record device: os|version|arch|ram_mb|
+               free_bytes|width|height|touch yes/no)
+  crabby-store --compat-require <spec> [--home <dir>]
+               (record requirements: app_id|os|
+               min_version|arch,arch|download|install|
+               min_ram_mb|min_w|min_h|touch yes/no)
+  crabby-store --compat-check <app-id> [--home <dir>]
+               (exact verdict with blockers named;
+               check only, downloads/installs nothing)
+  crabby-store --editorial [--home <dir>]
+               (Leap-39 recorded editorial collections;
+               local only, no store server publishes
+               them, nothing featured to anyone else)
+  crabby-store --editorial-record <spec> [--home <dir>]
+               (record id|title|curator|blurb|apps|
+               featured|state; duplicates and unready
+               published collections refuse)
+  crabby-store --editorial-add <collection-id>
+               --app-id <id> [--home <dir>]
+               (add an app to a draft collection)
+  crabby-store --editorial-transition <collection-id>
+               --state draft|published|archived
+               [--confirm] [--home <dir>]
+               (two-step state change; --confirm
+               records it locally, publishes nothing
+               to a server)
+  crabby-store --editorial-plan <collection-id>
+               [--home <dir>] (publish readiness plan)
+  crabby-store --parental [--home <dir>]
+               (Leap-39 recorded family profiles, age
+               ratings and approvals; local gate only,
+               no age verification or PIN stored)
+  crabby-store --parental-profile <spec> [--home <dir>]
+               (record name|max_age|allow_purchases|
+               require_approval|blocked,blocked)
+  crabby-store --parental-rating <spec> [--home <dir>]
+               (record app_id|min_age|categories|
+               descriptors|paid)
+  crabby-store --parental-check <profile>:<app-id>
+               [--home <dir>] (exact gate verdict with
+               every blocker named; installs/buys
+               nothing)
+  crabby-store --parental-request <profile>:<app-id>
+               [--home <dir>] (record a pending
+               approval request; nobody notified)
+  crabby-store --parental-approve <profile>:<app-id>
+               --decision approved|denied [--confirm]
+               [--home <dir>] (two-step decision;
+               --confirm records it, re-deciding
+               refuses)
+  crabby-store --preorder [--home <dir>]
+               (Leap-40 recorded pre-order offers and
+               local reservations; nothing charged,
+               reserved with a publisher or downloaded)
+  crabby-store --preorder-offer <spec> [--home <dir>]
+               (record app-id|title|YYYY-MM-DD|
+               price-cents|deposit-cents|currency|
+               announced|open|closed|released|
+               cancelled; deposit over price refuses)
+  crabby-store --preorder-reserve <app-id>
+               [--edition <name>] [--auto-download]
+               [--home <dir>] (reserve an open offer
+               locally; duplicate live reservations
+               refuse, nothing charged)
+  crabby-store --preorder-cancel <app-id> [--home <dir>]
+  crabby-store --preorder-plan <app-id>
+               --today YYYY-MM-DD [--home <dir>]
+               (release readiness + amount due; plan
+               only)
+  crabby-store --preorder-transition <app-id>
+               --state <state> [--confirm]
+               [--home <dir>] (two-step local state
+               change; illegal transitions refuse)
+  crabby-store --addons [--home <dir>]
+               (Leap-40 recorded add-on catalog and
+               ownership; nothing bought or installed)
+  crabby-store --addon-record <spec> [--home <dir>]
+               (record id|app-id|title|dlc|content-
+               pack|season-pass|theme|soundtrack|
+               price-cents|currency|requires-version|
+               listed|unlisted|retired)
+  crabby-store --addon-own <addon-id>
+               --state owned|wishlist|refunded
+               [--confirm] [--home <dir>] (two-step
+               ownership record; unlisted addons
+               cannot become owned)
+  crabby-store --addons-quote <app-id> [--home <dir>]
+               (complete-the-collection quote with
+               exact missing total; quote only)
+  crabby-store --addon-plan <addon-id>
+               [--installed-version <version>]
+               [--home <dir>] (install plan naming the
+               exact base-version requirement)
+  crabby-store --update-notes-diff [--home <dir>]
+               [--notes-app <id> --from-version <v>
+               --to-version <v> --old-notes <spec>
+               --new-notes <spec>]
+               [--notes-record category|text]
+               (Leap-41 recorded release-notes diff
+               between two versions; note specs are
+               category|text;... with category
+               feature|fix|security|performance|
+               removed|other; backwards versions and
+               duplicates refuse; nothing installed)
+  crabby-store --sandbox-grants [--home <dir>]
+               [--grant-record <spec>]
+               [--grants-as-of <day>]
+               (Leap-41 recorded per-app sandbox
+               grants; spec app-id|permission|scope|
+               state|expires-day; illegal transitions
+               refuse; local decisions only, no live
+               host grant is issued or revoked)
+  crabby-store --dev-responses [--home <dir>]
+               [--response-record <spec>]
+               (Leap-42 recorded developer responses
+               to reviews; spec review-id|app-id|
+               rating|state|template|text or
+               respond:/publish:/edit:/moderate:/
+               remove: steps; illegal transitions
+               refuse; local only, nothing published)
+  crabby-store --search-facets [--home <dir>]
+               [--facets-filter <spec>]
+               [--facets-record <spec>]
+               (Leap-42 recorded catalog search
+               filters/facets; filter category|
+               free|paid|any|max-price|min-rating|
+               platform|max-age; record app-id|
+               category|rating-x10|price-cents|
+               size-mb|age|platforms; no server
+               is searched)
+  crabby-store --bundle-depth [--home <dir>]
+               [--bundle-depth-record <spec>]
+               (Leap-43 recorded bundle updates,
+               partial-refund plans and gifting
+               plans over complete-my-bundle; spec
+               id|title|currency|paid|owned|total|
+               state|pending|cents or update:/
+               apply-update:/refund:/gift:/
+               confirm-gift: steps; illegal
+               transitions refuse; local model
+               only, no checkout/refund/gift)
+  crabby-store --region-pricing [--home <dir>]
+               [--region-record <spec>]
+               (Leap-43 recorded currency/region
+               prices; spec app-id|region|currency|
+               price-cents|tax|available|rate-milli
+               or availability:app:region:yes/no;
+               conversions are estimates labelled
+               with the recorded rate source/date;
+               no server, nothing charged)
+  crabby-store --subscriptions [--home <dir>]
+               [--subs-record <spec>]
+               (Leap-44 recorded subscriptions;
+               spec app-id|plan|period|price-cents|
+               currency|state|renew-day|auto-renew|
+               seats or pause/resume/cancel/expire/
+               renew step; local model only, nothing
+               charged, renewed or cancelled)
+  crabby-store --update-scheduling [--home <dir>]
+               [--upd-sched-record <spec>]
+               (Leap-45 recorded per-app update
+               windows/metered/battery rules; spec
+               app|window|metered|battery-pct|mode|
+               next-day or reschedule/mode/window
+               step; local model only, nothing
+               downloaded or installed)
+  crabby-store --family-approvals [--home <dir>]
+               [--family-record <spec>]
+               (Leap-45 recorded family purchase
+               approvals; spec id|profile|app|role|
+               state|requested-day|expiry-day|
+               price-cents or decide/expire/cancel
+               step; local model only, no PIN or
+               payment, nothing charged)
+  crabby-store --download-history [--home <dir>]
+               [--dl-hist-record <spec>]
+               (Leap-46 recorded download history;
+               spec app|version|day|size-mb|result|verified
+               or step; local model only)
+  crabby-store --developer-verification [--home <dir>]
+               [--dev-verif-record <spec>]
+               (Leap-46 recorded developer verification;
+               spec check|evidence-label|state|expiry-day|reviewer-role
+               or step; local model only)
+  crabby-store --ratings-histogram [--home <dir>]
+               [--ratings-hist-record <spec>]
+               (Leap-47 recorded ratings histogram;
+               spec app|one|two|three|four|five|state
+               or state: step; local model only)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -5666,6 +12560,11 @@ Usage:
                plan only, downloads and installs nothing;
                --probe-host seeds conditions from real sysfs
                battery/AC/link facts, explicit flags override)
+  crabby-store --updates-report --manifest-file <signed manifest>
+               --pubkey <64 hex> [--installed <app-id>=<version> ...]
+               (Leap-30 aggregated update plan: security/revoked
+               first, held offers named with reasons,
+               download/delta totals; plan only)
   crabby-store --host-conditions
                (Leap-7: print probed host device conditions
                with observed sources and named unknowns)
@@ -5872,8 +12771,15 @@ fn installed_set(args: &[String]) -> Result<Vec<(String, Version)>, String> {
             let (id, version) = spec
                 .split_once('=')
                 .ok_or("--installed needs <app-id>=<version>")?;
-            let version =
-                Version::parse(version).ok_or_else(|| format!("bad version in {spec:?}"))?;
+            if id.is_empty()
+                || id.chars().count() > 128
+                || id.chars().any(|c| c.is_control() || is_format_char(c))
+            {
+                return Err(format!("bad app id in {spec:?}"));
+            }
+            let version = Version::parse(version)
+                .filter(|v| v.raw == version)
+                .ok_or_else(|| format!("bad version in {spec:?}"))?;
             installed.retain(|(existing, _)| existing != id);
             installed.push((id.to_string(), version));
             i += 1;
@@ -5915,7 +12821,10 @@ fn cli_manifest_freshness(manifest: &Manifest) -> Result<ManifestFreshness, Stri
 fn cli_channel_gate(args: &[String], manifest: &Manifest) -> Result<(), String> {
     if let Some(name) = arg_value(args, "--channel") {
         let device = Channel::parse(name);
-        if device.name() != name.to_ascii_lowercase() || name.is_empty() {
+        if device.name() != name.to_ascii_lowercase()
+            || name.is_empty()
+            || name.chars().any(|c| c.is_control() || is_format_char(c))
+        {
             return Err(format!("bad --channel {name:?}"));
         }
         if !device.accepts(&Channel::parse(&manifest.channel)) {
@@ -6018,12 +12927,26 @@ fn read_seed_file(path: &str) -> Result<[u8; 32], String> {
         .map_err(|_| "seed file must contain exactly 64 hex chars".to_string())
 }
 
+/// CLI version fields are canonical only: `Version::parse`
+/// leniently trims and strips a leading `v`, which would record
+/// a second spelling of the version (proof107, as --installed
+/// already required).
+fn canonical_version(text: &str) -> Option<Version> {
+    Version::parse(text).filter(|v| v.raw == text)
+}
+
 /// `--pending app:from:to:bytes:security:released[:attempts[:last-attempt]]`
 /// for `--plan-updates`. Versions are semver (no colons), so a
 /// plain split is unambiguous; every field is validated.
 fn parse_pending_spec(spec: &str) -> Result<PendingUpdate, String> {
     let parts: Vec<&str> = spec.split(':').collect();
-    if !(6..=8).contains(&parts.len()) || parts[0].is_empty() || parts[0].chars().count() > 128 {
+    if !(6..=8).contains(&parts.len())
+        || parts[0].is_empty()
+        || parts[0].chars().count() > 128
+        || parts[0]
+            .chars()
+            .any(|c| c.is_control() || is_format_char(c))
+    {
         return Err(format!(
             "bad --pending {spec:?} (want app:from:to:bytes:security:released[:attempts[:last-attempt]])"
         ));
@@ -6031,21 +12954,22 @@ fn parse_pending_spec(spec: &str) -> Result<PendingUpdate, String> {
     let bad = |what: &str| format!("bad {what} in --pending {spec:?}");
     Ok(PendingUpdate {
         app_id: parts[0].to_string(),
-        from_version: Version::parse(parts[1]).ok_or_else(|| bad("from version"))?,
-        to_version: Version::parse(parts[2]).ok_or_else(|| bad("to version"))?,
-        download_bytes: parts[3].parse().map_err(|_| bad("byte count"))?,
+        from_version: canonical_version(parts[1]).ok_or_else(|| bad("from version"))?,
+        to_version: canonical_version(parts[2]).ok_or_else(|| bad("to version"))?,
+        download_bytes: parse_canonical_u64(parts[3]).ok_or_else(|| bad("byte count"))?,
         security: match parts[4] {
             "1" | "true" | "security" => true,
             "0" | "false" | "normal" => false,
             _ => return Err(bad("security flag (0/1)")),
         },
-        released_unix: parts[5].parse().map_err(|_| bad("released epoch"))?,
+        released_unix: parse_canonical_i64(parts[5]).ok_or_else(|| bad("released epoch"))?,
         attempts: match parts.get(6) {
-            Some(v) => v.parse().map_err(|_| bad("attempts"))?,
+            Some(v) => u32::try_from(parse_canonical_u64(v).ok_or_else(|| bad("attempts"))?)
+                .map_err(|_| bad("attempts"))?,
             None => 0,
         },
         last_attempt_unix: match parts.get(7) {
-            Some(v) => Some(v.parse().map_err(|_| bad("last-attempt epoch"))?),
+            Some(v) => Some(parse_canonical_i64(v).ok_or_else(|| bad("last-attempt epoch"))?),
             None => None,
         },
     })
@@ -6091,7 +13015,9 @@ fn format_queue_plan(policy: &AutoUpdatePolicy, plan: &QueuePlan) -> Vec<String>
 /// own caps at the call site.
 fn parse_relation_specs(args: &[String]) -> Result<Vec<AppRelations>, String> {
     fn id_ok(id: &str) -> bool {
-        !id.is_empty() && id.chars().count() <= 128 && !id.chars().any(char::is_control)
+        !id.is_empty()
+            && id.chars().count() <= 128
+            && !id.chars().any(|c| c.is_control() || is_format_char(c))
     }
     let mut rows: Vec<AppRelations> = Vec::new();
     let row_for = |rows: &mut Vec<AppRelations>, app: &str| -> usize {
@@ -6121,7 +13047,7 @@ fn parse_relation_specs(args: &[String]) -> Result<Vec<AppRelations>, String> {
                     Some((d, m)) => (
                         d,
                         Some(
-                            Version::parse(m)
+                            canonical_version(m)
                                 .ok_or_else(|| format!("bad min version in --depends {spec:?}"))?,
                         ),
                     ),
@@ -6166,7 +13092,9 @@ fn parse_relation_specs(args: &[String]) -> Result<Vec<AppRelations>, String> {
 /// fails before any planning.
 fn parse_ranged_specs(args: &[String]) -> Result<(Vec<RangedRelation>, OptionalPolicy), String> {
     fn id_ok(id: &str) -> bool {
-        !id.is_empty() && id.chars().count() <= 128 && !id.chars().any(char::is_control)
+        !id.is_empty()
+            && id.chars().count() <= 128
+            && !id.chars().any(|c| c.is_control() || is_format_char(c))
     }
     let mut ranged: Vec<RangedRelation> = Vec::new();
     let mut policy = OptionalPolicy::new();
@@ -6214,8 +13142,8 @@ fn parse_ranged_specs(args: &[String]) -> Result<(Vec<RangedRelation>, OptionalP
             "--budget-bytes" => {
                 let v = args.get(i + 1).ok_or("--budget-bytes needs a byte count")?;
                 policy.max_download_bytes = Some(
-                    v.parse::<u64>()
-                        .map_err(|_| format!("--budget-bytes needs a byte count, got {v:?}"))?,
+                    parse_canonical_u64(v)
+                        .ok_or_else(|| format!("--budget-bytes needs a byte count, got {v:?}"))?,
                 );
                 i += 1;
             }
@@ -6268,10 +13196,14 @@ fn parse_present_spec(spec: &str) -> Result<PresentArtifact, String> {
     if parts.len() != 4
         || parts[0].is_empty()
         || parts[0].chars().count() > 128
-        || parts[0].chars().any(char::is_control)
-        || Version::parse(parts[1]).is_none()
+        || parts[0]
+            .chars()
+            .any(|c| c.is_control() || is_format_char(c))
+        || canonical_version(parts[1]).is_none()
         || parts[3].len() != 64
-        || !parts[3].chars().all(|c| c.is_ascii_hexdigit())
+        || !parts[3]
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
     {
         return Err(format!(
             "bad --present {spec:?} (want app:version:bytes:sha256hex)"
@@ -6280,10 +13212,9 @@ fn parse_present_spec(spec: &str) -> Result<PresentArtifact, String> {
     Ok(PresentArtifact {
         app_id: parts[0].to_string(),
         version: parts[1].to_string(),
-        size_bytes: parts[2]
-            .parse()
-            .map_err(|_| format!("bad byte count in --present {spec:?}"))?,
-        sha256_hex: parts[3].to_ascii_lowercase(),
+        size_bytes: parse_canonical_u64(parts[2])
+            .ok_or_else(|| format!("bad byte count in --present {spec:?}"))?,
+        sha256_hex: parts[3].to_string(),
     })
 }
 
@@ -6376,7 +13307,13 @@ fn run_cli(args: &[String]) -> Option<i32> {
             for flag in [
                 "--present",
                 "--volume-bytes",
-                "--purpose",
+                // Leap-37: --purpose also serves the app
+                // detail declaration recorders.
+                if has("--detail-permission") || has("--detail-privacy") {
+                    "--purpose-with-detail"
+                } else {
+                    "--purpose"
+                },
                 "--max-manifest-age-days",
                 "--target-free-bytes",
             ] {
@@ -6405,7 +13342,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
                         if id.is_empty()
                             || id.chars().count() > 128
                             || id.starts_with('-')
-                            || id.chars().any(char::is_control)
+                            || id.chars().any(|c| c.is_control() || is_format_char(c))
                         {
                             return Err(format!("bad --request app id {id:?}"));
                         }
@@ -6442,10 +13379,9 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 merge_ranged_relations(&ranged_relations_from_manifest(&manifest), &caller_ranged);
             let parse_u64 = |flag: &str| -> Result<Option<u64>, String> {
                 match arg_value(args, flag) {
-                    Some(v) => v
-                        .parse::<u64>()
+                    Some(v) => parse_canonical_u64(v)
                         .map(Some)
-                        .map_err(|_| format!("{flag} needs a byte count, got {v:?}")),
+                        .ok_or_else(|| format!("{flag} needs a byte count, got {v:?}")),
                     None => Ok(None),
                 }
             };
@@ -6453,9 +13389,13 @@ fn run_cli(args: &[String]) -> Option<i32> {
             policy.volume_capacity_bytes = parse_u64("--volume-bytes")?;
             policy.target_free_bytes = parse_u64("--target-free-bytes")?;
             if let Some(days) = arg_value(args, "--max-manifest-age-days") {
-                policy.max_manifest_age_days = days.parse().map_err(|_| {
-                    format!("--max-manifest-age-days needs a day count, got {days:?}")
-                })?;
+                policy.max_manifest_age_days =
+                    u32::try_from(parse_canonical_u64(days).ok_or_else(|| {
+                        format!("--max-manifest-age-days needs a day count, got {days:?}")
+                    })?)
+                    .map_err(|_| {
+                        format!("--max-manifest-age-days needs a day count, got {days:?}")
+                    })?;
             }
             match arg_value(args, "--purpose") {
                 None | Some("fresh") => policy.purpose = BundlePurpose::FreshMachine,
@@ -6465,9 +13405,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 }
             }
             let now = match arg_value(args, "--now") {
-                Some(v) => v
-                    .parse::<i64>()
-                    .map_err(|_| format!("--now needs epoch seconds, got {v:?}"))?,
+                Some(v) => parse_canonical_i64(v)
+                    .ok_or_else(|| format!("--now needs epoch seconds, got {v:?}"))?,
                 None => now_unix(),
             };
             let generated_unix =
@@ -6521,7 +13460,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
             while i < args.len() {
                 if args[i] == "--request" {
                     let id = args.get(i + 1).ok_or("--request needs an app id")?;
-                    if id.is_empty() || id.chars().count() > 128 {
+                    if id.is_empty()
+                        || id.chars().count() > 128
+                        || id.chars().any(|c| c.is_control() || is_format_char(c))
+                    {
                         return Err(format!("bad --request app id {id:?}"));
                     }
                     requested.push(id.clone());
@@ -6634,7 +13576,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 match args[i].as_str() {
                     "--request" => {
                         let id = args.get(i + 1).ok_or("--request needs an app id")?;
-                        if id.is_empty() || id.chars().count() > 128 {
+                        if id.is_empty()
+                            || id.chars().count() > 128
+                            || id.chars().any(|c| c.is_control() || is_format_char(c))
+                        {
                             return Err(format!("bad --request app id {id:?}"));
                         }
                         requested.push(id.clone());
@@ -6645,7 +13590,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
                         let (app, path) = spec
                             .split_once('=')
                             .ok_or_else(|| format!("bad --artifact {spec:?} (want app-id=path)"))?;
-                        if app.is_empty() || path.is_empty() {
+                        if app.is_empty()
+                            || app.chars().any(|c| c.is_control() || is_format_char(c))
+                            || path.is_empty()
+                        {
                             return Err(format!("bad --artifact {spec:?} (want app-id=path)"));
                         }
                         artifacts.push((app.to_string(), std::path::PathBuf::from(path)));
@@ -6711,7 +13659,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
             while i < args.len() {
                 if args[i] == "--request" {
                     let id = args.get(i + 1).ok_or("--request needs an app id")?;
-                    if id.is_empty() || id.chars().count() > 128 {
+                    if id.is_empty()
+                        || id.chars().count() > 128
+                        || id.chars().any(|c| c.is_control() || is_format_char(c))
+                    {
                         return Err(format!("bad --request app id {id:?}"));
                     }
                     requested.push(id.clone());
@@ -6768,13 +13719,13 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .map(|m| m.entries.clone())
                 .unwrap_or_default();
             let installed = installed_set(args)?;
-            let free_disk = match arg_value(args, "--free-disk-bytes") {
-                Some(v) => Some(
-                    v.parse::<u64>()
-                        .map_err(|_| format!("--free-disk-bytes needs a byte count, got {v:?}"))?,
-                ),
-                None => None,
-            };
+            let free_disk =
+                match arg_value(args, "--free-disk-bytes") {
+                    Some(v) => Some(parse_canonical_u64(v).ok_or_else(|| {
+                        format!("--free-disk-bytes needs a byte count, got {v:?}")
+                    })?),
+                    None => None,
+                };
             let full = resolve_install_full(
                 &requested,
                 &relations,
@@ -6796,6 +13747,30 @@ fn run_cli(args: &[String]) -> Option<i32> {
             if plan.space_verdict(free_disk).blocks() {
                 return Err("resolution blocked: not enough free disk space".into());
             }
+            return Ok(());
+        }
+        if has("--updates-report") {
+            // Leap-30 aggregated updates report over a
+            // signature-verified manifest file: security
+            // first, held named, download/delta totals.
+            // Plan only; downloads and installs nothing.
+            let manifest_path = arg_value(args, "--manifest-file").ok_or(
+                "--updates-report needs --manifest-file <signed manifest> --pubkey <64 hex>",
+            )?;
+            let manifest =
+                load_signed_manifest_file(std::path::Path::new(manifest_path), &cli_pubkey(args)?)
+                    .map_err(|e| e.to_string())?;
+            cli_manifest_freshness(&manifest)?;
+            let installed = installed_set(args)?;
+            let offers = check_updates(&installed, &manifest);
+            let home = store_home();
+            let state = load_state(&home)?.unwrap_or_default();
+            let now = now_unix();
+            let policy = state.update_policy_for_manifest(&manifest);
+            let evaluated =
+                evaluate_offers(&offers, &Channel::parse(&manifest.channel), &policy, now);
+            print!("{}", build_updates_report(&evaluated).report_text());
+            print_revoked_warnings(&installed, &manifest);
             return Ok(());
         }
         if has("--host-conditions") {
@@ -6837,10 +13812,9 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             let parse_num = |flag: &str| -> Result<Option<i64>, String> {
                 match arg_value(args, flag) {
-                    Some(v) => v
-                        .parse::<i64>()
+                    Some(v) => parse_canonical_i64(v)
                         .map(Some)
-                        .map_err(|_| format!("{flag} needs an integer, got {v:?}")),
+                        .ok_or_else(|| format!("{flag} needs an integer, got {v:?}")),
                     None => Ok(None),
                 }
             };
@@ -6936,6 +13910,1058 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 println!("import applied and saved");
             } else {
                 println!("preview only; re-run with --apply to persist");
+            }
+            return Ok(());
+        }
+        if has("--wishlist") || has("--wishlist-toggle") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut wishlist = load_wishlist(&home)?.unwrap_or_default();
+            if let Some(app_id) = arg_value(args, "--wishlist-toggle") {
+                if builtin_catalog().get(app_id).is_none() {
+                    return Err(format!("{app_id:?} is not in the catalog"));
+                }
+                let collection = arg_value(args, "--collection").unwrap_or(DEFAULT_COLLECTION);
+                let wished = wishlist.toggle(app_id, collection)?;
+                save_wishlist(&home, &wishlist)?;
+                println!(
+                    "{app_id} {} {collection} (local only)",
+                    if wished { "wished in" } else { "removed from" }
+                );
+            }
+            if wishlist.entries.is_empty() {
+                println!("wishlist: empty (local only; nothing transmitted)");
+            } else {
+                for (collection, apps) in wishlist.collections() {
+                    println!("{collection}: {}", apps.join(", "));
+                }
+                println!("wishlist: {} (local only)", wishlist.summary());
+            }
+            return Ok(());
+        }
+
+        if has("--reviews") || has("--review-submit") || has("--review-moderate") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut reviews = load_reviews(&home)?.unwrap_or_default();
+            if let Some(app_id) = arg_value(args, "--review-submit") {
+                if builtin_catalog().get(app_id).is_none() {
+                    return Err(format!("{app_id:?} is not in the catalog"));
+                }
+                let author =
+                    arg_value(args, "--author").ok_or("--review-submit needs --author <name>")?;
+                let stars: u8 = u8::try_from(
+                    parse_canonical_u64(
+                        arg_value(args, "--stars").ok_or("--review-submit needs --stars <1-5>")?,
+                    )
+                    .ok_or("--stars must be 1-5")?,
+                )
+                .map_err(|_| "--stars must be 1-5")?;
+                let title =
+                    arg_value(args, "--title").ok_or("--review-submit needs --title <text>")?;
+                let body =
+                    arg_value(args, "--body").ok_or("--review-submit needs --body <text>")?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let review = reviews.submit(app_id, author, stars, title, body, now)?;
+                save_reviews(&home, &reviews)?;
+                println!(
+                    "review {} submitted pending (local only; not published)",
+                    review.id
+                );
+            }
+            if let Some(review_id) = arg_value(args, "--review-moderate") {
+                let state = ReviewState::parse(
+                    arg_value(args, "--state").ok_or("--review-moderate needs --state <state>")?,
+                )?;
+                let review = reviews.moderate(review_id, state)?;
+                save_reviews(&home, &reviews)?;
+                println!(
+                    "review {} now {} (local only)",
+                    review.id,
+                    review.state.token()
+                );
+            }
+            for line in reviews.lines(arg_value(args, "--app-id"), 512) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--download-queue") || has("--download-queue-apply") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut queue = load_queue(&home)?.unwrap_or_default();
+            if let Some(action) = arg_value(args, "--download-queue-apply") {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let entry = queue.apply(action, now)?;
+                save_queue(&home, &queue)?;
+                println!("queue: {}", entry.label());
+            }
+            for line in queue.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--storage")
+            || has("--storage-record")
+            || has("--storage-clear-plan")
+            || has("--storage-measure")
+            || has("--storage-clear")
+        {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut usage = load_usage(&home)?.unwrap_or_default();
+            if let Some(app_id) = arg_value(args, "--storage-record") {
+                if builtin_catalog().get(app_id).is_none() {
+                    return Err(format!("{app_id:?} is not in the catalog"));
+                }
+                let sizes = parse_sizes(
+                    arg_value(args, "--sizes")
+                        .ok_or("--storage-record needs --sizes app=N,cache=N,...")?,
+                )?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let recorded = usage.record(app_id, sizes, now)?;
+                save_usage(&home, &usage)?;
+                println!("recorded {}", recorded.label());
+            }
+            if has("--storage-clear-plan") {
+                let plan = usage.clear_cache_plan(arg_value(args, "--app-id"), has("--confirm"))?;
+                for line in plan.lines() {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
+            if let Some(app_id) = arg_value(args, "--storage-measure") {
+                if builtin_catalog().get(app_id).is_none() {
+                    return Err(format!("{app_id:?} is not in the catalog"));
+                }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let (recorded, measured) = measure_and_record(&mut usage, &home, app_id, now)?;
+                save_usage(&home, &usage)?;
+                println!("measured live: {}", recorded.label());
+                for m in &measured {
+                    println!("{}", m.line(app_id));
+                }
+                return Ok(());
+            }
+            if has("--storage-clear") {
+                let app_id = arg_value(args, "--app-id");
+                if !has("--confirm") {
+                    // Dry-run: live-measure, plan, delete nothing.
+                    match app_id {
+                        Some(id) => {
+                            let measured = measure_app_storage(&home, id)?;
+                            println!("dry-run (no --confirm): nothing deleted");
+                            for m in &measured {
+                                println!("{}", m.line(id));
+                            }
+                        }
+                        None => {
+                            println!("dry-run (no --confirm): nothing deleted; recorded plan:");
+                            match usage.clear_cache_plan(None, false) {
+                                Ok(plan) => {
+                                    for line in plan.lines() {
+                                        println!("{line}");
+                                    }
+                                }
+                                Err(e) => println!("{e}"),
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                let report = execute_clear_cache(&home, app_id, true)?;
+                for line in report.lines() {
+                    println!("{line}");
+                }
+                // Refresh recorded sizes for cleared apps.
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let mut apps: Vec<String> =
+                    report.cleared.iter().map(|c| c.app_id.clone()).collect();
+                apps.sort();
+                apps.dedup();
+                let mut changed = false;
+                for app in apps {
+                    if usage.entries.iter().any(|e| e.app_id == app)
+                        && measure_and_record(&mut usage, &home, &app, now).is_ok()
+                    {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    save_usage(&home, &usage)?;
+                }
+                return Ok(());
+            }
+            for line in usage.lines(arg_value(args, "--app-id"), 128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--gift-validate") || has("--gift-plan") || has("--gift-plans") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            if let Some(code) = arg_value(args, "--gift-validate") {
+                let masked = validate_code(code)?;
+                println!(
+                    "{masked} is well-formed (format + checksum only; value and validity need a store backend that does not exist; code not stored)"
+                );
+                return Ok(());
+            }
+            let mut plans = load_gift_plans(&home)?.unwrap_or_default();
+            if let Some(code) = arg_value(args, "--gift-plan") {
+                let denomination = arg_value(args, "--denomination")
+                    .ok_or("--gift-plan needs --denomination <label>")?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let plan = plans.plan(code, denomination, now)?;
+                save_gift_plans(&home, &plans)?;
+                println!("recorded redeem plan {}", plan.label());
+            }
+            for line in plans.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--sharing") || has("--sharing-record") || has("--sharing-plan") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut sharing = load_sharing(&home)?.unwrap_or_default();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Some(app_id) = arg_value(args, "--sharing-record") {
+                let owner =
+                    arg_value(args, "--owner").ok_or("--sharing-record needs --owner <label>")?;
+                let state = ShareState::parse(
+                    arg_value(args, "--state").ok_or("--sharing-record needs --state <state>")?,
+                )?;
+                let members: Vec<String> = arg_value(args, "--members")
+                    .unwrap_or("")
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .collect();
+                let line = sharing.record(app_id, owner, state, members, now)?;
+                save_sharing(&home, &sharing)?;
+                println!("recorded {line}");
+            }
+            if let Some(app_id) = arg_value(args, "--sharing-plan") {
+                let member =
+                    arg_value(args, "--member").ok_or("--sharing-plan needs --member <label>")?;
+                for line in sharing.share_plan(app_id, member)? {
+                    println!("{line}");
+                }
+                if !has("--confirm") {
+                    println!("plan only: re-run with --confirm to record it locally");
+                    return Ok(());
+                }
+                let entry = sharing.get(app_id).expect("share plan checked").clone();
+                let mut members = entry.members.clone();
+                members.push(member.to_string());
+                sharing.record(
+                    app_id,
+                    &entry.owner_label,
+                    ShareState::SharedOut,
+                    members,
+                    now,
+                )?;
+                save_sharing(&home, &sharing)?;
+                println!("recorded share plan locally; nobody was invited or granted access");
+            }
+            for line in sharing.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--bundles")
+            || has("--bundle-record")
+            || has("--bundle-quote")
+            || has("--bundle-plan")
+        {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut bundles = load_bundles(&home)?.unwrap_or_default();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Some(spec) = arg_value(args, "--bundle-record") {
+                let line = bundles.record_bundle(Bundle::parse_spec(spec)?)?;
+                save_bundles(&home, &bundles)?;
+                println!("recorded {line}");
+            }
+            let owned: Vec<String> = arg_value(args, "--owned")
+                .unwrap_or("")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+            if let Some(bundle_id) = arg_value(args, "--bundle-quote") {
+                let bundle = bundles
+                    .get(bundle_id)
+                    .ok_or_else(|| format!("no bundle {bundle_id:?} recorded"))?;
+                for line in bundle.quote(&owned)?.lines() {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
+            if let Some(bundle_id) = arg_value(args, "--bundle-plan") {
+                let bundle = bundles
+                    .get(bundle_id)
+                    .ok_or_else(|| format!("no bundle {bundle_id:?} recorded"))?
+                    .clone();
+                for line in bundle.quote(&owned)?.lines() {
+                    println!("{line}");
+                }
+                if !has("--confirm") {
+                    println!("plan only: re-run with --confirm to record it locally");
+                    return Ok(());
+                }
+                bundles.record_plan(bundle_id, &owned, now)?;
+                save_bundles(&home, &bundles)?;
+                println!("recorded complete-my-bundle plan locally; nothing was bought");
+            }
+            for line in bundles.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--price-history") || has("--price-record") || has("--price-alert") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut history = load_price_history(&home)?.unwrap_or_default();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Some(app_id) = arg_value(args, "--price-record") {
+                let currency =
+                    arg_value(args, "--currency").ok_or("--price-record needs --currency <USD>")?;
+                let price_cents: u64 = parse_canonical_u64(
+                    arg_value(args, "--price-cents")
+                        .ok_or("--price-record needs --price-cents <n>")?,
+                )
+                .ok_or("--price-cents must be a non-negative integer")?;
+                let lines = history.record_observation(PriceObservation {
+                    app_id: app_id.to_string(),
+                    currency: currency.to_string(),
+                    price_cents,
+                    source: arg_value(args, "--source")
+                        .unwrap_or("recorded")
+                        .to_string(),
+                    observed_unix: now,
+                })?;
+                save_price_history(&home, &history)?;
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            if let Some(app_id) = arg_value(args, "--price-alert") {
+                let currency =
+                    arg_value(args, "--currency").ok_or("--price-alert needs --currency <USD>")?;
+                let target_cents: u64 = parse_canonical_u64(
+                    arg_value(args, "--target-cents")
+                        .ok_or("--price-alert needs --target-cents <n>")?,
+                )
+                .ok_or("--target-cents must be a non-negative integer")?;
+                for line in history.alert_plan(app_id, currency, target_cents)? {
+                    println!("{line}");
+                }
+                if !has("--confirm") {
+                    println!("plan only: re-run with --confirm to record it locally");
+                    return Ok(());
+                }
+                let line = history.record_alert(SaleAlert {
+                    app_id: app_id.to_string(),
+                    currency: currency.to_string(),
+                    target_cents,
+                    state: AlertState::Armed,
+                    created_unix: now,
+                    expires_unix: None,
+                })?;
+                save_price_history(&home, &history)?;
+                println!("recorded {line} locally; nobody was notified and nothing was bought");
+            }
+            for line in history.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+
+        if has("--app-detail")
+            || has("--detail-media")
+            || has("--detail-permission")
+            || has("--detail-privacy")
+            || has("--detail-plan")
+        {
+            // Leap-37: recorded media gallery + permission/
+            // privacy declarations; local only.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut detail = load_app_detail(&home)?.unwrap_or_default();
+            if let Some(app_id) = arg_value(args, "--detail-media") {
+                let num = |flag: &str| -> Result<u64, String> {
+                    parse_canonical_u64(
+                        arg_value(args, flag)
+                            .ok_or_else(|| format!("--detail-media needs {flag} <n>"))?,
+                    )
+                    .ok_or_else(|| format!("{flag} must be a non-negative integer"))
+                };
+                let line = detail.record_media(MediaItem {
+                    app_id: app_id.to_string(),
+                    kind: MediaKind::parse(
+                        arg_value(args, "--kind").ok_or("--detail-media needs --kind <kind>")?,
+                    )?,
+                    label: arg_value(args, "--label")
+                        .ok_or("--detail-media needs --label <name>")?
+                        .to_string(),
+                    alt_text: arg_value(args, "--alt")
+                        .ok_or("--detail-media needs --alt <text>")?
+                        .to_string(),
+                    width: num("--width")?,
+                    height: num("--height")?,
+                })?;
+                save_app_detail(&home, &detail)?;
+                println!("recorded {line}");
+            }
+            if let Some(app_id) = arg_value(args, "--detail-permission") {
+                let line = detail.record_permission(PermissionDeclaration {
+                    app_id: app_id.to_string(),
+                    name: arg_value(args, "--name")
+                        .ok_or("--detail-permission needs --name <name>")?
+                        .to_string(),
+                    purpose: arg_value(args, "--purpose")
+                        .ok_or("--detail-permission needs --purpose <text>")?
+                        .to_string(),
+                    required: has("--required"),
+                })?;
+                save_app_detail(&home, &detail)?;
+                println!("recorded {line}");
+            }
+            if let Some(app_id) = arg_value(args, "--detail-privacy") {
+                let line = detail.record_privacy(PrivacyDeclaration {
+                    app_id: app_id.to_string(),
+                    category: arg_value(args, "--category")
+                        .ok_or("--detail-privacy needs --category <name>")?
+                        .to_string(),
+                    use_: PrivacyUse::parse(
+                        arg_value(args, "--use").ok_or("--detail-privacy needs --use <use>")?,
+                    )?,
+                    purpose: arg_value(args, "--purpose").unwrap_or("").to_string(),
+                })?;
+                save_app_detail(&home, &detail)?;
+                println!("recorded {line}");
+            }
+            if let Some(app_id) = arg_value(args, "--detail-plan") {
+                for line in detail.declare_plan(app_id)? {
+                    println!("{line}");
+                }
+                println!("plan only: nothing was recorded, verified, published or granted");
+                return Ok(());
+            }
+            if let Some(app_id) = arg_value(args, "--app-id") {
+                for line in detail.declare_plan(app_id)? {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
+            for line in detail.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--compat")
+            || has("--compat-device")
+            || has("--compat-require")
+            || has("--compat-check")
+        {
+            // Leap-38: recorded install size + device
+            // compatibility; recorded facts only.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_compat(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--compat-device") {
+                let line = book.record_device(DeviceProfile::parse_spec(spec)?)?;
+                save_compat(&home, &book)?;
+                println!("recorded {line}");
+            }
+            if let Some(spec) = arg_value(args, "--compat-require") {
+                let line = book.record_requirements(AppRequirements::parse_spec(spec)?)?;
+                save_compat(&home, &book)?;
+                println!("recorded {line}");
+            }
+            if let Some(app_id) = arg_value(args, "--compat-check") {
+                for line in book.check_plan(app_id)? {
+                    println!("{line}");
+                }
+                println!("check only: nothing was downloaded, installed or probed");
+                return Ok(());
+            }
+            if let Some(app_id) = arg_value(args, "--app-id") {
+                for line in book.check_plan(app_id)? {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+
+        if has("--editorial")
+            || has("--editorial-record")
+            || has("--editorial-add")
+            || has("--editorial-transition")
+            || has("--editorial-plan")
+        {
+            // Leap-39: recorded editorial collections;
+            // local only, no store server.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_editorial(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--editorial-record") {
+                let line = book.record(Collection::parse_spec(spec)?)?;
+                save_editorial(&home, &book)?;
+                println!("recorded {line}");
+            }
+            if let Some(collection_id) = arg_value(args, "--editorial-add") {
+                let app_id =
+                    arg_value(args, "--app-id").ok_or("--editorial-add needs --app-id <id>")?;
+                for line in book.add_app(collection_id, app_id)? {
+                    println!("{line}");
+                }
+                save_editorial(&home, &book)?;
+            }
+            if let Some(collection_id) = arg_value(args, "--editorial-plan") {
+                for line in book.publish_plan(collection_id)? {
+                    println!("{line}");
+                }
+                println!("plan only: nothing was published");
+                return Ok(());
+            }
+            if let Some(collection_id) = arg_value(args, "--editorial-transition") {
+                let next = CollectionState::parse(
+                    arg_value(args, "--state")
+                        .ok_or("--editorial-transition needs --state draft|published|archived")?,
+                )?;
+                if has("--confirm") {
+                    for line in book.transition(collection_id, next)? {
+                        println!("{line}");
+                    }
+                    save_editorial(&home, &book)?;
+                } else {
+                    for line in book.publish_plan(collection_id)? {
+                        println!("{line}");
+                    }
+                    println!(
+                        "plan only: re-run with --confirm to move {collection_id:?} to {} locally",
+                        next.key()
+                    );
+                    return Ok(());
+                }
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--parental")
+            || has("--parental-profile")
+            || has("--parental-rating")
+            || has("--parental-check")
+            || has("--parental-request")
+            || has("--parental-approve")
+        {
+            // Leap-39: parental controls / age-rating gate
+            // over recorded facts; local only.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_parental(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--parental-profile") {
+                let line = book.record_profile(FamilyProfile::parse_spec(spec)?)?;
+                save_parental(&home, &book)?;
+                println!("recorded {line}");
+            }
+            if let Some(spec) = arg_value(args, "--parental-rating") {
+                let line = book.record_rating(AppRating::parse_spec(spec)?)?;
+                save_parental(&home, &book)?;
+                println!("recorded {line}");
+            }
+            let pair = |flag: &str| -> Result<Option<(String, String)>, String> {
+                match arg_value(args, flag) {
+                    Some(value) => {
+                        let (profile, app_id) = value
+                            .split_once(':')
+                            .ok_or_else(|| format!("{flag} wants <profile>:<app-id>"))?;
+                        Ok(Some((profile.to_string(), app_id.to_string())))
+                    }
+                    None => Ok(None),
+                }
+            };
+            if let Some((profile, app_id)) = pair("--parental-request")? {
+                for line in book.request_approval(&profile, &app_id)? {
+                    println!("{line}");
+                }
+                save_parental(&home, &book)?;
+            }
+            if let Some((profile, app_id)) = pair("--parental-approve")? {
+                let decision = ApprovalState::parse(
+                    arg_value(args, "--decision")
+                        .ok_or("--parental-approve needs --decision approved|denied")?,
+                )?;
+                if has("--confirm") {
+                    for line in book.apply_decision(&profile, &app_id, decision)? {
+                        println!("{line}");
+                    }
+                    save_parental(&home, &book)?;
+                } else {
+                    for line in book.check(&profile, &app_id)? {
+                        println!("{line}");
+                    }
+                    println!(
+                        "plan only: re-run with --confirm to decide {profile:?} / {app_id:?} as {}",
+                        decision.key()
+                    );
+                    return Ok(());
+                }
+            }
+            if let Some((profile, app_id)) = pair("--parental-check")? {
+                for line in book.check(&profile, &app_id)? {
+                    println!("{line}");
+                }
+                println!("check only: nothing was installed or bought");
+                return Ok(());
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--preorder")
+            || has("--preorder-offer")
+            || has("--preorder-reserve")
+            || has("--preorder-cancel")
+            || has("--preorder-transition")
+            || has("--preorder-plan")
+        {
+            // Leap-40: recorded pre-order offers +
+            // reservations; local only, nothing charged.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_preorder(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--preorder-offer") {
+                let line = book.record_offer(Offer::parse_spec(spec)?)?;
+                save_preorder(&home, &book)?;
+                println!("recorded {line}");
+            }
+            if let Some(app_id) = arg_value(args, "--preorder-reserve") {
+                let edition = arg_value(args, "--edition").unwrap_or("standard");
+                for line in book.reserve(app_id, edition, has("--auto-download"))? {
+                    println!("{line}");
+                }
+                save_preorder(&home, &book)?;
+            }
+            if let Some(app_id) = arg_value(args, "--preorder-cancel") {
+                for line in book.cancel_reservation(app_id)? {
+                    println!("{line}");
+                }
+                save_preorder(&home, &book)?;
+            }
+            if let Some(app_id) = arg_value(args, "--preorder-plan") {
+                let today =
+                    arg_value(args, "--today").ok_or("--preorder-plan needs --today YYYY-MM-DD")?;
+                for line in book.release_plan(app_id, today)? {
+                    println!("{line}");
+                }
+                println!("plan only: nothing was charged or downloaded");
+                return Ok(());
+            }
+            if let Some(app_id) = arg_value(args, "--preorder-transition") {
+                let next = OfferState::parse(arg_value(args, "--state").ok_or(
+                    "--preorder-transition needs --state announced|open|closed|released|cancelled",
+                )?)?;
+                if has("--confirm") {
+                    for line in book.transition_offer(app_id, next)? {
+                        println!("{line}");
+                    }
+                    save_preorder(&home, &book)?;
+                } else {
+                    println!(
+                        "plan only: re-run with --confirm to move {app_id:?} to {} locally",
+                        next.key()
+                    );
+                    return Ok(());
+                }
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--addons")
+            || has("--addon-record")
+            || has("--addon-own")
+            || has("--addons-quote")
+            || has("--addon-plan")
+        {
+            // Leap-40: recorded add-on catalog + ownership;
+            // local only, nothing bought or installed.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_addons(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--addon-record") {
+                let line = book.record_addon(Addon::parse_spec(spec)?)?;
+                save_addons(&home, &book)?;
+                println!("recorded {line}");
+            }
+            if let Some(addon_id) = arg_value(args, "--addon-own") {
+                let state = OwnershipState::parse(
+                    arg_value(args, "--state")
+                        .ok_or("--addon-own needs --state owned|wishlist|refunded")?,
+                )?;
+                if has("--confirm") {
+                    for line in book.set_ownership(addon_id, state)? {
+                        println!("{line}");
+                    }
+                    save_addons(&home, &book)?;
+                } else {
+                    println!(
+                        "plan only: re-run with --confirm to mark {addon_id:?} as {} locally",
+                        state.key()
+                    );
+                    return Ok(());
+                }
+            }
+            if let Some(app_id) = arg_value(args, "--addons-quote") {
+                for line in book.collection_quote(app_id)? {
+                    println!("{line}");
+                }
+                println!("quote only: nothing was bought");
+                return Ok(());
+            }
+            if let Some(addon_id) = arg_value(args, "--addon-plan") {
+                let version = arg_value(args, "--installed-version").unwrap_or("");
+                for line in book.install_plan(addon_id, version)? {
+                    println!("{line}");
+                }
+                println!("plan only: nothing was installed");
+                return Ok(());
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+
+        if has("--update-notes-diff") || has("--notes-record") {
+            // Leap-41: recorded update-notes diff; local
+            // only, nothing downloaded or installed.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = if let Some(app_id) = arg_value(args, "--notes-app") {
+                let from = arg_value(args, "--from-version")
+                    .ok_or("--notes-app needs --from-version <v>")?;
+                let to =
+                    arg_value(args, "--to-version").ok_or("--notes-app needs --to-version <v>")?;
+                UpdateNotesDiffBook::parse_spec(
+                    app_id,
+                    from,
+                    to,
+                    arg_value(args, "--old-notes").unwrap_or(""),
+                    arg_value(args, "--new-notes").unwrap_or(""),
+                )?
+            } else {
+                load_update_notes_diff(&home)?.unwrap_or_default()
+            };
+            if let Some(spec) = arg_value(args, "--notes-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_update_notes_diff(&home, &book)?;
+                println!(
+                    "recorded update notes diff at {}",
+                    update_notes_diff_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--sandbox-grants") || has("--grant-record") {
+            // Leap-41: recorded sandbox grants; local
+            // decisions only, no live host grant.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_sandbox_grants(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--grant-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_sandbox_grants(&home, &book)?;
+                println!(
+                    "recorded sandbox grants at {}",
+                    sandbox_grants_path(&home).display()
+                );
+            }
+            let today_day: u64 = match arg_value(args, "--grants-as-of") {
+                Some(day) => parse_canonical_u64(day)
+                    .ok_or_else(|| format!("--grants-as-of wants a day number, got {day:?}"))?,
+                None => 0,
+            };
+            for line in book.lines_as_of(today_day, 128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--dev-responses") || has("--response-record") {
+            // Leap-42: recorded developer responses; local
+            // only, nothing published.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_dev_responses(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--response-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_dev_responses(&home, &book)?;
+                println!(
+                    "recorded developer responses at {}",
+                    dev_responses_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--search-facets") || has("--facets-record") {
+            // Leap-42: recorded search filters/facets; no
+            // server is searched.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_search_facets(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--facets-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_search_facets(&home, &book)?;
+                println!(
+                    "recorded search facets at {}",
+                    search_facets_path(&home).display()
+                );
+            }
+            let filter = FacetFilter::parse_spec(arg_value(args, "--facets-filter").unwrap_or(""))?;
+            for line in book.lines_filtered(&filter, 128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--bundle-depth") || has("--bundle-depth-record") {
+            // Leap-43: recorded bundle_depth model; local model only; no checkout, refund or gift executed.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_bundle_depth(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--bundle-depth-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_bundle_depth(&home, &book)?;
+                println!(
+                    "recorded bundle_depth at {}",
+                    bundle_depth_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--region-pricing") || has("--region-record") {
+            // Leap-43: recorded region_pricing model; local model only; conversions are estimates, nothing charged.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_region_pricing(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--region-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_region_pricing(&home, &book)?;
+                println!(
+                    "recorded region_pricing at {}",
+                    region_pricing_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--subscriptions") || has("--subs-record") {
+            // Leap-44: recorded subscriptions model; local
+            // model only; nothing charged, renewed or
+            // cancelled.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_subscriptions(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--subs-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_subscriptions(&home, &book)?;
+                println!(
+                    "recorded subscriptions at {}",
+                    subscriptions_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--update-scheduling") || has("--upd-sched-record") {
+            // Leap-45: recorded update_scheduling model; local model only.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_update_scheduling(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--upd-sched-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_update_scheduling(&home, &book)?;
+                println!(
+                    "recorded update_scheduling at {}",
+                    update_scheduling_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--family-approvals") || has("--family-record") {
+            // Leap-45: recorded family_approvals model; local model only.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_family_approvals(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--family-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_family_approvals(&home, &book)?;
+                println!(
+                    "recorded family_approvals at {}",
+                    family_approvals_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--download-history") || has("--dl-hist-record") {
+            // Leap-46: recorded download_history model; local model only.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_download_history(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--dl-hist-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_download_history(&home, &book)?;
+                println!(
+                    "recorded download_history at {}",
+                    download_history_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--developer-verification") || has("--dev-verif-record") {
+            // Leap-46: recorded developer_verification model; local model only.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_developer_verification(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--dev-verif-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_developer_verification(&home, &book)?;
+                println!(
+                    "recorded developer_verification at {}",
+                    developer_verification_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--ratings-histogram") || has("--ratings-hist-record") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_ratings_histogram(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--ratings-hist-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_ratings_histogram(&home, &book)?;
+                println!(
+                    "recorded ratings_histogram at {}",
+                    ratings_histogram_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
             }
             return Ok(());
         }
@@ -7202,9 +15228,9 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .as_ref()
                 .map(|b| hex_encode(&foundation::crypto::sha256(b)));
             let installed_version = match arg_value(args, "--from-version") {
-                Some(raw) => {
-                    Some(Version::parse(raw).ok_or_else(|| format!("bad --from-version {raw:?}"))?)
-                }
+                Some(raw) => Some(
+                    canonical_version(raw).ok_or_else(|| format!("bad --from-version {raw:?}"))?,
+                ),
                 None => None,
             };
             let plan = plan_download(&entry, installed_version.as_ref(), base_sha.as_deref());
@@ -7287,7 +15313,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let app_id =
                 arg_value(args, "--install-staged").ok_or("--install-staged needs an app id")?;
             let version = arg_value(args, "--version")
-                .and_then(Version::parse)
+                .and_then(canonical_version)
                 .ok_or("--version <v> is required")?;
             let stage_dir = arg_value(args, "--stage-dir").ok_or("--stage-dir is required")?;
             let install_dir =
@@ -7492,6 +15518,86 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--install-batch-execute",
         "--recover-install-batch",
         "--history",
+        "--wishlist",
+        "--wishlist-toggle",
+        "--reviews",
+        "--review-submit",
+        "--review-moderate",
+        "--download-queue",
+        "--download-queue-apply",
+        "--storage",
+        "--storage-record",
+        "--storage-clear-plan",
+        "--storage-measure",
+        "--storage-clear",
+        "--gift-validate",
+        "--gift-plan",
+        "--gift-plans",
+        "--sharing",
+        "--sharing-record",
+        "--sharing-plan",
+        "--bundles",
+        "--bundle-record",
+        "--bundle-quote",
+        "--bundle-plan",
+        "--price-history",
+        "--price-record",
+        "--price-alert",
+        "--app-detail",
+        "--detail-media",
+        "--detail-permission",
+        "--detail-privacy",
+        "--detail-plan",
+        "--compat",
+        "--compat-device",
+        "--compat-require",
+        "--compat-check",
+        "--editorial",
+        "--editorial-record",
+        "--editorial-add",
+        "--editorial-transition",
+        "--editorial-plan",
+        "--parental",
+        "--parental-profile",
+        "--parental-rating",
+        "--parental-check",
+        "--parental-request",
+        "--parental-approve",
+        "--preorder",
+        "--preorder-offer",
+        "--preorder-reserve",
+        "--preorder-cancel",
+        "--preorder-plan",
+        "--preorder-transition",
+        "--addons",
+        "--addon-record",
+        "--addon-own",
+        "--addons-quote",
+        "--addon-plan",
+        "--update-notes-diff",
+        "--notes-record",
+        "--sandbox-grants",
+        "--grant-record",
+        "--dev-responses",
+        "--response-record",
+        "--search-facets",
+        "--facets-record",
+        "--bundle-depth",
+        "--bundle-depth-record",
+        "--region-pricing",
+        "--region-record",
+        "--subscriptions",
+        "--subs-record",
+        "--update-scheduling",
+        "--upd-sched-record",
+        "--family-approvals",
+        "--family-record",
+        "--download-history",
+        "--dl-hist-record",
+        "--developer-verification",
+        "--dev-verif-record",
+        "--ratings-histogram",
+        "--ratings-hist-record",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -7503,6 +15609,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--max-manifest-age-days",
         "--target-free-bytes",
         "--host-conditions",
+        "--updates-report",
     ]
     .iter()
     .any(|f| has(f));
@@ -7564,7 +15671,37 @@ fn main() {
                     Some("policy") => View::Updates,
                     Some("rollout") => View::Updates,
                     Some("security") => View::Updates,
+                    Some("host") => View::Updates,
+                    Some("artifact") => View::Detail,
+                    Some("updates-plan") => View::Updates,
+                    Some("library-detail") => View::Library,
                     Some("batch") => View::Updates,
+                    Some("wishlist") => View::Detail,
+                    Some("reviews") => View::Detail,
+                    Some("queue") => View::Detail,
+                    Some("storage") => View::Detail,
+                    Some("gift") => View::Detail,
+                    Some("sharing") => View::Detail,
+                    Some("bundles") => View::Detail,
+                    Some("price") => View::Detail,
+                    Some("media") => View::Detail,
+                    Some("compat") => View::Detail,
+                    Some("editorial") => View::Detail,
+                    Some("parental") => View::Detail,
+                    Some("preorder") => View::Detail,
+                    Some("addons") => View::Detail,
+                    Some("notes-diff") => View::Detail,
+                    Some("grants") => View::Detail,
+                    Some("responses") => View::Detail,
+                    Some("facets") => View::Detail,
+                    Some("bundle-depth") => View::Detail,
+                    Some("region-pricing") => View::Detail,
+                    Some("subscriptions") => View::Detail,
+                    Some("family-approvals") => View::Detail,
+                    Some("update-scheduling") => View::Detail,
+                    Some("download-history") => View::Detail,
+                    Some("developer-verification") => View::Detail,
+                    Some("ratings-histogram") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -7669,6 +15806,17 @@ fn main() {
     if args.iter().any(|a| a == "channel") {
         app.channel_dialog = true;
     }
+    if args.iter().any(|a| a == "artifact") {
+        // Labeled demo fixture (test-signed manifest) plus the
+        // picker; execution refuses in demo mode.
+        app.seed_plan_demo();
+        app.open_artifact_dialog();
+    }
+    if args.iter().any(|a| a == "host") {
+        // Real probe of this host (read-only sysfs); the
+        // dialog names unknowns instead of guessing them.
+        app.open_host_dialog();
+    }
     if args.iter().any(|a| a == "plan") {
         // Labeled demo fixture only; execution refuses and
         // nothing persists (see `seed_plan_demo`).
@@ -7694,7 +15842,151 @@ fn main() {
         // nothing persists (see `seed_security_demo`).
         app.seed_security_demo();
     }
+    if args.iter().any(|a| a == "updates-plan") {
+        // Labeled demo fixture (security-floor scenario) with
+        // the update-plan dialog up; nothing persists.
+        app.seed_security_demo();
+        app.channel_dialog = false;
+        app.open_updates_dialog();
+    }
+    if args.iter().any(|a| a == "library-detail") {
+        // Labeled demo audit fixture with the detail dialog
+        // up; reclaim refuses in demo mode, nothing deletes.
+        app.seed_audit_demo();
+        app.open_library_dialog();
+        app.reclaim_armed = true;
+    }
+    if args.iter().any(|a| a == "wishlist") {
+        // Labeled demo fixture with the wishlist dialog up;
+        // toggles refuse, nothing persists.
+        app.seed_wishlist_demo();
+    }
+    if args.iter().any(|a| a == "reviews") {
+        // Labeled demo fixture with the reviews dialog up;
+        // submit/approve refuse, nothing persists.
+        app.seed_reviews_demo();
+    }
+    if args.iter().any(|a| a == "storage") {
+        // Labeled demo fixture with the storage dialog up;
+        // record/plan refuse, nothing persists or deletes.
+        app.seed_storage_demo();
+    }
+    if args.iter().any(|a| a == "gift") {
+        // Labeled demo fixture with the gift dialog up;
+        // recording refuses, nothing persists.
+        app.seed_gift_demo();
+    }
+    if args.iter().any(|a| a == "sharing") {
+        // Labeled demo fixture with the sharing dialog up;
+        // recording refuses, nothing persists.
+        app.seed_sharing_demo();
+    }
+    if args.iter().any(|a| a == "bundles") {
+        // Labeled demo fixture with the bundles dialog up;
+        // recording refuses, nothing persists or is bought.
+        app.seed_bundles_demo();
+    }
+    if args.iter().any(|a| a == "price") {
+        // Labeled demo fixture with the price dialog up;
+        // recording refuses, nothing persists or is bought.
+        app.seed_price_demo();
+    }
+    if args.iter().any(|a| a == "media") {
+        // Labeled demo fixture with the media dialog up;
+        // recording refuses, nothing persists.
+        app.seed_media_demo();
+    }
+    if args.iter().any(|a| a == "compat") {
+        // Labeled demo fixture with the compat dialog up;
+        // recording refuses, nothing persists.
+        app.seed_compat_demo();
+    }
+    if args.iter().any(|a| a == "editorial") {
+        // Labeled demo fixture with the editorial dialog
+        // up; recording refuses, nothing persists.
+        app.seed_editorial_demo();
+    }
+    if args.iter().any(|a| a == "parental") {
+        // Labeled demo fixture with the parental dialog
+        // up; recording refuses, nothing persists.
+        app.seed_parental_demo();
+    }
+    if args.iter().any(|a| a == "preorder") {
+        // Labeled demo fixture with the preorder dialog
+        // up; recording refuses, nothing persists.
+        app.seed_preorder_demo();
+    }
+    if args.iter().any(|a| a == "addons") {
+        // Labeled demo fixture with the addons dialog
+        // up; recording refuses, nothing persists.
+        app.seed_addons_demo();
+    }
+    if args.iter().any(|a| a == "notes-diff") {
+        // Labeled demo fixture with the notes-diff dialog
+        // up; recording refuses, nothing persists.
+        app.seed_notes_diff_demo();
+    }
+    if args.iter().any(|a| a == "grants") {
+        // Labeled demo fixture with the sandbox-grants
+        // dialog up; recording refuses, nothing persists.
+        app.seed_grants_demo();
+    }
+    if args.iter().any(|a| a == "responses") {
+        // Labeled demo fixture with the developer-responses
+        // dialog up; recording refuses, nothing persists.
+        app.seed_responses_demo();
+    }
+    if args.iter().any(|a| a == "facets") {
+        // Labeled demo fixture with the search-facets
+        // dialog up; recording refuses, nothing persists.
+        app.seed_facets_demo();
+    }
+    if args.iter().any(|a| a == "bundle-depth") {
+        // Labeled demo fixture with the bundle_depth dialog
+        // up; recording refuses, nothing persists.
+        app.seed_bundle_depth_demo();
+    }
+    if args.iter().any(|a| a == "region-pricing") {
+        // Labeled demo fixture with the region_pricing dialog
+        // up; recording refuses, nothing persists.
+        app.seed_region_pricing_demo();
+    }
+    if args.iter().any(|a| a == "subscriptions") {
+        // Labeled demo fixture with the subscriptions
+        // dialog up; recording refuses, nothing persists.
+        app.seed_subscriptions_demo();
+    }
+    if args.iter().any(|a| a == "update-scheduling") {
+        // Labeled demo fixture with the update_scheduling dialog up;
+        // recording refuses, nothing persists.
+        app.seed_update_scheduling_demo();
+    }
+    if args.iter().any(|a| a == "family-approvals") {
+        // Labeled demo fixture with the family_approvals dialog up;
+        // recording refuses, nothing persists.
+        app.seed_family_approvals_demo();
+    }
+    if args.iter().any(|a| a == "download-history") {
+        // Labeled demo fixture with the download_history dialog up;
+        // recording refuses, nothing persists.
+        app.seed_download_history_demo();
+    }
+    if args.iter().any(|a| a == "developer-verification") {
+        // Labeled demo fixture with the developer_verification
+        // dialog up; recording refuses, nothing persists.
+        app.seed_developer_verification_demo();
+    }
+    if args.iter().any(|a| a == "ratings-histogram") {
+        app.seed_ratings_histogram_demo();
+    }
+    if args.iter().any(|a| a == "queue") {
+        // Labeled demo fixture with the download-queue
+        // dialog up; changes refuse, nothing persists.
+        app.seed_queue_demo();
+    }
     if args.iter().any(|a| a == "batch") {
+        // Labeled demo fixture with the batch dialog up;
+        // execution/recovery refuse, nothing persists.
         app.seed_batch_demo();
     }
     if args.iter().any(|a| a == "rollback") {
@@ -7784,7 +16076,19 @@ fn main() {
                 app.scroll_by(rows);
             }
             Some(Event::Text(s)) => {
-                if app.batch_dialog {
+                // Typing with the search field focused brings Home
+                // forward; modal dialogs swallow text (artifact
+                // path and batch fields edit their own fields).
+                if app.artifact_dialog && app.a11y.focused_id() == Some("artifact-path") {
+                    app.artifact_path.push_str(&s);
+                    app.artifact_path = app
+                        .artifact_path
+                        .chars()
+                        .filter(|c| !c.is_control() && !is_format_char(*c))
+                        .take(1024)
+                        .collect();
+                    app.artifact_pending = None;
+                } else if app.batch_dialog {
                     if let Some(id) = app.a11y.focused_id().map(str::to_string).filter(|id| {
                         matches!(
                             id.as_str(),
@@ -7796,6 +16100,8 @@ fn main() {
                     }
                     // Modal batch dialog swallows other text.
                 } else if !app.channel_dialog
+                    && !app.host_dialog
+                    && !app.artifact_dialog
                     && (app.view == View::Home || app.a11y.focused_id() == Some("search"))
                 {
                     app.view = View::Home;
@@ -9008,17 +17314,29 @@ mod gui_wiring_tests {
         app.view = View::Library;
         drawn(&mut app);
         let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
-        for id in ["portability-export", "portability-import", "portability-apply"] {
+        for id in [
+            "portability-export",
+            "portability-import",
+            "portability-apply",
+        ] {
             assert!(ids.contains(&id), "{id} in {ids:?}");
         }
         // Apply without a preview refuses.
         app.activate("portability-apply");
-        assert!(app.status.contains("Preview an import first"), "{}", app.status);
+        assert!(
+            app.status.contains("Preview an import first"),
+            "{}",
+            app.status
+        );
         // Export writes the bundle; a second export never overwrites.
         app.activate("portability-export");
         assert!(app.bundle_path().exists(), "{}", app.status);
         app.activate("portability-export");
-        assert!(dir.join("store-state-bundle-1.txt").exists(), "{}", app.status);
+        assert!(
+            dir.join("store-state-bundle-1.txt").exists(),
+            "{}",
+            app.status
+        );
         // Preview of our own bundle is a no-op and does not arm apply.
         app.activate("portability-import");
         assert!(!app.import_armed, "{}", app.status);
@@ -9035,7 +17353,10 @@ mod gui_wiring_tests {
         app.activate("portability-apply");
         assert!(!app.import_armed);
         assert_eq!(
-            app.state.installed.get("com.crabbyfiles.files").map(|v| v.raw.as_str()),
+            app.state
+                .installed
+                .get("com.crabbyfiles.files")
+                .map(|v| v.raw.as_str()),
             Some("9.9.9"),
             "{}",
             app.status
@@ -9454,5 +17775,996 @@ mod gui_wiring_tests {
         assert!(demo.status.contains("preview only"), "{}", demo.status);
         assert!(!state_path(&demo_dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_conditions_dialog_wiring() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.view = View::Updates;
+        app.activate("host-open");
+        assert!(app.host_dialog);
+        assert!(app.host_probe.is_some());
+        let lines = app.host_lines();
+        assert!(lines[0].starts_with("host conditions:"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("unknown")),
+            "unknowns named, never guessed: {lines:?}"
+        );
+        // Modal registration: only host controls.
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"host-refresh"), "{ids:?}");
+        assert!(ids.contains(&"host-close"), "{ids:?}");
+        assert!(!ids.contains(&"check-updates"), "modal: {ids:?}");
+        // Refresh re-probes; Esc closes back to Updates.
+        app.activate("host-refresh");
+        assert!(app.host_dialog && app.host_probe.is_some());
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.host_dialog);
+        assert!(matches!(app.view, View::Updates));
+    }
+    #[test]
+    fn artifact_picker_verify_confirm_installs_local_file() {
+        let (mut app, dir) = a11y_app("artifact-picker");
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = |s: &str| Version::parse(s).unwrap();
+        let artifact = b"crabbyfiles-local-artifact-bytes".to_vec();
+        let file = dir.join("files-0.1.4.bin");
+        std::fs::write(&file, &artifact).unwrap();
+        app.view = View::Detail;
+        app.selected = "com.crabbyfiles.files".into();
+        app.state
+            .installed
+            .insert("com.crabbyfiles.files".into(), v("0.1.3"));
+        app.store.set_installed("com.crabbyfiles.files", v("0.1.3"));
+        app.remote_manifest = Some(Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-19T00:00:00Z".into(),
+            expires_at: None,
+            rollout_percent: None,
+            entries: vec![ManifestEntry {
+                app_id: "com.crabbyfiles.files".into(),
+                version: v("0.1.4"),
+                size_bytes: artifact.len() as u64,
+                sha256_hex: hex_encode(&foundation::crypto::sha256(&artifact)),
+                url: "https://example.invalid/files.bin".into(),
+                release_notes: String::new(),
+                deltas: Vec::new(),
+                security_floor: None,
+                revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
+            }],
+        });
+        drawn(&mut app);
+        assert!(app.hits.entries().any(|(_, id, _)| id == "artifact-open"));
+        app.activate("artifact-open");
+        assert!(app.artifact_dialog);
+        // Wrong file: size/hash refusal, confirm stays disarmed.
+        let wrong = dir.join("wrong.bin");
+        std::fs::write(&wrong, b"nope").unwrap();
+        app.artifact_path = wrong.display().to_string();
+        app.activate("artifact-verify");
+        assert!(app.artifact_pending.is_none(), "{}", app.status);
+        assert!(app.status.contains("refused"), "{}", app.status);
+        // Right file verifies and arms confirm; modal registry.
+        app.artifact_path = file.display().to_string();
+        app.activate("artifact-verify");
+        assert!(app.artifact_pending.is_some(), "{}", app.status);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"artifact-path"), "{ids:?}");
+        assert!(ids.contains(&"artifact-confirm"), "{ids:?}");
+        assert!(!ids.contains(&"detail-action"), "modal: {ids:?}");
+        // Confirm installs through the journaled path.
+        app.activate("artifact-confirm");
+        assert!(!app.artifact_dialog, "{}", app.status);
+        for _ in 0..200 {
+            app.tick(0.01);
+            if app.real_downloading.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.real_downloading.is_empty(), "{}", app.status);
+        assert_eq!(
+            app.state.installed.get("com.crabbyfiles.files"),
+            Some(&v("0.1.4")),
+            "{}",
+            app.status
+        );
+        let installed = dir.join("install/com.crabbyfiles.files/0.1.4/artifact.bin");
+        assert_eq!(std::fs::read(&installed).unwrap(), artifact);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap31_library_detail_modal_and_demo_reclaim_refusal() {
+        let (mut app, dir) = a11y_app("leap31-library");
+        app.view = View::Library;
+        app.seed_audit_demo();
+        app.open_library_dialog();
+        assert!(app.library_dialog);
+        assert!(app.library_lines().len() > 3);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"library-dialog"), "{ids:?}");
+        assert!(ids.contains(&"library-reclaim"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        // Demo reclaim refuses and deletes nothing.
+        app.activate("library-reclaim");
+        assert!(app.status.contains("disabled in preview"), "{}", app.status);
+        assert!(app.library_audit.as_ref().unwrap().reclaimable_count() > 0);
+        app.activate("library-close");
+        assert!(!app.library_dialog);
+        assert!(!app.reclaim_armed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap32_wishlist_dialog_demo_refusal_and_persistence() {
+        let (mut app, dir) = a11y_app("leap32-wishlist");
+        app.seed_wishlist_demo();
+        assert!(app.wishlist_dialog);
+        assert_eq!(app.wishlist.entries.len(), 3);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"wishlist-dialog"), "{ids:?}");
+        assert!(ids.contains(&"wishlist-collection"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        // Demo toggle refuses and persists nothing.
+        app.activate("wishlist-toggle:com.crabbyfiles.notes");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!wishlist_path(&dir).exists());
+        // Collection cycling is pure UI state.
+        app.activate("wishlist-collection");
+        assert_eq!(app.wishlist_collection, "Work");
+        app.activate("wishlist-close");
+        assert!(!app.wishlist_dialog);
+        // Real toggle persists to the store home and reloads.
+        app.wishlist_demo = false;
+        app.wishlist = Wishlist::default();
+        app.wishlist_toggle_gui("com.crabbyfiles.notes");
+        assert!(app.status.contains("wished in Work"), "{}", app.status);
+        let loaded = load_wishlist(&dir).unwrap().unwrap();
+        assert_eq!(
+            loaded
+                .entries
+                .get("com.crabbyfiles.notes")
+                .map(String::as_str),
+            Some("Work")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap33_reviews_and_queue_dialogs_demo_refusal_and_persistence() {
+        let (mut app, dir) = a11y_app("leap33-reviews-queue");
+        app.seed_reviews_demo();
+        assert!(app.reviews_dialog);
+        assert_eq!(app.reviews.entries.len(), 2);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"reviews-dialog"), "{ids:?}");
+        assert!(ids.contains(&"reviews-submit"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        app.activate("reviews-submit");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!reviews_path(&dir).exists());
+        app.activate("reviews-approve");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        app.activate("reviews-close");
+        assert!(!app.reviews_dialog);
+        // Real submit + approve persist.
+        app.reviews_demo = false;
+        app.reviews = Reviews::default();
+        app.reviews_submit_gui();
+        assert!(app.status.contains("pending"), "{}", app.status);
+        app.reviews_approve_gui();
+        assert!(app.status.contains("approved"), "{}", app.status);
+        let loaded = load_reviews(&dir).unwrap().unwrap();
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].state, ReviewState::Approved);
+
+        app.seed_queue_demo();
+        assert!(app.queue_dialog);
+        assert_eq!(app.queue.entries.len(), 3);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"queue-dialog"), "{ids:?}");
+        assert!(ids.contains(&"queue-enqueue"), "{ids:?}");
+        app.activate("queue-enqueue");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!queue_path(&dir).exists());
+        app.activate("queue-close");
+        assert!(!app.queue_dialog);
+        app.queue_demo = false;
+        app.queue = DownloadQueue::default();
+        app.queue_enqueue_gui();
+        assert!(app.status.contains("queued"), "{}", app.status);
+        let loaded = load_queue(&dir).unwrap().unwrap();
+        assert_eq!(loaded.entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap34_storage_and_gift_dialogs_demo_refusal_and_persistence() {
+        let (mut app, dir) = a11y_app("leap34-storage-gift");
+        app.seed_storage_demo();
+        assert!(app.storage_dialog);
+        assert_eq!(app.usage.entries.len(), 2);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"storage-dialog"), "{ids:?}");
+        assert!(ids.contains(&"storage-plan"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        app.activate("storage-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!usage_path(&dir).exists());
+        app.activate("storage-close");
+        assert!(!app.storage_dialog);
+        // Real live measure + two-step confirmed clear:
+        // cache contents go, user data stays.
+        app.storage_demo = false;
+        app.usage = StorageUsage::default();
+        app.selected = "com.crabbyfiles.notes".into();
+        let cache = dir.join("app-storage/com.crabbyfiles.notes/cache");
+        let data = dir.join("app-storage/com.crabbyfiles.notes/data");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(cache.join("a.bin"), vec![b'x'; 50]).unwrap();
+        std::fs::write(data.join("state.txt"), b"keep").unwrap();
+        app.storage_record_gui();
+        assert!(app.status.contains("Measured live"), "{}", app.status);
+        let loaded = load_usage(&dir).unwrap().unwrap();
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].clearable(), 50);
+        app.storage_plan_gui();
+        assert!(app.storage_plan_armed);
+        assert!(cache.join("a.bin").exists(), "arming deletes nothing");
+        app.storage_plan_gui();
+        assert!(!app.storage_plan_armed);
+        assert!(app.status.contains("cleared cache/logs"), "{}", app.status);
+        assert!(!cache.join("a.bin").exists());
+        assert_eq!(std::fs::read(data.join("state.txt")).unwrap(), b"keep");
+
+        app.seed_gift_demo();
+        assert!(app.gift_dialog);
+        assert_eq!(app.gift_plans.entries.len(), 2);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"gift-dialog"), "{ids:?}");
+        assert!(ids.contains(&"gift-validate"), "{ids:?}");
+        app.activate("gift-plan");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!gift_path(&dir).exists());
+        app.activate("gift-validate");
+        assert!(app.status.contains("well-formed"), "{}", app.status);
+        app.activate("gift-close");
+        assert!(!app.gift_dialog);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap35_sharing_and_bundles_dialogs_demo_refusal_and_persistence() {
+        let (mut app, dir) = a11y_app("leap35-sharing-bundles");
+        app.seed_sharing_demo();
+        assert!(app.sharing_dialog);
+        assert_eq!(app.sharing.entries.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"sharing-dialog"), "{ids:?}");
+        assert!(ids.contains(&"sharing-plan"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        app.activate("sharing-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!sharing_path(&dir).exists());
+        app.activate("sharing-close");
+        assert!(!app.sharing_dialog);
+        // Real record + two-step share plan persist locally.
+        app.sharing_demo = false;
+        app.sharing = Sharing::default();
+        app.sharing_record_gui();
+        assert!(app.status.contains("Recorded"), "{}", app.status);
+        app.sharing_plan_gui();
+        assert!(app.sharing_plan_armed);
+        app.sharing_plan_gui();
+        assert!(
+            app.status.contains("nobody granted access"),
+            "{}",
+            app.status
+        );
+        let loaded = load_sharing(&dir).unwrap().unwrap();
+        assert_eq!(loaded.entries[0].state, ShareState::SharedOut);
+
+        app.seed_bundles_demo();
+        assert!(app.bundles_dialog);
+        assert_eq!(app.bundles.bundles.len(), 2);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"bundles-dialog"), "{ids:?}");
+        assert!(ids.contains(&"bundles-quote"), "{ids:?}");
+        app.activate("bundles-plan");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!bundles_path(&dir).exists());
+        app.activate("bundles-quote");
+        assert!(app.status.contains("nothing bought"), "{}", app.status);
+        app.activate("bundles-close");
+        assert!(!app.bundles_dialog);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap36_price_dialog_demo_refusal_and_persistence() {
+        let (mut app, dir) = a11y_app("leap36-price");
+        app.seed_price_demo();
+        assert!(app.price_dialog);
+        assert_eq!(app.price_history.observations.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"price-dialog"), "{ids:?}");
+        assert!(ids.contains(&"price-plan"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        app.activate("price-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!price_history_path(&dir).exists());
+        app.activate("price-close");
+        assert!(!app.price_dialog);
+        // Real record + two-step alert plan persist locally.
+        app.price_demo = false;
+        app.price_history = PriceHistory::default();
+        app.selected = "com.crabbyfiles.notes".into();
+        app.price_record_gui();
+        assert!(app.status.contains("Recorded"), "{}", app.status);
+        app.price_plan_gui();
+        assert!(app.price_plan_armed);
+        app.price_plan_gui();
+        assert!(app.status.contains("nobody notified"), "{}", app.status);
+        let loaded = load_price_history(&dir).unwrap().unwrap();
+        assert_eq!(loaded.observations.len(), 1);
+        assert_eq!(loaded.alerts[0].state, AlertState::Armed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap37_media_dialog_demo_refusal_and_persistence() {
+        let (mut app, dir) = a11y_app("leap37-media");
+        app.seed_media_demo();
+        assert!(app.media_dialog);
+        assert_eq!(app.app_detail.media.len(), 2);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"media-dialog"), "{ids:?}");
+        assert!(ids.contains(&"media-plan"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        app.activate("media-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!app_detail_path(&dir).exists());
+        app.activate("media-close");
+        assert!(!app.media_dialog);
+        // Real record + two-step declaration plan persist.
+        app.media_demo = false;
+        app.app_detail = AppDetail::default();
+        app.selected = "com.crabbyfiles.notes".into();
+        app.media_record_gui();
+        assert!(app.status.contains("Recorded"), "{}", app.status);
+        app.media_plan_gui();
+        assert!(app.media_plan_armed);
+        app.media_plan_gui();
+        assert!(app.status.contains("nothing verified"), "{}", app.status);
+        let loaded = load_app_detail(&dir).unwrap().unwrap();
+        assert_eq!(loaded.media.len(), 1);
+        assert_eq!(loaded.privacy[0].category, "telemetry");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap38_compat_dialog_demo_refusal_and_verdict() {
+        let (mut app, dir) = a11y_app("leap38-compat");
+        app.seed_compat_demo();
+        assert!(app.compat_dialog);
+        assert_eq!(app.compat_book.requirements.len(), 2);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"compat-dialog"), "{ids:?}");
+        assert!(ids.contains(&"compat-plan"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        app.activate("compat-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!compat_path(&dir).exists());
+        app.activate("compat-close");
+        assert!(!app.compat_dialog);
+        // Real check over recorded facts: two-step verdict.
+        app.compat_demo = false;
+        app.compat_book = CompatBook::demo();
+        app.selected = "com.example.photo-editor".into();
+        app.compat_plan_gui();
+        assert!(app.compat_plan_armed);
+        app.compat_plan_gui();
+        assert!(
+            app.status.contains("Compatible on recorded facts"),
+            "{}",
+            app.status
+        );
+        // Unknown catalog size refuses rather than inventing.
+        app.selected = "com.crabbyfiles.notes".into();
+        app.compat_record_gui();
+        assert!(app.status.contains("unknown"), "{}", app.status);
+        assert!(!compat_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[test]
+    fn leap47_ratings_histogram_dialog_demo_refuses() {
+        let (mut app, dir) = a11y_app("leap47-store");
+        app.seed_ratings_histogram_demo();
+        assert!(app.ratings_histogram_dialog);
+        assert_eq!(app.ratings_histogram_book.entries.len(), 3);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"ratings-hist-dialog"), "{ids:?}");
+        app.activate("ratings-hist-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!ratings_histogram_path(&dir).exists());
+        app.activate("ratings-hist-close");
+        assert!(!app.ratings_histogram_dialog);
+        app.ratings_histogram_demo = false;
+        app.ratings_histogram_book = RatingsHistogramBook::demo();
+        app.ratings_histogram_plan_gui();
+        app.ratings_histogram_plan_gui();
+        assert!(
+            app.status.contains("skewed:")
+                || app.status.contains("low-sample:")
+                || app.status.contains("stale:"),
+            "{}",
+            app.status
+        );
+    }
+    #[test]
+    fn leap46_download_history_and_developer_dialogs_demo_refuse() {
+        let (mut app, dir) = a11y_app("leap46-store");
+        app.seed_download_history_demo();
+        assert!(app.download_history_dialog);
+        assert_eq!(app.download_history_book.entries.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"dl-hist-dialog"), "{ids:?}");
+        assert!(ids.contains(&"dl-hist-plan"), "{ids:?}");
+        app.activate("dl-hist-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!download_history_path(&dir).exists());
+        app.activate("dl-hist-close");
+        assert!(!app.download_history_dialog);
+        app.download_history_demo = false;
+        app.download_history_book = DownloadHistoryBook::demo();
+        app.download_history_plan_gui();
+        assert!(app.download_history_plan_armed);
+        app.download_history_plan_gui();
+        assert!(app.status.contains("recent-failure:"), "{}", app.status);
+        app.seed_developer_verification_demo();
+        assert!(app.developer_verification_dialog);
+        assert_eq!(app.developer_verification_book.entries.len(), 5);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"dev-verif-dialog"), "{ids:?}");
+        app.activate("dev-verif-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!developer_verification_path(&dir).exists());
+        app.activate("dev-verif-close");
+        assert!(!app.developer_verification_dialog);
+        app.developer_verification_demo = false;
+        app.developer_verification_book = DeveloperVerificationBook::demo();
+        app.developer_verification_plan_gui();
+        app.developer_verification_plan_gui();
+        assert!(app.status.contains("unrecorded:"), "{}", app.status);
+        // Detail buttons (incl. eighth row) do not overlap
+        // each other at 1180/760.
+        app.selected = "com.crabbyfiles.files".into();
+        app.view = View::Detail;
+        for width in [1180.0f32, 760.0] {
+            app.sync_a11y(width, 760.0);
+            let rects: Vec<(&str, Rect)> = app
+                .hits
+                .entries()
+                .filter(|(_, id, _)| {
+                    matches!(
+                        *id,
+                        "subs-open"
+                            | "upd-sched-open"
+                            | "family-approvals-open"
+                            | "dl-hist-open"
+                            | "dev-verif-open"
+                    )
+                })
+                .map(|(rect, id, _)| (id, rect))
+                .collect();
+            assert_eq!(rects.len(), 5, "width {width}: {rects:?}");
+            for (i, (id_a, a)) in rects.iter().enumerate() {
+                for (id_b, b) in &rects[i + 1..] {
+                    let overlap = a.x() < b.right()
+                        && b.x() < a.right()
+                        && a.y() < b.bottom()
+                        && b.y() < a.bottom();
+                    assert!(!overlap, "{id_a} overlaps {id_b} at {width}px");
+                }
+            }
+            if width == 1180.0 {
+                for (_, r) in &rects {
+                    assert!(r.right() <= width, "escapes 1180px: {r:?}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap45_update_scheduling_and_family_dialogs_demo_refuse() {
+        let (mut app, dir) = a11y_app("leap45-store");
+        app.seed_update_scheduling_demo();
+        assert!(app.update_scheduling_dialog);
+        assert_eq!(app.update_scheduling_book.entries.len(), 3);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"upd-sched-dialog"), "{ids:?}");
+        assert!(ids.contains(&"upd-sched-plan"), "{ids:?}");
+        app.activate("upd-sched-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!update_scheduling_path(&dir).exists());
+        app.activate("upd-sched-close");
+        assert!(!app.update_scheduling_dialog);
+        app.update_scheduling_demo = false;
+        app.update_scheduling_book = UpdateSchedulingBook::demo();
+        app.update_scheduling_plan_gui();
+        assert!(app.update_scheduling_plan_armed);
+        app.update_scheduling_plan_gui();
+        assert!(app.status.contains("overnight-window:"), "{}", app.status);
+        app.seed_family_approvals_demo();
+        assert!(app.family_approvals_dialog);
+        assert_eq!(app.family_approvals_book.entries.len(), 3);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"family-approvals-dialog"), "{ids:?}");
+        app.activate("family-approvals-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!family_approvals_path(&dir).exists());
+        app.activate("family-approvals-close");
+        assert!(!app.family_approvals_dialog);
+        app.family_approvals_demo = false;
+        app.family_approvals_book = FamilyApprovalsBook::demo();
+        app.family_approvals_plan_gui();
+        app.family_approvals_plan_gui();
+        assert!(app.status.contains("expiring-soon:"), "{}", app.status);
+        // Seventh-row detail buttons do not overlap each
+        // other or the subscriptions button at 1180/760.
+        app.selected = "com.crabbyfiles.files".into();
+        app.view = View::Detail;
+        for width in [1180.0f32, 760.0] {
+            app.sync_a11y(width, 760.0);
+            let rects: Vec<(&str, Rect)> = app
+                .hits
+                .entries()
+                .filter(|(_, id, _)| {
+                    matches!(
+                        *id,
+                        "subs-open" | "upd-sched-open" | "family-approvals-open"
+                    )
+                })
+                .map(|(rect, id, _)| (id, rect))
+                .collect();
+            assert_eq!(rects.len(), 3, "width {width}: {rects:?}");
+            for (i, (id_a, a)) in rects.iter().enumerate() {
+                for (id_b, b) in &rects[i + 1..] {
+                    let overlap = a.x() < b.right()
+                        && b.x() < a.right()
+                        && a.y() < b.bottom()
+                        && b.y() < a.bottom();
+                    assert!(!overlap, "{id_a} overlaps {id_b} at {width}px");
+                }
+            }
+            if width == 1180.0 {
+                for (_, r) in &rects {
+                    assert!(r.right() <= width, "escapes 1180px: {r:?}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap44_subscriptions_dialog_demo_refuses_and_verdict() {
+        let (mut app, dir) = a11y_app("leap44-subscriptions");
+        app.seed_subscriptions_demo();
+        assert!(app.subscriptions_dialog);
+        assert_eq!(app.subscriptions_book.entries.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"subs-dialog"), "{ids:?}");
+        assert!(ids.contains(&"subs-plan"), "{ids:?}");
+        app.activate("subs-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!subscriptions_path(&dir).exists());
+        app.activate("subs-close");
+        assert!(!app.subscriptions_dialog);
+        app.subscriptions_demo = false;
+        app.subscriptions_book = SubscriptionsBook::demo();
+        app.subscriptions_plan_gui();
+        assert!(app.subscriptions_plan_armed);
+        app.subscriptions_plan_gui();
+        assert!(app.status.contains("paid-trial:"), "{}", app.status);
+        assert!(!subscriptions_path(&dir).exists());
+        // Seventh-row detail button does not overlap the
+        // sixth row or escape the window at 1180/760.
+        app.selected = "com.crabbyfiles.files".into();
+        app.view = View::Detail;
+        for width in [1180.0f32, 760.0] {
+            app.sync_a11y(width, 760.0);
+            let rects: Vec<(&str, Rect)> = app
+                .hits
+                .entries()
+                .filter(|(_, id, _)| {
+                    matches!(
+                        *id,
+                        "responses-open"
+                            | "facets-open"
+                            | "bundle-depth-open"
+                            | "region-open"
+                            | "subs-open"
+                    )
+                })
+                .map(|(rect, id, _)| (id, rect))
+                .collect();
+            assert_eq!(rects.len(), 5, "width {width}: {rects:?}");
+            // The pre-existing sixth row is laid out for
+            // the 1180px detail column and clips at 760px;
+            // the new seventh-row button sits in the first
+            // slot so it stays inside at both widths.
+            let subs = rects.iter().find(|(id, _)| *id == "subs-open").unwrap().1;
+            assert!(
+                subs.x() >= 0.0 && subs.right() <= width,
+                "subs-open escapes {width}px: {subs:?}"
+            );
+            for (i, (id_a, a)) in rects.iter().enumerate() {
+                if width == 1180.0 {
+                    assert!(
+                        a.x() >= 0.0 && a.right() <= width,
+                        "{id_a} escapes {width}px: {a:?}"
+                    );
+                }
+                for (id_b, b) in &rects[i + 1..] {
+                    let overlap = a.x() < b.right()
+                        && b.x() < a.right()
+                        && a.y() < b.bottom()
+                        && b.y() < a.bottom();
+                    assert!(!overlap, "{id_a} overlaps {id_b} at {width}px");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap43_bundle_depth_and_region_dialogs_demo_refuse_and_verdicts() {
+        let (mut app, dir) = a11y_app("leap43-bundle-region");
+        app.seed_bundle_depth_demo();
+        assert!(app.bundle_depth_dialog);
+        assert_eq!(app.bundle_depth_book.entries.len(), 3);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"bundle-depth-dialog"), "{ids:?}");
+        assert!(ids.contains(&"bundle-depth-plan"), "{ids:?}");
+        app.activate("bundle-depth-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!bundle_depth_path(&dir).exists());
+        app.activate("bundle-depth-close");
+        assert!(!app.bundle_depth_dialog);
+        app.bundle_depth_demo = false;
+        app.bundle_depth_book = BundleDepthBook::demo();
+        app.bundle_depth_plan_gui();
+        assert!(app.bundle_depth_plan_armed);
+        app.bundle_depth_plan_gui();
+        assert!(app.status.contains("update-pending:"), "{}", app.status);
+        assert!(!bundle_depth_path(&dir).exists());
+
+        app.seed_region_pricing_demo();
+        assert!(app.region_pricing_dialog);
+        assert_eq!(app.region_pricing_book.entries.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"region-dialog"), "{ids:?}");
+        assert!(ids.contains(&"region-plan"), "{ids:?}");
+        app.activate("region-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!region_pricing_path(&dir).exists());
+        app.activate("region-close");
+        assert!(!app.region_pricing_dialog);
+        app.region_pricing_demo = false;
+        app.region_pricing_book = RegionPricingBook::demo();
+        app.region_pricing_plan_gui();
+        assert!(app.region_pricing_plan_armed);
+        app.region_pricing_plan_gui();
+        assert!(app.status.contains("unavailable-priced:"), "{}", app.status);
+        assert!(!region_pricing_path(&dir).exists());
+        // Detail sixth-row buttons do not overlap.
+        app.selected = "com.crabbyfiles.files".into();
+        app.view = View::Detail;
+        app.sync_a11y(1180.0, 760.0);
+        let rects: Vec<(&str, Rect)> = app
+            .hits
+            .entries()
+            .filter(|(_, id, _)| {
+                matches!(
+                    *id,
+                    "responses-open" | "facets-open" | "bundle-depth-open" | "region-open"
+                )
+            })
+            .map(|(rect, id, _)| (id, rect))
+            .collect();
+        assert_eq!(rects.len(), 4, "{rects:?}");
+        for (i, (id_a, a)) in rects.iter().enumerate() {
+            for (id_b, b) in &rects[i + 1..] {
+                let overlap = a.x() < b.right()
+                    && b.x() < a.right()
+                    && a.y() < b.bottom()
+                    && b.y() < a.bottom();
+                assert!(!overlap, "{id_a} overlaps {id_b}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap42_responses_and_facets_dialogs_demo_refuse_and_verdicts() {
+        let (mut app, dir) = a11y_app("leap42-responses-facets");
+        app.seed_responses_demo();
+        assert!(app.responses_dialog);
+        assert_eq!(app.responses_book.entries.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"responses-dialog"), "{ids:?}");
+        assert!(ids.contains(&"responses-plan"), "{ids:?}");
+        app.activate("responses-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!dev_responses_path(&dir).exists());
+        app.activate("responses-close");
+        assert!(!app.responses_dialog);
+        app.responses_demo = false;
+        app.responses_book = DevResponsesBook::demo();
+        app.responses_plan_gui();
+        assert!(app.responses_plan_armed);
+        app.responses_plan_gui();
+        assert!(app.status.contains("unanswered-low:"), "{}", app.status);
+        assert!(!dev_responses_path(&dir).exists());
+
+        app.seed_facets_demo();
+        assert!(app.facets_dialog);
+        assert_eq!(app.facets_book.entries.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"facets-dialog"), "{ids:?}");
+        assert!(ids.contains(&"facets-plan"), "{ids:?}");
+        app.activate("facets-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!search_facets_path(&dir).exists());
+        app.activate("facets-close");
+        assert!(!app.facets_dialog);
+        app.facets_demo = false;
+        app.facets_book = SearchFacetsBook::demo();
+        app.facets_plan_gui();
+        assert!(app.facets_plan_armed);
+        app.facets_plan_gui();
+        assert!(app.status.contains("Facets over 4"), "{}", app.status);
+        assert!(!search_facets_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap41_notes_diff_and_grants_dialogs_demo_refuse_and_verdicts() {
+        let (mut app, dir) = a11y_app("leap41-notes-grants");
+        app.seed_notes_diff_demo();
+        assert!(app.notes_diff_dialog);
+        assert_eq!(app.notes_diff_book.added().len(), 3);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"notes-diff-dialog"), "{ids:?}");
+        assert!(ids.contains(&"notes-diff-plan"), "{ids:?}");
+        app.activate("notes-diff-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!update_notes_diff_path(&dir).exists());
+        app.activate("notes-diff-close");
+        assert!(!app.notes_diff_dialog);
+        // Real diff summary: two-step.
+        app.notes_diff_demo = false;
+        app.notes_diff_book = UpdateNotesDiffBook::demo();
+        app.notes_diff_plan_gui();
+        assert!(app.notes_diff_plan_armed);
+        app.notes_diff_plan_gui();
+        assert!(app.status.contains("+3 -2 =1"), "{}", app.status);
+        assert!(!update_notes_diff_path(&dir).exists());
+
+        app.seed_grants_demo();
+        assert!(app.grants_dialog);
+        assert_eq!(app.grants_book.grants.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"grants-dialog"), "{ids:?}");
+        assert!(ids.contains(&"grants-plan"), "{ids:?}");
+        app.activate("grants-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!sandbox_grants_path(&dir).exists());
+        app.activate("grants-close");
+        assert!(!app.grants_dialog);
+        // Real findings: two-step, pending named first.
+        app.grants_demo = false;
+        app.grants_book = SandboxGrantsBook::demo();
+        app.grants_plan_gui();
+        assert!(app.grants_plan_armed);
+        app.grants_plan_gui();
+        assert!(app.status.contains("sensitive:"), "{}", app.status);
+        assert!(!sandbox_grants_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap40_preorder_and_addons_dialogs_demo_refuse_and_verdicts() {
+        let (mut app, dir) = a11y_app("leap40-preorder-addons");
+        app.seed_preorder_demo();
+        assert!(app.preorder_dialog);
+        assert_eq!(app.preorder_book.offers.len(), 2);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"preorder-dialog"), "{ids:?}");
+        assert!(ids.contains(&"preorder-plan"), "{ids:?}");
+        app.activate("preorder-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!preorder_path(&dir).exists());
+        app.activate("preorder-close");
+        assert!(!app.preorder_dialog);
+        // Real release plan over recorded facts: two-step.
+        app.preorder_demo = false;
+        app.preorder_book = PreorderBook::demo();
+        app.selected = "com.example.starforge".into();
+        app.preorder_plan_gui();
+        assert!(app.preorder_plan_armed);
+        app.preorder_plan_gui();
+        assert!(app.status.contains("due on release"), "{}", app.status);
+        assert!(!preorder_path(&dir).exists());
+
+        app.seed_addons_demo();
+        assert!(app.addons_dialog);
+        assert_eq!(app.addons_book.addons.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"addons-dialog"), "{ids:?}");
+        assert!(ids.contains(&"addons-plan"), "{ids:?}");
+        app.activate("addons-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!addons_path(&dir).exists());
+        app.activate("addons-close");
+        assert!(!app.addons_dialog);
+        // Real collection quote: exact missing total.
+        app.addons_demo = false;
+        app.addons_book = AddonsBook::demo();
+        app.selected = "com.example.starforge".into();
+        app.addons_plan_gui();
+        assert!(app.addons_plan_armed);
+        app.addons_plan_gui();
+        assert!(
+            app.status.contains("Total to complete: USD 39.98"),
+            "{}",
+            app.status
+        );
+        assert!(!addons_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap39_editorial_and_parental_dialogs_demo_refuse_and_verdicts() {
+        let (mut app, dir) = a11y_app("leap39-editorial-parental");
+        app.seed_editorial_demo();
+        assert!(app.editorial_dialog);
+        assert_eq!(app.editorial_book.collections.len(), 2);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"editorial-dialog"), "{ids:?}");
+        assert!(ids.contains(&"editorial-plan"), "{ids:?}");
+        app.activate("editorial-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!editorial_path(&dir).exists());
+        app.activate("editorial-close");
+        assert!(!app.editorial_dialog);
+        // Real publish plan over recorded facts: two-step.
+        app.editorial_demo = false;
+        app.editorial_book = EditorialBook::demo();
+        app.editorial_plan_gui();
+        assert!(app.editorial_plan_armed);
+        app.editorial_plan_gui();
+        assert!(app.status.contains("Not ready"), "{}", app.status);
+        assert!(!editorial_path(&dir).exists());
+
+        app.seed_parental_demo();
+        assert!(app.parental_dialog);
+        assert_eq!(app.parental_book.profiles.len(), 1);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"parental-dialog"), "{ids:?}");
+        assert!(ids.contains(&"parental-plan"), "{ids:?}");
+        app.activate("parental-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!parental_path(&dir).exists());
+        app.activate("parental-close");
+        assert!(!app.parental_dialog);
+        // Real gate check: arena is blocked for Family.
+        app.parental_demo = false;
+        app.parental_book = ParentalBook::demo();
+        app.selected = "com.example.arena".into();
+        app.parental_plan_gui();
+        assert!(app.parental_plan_armed);
+        app.parental_plan_gui();
+        assert!(app.status.contains("Blocked:"), "{}", app.status);
+        assert!(!parental_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof102_bin_id_checks_and_cli_numerics_are_canonical() {
+        // The bin id_ok helpers checked only is_control, so a
+        // format-spoofed app id ("app<ZWSP>") passed every CLI
+        // spec parser and rendered as the real id; CLI byte /
+        // epoch counts used bare parse(), accepting "+100" and
+        // "0100" as second spellings.
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert!(parse_relation_specs(&args(&["--depends", "app\u{200b}:lib"])).is_err());
+        assert!(parse_relation_specs(&args(&["--conflicts", "app:lib\u{e0100}"])).is_err());
+        assert!(parse_ranged_specs(&args(&[
+            "--range-depends",
+            "app\u{202e}:lib:required:^1.0.0",
+        ]))
+        .is_err());
+        assert!(parse_ranged_specs(&args(&["--opt-in", "themes\u{2065}"])).is_err());
+        assert!(parse_ranged_specs(&args(&["--budget-bytes", "+1000"])).is_err());
+        assert!(parse_ranged_specs(&args(&["--budget-bytes", "01000"])).is_err());
+        assert!(parse_ranged_specs(&args(&["--budget-bytes", "1000"])).is_ok());
+        let hash = "a".repeat(64);
+        assert!(parse_present_spec(&format!("com.example.app\u{fe0f}:2.0.0:1234:{hash}")).is_err());
+        assert!(parse_present_spec(&format!("com.example.app:2.0.0:+1234:{hash}")).is_err());
+        assert!(parse_present_spec(&format!("com.example.app:2.0.0:01234:{hash}")).is_err());
+        assert!(parse_present_spec(&format!("com.example.app:2.0.0:1234:{hash}")).is_ok());
+        assert!(parse_pending_spec("crabby\u{180b}-files:0.1.3:0.2.0:1000:1:1700000000").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3:0.2.0:+1000:1:1700000000").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3:0.2.0:01000:1:1700000000").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3:0.2.0:1000:1:+1700000000").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3:0.2.0:1000:1:1700000000:02").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3:0.2.0:1000:1:1700000000").is_ok());
+        // GUI text sanitizers filtered only is_control: format
+        // chars survived into the search query and batch fields.
+        let (mut app, _home) = a11y_app("proof102");
+        app.set_query("files\u{202e}\u{e0100}".into());
+        assert_eq!(app.query, "files");
+        app.set_batch_field("batch-apps", "com.example.app\u{200b}".into());
+        assert_eq!(app.batch_apps, "com.example.app");
+    }
+
+    #[test]
+    fn proof107_cli_version_and_hash_spellings_are_canonical() {
+        // The inline CLI spec parsers canonicalised byte/epoch
+        // counts (proof102) but still accepted Version::parse's
+        // lenient spellings ("v1.0.0", padded) and silently
+        // lowercased an uppercase --present sha256: second
+        // spellings of one recorded version/hash, refused by
+        // --installed and the library marker parser.
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert!(parse_pending_spec("crabby-files:v0.1.3:0.2.0:1000:1:1700000000").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3: v0.2.0:1000:1:1700000000").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3:0.2.0:1000:1:1700000000").is_ok());
+        assert!(parse_relation_specs(&args(&["--depends", "app:lib@v1.0.0"])).is_err());
+        assert!(parse_relation_specs(&args(&["--depends", "app:lib@1.0.0"])).is_ok());
+        let hash = "a".repeat(64);
+        assert!(parse_present_spec(&format!("com.example.app:v2.0.0:1234:{hash}")).is_err());
+        assert!(
+            parse_present_spec(&format!("com.example.app:2.0.0:1234:{}", "A".repeat(64))).is_err()
+        );
+        assert!(parse_present_spec(&format!("com.example.app:2.0.0:1234:{hash}")).is_ok());
     }
 }
