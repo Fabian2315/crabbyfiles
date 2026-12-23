@@ -35,22 +35,34 @@
 //! it in binary form, preserving every modelled value.
 //!
 //! On Windows this reads the per-user and common (all-users)
-//! Startup folders: files directly in a folder run at login,
-//! and files under a `Disabled` subfolder are listed as
-//! disabled. That subfolder is this tab's own convention, not
-//! a Windows mechanism — Windows does not launch files from
-//! Startup subfolders, so moving a user file there stops it
-//! starting while keeping it recoverable, but other tools
-//! will not see a "disabled" state for it. Only user-folder
-//! entries can be toggled (by that move, never overwriting);
+//! Startup folders plus the registry Run/RunOnce keys
+//! (HKCU, HKLM, and the 32-bit HKLM WOW6432Node view), with
+//! the `StartupApproved` state Windows Task Manager writes
+//! (`Run` / `Run32` / `StartupFolder` under
+//! `HKCU\...\Explorer\StartupApproved`) applied to both:
+//! an app Windows has suppressed there shows Disabled here,
+//! with the disable date when the value carries one, and an
+//! unrecognised approval marker is labelled unknown, never
+//! upgraded to enabled or disabled. Folder files directly in
+//! a folder run at login, and files under a `Disabled`
+//! subfolder are listed as disabled. That subfolder is this
+//! tab's own convention, not a Windows mechanism — Windows
+//! does not launch files from Startup subfolders, so moving
+//! a user file there stops it starting while keeping it
+//! recoverable, but other tools will not see a "disabled"
+//! state for it. Only user-folder entries can be toggled (by
+//! that move, never overwriting; re-enabling one Windows
+//! suppressed also rewrites its `StartupApproved` value);
 //! common-folder entries are read-only because changing them
-//! affects every user and needs administrator rights.
+//! affects every user and needs administrator rights. Of the
+//! registry entries only HKCU Run toggles, by writing
+//! `StartupApproved\Run` exactly as Task Manager does (the
+//! Run value itself is never touched); HKLM and RunOnce
+//! entries are read-only with the reason stated on the row.
 //!
-//! Honest limits: the Windows registry Run keys and the
-//! `StartupApproved` state Task Manager itself writes are not
-//! read, so an app Windows starts (or suppresses) that way is
-//! not shown (or may show enabled here while Windows has it
-//! suppressed). `.lnk` shortcut targets are resolved for
+//! Honest limits: legacy registry `RunServices` /
+//! `RunServicesOnce` keys are not shown. `.lnk` shortcut
+//! targets are resolved for
 //! display by the MS-SHLLINK parser in
 //! [`crate::startup_binary`] (LinkInfo local/network target,
 //! environment-block target verbatim, relative path); a
@@ -85,9 +97,12 @@
 //! dir with a total-order tie-break, and Windows Run records
 //! dedupe per (scope, case-insensitive value name) — the same
 //! name in the per-user and machine keys both run on Windows,
-//! so both stay listed. The Run-record parser below is a pure
-//! model for records a future registry reader would supply;
-//! it does not read the registry itself.
+//! so both stay listed. Registry values are decoded by the
+//! pure bounded decoders below (`REG_SZ`/`REG_EXPAND_SZ`
+//! UTF-16LE; any other type is counted and skipped, never
+//! guessed) from raw values the Windows FFI reader enumerates
+//! with caps; a missing key is empty, and read errors ride in
+//! the scan note instead of silently shrinking the list.
 
 use std::path::{Path, PathBuf};
 
@@ -101,6 +116,9 @@ pub enum StartupSource {
     System,
     /// The Windows common (all-users) Startup folder.
     Common,
+    /// A machine-wide Windows registry key (HKLM Run/RunOnce,
+    /// including the 32-bit WOW6432Node view).
+    Machine,
 }
 
 impl StartupSource {
@@ -109,6 +127,7 @@ impl StartupSource {
             Self::User => "User",
             Self::System => "System",
             Self::Common => "Common",
+            Self::Machine => "Machine",
         }
     }
 }
@@ -119,8 +138,9 @@ pub enum StartupStatus {
     Enabled,
     /// `Hidden=true` (the autostart spec's off switch), the
     /// GNOME extension `X-GNOME-Autostart-enabled=false`, a
-    /// LaunchAgent `Disabled=true`, or a Windows Startup file
-    /// parked in the `Disabled` subfolder.
+    /// LaunchAgent `Disabled=true`, a Windows Startup file
+    /// parked in the `Disabled` subfolder, or a Windows entry
+    /// suppressed in `StartupApproved`.
     Disabled,
 }
 
@@ -149,6 +169,9 @@ pub enum StartupKind {
     LaunchDaemon,
     /// Windows Startup-folder file (shortcut, executable, …).
     WindowsStartupFolder,
+    /// Windows registry Run/RunOnce value (HKCU/HKLM, incl.
+    /// the 32-bit WOW6432Node view).
+    WindowsRegistryRun,
 }
 
 impl StartupKind {
@@ -158,6 +181,7 @@ impl StartupKind {
             Self::LaunchAgent => "LaunchAgent",
             Self::LaunchDaemon => "LaunchDaemon",
             Self::WindowsStartupFolder => "Windows Startup folder",
+            Self::WindowsRegistryRun => "Windows registry Run",
         }
     }
 }
@@ -193,13 +217,18 @@ impl StartupEntry {
     /// (or never to) named desktops.
     /// Whether Enable/Disable can act on this entry: XDG entries
     /// always (via the user override); LaunchAgents and Windows
-    /// Startup files only when they are the user's own;
-    /// LaunchDaemons never (boot-time, administrator-owned).
+    /// Startup files only when they are the user's own; Windows
+    /// registry entries only for HKCU Run (the scope encoded in
+    /// the id, re-validated by the toggle itself); LaunchDaemons
+    /// never (boot-time, administrator-owned).
     pub fn can_toggle(&self) -> bool {
         match self.kind {
             StartupKind::XdgDesktop => true,
             StartupKind::LaunchAgent | StartupKind::WindowsStartupFolder => {
                 self.source == StartupSource::User
+            }
+            StartupKind::WindowsRegistryRun => {
+                self.source == StartupSource::User && self.id.starts_with("registry:hkcu-run:")
             }
             StartupKind::LaunchDaemon => false,
         }
@@ -292,8 +321,8 @@ impl StartupScan {
                 "No LaunchDaemons found in {}. Services that start at boot put a .plist there. Login Items are not shown.",
                 dirs.join(" or ")
             ),
-            StartupKind::WindowsStartupFolder => format!(
-                "No Startup folder entries found in {}. Apps that start at login put a shortcut or program there. Registry Run keys are not shown.",
+            StartupKind::WindowsStartupFolder | StartupKind::WindowsRegistryRun => format!(
+                "No Startup folder or registry Run/RunOnce entries found in {} or the Run keys. Apps that start at login put a shortcut there or a value in a Run key.",
                 dirs.join(" or ")
             ),
         }
@@ -830,6 +859,10 @@ pub enum WindowsRunScope {
     LocalMachine,
     CurrentUserOnce,
     LocalMachineOnce,
+    /// HKLM `SOFTWARE\WOW6432Node\...\Run` (32-bit view).
+    LocalMachine32,
+    /// HKLM `SOFTWARE\WOW6432Node\...\RunOnce` (32-bit).
+    LocalMachineOnce32,
 }
 
 impl WindowsRunScope {
@@ -839,12 +872,110 @@ impl WindowsRunScope {
             Self::LocalMachine => "HKLM Run",
             Self::CurrentUserOnce => "HKCU RunOnce",
             Self::LocalMachineOnce => "HKLM RunOnce",
+            Self::LocalMachine32 => "HKLM (32-bit) Run",
+            Self::LocalMachineOnce32 => "HKLM (32-bit) RunOnce",
+        }
+    }
+
+    /// Stable tag encoded in a registry entry's id; the toggle
+    /// re-derives the scope from it and re-validates.
+    pub fn id_tag(self) -> &'static str {
+        match self {
+            Self::CurrentUser => "hkcu-run",
+            Self::LocalMachine => "hklm-run",
+            Self::CurrentUserOnce => "hkcu-runonce",
+            Self::LocalMachineOnce => "hklm-runonce",
+            Self::LocalMachine32 => "hklm32-run",
+            Self::LocalMachineOnce32 => "hklm32-runonce",
+        }
+    }
+
+    pub fn from_id_tag(tag: &str) -> Option<Self> {
+        [
+            Self::CurrentUser,
+            Self::LocalMachine,
+            Self::CurrentUserOnce,
+            Self::LocalMachineOnce,
+            Self::LocalMachine32,
+            Self::LocalMachineOnce32,
+        ]
+        .into_iter()
+        .find(|scope| scope.id_tag() == tag)
+    }
+
+    /// Full registry path of the key, for display.
+    pub fn registry_path(self) -> &'static str {
+        match self {
+            Self::CurrentUser => "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            Self::LocalMachine => "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            Self::CurrentUserOnce => "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+            Self::LocalMachineOnce => "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+            Self::LocalMachine32 => {
+                "HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run"
+            }
+            Self::LocalMachineOnce32 => {
+                "HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+            }
+        }
+    }
+
+    /// Subkey under `...\Explorer\StartupApproved` holding
+    /// this scope's approval state, as Task Manager writes it:
+    /// 64-bit Run entries share `Run`, the 32-bit view uses
+    /// `Run32`, and RunOnce has no approval state (it runs
+    /// once and Windows removes it).
+    pub fn startup_approved_leaf(self) -> Option<&'static str> {
+        match self {
+            Self::CurrentUser | Self::LocalMachine => Some("Run"),
+            Self::LocalMachine32 => Some("Run32"),
+            Self::CurrentUserOnce | Self::LocalMachineOnce | Self::LocalMachineOnce32 => None,
+        }
+    }
+
+    pub fn is_run_once(self) -> bool {
+        matches!(
+            self,
+            Self::CurrentUserOnce | Self::LocalMachineOnce | Self::LocalMachineOnce32
+        )
+    }
+
+    pub fn is_machine(self) -> bool {
+        matches!(
+            self,
+            Self::LocalMachine
+                | Self::LocalMachineOnce
+                | Self::LocalMachine32
+                | Self::LocalMachineOnce32
+        )
+    }
+
+    pub fn source(self) -> StartupSource {
+        if self.is_machine() {
+            StartupSource::Machine
+        } else {
+            StartupSource::User
+        }
+    }
+
+    /// Why this scope does not toggle here (`None` for HKCU
+    /// Run, the one toggleable scope).
+    pub fn read_only_reason(self) -> Option<&'static str> {
+        match self {
+            Self::CurrentUser => None,
+            Self::LocalMachine | Self::LocalMachine32 => Some(
+                "machine-wide Run entries are read-only here; this tab only \
+                 toggles your own HKCU Run entries",
+            ),
+            Self::CurrentUserOnce | Self::LocalMachineOnce | Self::LocalMachineOnce32 => Some(
+                "RunOnce entries run once at next logon and Windows then \
+                 removes them; read-only here so a one-time setup step is \
+                 not silently suppressed",
+            ),
         }
     }
 }
 
-/// One Windows Run-key record as a pure model (the registry
-/// itself is not read yet — see module docs). `disabled` is
+/// One Windows Run-key record as a pure model. `disabled` is
 /// the caller's `StartupApproved` verdict, supplied, never
 /// guessed here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -917,6 +1048,369 @@ pub fn dedupe_windows_run_records(records: Vec<WindowsRunRecord>) -> Vec<Windows
             .then_with(|| a.name.cmp(&b.name))
     });
     records
+}
+
+/// Registry value types this tab decodes. Anything else in a
+/// Run key (DWORD, binary, multi-string, …) is counted and
+/// skipped: Windows would not run it as a command line, and
+/// guessing a rendering would invent one.
+pub const REG_SZ: u32 = 1;
+pub const REG_EXPAND_SZ: u32 = 2;
+pub const REG_BINARY: u32 = 3;
+
+/// Cap on one registry value's bytes (a Run command line or a
+/// `StartupApproved` blob). Oversized values are counted and
+/// skipped, never truncated into a plausible-looking command.
+pub const MAX_REGISTRY_VALUE_BYTES: usize = 64 * 1024;
+/// Cap on values enumerated from one registry key.
+pub const MAX_REGISTRY_VALUES_PER_KEY: usize = 1024;
+
+/// One raw registry value as enumerated (name, type, bytes),
+/// before any decoding. `oversized` marks a value whose data
+/// exceeded [`MAX_REGISTRY_VALUE_BYTES`] and was therefore
+/// not read into memory; `data` is empty then.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowsRegistryValue {
+    pub name: String,
+    pub value_type: u32,
+    pub data: Vec<u8>,
+    pub oversized: bool,
+}
+
+impl WindowsRegistryValue {
+    pub fn new(name: &str, value_type: u32, data: Vec<u8>) -> Self {
+        Self {
+            name: name.to_string(),
+            value_type,
+            data,
+            oversized: false,
+        }
+    }
+}
+
+/// Why a registry value could not be decoded as a command
+/// line. Named, never guessed past.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistryValueIssue {
+    UnsupportedType(u32),
+    OddByteLength,
+    Oversized,
+    InvalidUtf16,
+}
+
+impl RegistryValueIssue {
+    pub fn label(self) -> String {
+        match self {
+            Self::UnsupportedType(ty) => format!("unsupported registry type {ty}"),
+            Self::OddByteLength => "odd byte length for UTF-16".into(),
+            Self::Oversized => "value exceeds the size cap".into(),
+            Self::InvalidUtf16 => "invalid UTF-16".into(),
+        }
+    }
+}
+
+/// Decode a `REG_SZ`/`REG_EXPAND_SZ` value: bounded UTF-16LE,
+/// stopping at the first NUL (as Windows does), environment
+/// variables kept verbatim (never expanded — expansion would
+/// need the logon session's environment, and the row must
+/// show what is actually registered).
+pub fn decode_registry_string(value: &WindowsRegistryValue) -> Result<String, RegistryValueIssue> {
+    if value.oversized || value.data.len() > MAX_REGISTRY_VALUE_BYTES {
+        return Err(RegistryValueIssue::Oversized);
+    }
+    if value.value_type != REG_SZ && value.value_type != REG_EXPAND_SZ {
+        return Err(RegistryValueIssue::UnsupportedType(value.value_type));
+    }
+    if value.data.len() % 2 != 0 {
+        return Err(RegistryValueIssue::OddByteLength);
+    }
+    let units: Vec<u16> = value
+        .data
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|u| *u != 0)
+        .collect();
+    String::from_utf16(&units).map_err(|_| RegistryValueIssue::InvalidUtf16)
+}
+
+/// The `StartupApproved` verdict for one entry, decoded from
+/// the 12-byte binary value Task Manager writes: a marker
+/// DWORD (`2` = enabled, `3` = disabled) followed, when
+/// disabled, by the FILETIME of the disable. Any other
+/// marker — or a non-binary/oversized value — is `Unknown`:
+/// labelled as such and never upgraded to a verdict, so the
+/// entry keeps the status its own registration implies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupApprovedState {
+    Enabled,
+    Disabled { disabled_at_filetime: Option<u64> },
+    Unknown { marker: Option<u8> },
+}
+
+impl StartupApprovedState {
+    pub fn is_disabled(self) -> bool {
+        matches!(self, Self::Disabled { .. })
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Enabled => "enabled in StartupApproved".into(),
+            Self::Disabled {
+                disabled_at_filetime: Some(ft),
+            } => match filetime_to_unix(ft) {
+                Some(unix) => format!(
+                    "disabled in StartupApproved since {} UTC",
+                    format_unix_utc(unix)
+                ),
+                None => "disabled in StartupApproved".into(),
+            },
+            Self::Disabled {
+                disabled_at_filetime: None,
+            } => "disabled in StartupApproved".into(),
+            Self::Unknown { marker: Some(m) } => {
+                format!("StartupApproved marker {m} not recognised; state unknown")
+            }
+            Self::Unknown { marker: None } => {
+                "StartupApproved value unreadable; state unknown".into()
+            }
+        }
+    }
+
+    /// Encode exactly as Task Manager writes it: 12 bytes,
+    /// marker DWORD then (when disabling) the disable
+    /// FILETIME, zeroes when enabling.
+    pub fn encode(enabled: bool, now_filetime: u64) -> [u8; 12] {
+        let mut out = [0u8; 12];
+        out[0] = if enabled { 2 } else { 3 };
+        if !enabled {
+            out[4..12].copy_from_slice(&now_filetime.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Decode one `StartupApproved` value. Only `REG_BINARY`
+/// within the cap decodes; anything else is `Unknown`.
+pub fn decode_startup_approved(value: &WindowsRegistryValue) -> StartupApprovedState {
+    if value.oversized
+        || value.value_type != REG_BINARY
+        || value.data.is_empty()
+        || value.data.len() > MAX_REGISTRY_VALUE_BYTES
+    {
+        return StartupApprovedState::Unknown { marker: None };
+    }
+    match value.data[0] {
+        2 => StartupApprovedState::Enabled,
+        3 => {
+            let ft = if value.data.len() >= 12 {
+                let bytes: [u8; 8] = value.data[4..12].try_into().unwrap_or([0; 8]);
+                let raw = u64::from_le_bytes(bytes);
+                (raw != 0).then_some(raw)
+            } else {
+                None
+            };
+            StartupApprovedState::Disabled {
+                disabled_at_filetime: ft,
+            }
+        }
+        marker => StartupApprovedState::Unknown {
+            marker: Some(marker),
+        },
+    }
+}
+
+/// FILETIME (100 ns ticks since 1601-01-01) to Unix seconds;
+/// `None` when it predates the Unix epoch or overflows.
+pub fn filetime_to_unix(filetime: u64) -> Option<i64> {
+    const EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    let ticks = filetime.checked_sub(EPOCH_TICKS)?;
+    i64::try_from(ticks / 10_000_000).ok()
+}
+
+/// Unix time to FILETIME, saturating (for the disable stamp).
+pub fn filetime_from_unix(unix_secs: i64, nanos: u32) -> u64 {
+    const EPOCH_SECS: i64 = 11_644_473_600;
+    let secs = unix_secs.saturating_add(EPOCH_SECS).max(0) as u64;
+    secs.saturating_mul(10_000_000)
+        .saturating_add((nanos / 100) as u64)
+}
+
+/// `YYYY-MM-DD HH:MM` in UTC for a Unix timestamp (civil-date
+/// conversion, no timezone database claimed).
+fn format_unix_utc(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        secs / 3_600,
+        (secs % 3_600) / 60
+    )
+}
+
+/// Raw values of one Run/RunOnce key, as enumerated.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowsRegistryKeyData {
+    pub scope: WindowsRunScope,
+    pub values: Vec<WindowsRegistryValue>,
+}
+
+impl Default for WindowsRunScope {
+    fn default() -> Self {
+        Self::CurrentUser
+    }
+}
+
+/// What building registry entries had to leave out, so the
+/// scan note can say it instead of silently shrinking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowsRegistryScanStats {
+    /// Values skipped (unsupported type, oversized, invalid
+    /// UTF-16, blank/hostile-only name).
+    pub skipped: usize,
+    /// Entries whose `StartupApproved` marker was not
+    /// recognised (labelled unknown on the row).
+    pub unknown_approved: usize,
+}
+
+fn approved_lookup<'a>(
+    approved: &'a [WindowsRegistryValue],
+    name: &str,
+) -> Option<StartupApprovedState> {
+    // Value names are case-insensitive on Windows. On a
+    // (hostile/merged) duplicate, Disabled wins over Enabled
+    // and Unknown over Enabled: never claim a possibly
+    // suppressed entry runs.
+    let mut found: Option<StartupApprovedState> = None;
+    for value in approved {
+        if !value.name.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let state = decode_startup_approved(value);
+        found = Some(match (found, state) {
+            (Some(prev @ StartupApprovedState::Disabled { .. }), _) => prev,
+            (_, next @ StartupApprovedState::Disabled { .. }) => next,
+            (Some(prev @ StartupApprovedState::Unknown { .. }), _) => prev,
+            (_, next) => next,
+        });
+    }
+    found
+}
+
+/// Build Startup entries from raw Run/RunOnce key values plus
+/// the `StartupApproved\Run` and `\Run32` values. Pure and
+/// deterministic regardless of input order (dedupe per scope
+/// + case-insensitive name, fail-safe Disabled-first, then a
+/// total sort). Undecodable values are counted in the stats,
+/// never guessed into rows.
+pub fn build_windows_registry_entries(
+    keys: &[WindowsRegistryKeyData],
+    approved_run: &[WindowsRegistryValue],
+    approved_run32: &[WindowsRegistryValue],
+) -> (Vec<StartupEntry>, WindowsRegistryScanStats) {
+    let mut stats = WindowsRegistryScanStats::default();
+    // (scope, lower-name) -> candidate rows; dedupe below.
+    let mut rows: Vec<StartupEntry> = Vec::new();
+    for key in keys {
+        let approved = match key.scope.startup_approved_leaf() {
+            Some("Run") => approved_run,
+            Some("Run32") => approved_run32,
+            _ => &[],
+        };
+        for value in &key.values {
+            let command_line = match decode_registry_string(value) {
+                Ok(text) => text,
+                Err(_) => {
+                    stats.skipped += 1;
+                    continue;
+                }
+            };
+            let state = approved_lookup(approved, &value.name);
+            let disabled = state.is_some_and(|s| s.is_disabled());
+            let Some(record) =
+                parse_windows_run_record(&value.name, key.scope, &command_line, disabled)
+            else {
+                stats.skipped += 1;
+                continue;
+            };
+            if matches!(state, Some(StartupApprovedState::Unknown { .. })) {
+                stats.unknown_approved += 1;
+            }
+            let mut comment = key.scope.label().to_string();
+            if let Some(state) = state {
+                comment.push_str(" · ");
+                comment.push_str(&state.label());
+            }
+            if !record.command.is_well_formed() {
+                if let Some(issue) = record.command.issue_label() {
+                    comment.push_str(" · ");
+                    comment.push_str(&issue);
+                }
+            }
+            if let Some(reason) = key.scope.read_only_reason() {
+                comment.push_str(" · read-only: ");
+                comment.push_str(reason);
+            }
+            rows.push(StartupEntry {
+                id: format!("registry:{}:{}", key.scope.id_tag(), record.name),
+                name: record.name.clone(),
+                comment: crate::bounded::truncate_chars(
+                    &sanitize_single_line(&comment),
+                    crate::bounded::MAX_NAME_CHARS,
+                ),
+                exec: crate::bounded::truncate_chars(
+                    &crate::bounded::redact_cmdline(&sanitize_display(&command_line)),
+                    crate::bounded::MAX_CMDLINE_CHARS,
+                ),
+                icon: String::new(),
+                path: PathBuf::from(format!("{}\\{}", key.scope.registry_path(), record.name)),
+                source: key.scope.source(),
+                kind: StartupKind::WindowsRegistryRun,
+                status: record.status,
+                overrides_system: false,
+                only_show_in: Vec::new(),
+                not_show_in: Vec::new(),
+            });
+        }
+    }
+    // Deterministic dedupe per (scope tag, case-insensitive
+    // name): Disabled beats Enabled, then lexical order.
+    rows.sort_by(|a, b| {
+        a.id.to_lowercase()
+            .cmp(&b.id.to_lowercase())
+            .then_with(|| a.status.is_enabled().cmp(&b.status.is_enabled()))
+            .then_with(|| a.exec.cmp(&b.exec))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    rows.dedup_by(|next, kept| next.id.eq_ignore_ascii_case(&kept.id));
+    rows.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    (rows, stats)
+}
+
+/// The scope a registry entry came from, re-derived from its
+/// id (`None` for non-registry or malformed ids).
+pub fn windows_registry_scope_of(entry: &StartupEntry) -> Option<WindowsRunScope> {
+    let rest = entry.id.strip_prefix("registry:")?;
+    let (tag, name) = rest.split_once(':')?;
+    if name.is_empty() {
+        return None;
+    }
+    WindowsRunScope::from_id_tag(tag)
 }
 
 /// The fields of one `.desktop` file this tab needs.
@@ -1482,21 +1976,10 @@ pub fn scan_startup() -> StartupScan {
     }
     #[cfg(target_os = "windows")]
     {
+        // The registry half scans even when APPDATA/ProgramData
+        // cannot locate the Startup folders; the note says so.
         let (user_dir, common_dir) = windows_startup_dirs_from_env(|k| std::env::var(k).ok());
-        if user_dir.as_os_str().is_empty() && common_dir.as_os_str().is_empty() {
-            StartupScan {
-                kind: StartupKind::WindowsStartupFolder,
-                supported: false,
-                note: Some(
-                    "APPDATA and ProgramData are not set, so the Windows \
-                     Startup folders cannot be located."
-                        .into(),
-                ),
-                ..Default::default()
-            }
-        } else {
-            scan_windows_startup_dirs(&user_dir, &common_dir)
-        }
+        scan_windows_startup(&user_dir, &common_dir)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
@@ -1505,7 +1988,7 @@ pub fn scan_startup() -> StartupScan {
             note: Some(
                 "Startup apps are not available on this platform yet \
                  (Linux XDG autostart, macOS LaunchAgents/LaunchDaemons and the \
-                 Windows Startup folders are supported)."
+                 Windows Startup folders and registry Run keys are supported)."
                     .into(),
             ),
             ..Default::default()
@@ -2486,17 +2969,445 @@ pub fn scan_windows_startup_dirs(user_dir: &Path, common_dir: &Path) -> StartupS
         },
         daemon_dirs: Vec::new(),
         supported: true,
-        note: Some(if truncated {
+        // Folder-only core: the merged Windows scan composes
+        // the full note (registry stats/errors) over this.
+        note: truncated.then(|| {
             format!(
-                "Startup folders only — registry Run keys and StartupApproved \
-                 are not read; \
-                 scan truncated at {MAX_STARTUP_ENTRIES_PER_DIR} entries per folder"
+                "Startup folder scan truncated at \
+                 {MAX_STARTUP_ENTRIES_PER_DIR} entries per folder"
             )
-        } else {
-            "Startup folders only — registry Run keys and StartupApproved \
-             are not read"
-                .into()
         }),
+    }
+}
+
+/// Merge raw registry data into a Startup-folder scan: apply
+/// `StartupApproved\StartupFolder` to folder entries (matched
+/// by file name, case-insensitively, as Task Manager keys
+/// them — a Windows-suppressed folder app stops showing
+/// enabled), append the Run/RunOnce registry entries, sort
+/// the whole list deterministically (name, then id), and
+/// compose the scan note from folder truncation, registry
+/// skips/unknown markers, and any registry read errors the
+/// caller collected. Pure: the Windows FFI reader supplies
+/// the raw values, tests supply fixtures.
+pub fn merge_windows_registry_into_scan(
+    mut scan: StartupScan,
+    keys: &[WindowsRegistryKeyData],
+    approved_run: &[WindowsRegistryValue],
+    approved_run32: &[WindowsRegistryValue],
+    approved_folder: &[WindowsRegistryValue],
+    registry_notes: &[String],
+) -> StartupScan {
+    let mut unknown_folder = 0usize;
+    for entry in &mut scan.entries {
+        if entry.kind != StartupKind::WindowsStartupFolder {
+            continue;
+        }
+        let Some(file_name) = entry
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let Some(state) = approved_lookup(approved_folder, &file_name) else {
+            continue;
+        };
+        match state {
+            StartupApprovedState::Disabled { .. } => {
+                entry.status = StartupStatus::Disabled;
+                entry.comment = crate::bounded::truncate_chars(
+                    &format!("{} · {}", entry.comment, state.label()),
+                    crate::bounded::MAX_NAME_CHARS,
+                );
+            }
+            StartupApprovedState::Unknown { .. } => {
+                unknown_folder += 1;
+                entry.comment = crate::bounded::truncate_chars(
+                    &format!("{} · {}", entry.comment, state.label()),
+                    crate::bounded::MAX_NAME_CHARS,
+                );
+            }
+            StartupApprovedState::Enabled => {}
+        }
+    }
+    let (registry_entries, stats) =
+        build_windows_registry_entries(keys, approved_run, approved_run32);
+    scan.entries.extend(registry_entries);
+    scan.entries.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(note) = scan.note.take() {
+        parts.push(note);
+    }
+    if stats.skipped > 0 {
+        parts.push(format!(
+            "{} registry value(s) skipped (unsupported type, oversized or undecodable)",
+            stats.skipped
+        ));
+    }
+    let unknown = stats.unknown_approved + unknown_folder;
+    if unknown > 0 {
+        parts.push(format!(
+            "{unknown} StartupApproved marker(s) not recognised; state unknown"
+        ));
+    }
+    parts.extend(registry_notes.iter().cloned());
+    scan.note = if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    };
+    scan
+}
+
+/// The full Windows Startup scan: Startup folders merged with
+/// the registry Run/RunOnce keys and `StartupApproved` state.
+/// On Windows the raw registry values come from the FFI reader
+/// below (missing key = empty, errors in the scan note); on
+/// other platforms the registry half is honestly absent and
+/// the note says so (this entry point is only wired live on
+/// Windows; elsewhere it exists for tests/hosts).
+pub fn scan_windows_startup(user_dir: &Path, common_dir: &Path) -> StartupScan {
+    let scan = scan_windows_startup_dirs(user_dir, common_dir);
+    let mut notes: Vec<String> = Vec::new();
+    if user_dir.as_os_str().is_empty() && common_dir.as_os_str().is_empty() {
+        notes.push(
+            "APPDATA and ProgramData are not set, so the Startup folders \
+             cannot be located; registry entries only"
+                .into(),
+        );
+    }
+    #[cfg(windows)]
+    {
+        let (keys, run, run32, folder, mut read_notes) = windows_registry::read_all();
+        notes.append(&mut read_notes);
+        merge_windows_registry_into_scan(scan, &keys, &run, &run32, &folder, &notes)
+    }
+    #[cfg(not(windows))]
+    {
+        notes.push("registry Run keys are only read on Windows".into());
+        merge_windows_registry_into_scan(scan, &[], &[], &[], &[], &notes)
+    }
+}
+
+/// Write one `StartupApproved` value exactly as Task Manager
+/// does (12-byte binary under
+/// `HKCU\...\Explorer\StartupApproved\<leaf>`), leaving the
+/// Run value / Startup file itself untouched.
+fn write_startup_approved(leaf: &str, name: &str, enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows_registry::write_approved(leaf, name, enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (leaf, name, enabled);
+        Err(
+            "StartupApproved can only be written on Windows; this build is \
+             not running there"
+                .into(),
+        )
+    }
+}
+
+/// Real Windows registry reader/writer: direct `advapi32`
+/// FFI, no new dependency. Enumeration is capped (values per
+/// key, bytes per value), handles close via RAII, a missing
+/// key reads as empty, and every other failure is returned
+/// as a note for the scan instead of silently shrinking it.
+/// Never run on real Windows yet — compile-checked for
+/// `x86_64-pc-windows-gnu`, pure decoders tested on Linux.
+#[cfg(windows)]
+mod windows_registry {
+    use super::{
+        filetime_from_unix, StartupApprovedState, WindowsRegistryKeyData, WindowsRegistryValue,
+        WindowsRunScope, MAX_REGISTRY_VALUES_PER_KEY, MAX_REGISTRY_VALUE_BYTES, REG_BINARY,
+    };
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_MORE_DATA: i32 = 234;
+    const ERROR_NO_MORE_ITEMS: i32 = 259;
+    /// Longest registry value name (16,383 chars) plus NUL.
+    const MAX_VALUE_NAME_CHARS: usize = 16_384;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            sub_key: *const u16,
+            options: u32,
+            desired: u32,
+            result: *mut isize,
+        ) -> i32;
+        fn RegCreateKeyExW(
+            hkey: isize,
+            sub_key: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            desired: u32,
+            security: *mut core::ffi::c_void,
+            result: *mut isize,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegEnumValueW(
+            hkey: isize,
+            index: u32,
+            value_name: *mut u16,
+            name_len: *mut u32,
+            reserved: *mut u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: u32,
+            value_type: u32,
+            data: *const u8,
+            data_len: u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    struct RegKey(isize);
+    impl Drop for RegKey {
+        fn drop(&mut self) {
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    fn hive_and_subkey(scope: WindowsRunScope) -> (isize, &'static str) {
+        let run = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+        let run_once = "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
+        let run32 = "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run";
+        let run_once32 = "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
+        match scope {
+            WindowsRunScope::CurrentUser => (HKEY_CURRENT_USER, run),
+            WindowsRunScope::CurrentUserOnce => (HKEY_CURRENT_USER, run_once),
+            WindowsRunScope::LocalMachine => (HKEY_LOCAL_MACHINE, run),
+            WindowsRunScope::LocalMachineOnce => (HKEY_LOCAL_MACHINE, run_once),
+            WindowsRunScope::LocalMachine32 => (HKEY_LOCAL_MACHINE, run32),
+            WindowsRunScope::LocalMachineOnce32 => (HKEY_LOCAL_MACHINE, run_once32),
+        }
+    }
+
+    /// Enumerate one key's values with caps. Missing key =
+    /// empty, no note; any other failure = note naming the
+    /// key and the Windows error code.
+    fn read_key(
+        hive: isize,
+        sub_key: &str,
+        label: &str,
+    ) -> (Vec<WindowsRegistryValue>, Option<String>) {
+        let sub = wide(sub_key);
+        let mut handle: isize = 0;
+        let rc = unsafe { RegOpenKeyExW(hive, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut handle) };
+        if rc == ERROR_FILE_NOT_FOUND {
+            return (Vec::new(), None);
+        }
+        if rc != 0 {
+            return (
+                Vec::new(),
+                Some(format!("{label} could not be read: Windows error {rc}")),
+            );
+        }
+        let key = RegKey(handle);
+        let mut values = Vec::new();
+        let mut note = None;
+        let mut name_buf = vec![0u16; MAX_VALUE_NAME_CHARS];
+        for index in 0..MAX_REGISTRY_VALUES_PER_KEY as u32 {
+            // Probe first (no data buffer) to learn type/size.
+            let mut name_len = MAX_VALUE_NAME_CHARS as u32;
+            let mut value_type: u32 = 0;
+            let mut data_len: u32 = 0;
+            let rc = unsafe {
+                RegEnumValueW(
+                    key.0,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    core::ptr::null_mut(),
+                    &mut value_type,
+                    core::ptr::null_mut(),
+                    &mut data_len,
+                )
+            };
+            if rc == ERROR_NO_MORE_ITEMS {
+                return (values, note);
+            }
+            if rc != 0 && rc != ERROR_MORE_DATA {
+                note = Some(format!(
+                    "{label} enumeration stopped at value {index}: Windows error {rc}"
+                ));
+                return (values, note);
+            }
+            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            if data_len as usize > MAX_REGISTRY_VALUE_BYTES {
+                values.push(WindowsRegistryValue {
+                    name,
+                    value_type,
+                    data: Vec::new(),
+                    oversized: true,
+                });
+                continue;
+            }
+            // Re-read with a data buffer sized from the probe.
+            // A value that grew in between reports MORE_DATA;
+            // record it oversized rather than guessing.
+            let mut data = vec![0u8; data_len as usize];
+            let mut name_len2 = MAX_VALUE_NAME_CHARS as u32;
+            let mut type2: u32 = 0;
+            let mut data_len2 = data_len;
+            let rc = unsafe {
+                RegEnumValueW(
+                    key.0,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len2,
+                    core::ptr::null_mut(),
+                    &mut type2,
+                    data.as_mut_ptr(),
+                    &mut data_len2,
+                )
+            };
+            if rc != 0 {
+                values.push(WindowsRegistryValue {
+                    name,
+                    value_type,
+                    data: Vec::new(),
+                    oversized: true,
+                });
+                continue;
+            }
+            data.truncate(data_len2 as usize);
+            values.push(WindowsRegistryValue {
+                name: String::from_utf16_lossy(&name_buf[..name_len2 as usize]),
+                value_type: type2,
+                data,
+                oversized: false,
+            });
+        }
+        note = Some(format!(
+            "{label} scan truncated at {MAX_REGISTRY_VALUES_PER_KEY} values"
+        ));
+        (values, note)
+    }
+
+    /// All Run/RunOnce scopes plus the three StartupApproved
+    /// leaves, with read notes for anything that failed.
+    pub fn read_all() -> (
+        Vec<WindowsRegistryKeyData>,
+        Vec<WindowsRegistryValue>,
+        Vec<WindowsRegistryValue>,
+        Vec<WindowsRegistryValue>,
+        Vec<String>,
+    ) {
+        let mut notes = Vec::new();
+        let mut keys = Vec::new();
+        for scope in [
+            WindowsRunScope::CurrentUser,
+            WindowsRunScope::LocalMachine,
+            WindowsRunScope::CurrentUserOnce,
+            WindowsRunScope::LocalMachineOnce,
+            WindowsRunScope::LocalMachine32,
+            WindowsRunScope::LocalMachineOnce32,
+        ] {
+            let (hive, sub_key) = hive_and_subkey(scope);
+            let (values, note) = read_key(hive, sub_key, scope.label());
+            if let Some(note) = note {
+                notes.push(note);
+            }
+            keys.push(WindowsRegistryKeyData { scope, values });
+        }
+        let mut approved = Vec::new();
+        for leaf in ["Run", "Run32", "StartupFolder"] {
+            let sub_key = format!(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\{leaf}"
+            );
+            let (values, note) = read_key(
+                HKEY_CURRENT_USER,
+                &sub_key,
+                &format!("StartupApproved\\{leaf}"),
+            );
+            if let Some(note) = note {
+                notes.push(note);
+            }
+            approved.push(values);
+        }
+        let mut iter = approved.into_iter();
+        (
+            keys,
+            iter.next().unwrap_or_default(),
+            iter.next().unwrap_or_default(),
+            iter.next().unwrap_or_default(),
+            notes,
+        )
+    }
+
+    pub fn write_approved(leaf: &str, name: &str, enabled: bool) -> Result<(), String> {
+        let sub_key = format!(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\{leaf}"
+        );
+        let sub = wide(&sub_key);
+        let mut handle: isize = 0;
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                0,
+                core::ptr::null(),
+                0,
+                KEY_SET_VALUE,
+                core::ptr::null_mut(),
+                &mut handle,
+                core::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "could not open StartupApproved\\{leaf} for writing: Windows error {rc}"
+            ));
+        }
+        let key = RegKey(handle);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let data = StartupApprovedState::encode(
+            enabled,
+            filetime_from_unix(now.as_secs() as i64, now.subsec_nanos()),
+        );
+        let value_name = wide(name);
+        let rc = unsafe {
+            RegSetValueExW(
+                key.0,
+                value_name.as_ptr(),
+                0,
+                REG_BINARY,
+                data.as_ptr(),
+                data.len() as u32,
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "could not write StartupApproved\\{leaf} value {name:?}: Windows error {rc}"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -2580,6 +3491,24 @@ fn set_windows_startup_enabled(
     };
     let dest = dest_dir.join(&file_name);
     if dest == entry.path {
+        if enabled && !entry.status.is_enabled() && !in_disabled {
+            // In the Startup root yet listed Disabled: Windows
+            // suppressed it in StartupApproved. Enabling means
+            // rewriting that value, as Task Manager does; the
+            // file itself does not move.
+            write_startup_approved("StartupFolder", &file_name, true).map_err(|e| {
+                format!(
+                    "{} is disabled in StartupApproved and could not be \
+                     re-enabled: {e}",
+                    entry.name
+                )
+            })?;
+            return Ok(format!(
+                "{} enabled — rewrote its StartupApproved\\StartupFolder \
+                 value (file untouched; takes effect at next login).",
+                entry.name
+            ));
+        }
         return Ok(format!(
             "{} is already {}.",
             entry.name,
@@ -2628,14 +3557,32 @@ fn set_windows_startup_enabled(
             dest.display()
         )
     })?;
-    Ok(format!(
+    let message = format!(
         "{} {} — moved {} to {} (takes effect at next login; the Disabled \
          subfolder is this tab's convention, not a Windows setting).",
         entry.name,
         if enabled { "enabled" } else { "disabled" },
         entry.path.display(),
         dest.display()
-    ))
+    );
+    // A file Windows also suppressed in StartupApproved would
+    // stay suppressed after the move; clear that too, and say
+    // plainly if the write failed (the move already landed).
+    #[cfg(windows)]
+    let message = if enabled {
+        let mut message = message;
+        match write_startup_approved("StartupFolder", &file_name, true) {
+            Ok(()) => message.push_str(" StartupApproved value set enabled."),
+            Err(e) => message.push_str(&format!(
+                " Warning: StartupApproved could not be updated ({e}); \
+                 Windows may still suppress it."
+            )),
+        }
+        message
+    } else {
+        message
+    };
+    Ok(message)
 }
 
 /// Set the top-level `Disabled` key of a LaunchAgent plist,
@@ -2973,6 +3920,50 @@ fn set_launch_agent_enabled(
     ))
 }
 
+/// Toggle one registry Run entry. Only HKCU Run toggles, by
+/// writing `StartupApproved\Run` exactly as Task Manager
+/// does — the Run value itself is never edited or deleted, so
+/// re-enabling restores the original command byte for byte.
+/// HKLM (incl. 32-bit) and RunOnce entries refuse with the
+/// reason. The scope and value name are re-derived from the
+/// entry id and re-validated; nothing in the row is trusted.
+fn set_windows_registry_enabled(entry: &StartupEntry, enabled: bool) -> Result<String, String> {
+    let Some(scope) = windows_registry_scope_of(entry) else {
+        return Err(format!("refusing suspicious startup id {:?}", entry.id));
+    };
+    if let Some(reason) = scope.read_only_reason() {
+        return Err(format!(
+            "{} is a {} entry; {}.",
+            entry.name,
+            scope.label(),
+            reason
+        ));
+    }
+    let name = entry
+        .id
+        .strip_prefix("registry:hkcu-run:")
+        .unwrap_or_default();
+    if name.is_empty()
+        || name.contains('\0')
+        || name.chars().count() > crate::bounded::MAX_NAME_CHARS
+    {
+        return Err(format!("refusing suspicious startup id {:?}", entry.id));
+    }
+    write_startup_approved("Run", name, enabled).map_err(|e| {
+        format!(
+            "could not {} {}: {e}",
+            if enabled { "enable" } else { "disable" },
+            entry.name
+        )
+    })?;
+    Ok(format!(
+        "{} {} — wrote StartupApproved\\Run value {name:?} (the Run value \
+         itself is untouched; takes effect at next login).",
+        entry.name,
+        if enabled { "enabled" } else { "disabled" }
+    ))
+}
+
 /// Enable or disable one entry. XDG entries write the user
 /// override — never edit a system file; the override starts
 /// from the winning file's current contents (so Name/Exec/Icon
@@ -2981,7 +3972,9 @@ fn set_launch_agent_enabled(
 /// the `Disabled` key in the user's own plist; system agents
 /// and LaunchDaemons refuse honestly. Windows Startup files move into or out of
 /// the user folder's `Disabled` subfolder, never overwriting;
-/// common-folder entries refuse honestly. Returns a human
+/// common-folder entries refuse honestly. Registry entries
+/// toggle only for HKCU Run, via `StartupApproved`; HKLM and
+/// RunOnce refuse with the reason. Returns a human
 /// summary of exactly what was written or moved where.
 pub fn set_startup_enabled(
     entry: &StartupEntry,
@@ -3009,6 +4002,9 @@ pub fn set_startup_enabled(
     }
     if entry.kind == StartupKind::WindowsStartupFolder {
         return set_windows_startup_enabled(entry, enabled, user_dir);
+    }
+    if entry.kind == StartupKind::WindowsRegistryRun {
+        return set_windows_registry_enabled(entry, enabled);
     }
     // Path traversal guard: the id comes from a directory listing,
     // but refuse anything that is not a plain .desktop file name
@@ -3801,11 +4797,9 @@ mod tests {
             "{}",
             entry.comment
         );
-        assert!(
-            !scan.note.as_deref().unwrap().contains(".lnk targets"),
-            "{:?}",
-            scan.note
-        );
+        // Folder-only core: no caveat note when nothing was
+        // truncated (the merged scan composes registry notes).
+        assert_eq!(scan.note, None);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3956,13 +4950,14 @@ mod tests {
             StartupStatus::Disabled
         );
         assert!(!scan.entries.iter().any(|e| e.name.contains("desktop")));
-        assert!(scan.note.as_deref().unwrap().contains("Run keys"));
+        assert_eq!(scan.note, None, "folder-only scan, nothing truncated");
         assert!(scan.summary_label().contains("5 startup apps · 3 enabled"));
         // Missing folders scan as empty and explain themselves.
         let empty = scan_windows_startup_dirs(&base.join("no-user"), &base.join("no-common"));
         assert!(empty.entries.is_empty());
-        assert!(empty.empty_message().contains("No Startup folder entries"));
-        assert!(empty.empty_message().contains("Run keys are not shown"));
+        assert!(empty
+            .empty_message()
+            .contains("No Startup folder or registry Run/RunOnce entries"));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4828,6 +5823,355 @@ mod tests {
             }
             let _ = parse_launch_agent(&text);
             let _ = parse_windows_run_record(&text, WindowsRunScope::CurrentUser, &text, false);
+        }
+    }
+
+    fn utf16le(text: &str) -> Vec<u8> {
+        text.encode_utf16()
+            .chain([0])
+            .flat_map(|u| u.to_le_bytes())
+            .collect()
+    }
+
+    fn reg_value(name: &str, value_type: u32, data: Vec<u8>) -> WindowsRegistryValue {
+        WindowsRegistryValue::new(name, value_type, data)
+    }
+
+    fn approved_value(name: &str, data: [u8; 12]) -> WindowsRegistryValue {
+        reg_value(name, REG_BINARY, data.to_vec())
+    }
+
+    #[test]
+    fn registry_string_decoding_is_bounded_and_never_guessed() {
+        let sz = reg_value("A", REG_SZ, utf16le("\"C:\\Tools\\a.exe\" /bg"));
+        assert_eq!(
+            decode_registry_string(&sz).unwrap(),
+            "\"C:\\Tools\\a.exe\" /bg"
+        );
+        // REG_EXPAND_SZ kept verbatim, never expanded.
+        let expand = reg_value("B", REG_EXPAND_SZ, utf16le("%ProgramFiles%\\b.exe"));
+        assert_eq!(
+            decode_registry_string(&expand).unwrap(),
+            "%ProgramFiles%\\b.exe"
+        );
+        // Interior NUL terminates, as Windows reads it.
+        let mut data = utf16le("a.exe");
+        data.extend(utf16le("ignored.exe"));
+        assert_eq!(
+            decode_registry_string(&reg_value("C", REG_SZ, data)).unwrap(),
+            "a.exe"
+        );
+        // Other types, odd length, lone surrogate, oversized:
+        // refused by name, never rendered as a command.
+        assert_eq!(
+            decode_registry_string(&reg_value("D", 4, vec![1, 0, 0, 0])),
+            Err(RegistryValueIssue::UnsupportedType(4))
+        );
+        assert_eq!(
+            decode_registry_string(&reg_value("E", REG_SZ, vec![0x61])),
+            Err(RegistryValueIssue::OddByteLength)
+        );
+        assert_eq!(
+            decode_registry_string(&reg_value("F", REG_SZ, vec![0x00, 0xD8, 0, 0])),
+            Err(RegistryValueIssue::InvalidUtf16)
+        );
+        let mut big = reg_value("G", REG_SZ, vec![0; MAX_REGISTRY_VALUE_BYTES + 2]);
+        assert_eq!(
+            decode_registry_string(&big),
+            Err(RegistryValueIssue::Oversized)
+        );
+        big.data.clear();
+        big.oversized = true;
+        assert_eq!(
+            decode_registry_string(&big),
+            Err(RegistryValueIssue::Oversized)
+        );
+    }
+
+    #[test]
+    fn startup_approved_decodes_markers_and_disable_time() {
+        let ft = filetime_from_unix(1_767_225_600, 0); // 2026-01-01 00:00 UTC
+        assert_eq!(filetime_to_unix(ft), Some(1_767_225_600));
+        assert_eq!(filetime_to_unix(0), None);
+        let enabled = StartupApprovedState::encode(true, ft);
+        assert_eq!(enabled, [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            decode_startup_approved(&approved_value("A", enabled)),
+            StartupApprovedState::Enabled
+        );
+        let disabled = StartupApprovedState::encode(false, ft);
+        assert_eq!(disabled[0], 3);
+        let state = decode_startup_approved(&approved_value("A", disabled));
+        assert_eq!(
+            state,
+            StartupApprovedState::Disabled {
+                disabled_at_filetime: Some(ft)
+            }
+        );
+        assert!(
+            state.label().contains("2026-01-01 00:00"),
+            "{}",
+            state.label()
+        );
+        // Unknown marker: labelled, never upgraded.
+        let mut unknown = [0u8; 12];
+        unknown[0] = 6;
+        let state = decode_startup_approved(&approved_value("A", unknown));
+        assert_eq!(state, StartupApprovedState::Unknown { marker: Some(6) });
+        assert!(!state.is_disabled());
+        assert!(state.label().contains("not recognised"));
+        // Non-binary / empty / oversized: unknown, not a verdict.
+        for value in [
+            reg_value("A", REG_SZ, utf16le("x")),
+            reg_value("A", REG_BINARY, Vec::new()),
+            WindowsRegistryValue {
+                name: "A".into(),
+                value_type: REG_BINARY,
+                data: Vec::new(),
+                oversized: true,
+            },
+        ] {
+            assert_eq!(
+                decode_startup_approved(&value),
+                StartupApprovedState::Unknown { marker: None }
+            );
+        }
+        // Short disabled value without a timestamp still reads disabled.
+        assert_eq!(
+            decode_startup_approved(&reg_value("A", REG_BINARY, vec![3, 0, 0, 0])),
+            StartupApprovedState::Disabled {
+                disabled_at_filetime: None
+            }
+        );
+    }
+
+    #[test]
+    fn registry_entries_cover_scopes_approved_and_skips() {
+        use WindowsRunScope::*;
+        let ft = filetime_from_unix(1_767_225_600, 0);
+        let keys = vec![
+            WindowsRegistryKeyData {
+                scope: CurrentUser,
+                values: vec![
+                    reg_value("Sync", REG_SZ, utf16le("\"C:\\Sync\\sync.exe\"")),
+                    reg_value("DwordThing", 4, vec![1, 0, 0, 0]),
+                    reg_value("  ", REG_SZ, utf16le("C:\\x.exe")),
+                ],
+            },
+            WindowsRegistryKeyData {
+                scope: LocalMachine,
+                values: vec![reg_value(
+                    "Sync",
+                    REG_EXPAND_SZ,
+                    utf16le("%ProgramFiles%\\sync.exe"),
+                )],
+            },
+            WindowsRegistryKeyData {
+                scope: LocalMachine32,
+                values: vec![reg_value(
+                    "Legacy",
+                    REG_SZ,
+                    utf16le("C:\\Legacy\\legacy.exe"),
+                )],
+            },
+            WindowsRegistryKeyData {
+                scope: CurrentUserOnce,
+                values: vec![reg_value("Sync", REG_SZ, utf16le("C:\\Setup\\finish.exe"))],
+            },
+            WindowsRegistryKeyData {
+                scope: LocalMachineOnce32,
+                values: vec![reg_value(
+                    "Once32",
+                    REG_SZ,
+                    utf16le("C:\\Setup\\once32.exe"),
+                )],
+            },
+        ];
+        // Run approval disables both Run scopes named Sync
+        // (case-insensitive) but not the RunOnce of that name;
+        // Run32 approval is a separate leaf.
+        let approved_run = vec![approved_value(
+            "sync",
+            StartupApprovedState::encode(false, ft),
+        )];
+        let approved_run32 = vec![approved_value(
+            "Legacy",
+            StartupApprovedState::encode(true, 0),
+        )];
+        let (entries, stats) =
+            build_windows_registry_entries(&keys, &approved_run, &approved_run32);
+        assert_eq!(stats.skipped, 2, "DWORD + blank name counted");
+        assert_eq!(entries.len(), 5);
+        let by_id = |id: &str| entries.iter().find(|e| e.id == id).unwrap();
+        let hkcu = by_id("registry:hkcu-run:Sync");
+        assert_eq!(hkcu.kind, StartupKind::WindowsRegistryRun);
+        assert_eq!(hkcu.kind.label(), "Windows registry Run");
+        assert_eq!(hkcu.status, StartupStatus::Disabled);
+        assert!(hkcu
+            .comment
+            .contains("disabled in StartupApproved since 2026-01-01"));
+        assert!(hkcu.can_toggle(), "HKCU Run is the toggleable scope");
+        let hklm = by_id("registry:hklm-run:Sync");
+        assert_eq!(hklm.source, StartupSource::Machine);
+        assert_eq!(hklm.status, StartupStatus::Disabled);
+        assert!(!hklm.can_toggle());
+        assert!(hklm.comment.contains("read-only: machine-wide"));
+        let legacy = by_id("registry:hklm32-run:Legacy");
+        assert_eq!(legacy.status, StartupStatus::Enabled);
+        assert!(legacy.comment.contains("HKLM (32-bit) Run"));
+        let once = by_id("registry:hkcu-runonce:Sync");
+        assert_eq!(
+            once.status,
+            StartupStatus::Enabled,
+            "RunOnce has no approval state"
+        );
+        assert!(!once.can_toggle());
+        assert!(once.comment.contains("read-only: RunOnce"));
+        assert!(!by_id("registry:hklm32-runonce:Once32").can_toggle());
+        // Deterministic regardless of key/value order.
+        let mut reversed = keys.clone();
+        reversed.reverse();
+        for key in &mut reversed {
+            key.values.reverse();
+        }
+        let (again, _) = build_windows_registry_entries(&reversed, &approved_run, &approved_run32);
+        assert_eq!(again, entries);
+        // Unknown approval marker: row stays enabled, labelled.
+        let mut marker = [0u8; 12];
+        marker[0] = 9;
+        let (entries, stats) =
+            build_windows_registry_entries(&keys[..1], &[approved_value("Sync", marker)], &[]);
+        assert_eq!(stats.unknown_approved, 1);
+        let sync = entries.iter().find(|e| e.name == "Sync").unwrap();
+        assert_eq!(sync.status, StartupStatus::Enabled);
+        assert!(sync.comment.contains("marker 9 not recognised"));
+    }
+
+    #[test]
+    fn merge_applies_startup_folder_approval_and_notes() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-tm-registry-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (user, common) = (base.join("user"), base.join("common"));
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&common).unwrap();
+        std::fs::write(user.join("Chat.lnk"), b"not a real shortcut").unwrap();
+        std::fs::write(user.join("Sync.lnk"), b"not a real shortcut").unwrap();
+        let folder = scan_windows_startup_dirs(&user, &common);
+        assert_eq!(folder.entries.len(), 2);
+        let ft = filetime_from_unix(1_767_225_600, 0);
+        let keys = vec![WindowsRegistryKeyData {
+            scope: WindowsRunScope::CurrentUser,
+            values: vec![
+                reg_value("Agent", REG_SZ, utf16le("C:\\Agent\\agent.exe")),
+                reg_value("Bad", 7, vec![0; 4]),
+            ],
+        }];
+        let scan = merge_windows_registry_into_scan(
+            folder,
+            &keys,
+            &[],
+            &[],
+            &[approved_value(
+                "chat.LNK",
+                StartupApprovedState::encode(false, ft),
+            )],
+            &["HKLM Run could not be read: Windows error 5".to_string()],
+        );
+        // Sorted by name across folder + registry rows.
+        let names: Vec<&str> = scan.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Agent", "Chat", "Sync"]);
+        let chat = scan.entries.iter().find(|e| e.name == "Chat").unwrap();
+        assert_eq!(
+            chat.status,
+            StartupStatus::Disabled,
+            "Windows-suppressed folder app must not show enabled"
+        );
+        assert!(chat.comment.contains("disabled in StartupApproved"));
+        assert_eq!(scan.enabled_count(), 2);
+        let note = scan.note.clone().unwrap();
+        assert!(note.contains("1 registry value(s) skipped"), "{note}");
+        assert!(note.contains("Windows error 5"), "{note}");
+        // Re-enabling the suppressed folder entry off Windows
+        // refuses honestly (the write needs the registry).
+        #[cfg(not(windows))]
+        {
+            let err = set_startup_enabled(chat, true, &user).unwrap_err();
+            assert!(err.contains("StartupApproved"), "{err}");
+            assert!(user.join("Chat.lnk").exists(), "file must not move");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn registry_toggle_refuses_read_only_scopes() {
+        let mk = |id: &str, source: StartupSource| StartupEntry {
+            id: id.into(),
+            name: "Thing".into(),
+            comment: String::new(),
+            exec: "C:\\Thing\\thing.exe".into(),
+            icon: String::new(),
+            path: PathBuf::from("HKCU\\Run\\Thing"),
+            source,
+            kind: StartupKind::WindowsRegistryRun,
+            status: StartupStatus::Enabled,
+            overrides_system: false,
+            only_show_in: Vec::new(),
+            not_show_in: Vec::new(),
+        };
+        let dir = Path::new("");
+        let err = set_startup_enabled(
+            &mk("registry:hklm-run:Thing", StartupSource::Machine),
+            false,
+            dir,
+        )
+        .unwrap_err();
+        assert!(err.contains("machine-wide"), "{err}");
+        let err = set_startup_enabled(
+            &mk("registry:hkcu-runonce:Thing", StartupSource::User),
+            false,
+            dir,
+        )
+        .unwrap_err();
+        assert!(err.contains("RunOnce"), "{err}");
+        let err = set_startup_enabled(&mk("registry:bogus:Thing", StartupSource::User), false, dir)
+            .unwrap_err();
+        assert!(err.contains("suspicious"), "{err}");
+        // HKCU Run is the toggleable scope; off Windows the
+        // write itself refuses honestly instead of faking it.
+        #[cfg(not(windows))]
+        {
+            let err = set_startup_enabled(
+                &mk("registry:hkcu-run:Thing", StartupSource::User),
+                false,
+                dir,
+            )
+            .unwrap_err();
+            assert!(err.contains("only be written on Windows"), "{err}");
+        }
+    }
+
+    #[test]
+    fn registry_decoders_never_panic_on_mutation() {
+        let mut seed: u64 = 0x5eed_1234;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as u32
+        };
+        for _ in 0..512 {
+            let len = (next() % 64) as usize;
+            let data: Vec<u8> = (0..len).map(|_| (next() % 256) as u8).collect();
+            let value = reg_value("X", next() % 8, data);
+            let _ = decode_registry_string(&value);
+            let _ = decode_startup_approved(&value);
+            let _ = build_windows_registry_entries(
+                &[WindowsRegistryKeyData {
+                    scope: WindowsRunScope::CurrentUser,
+                    values: vec![value],
+                }],
+                &[],
+                &[],
+            );
         }
     }
 }

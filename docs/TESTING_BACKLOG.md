@@ -1298,7 +1298,10 @@ app, the testing still owed before the app can be called done.
 - [ ] Real-Mac proof: libproc sampler, NET_RT_IFLIST2 + IOKit
       disk statistics — compile-checked only, never run on a Mac
 - [ ] Startup tab backends (XDG autostart, LaunchAgents, Windows
-      Run keys) on each real OS
+      Startup folders + registry Run/RunOnce + StartupApproved
+      read/write) on each real OS — Windows registry half landed
+      2026-12-22 compile-checked for x86_64-pc-windows-gnu with
+      pure-model Linux tests only, never run on real Windows
 - [ ] Tasks/export hardening on real Windows/macOS: startup
       scan caps, atomic toggle writes and canonical-parent
       refusal are Linux-tested with temp dirs/symlinks only;

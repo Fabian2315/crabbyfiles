@@ -971,8 +971,11 @@ impl AgentApi {
     }
 
     /// List startup apps (Linux XDG autostart, macOS
-    /// LaunchAgents; other platforms report one
-    /// `supported: false` row explaining why).
+    /// LaunchAgents/LaunchDaemons, Windows Startup folders
+    /// and registry Run/RunOnce with `StartupApproved` state;
+    /// other platforms report one `supported: false` row
+    /// explaining why). Each row's `kind` names the mechanism
+    /// (e.g. "Windows registry Run").
     /// Read-only under `can_read`; `Exec=` lines need
     /// `can_read_cmdline` and are audited when included. There
     /// is deliberately no enable/disable verb here.
