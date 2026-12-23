@@ -65,7 +65,7 @@ impl ColorInfo {
                     !c.is_control()
                         && !matches!(
                             c,
-                            '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                            '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
                         )
                 })
                 .take(512)
@@ -244,6 +244,7 @@ fn webp_iccp(data: &[u8]) -> Option<Vec<u8>> {
     let mut found: Option<Vec<u8>> = None;
     let mut vp8x_icc_flag: Option<bool> = None;
     let mut seen_image = false;
+    let mut first = true;
     while pos + 8 <= end {
         let kind = &data[pos..pos + 4];
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
@@ -253,7 +254,7 @@ fn webp_iccp(data: &[u8]) -> Option<Vec<u8>> {
         }
         match kind {
             b"VP8X" => {
-                if vp8x_icc_flag.is_some() || len != 10 {
+                if vp8x_icc_flag.is_some() || len != 10 || !first {
                     return None;
                 }
                 vp8x_icc_flag = Some(body[0] & 0x20 != 0);
@@ -270,12 +271,16 @@ fn webp_iccp(data: &[u8]) -> Option<Vec<u8>> {
             }
             _ => {}
         }
+        first = false;
         pos = pos.checked_add(8 + len + (len & 1))?;
     }
     if pos != end {
         return None; // partial trailing chunk
     }
-    if vp8x_icc_flag == Some(false) && found.is_some() {
+    // ICCP is only legal in an extended file: no VP8X
+    // (or a clear ICC flag) voids the claim, as audit
+    // already errors on the same container.
+    if vp8x_icc_flag != Some(true) && found.is_some() {
         return None;
     }
     found
@@ -304,6 +309,13 @@ struct Profile {
     /// the authoritative transform, so name/primaries
     /// passthrough must not fire past it.
     has_a2b0: bool,
+    /// Any transform tag at all (XYZ/TRC/A2B*/B2A*), even
+    /// partial: name-only sRGB recognition is only for
+    /// profiles carrying no transform data.
+    has_transform_data: bool,
+    /// Header illuminant/reserved fields are sane (D50
+    /// or unspecified, reserved zero).
+    header_sane: bool,
 }
 
 /// Parsed A2B0 lut8/lut16. Table/CLUT values normalized 0..1;
@@ -873,12 +885,20 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
             // All-zero or +/-1000 "primaries" claimed a
             // conversion and rendered black/saturated.
             let cols = [r, g, b];
-            let sane = cols.iter().all(|c| {
-                c.iter().all(|v| v.is_finite() && (-0.25..=2.0).contains(v)) && c[1] > 0.001
-            }) && (0..3).all(|row| {
-                let sum: f64 = cols.iter().map(|c| c[row]).sum();
-                (0.25..=1.75).contains(&sum)
-            });
+            // (Near-)singular primaries (identical columns)
+            // collapse every colour to a gray ramp while
+            // claiming a conversion.
+            let det = cols[0][0] * (cols[1][1] * cols[2][2] - cols[1][2] * cols[2][1])
+                - cols[1][0] * (cols[0][1] * cols[2][2] - cols[0][2] * cols[2][1])
+                + cols[2][0] * (cols[0][1] * cols[1][2] - cols[0][2] * cols[1][1]);
+            let sane = det.abs() > 0.005
+                && cols.iter().all(|c| {
+                    c.iter().all(|v| v.is_finite() && (-0.25..=2.0).contains(v)) && c[1] > 0.001
+                })
+                && (0..3).all(|row| {
+                    let sum: f64 = cols.iter().map(|c| c[row]).sum();
+                    (0.25..=1.75).contains(&sum)
+                });
             sane.then_some(cols)
         }
         _ => None,
@@ -904,6 +924,41 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
             .map(LutKind::Mft)
             .or_else(|| parse_mab(t, pcs_lab).map(LutKind::Mab))
     });
+    let has_transform_data = (0..count).any(|i| {
+        p.get(132 + i * 12..136 + i * 12).is_some_and(|sig| {
+            matches!(
+                sig,
+                b"rXYZ"
+                    | b"gXYZ"
+                    | b"bXYZ"
+                    | b"rTRC"
+                    | b"gTRC"
+                    | b"bTRC"
+                    | b"kTRC"
+                    | b"A2B0"
+                    | b"A2B1"
+                    | b"A2B2"
+                    | b"B2A0"
+                    | b"B2A1"
+                    | b"B2A2"
+            )
+        })
+    });
+    // Conversion assumes the D50 PCS illuminant: a header
+    // declaring something else (or garbage in the reserved
+    // tail) is not the profile it claims. All-zero is the
+    // unspecified form minimal writers emit.
+    let illuminant = [s15(&p[68..]), s15(&p[72..]), s15(&p[76..])];
+    let header_sane = p[100..128].iter().all(|&b| b == 0)
+        && match illuminant {
+            [Some(x), Some(y), Some(z)] => {
+                (x == 0.0 && y == 0.0 && z == 0.0)
+                    || ((x - 0.9642).abs() < 0.01
+                        && (y - 1.0).abs() < 0.01
+                        && (z - 0.8249).abs() < 0.01)
+            }
+            _ => false,
+        };
     Some(Profile {
         name,
         class,
@@ -914,6 +969,8 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         trc,
         lut,
         has_a2b0,
+        has_transform_data,
+        header_sane,
     })
 }
 
@@ -932,7 +989,7 @@ fn sanitize_profile_name(raw: &str) -> String {
         .chars()
         .filter(|c| {
             !c.is_control()
-                && !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                && !matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
         })
         .take(512)
         .collect()
@@ -1140,7 +1197,7 @@ fn is_srgb(profile: &Profile) -> bool {
                     .all(|(a, b)| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.01))
                 && trc.iter().all(trc_is_srgb_like)
         }
-        (None, None) => {
+        (None, None) if !profile.has_transform_data => {
             // Name-only recognition still requires an RGB
             // data space (a CMYK/GRAY profile named "sRGB"
             // is not shown-as-is sRGB) and no negation.
@@ -1171,7 +1228,8 @@ fn is_srgb(profile: &Profile) -> bool {
 /// viewer may honestly apply: input/display/output class,
 /// PCS XYZ or Lab, unambiguous tags.
 fn profile_applicable(profile: &Profile) -> bool {
-    !profile.duplicate_tags
+    profile.header_sane
+        && !profile.duplicate_tags
         && matches!(&profile.class, b"mntr" | b"scnr" | b"prtr")
         && matches!(&profile.pcs, b"XYZ " | b"Lab ")
 }
@@ -1735,13 +1793,22 @@ mod tests {
     #[test]
     fn extraction_containers_and_hostile() {
         let profile = make_profile("Test RGB", SRGB_PRIMARIES);
-        // WebP ICCP.
+        // WebP ICCP (extended file: VP8X first, ICC flag).
         let mut webp = b"RIFF".to_vec();
         webp.extend(0u32.to_le_bytes());
         webp.extend(b"WEBP");
+        webp.extend(b"VP8X");
+        webp.extend(10u32.to_le_bytes());
+        webp.extend([0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         webp.extend(b"ICCP");
         webp.extend((profile.len() as u32).to_le_bytes());
         webp.extend(&profile);
+        if profile.len() % 2 == 1 {
+            webp.push(0);
+        }
+        webp.extend(b"VP8L");
+        webp.extend(5u32.to_le_bytes());
+        webp.extend([0x2f, 0, 0, 0, 0, 0]);
         assert_eq!(extract_icc(&webp).unwrap().0, profile);
         // No profile / garbage: None, never panic.
         assert!(color_info(b"plain bytes").is_none());

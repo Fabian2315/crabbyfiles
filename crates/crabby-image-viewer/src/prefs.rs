@@ -206,7 +206,7 @@ impl ViewerPrefs {
                 // terminal/log injection, not a future setting.
                 || line.chars().any(|c| {
                     c.is_control()
-                        || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                        || matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
                 })
                 // Duplicate unknown keys: the loader keeps
                 // only the first, so emit only the first.
@@ -395,7 +395,7 @@ impl ViewerPrefs {
                             c.is_control()
                                 || matches!(
                                     c,
-                                    '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                                    '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
                                 )
                         })
                     {
@@ -426,7 +426,10 @@ impl ViewerPrefs {
 /// `~/.config/crabby/image-viewer-prefs.txt` beside the
 /// slideshow settings and recents.
 pub fn default_prefs_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("CRABBY_IMAGE_PREFS") {
+    // var_os: a non-UTF8 override is a valid Unix path,
+    // not "unset" (env::var fell through to the default
+    // file and loaded/saved the wrong one).
+    if let Some(p) = std::env::var_os("CRABBY_IMAGE_PREFS") {
         if !p.is_empty() {
             return Some(PathBuf::from(p));
         }

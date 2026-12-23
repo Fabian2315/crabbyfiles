@@ -247,7 +247,7 @@ fn copy_file_name(stem: &str, suffix: &str, ext: &str) -> String {
                     && !matches!(
                         c,
                         '/' | '\\'
-                            | '\u{61C}'
+                            | '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}'
                             | '\u{200E}'
                             | '\u{200F}'
                             | '\u{2028}'
@@ -341,7 +341,10 @@ impl AgentApi {
     /// vec can grow past the cap after `new`, and verbs
     /// must not follow it there.
     fn capped_total(&self) -> usize {
-        self.gallery.len().min(MAX_GALLERY)
+        // Raw forged length, not distinct-effective: the
+        // cap and health consistency judge the vec the
+        // agent was handed.
+        self.gallery.paths.len().min(MAX_GALLERY)
     }
 
     /// The one current index every verb/report agrees on:
@@ -439,7 +442,7 @@ impl AgentApi {
             can_read_location: self.permissions.can_read_location,
             can_control: self.permissions.can_control,
             require_confirmation: self.permissions.require_confirmation,
-            consistent: self.gallery.len() <= MAX_GALLERY
+            consistent: self.gallery.paths.len() <= MAX_GALLERY
                 && (total == 0 || self.gallery.index < total),
         })
     }
@@ -667,9 +670,12 @@ impl AgentApi {
         Ok(ViewState {
             index: self.current_index(),
             total: self.capped_total(),
+            // Name the capped index's photo: gallery.current()
+            // wraps over the uncapped forged vec and named
+            // a photo past the cap view_state disowns.
             current_name: self
-                .gallery
-                .current()
+                .capped_paths()
+                .get(self.current_index())
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
@@ -2652,7 +2658,7 @@ fn rewrite_library_paths(text: &str, old: &Path, new: &Path) -> Option<String> {
                     c if c.is_control()
                         || matches!(
                             c,
-                            '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                            '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
                                 | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
                                 | '\u{FEFF}'
                         ) =>
@@ -2769,7 +2775,7 @@ fn valid_basename(name: &str) -> bool {
                         | '|'
                         // Bidi controls/marks spoof the
                         // extension in every listing.
-                        | '\u{61C}'
+                        | '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}'
                         | '\u{200E}'
                         | '\u{200F}'
                         | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}'

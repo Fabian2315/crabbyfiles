@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// refused/sanitised everywhere control characters are.
 fn is_forbidden_text_char(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        || matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
 
 fn has_forbidden_text(s: &str) -> bool {
@@ -539,6 +539,19 @@ impl PhotoLibrary {
         // emit records the loader rejects whole; the
         // checked writer must refuse instead of reporting
         // a save that will not load.
+        // Duplicate paths anywhere in the library, not
+        // only among curated photos: an uncurated twin
+        // (forged via get_mut) made apply favorite both
+        // entries and the next checked save fail on a
+        // sidecar this writer had certified.
+        {
+            let mut all_paths: std::collections::HashSet<PathBuf> = Default::default();
+            for p in &self.photos {
+                if !p.path.as_os_str().is_empty() && !all_paths.insert(normalized_path(&p.path)) {
+                    truncated = true;
+                }
+            }
+        }
         let mut seen_photo_paths: std::collections::HashSet<PathBuf> = Default::default();
         for p in &self.photos {
             if !p.favorite && p.rating == 0 && p.tags.is_empty() {
@@ -1251,7 +1264,7 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
         (c.is_control() && !matches!(c, '\n' | '\t'))
             || matches!(
                 c,
-                '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
                     | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
             )
     }) {

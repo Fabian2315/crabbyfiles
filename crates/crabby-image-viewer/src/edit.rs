@@ -431,7 +431,21 @@ impl EditStack {
     }
 
     pub fn is_identity(&self) -> bool {
-        self.clamped() == EditStack::default()
+        // Semantic, without rewriting the stored stack
+        // (the panel's flip toggles are user state): both
+        // flips compose to a half turn, so turns=2 +
+        // flip_h + flip_v renders identity; sub-threshold
+        // straighten is skipped by render.
+        let mut c = self.clamped();
+        if c.flip_h && c.flip_v {
+            c.quarter_turns = (c.quarter_turns + 2) % 4;
+            c.flip_h = false;
+            c.flip_v = false;
+        }
+        if c.straighten_deg.abs() <= 0.001 {
+            c.straighten_deg = 0.0;
+        }
+        c == EditStack::default()
     }
 
     /// Output dimensions for a source, after crop + quarter turns.
@@ -689,7 +703,7 @@ fn sanitize_history_label(label: String) -> String {
         .chars()
         .map(|c| {
             if c.is_control()
-                || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                || matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
             {
                 ' '
             } else {
@@ -1433,6 +1447,19 @@ fn export_candidate(desired: &Path, n: u32) -> PathBuf {
         ext.as_ref()
             .map(|e| e.to_string_lossy().into_owned().into_bytes()),
     );
+    // Cap the extension too: a 300-char extension made
+    // stem_cap saturate to 0 and the component still
+    // exceeded 255 bytes (ENAMETOOLONG), defeating the
+    // stem cap. 32 bytes matches the agent copy namer.
+    let ext_bytes = ext_bytes.map(|mut e| {
+        e.truncate(32);
+        if std::str::from_utf8(&e).is_err() {
+            while std::str::from_utf8(&e).is_err() && !e.is_empty() {
+                e.pop();
+            }
+        }
+        e
+    });
     let ext_len = ext_bytes.as_ref().map_or(0, |e| e.len() + 1);
     let stem_cap = 255usize.saturating_sub(suffix.len() + ext_len);
     let mut name: Vec<u8> = stem_bytes[..stem_bytes.len().min(stem_cap)].to_vec();

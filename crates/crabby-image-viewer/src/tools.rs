@@ -209,8 +209,11 @@ fn near_match(a: &PhotoFacts, b: &PhotoFacts, max_distance: u32) -> bool {
         return false;
     }
     // Flat-image guard: solid colours all hash to 0, so colour
-    // itself must agree before two flat frames group.
-    if a.is_flat() && b.is_flat() {
+    // itself must agree before a flat frame groups with
+    // anything. Either side flat: black (entropy 0) grouped
+    // with a white-mean entropy-1.0 frame when the guard
+    // required both.
+    if a.is_flat() || b.is_flat() {
         let dist = (0..3)
             .map(|i| (a.mean_rgb[i] - b.mean_rgb[i]).powi(2))
             .sum::<f32>()
@@ -753,7 +756,8 @@ impl DuplicateScan {
     /// groups double-counted reclaimable bytes and named
     /// non-keepers no scan produced.
     fn valid_groups(&self) -> Vec<&DuplicateGroup> {
-        let backed: std::collections::HashSet<usize> = self.facts.iter().map(|f| f.index).collect();
+        let backed: std::collections::HashMap<usize, &PhotoFacts> =
+            self.facts.iter().map(|f| (f.index, f)).collect();
         let mut claimed: std::collections::HashSet<usize> = Default::default();
         let mut out = Vec::new();
         for group in &self.groups {
@@ -762,9 +766,39 @@ impl DuplicateScan {
             if distinct.len() < 2
                 || distinct.len() != group.members.len()
                 || !distinct.contains(&group.keeper)
-                || !distinct.iter().all(|m| backed.contains(m))
+                || !distinct.iter().all(|m| backed.contains_key(m))
                 || distinct.iter().any(|m| claimed.contains(m))
             {
+                continue;
+            }
+            // Fact-backed is not enough: a forged group of
+            // provably-unrelated photos (opposite hashes,
+            // different dims) still counted reclaimable
+            // bytes. The members must actually connect by
+            // exact/near matches at the claimed distance,
+            // and an Exact claim must be exact throughout.
+            let members: Vec<&PhotoFacts> = group.members.iter().map(|m| backed[m]).collect();
+            if group.kind == DuplicateKind::Exact
+                && !members[1..].iter().all(|f| exact_match(members[0], f))
+            {
+                continue;
+            }
+            let threshold = group.max_distance.min(64);
+            let mut reached = vec![false; members.len()];
+            reached[0] = true;
+            let mut frontier = vec![0usize];
+            while let Some(i) = frontier.pop() {
+                for j in 0..members.len() {
+                    if !reached[j]
+                        && (exact_match(members[i], members[j])
+                            || near_match(members[i], members[j], threshold))
+                    {
+                        reached[j] = true;
+                        frontier.push(j);
+                    }
+                }
+            }
+            if !reached.iter().all(|r| *r) {
                 continue;
             }
             claimed.extend(distinct);
@@ -899,7 +933,7 @@ fn display_name(name: &str) -> String {
             !c.is_control()
                 && !matches!(
                     c,
-                    '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                    '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
                         | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
                 )
         })

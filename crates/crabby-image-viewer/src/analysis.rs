@@ -274,6 +274,12 @@ pub fn exposure_label(mean_luma: f32, clipped_black: f32, clipped_white: f32) ->
         // between. Mean 255 with 100% shadows is forged.
         || mean_luma > 2.0 * clipped_black + 255.0 * (1.0 - clipped_black) + 0.01
         || mean_luma < 253.0 * clipped_white - 0.01
+        // Endpoints: mean 0 is every pixel black (all
+        // clipped), mean 255 every pixel white; the
+        // inequalities above let (0,0,0)/(255,0,0) through
+        // as merely dark/bright.
+        || (mean_luma <= 0.01 && clipped_black < 0.999)
+        || (mean_luma >= 254.99 && clipped_white < 0.999)
     {
         // NaN comparisons are all false: NaN exposure
         // fell through to "balanced".
