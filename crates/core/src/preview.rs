@@ -2476,6 +2476,9 @@ pub fn ogg_metadata(data: &[u8]) -> Option<Metadata> {
     } else if find_subslice(head, b"\x80theora").is_some() {
         meta.kind = "Theora video";
     }
+    for (field, value) in crate::properties::ogg_comment_fields(data) {
+        meta.push(field.label(), value);
+    }
     Some(meta)
 }
 

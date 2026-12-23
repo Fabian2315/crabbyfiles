@@ -29,6 +29,27 @@ nothing here claims real-Windows/Mac proof.
   scroll state), Excel/LibreOffice recalculation of edge
   semantics unverified, no GUI function-picker entry,
   no real Windows/macOS proof.
+## Files/Ogg Vorbis + Opus comment editing (2026-12-23, chief lane 1)
+
+- Closed: Ogg files had no editable metadata — `read_tags`/
+  `edit_tags`/`strip_metadata` returned Unsupported for `OggS`
+  and preview showed codec facts but no tags, while FLAC (the
+  same Vorbis comment) was fully editable. Core `properties`
+  now reads/edits/batch-edits/strips the Vorbis comment header
+  of Ogg Vorbis (`\x03vorbis`) and Opus (`OpusTags`) through
+  the existing dispatch (Properties dialog + agent
+  `files.properties`, no catalog change), and preview
+  `ogg_metadata` surfaces Title/Artist/Album/Year/Track/Genre/
+  Composer/Comment. Rewrites repaginate the single logical
+  stream from its packets, preserving packet bytes/order,
+  serial, BOS/EOS, observable granule positions, unknown
+  entries (incl. Opus `METADATA_BLOCK_PICTURE`), vendor and
+  OpusTags trailing padding byte-exact. VM tests only.
+- Still open: Theora/FLAC-in-Ogg/Speex refuse by name;
+  multiplexed/chained streams, sequence gaps, bad page CRCs
+  and truncated tails refuse rewrites (reads lenient); no
+  real encoder corpus (libvorbis/opusenc/ffmpeg), Windows
+  Explorer/Finder, or live-UI proof yet (TESTING_BACKLOG).
 
 ## Office/Sheets engineering functions (2026-12-23, chief lane 4)
 

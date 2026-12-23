@@ -42,6 +42,7 @@ dispatched by magic bytes:
 | --- | --- | --- |
 | ID3v2.2 / v2.3 / v2.4 (+ bare MP3) | TIT2/TPE1/TALB/TYER+TDRC/TRCK/TCON/TCOM/COMM (v2.2 TT2/TP1/TAL/TYE/TRK/TCO/TCM/COM) | Unknown frames byte-exact with frame flags preserved; v2.2 upgrades to v2.3 on write (three-char ids mapped, PIC->APIC MIME conversion, LNK->LINK), v2.3 stays v2.3 (UTF-16 text), v2.4 UTF-8; unsynchronisation decoded (whole-tag v2.2/v2.3, per-frame v2.4), extended headers skipped, v2.4 footer accounted so audio is preserved exactly; tag created for bare frame streams |
 | FLAC | Vorbis TITLE/ARTIST/ALBUM/DATE/TRACKNUMBER/GENRE/COMPOSER/COMMENT | Unknown keys, vendor, all other blocks and audio frames preserved; padding rebuilt to keep file size stable when it fits |
+| Ogg Vorbis / Opus | Vorbis-comment TITLE/ARTIST/ALBUM/DATE/TRACKNUMBER/GENRE/COMPOSER/COMMENT (DESCRIPTION read as Comment) in the comment header packet (`\x03vorbis` / `OpusTags`) | Packet-preserving repagination: packet bytes/order, serial, BOS/EOS and observable granule positions kept; unknown entries (incl. Opus `METADATA_BLOCK_PICTURE`), vendor and OpusTags trailing padding byte-exact; multiplexed/chained/sequence-gap/bad-CRC streams refuse rewrites |
 | PNG | iTXt Title/Author/Album/Creation Time/Track/Genre/Composer/Comment (reads tEXt/zTXt too) | CRC-validated chunk walk; IDAT untouched; bad CRC refuses the rewrite |
 | JPEG | COM comment only | Scan data verbatim; other fields refused honestly |
 | PDF | Info-dict Title/Author/Subject/Keywords/CreationDate (Title/Artist/Comment/Genre/Year) + XMP `xmpDM:album`/`trackNumber`/`composer` (Album/Track/Composer) | Incremental update appended — original bytes untouched, unknown info keys and unknown RDF preserved, `/ID` carried, `/ModDate` stamped; info object and XMP packet created when absent; classic-xref and xref-stream trailers; PDFDocEncoding + UTF-16BE strings |
@@ -58,7 +59,8 @@ files over `MAX_TAG_EDIT_BYTES` (1 GiB), and validate values
 information" action: EXIF/XMP (`APP1`, PNG `eXIf`, PDF catalog
 `/Metadata` reference), comments (PDF `/Subject`), or
 all embedded tags (whole ID3 tag, whole Vorbis comment block
-including unknown keys, PNG text chunks, JPEG APP1/APP2/APP13/COM,
+including unknown keys, Ogg comment entries cleared (the header
+packet itself must remain, vendor kept), PNG text chunks, JPEG APP1/APP2/APP13/COM,
 PDF info dictionary emptied + XMP reference removed),
 reporting exactly what was removed. PDF strip is also an appended
 incremental update, so earlier revisions still contain the old
@@ -140,6 +142,19 @@ for operations, sort, search, and rename.
   extended header, or footer). No real-world v2.2/unsync
   corpus or Windows Explorer / macOS Finder proof yet
   (TESTING_BACKLOG).
+- ID3v2.2 and tags using unsynchronisation/extended
+  header/footer are refused rather than rewritten.
+- Ogg: Vorbis and Opus comment headers are writable (above);
+  Theora/FLAC-in-Ogg/Speex and other Ogg codecs refuse by name.
+  Multiplexed (multi-serial) and chained streams, page sequence
+  gaps, bad page CRCs, inconsistent continuation flags and
+  truncated tails refuse rewrites (reads/preview stay lenient and
+  surface the first stream). Repagination flushes a page when a
+  packet with an observable granule completes, so granule
+  positions are preserved; packets whose granule the original
+  pagination did not expose keep riding with their page. No
+  real-world encoder corpus (libvorbis/opusenc/ffmpeg) or
+  Windows Explorer / Finder proof yet.
 - Properties dialog and agent `files.properties` call these APIs;
   real-Windows/Mac proof is still owed (VM tests only).
 - Folder customization: resource strings unresolved; custom

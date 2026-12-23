@@ -206,6 +206,23 @@ version (currently 0.2.0, pre-release; packaging prep on
   CELL filename/INFO directory empty and origin $A:$A$1
   (no saved-path/startup/scroll state in the model),
   Excel/LibreOffice recalculation unverified.
+### Files: Ogg Vorbis / Opus comment editing (2026-12-23)
+- **Ogg Vorbis and Opus tags are writable in Properties**
+  (AI-assisted, Roshan-directed; chief lane 1). Core
+  `properties` reads/edits/batch-edits/strips the comment
+  header packet (`\x03vorbis` / `OpusTags`) through the
+  existing tag dispatch (Properties dialog + agent
+  `files.properties`, no catalog change), and preview shows
+  the tag fields beside the codec facts. Rewrites repaginate
+  the single logical stream preserving packet bytes/order,
+  serial, BOS/EOS, observable granule positions, unknown
+  entries (incl. Opus `METADATA_BLOCK_PICTURE`), vendor and
+  trailing padding byte-exact. Honest limits:
+  Theora/FLAC-in-Ogg/Speex refuse by name;
+  multiplexed/chained/sequence-gap/bad-CRC/truncated streams
+  refuse rewrites (reads stay lenient); synthetic fixtures
+  only, no encoder corpus or Windows/Finder proof yet.
+
 ### Clock: NOAA solar-time verification (2026-12-23)
 
 - Use date-specific solar terms and refine sunrise and sunset at

@@ -34,7 +34,11 @@
 //!   stripping of EXIF/XMP (`APP1`), Photoshop (`APP13`) and ICC
 //!   (`APP2`) segments, and PDF document-information dictionaries
 //!   (incremental-update append: original bytes are never touched,
-//!   unknown info keys preserved, encrypted/signed PDFs refused).
+//!   unknown info keys preserved, encrypted/signed PDFs refused),
+//!   and Ogg Vorbis / Opus comment headers (packet-preserving
+//!   repagination with granule positions kept, unknown entries and
+//!   vendor byte-exact, multiplexed/chained/corrupt streams
+//!   refused).
 //!   Rewrites are atomic (temp file in the same folder + rename),
 //!   preserve permissions, and can preserve the modification time.
 //!   Unsupported shapes (ID3v2.2 whole-tag compression or frames
@@ -950,6 +954,10 @@ pub enum TagFormat {
     Mp3NoTag,
     /// PDF document-information dictionary (incremental update).
     Pdf,
+    /// Ogg Vorbis comment header (second packet).
+    OggVorbis,
+    /// Ogg OpusTags header (second packet).
+    OggOpus,
 }
 
 impl TagFormat {
@@ -961,6 +969,8 @@ impl TagFormat {
             TagFormat::Jpeg => "JPEG segments",
             TagFormat::Mp3NoTag => "MP3 (no tag yet)",
             TagFormat::Pdf => "PDF info dictionary",
+            TagFormat::OggVorbis => "Ogg Vorbis comment",
+            TagFormat::OggOpus => "Ogg Opus tags",
         }
     }
 }
@@ -1119,6 +1129,11 @@ fn detect_tag_format(data: &[u8]) -> Option<TagFormat> {
         Some(TagFormat::Jpeg)
     } else if data.starts_with(b"%PDF-") {
         Some(TagFormat::Pdf)
+    } else if data.starts_with(b"OggS") && data.len() >= 27 {
+        // Codec from the first packet, which starts right after
+        // the first page's segment table.
+        let payload = 27 + data[26] as usize;
+        data.get(payload..).and_then(ogg_codec)
     } else if data.len() >= 2 && data[0] == 0xFF && data[1] & 0xE0 == 0xE0 {
         // MPEG audio frame sync.
         Some(TagFormat::Mp3NoTag)
@@ -1927,6 +1942,537 @@ fn read_flac_tags(data: &[u8]) -> PropertiesResult<TagSet> {
         format: TagFormat::Flac,
         fields,
     })
+}
+
+// --- Ogg Vorbis / Opus -----------------------------------------------------
+//
+// Ogg is a paged packet container: the comment header is the second
+// packet (Vorbis `\x03vorbis` + Vorbis comment + framing bit, Opus
+// `OpusTags` + Vorbis comment). Editing therefore repaginates the
+// single logical stream from its packets. Packet bytes, order, the
+// stream serial, BOS/EOS and every page granule position that the
+// original pagination made observable are preserved: a packet that
+// was the last to complete on its original page carries that page's
+// granule, and repagination flushes a page when such a packet
+// completes, so audio pages keep their exact granule positions.
+// Unknown comment entries (including Opus METADATA_BLOCK_PICTURE)
+// and the vendor string are preserved byte-exact. Multiplexed or
+// chained streams, sequence gaps, bad page CRCs and truncated
+// packets refuse rewrites by name; reads and preview are lenient
+// and surface the first stream's tags.
+
+const OGG_CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut r = (i as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
+            r = if r & 0x8000_0000 != 0 {
+                (r << 1) ^ 0x04C1_1DB7
+            } else {
+                r << 1
+            };
+            bit += 1;
+        }
+        table[i] = r;
+        i += 1;
+    }
+    table
+};
+
+fn ogg_crc(data: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for &b in data {
+        crc = (crc << 8) ^ OGG_CRC_TABLE[(((crc >> 24) as u8) ^ b) as usize];
+    }
+    crc
+}
+
+struct OggPacket {
+    data: Vec<u8>,
+    /// Granule of the page this packet last completed on, when the
+    /// original pagination made it observable.
+    granule: Option<i64>,
+}
+
+struct OggStream {
+    serial: u32,
+    codec: TagFormat,
+    packets: Vec<OggPacket>,
+    eos: bool,
+}
+
+fn ogg_codec(first_packet: &[u8]) -> Option<TagFormat> {
+    if first_packet.starts_with(b"\x01vorbis") {
+        Some(TagFormat::OggVorbis)
+    } else if first_packet.starts_with(b"OpusHead") {
+        Some(TagFormat::OggOpus)
+    } else {
+        None
+    }
+}
+
+fn ogg_invalid(msg: &str) -> PropertiesError {
+    PropertiesError::Invalid(msg.to_string())
+}
+
+/// Walk Ogg pages into packets. `strict` (rewrites) refuses bad
+/// CRCs, sequence gaps, multiplexed/chained streams, inconsistent
+/// continuation flags and truncated tails; lenient (read/preview)
+/// stops at the first such boundary and returns the complete
+/// packets of the first stream seen so far.
+fn parse_ogg(data: &[u8], strict: bool) -> PropertiesResult<OggStream> {
+    let mut pos = 0usize;
+    let mut serial: Option<u32> = None;
+    let mut expected_seq: u32 = 0;
+    let mut packets: Vec<OggPacket> = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    let mut in_packet = false;
+    let mut eos = false;
+    let mut first_page = true;
+    while pos < data.len() {
+        if eos {
+            if strict {
+                return Err(ogg_invalid(
+                    "chained Ogg stream (data after end-of-stream page); refusing to rewrite",
+                ));
+            }
+            break;
+        }
+        let header = match data.get(pos..pos + 27) {
+            Some(h) if h.starts_with(b"OggS") => h,
+            _ => {
+                if strict || first_page {
+                    return Err(ogg_invalid(
+                        "truncated or non-Ogg page where an Ogg page was expected",
+                    ));
+                }
+                break;
+            }
+        };
+        let version = header[4];
+        let flags = header[5];
+        let granule = i64::from_le_bytes(header[6..14].try_into().unwrap());
+        let page_serial = u32::from_le_bytes(header[14..18].try_into().unwrap());
+        let seq = u32::from_le_bytes(header[18..22].try_into().unwrap());
+        let stored_crc = u32::from_le_bytes(header[22..26].try_into().unwrap());
+        let nseg = header[26] as usize;
+        let seg_table = match data.get(pos + 27..pos + 27 + nseg) {
+            Some(s) => s,
+            None => {
+                if strict || first_page {
+                    return Err(ogg_invalid("truncated Ogg segment table"));
+                }
+                break;
+            }
+        };
+        let payload_len: usize = seg_table.iter().map(|&s| s as usize).sum();
+        let page_end = pos + 27 + nseg + payload_len;
+        let page = match data.get(pos..page_end) {
+            Some(p) => p,
+            None => {
+                if strict || first_page {
+                    return Err(ogg_invalid("truncated Ogg page payload"));
+                }
+                break;
+            }
+        };
+        if version != 0 {
+            if strict || first_page {
+                return Err(ogg_invalid("unsupported Ogg page version"));
+            }
+            break;
+        }
+        match serial {
+            None => {
+                if flags & 0x02 == 0 {
+                    return Err(ogg_invalid(
+                        "first Ogg page is not a beginning-of-stream page",
+                    ));
+                }
+                if strict && seq != 0 {
+                    return Err(ogg_invalid(
+                        "Ogg stream does not start at page sequence 0; refusing to rewrite",
+                    ));
+                }
+                serial = Some(page_serial);
+                expected_seq = seq;
+            }
+            Some(s) if s != page_serial => {
+                if strict {
+                    return Err(ogg_invalid(
+                        "multiplexed Ogg stream (multiple logical streams); refusing to rewrite",
+                    ));
+                }
+                break;
+            }
+            _ => {}
+        }
+        if strict {
+            if flags & 0x02 != 0 && !first_page {
+                return Err(ogg_invalid(
+                    "chained Ogg stream (second beginning-of-stream page); refusing to rewrite",
+                ));
+            }
+            if seq != expected_seq {
+                return Err(ogg_invalid(
+                    "Ogg page sequence gap (missing pages); refusing to rewrite",
+                ));
+            }
+            if (flags & 0x01 != 0) != in_packet {
+                return Err(ogg_invalid(
+                    "Ogg continuation flag disagrees with packet boundaries; refusing to rewrite",
+                ));
+            }
+            let mut crc_input = page.to_vec();
+            crc_input[22..26].copy_from_slice(&[0, 0, 0, 0]);
+            if ogg_crc(&crc_input) != stored_crc {
+                return Err(ogg_invalid(
+                    "Ogg page CRC mismatch; refusing to rewrite a corrupt stream",
+                ));
+            }
+        }
+        expected_seq = seq.wrapping_add(1);
+        let mut offset = pos + 27 + nseg;
+        let mut last_completed: Option<usize> = None;
+        for &seg in seg_table {
+            current.extend_from_slice(&data[offset..offset + seg as usize]);
+            offset += seg as usize;
+            if seg < 255 {
+                packets.push(OggPacket {
+                    data: std::mem::take(&mut current),
+                    granule: None,
+                });
+                last_completed = Some(packets.len() - 1);
+                in_packet = false;
+            } else {
+                in_packet = true;
+            }
+        }
+        if let (Some(idx), true) = (last_completed, granule != -1) {
+            packets[idx].granule = Some(granule);
+        }
+        if flags & 0x04 != 0 {
+            eos = true;
+        }
+        first_page = false;
+        pos = page_end;
+    }
+    if strict && in_packet {
+        return Err(ogg_invalid(
+            "Ogg stream ends mid-packet; refusing to rewrite",
+        ));
+    }
+    let first = packets
+        .first()
+        .ok_or_else(|| ogg_invalid("Ogg stream carries no complete packet"))?;
+    let codec = ogg_codec(&first.data).ok_or_else(|| {
+        PropertiesError::Unsupported(
+            "Ogg codec is not Vorbis or Opus (Theora/FLAC-in-Ogg/Speex tags are not editable)"
+                .to_string(),
+        )
+    })?;
+    Ok(OggStream {
+        serial: serial.unwrap_or(0),
+        codec,
+        packets,
+        eos,
+    })
+}
+
+/// Repaginate a parsed stream. See the section comment for the
+/// granule-preservation rule.
+fn write_ogg(stream: &OggStream) -> Vec<u8> {
+    struct Page {
+        segments: Vec<u8>,
+        payload: Vec<u8>,
+        granule: i64,
+        continued: bool,
+    }
+    let mut pages: Vec<Page> = Vec::new();
+    let mut cur = Page {
+        segments: Vec::new(),
+        payload: Vec::new(),
+        granule: -1,
+        continued: false,
+    };
+    for packet in &stream.packets {
+        let mut offset = 0usize;
+        loop {
+            let remaining = packet.data.len() - offset;
+            let seg = remaining.min(255);
+            if cur.segments.len() == 255 {
+                pages.push(std::mem::replace(
+                    &mut cur,
+                    Page {
+                        segments: Vec::new(),
+                        payload: Vec::new(),
+                        granule: -1,
+                        continued: true,
+                    },
+                ));
+            }
+            cur.segments.push(seg as u8);
+            cur.payload
+                .extend_from_slice(&packet.data[offset..offset + seg]);
+            offset += seg;
+            if seg < 255 {
+                break;
+            }
+            if offset == packet.data.len() {
+                // Packet length is a multiple of 255: a zero-length
+                // segment terminates it.
+                if cur.segments.len() == 255 {
+                    pages.push(std::mem::replace(
+                        &mut cur,
+                        Page {
+                            segments: Vec::new(),
+                            payload: Vec::new(),
+                            granule: -1,
+                            continued: true,
+                        },
+                    ));
+                }
+                cur.segments.push(0);
+                break;
+            }
+        }
+        if let Some(granule) = packet.granule {
+            cur.granule = granule;
+            pages.push(std::mem::replace(
+                &mut cur,
+                Page {
+                    segments: Vec::new(),
+                    payload: Vec::new(),
+                    granule: -1,
+                    continued: false,
+                },
+            ));
+        }
+    }
+    if !cur.segments.is_empty() {
+        pages.push(cur);
+    }
+    let mut out = Vec::new();
+    let last = pages.len().saturating_sub(1);
+    for (i, page) in pages.iter().enumerate() {
+        let mut flags = 0u8;
+        if page.continued {
+            flags |= 0x01;
+        }
+        if i == 0 {
+            flags |= 0x02;
+        }
+        if stream.eos && i == last {
+            flags |= 0x04;
+        }
+        let start = out.len();
+        out.extend_from_slice(b"OggS");
+        out.push(0);
+        out.push(flags);
+        out.extend_from_slice(&page.granule.to_le_bytes());
+        out.extend_from_slice(&stream.serial.to_le_bytes());
+        out.extend_from_slice(&(i as u32).to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
+        out.push(page.segments.len() as u8);
+        out.extend_from_slice(&page.segments);
+        out.extend_from_slice(&page.payload);
+        let crc = ogg_crc(&out[start..]);
+        out[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
+    }
+    out
+}
+
+/// Split the comment packet into (vendor, raw entries, trailing
+/// padding). Entries stay raw so unknown keys survive byte-exact.
+fn ogg_comment_parts(
+    codec: TagFormat,
+    packet: &[u8],
+) -> PropertiesResult<(Vec<u8>, Vec<Vec<u8>>, Vec<u8>)> {
+    let body: &[u8] = match codec {
+        TagFormat::OggVorbis => {
+            if !packet.starts_with(b"\x03vorbis") {
+                return Err(ogg_invalid(
+                    "second Vorbis packet is not the comment header",
+                ));
+            }
+            match packet.last() {
+                Some(&1) => &packet[7..packet.len() - 1],
+                _ => return Err(ogg_invalid("Vorbis comment header lacks its framing bit")),
+            }
+        }
+        TagFormat::OggOpus => {
+            if !packet.starts_with(b"OpusTags") {
+                return Err(ogg_invalid("second Opus packet is not OpusTags"));
+            }
+            &packet[8..]
+        }
+        _ => return Err(ogg_invalid("not an Ogg comment packet")),
+    };
+    let le32 = |off: usize| -> PropertiesResult<usize> {
+        let s = body
+            .get(off..off + 4)
+            .ok_or_else(|| ogg_invalid("truncated Ogg comment header"))?;
+        Ok(u32::from_le_bytes(s.try_into().unwrap()) as usize)
+    };
+    let vendor_len = le32(0)?;
+    let vendor = body
+        .get(4..4 + vendor_len)
+        .ok_or_else(|| ogg_invalid("truncated Ogg comment vendor"))?
+        .to_vec();
+    let mut pos = 4 + vendor_len;
+    let count = le32(pos)?;
+    pos += 4;
+    if count > 100_000 {
+        return Err(ogg_invalid("implausible Ogg comment count"));
+    }
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        let len = le32(pos)?;
+        pos += 4;
+        let raw = body
+            .get(pos..pos + len)
+            .ok_or_else(|| ogg_invalid("truncated Ogg comment entry"))?;
+        entries.push(raw.to_vec());
+        pos += len;
+    }
+    // OpusTags may carry trailing padding for in-place edits; keep
+    // it. Vorbis has no such allowance, but preserving trailing
+    // bytes is safer than refusing a readable stream.
+    let trailing = body[pos..].to_vec();
+    Ok((vendor, entries, trailing))
+}
+
+fn build_ogg_comment(
+    codec: TagFormat,
+    vendor: &[u8],
+    entries: &[Vec<u8>],
+    trailing: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    match codec {
+        TagFormat::OggVorbis => out.extend_from_slice(b"\x03vorbis"),
+        _ => out.extend_from_slice(b"OpusTags"),
+    }
+    out.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    out.extend_from_slice(vendor);
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for entry in entries {
+        out.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+        out.extend_from_slice(entry);
+    }
+    out.extend_from_slice(trailing);
+    if codec == TagFormat::OggVorbis {
+        out.push(1); // framing bit
+    }
+    out
+}
+
+fn ogg_entry_field(raw: &[u8]) -> Option<TagField> {
+    let eq = raw.iter().position(|&b| b == b'=')?;
+    let key = std::str::from_utf8(&raw[..eq]).ok()?;
+    TagField::from_vorbis_key(key)
+}
+
+fn ogg_fields_from_entries(entries: &[Vec<u8>]) -> Vec<(TagField, String)> {
+    let mut fields: Vec<(TagField, String)> = Vec::new();
+    for raw in entries {
+        if let Some(field) = ogg_entry_field(raw) {
+            let eq = raw.iter().position(|&b| b == b'=').unwrap();
+            let value = String::from_utf8_lossy(&raw[eq + 1..]).into_owned();
+            if !value.trim().is_empty() && !fields.iter().any(|(f, _)| *f == field) {
+                fields.push((field, value));
+            }
+        }
+    }
+    fields
+}
+
+fn read_ogg_tags(data: &[u8]) -> PropertiesResult<TagSet> {
+    let stream = parse_ogg(data, false)?;
+    let packet = stream
+        .packets
+        .get(1)
+        .ok_or_else(|| ogg_invalid("Ogg stream has no comment header packet"))?;
+    let (_, entries, _) = ogg_comment_parts(stream.codec, &packet.data)?;
+    Ok(TagSet {
+        format: stream.codec,
+        fields: ogg_fields_from_entries(&entries),
+    })
+}
+
+/// Lenient comment fields for the preview pane: complete packets
+/// from a bounded head scan only, never an error.
+pub(crate) fn ogg_comment_fields(data: &[u8]) -> Vec<(TagField, String)> {
+    let head = &data[..data.len().min(2 * 1024 * 1024)];
+    let Ok(stream) = parse_ogg(head, false) else {
+        return Vec::new();
+    };
+    let Some(packet) = stream.packets.get(1) else {
+        return Vec::new();
+    };
+    match ogg_comment_parts(stream.codec, &packet.data) {
+        Ok((_, entries, _)) => ogg_fields_from_entries(&entries),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn edit_ogg(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
+    let mut stream = parse_ogg(data, true)?;
+    if stream.packets.len() < 2 {
+        return Err(ogg_invalid("Ogg stream has no comment header packet"));
+    }
+    let (vendor, mut entries, trailing) = ogg_comment_parts(stream.codec, &stream.packets[1].data)?;
+    for edit in edits {
+        entries.retain(|raw| ogg_entry_field(raw) != Some(edit.field));
+        if let Some(value) = &edit.value {
+            entries.push(format!("{}={value}", edit.field.vorbis_key()).into_bytes());
+        }
+    }
+    stream.packets[1].data = build_ogg_comment(stream.codec, &vendor, &entries, &trailing);
+    Ok(write_ogg(&stream))
+}
+
+fn strip_ogg(
+    data: &[u8],
+    options: StripOptions,
+    removed: &mut Vec<String>,
+) -> PropertiesResult<Vec<u8>> {
+    if !options.all_tags && !options.comments {
+        // EXIF does not live in an Ogg comment; honest no-op.
+        return Ok(data.to_vec());
+    }
+    let mut stream = parse_ogg(data, true)?;
+    if stream.packets.len() < 2 {
+        return Err(ogg_invalid("Ogg stream has no comment header packet"));
+    }
+    let (vendor, entries, trailing) = ogg_comment_parts(stream.codec, &stream.packets[1].data)?;
+    let kept: Vec<Vec<u8>> = if options.all_tags {
+        if !entries.is_empty() {
+            removed.push(format!(
+                "{} comment entries ({})",
+                stream.codec.label(),
+                entries.len()
+            ));
+        }
+        Vec::new()
+    } else {
+        let kept: Vec<Vec<u8>> = entries
+            .iter()
+            .filter(|raw| ogg_entry_field(raw) != Some(TagField::Comment))
+            .cloned()
+            .collect();
+        if kept.len() != entries.len() {
+            removed.push(format!("{} COMMENT", stream.codec.label()));
+        }
+        kept
+    };
+    if kept.len() == entries.len() && !options.all_tags {
+        return Ok(data.to_vec());
+    }
+    stream.packets[1].data = build_ogg_comment(stream.codec, &vendor, &kept, &trailing);
+    Ok(write_ogg(&stream))
 }
 
 // --- PNG -------------------------------------------------------------------
@@ -5527,8 +6073,10 @@ pub fn read_tags_from_bytes(data: &[u8]) -> PropertiesResult<TagSet> {
         Some(TagFormat::Png) => read_png_tags(data),
         Some(TagFormat::Jpeg) => read_jpeg_tags(data),
         Some(TagFormat::Pdf) => read_pdf_tags(data),
+        Some(TagFormat::OggVorbis) | Some(TagFormat::OggOpus) => read_ogg_tags(data),
         None => Err(PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF only)".to_string(),
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus only)"
+                .to_string(),
         )),
     }
 }
@@ -5544,7 +6092,8 @@ pub fn edit_tags(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF only)".to_string(),
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus only)"
+                .to_string(),
         )
     })?;
     let new_data = match format {
@@ -5553,6 +6102,7 @@ pub fn edit_tags(
         TagFormat::Png => edit_png(&data, &edits)?,
         TagFormat::Jpeg => edit_jpeg(&data, &edits)?,
         TagFormat::Pdf => edit_pdf(&data, &edits)?,
+        TagFormat::OggVorbis | TagFormat::OggOpus => edit_ogg(&data, &edits)?,
     };
     let bytes_before = data.len() as u64;
     let bytes_after = new_data.len() as u64;
@@ -5621,7 +6171,8 @@ pub fn strip_metadata(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF only)".to_string(),
+            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF/Ogg Vorbis/Ogg Opus only)"
+                .to_string(),
         )
     })?;
     let mut removed: Vec<String> = Vec::new();
@@ -5763,6 +6314,7 @@ pub fn strip_metadata(
             write_jpeg(&segments)
         }
         TagFormat::Pdf => strip_pdf(&data, options, &mut removed)?,
+        TagFormat::OggVorbis | TagFormat::OggOpus => strip_ogg(&data, options, &mut removed)?,
     };
     let bytes_before = data.len() as u64;
     let bytes_after = new_data.len() as u64;
@@ -6487,6 +7039,254 @@ mod tests {
         assert!(!data.windows(6).any(|w| w == b"keepme"));
         assert!(data.ends_with(b"\xFF\xF8audio-frames"));
         assert!(read_tags(&file).unwrap().fields.is_empty());
+    }
+
+    fn ogg_fixture(codec: TagFormat) -> Vec<u8> {
+        let (id, comment, setup): (Vec<u8>, Vec<u8>, Vec<u8>) = match codec {
+            TagFormat::OggOpus => {
+                let mut id = b"OpusHead".to_vec();
+                id.extend_from_slice(&[1, 2, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 0]);
+                let entries = vec![
+                    b"TITLE=Old Opus".to_vec(),
+                    b"METADATA_BLOCK_PICTURE=QUJD".to_vec(),
+                    b"DESCRIPTION=note".to_vec(),
+                ];
+                (
+                    id,
+                    build_ogg_comment(codec, b"test-vendor", &entries, &[0, 0, 0, 0]),
+                    vec![0xF8, 0xFF, 0xFE],
+                )
+            }
+            _ => {
+                let mut id = b"\x01vorbis".to_vec();
+                id.extend_from_slice(&[0, 0, 0, 0, 2]);
+                id.extend_from_slice(&44100u32.to_le_bytes());
+                id.extend_from_slice(&[0; 13]);
+                let entries = vec![
+                    b"TITLE=Old".to_vec(),
+                    b"CUSTOMKEY=keepme".to_vec(),
+                    b"DESCRIPTION=note".to_vec(),
+                ];
+                let mut setup = b"\x05vorbis".to_vec();
+                setup.extend_from_slice(&[0xAB; 600]);
+                (
+                    id,
+                    build_ogg_comment(codec, b"test-vendor", &entries, &[]),
+                    setup,
+                )
+            }
+        };
+        let stream = OggStream {
+            serial: 0x1234_5678,
+            codec,
+            eos: true,
+            packets: vec![
+                OggPacket {
+                    data: id,
+                    granule: Some(0),
+                },
+                OggPacket {
+                    data: comment,
+                    granule: None,
+                },
+                OggPacket {
+                    data: setup,
+                    granule: Some(0),
+                },
+                OggPacket {
+                    data: vec![0x11; 300],
+                    granule: Some(1024),
+                },
+                OggPacket {
+                    data: vec![0x22; 510],
+                    granule: Some(2048),
+                },
+                OggPacket {
+                    data: vec![0x33; 17],
+                    granule: Some(3072),
+                },
+            ],
+        };
+        write_ogg(&stream)
+    }
+
+    #[test]
+    fn ogg_crc_check_value() {
+        // Ogg CRC-32 (poly 0x04C11DB7, init 0, no reflection/xor).
+        assert_eq!(ogg_crc(b"123456789"), 0x89A1_897F);
+    }
+
+    #[test]
+    fn ogg_vorbis_opus_edit_strip_preserves_packets() {
+        let dir = TempDir::new("props-ogg");
+        for (codec, name) in [
+            (TagFormat::OggVorbis, "song.ogg"),
+            (TagFormat::OggOpus, "song.opus"),
+        ] {
+            let original = ogg_fixture(codec);
+            let before = parse_ogg(&original, true).unwrap();
+            let file = dir.write(name, &original);
+            let tags = read_tags(&file).unwrap();
+            assert_eq!(tags.format, codec);
+            assert!(tags.get(TagField::Title).unwrap().starts_with("Old"));
+            assert_eq!(tags.get(TagField::Comment), Some("note"));
+            // Long value forces the comment packet across pages.
+            let long_title = "T".repeat(700);
+            edit_tags(
+                &file,
+                &[
+                    TagEdit::set(TagField::Title, long_title.clone()),
+                    TagEdit::set(TagField::Artist, "Singer"),
+                    TagEdit::set(TagField::Track, "3/9"),
+                ],
+                TagEditOptions::default(),
+            )
+            .unwrap();
+            let tags = read_tags(&file).unwrap();
+            assert_eq!(tags.get(TagField::Title), Some(long_title.as_str()));
+            assert_eq!(tags.get(TagField::Artist), Some("Singer"));
+            assert_eq!(tags.get(TagField::Track), Some("3/9"));
+            // Every non-comment packet and every granule survives.
+            let after = parse_ogg(&fs::read(&file).unwrap(), true).unwrap();
+            assert_eq!(after.serial, before.serial);
+            assert!(after.eos);
+            assert_eq!(after.packets.len(), before.packets.len());
+            for (i, (a, b)) in after.packets.iter().zip(&before.packets).enumerate() {
+                assert_eq!(a.granule, b.granule, "granule packet {i}");
+                if i != 1 {
+                    assert_eq!(a.data, b.data, "packet {i} byte-exact");
+                }
+            }
+            let data = fs::read(&file).unwrap();
+            assert!(data.windows(11).any(|w| w == b"test-vendor"));
+            if codec == TagFormat::OggVorbis {
+                assert!(data.windows(6).any(|w| w == b"keepme"));
+            } else {
+                assert!(data.windows(4).any(|w| w == b"QUJD"), "picture entry kept");
+            }
+            // Preview surfaces the same fields.
+            let meta = crate::preview::ogg_metadata(&data).unwrap();
+            assert_eq!(meta.get("Artist"), Some("Singer"));
+            // Comments-only strip removes DESCRIPTION, keeps the rest.
+            let strip = strip_metadata(
+                &file,
+                StripOptions {
+                    comments: true,
+                    ..Default::default()
+                },
+                TagEditOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(strip.removed.len(), 1);
+            assert_eq!(read_tags(&file).unwrap().get(TagField::Comment), None);
+            assert_eq!(
+                read_tags(&file).unwrap().get(TagField::Artist),
+                Some("Singer")
+            );
+            // All-tags strip clears unknown entries too, vendor stays,
+            // audio packets stay.
+            let strip = strip_metadata(
+                &file,
+                StripOptions {
+                    all_tags: true,
+                    ..Default::default()
+                },
+                TagEditOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(strip.removed.len(), 1);
+            assert!(read_tags(&file).unwrap().fields.is_empty());
+            let data = fs::read(&file).unwrap();
+            assert!(!data.windows(6).any(|w| w == b"keepme"));
+            assert!(!data.windows(4).any(|w| w == b"QUJD"));
+            assert!(data.windows(11).any(|w| w == b"test-vendor"));
+            let after = parse_ogg(&data, true).unwrap();
+            assert_eq!(after.packets[3].data, before.packets[3].data);
+            assert_eq!(after.packets[5].granule, Some(3072));
+        }
+    }
+
+    #[test]
+    fn ogg_refusals_and_mutation_safety() {
+        let dir = TempDir::new("props-ogg-refuse");
+        let original = ogg_fixture(TagFormat::OggVorbis);
+        // Bad page CRC: edit refuses, file untouched; read still works.
+        let mut corrupt = original.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xFF;
+        let file = dir.write("corrupt.ogg", &corrupt);
+        let err = edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "X")],
+            TagEditOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("CRC"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), corrupt);
+        assert_eq!(read_tags(&file).unwrap().get(TagField::Title), Some("Old"));
+        // Chained stream refuses.
+        let mut chained = original.clone();
+        chained.extend_from_slice(&original);
+        let file = dir.write("chained.ogg", &chained);
+        let err = edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "X")],
+            TagEditOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("chained"), "{err}");
+        // Truncated tail refuses.
+        let file = dir.write("trunc.ogg", &original[..original.len() - 5]);
+        assert!(edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "X")],
+            TagEditOptions::default()
+        )
+        .is_err());
+        // Theora is named unsupported, not guessed.
+        let mut theora_id = b"\x80theora".to_vec();
+        theora_id.extend_from_slice(&[0; 20]);
+        let stream = OggStream {
+            serial: 7,
+            codec: TagFormat::OggVorbis,
+            eos: true,
+            packets: vec![
+                OggPacket {
+                    data: theora_id,
+                    granule: Some(0),
+                },
+                OggPacket {
+                    data: vec![1, 2, 3],
+                    granule: Some(0),
+                },
+            ],
+        };
+        let file = dir.write("video.ogv", &write_ogg(&stream));
+        assert!(read_tags(&file).is_err());
+        // Seeded truncations/mutations never panic.
+        let mut state = 0x2545_F491u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..300 {
+            let mut mutated = original.clone();
+            let cut = (next() as usize) % (mutated.len() + 1);
+            mutated.truncate(cut);
+            for _ in 0..4 {
+                if !mutated.is_empty() {
+                    let i = (next() as usize) % mutated.len();
+                    mutated[i] ^= (next() & 0xFF) as u8;
+                }
+            }
+            let _ = read_tags_from_bytes(&mutated);
+            let _ = edit_ogg(&mutated, &[TagEdit::set(TagField::Title, "X")]);
+            let _ = crate::preview::ogg_metadata(&mutated);
+        }
     }
 
     #[test]

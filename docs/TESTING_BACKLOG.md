@@ -6,6 +6,20 @@ testing at the end"). Because testing is deferred, it must be
 recorded, or it will be forgotten. This file is that record: per
 app, the testing still owed before the app can be called done.
 
+## Explorer Ogg Vorbis/Opus comment editing owed (2026-12-23, chief lane 1)
+- [ ] Real encoder corpus: libvorbis (oggenc), opusenc and
+      ffmpeg-produced .ogg/.opus files incl. cover art
+      (`METADATA_BLOCK_PICTURE`), chained and multiplexed
+      files (must refuse rewrites untouched), and a long
+      comment spanning pages; edit/strip Title/Artist/
+      Comment, verify playback/seeking and tag round-trip
+      in ffprobe/VLC/Windows Explorer/macOS Finder, and
+      granule/duration unchanged.
+- [ ] Live Properties dialog proof (Light/Dark/Glass)
+      editing an Ogg file's Details fields and
+      comments-only strip, on Linux VM and real
+      Windows/macOS hardware.
+
 ## How agents use this file
 
 - Every whole-app run **adds** its owed testing here as it builds
