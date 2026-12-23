@@ -778,3 +778,14 @@ mod proof15_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_bidi_child_name_refused() {
+        let base = std::env::temp_dir().join(format!("crabby-proof22-family-{}", std::process::id()));
+        let roots = BackendRoots { state_dir: base.join("applets"), config_home: base.join("config") };
+        assert!(record_usage(&roots, "Kid\u{202e}", "2026-12-18", 15).is_err());
+    }
+}

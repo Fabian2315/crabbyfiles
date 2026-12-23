@@ -703,3 +703,16 @@ mod proof5_tests {
         assert!(m.is_empty());
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_stale_reports_do_not_crowd_out_new_window() {
+        let mut m = TaskbarProgress::new();
+        for i in 0..MAX_TRACKED_WINDOWS as u64 {
+            m.report(i + 1, "files", ProgressState::Normal, 0.5, None, 0).unwrap();
+        }
+        assert!(m.report(9999, "files", ProgressState::Normal, 0.5, None, STALE_AFTER_SECS + 1).is_ok());
+    }
+}

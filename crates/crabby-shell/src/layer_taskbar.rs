@@ -350,3 +350,15 @@ mod proof14_tests {
         assert_eq!((layer.logical, layer.scale), (Some((1920, 56)), 1.0));
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_device_size_refuses_forged_scale_and_closed() {
+        for (scale, closed) in [(f32::NAN, false), (f32::INFINITY, false), (0.0, false), (100.0, false), (1.0, true)] {
+            let layer = TaskbarLayer { id: 7, requested_h: 56, logical: Some((1920, 56)), scale, closed };
+            assert_eq!(layer.device_size(), None, "scale {scale} closed {closed}");
+        }
+    }
+}

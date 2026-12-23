@@ -986,3 +986,15 @@ mod proof20_tests {
         unsafe { mkfifo(path, 0o644) }
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_pin_label_bidi_refused_and_duplicate_first_wins() {
+        let mut store = PinStore::new();
+        assert!(store.pin("app", "Files\u{202e}", None).is_err());
+        let loaded = PinStore::deserialize("# Crabby taskbar pins v1\npin\tapp\tFiles\npin\tapp\tEvil\n");
+        assert_eq!(loaded.pins()[0].label, "Files");
+    }
+}

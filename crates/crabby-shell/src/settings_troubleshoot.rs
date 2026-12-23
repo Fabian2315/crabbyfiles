@@ -1062,3 +1062,14 @@ mod proof14_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_duplicate_share_results_first_wins_counted() {
+        let (s, skipped) = TroubleshootSettings::from_text_counted_at("troubleshoot.share_results=true\ntroubleshoot.share_results=false\n", 20_000).unwrap();
+        assert!(s.share_results);
+        assert_eq!(skipped, 1);
+    }
+}

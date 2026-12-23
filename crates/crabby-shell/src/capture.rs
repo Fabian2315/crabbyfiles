@@ -1131,3 +1131,24 @@ mod proof9_tests {
         assert!(!h.ends_with("//") && !h.contains("//"), "{h}");
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_unique_dest_never_returns_existing_after_exhaustion() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof22-capture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = crate::screenshot_filename(0, 0);
+        let stem = name.trim_end_matches(".png").to_string();
+        for n in 0..1000 {
+            let f = if n == 0 { format!("{stem}.png") } else { format!("{stem}-{n}.png") };
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        std::fs::write(dir.join(format!("{stem}-overflow.png")), b"sentinel").unwrap();
+        let dest = unique_dest(&dir, 0, 0, "png");
+        assert!(!dest.exists(), "returned existing {dest:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

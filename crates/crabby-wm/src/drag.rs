@@ -1102,3 +1102,16 @@ mod proof7b_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_aspect_height_saturates_not_wraps() {
+        let c = SizeConstraints { aspect_milli: 100, ..Default::default() };
+        let (_, h) = c.apply(2_000_000_000, 10);
+        assert!(h > 1_000_000, "aspect height wrapped to {h}");
+        let (_, h2) = c.apply(500_000_000, 10);
+        assert_eq!(h2, i32::MAX);
+    }
+}

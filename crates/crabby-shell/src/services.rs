@@ -1067,3 +1067,25 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    use platform::dbus::Value as V;
+    #[test]
+    fn proof22_undeclared_notification_action_refused() {
+        let mut svc = NotificationService::default();
+        let mut m = Message::method_call(42, Some(NOTIFICATIONS_NAME), NOTIFICATIONS_PATH, Some(NOTIFICATIONS_NAME), "Notify", &[
+            V::String("Files".into()), V::UInt32(0), V::String("crabbyfiles".into()),
+            V::String("Hi".into()), V::String("body".into()),
+            V::array("s", vec![V::String("default".into()), V::String("Open".into())]),
+            V::dict("s", "v", vec![]), V::Int32(0),
+        ]).unwrap();
+        m.fields.sender = Some(":1.99".into());
+        let _ = svc.handle(&m, 0);
+        let id = svc.center.items()[0].id as u32;
+        let (msgs, events) = svc.invoke_action(id, "delete-everything");
+        assert!(msgs.is_empty() && events.is_empty(), "forged action emitted");
+        assert!(svc.center.get(u64::from(id)).is_some(), "notification closed by forged action");
+    }
+}

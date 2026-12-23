@@ -320,3 +320,27 @@ mod proof10_tests {
         assert_eq!(parse_mode("99999x99999"), None);
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_summary_sanitises_and_classify_refuses_blank_display() {
+        let probe = SessionProbe {
+            kind: SessionKind::Wayland, display: None, wayland_display: None,
+            desktop: Some(format!("GNOME\u{202e}{}", "x".repeat(10_000))),
+            compositor: Some("sway\u{1b}[31m".into()), drm_outputs: vec![],
+        };
+        let s = probe.summary();
+        assert!(!s.contains('\u{202e}') && !s.contains('\u{1b}'), "raw spoof in {s:?}");
+        assert!(s.chars().count() < 300, "unbounded summary {}", s.chars().count());
+        let (kind, display, wayland) = classify(&|k| match k {
+            "DISPLAY" => Some(" \u{202e}".into()),
+            "WAYLAND_DISPLAY" => Some(" ".into()),
+            _ => None,
+        });
+        assert_eq!(kind, SessionKind::None);
+        assert_eq!(display, None);
+        assert_eq!(wayland, None);
+    }
+}

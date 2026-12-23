@@ -3332,3 +3332,13 @@ mod proof20_tests {
         assert_eq!(m.state, PlaybackState::Paused);
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_precomposed_consonant_diacritic_keyword_sensitive() {
+        assert!(notification_is_sensitive("", "\u{1e57}a\u{1e61}\u{1e61}word is x", "", ""));
+        assert!(notification_is_sensitive("", "\u{1e61}ecret", "", ""));
+    }
+}

@@ -1000,3 +1000,16 @@ mod proof21_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_tag_and_format_holes_are_not_clean_labels() {
+        for c in ['\u{e0000}', '\u{2065}', '\u{fff0}', '\u{e0080}'] {
+            let label = format!("a{c}b");
+            assert!(!is_clean_label(&label, 80), "U+{:04X} clean", c as u32);
+            assert_eq!(sanitize_display_text(&label, 80), "ab");
+        }
+    }
+}

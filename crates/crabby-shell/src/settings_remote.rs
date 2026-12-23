@@ -715,3 +715,18 @@ mod proof20_tests {
         assert_eq!(s.allowed_users.len(), 2, "state mutated on refusal");
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_invalid_remote_state_warns_not_clean() {
+        let mut s = RemoteSettings::default();
+        s.desktop.enabled = true;
+        s.desktop.port = 0;
+        s.assistance.enabled = true;
+        s.assistance.require_password = false;
+        assert!(s.validate().is_err());
+        assert!(!s.warnings().is_empty(), "invalid state reported no concerns");
+    }
+}

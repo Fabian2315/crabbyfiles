@@ -3432,3 +3432,16 @@ mod proof21_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_loopback_alias_default_route_is_offline() {
+        for iface in ["lo:0", "lo0"] {
+            let route = format!("Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n{iface} 00000000 00000000 0001 0 0 100 00000000 0 0 0\n");
+            let s = network_status(&route, "", &[(iface.into(), "unknown".into())]);
+            assert_eq!(s.kind, NetworkKind::Offline, "{iface} claimed online");
+        }
+    }
+}

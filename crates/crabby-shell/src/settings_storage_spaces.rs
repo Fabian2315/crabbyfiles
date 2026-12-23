@@ -834,3 +834,13 @@ mod proof17_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_empty_pool_space_is_at_risk() {
+        let pool = StoragePool { disks: vec![], spaces: vec![Space { name: "Data".into(), resiliency: Resiliency::Mirror, provisioned_bytes: 10 << 30, thin: false }] };
+        assert!(pool.space_at_risk(&pool.spaces[0]));
+    }
+}

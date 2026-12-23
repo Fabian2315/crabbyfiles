@@ -665,3 +665,18 @@ mod proof18_tests {
         assert_eq!(tree.get("ui.big"), None, "overlong seed stored");
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_duplicate_entries_do_not_resurrect_after_remove() {
+        let mut t = ConfigTree { entries: vec![
+            ("ui.theme".into(), ConfigValue::Str("dark".into())),
+            ("ui.theme".into(), ConfigValue::Str("light".into())),
+        ]};
+        t.set("ui.theme", ConfigValue::Str("blue".into())).unwrap();
+        t.remove("ui.theme").unwrap();
+        assert_eq!(t.get("ui.theme"), None);
+    }
+}

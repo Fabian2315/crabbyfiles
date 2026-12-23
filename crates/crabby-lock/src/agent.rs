@@ -543,3 +543,15 @@ mod proof17_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_audit_reads_gated_by_can_read() {
+        let mut api = AgentApi::new(AgentPermissions { can_read: false });
+        let _ = api.attempt_unlock(1_000);
+        assert!(api.audit().is_empty(), "audit readable without can_read");
+        assert_eq!(api.audit_dropped(), 0);
+    }
+}

@@ -683,3 +683,22 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    use crate::ewmh::{EwmhSnapshot, EwmhWindow};
+    #[test]
+    fn proof22_active_window_on_other_desktop_is_not_foreground() {
+        let snap = EwmhSnapshot {
+            display: ":0".into(), supported: true, wm_name: None,
+            active_window: Some(7), current_desktop: Some(0),
+            desktop_count: 2, desktop_names: vec![], workareas: vec![],
+            windows: vec![EwmhWindow { id: 7, title: "t".into(), app: "Firefox".into(),
+                desktop: Some(1), pid: None, rect: None, minimized: false,
+                maximized: false, fullscreen: false, always_on_top: false,
+                urgent: false, state_atoms: vec![] }],
+        };
+        assert_eq!(identity_from_snapshot(&snap), None);
+    }
+}

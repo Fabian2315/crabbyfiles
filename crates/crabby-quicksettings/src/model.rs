@@ -1955,3 +1955,36 @@ mod proof19_tests {
         assert!(!label.contains("about"), "zero estimate: {label}");
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_summary_forged_sliders_unknown_not_clamped() {
+        let mut s = QuickState::default();
+        s.brightness = 255; s.volume = 200; s.muted = false;
+        let line = s.summary_line();
+        assert!(!line.contains("100%"), "clamped reading: {line}");
+        assert!(line.to_lowercase().contains("unknown"), "not unknown: {line}");
+        s.brightness = 0;
+        assert!(!s.summary_line().contains("Brightness 5%"), "floor repaired: {}", s.summary_line());
+    }
+    #[test]
+    fn proof22_saved_radios_ignored_when_airplane_off() {
+        let mut s = QuickState::default();
+        s.wifi = false; s.bluetooth = false; s.airplane = false;
+        s.set_saved_radios(Some((true, true)));
+        let changes = s.group_master_changes(ToggleGroup::Radios, true);
+        assert!(changes.contains(&Change::Toggle(Toggle::Wifi, true)), "{changes:?}");
+        assert!(changes.contains(&Change::Toggle(Toggle::Bluetooth, true)), "{changes:?}");
+    }
+    #[test]
+    fn proof22_forged_schedule_and_minute_do_not_wrap() {
+        let mut s = QuickState::default();
+        s.night_schedule = Some(DaySchedule { start_min: 2580, end_min: 1860 });
+        assert_eq!(s.schedule_status(1200).night_light, None);
+        s.night_schedule = Some(DaySchedule::new(19 * 60, 7 * 60));
+        assert_eq!(s.schedule_status(2640).night_light, None);
+        assert!(s.schedule_changes(2640).is_empty());
+    }
+}

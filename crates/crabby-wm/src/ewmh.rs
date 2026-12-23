@@ -1259,3 +1259,23 @@ mod proof20_tests {
         assert_ne!(wm.focused, Some(0x200));
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_sync_minimized_active_window_not_focused() {
+        let mut wm = crate::model::demo_wm();
+        let snap = EwmhSnapshot {
+            display: ":0".into(), supported: true, wm_name: None,
+            active_window: Some(42), current_desktop: Some(0),
+            desktop_count: 1, desktop_names: vec![], workareas: vec![],
+            windows: vec![EwmhWindow { id: 42, title: "t".into(), app: "App".into(),
+                desktop: Some(0), pid: None, rect: Some(Geo::new(0,0,800,600)),
+                minimized: true, maximized: false, fullscreen: false,
+                always_on_top: false, urgent: false, state_atoms: vec![] }],
+        };
+        sync_into(&mut wm, &snap);
+        assert_ne!(wm.focused, Some(42), "focused minimized window");
+    }
+}

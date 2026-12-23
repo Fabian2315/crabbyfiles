@@ -1321,3 +1321,16 @@ mod proof20_tests {
         assert!(b.validate().is_ok(), "configured board does not validate");
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_refresh_future_under_negative_clock_not_live() {
+        let r = RefreshState { interval_secs: Some(5), last_refresh_unix: Some(1000) };
+        assert!(r.is_due(-100_000));
+        assert!(r.is_stale(-100_000));
+        assert_eq!(r.next_due_in(-100_000), Some(0));
+        assert_ne!(r.staleness_label(-100_000), "Live");
+    }
+}

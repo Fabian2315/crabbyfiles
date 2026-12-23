@@ -1244,3 +1244,15 @@ mod proof21_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_sanitise_hostile_prefix_does_not_erase_text() {
+        let s = sanitize_display_text(&format!("{}Secret", "\u{200b}".repeat(400)), 80);
+        assert_eq!(s, "Secret");
+        let t = sanitize_display_text(&format!("{} y", "x".repeat(80)), 80);
+        assert!(t.ends_with('…'), "truncation unmarked: {t:?}");
+    }
+}

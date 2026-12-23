@@ -2366,3 +2366,26 @@ mod proof21_tests {
             .is_none_or(|f| wm.window(f).is_some_and(|w| wm.is_visible(w))));
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_alt_tab_commit_reports_refused_focus() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        wm.windows[0].workspace = 999_999;
+        wm.focused = None;
+        let session = AltTabSession { order: vec![id], index: 0 };
+        assert_eq!(wm.alt_tab_commit(&session), None);
+        assert_ne!(wm.focused, Some(id));
+    }
+    #[test]
+    fn proof22_snap_layout_dedupes_forged_mru() {
+        let mut wm = demo_wm();
+        let ws = wm.workspaces[0].id;
+        let id = wm.windows.iter().find(|w| w.workspace == ws && w.state == WindowState::Normal && w.placement != Placement::Floating).unwrap().id;
+        wm.mru = vec![id, id, id, id];
+        assert_eq!(wm.apply_snap_layout(ws, SnapLayout::Quad).unwrap(), 1);
+    }
+}

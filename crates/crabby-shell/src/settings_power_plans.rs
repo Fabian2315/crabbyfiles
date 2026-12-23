@@ -869,3 +869,15 @@ mod proof18_tests {
         assert!(PowerPlanSet::from_text(text).is_err());
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_effective_timeouts_refuse_forged_active_plan() {
+        let mut set = PowerPlanSet::default();
+        set.plans[0].display_timeout_ac_mins = MAX_TIMEOUT_MINS + 1;
+        set.plans[0].sleep_timeout_ac_mins = 1;
+        assert_eq!(set.effective_timeouts(PowerSource::Ac), None);
+    }
+}

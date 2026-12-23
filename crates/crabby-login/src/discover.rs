@@ -1501,3 +1501,13 @@ mod proof20_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_bad_gid_first_row_still_claims_uid() {
+        let users = parse_passwd("alice:x:1000:01000:Alice:/home/alice:/bin/bash\nbob:x:1000:1000:Bob:/home/bob:/bin/bash\n");
+        assert!(users.iter().all(|u| u.username != "bob"), "later twin stole uid: {users:?}");
+    }
+}

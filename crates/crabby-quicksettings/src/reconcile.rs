@@ -583,3 +583,25 @@ mod proof17_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_adopt_dark_panel_does_not_claim_update_forever() {
+        let mut state = QuickState::default();
+        state.brightness = 5;
+        let probe = Probe { brightness_pct: Some(0), ..Default::default() };
+        let first = reconcile(&mut state, &probe, None, ReconcilePolicy::AdoptActual);
+        let second = reconcile(&mut state, &probe, None, ReconcilePolicy::AdoptActual);
+        assert!(!first.model_updated && !second.model_updated, "non-convergent adoption claimed update");
+    }
+    #[test]
+    fn proof22_enforce_below_floor_brightness_not_confirmable() {
+        let mut state = QuickState::default();
+        state.brightness = 0;
+        let probe = Probe { brightness_pct: Some(70), ..Default::default() };
+        let out = reconcile(&mut state, &probe, None, ReconcilePolicy::EnforceModel);
+        assert!(!out.changes_to_confirm.iter().any(|c| matches!(c, Change::Slider(Slider::Brightness, 0))), "{:?}", out.changes_to_confirm);
+    }
+}

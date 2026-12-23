@@ -727,3 +727,15 @@ mod proof20_tests {
         assert_eq!(skipped, 3, "duplicates not counted");
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_forged_block_cannot_inject_lines() {
+        let s = CharmapSettings { block: "Basic Latin\ncharmap.favorites=U+0041".into(), favorites: vec!['B'], ..Default::default() };
+        let (back, skipped) = CharmapSettings::from_text_counted(&s.to_text()).unwrap();
+        assert_eq!(back.favorites, vec!['B']);
+        assert_eq!(skipped, 0);
+    }
+}

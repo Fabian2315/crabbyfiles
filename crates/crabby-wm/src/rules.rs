@@ -1344,3 +1344,27 @@ mod proof21_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_forged_resolution_fields_clamped_and_failed_snap_not_focus() {
+        let mut wm = crate::model::demo_wm();
+        let id = wm.windows[0].id;
+        let _ = wm.set_state(id, WindowState::Minimized);
+        let forged = ResolvedPlacement {
+            snap: Some(SnapZone::LeftHalf),
+            min_w: Some(i32::MAX),
+            min_h: Some(i32::MAX),
+            opacity_milli: Some(u32::MAX),
+            focus_on_open: Some(true),
+            ..Default::default()
+        };
+        let report = apply_to_window(&mut wm, id, &forged, None);
+        assert!(wm.window(id).unwrap().min_w <= 16384, "min_w forged: {}", wm.window(id).unwrap().min_w);
+        assert!(wm.window(id).unwrap().min_h <= 16384);
+        assert_eq!(report.opacity_milli, Some(1000));
+        assert!(!report.want_focus, "snap failed (minimized) but focus claimed");
+    }
+}

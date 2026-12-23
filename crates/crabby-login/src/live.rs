@@ -1730,3 +1730,14 @@ mod proof20_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_multicall_and_exec_wrappers_refused() {
+        for exec in ["busybox env crabby-shell", "/bin/toybox sh", "timeout 5 crabby-shell", "setsid crabby-shell", "nice crabby-shell", "stdbuf -oL crabby-shell", "flock /tmp/x crabby-shell", "xargs crabby-shell"] {
+            assert!(parse_exec_argv(exec).is_err(), "wrapper accepted: {exec}");
+        }
+    }
+}
