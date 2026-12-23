@@ -72,10 +72,39 @@ use crate::version_range::{ranged_relations_from_manifest, OptionalPolicy, Range
 use crate::{
     apply_update_offers, assess_manifest_freshness, build_install_plan, builtin_catalog,
     check_updates, execute_install_batch, execute_uninstall_batch, generated_at_epoch,
-    load_signed_manifest_file, load_state, merge_remote_catalog, recover_install_batch,
-    recover_uninstalls, rollout_bucket, verify_artifact, Catalog, InstallBatchReport, InstallState,
-    Manifest, ManifestFreshness, Store, StoreEvent, UninstallExecReport, UpdateOffer,
+    is_format_char, load_signed_manifest_file, load_state, merge_remote_catalog,
+    recover_install_batch, recover_uninstalls, rollout_bucket, verify_artifact, Catalog,
+    InstallBatchReport, InstallState, Manifest, ManifestFreshness, Store, StoreEvent,
+    UninstallExecReport, UpdateOffer,
 };
+
+/// Typed caller-supplied app id gate for the plan verbs: the
+/// same refusal the CLI spec parsers apply (proof102/107), so a
+/// format-spoofed id (zero-width, bidi, variation selector,
+/// control) cannot plan or render as the app it imitates.
+fn typed_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= 128
+        && !id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || is_format_char(c))
+}
+
+/// Single-id list verbs: empty id is the documented
+/// list-all spelling; anything else must be a clean typed
+/// id. A whitespace-only or format-spoofed id is refused,
+/// never read as list-all or as an empty result (proof151).
+fn optional_typed_id_ok(id: &str) -> bool {
+    id.is_empty() || typed_id_ok(id)
+}
+
+fn relations_typed_ids_ok(relations: &[AppRelations]) -> bool {
+    relations.iter().all(|r| {
+        typed_id_ok(&r.app_id)
+            && r.depends_on.iter().all(|d| typed_id_ok(&d.app_id))
+            && r.conflicts_with.iter().all(|c| typed_id_ok(c))
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -235,6 +264,25 @@ impl BatchUninstallReport {
     }
 }
 
+/// Leap-31 library integrity audit view: exact totals with
+/// bounded finding labels (paths are withheld at this layer;
+/// labels name location/app/version/role/integrity only).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibraryAuditView {
+    pub summary: String,
+    pub findings_total: usize,
+    pub findings: Vec<String>,
+    pub total_bytes: u64,
+    pub current_ok: usize,
+    pub reclaimable_count: usize,
+    pub reclaimable_bytes: u64,
+    pub attention_count: usize,
+    /// True when a signature-verified manifest was loaded, so
+    /// current artifacts were checked against signed entries;
+    /// false means self-consistent (marker) checks only.
+    pub manifest_checked: bool,
+}
+
 pub struct AgentApi {
     pub catalog: Catalog,
     pub store: Store,
@@ -323,6 +371,1636 @@ impl AgentApi {
     /// Whether a store home is configured (approver display).
     pub fn has_store_home(&self) -> bool {
         self.store_home.is_some()
+    }
+
+    /// Persisted state for library verbs: malformed state
+    /// refuses (never audit/reclaim against a guess), a
+    /// missing state file is an empty installed set.
+    fn library_state(
+        &mut self,
+        action: &str,
+        now: i64,
+    ) -> Result<(PathBuf, crate::state::StoreState), String> {
+        let Some(home) = self.store_home.clone() else {
+            let detail = "refused: no store home configured by host".to_string();
+            self.log(now, action, detail.clone(), false, "no state changed");
+            return Err(detail);
+        };
+        match load_state(&home) {
+            Ok(state) => Ok((home, state.unwrap_or_default())),
+            Err(e) => {
+                let detail = format!(
+                    "refused: store state is malformed ({e}); fix it before library audit/reclaim"
+                );
+                self.log(now, action, detail.clone(), false, "no state changed");
+                Err(detail)
+            }
+        }
+    }
+
+    /// Library integrity audit (Leap-31): classify every
+    /// installed/staged artifact against persisted state and,
+    /// when loaded, the signature-verified manifest.
+    /// Read-only and audited; deletes nothing. Without a
+    /// verified manifest the verdict is self-consistent only
+    /// and the view says so (`manifest_checked` false).
+    pub fn library_audit(&mut self, now: i64) -> Result<LibraryAuditView, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "library_audit",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, state) = self.library_state("library_audit", now)?;
+        let audit = crate::library::audit_library(&home, &state, self.verified_manifest.as_ref());
+        let view = LibraryAuditView {
+            summary: audit.summary(),
+            findings_total: audit.findings.len(),
+            findings: audit.findings.iter().take(200).map(|f| f.label()).collect(),
+            total_bytes: audit.total_bytes,
+            current_ok: audit.current_count(),
+            reclaimable_count: audit.reclaimable_count(),
+            reclaimable_bytes: audit.reclaimable_bytes,
+            attention_count: audit.attention_count(),
+            manifest_checked: self.verified_manifest.is_some(),
+        };
+        self.log(
+            now,
+            "library_audit",
+            view.summary.clone(),
+            view.attention_count == 0,
+            "read-only; nothing deleted",
+        );
+        Ok(view)
+    }
+
+    /// Safe space reclaim (Leap-31): remove only superseded /
+    /// orphan / redundant / unusable artifacts (artifact +
+    /// marker), re-audited from disk at execute time. The
+    /// current install, unknown files and symlinks are never
+    /// removed. Control + confirmation; when
+    /// `expected_reclaimable_bytes` is given and the fresh
+    /// audit disagrees, refuse so an approval cannot launder
+    /// a changed reclaim set.
+    pub fn reclaim_library(
+        &mut self,
+        confirmed: bool,
+        expected_reclaimable_bytes: Option<u64>,
+        now: i64,
+    ) -> Result<crate::library::ReclaimReport, String> {
+        self.gate("reclaim_library", confirmed, now)?;
+        let (home, state) = self.library_state("reclaim_library", now)?;
+        if let Some(expected) = expected_reclaimable_bytes {
+            let audit =
+                crate::library::audit_library(&home, &state, self.verified_manifest.as_ref());
+            if audit.reclaimable_bytes != expected {
+                let detail = format!(
+                    "refused: reclaimable bytes changed since approval (expected {expected}, now {}); re-audit and re-approve",
+                    audit.reclaimable_bytes
+                );
+                self.log(
+                    now,
+                    "reclaim_library",
+                    detail.clone(),
+                    false,
+                    "nothing deleted",
+                );
+                return Err(detail);
+            }
+        }
+        let report =
+            crate::library::reclaim_library(&home, &state, self.verified_manifest.as_ref());
+        self.log(
+            now,
+            "reclaim_library",
+            report.summary(),
+            report.failures.is_empty(),
+            "current installs and unknown files kept; reinstall to undo",
+        );
+        Ok(report)
+    }
+
+    /// Wishlist / collections (Leap-32): local-only wished
+    /// apps grouped by collection, persisted in the store
+    /// home. Read is sensitive (names user picks); toggle is
+    /// control + confirmation. Wishing downloads, installs
+    /// and transmits nothing; no account/sharing backend.
+    pub fn wishlist_list(&mut self, now: i64) -> Result<Vec<(String, Vec<String>)>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "wishlist_list",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("wishlist_list", now)?;
+        let wishlist = crate::wishlist::load_wishlist(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "wishlist_list",
+            wishlist.summary(),
+            true,
+            "read-only; nothing transmitted",
+        );
+        Ok(wishlist.collections())
+    }
+
+    pub fn wishlist_toggle(
+        &mut self,
+        app_id: &str,
+        collection: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(bool, String), String> {
+        self.gate("wishlist_toggle", confirmed, now)?;
+        if self.catalog.get(app_id).is_none() {
+            let detail = format!("refused: {app_id:?} is not in the catalog");
+            self.log(
+                now,
+                "wishlist_toggle",
+                detail.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(detail);
+        }
+        let (home, _) = self.library_state("wishlist_toggle", now)?;
+        let mut wishlist = crate::wishlist::load_wishlist(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let wished = wishlist.toggle(app_id, collection)?;
+        crate::wishlist::save_wishlist(&home, &wishlist)
+            .map_err(|e| format!("could not save wishlist: {e}"))?;
+        let summary = wishlist.summary();
+        self.log(
+            now,
+            "wishlist_toggle",
+            format!(
+                "{app_id} {} collection {collection:?}; {summary}",
+                if wished { "wished in" } else { "removed from" }
+            ),
+            true,
+            "toggle again to undo; nothing downloaded or installed",
+        );
+        Ok((wished, summary))
+    }
+
+    /// Ratings / reviews (Leap-33): local-only reviews
+    /// with moderation states, persisted in the store
+    /// home. Read is sensitive (user-written text); submit
+    /// and moderate are control + confirmation. Nothing
+    /// is transmitted or published — no server exists.
+    pub fn reviews_list(&mut self, app_id: &str, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "reviews_list",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
+        let (home, _) = self.library_state("reviews_list", now)?;
+        let reviews = crate::reviews::load_reviews(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let filter = if app_id.is_empty() {
+            None
+        } else {
+            Some(app_id)
+        };
+        let lines = reviews.lines(filter, 50);
+        self.log(
+            now,
+            "reviews_list",
+            reviews.summary(),
+            true,
+            "read-only; nothing published",
+        );
+        Ok(lines)
+    }
+
+    pub fn review_submit(
+        &mut self,
+        app_id: &str,
+        author: &str,
+        stars: u8,
+        title: &str,
+        body: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("review_submit", confirmed, now)?;
+        if self.catalog.get(app_id).is_none() {
+            return Err(format!("refused: {app_id:?} is not in the catalog"));
+        }
+        let (home, _) = self.library_state("review_submit", now)?;
+        let mut reviews = crate::reviews::load_reviews(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let review = reviews.submit(app_id, author, stars, title, body, now.max(0) as u64)?;
+        crate::reviews::save_reviews(&home, &reviews)
+            .map_err(|e| format!("could not save reviews: {e}"))?;
+        let summary = format!(
+            "submitted pending review {} (local only; not published)",
+            review.id
+        );
+        self.log(
+            now,
+            "review_submit",
+            summary.clone(),
+            true,
+            "moderate to rejected to withdraw",
+        );
+        Ok(summary)
+    }
+
+    pub fn review_moderate(
+        &mut self,
+        review_id: &str,
+        state: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("review_moderate", confirmed, now)?;
+        let next = crate::reviews::ReviewState::parse(state)?;
+        let (home, _) = self.library_state("review_moderate", now)?;
+        let mut reviews = crate::reviews::load_reviews(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let review = reviews.moderate(review_id, next)?;
+        crate::reviews::save_reviews(&home, &reviews)
+            .map_err(|e| format!("could not save reviews: {e}"))?;
+        let summary = format!("review {} now {}", review.id, review.state.token());
+        self.log(
+            now,
+            "review_moderate",
+            summary.clone(),
+            true,
+            "moderate again where the state machine allows",
+        );
+        Ok(summary)
+    }
+
+    /// Download queue (Leap-33): persisted queue state
+    /// with pause/resume/retry and integrity states.
+    /// State only — bytes move through the verified
+    /// download path, Ready needs hash-ok.
+    pub fn download_queue_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "download_queue_list",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("download_queue_list", now)?;
+        let queue = crate::download_queue::load_queue(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = queue.lines(50);
+        self.log(
+            now,
+            "download_queue_list",
+            queue.summary(),
+            true,
+            "read-only; nothing downloaded",
+        );
+        Ok(lines)
+    }
+
+    pub fn download_queue_apply(
+        &mut self,
+        action: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("download_queue_apply", confirmed, now)?;
+        let (home, _) = self.library_state("download_queue_apply", now)?;
+        let mut queue = crate::download_queue::load_queue(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let entry = queue.apply(action, now.max(0) as u64)?;
+        crate::download_queue::save_queue(&home, &queue)
+            .map_err(|e| format!("could not save download queue: {e}"))?;
+        let summary = format!("queue: {}", entry.label());
+        self.log(
+            now,
+            "download_queue_apply",
+            summary.clone(),
+            true,
+            "cancel or resume to change state",
+        );
+        Ok(summary)
+    }
+
+    /// Storage usage + clear-cache plan (Leap-34) with
+    /// live measurement + safe executor: recorded sizes
+    /// by category; only cache/logs are ever planned or
+    /// cleared, and planning deletes nothing.
+    pub fn storage_usage_list(&mut self, app_id: &str, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "storage_usage_list",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
+        let (home, _) = self.library_state("storage_usage_list", now)?;
+        let usage = crate::storage_usage::load_usage(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let filter = if app_id.is_empty() {
+            None
+        } else {
+            Some(app_id)
+        };
+        let lines = usage.lines(filter, 50);
+        self.log(
+            now,
+            "storage_usage_list",
+            usage.summary(),
+            true,
+            "read-only; nothing deleted",
+        );
+        Ok(lines)
+    }
+
+    pub fn storage_clear_cache_plan(
+        &mut self,
+        app_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("storage_clear_cache_plan", confirmed, now)?;
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
+        let (home, _) = self.library_state("storage_clear_cache_plan", now)?;
+        let usage = crate::storage_usage::load_usage(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let filter = if app_id.is_empty() {
+            None
+        } else {
+            Some(app_id)
+        };
+        let plan = usage.clear_cache_plan(filter, confirmed)?;
+        let lines = plan.lines();
+        self.log(
+            now,
+            "storage_clear_cache_plan",
+            plan.summary(),
+            true,
+            "plan only; nothing deleted (execution is storage_clear_cache)",
+        );
+        Ok(lines)
+    }
+
+    /// Live per-app storage measurement: walks the
+    /// canonical roots under the store home (bounded,
+    /// symlinks never followed) and records the present
+    /// categories into the usage snapshot.
+    pub fn storage_measure(
+        &mut self,
+        app_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("storage_measure", confirmed, now)?;
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
+        let (home, _) = self.library_state("storage_measure", now)?;
+        let mut usage = crate::storage_usage::load_usage(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let (recorded, measured) =
+            crate::storage_usage::measure_and_record(&mut usage, &home, app_id, now.max(0) as u64)
+                .map_err(|e| format!("refused: {e}"))?;
+        crate::storage_usage::save_usage(&home, &usage)
+            .map_err(|e| format!("could not save storage usage: {e}"))?;
+        let mut lines = vec![format!("measured live: {}", recorded.label())];
+        lines.extend(measured.iter().map(|m| m.line(app_id)));
+        self.log(
+            now,
+            "storage_measure",
+            recorded.label(),
+            true,
+            "snapshot updated; nothing deleted",
+        );
+        Ok(lines)
+    }
+
+    /// Safe clear-cache/logs executor: confirmed only,
+    /// preflighted, cache/logs contents only under the
+    /// canonical roots; symlinks/escapes refuse with
+    /// nothing deleted. Afterwards affected snapshot
+    /// entries are re-measured so recorded sizes stay
+    /// truthful.
+    pub fn storage_clear_cache(
+        &mut self,
+        app_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("storage_clear_cache", confirmed, now)?;
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
+        let (home, _) = self.library_state("storage_clear_cache", now)?;
+        let filter = if app_id.is_empty() {
+            None
+        } else {
+            Some(app_id)
+        };
+        let report = crate::storage_usage::execute_clear_cache(&home, filter, confirmed)
+            .map_err(|e| format!("refused: {e}"))?;
+        // Refresh recorded sizes for cleared apps.
+        if let Ok(Some(mut usage)) = crate::storage_usage::load_usage(&home) {
+            let mut apps: Vec<String> = report.cleared.iter().map(|c| c.app_id.clone()).collect();
+            apps.sort();
+            apps.dedup();
+            let mut changed = false;
+            for app in apps {
+                if usage.entries.iter().any(|e| e.app_id == app)
+                    && crate::storage_usage::measure_and_record(
+                        &mut usage,
+                        &home,
+                        &app,
+                        now.max(0) as u64,
+                    )
+                    .is_ok()
+                {
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = crate::storage_usage::save_usage(&home, &usage);
+            }
+        }
+        let lines = report.lines();
+        self.log(
+            now,
+            "storage_clear_cache",
+            report.summary(),
+            true,
+            "cache/logs only; re-measure to verify, cleared bytes are not recoverable",
+        );
+        Ok(lines)
+    }
+
+    /// Library/family sharing (Leap-35): local records
+    /// only; no family backend exists.
+    pub fn sharing_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("sharing_list", now)?;
+        let sharing = crate::sharing::load_sharing(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = sharing.lines(50);
+        self.log(
+            now,
+            "sharing_list",
+            sharing.summary(),
+            true,
+            "read-only; local records only",
+        );
+        Ok(lines)
+    }
+
+    pub fn sharing_plan(
+        &mut self,
+        app_id: &str,
+        member: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("sharing_plan", confirmed, now)?;
+        let (home, _) = self.library_state("sharing_plan", now)?;
+        let mut sharing = crate::sharing::load_sharing(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let mut lines = sharing.share_plan(app_id, member)?;
+        let entry = sharing
+            .get(app_id)
+            .expect("share plan checked entry")
+            .clone();
+        let mut members = entry.members.clone();
+        members.push(member.to_string());
+        sharing.record(
+            app_id,
+            &entry.owner_label,
+            crate::sharing::ShareState::SharedOut,
+            members,
+            now.max(0) as u64,
+        )?;
+        crate::sharing::save_sharing(&home, &sharing)
+            .map_err(|e| format!("could not save sharing: {e}"))?;
+        lines.push(format!("Recorded: {}", sharing.summary()));
+        self.log(
+            now,
+            "sharing_plan",
+            format!("share plan {app_id} -> {member}"),
+            true,
+            "local record only; nobody invited or granted access",
+        );
+        Ok(lines)
+    }
+
+    /// App bundles (Leap-35): complete-my-bundle quote /
+    /// plan over recorded bundles. No checkout exists.
+    pub fn bundle_quote(
+        &mut self,
+        bundle_id: &str,
+        owned_csv: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("bundle_quote", now)?;
+        let bundles = crate::bundles::load_bundles(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let bundle = bundles
+            .get(bundle_id)
+            .ok_or_else(|| format!("no bundle {bundle_id:?} recorded"))?;
+        let owned: Vec<String> = owned_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        let quote = bundle.quote(&owned)?;
+        let lines = quote.lines();
+        self.log(
+            now,
+            "bundle_quote",
+            format!("bundle {bundle_id} quote"),
+            true,
+            "quote only; nothing bought",
+        );
+        Ok(lines)
+    }
+
+    pub fn bundle_plan(
+        &mut self,
+        bundle_id: &str,
+        owned_csv: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("bundle_plan", confirmed, now)?;
+        let (home, _) = self.library_state("bundle_plan", now)?;
+        let mut bundles = crate::bundles::load_bundles(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let owned: Vec<String> = owned_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        let quote = bundles.record_plan(bundle_id, &owned, now.max(0) as u64)?;
+        crate::bundles::save_bundles(&home, &bundles)
+            .map_err(|e| format!("could not save bundles: {e}"))?;
+        let mut lines = quote.lines();
+        lines.push(format!("Recorded: {}", bundles.summary()));
+        self.log(
+            now,
+            "bundle_plan",
+            format!("bundle {bundle_id} complete plan"),
+            true,
+            "plan only; nothing bought, no payment backend",
+        );
+        Ok(lines)
+    }
+
+    /// Price history + sale alerts (Leap-36): local
+    /// records only; no price feed/notification backend.
+    pub fn price_history_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("price_history_list", now)?;
+        let history = crate::price_history::load_price_history(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = history.lines(50);
+        self.log(
+            now,
+            "price_history_list",
+            history.summary(),
+            true,
+            "read-only; local records only, no price feed",
+        );
+        Ok(lines)
+    }
+
+    pub fn price_alert_plan(
+        &mut self,
+        app_id: &str,
+        currency: &str,
+        target_cents: u64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("price_alert_plan", confirmed, now)?;
+        let (home, _) = self.library_state("price_alert_plan", now)?;
+        let mut history = crate::price_history::load_price_history(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let mut lines = history.alert_plan(app_id, currency, target_cents)?;
+        let line = history.record_alert(crate::price_history::SaleAlert {
+            app_id: app_id.to_string(),
+            currency: currency.to_string(),
+            target_cents,
+            state: crate::price_history::AlertState::Armed,
+            created_unix: now.max(0) as u64,
+            expires_unix: None,
+        })?;
+        crate::price_history::save_price_history(&home, &history)
+            .map_err(|e| format!("could not save price history: {e}"))?;
+        lines.push(format!("Recorded: {line}"));
+        self.log(
+            now,
+            "price_alert_plan",
+            format!("sale alert {app_id} {currency} {target_cents}"),
+            true,
+            "local record only; nobody notified, nothing bought",
+        );
+        Ok(lines)
+    }
+
+    /// App detail media + declarations (Leap-37): local
+    /// records only; nothing verified/published/granted.
+    pub fn app_detail_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("app_detail_list", now)?;
+        let detail = crate::detail_media::load_app_detail(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = detail.lines(50);
+        self.log(
+            now,
+            "app_detail_list",
+            detail.summary(),
+            true,
+            "read-only; recorded declarations only, nothing verified",
+        );
+        Ok(lines)
+    }
+
+    pub fn app_detail_declare(
+        &mut self,
+        app_id: &str,
+        category: &str,
+        use_token: &str,
+        purpose: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("app_detail_declare", confirmed, now)?;
+        let (home, _) = self.library_state("app_detail_declare", now)?;
+        let mut detail = crate::detail_media::load_app_detail(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let mut lines = detail.declare_plan(app_id)?;
+        let line = detail.record_privacy(crate::detail_media::PrivacyDeclaration {
+            app_id: app_id.to_string(),
+            category: category.to_string(),
+            use_: crate::detail_media::PrivacyUse::parse(use_token)?,
+            purpose: purpose.to_string(),
+        })?;
+        crate::detail_media::save_app_detail(&home, &detail)
+            .map_err(|e| format!("could not save app detail: {e}"))?;
+        lines.push(format!("Recorded: {line}"));
+        self.log(
+            now,
+            "app_detail_declare",
+            format!("privacy declaration {app_id} {category} {use_token}"),
+            true,
+            "declaration only; nothing verified, published or granted",
+        );
+        Ok(lines)
+    }
+
+    /// Install size + device compatibility check (Leap-38):
+    /// recorded requirements against the recorded device
+    /// profile. Read-only; downloads/installs nothing and
+    /// probes no device.
+    pub fn app_compat_check(&mut self, app_id: &str, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
+        let (home, _) = self.library_state("app_compat_check", now)?;
+        let book = crate::compat::load_compat(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = if app_id.is_empty() {
+            book.lines(50)
+        } else {
+            book.check_plan(app_id)?
+        };
+        self.log(
+            now,
+            "app_compat_check",
+            book.summary(),
+            true,
+            "read-only; recorded facts only, nothing downloaded or installed",
+        );
+        Ok(lines)
+    }
+
+    /// Record app requirements or a device profile (Leap-38;
+    /// control + confirmation). Exactly one of `device_spec`
+    /// / `requirements_spec` must be given.
+    pub fn app_compat_record(
+        &mut self,
+        device_spec: &str,
+        requirements_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("app_compat_record", confirmed, now)?;
+        if device_spec.trim().is_empty() == requirements_spec.trim().is_empty() {
+            return Err("refused: give exactly one of device_spec or requirements_spec".into());
+        }
+        let (home, _) = self.library_state("app_compat_record", now)?;
+        let mut book = crate::compat::load_compat(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let line = if !device_spec.trim().is_empty() {
+            book.record_device(crate::compat::DeviceProfile::parse_spec(device_spec)?)?
+        } else {
+            book.record_requirements(crate::compat::AppRequirements::parse_spec(
+                requirements_spec,
+            )?)?
+        };
+        crate::compat::save_compat(&home, &book)
+            .map_err(|e| format!("could not save compat book: {e}"))?;
+        self.log(
+            now,
+            "app_compat_record",
+            line.clone(),
+            true,
+            "recorded facts only; nothing downloaded, installed or probed",
+        );
+        Ok(vec![format!("Recorded: {line}"), book.summary()])
+    }
+
+    /// Editorial collections list / publish plan (Leap-39).
+    /// Read-only; local records only.
+    pub fn editorial_list(&mut self, collection_id: &str, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        if !optional_typed_id_ok(collection_id) {
+            return Err(format!("refused: malformed id {collection_id:?}"));
+        }
+        let (home, _) = self.library_state("editorial_list", now)?;
+        let book = crate::editorial::load_editorial(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = if collection_id.is_empty() {
+            book.lines(50)
+        } else {
+            book.publish_plan(collection_id)?
+        };
+        self.log(
+            now,
+            "editorial_list",
+            book.summary(),
+            true,
+            "read-only; local records only, nothing published",
+        );
+        Ok(lines)
+    }
+
+    /// Record one editorial collection (Leap-39; control +
+    /// confirmation). Local record only.
+    pub fn editorial_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("editorial_record", confirmed, now)?;
+        let (home, _) = self.library_state("editorial_record", now)?;
+        let mut book = crate::editorial::load_editorial(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let line = book.record(crate::editorial::Collection::parse_spec(spec)?)?;
+        crate::editorial::save_editorial(&home, &book)
+            .map_err(|e| format!("could not save editorial book: {e}"))?;
+        self.log(
+            now,
+            "editorial_record",
+            line.clone(),
+            true,
+            "local record only; nothing published to a server",
+        );
+        Ok(vec![format!("Recorded: {line}"), book.summary()])
+    }
+
+    /// Parental gate check (Leap-39). Read-only; empty
+    /// profile/app lists the recorded book.
+    pub fn parental_check(
+        &mut self,
+        profile: &str,
+        app_id: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("parental_check", now)?;
+        let book = crate::parental::load_parental(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        if !optional_typed_id_ok(profile) || !optional_typed_id_ok(app_id) {
+            return Err("refused: malformed profile or app id".into());
+        }
+        let lines = if profile.is_empty() && app_id.is_empty() {
+            book.lines(50)
+        } else if profile.is_empty() || app_id.is_empty() {
+            return Err("refused: parental check needs both profile and app_id".into());
+        } else {
+            book.check(profile, app_id)?
+        };
+        self.log(
+            now,
+            "parental_check",
+            book.summary(),
+            true,
+            "read-only; recorded facts only, nothing installed or bought",
+        );
+        Ok(lines)
+    }
+
+    /// Decide a pending parental approval (Leap-39; control
+    /// + confirmation naming exact profile + app).
+    pub fn parental_approve(
+        &mut self,
+        profile: &str,
+        app_id: &str,
+        decision: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("parental_approve", confirmed, now)?;
+        let (home, _) = self.library_state("parental_approve", now)?;
+        let mut book = crate::parental::load_parental(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_decision(
+            profile,
+            app_id,
+            crate::parental::ApprovalState::parse(decision)?,
+        )?;
+        crate::parental::save_parental(&home, &book)
+            .map_err(|e| format!("could not save parental book: {e}"))?;
+        self.log(
+            now,
+            "parental_approve",
+            format!("decided approval for {profile:?} / {app_id:?}: {decision}"),
+            true,
+            "local gate only; nothing installed or bought",
+        );
+        Ok(lines)
+    }
+
+    /// Pre-order offers / release plan (Leap-40).
+    /// Read-only; empty app lists the recorded book.
+    pub fn preorder_list(
+        &mut self,
+        app_id: &str,
+        today: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
+        let (home, _) = self.library_state("preorder_list", now)?;
+        let book = crate::preorder::load_preorder(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = if app_id.is_empty() {
+            book.lines(50)
+        } else {
+            book.release_plan(app_id, today)?
+        };
+        self.log(
+            now,
+            "preorder_list",
+            book.summary(),
+            true,
+            "read-only; local records only, nothing charged",
+        );
+        Ok(lines)
+    }
+
+    /// Record one pre-order offer (Leap-40; control +
+    /// confirmation). Local record only.
+    pub fn preorder_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("preorder_record", confirmed, now)?;
+        let (home, _) = self.library_state("preorder_record", now)?;
+        let mut book = crate::preorder::load_preorder(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let line = book.record_offer(crate::preorder::Offer::parse_spec(spec)?)?;
+        crate::preorder::save_preorder(&home, &book)
+            .map_err(|e| format!("could not save preorder book: {e}"))?;
+        self.log(
+            now,
+            "preorder_record",
+            line.clone(),
+            true,
+            "local record only; nothing charged or downloaded",
+        );
+        Ok(vec![format!("Recorded {line}"), book.summary()])
+    }
+
+    /// Add-on catalog / collection quote (Leap-40).
+    /// Read-only; empty app lists the recorded book.
+    pub fn addons_list(&mut self, app_id: &str, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
+        let (home, _) = self.library_state("addons_list", now)?;
+        let book = crate::addons::load_addons(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = if app_id.is_empty() {
+            book.lines(50)
+        } else {
+            book.collection_quote(app_id)?
+        };
+        self.log(
+            now,
+            "addons_list",
+            book.summary(),
+            true,
+            "read-only; local records only, nothing bought",
+        );
+        Ok(lines)
+    }
+
+    /// Record one add-on (Leap-40; control +
+    /// confirmation). Local record only.
+    pub fn addons_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("addons_record", confirmed, now)?;
+        let (home, _) = self.library_state("addons_record", now)?;
+        let mut book = crate::addons::load_addons(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let line = book.record_addon(crate::addons::Addon::parse_spec(spec)?)?;
+        crate::addons::save_addons(&home, &book)
+            .map_err(|e| format!("could not save addons book: {e}"))?;
+        self.log(
+            now,
+            "addons_record",
+            line.clone(),
+            true,
+            "local record only; nothing bought, granted or installed",
+        );
+        Ok(vec![format!("Recorded {line}"), book.summary()])
+    }
+
+    /// Update-notes diff (Leap-41). Read-only.
+    pub fn update_notes_diff_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("update_notes_diff_list", now)?;
+        let book = crate::update_notes_diff::load_update_notes_diff(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "update_notes_diff_list",
+            book.summary(),
+            true,
+            "read-only; local records only, nothing installed",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one new-side release note (Leap-41; control
+    /// + confirmation). Local record only.
+    pub fn update_notes_diff_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("update_notes_diff_record", confirmed, now)?;
+        let (home, _) = self.library_state("update_notes_diff_record", now)?;
+        let mut book = crate::update_notes_diff::load_update_notes_diff(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::update_notes_diff::save_update_notes_diff(&home, &book)
+            .map_err(|e| format!("could not save update notes diff book: {e}"))?;
+        self.log(
+            now,
+            "update_notes_diff_record",
+            book.summary(),
+            true,
+            "local record only; nothing downloaded or installed",
+        );
+        Ok(lines)
+    }
+
+    /// Sandbox grants (Leap-41). Read-only; day 0 skips
+    /// expiry checks.
+    pub fn sandbox_grants_list(&mut self, today_day: u64, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("sandbox_grants_list", now)?;
+        let book = crate::sandbox_grants::load_sandbox_grants(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "sandbox_grants_list",
+            book.summary(),
+            true,
+            "read-only; local decisions only, no live grant",
+        );
+        Ok(book.lines_as_of(today_day, 50))
+    }
+
+    /// Record one grant / legal transition (Leap-41;
+    /// control + confirmation). No live host grant.
+    pub fn sandbox_grants_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("sandbox_grants_record", confirmed, now)?;
+        let (home, _) = self.library_state("sandbox_grants_record", now)?;
+        let mut book = crate::sandbox_grants::load_sandbox_grants(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::sandbox_grants::save_sandbox_grants(&home, &book)
+            .map_err(|e| format!("could not save sandbox grants book: {e}"))?;
+        self.log(
+            now,
+            "sandbox_grants_record",
+            book.summary(),
+            true,
+            "local decision only; no live host grant issued",
+        );
+        Ok(lines)
+    }
+
+    /// Developer responses (Leap-42). Read-only.
+    pub fn dev_responses_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("dev_responses_list", now)?;
+        let book = crate::dev_responses::load_dev_responses(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "dev_responses_list",
+            book.summary(),
+            true,
+            "read-only; local records only, nothing published",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one response / lifecycle step (Leap-42;
+    /// control + confirmation). Local record only.
+    pub fn dev_responses_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("dev_responses_record", confirmed, now)?;
+        let (home, _) = self.library_state("dev_responses_record", now)?;
+        let mut book = crate::dev_responses::load_dev_responses(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::dev_responses::save_dev_responses(&home, &book)
+            .map_err(|e| format!("could not save developer responses book: {e}"))?;
+        self.log(
+            now,
+            "dev_responses_record",
+            book.summary(),
+            true,
+            "local record only; nothing published",
+        );
+        Ok(lines)
+    }
+
+    /// Search facets (Leap-42). Read-only; filter spec
+    /// category|free|paid|any|max-price|min-rating|
+    /// platform|max-age, empty means any.
+    pub fn search_facets_list(
+        &mut self,
+        filter_spec: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let filter = crate::search_facets::FacetFilter::parse_spec(filter_spec)?;
+        let (home, _) = self.library_state("search_facets_list", now)?;
+        let book = crate::search_facets::load_search_facets(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "search_facets_list",
+            book.summary(),
+            true,
+            "read-only; recorded catalog model only, no server searched",
+        );
+        Ok(book.lines_filtered(&filter, 50))
+    }
+
+    /// Record one facet entry (Leap-42; control +
+    /// confirmation). Local record only.
+    pub fn search_facets_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("search_facets_record", confirmed, now)?;
+        let (home, _) = self.library_state("search_facets_record", now)?;
+        let mut book = crate::search_facets::load_search_facets(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::search_facets::save_search_facets(&home, &book)
+            .map_err(|e| format!("could not save search facets book: {e}"))?;
+        self.log(
+            now,
+            "search_facets_record",
+            book.summary(),
+            true,
+            "local record only; no server searched",
+        );
+        Ok(lines)
+    }
+
+    /// bundle_depth (Leap-43). Read-only.
+    pub fn bundle_depth_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("bundle_depth_list", now)?;
+        let book = crate::bundle_depth::load_bundle_depth(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "bundle_depth_list",
+            book.summary(),
+            true,
+            "read-only; local model only; no checkout, refund or gift executed",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one bundle_depth entry/step (Leap-43;
+    /// control + confirmation). Local record only.
+    pub fn bundle_depth_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("bundle_depth_record", confirmed, now)?;
+        let (home, _) = self.library_state("bundle_depth_record", now)?;
+        let mut book = crate::bundle_depth::load_bundle_depth(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::bundle_depth::save_bundle_depth(&home, &book)
+            .map_err(|e| format!("could not save bundle_depth book: {e}"))?;
+        self.log(
+            now,
+            "bundle_depth_record",
+            book.summary(),
+            true,
+            "local model only; no checkout, refund or gift executed",
+        );
+        Ok(lines)
+    }
+
+    /// region_pricing (Leap-43). Read-only.
+    pub fn region_pricing_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("region_pricing_list", now)?;
+        let book = crate::region_pricing::load_region_pricing(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "region_pricing_list",
+            book.summary(),
+            true,
+            "read-only; local model only; conversions are estimates, nothing charged",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one region_pricing entry/step (Leap-43;
+    /// control + confirmation). Local record only.
+    pub fn region_pricing_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("region_pricing_record", confirmed, now)?;
+        let (home, _) = self.library_state("region_pricing_record", now)?;
+        let mut book = crate::region_pricing::load_region_pricing(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::region_pricing::save_region_pricing(&home, &book)
+            .map_err(|e| format!("could not save region_pricing book: {e}"))?;
+        self.log(
+            now,
+            "region_pricing_record",
+            book.summary(),
+            true,
+            "local model only; conversions are estimates, nothing charged",
+        );
+        Ok(lines)
+    }
+
+    /// subscriptions (Leap-44). Read-only.
+    pub fn subscriptions_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("subscriptions_list", now)?;
+        let book = crate::subscriptions::load_subscriptions(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "subscriptions_list",
+            book.summary(),
+            true,
+            "read-only; local model only; nothing charged, renewed or cancelled",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one subscriptions entry/step (Leap-44;
+    /// control + confirmation). Local record only.
+    pub fn subscriptions_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("subscriptions_record", confirmed, now)?;
+        let (home, _) = self.library_state("subscriptions_record", now)?;
+        let mut book = crate::subscriptions::load_subscriptions(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::subscriptions::save_subscriptions(&home, &book)
+            .map_err(|e| format!("could not save subscriptions book: {e}"))?;
+        self.log(
+            now,
+            "subscriptions_record",
+            book.summary(),
+            true,
+            "local model only; nothing charged, renewed or cancelled",
+        );
+        Ok(lines)
+    }
+
+    /// update_scheduling (Leap-45). Read-only.
+    pub fn update_scheduling_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("update_scheduling_list", now)?;
+        let book = crate::update_scheduling::load_update_scheduling(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "update_scheduling_list",
+            book.summary(),
+            true,
+            "read-only; recorded model only",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one update_scheduling entry/step (Leap-45; control +
+    /// confirmation). Local record only.
+    pub fn update_scheduling_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("update_scheduling_record", confirmed, now)?;
+        let (home, _) = self.library_state("update_scheduling_record", now)?;
+        let mut book = crate::update_scheduling::load_update_scheduling(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::update_scheduling::save_update_scheduling(&home, &book)
+            .map_err(|e| format!("could not save update_scheduling book: {e}"))?;
+        self.log(
+            now,
+            "update_scheduling_record",
+            book.summary(),
+            true,
+            "recorded model only",
+        );
+        Ok(lines)
+    }
+
+    /// download_history (Leap-46). Read-only.
+    pub fn download_history_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("download_history_list", now)?;
+        let book = crate::download_history::load_download_history(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "download_history_list",
+            book.summary(),
+            true,
+            "read-only; recorded model only",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one download_history entry/step (Leap-46; control +
+    /// confirmation). Local record only.
+    pub fn download_history_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("download_history_record", confirmed, now)?;
+        let (home, _) = self.library_state("download_history_record", now)?;
+        let mut book = crate::download_history::load_download_history(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::download_history::save_download_history(&home, &book)
+            .map_err(|e| format!("could not save download_history book: {e}"))?;
+        self.log(
+            now,
+            "download_history_record",
+            book.summary(),
+            true,
+            "recorded model only",
+        );
+        Ok(lines)
+    }
+
+    pub fn ratings_histogram_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("ratings_histogram_list", now)?;
+        let book = crate::ratings_histogram::load_ratings_histogram(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "ratings_histogram_list",
+            book.summary(),
+            true,
+            "read-only; recorded model only",
+        );
+        Ok(book.lines(50))
+    }
+    pub fn ratings_histogram_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("ratings_histogram_record", confirmed, now)?;
+        let (home, _) = self.library_state("ratings_histogram_record", now)?;
+        let mut book = crate::ratings_histogram::load_ratings_histogram(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::ratings_histogram::save_ratings_histogram(&home, &book)
+            .map_err(|e| format!("could not save ratings_histogram book: {e}"))?;
+        self.log(
+            now,
+            "ratings_histogram_record",
+            book.summary(),
+            true,
+            "recorded model only",
+        );
+        Ok(lines)
+    }
+    /// developer_verification (Leap-46). Read-only.
+    pub fn developer_verification_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("developer_verification_list", now)?;
+        let book = crate::developer_verification::load_developer_verification(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "developer_verification_list",
+            book.summary(),
+            true,
+            "read-only; recorded model only",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one developer_verification entry/step (Leap-46; control +
+    /// confirmation). Local record only.
+    pub fn developer_verification_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("developer_verification_record", confirmed, now)?;
+        let (home, _) = self.library_state("developer_verification_record", now)?;
+        let mut book = crate::developer_verification::load_developer_verification(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::developer_verification::save_developer_verification(&home, &book)
+            .map_err(|e| format!("could not save developer_verification book: {e}"))?;
+        self.log(
+            now,
+            "developer_verification_record",
+            book.summary(),
+            true,
+            "recorded model only",
+        );
+        Ok(lines)
+    }
+
+    /// family_approvals (Leap-45). Read-only.
+    pub fn family_approvals_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("family_approvals_list", now)?;
+        let book = crate::family_approvals::load_family_approvals(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "family_approvals_list",
+            book.summary(),
+            true,
+            "read-only; recorded model only",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one family_approvals entry/step (Leap-45; control +
+    /// confirmation). Local record only.
+    pub fn family_approvals_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("family_approvals_record", confirmed, now)?;
+        let (home, _) = self.library_state("family_approvals_record", now)?;
+        let mut book = crate::family_approvals::load_family_approvals(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::family_approvals::save_family_approvals(&home, &book)
+            .map_err(|e| format!("could not save family_approvals book: {e}"))?;
+        self.log(
+            now,
+            "family_approvals_record",
+            book.summary(),
+            true,
+            "recorded model only",
+        );
+        Ok(lines)
+    }
+
+    /// Gift / redeem code (Leap-34): format validation
+    /// only. No account/balance backend exists; codes are
+    /// never stored or logged (masked form only).
+    pub fn gift_code_validate(&mut self, code: &str, now: i64) -> Result<String, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let masked = crate::gift_redeem::validate_code(code)?;
+        let summary = format!(
+            "{masked} is well-formed (format + checksum only; value and validity need a store backend that does not exist)"
+        );
+        self.log(
+            now,
+            "gift_code_validate",
+            summary.clone(),
+            true,
+            "read-only; code not stored or logged",
+        );
+        Ok(summary)
+    }
+
+    pub fn gift_redeem_plan(
+        &mut self,
+        code: &str,
+        denomination: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("gift_redeem_plan", confirmed, now)?;
+        let (home, _) = self.library_state("gift_redeem_plan", now)?;
+        let mut plans = crate::gift_redeem::load_gift_plans(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let plan = plans.plan(code, denomination, now.max(0) as u64)?;
+        crate::gift_redeem::save_gift_plans(&home, &plans)
+            .map_err(|e| format!("could not save gift plans: {e}"))?;
+        let summary = format!("recorded redeem plan {}", plan.label());
+        self.log(
+            now,
+            "gift_redeem_plan",
+            summary.clone(),
+            true,
+            "cancel the plan to withdraw; nothing redeemed or credited",
+        );
+        Ok(summary)
     }
 
     /// Re-read persisted installed state into the in-memory
@@ -532,8 +2210,8 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
         }
-        if app_id.chars().count() > 256 {
-            return Err("app_id too long (max 256 chars)".into());
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
         }
         let entry = self
             .catalog
@@ -777,11 +2455,8 @@ impl AgentApi {
                 "utc offset {utc_offset_minutes} minutes out of range"
             ));
         }
-        if pending
-            .iter()
-            .any(|u| u.app_id.is_empty() || u.app_id.chars().count() > 128)
-        {
-            return Err("pending update with empty or overlong app id".into());
+        if pending.iter().any(|u| !typed_id_ok(&u.app_id)) {
+            return Err("pending update with empty, overlong or format-spoofed app id".into());
         }
         let plan = policy.plan_queue(
             pending,
@@ -876,6 +2551,22 @@ impl AgentApi {
                 crate::deps::MAX_RESOLVE_APPS,
                 crate::deps::MAX_RELATIONS
             ));
+        }
+        if !requested.iter().all(|id| typed_id_ok(id))
+            || !relations_typed_ids_ok(relations)
+            || !ranged
+                .iter()
+                .all(|r| typed_id_ok(&r.app_id) && typed_id_ok(&r.dependency))
+            || !policy.opt_in.iter().all(|id| typed_id_ok(id))
+        {
+            self.log(
+                now,
+                "resolve_plan",
+                "refused: format-spoofed app id in typed input".into(),
+                false,
+                "no state changed",
+            );
+            return Err("format-spoofed app id in resolution input".into());
         }
         let installed: Vec<(String, crate::Version)> = self
             .store
@@ -982,6 +2673,16 @@ impl AgentApi {
                 crate::deps::MAX_RELATIONS
             ));
         }
+        if !relations_typed_ids_ok(caller_relations) {
+            self.log(
+                now,
+                "update_plan",
+                "refused: format-spoofed app id in typed relations".into(),
+                false,
+                "no state changed",
+            );
+            return Err("format-spoofed app id in update relations".into());
+        }
         let installed: Vec<(String, crate::Version)> = self
             .store
             .installed()
@@ -1008,6 +2709,59 @@ impl AgentApi {
             "plan only; nothing downloaded or installed",
         );
         Ok(plan)
+    }
+
+    /// Aggregated updates report (Leap-30): every offer
+    /// from the verified manifest evaluated under policy,
+    /// security/revoked first, held named with reasons,
+    /// download/delta totals. Read-only; honest empty
+    /// report when no manifest is verified.
+    pub fn updates_report(
+        &mut self,
+        policy: &UpdatePolicy,
+        now: i64,
+    ) -> Result<crate::update_plan::UpdatesReport, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "updates_report",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let report = match &self.verified_manifest {
+            None => crate::update_plan::UpdatesReport::default(),
+            Some(manifest) => {
+                let installed: Vec<(String, crate::Version)> = self
+                    .store
+                    .installed()
+                    .into_iter()
+                    .map(|(id, v)| (id.clone(), v.clone()))
+                    .collect();
+                let offers = crate::check_updates(&installed, manifest);
+                let mut policy = policy.clone();
+                if policy.device_id.is_empty() {
+                    policy.device_id = self.device_id.clone();
+                }
+                let evaluated = crate::channels::evaluate_offers(
+                    &offers,
+                    &crate::channels::Channel::parse(&manifest.channel),
+                    &policy,
+                    now,
+                );
+                crate::update_plan::build_updates_report(&evaluated)
+            }
+        };
+        self.log(
+            now,
+            "updates_report",
+            report.summary(),
+            true,
+            "plan only; nothing downloaded or installed",
+        );
+        Ok(report)
     }
 
     /// Channel-switch impact report (Leap-10): what moving
@@ -1095,6 +2849,9 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
         let installed = self
             .store
             .installed()
@@ -1169,6 +2926,9 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
         let installed = self
             .store
             .installed()
@@ -1226,6 +2986,14 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !typed_id_ok(&input.app_id)
+            || (!input.install_id.is_empty() && !typed_id_ok(&input.install_id))
+        {
+            return Err(format!(
+                "refused: malformed app/install id {:?}",
+                input.app_id
+            ));
+        }
         let mut input = input.clone();
         if input.install_id.is_empty() {
             input.install_id = self.device_id.clone();
@@ -1279,6 +3047,9 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("permission denied: agent may not read the catalog".into());
+        }
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
         }
         let plan = plan_rollout(
             app_id,
@@ -1392,6 +3163,17 @@ impl AgentApi {
             || relations.len() > crate::deps::MAX_RELATIONS
         {
             let e = "requested/relation rows over cap".to_string();
+            self.log(
+                now,
+                "offline_bundle_plan",
+                e.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if !requested.iter().all(|id| typed_id_ok(id)) || !relations_typed_ids_ok(relations) {
+            let e = "format-spoofed app id in bundle input".to_string();
             self.log(
                 now,
                 "offline_bundle_plan",
@@ -1703,6 +3485,13 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             mk(
+                "updates_report",
+                "Aggregated updates report: security/revoked first, held named, download/delta totals (plan only)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
                 "channel_switch_impact",
                 "Per-app impact of switching update channel (never downgrades; report only)",
                 self.permissions.can_read,
@@ -1715,6 +3504,493 @@ impl AgentApi {
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
+            ),
+            mk(
+                "library_audit",
+                "Installed-library integrity audit: current/superseded/orphan/staged classification, reclaimable and attention counts; deletes nothing (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "reclaim_library",
+                "Remove superseded/orphan/redundant/unusable artifacts only (re-audited; current install, unknown files and symlinks kept; needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "wishlist_list",
+                "Local wishlist grouped by collection; read-only, transmits nothing (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "wishlist_toggle",
+                "Wish/unwish a catalog app in a named collection, persisted locally; downloads and installs nothing (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "reviews_list",
+                "Local ratings/reviews with moderation states; read-only, publishes nothing (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "review_submit",
+                "Submit a local review (lands pending; nothing transmitted or published; needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "review_moderate",
+                "Move a local review through moderation states (pending/approved/flagged/rejected; needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "download_queue_list",
+                "Persisted download-queue state with integrity states; read-only, downloads nothing (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "download_queue_apply",
+                "Apply one download-queue action (enqueue/start/pause/resume/cancel/progress/fail/verify); state only, installs nothing (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "storage_usage_list",
+                "Recorded per-app storage usage by category with safe/unsafe clear classification; read-only, deletes nothing (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "storage_clear_cache_plan",
+                "Two-step clear-cache plan naming exact cache/log targets and bytes; plan only, deletes nothing (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "storage_measure",
+                "Live-measure one app's storage roots under the store home (bounded, symlinks never followed) and record present categories into the usage snapshot (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "storage_clear_cache",
+                "Execute confirmed clear of cache/logs contents only under canonical per-app roots; preflighted, symlinks/escapes/out-of-bounds refuse with nothing deleted; app data, documents, downloads and binaries never touched (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "gift_code_validate",
+                "Gift/redeem code format + checksum validation only; code never stored or logged, nothing redeemed",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "gift_redeem_plan",
+                "Record a gift redeem plan (masked code only) awaiting a store backend; redeems and credits nothing (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "sharing_list",
+                "Library/family sharing records (owned/shared-out/shared-in/borrowed); local records only, no family backend (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "sharing_plan",
+                "Record a family share plan for an owned app and exact member (local record only; nobody invited or granted access; needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "bundle_quote",
+                "Complete-my-bundle quote for a recorded bundle (owned credit, exact missing apps, saving); quote only, no checkout (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "bundle_plan",
+                "Record a complete-my-bundle plan naming exact missing apps and price; buys nothing, no payment backend (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "price_history_list",
+                "Recorded price observations + sale alerts (current/lowest/highest per app); local records only, no price feed or notification backend (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "price_alert_plan",
+                "Record a sale-alert plan for an exact app/currency/target price (local record only; nobody notified, nothing bought; needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "app_detail_list",
+                "Recorded app media gallery + permission/privacy declarations; local records only, nothing verified, published or granted (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "app_detail_declare",
+                "Record a privacy declaration for an exact app/category/use (declaration only; nothing verified, published or granted; needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "app_compat_check",
+                "Install size + device compatibility check over recorded requirements and device profile (download/install/peak bytes, OS, arch, memory, display, touch); recorded facts only, downloads and installs nothing (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "app_compat_record",
+                "Record a device profile or per-app requirements for compatibility checks (recorded facts only; no device is probed, nothing downloaded or installed; needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "editorial_list",
+                "Recorded editorial collections (curator, blurb, ordered apps, draft/published/archived) or one collection publish plan; local records only, no store server publishes them (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "editorial_record",
+                "Record one editorial collection (id|title|curator|blurb|apps|featured|state) locally; duplicates and unready published collections refuse, nothing is published to a server (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "parental_check",
+                "Parental age-rating gate check for an exact family profile + app over recorded ratings, blocked categories, purchase gate and approval state; recorded facts only, no age verified, no PIN stored, nothing installed or bought (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "parental_approve",
+                "Decide a pending parental approval request for an exact family profile + app (approved|denied); re-deciding refuses, local gate only, installs and buys nothing (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "preorder_list",
+                "Recorded pre-order offers and reservations, or one offer release plan against a stated date; local records only, nothing charged, reserved with a publisher or downloaded (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "preorder_record",
+                "Record one pre-order offer (app-id|title|date|price-cents|deposit-cents|currency|state) locally; duplicates and deposit-over-price refuse, nothing is charged (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "addons_list",
+                "Recorded add-on catalog and ownership, or one base app complete-the-collection quote; local records only, nothing bought, granted or installed (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "addons_record",
+                "Record one add-on (id|app-id|title|kind|price-cents|currency|requires-version|state) locally; duplicates refuse, nothing is bought or installed (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "update_notes_diff_list",
+                "Recorded update-notes diff for one app between two versions (added/removed/unchanged notes, security highlighting); local records only, no server asked and no update installed (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "update_notes_diff_record",
+                "Record one release note (category|text) on the new-version side of the recorded diff locally; duplicates and secret material refuse, nothing is downloaded (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "sandbox_grants_list",
+                "Recorded per-app sandbox permission grants (scope, state, expiry, sensitive findings) as of a stated day; local decisions only, no live host grant issued or probed (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "sandbox_grants_record",
+                "Record one sandbox grant or legal state transition (app-id|permission|scope|state|expires-day) locally; illegal transitions and duplicates refuse, no live host grant is issued (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "dev_responses_list",
+                "Recorded developer responses to reviews (draft/published/edited/moderation states, unanswered low-rating audit); local records only, nothing published (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "dev_responses_record",
+                "Record one developer response or lifecycle step (respond/publish/edit/moderate/remove) locally; illegal transitions refuse, nothing is published (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "search_facets_list",
+                "Recorded catalog entries filtered by category/price/rating/platform/age with facet counts; recorded model only, no server searched (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "search_facets_record",
+                "Record one catalog facet entry (app-id|category|rating-x10|price-cents|size-mb|age|platforms) locally; duplicates refuse, no server is searched (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "bundle_depth_list",
+                "Recorded bundle updates, partial-refund plans and gifting plans over complete-my-bundle; local model only, no checkout, refund or gift executed (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "bundle_depth_record",
+                "Record one bundle or lifecycle step (update/apply-update/refund/gift/confirm-gift) locally; illegal transitions and over-cap refunds refuse, nothing is charged, refunded or sent (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "region_pricing_list",
+                "Recorded per-region prices with tax-inclusive/availability flags and conversion estimates labelled with rate source and date; local model only, no server contacted, nothing charged (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "region_pricing_record",
+                "Record one region price (app-id|region|currency|price-cents|tax|available|rate-milli) or availability step locally; duplicates refuse, conversions stay estimates (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "subscriptions_list",
+                "Recorded subscriptions with plan, period, price, state, renewal day, auto-renew and seats plus lifecycle audit and renewal plan; local model only, no server contacted, nothing charged (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "subscriptions_record",
+                "Record one subscription (app-id|plan|period|price-cents|currency|state|renew-day|auto-renew|seats) or lifecycle step locally; duplicates and illegal transitions refuse, nothing is charged or renewed (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "update_scheduling_list",
+                "Recorded per-app update windows with metered and battery rules, mode and next day plus scheduling audit and due plan; local model only, nothing downloaded or installed (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "update_scheduling_record",
+                "Record one update schedule (app|window|metered|battery-pct|mode|next-day) or reschedule/mode/window step locally; duplicates and past reschedules refuse, nothing is downloaded (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "download_history_list",
+                "Recorded finished downloads with result, size and verification plus totals, integrity audit and prune plan; local model only, nothing downloaded or deleted (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "download_history_record",
+                "Record one download (app|version|day|size-mb|result|verified) or result/verify step locally; duplicates and illegal transitions refuse, nothing is downloaded or deleted (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk("ratings_histogram_list", "Recorded ratings histograms (one-to-five star buckets, average) with low-sample/skew audit and display plan; local model only, no rating fetched (needs store home)", self.permissions.can_read && self.store_home.is_some(), false, if self.store_home.is_none() { "refused: no store home configured by host".into() } else { read_reason.clone() }),
+            mk("ratings_histogram_record", "Record one histogram (app|one|two|three|four|five|state) or state step locally; duplicates refuse, nothing fetched (needs store home)", self.permissions.can_control && self.store_home.is_some(), self.permissions.require_confirmation, disk_reason.clone()),
+            mk(
+                "developer_verification_list",
+                "Recorded developer verification checklist with evidence labels, states, expiry and reviewer roles plus expiry audit and submit plan; local model only, nothing submitted (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "developer_verification_record",
+                "Record one verification check (check|evidence-label|state|expiry-day|reviewer-role) or state step locally; duplicates and illegal transitions refuse, nothing is submitted (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "family_approvals_list",
+                "Recorded family purchase approval requests with profile, app, approver role, state, expiry and price plus lifecycle audit and queue plan; local model only, no PIN or payment, nothing charged (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "family_approvals_record",
+                "Record one approval request (id|profile|app|role|state|requested-day|expiry-day|price-cents) or decide/expire/cancel step locally; wrong-role and illegal transitions refuse, nothing is charged (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
             ),
             mk(
                 "load_manifest",
@@ -2426,6 +4702,14 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("permission denied: agent may not read the catalog".into());
+        }
+        if !requested.iter().all(|id| typed_id_ok(id))
+            || !relations_typed_ids_ok(relations)
+            || !ranged
+                .iter()
+                .all(|r| typed_id_ok(&r.app_id) && typed_id_ok(&r.dependency))
+        {
+            return Err("refused: malformed app id in uninstall plan".into());
         }
         let (relations, ranged) = self.uninstall_relations(relations, ranged);
         let plan = plan_uninstall(
@@ -4370,6 +6654,111 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("partial staged-rollout wave"), "{err}");
         assert!(!dir.join("install").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap31_library_audit_reclaim_facade_gates() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-agent-library-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        // No home: both refuse honestly.
+        let mut api = AgentApi::new(None, "stable", perms);
+        assert!(api
+            .library_audit(100)
+            .unwrap_err()
+            .contains("no store home"));
+        assert!(api
+            .reclaim_library(true, None, 100)
+            .unwrap_err()
+            .contains("no store home"));
+        // Empty home audits clean; reclaim is a no-op.
+        let mut api = AgentApi::new(None, "stable", perms).with_store_home(dir.clone());
+        let view = api.library_audit(100).unwrap();
+        assert_eq!(view.findings_total, 0);
+        assert_eq!(view.reclaimable_bytes, 0);
+        assert!(!view.manifest_checked);
+        // Unconfirmed reclaim refuses; expected-bytes mismatch
+        // refuses (approval cannot launder a changed set).
+        assert!(api.reclaim_library(false, None, 101).is_err());
+        assert!(api
+            .reclaim_library(true, Some(999), 102)
+            .unwrap_err()
+            .contains("changed since approval"));
+        let report = api.reclaim_library(true, Some(0), 103).unwrap();
+        assert!(report.removed.is_empty());
+        // Malformed state refuses both verbs.
+        std::fs::write(dir.join("store-state.txt"), "bogus\n").unwrap();
+        assert!(api.library_audit(104).unwrap_err().contains("malformed"));
+        assert!(api
+            .reclaim_library(true, None, 105)
+            .unwrap_err()
+            .contains("malformed"));
+        // Catalog advertises both with honest availability.
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        assert!(names.contains(&"library_audit"));
+        assert!(names.contains(&"reclaim_library"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_measure_and_clear_cache_verbs_gate_and_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-storage-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = dir.join("app-storage/com.crabbyfiles.notes/cache");
+        let data = dir.join("app-storage/com.crabbyfiles.notes/data");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(cache.join("a.bin"), vec![b'x'; 64]).unwrap();
+        std::fs::write(data.join("state.txt"), b"keep").unwrap();
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(None, "stable", perms).with_store_home(dir.clone());
+        // Unconfirmed measure/clear refuse, nothing changes.
+        assert!(api
+            .storage_measure("com.crabbyfiles.notes", false, 10)
+            .is_err());
+        assert!(api
+            .storage_clear_cache("com.crabbyfiles.notes", false, 11)
+            .is_err());
+        assert!(cache.join("a.bin").exists());
+        let lines = api
+            .storage_measure("com.crabbyfiles.notes", true, 12)
+            .unwrap();
+        assert!(lines[0].contains("measured live"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("cache: 64 B")), "{lines:?}");
+        let plan = api
+            .storage_clear_cache_plan("com.crabbyfiles.notes", true, 13)
+            .unwrap();
+        assert!(plan.iter().any(|l| l.contains("64 B")), "{plan:?}");
+        assert!(cache.join("a.bin").exists(), "planning deletes nothing");
+        let cleared = api
+            .storage_clear_cache("com.crabbyfiles.notes", true, 14)
+            .unwrap();
+        assert!(cleared[0].contains("64 B removed"), "{cleared:?}");
+        assert!(!cache.join("a.bin").exists());
+        assert_eq!(std::fs::read(data.join("state.txt")).unwrap(), b"keep");
+        // Snapshot re-measured: cache now recorded as 0.
+        let listed = api.storage_usage_list("com.crabbyfiles.notes", 15).unwrap();
+        assert!(
+            listed.iter().any(|l| l.contains("cache: 0 B")),
+            "{listed:?}"
+        );
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        assert!(names.contains(&"storage_measure"));
+        assert!(names.contains(&"storage_clear_cache"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

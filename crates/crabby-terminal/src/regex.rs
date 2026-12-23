@@ -413,9 +413,13 @@ impl Parser {
                 _ => return Err(err("unsupported group syntax", start)),
             }
         }
+        // Inline (?i)/(?-i) directives are scoped to the
+        // enclosing group: restore on exit (proof 12).
+        let saved = self.insensitive;
         self.depth += 1;
         let inner = self.parse_alt();
         self.depth -= 1;
+        self.insensitive = saved;
         let inner = inner?;
         if !self.eat(')') {
             return Err(err("unterminated group, expected ')'", start));
@@ -626,6 +630,24 @@ enum Inst {
     Match,
 }
 
+/// True when `node` compiles to no instructions at all
+/// (empty group, concat/repeat of empties). Counted repeats
+/// of such a node must compile it once, not `min` times:
+/// the instruction cap never fires on zero-emission copies,
+/// so `(((?:){1000}){1000}){1000}` otherwise costs the
+/// *product* of the repeat counts (proof round 6).
+fn compiles_to_nothing(node: &Node) -> bool {
+    match node {
+        Node::Empty => true,
+        Node::Concat(nodes) => nodes.iter().all(compiles_to_nothing),
+        Node::Repeat { node, .. } => compiles_to_nothing(node),
+        // Alt emits split/jump even for empty branches, and
+        // Pred/Assert emit one instruction: the instruction
+        // cap bounds repeats of those.
+        Node::Alt(_) | Node::Pred(_) | Node::Assert(_) => false,
+    }
+}
+
 struct Compiler {
     prog: Vec<Inst>,
 }
@@ -687,6 +709,12 @@ impl Compiler {
                 max,
                 greedy,
             } => {
+                if compiles_to_nothing(node) {
+                    // Any number of copies of nothing is
+                    // nothing; compiling `min` copies is the
+                    // expansion blowup above.
+                    return Ok(());
+                }
                 for _ in 0..*min {
                     self.compile(node)?;
                 }

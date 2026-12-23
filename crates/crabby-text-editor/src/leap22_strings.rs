@@ -162,7 +162,15 @@ pub fn lcp_array(s: &str, sa: &[usize]) -> Result<Vec<usize>> {
             _ => return err("suffix array is not a permutation".into()),
         }
     }
-    Ok(lcp_kasai(&codes_of(&chars), sa))
+    // A permutation is not necessarily the suffix order;
+    // Kasai over a forged order returns plausible garbage
+    // (proof11). Recompute and compare — same cost class
+    // as building the array the caller claims to pass.
+    let codes = codes_of(&chars);
+    if build_suffix_array(&codes) != sa {
+        return err("suffix array is not the suffix order of the text".into());
+    }
+    Ok(lcp_kasai(&codes, sa))
 }
 pub fn distinct_substrings(s: &str) -> Result<u64> {
     let (chars, _, lcp) = suffix_data(s)?;
@@ -1487,5 +1495,22 @@ mod tests {
         assert!(bad(damerau_levenshtein(&side, &side)));
         eq(ok(edit_distance(&side, &side)), 0); // two-row DP accepts
         eq(ok(banded_edit_distance(&side, &side, 0)), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_forged_suffix_array_refused() {
+        // A permutation that is not the suffix order must not yield
+        // a plausible-looking LCP array.
+        assert!(
+            lcp_array("banana", &[0, 1, 2, 3, 4, 5]).is_err(),
+            "forged SA accepted"
+        );
+        assert!(lcp_array("banana", &[5, 3, 1, 0, 4, 2]).is_ok());
+        assert!(lcp_array("aaaa", &[3, 2, 1, 0]).is_ok());
+        assert!(lcp_array("aaaa", &[0, 1, 2, 3]).is_err());
     }
 }
