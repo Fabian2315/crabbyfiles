@@ -493,6 +493,24 @@ pub fn build_rsvp_reply(
     push("METHOD:REPLY".into());
     push("BEGIN:VEVENT".into());
     push(format!("UID:{}", escape_text(event.uid())));
+    if let Some(rid) = event.recurrence_id {
+        // An instance reply must name the instance; without
+        // RECURRENCE-ID the organizer records it against the
+        // whole series.
+        use crate::datetime::TzKind;
+        match event.recurrence_id_timezone.kind {
+            TzKind::Utc => push(format!("RECURRENCE-ID:{}", utc_stamp(rid))),
+            TzKind::Floating => push(format!(
+                "RECURRENCE-ID:{}",
+                utc_stamp(rid).trim_end_matches('Z')
+            )),
+            _ => push(format!(
+                "RECURRENCE-ID;TZID={}:{}",
+                event.recurrence_id_timezone.id,
+                utc_stamp(rid).trim_end_matches('Z')
+            )),
+        }
+    }
     push(format!("DTSTAMP:{}", utc_stamp(dtstamp_utc)));
     push(format!("DTSTART:{}", utc_stamp(event.start)));
     push(format!("DTEND:{}", utc_stamp(event.end)));
@@ -655,6 +673,152 @@ impl ShareList {
         self.grants
             .iter()
             .filter(|g| g.calendar_id == calendar_id)
+            .collect()
+    }
+}
+
+impl SharePermission {
+    pub fn name(self) -> &'static str {
+        match self {
+            SharePermission::FreeBusyOnly => "freebusy",
+            SharePermission::Viewer => "viewer",
+            SharePermission::Editor => "editor",
+            SharePermission::Owner => "owner",
+        }
+    }
+    pub fn parse(value: &str) -> Option<SharePermission> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "freebusy" | "free-busy" | "free_busy" => Some(SharePermission::FreeBusyOnly),
+            "viewer" | "view" => Some(SharePermission::Viewer),
+            "editor" | "edit" | "delegate" => Some(SharePermission::Editor),
+            "owner" => Some(SharePermission::Owner),
+            _ => None,
+        }
+    }
+    /// Next grantable level in the GUI cycle. Owner is
+    /// deliberately not grantable from the sharing dialog:
+    /// transferring ownership is a server/account operation,
+    /// not a local grant, and offering it locally would
+    /// pretend a transfer happened.
+    pub fn next_grantable(self) -> SharePermission {
+        match self {
+            SharePermission::FreeBusyOnly => SharePermission::Viewer,
+            SharePermission::Viewer => SharePermission::Editor,
+            _ => SharePermission::FreeBusyOnly,
+        }
+    }
+}
+
+impl ShareList {
+    /// Leap-25 persistence: versioned, bounded, strict
+    /// line format (`crabby-shares 1`), one grant per line:
+    /// calendar-id, grantee, permission, granted, expires
+    /// (`-` = until revoked), tab-separated with backslash
+    /// escaping. Unknown lines are an error, never silently
+    /// dropped - a share grant must not vanish quietly.
+    pub fn to_text(&self) -> String {
+        fn esc(v: &str) -> String {
+            v.replace('\\', "\\\\")
+                .replace('\t', "\\t")
+                .replace('\n', "\\n")
+        }
+        let mut out = String::from("crabby-shares 1\n");
+        for g in &self.grants {
+            out.push_str(&format!(
+                "grant\t{}\t{}\t{}\t{}\t{}\n",
+                esc(&g.calendar_id),
+                esc(&g.grantee),
+                g.permission.name(),
+                g.granted_at_unix,
+                g.expires_at_unix
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "-".into()),
+            ));
+        }
+        out
+    }
+
+    pub fn from_text(text: &str) -> Result<ShareList, String> {
+        fn unesc(v: &str) -> Result<String, String> {
+            let mut out = String::new();
+            let mut chars = v.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    match chars.next() {
+                        Some('\\') => out.push('\\'),
+                        Some('t') => out.push('\t'),
+                        Some('n') => out.push('\n'),
+                        other => return Err(format!("bad escape in shares: {other:?}")),
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            Ok(out)
+        }
+        let mut lines = text.lines();
+        match lines.next() {
+            Some("crabby-shares 1") => {}
+            other => return Err(format!("bad shares header: {other:?}")),
+        }
+        let mut list = ShareList::new();
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() != 6 || fields[0] != "grant" {
+                return Err(format!(
+                    "bad shares line: {}",
+                    line.chars().take(80).collect::<String>()
+                ));
+            }
+            if list.grants.len() >= MAX_SHARE_GRANTS {
+                return Err("too many share grants".into());
+            }
+            let permission = SharePermission::parse(fields[3])
+                .ok_or_else(|| format!("bad share permission {:?}", fields[3]))?;
+            let granted_at_unix: i64 = fields[4]
+                .parse()
+                .map_err(|_| "bad granted time".to_string())?;
+            let expires_at_unix = if fields[5] == "-" {
+                None
+            } else {
+                Some(
+                    fields[5]
+                        .parse::<i64>()
+                        .map_err(|_| "bad expiry time".to_string())?,
+                )
+            };
+            let calendar_id = unesc(fields[1])?;
+            let grantee = normalize_address(&unesc(fields[2])?);
+            if calendar_id.trim().is_empty() || !grantee.contains('@') {
+                return Err("share grant with empty calendar or bad grantee".into());
+            }
+            if list
+                .grants
+                .iter()
+                .any(|g| g.calendar_id == calendar_id && g.grantee == grantee)
+            {
+                return Err(format!("duplicate share grant for {grantee}"));
+            }
+            list.grants.push(ShareGrant {
+                calendar_id,
+                grantee,
+                permission,
+                granted_at_unix,
+                expires_at_unix,
+            });
+        }
+        Ok(list)
+    }
+
+    /// Grants whose expiry has passed (kept, shown as
+    /// expired, never silently deleted).
+    pub fn expired(&self, now_unix: i64) -> Vec<&ShareGrant> {
+        self.grants
+            .iter()
+            .filter(|g| !g.is_active(now_unix))
             .collect()
     }
 }
@@ -992,5 +1156,37 @@ mod tests {
         let attendees = attendees_of(&store.events[0]);
         assert_eq!(attendees.len(), 1);
         assert_eq!(attendees[0].partstat, PartStat::NeedsAction);
+    }
+
+    #[test]
+    fn share_list_text_round_trips_and_rejects_corruption() {
+        let mut list = ShareList::new();
+        assert!(list.grant(
+            "work",
+            "Maya@Example.com",
+            SharePermission::Editor,
+            100,
+            None
+        ));
+        assert!(list.grant(
+            "work",
+            "sam@example.com",
+            SharePermission::FreeBusyOnly,
+            110,
+            Some(200),
+        ));
+        let restored = ShareList::from_text(&list.to_text()).unwrap();
+        assert_eq!(restored, list);
+        assert_eq!(restored.expired(250).len(), 1);
+        assert!(ShareList::from_text("crabby-shares 1\ngrant\twork\tmaya@example.com\teditor\t100\t-\ngrant\twork\tmaya@example.com\tviewer\t101\t-\n").is_err());
+        assert!(ShareList::from_text("crabby-shares 1\nunknown\tline\n").is_err());
+        assert_eq!(
+            SharePermission::parse("delegate"),
+            Some(SharePermission::Editor)
+        );
+        assert_eq!(
+            SharePermission::Editor.next_grantable(),
+            SharePermission::FreeBusyOnly
+        );
     }
 }

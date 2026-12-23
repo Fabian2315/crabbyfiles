@@ -303,16 +303,21 @@ impl FamilySettings {
     }
 
     pub fn remove_child(&mut self, name: &str) -> Result<ChildProfile, FamilyError> {
+        // Lookup matches uniqueness: names are unique
+        // case-insensitively, so lookup is too — an exact-case
+        // miss read as "no profile" for a limited child.
         let idx = self
             .children
             .iter()
-            .position(|c| c.name == name)
+            .position(|c| c.name.to_lowercase() == name.to_lowercase())
             .ok_or_else(|| FamilyError::UnknownChild(name.into()))?;
         Ok(self.children.remove(idx))
     }
 
     pub fn child(&self, name: &str) -> Option<&ChildProfile> {
-        self.children.iter().find(|c| c.name == name)
+        self.children
+            .iter()
+            .find(|c| c.name.to_lowercase() == name.to_lowercase())
     }
 
     /// Minutes left today for the named child given
@@ -650,5 +655,20 @@ mod integrity_tests {
         assert!(kid.is_app_allowed("Paint"));
         assert!(!kid.is_app_allowed("Browser"));
         assert!(!kid.is_app_allowed("paint"), "exact match only");
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_child_lookup_case_insensitive_like_uniqueness() {
+        let mut f = FamilySettings::default();
+        let mut sam = ChildProfile::new("Sam", AgeBand::Teen).unwrap();
+        sam.screen_time_daily_limit_mins = Some(60);
+        f.add_child(sam).unwrap();
+        assert!(f.child("sam").is_some());
+        assert_eq!(f.remaining_minutes("sam", 15).unwrap(), Some(45));
+        assert!(f.remove_child("SAM").is_ok());
     }
 }

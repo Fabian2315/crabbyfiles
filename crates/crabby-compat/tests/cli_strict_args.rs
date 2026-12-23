@@ -259,6 +259,11 @@ fn valid_invocations_still_work() {
         0
     );
     assert_eq!(run(&["looking-glass", "plan", "--no-spice"]), 0);
-    assert_eq!(run(&["image", "create", "/tmp/x.qcow2", "20G"]), 0);
-    assert_eq!(run(&["prefix", "inspect", "/tmp"]), 0);
+    // Absolute fixture paths: `/tmp/...` is not absolute on
+    // Windows, and image create rightly refuses it there.
+    let tmp = std::env::temp_dir();
+    let image = tmp.join(format!("crabby-strict-args-{}.qcow2", std::process::id()));
+    let _ = std::fs::remove_file(&image);
+    assert_eq!(run(&["image", "create", image.to_str().unwrap(), "20G"]), 0);
+    assert_eq!(run(&["prefix", "inspect", tmp.to_str().unwrap()]), 0);
 }

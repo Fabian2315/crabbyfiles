@@ -226,8 +226,13 @@ pub fn parse(input: &[u8]) -> Option<WindowOp> {
             },
         },
         (11, 1) => WindowOp::ReportState,
-        (13, 1) | (13, 2) => WindowOp::ReportPosition,
-        (14, 1) | (14, 2) => WindowOp::ReportTextAreaPixels,
+        // `CSI 13;2t` is the position report; other second
+        // parameters are not. `CSI 14;2t` asks for *window*
+        // pixels (decorations included), which this model does
+        // not know — refuse rather than answer text-area size.
+        (13, 1) => WindowOp::ReportPosition,
+        (13, 2) if p(1) == Some(2) => WindowOp::ReportPosition,
+        (14, 1) => WindowOp::ReportTextAreaPixels,
         (15, 1) => WindowOp::ReportScreenPixels,
         (16, 1) => WindowOp::ReportCellPixels,
         (18, 1) => WindowOp::ReportTextAreaCells,
@@ -429,13 +434,22 @@ fn apply_manipulation(op: WindowOp, geometry: &WindowGeometry, policy: &WindowPo
     let mut next = geometry.clone();
     let mut clamped = false;
     let mut clamp = |value: u32, lo: u32, hi: u32| -> u32 {
-        let out = value.clamp(lo, hi.max(lo));
+        // The cap wins over a contradictory minimum: a policy
+        // with min > max must not apply geometry past its cap.
+        let out = value.clamp(lo.min(hi), hi);
         if out != value {
             clamped = true;
         }
         out
     };
     match op {
+        // A zero-size resize applies nothing; claiming Apply
+        // would tell the program a resize happened.
+        WindowOp::ResizeCells { rows: 0, cols: 0 }
+        | WindowOp::ResizePixels {
+            height: 0,
+            width: 0,
+        } => return Plan::Denied("zero-size resize"),
         WindowOp::Deiconify => next.iconified = false,
         WindowOp::Iconify => next.iconified = true,
         WindowOp::Raise | WindowOp::Lower => {}
@@ -468,11 +482,16 @@ fn apply_manipulation(op: WindowOp, geometry: &WindowGeometry, policy: &WindowPo
         WindowOp::ResizeCells { rows, cols } => {
             if rows > 0 {
                 next.rows = clamp(rows, policy.min_rows, policy.max_rows);
-                next.height_px = next.rows.saturating_mul(next.cell_height_px);
+                // Derived pixels obey the pixel caps too: a
+                // forged huge cell size must not smuggle
+                // geometry past them (proof round 10).
+                let height = next.rows.saturating_mul(next.cell_height_px);
+                next.height_px = clamp(height, 0, policy.max_height_px);
             }
             if cols > 0 {
                 next.cols = clamp(cols, policy.min_cols, policy.max_cols);
-                next.width_px = next.cols.saturating_mul(next.cell_width_px);
+                let width = next.cols.saturating_mul(next.cell_width_px);
+                next.width_px = clamp(width, 0, policy.max_width_px);
             }
         }
         WindowOp::Maximise { on } => next.maximised = on,
@@ -542,15 +561,7 @@ pub fn sanitize_title(title: &str) -> String {
         if out.chars().count() >= MAX_TITLE_CHARS {
             break;
         }
-        let hidden = c.is_control()
-            || matches!(
-                c,
-                '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{feff}'
-            );
+        let hidden = c.is_control() || crate::proof3::is_spoof_format(c);
         if !hidden {
             out.push(c);
         }
@@ -648,7 +659,9 @@ mod tests {
     fn parse_reports_and_title_ops() {
         assert_eq!(parse(b"\x1b[11t"), Some(WindowOp::ReportState));
         assert_eq!(parse(b"\x1b[14t"), Some(WindowOp::ReportTextAreaPixels));
-        assert_eq!(parse(b"\x1b[14;2t"), Some(WindowOp::ReportTextAreaPixels));
+        // 14;2 is window pixels, not text-area pixels: refused
+        // rather than answered with the wrong size (proof10).
+        assert_eq!(parse(b"\x1b[14;2t"), None);
         assert_eq!(parse(b"\x1b[18t"), Some(WindowOp::ReportTextAreaCells));
         assert_eq!(parse(b"\x1b[20t"), Some(WindowOp::ReportIconLabel));
         assert_eq!(parse(b"\x1b[21t"), Some(WindowOp::ReportTitle));

@@ -413,6 +413,7 @@ impl PhoneModemSettings {
             modems: Vec::new(),
         };
         let mut skipped = 0usize;
+        let mut seen_current = false;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -421,6 +422,10 @@ impl PhoneModemSettings {
             let ok = (|| {
                 let (key, value) = line.split_once('=')?;
                 if key == "phone.current_location" {
+                    if seen_current {
+                        return None;
+                    }
+                    seen_current = true;
                     s.current_location = if value.is_empty() {
                         None
                     } else {
@@ -442,6 +447,9 @@ impl PhoneModemSettings {
                         },
                         call_waiting_disable_code: opt_field(it.next()?),
                     };
+                    if it.next().is_some() {
+                        return None;
+                    }
                     s.add_location(location).ok()?;
                     return Some(());
                 }
@@ -453,6 +461,9 @@ impl PhoneModemSettings {
                         max_speed_bps: it.next()?.parse().ok()?,
                         driver_version: unesc(it.next()?),
                     };
+                    if it.next().is_some() {
+                        return None;
+                    }
                     s.record_modem(modem).ok()?;
                     return Some(());
                 }
@@ -662,5 +673,32 @@ mod rows_tests {
     fn rows_keep_text_key() {
         let rows = PhoneModemSettings::default().rows();
         assert!(rows.iter().any(|r| r.id == "phone.current_location"));
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_trailing_fields_and_duplicate_current_refused() {
+        let (s, skipped) =
+            PhoneModemSettings::from_text("phone.location.Office=44::9:1:tone:*70:EXTRA:JUNK\n")
+                .unwrap();
+        assert!(
+            s.locations.is_empty() && skipped >= 1,
+            "trailing location fields ignored"
+        );
+        let (s, skipped) =
+            PhoneModemSettings::from_text("phone.modem.M=/dev/ttyACM0:115200:1.0:extra\n").unwrap();
+        assert!(
+            s.modems.is_empty() && skipped >= 1,
+            "trailing modem fields ignored"
+        );
+        let (s, skipped) = PhoneModemSettings::from_text("phone.location.Home=44::9:1:tone:*70\nphone.location.Office=44::9:1:tone:*70\nphone.current_location=Home\nphone.current_location=Office\n").unwrap();
+        assert_eq!(s.current_location.as_deref(), Some("Home"));
+        assert!(
+            skipped >= 1,
+            "duplicate current_location last-won uncounted"
+        );
     }
 }

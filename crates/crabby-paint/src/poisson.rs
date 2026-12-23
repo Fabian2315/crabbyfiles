@@ -70,6 +70,9 @@ fn canvas_ok(canvas: &Canvas) -> bool {
 }
 
 fn rgb_f(px: u32) -> [f32; 3] {
+    // Alpha-0 stored RGB is invisible: boundary, source,
+    // matte and background colours all canonicalise here.
+    let px = if px >> 24 == 0 { 0 } else { px };
     [
         ((px >> 16) & 0xff) as f32,
         ((px >> 8) & 0xff) as f32,

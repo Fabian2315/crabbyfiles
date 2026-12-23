@@ -352,19 +352,49 @@ pub fn check_unit_text(text: &str, plan: &ProducerPlan, home: &Path) -> UnitChec
             "unit file exceeds {MAX_UNIT_BYTES} bytes; refusing whole"
         ));
     }
-    let mut exec_lines = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("ExecStart="));
-    let Some(exec) = exec_lines.next() else {
+    // Section-aware, as systemd reads it: `ExecStart` only
+    // counts under `[Service]` and `WantedBy` only under
+    // `[Install]`; a key in the wrong section is ignored by
+    // systemd, so it must not earn a Match here. Commented
+    // lines (`#`/`;`) are not directives either.
+    let mut section = "";
+    let mut exec: Option<&str> = None;
+    let mut multiple_exec = false;
+    let mut installs = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.trim();
+            continue;
+        }
+        match section {
+            "Service" => {
+                if let Some(value) = line.strip_prefix("ExecStart=") {
+                    if exec.is_some() {
+                        multiple_exec = true;
+                    } else {
+                        exec = Some(value);
+                    }
+                }
+            }
+            "Install" => {
+                if line == "WantedBy=graphical-session.target" {
+                    installs = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(exec) = exec else {
         return UnitCheck::Unusable("unit file has no ExecStart line".into());
     };
-    if exec_lines.next().is_some() {
+    if multiple_exec {
         return UnitCheck::Unusable("unit file has more than one ExecStart line".into());
     }
-    if !text
-        .lines()
-        .any(|line| line == "WantedBy=graphical-session.target")
-    {
+    if !installs {
         return UnitCheck::Mismatch("unit does not install into graphical-session.target".into());
     }
     let argv: Vec<&str> = exec.split_whitespace().collect();
@@ -1053,6 +1083,7 @@ mod tests {
         )
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn unit_check_matrix() {
         let home = PathBuf::from("/home/u");
@@ -1118,7 +1149,13 @@ mod tests {
             check_unit_text("[Service]\nType=simple\n", &plan, &home),
             UnitCheck::Unusable(_)
         ));
-        let two = format!("{packaged}ExecStart=/usr/local/bin/crabby-wm\n");
+        // Second ExecStart inside [Service] (one appended
+        // after [Install] would be ignored by systemd, like
+        // the proof5 wrong-section case).
+        let two = packaged.replace(
+            "[Install]",
+            "ExecStart=/usr/local/bin/crabby-wm\n\n[Install]",
+        );
         assert!(matches!(
             check_unit_text(&two, &plan, &home),
             UnitCheck::Unusable(_)
@@ -1372,5 +1409,28 @@ mod tests {
         ] {
             assert!(parse_args(&strings(&bad)).is_err(), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_unit_sections_must_match_systemd_semantics() {
+        let home = PathBuf::from("/home/u");
+        let seam = home.join(".config/crabby/applets/foreground-app.txt");
+        let plan = producer_plan(seam, DEFAULT_WATCH_SECS, None).unwrap();
+        // ExecStart under [Install], WantedBy under [Service]:
+        // systemd would neither run nor install this as planned.
+        let text = "[Unit]\nDescription=x\n\n[Service]\nType=simple\n\
+                    WantedBy=graphical-session.target\n\n[Install]\n\
+                    ExecStart=/usr/local/bin/crabby-wm --publish-foreground-app \
+                    %h/.config/crabby/applets/foreground-app.txt --watch-secs 15\n";
+        assert_ne!(check_unit_text(text, &plan, &home), UnitCheck::Match);
+        // Commented-out ExecStart is not an ExecStart.
+        let text = "[Service]\n#ExecStart=/usr/local/bin/crabby-wm \
+                    --publish-foreground-app %h/.config/crabby/applets/foreground-app.txt \
+                    --watch-secs 15\n\n[Install]\nWantedBy=graphical-session.target\n";
+        assert_ne!(check_unit_text(text, &plan, &home), UnitCheck::Match);
     }
 }
