@@ -1367,3 +1367,86 @@ mod proof222b_tests {
         assert_eq!(lyrics.lines[0].text, "v22 lyric");
     }
 }
+
+#[cfg(test)]
+mod proof223b_tests {
+    use super::*;
+
+    fn syncsafe(size: usize) -> [u8; 4] {
+        [
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]
+    }
+    fn frame(version: u8, id: &[u8; 4], format: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        if version >= 4 {
+            out.extend_from_slice(&syncsafe(body.len()));
+        } else {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        }
+        out.extend_from_slice(&[0, format]);
+        out.extend_from_slice(body);
+        out
+    }
+    fn tag(version: u8, flags: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = b"ID3".to_vec();
+        out.extend_from_slice(&[version, 0, flags]);
+        out.extend_from_slice(&syncsafe(body.len()));
+        out.extend_from_slice(body);
+        out
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+    fn zlib(plain: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x9C];
+        out.extend_from_slice(&crabby_core::archive::deflate(plain));
+        out.extend_from_slice(&adler32(plain).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn proof223b_id3_grouping_dli_and_compressed_lyrics() {
+        let mut uslt = vec![3u8];
+        uslt.extend_from_slice(b"eng\0hello lyric");
+        // v2.4 grouping + DLI combined prefixes.
+        let mut body = vec![5u8];
+        body.extend_from_slice(&syncsafe(uslt.len()));
+        body.extend_from_slice(&uslt);
+        let head = tag(4, 0, &frame(4, b"USLT", 0x41, &body));
+        let lyrics = embedded_from_bytes(&head).expect("grouped DLI USLT");
+        assert_eq!(lyrics.lines[0].text, "hello lyric");
+        // v2.3 compressed USLT (decompressed size + zlib).
+        let mut body = (uslt.len() as u32).to_be_bytes().to_vec();
+        body.extend_from_slice(&zlib(&uslt));
+        let head = tag(3, 0, &frame(3, b"USLT", 0x80, &body));
+        let lyrics = embedded_from_bytes(&head).expect("compressed USLT");
+        assert_eq!(lyrics.lines[0].text, "hello lyric");
+        // v2.4 grouping + compression + DLI.
+        let mut body = vec![5u8];
+        body.extend_from_slice(&syncsafe(uslt.len()));
+        body.extend_from_slice(&zlib(&uslt));
+        let head = tag(4, 0, &frame(4, b"USLT", 0x49, &body));
+        let lyrics = embedded_from_bytes(&head).expect("grouped compressed USLT");
+        assert_eq!(lyrics.lines[0].text, "hello lyric");
+        // Encrypted + compressed USLT is never decoded; a
+        // later plain USLT wins.
+        let mut body = (uslt.len() as u32).to_be_bytes().to_vec();
+        body.push(1); // encryption method
+        body.extend_from_slice(&zlib(&uslt));
+        let mut frames = frame(3, b"USLT", 0xC0, &body);
+        let mut real = vec![3u8];
+        real.extend_from_slice(b"eng\0real lyric");
+        frames.extend_from_slice(&frame(3, b"USLT", 0, &real));
+        let lyrics = embedded_from_bytes(&tag(3, 0, &frames)).expect("plain USLT");
+        assert_eq!(lyrics.lines[0].text, "real lyric");
+    }
+}

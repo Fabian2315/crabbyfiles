@@ -327,8 +327,121 @@ fn plausible_duration(secs: f64) -> Option<f64> {
     (secs.is_finite() && secs > 0.0 && secs <= MAX_PLAUSIBLE_DURATION_SECS).then_some(secs)
 }
 
-/// Image format from magic bytes (JPEG/PNG/GIF/WebP/BMP),
-/// or `None` for anything else.
+/// One ISOBMFF box at `at`, bounded by `end`: its type,
+/// payload start, and end offset. Sizes are the 32-bit
+/// form, the 64-bit largesize form (`size == 1`), or
+/// to-the-end (`size == 0`); a box that overruns its
+/// parent or is smaller than its own header is refused,
+/// not clamped.
+fn isobmff_box(data: &[u8], at: usize, end: usize) -> Option<(&[u8], usize, usize)> {
+    let size32 = u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize;
+    let kind = data.get(at + 4..at + 8)?;
+    let (header, box_end) = if size32 == 1 {
+        let large = u64::from_be_bytes(data.get(at + 8..at + 16)?.try_into().ok()?);
+        (16usize, at.checked_add(usize::try_from(large).ok()?)?)
+    } else if size32 == 0 {
+        (8usize, end)
+    } else {
+        (8usize, at.checked_add(size32)?)
+    };
+    if box_end > end || box_end < at + header {
+        return None;
+    }
+    Some((kind, at + header, box_end))
+}
+
+/// Whether the first box is an AVIF `ftyp`: major brand
+/// `avif`/`avis`, or a HEIF image brand (`mif1`/`mif2`/
+/// `msf1`) carrying `avif`/`avis` as a compatible brand.
+/// A video brand (`isom`, ...) claiming AVIF compatibility
+/// is not an AVIF image. The brand list must be whole
+/// 4-byte brands.
+fn avif_brand_ok(bytes: &[u8]) -> bool {
+    let Some((kind, payload, box_end)) = isobmff_box(bytes, 0, bytes.len()) else {
+        return false;
+    };
+    if kind != b"ftyp" || box_end - payload < 8 || (box_end - payload - 8) % 4 != 0 {
+        return false;
+    }
+    let major = &bytes[payload..payload + 4];
+    if major == b"avif" || major == b"avis" {
+        return true;
+    }
+    if !(major == b"mif1" || major == b"mif2" || major == b"msf1") {
+        return false;
+    }
+    bytes[payload + 8..box_end]
+        .chunks_exact(4)
+        .any(|brand| brand == b"avif" || brand == b"avis")
+}
+
+/// AVIF dimensions from the `meta` > `iprp` > `ipco` >
+/// `ispe` property path (the only place the format puts
+/// them; an `ispe` planted in a `free` box counts for
+/// nothing). Several `ispe` properties can exist
+/// (thumbnail + main, grid tiles): the largest geometry
+/// is returned, since that is what the pixel cap must
+/// bound. A malformed box anywhere on the walk, or an
+/// `ispe` that is not exactly the version-0 full box
+/// holding width and height, fails closed.
+fn avif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !avif_brand_ok(bytes) {
+        return None;
+    }
+    let mut largest: Option<(u32, u32)> = None;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let (kind, payload, box_end) = isobmff_box(bytes, at, bytes.len())?;
+        if kind == b"meta" {
+            // Full box: version/flags precede the children.
+            if bytes.get(payload) != Some(&0) {
+                return None;
+            }
+            let mut child = payload + 4;
+            while child < box_end {
+                let (kind, payload, child_end) = isobmff_box(bytes, child, box_end)?;
+                if kind == b"iprp" {
+                    let mut grandchild = payload;
+                    while grandchild < child_end {
+                        let (kind, payload, gc_end) = isobmff_box(bytes, grandchild, child_end)?;
+                        if kind == b"ipco" {
+                            let mut prop = payload;
+                            while prop < gc_end {
+                                let (kind, payload, prop_end) = isobmff_box(bytes, prop, gc_end)?;
+                                if kind == b"ispe" {
+                                    if prop_end - payload != 12
+                                        || bytes.get(payload..payload + 4)
+                                            != Some([0, 0, 0, 0].as_slice())
+                                    {
+                                        return None;
+                                    }
+                                    let w = u32::from_be_bytes(
+                                        bytes[payload + 4..payload + 8].try_into().ok()?,
+                                    );
+                                    let h = u32::from_be_bytes(
+                                        bytes[payload + 8..payload + 12].try_into().ok()?,
+                                    );
+                                    let area = w as u64 * h as u64;
+                                    if largest.is_none_or(|(lw, lh)| area > lw as u64 * lh as u64) {
+                                        largest = Some((w, h));
+                                    }
+                                }
+                                prop = prop_end;
+                            }
+                        }
+                        grandchild = gc_end;
+                    }
+                }
+                child = child_end;
+            }
+        }
+        at = box_end;
+    }
+    largest
+}
+
+/// Image format from magic bytes (JPEG/PNG/GIF/WebP/BMP/
+/// AVIF), or `None` for anything else.
 fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some("image/jpeg")
@@ -340,6 +453,8 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
         Some("image/webp")
     } else if bytes.starts_with(b"BM") {
         Some("image/bmp")
+    } else if avif_brand_ok(bytes) {
+        Some("image/avif")
     } else {
         None
     }
@@ -480,6 +595,7 @@ fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
                 at = at.checked_add(2 + len)?;
             }
         }
+        "image/avif" => avif_dimensions(bytes),
         _ => None,
     }
 }
@@ -501,7 +617,7 @@ fn cover_from(mime: &str, bytes: &[u8]) -> Option<CoverArt> {
     // ID3 sometimes stores "-->" (linked image) or a bare
     // format name; only real embedded image data counts.
     match mime.as_str() {
-        "jpg" | "jpeg" | "png" | "gif" | "bmp" => {}
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "avif" => {}
         m if m.starts_with("image/") => {}
         _ => return None,
     }
@@ -624,29 +740,136 @@ fn id3_strip_extended_v4(tag: &[u8]) -> Option<&[u8]> {
     tag.get(size..)
 }
 
-/// Strip a frame-body prefix that leaves the plain layout
-/// behind: grouping identity (one group byte; v2.3 flag
-/// 0x20, v2.4 flag 0x40) or, v2.4 only, a data-length
-/// indicator alone (syncsafe plain-body length, no
-/// compression to undo). Combinations and prefixes that
-/// do not validate stay flagged, so the plain-body walks
-/// skip them; compression/encryption bodies are never
-/// stripped or parsed.
-fn id3_strip_frame_prefix<'a>(version: u8, format: u8, body: &'a [u8]) -> (u8, &'a [u8]) {
-    let grouping = if version >= 4 { 0x40 } else { 0x20 };
-    if format == grouping {
-        if let Some((_, rest)) = body.split_first() {
-            return (0, rest);
-        }
+/// Decompressed frame bodies are bounded well past the
+/// largest consumer (cover art caps at 4 MiB): a stated
+/// length past this is a decompression bomb claim, refused
+/// before any allocation.
+const MAX_ID3_DECOMPRESSED_FRAME: usize = 16 * 1024 * 1024;
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
     }
-    if version >= 4 && format == 0x01 && body.len() >= 4 {
-        if let Some(stated) = id3_frame_size(4, &body[0..4]) {
-            if stated == body.len() - 4 {
-                return (0, &body[4..]);
+    (b << 16) | a
+}
+
+/// Decode a zlib stream (RFC 1950) whose plain length is
+/// stated by the frame prefix, exactly: header check bits,
+/// DEFLATE method, window size, and no preset dictionary
+/// (we hold none, so an FDICT stream is refused, not
+/// decoded against a guessed dictionary); the tree's
+/// capped pure-Rust inflate bounds output at the stated
+/// length while decoding; the stream must end exactly at
+/// its Adler-32, which must match. Anything else is not
+/// the compressed body the flags claim.
+fn id3_zlib_decompress(stream: &[u8], stated: usize) -> Option<Vec<u8>> {
+    if stated > MAX_ID3_DECOMPRESSED_FRAME || stream.len() < 7 {
+        return None;
+    }
+    let (cmf, flg) = (stream[0], stream[1]);
+    if (u16::from(cmf) << 8 | u16::from(flg)) % 31 != 0
+        || cmf & 0x0F != 8
+        || cmf >> 4 > 7
+        || flg & 0x20 != 0
+    {
+        return None;
+    }
+    let (plain, consumed) =
+        crabby_core::archive::inflate_consumed_capped(&stream[2..], stated as u64).ok()?;
+    if plain.len() != stated || stream.len() != 2 + consumed + 4 {
+        return None;
+    }
+    let stated_adler = u32::from_be_bytes(stream[stream.len() - 4..].try_into().ok()?);
+    if adler32(&plain) != stated_adler {
+        return None;
+    }
+    Some(plain)
+}
+
+/// Reduce a frame body to the plain layout when its format
+/// flags describe prefixes/transforms we can undo exactly,
+/// returning format 0 and the plain body. Additional
+/// fields precede the body in flag order: v2.3 decompressed
+/// size (compression), encryption method, group byte;
+/// v2.4 group byte, encryption method, syncsafe
+/// data-length indicator. Grouping and a lone DLI strip
+/// when they validate; compression decodes as zlib against
+/// the stated length (v2.4 compression without the
+/// mandatory DLI has no stated length and is refused).
+/// Encryption is never decoded (no key, no method registry
+/// here), reserved bits are undefined layout, and any
+/// prefix that does not validate leaves the frame flagged
+/// with its original body, so the plain-body walks skip it
+/// without losing later frames.
+fn id3_normalize_frame_body<'a>(version: u8, format: u8, body: &'a [u8]) -> (u8, Cow<'a, [u8]>) {
+    let unchanged = (format, Cow::Borrowed(body));
+    if version >= 4 {
+        // Defined bits: grouping, compression, encryption,
+        // unsynchronisation (cleared by the caller when it
+        // decoded that layer), data-length indicator.
+        if format & !0x4F != 0 || format & 0x06 != 0 {
+            return unchanged; // reserved, encryption, or leftover unsync
+        }
+        if format & 0x08 != 0 && format & 0x01 == 0 {
+            return unchanged; // compression must carry a DLI
+        }
+        let mut rest = body;
+        if format & 0x40 != 0 {
+            let Some((_, after_group)) = rest.split_first() else {
+                return unchanged;
+            };
+            rest = after_group;
+        }
+        if format & 0x01 != 0 {
+            let Some(stated) = rest.get(0..4).and_then(|b| id3_frame_size(4, b)) else {
+                return unchanged;
+            };
+            rest = &rest[4..];
+            if format & 0x08 != 0 {
+                return match id3_zlib_decompress(rest, stated) {
+                    Some(plain) => (0, Cow::Owned(plain)),
+                    None => unchanged,
+                };
+            }
+            if stated != rest.len() {
+                return unchanged;
             }
         }
+        (0, Cow::Borrowed(rest))
+    } else {
+        // Defined bits: compression, encryption, grouping.
+        if format & !0xE0 != 0 || format & 0x40 != 0 {
+            return unchanged; // reserved bits or encryption
+        }
+        if format & 0x80 != 0 {
+            let Some(stated) = body
+                .get(0..4)
+                .map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize)
+            else {
+                return unchanged;
+            };
+            let mut rest = &body[4..];
+            if format & 0x20 != 0 {
+                let Some((_, after_group)) = rest.split_first() else {
+                    return unchanged;
+                };
+                rest = after_group;
+            }
+            return match id3_zlib_decompress(rest, stated) {
+                Some(plain) => (0, Cow::Owned(plain)),
+                None => unchanged,
+            };
+        }
+        if format & 0x20 != 0 {
+            return match body.split_first() {
+                Some((_, rest)) => (0, Cow::Borrowed(rest)),
+                None => unchanged,
+            };
+        }
+        (0, Cow::Borrowed(body))
     }
-    (format, body)
 }
 
 fn id3_push_frame(out: &mut Vec<u8>, version: u8, id: &[u8], status: u8, format: u8, body: &[u8]) {
@@ -666,10 +889,11 @@ fn id3_push_frame(out: &mut Vec<u8>, version: u8, id: &[u8], status: u8, format:
     out.extend_from_slice(body);
 }
 
-/// Rebuild a v2.3 frame area with grouping-identity
-/// prefixes stripped. Other flagged frames (compressed,
-/// encrypted, reserved bits) are copied still-flagged so
-/// the walks skip them without losing later frames.
+/// Rebuild a v2.3 frame area with grouping prefixes
+/// stripped and compressed bodies decoded. Other flagged
+/// frames (encrypted, reserved bits, prefixes that do not
+/// validate) are copied still-flagged so the walks skip
+/// them without losing later frames.
 fn id3_normalize_v3_frames(tag: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(tag.len());
     let mut at = 0usize;
@@ -685,8 +909,8 @@ fn id3_normalize_v3_frames(tag: &[u8]) -> Vec<u8> {
         let Some(body) = tag.get(at + 10..at + 10 + size) else {
             break;
         };
-        let (format, body) = id3_strip_frame_prefix(3, tag[at + 9], body);
-        id3_push_frame(&mut out, 3, id, tag[at + 8], format, body);
+        let (format, body) = id3_normalize_frame_body(3, tag[at + 9], body);
+        id3_push_frame(&mut out, 3, id, tag[at + 8], format, &body);
         at += 10 + size;
     }
     out
@@ -696,12 +920,13 @@ fn id3_normalize_v3_frames(tag: &[u8]) -> Vec<u8> {
 /// bodies decoded. Frame sizes state the decoded size,
 /// so an encoded body is scanned until that many decoded
 /// bytes are produced; the rebuilt frame clears the
-/// unsync bit. A frame combining unsync with compression,
-/// encryption, grouping, a data-length indicator, or
-/// reserved bits is still step-over-able this way: the
-/// unsync layer is decoded, the other bits stay set, and
-/// the plain-body walks skip the body instead of the
-/// whole tag truncating at that frame.
+/// unsync bit, and grouping/DLI prefixes strip and
+/// compressed bodies decode on the decoded bytes. A frame
+/// combining unsync with encryption or reserved bits is
+/// still step-over-able this way: the unsync layer is
+/// decoded, the other bits stay set, and the plain-body
+/// walks skip the body instead of the whole tag truncating
+/// at that frame.
 fn id3_normalize_v4_frames(tag: &[u8], tag_unsync: bool) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(tag.len());
     let mut escapes = 0usize;
@@ -755,15 +980,15 @@ fn id3_normalize_v4_frames(tag: &[u8], tag_unsync: bool) -> Option<Vec<u8>> {
                 continue;
             }
             escapes += frame_escapes;
-            let (format, body) = id3_strip_frame_prefix(4, format & !0x02, &body);
-            id3_push_frame(&mut out, 4, id, tag[at + 8], format, body);
+            let (format, plain) = id3_normalize_frame_body(4, format & !0x02, &body);
+            id3_push_frame(&mut out, 4, id, tag[at + 8], format, &plain);
             at = i;
         } else {
             let Some(body) = tag.get(at + 10..at + 10 + size) else {
                 break;
             };
-            let (format, body) = id3_strip_frame_prefix(4, format, body);
-            id3_push_frame(&mut out, 4, id, tag[at + 8], format, body);
+            let (format, body) = id3_normalize_frame_body(4, format, body);
+            id3_push_frame(&mut out, 4, id, tag[at + 8], format, &body);
             at += 10 + size;
         }
     }
@@ -778,12 +1003,17 @@ fn id3_normalize_v4_frames(tag: &[u8], tag_unsync: bool) -> Option<Vec<u8>> {
 /// Translate a v2.2 frame area (3-char IDs, 3-byte sizes,
 /// no frame flags) into the v2.3 layout every consumer
 /// here walks. Only frames with a defined v2.3 equivalent
-/// are carried over; unknown frames are stepped over by
-/// size, never guessed. PIC becomes APIC (3-char format
-/// named as a mime type; linked "-->" and unknown formats
-/// are dropped). v2.2 text encodings are only 0 (Latin-1)
-/// and 1 (UTF-16 with BOM); a frame claiming another is
-/// dropped rather than reinterpreted.
+/// whose body layout is unchanged are carried over; the
+/// rest (CRM encrypted meta with no equivalent, LNK whose
+/// linked-frame identifier changes width, nonstandard TCP,
+/// unknown frames) are stepped over by size, never
+/// guessed. PIC becomes APIC (3-char format named as a
+/// mime type; linked "-->" and unknown formats are
+/// dropped). v2.2 text encodings are only 0 (Latin-1) and
+/// 1 (UTF-16 with BOM); a text-bearing frame claiming
+/// another is dropped rather than reinterpreted. URL and
+/// binary frames have no encoding byte, so their first
+/// byte is data and is not checked as one.
 fn id3_translate_v22_frames(tag: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(tag.len());
     let mut at = 0usize;
@@ -804,17 +1034,69 @@ fn id3_translate_v22_frames(tag: &[u8]) -> Vec<u8> {
         {
             continue;
         }
-        let mapped: &[u8; 4] = match id {
-            b"TT2" => b"TIT2",
-            b"TP1" => b"TPE1",
-            b"TAL" => b"TALB",
-            b"TYE" => b"TYER",
-            b"TRK" => b"TRCK",
-            b"TCO" => b"TCON",
-            b"TCM" => b"TCOM",
-            b"TLE" => b"TLEN",
-            b"ULT" => b"USLT",
-            b"SLT" => b"SYLT",
+        // (v2.3 equivalent, body starts with a text
+        // encoding byte)
+        let (mapped, encoding_checked): (&[u8; 4], bool) = match id {
+            b"TT1" => (b"TIT1", true),
+            b"TT2" => (b"TIT2", true),
+            b"TT3" => (b"TIT3", true),
+            b"TAL" => (b"TALB", true),
+            b"TOT" => (b"TOAL", true),
+            b"TP1" => (b"TPE1", true),
+            b"TP2" => (b"TPE2", true),
+            b"TP3" => (b"TPE3", true),
+            b"TP4" => (b"TPE4", true),
+            b"TPA" => (b"TPOS", true),
+            b"TRK" => (b"TRCK", true),
+            b"TYE" => (b"TYER", true),
+            b"TDA" => (b"TDAT", true),
+            b"TIM" => (b"TIME", true),
+            b"TRD" => (b"TRDA", true),
+            b"TOR" => (b"TORY", true),
+            b"TCO" => (b"TCON", true),
+            b"TCM" => (b"TCOM", true),
+            b"TBP" => (b"TBPM", true),
+            b"TCR" => (b"TCOP", true),
+            b"TDY" => (b"TDLY", true),
+            b"TEN" => (b"TENC", true),
+            b"TFT" => (b"TFLT", true),
+            b"TKE" => (b"TKEY", true),
+            b"TLA" => (b"TLAN", true),
+            b"TLE" => (b"TLEN", true),
+            b"TMT" => (b"TMED", true),
+            b"TOA" => (b"TOPE", true),
+            b"TOF" => (b"TOFN", true),
+            b"TOL" => (b"TOLY", true),
+            b"TPB" => (b"TPUB", true),
+            b"TRC" => (b"TSRC", true),
+            b"TSI" => (b"TSIZ", true),
+            b"TSS" => (b"TSSE", true),
+            b"TXT" => (b"TEXT", true),
+            b"TXX" => (b"TXXX", true),
+            b"WXX" => (b"WXXX", true),
+            b"COM" => (b"COMM", true),
+            b"IPL" => (b"IPLS", true),
+            b"GEO" => (b"GEOB", true),
+            b"ULT" => (b"USLT", true),
+            b"SLT" => (b"SYLT", true),
+            b"WAF" => (b"WOAF", false),
+            b"WAR" => (b"WOAR", false),
+            b"WAS" => (b"WOAS", false),
+            b"WCM" => (b"WCOM", false),
+            b"WCP" => (b"WCOP", false),
+            b"WPB" => (b"WPUB", false),
+            b"UFI" => (b"UFID", false),
+            b"MCI" => (b"MCDI", false),
+            b"CNT" => (b"PCNT", false),
+            b"POP" => (b"POPM", false),
+            b"BUF" => (b"RBUF", false),
+            b"ETC" => (b"ETCO", false),
+            b"MLL" => (b"MLLT", false),
+            b"STC" => (b"SYTC", false),
+            b"RVA" => (b"RVAD", false),
+            b"EQU" => (b"EQUA", false),
+            b"REV" => (b"RVRB", false),
+            b"CRA" => (b"AENC", false),
             b"PIC" => {
                 if body.len() < 5 || body[0] > 1 {
                     continue;
@@ -848,7 +1130,7 @@ fn id3_translate_v22_frames(tag: &[u8]) -> Vec<u8> {
             }
             _ => continue,
         };
-        if body.is_empty() || body[0] > 1 {
+        if body.is_empty() || (encoding_checked && body[0] > 1) {
             continue;
         }
         id3_push_frame(&mut out, 3, mapped, 0, 0, body);
@@ -859,7 +1141,8 @@ fn id3_translate_v22_frames(tag: &[u8]) -> Vec<u8> {
 /// ID3v2 tag frame area in plain layout, or `None` when
 /// the tag layout cannot be read exactly: unknown majors
 /// have no defined layout, reserved header flags are
-/// undefined, v2.2 whole-tag compression is not decoded,
+/// undefined, v2.2 whole-tag compression was never
+/// defined and is not decoded on a guessed layout,
 /// and a tag size with a high bit set is not the syncsafe
 /// integer the format states (masking it repaired a size
 /// the file does not claim). Unsynchronisation and
@@ -1034,10 +1317,37 @@ pub(crate) fn id3_frame_body_plain(version: u8, status_flags: u8, format_flags: 
     format_flags == 0 && status_flags & !allowed_status == 0
 }
 
+/// Fold one picture candidate into the running fallback,
+/// returning it immediately when it wins outright. Front
+/// cover (picture type 3) wins over other pictures, with
+/// one exception: AVIF is accepted with bounded dimensions
+/// but the render crate has no AV1 decoder yet, so an AVIF
+/// never shadows a decodable picture (the UI would show
+/// its generated tile instead of real art); AVIF alone is
+/// still the cover, for when decoding lands.
+fn cover_candidate(
+    fallback: &mut Option<CoverArt>,
+    pic_type: u32,
+    art: CoverArt,
+) -> Option<CoverArt> {
+    if pic_type == 3 && art.mime != "image/avif" {
+        return Some(art);
+    }
+    match fallback {
+        None => *fallback = Some(art),
+        Some(prev) if prev.mime == "image/avif" && art.mime != "image/avif" => {
+            *fallback = Some(art);
+        }
+        Some(_) => {}
+    }
+    None
+}
+
 /// Extract embedded cover art from a file head: ID3v2 APIC,
 /// FLAC PICTURE metadata block, Ogg METADATA_BLOCK_PICTURE,
 /// or MP4/M4A `covr`.
-/// Front cover (picture type 3) wins over other pictures.
+/// Front cover (picture type 3) wins over other pictures
+/// (see [`cover_candidate`] for the AVIF exception).
 pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
     if head.starts_with(b"ID3") {
         let (version, tag) = id3_tag_frames(head)?;
@@ -1086,10 +1396,11 @@ pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
                     };
                     if let Some(start) = data_start {
                         if let Some(art) = cover_from(&mime, &body[start..]) {
-                            if pic_type == 3 {
-                                return Some(art);
+                            if let Some(winner) =
+                                cover_candidate(&mut fallback, pic_type as u32, art)
+                            {
+                                return Some(winner);
                             }
-                            fallback.get_or_insert(art);
                         }
                     }
                 }
@@ -1112,10 +1423,9 @@ pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
             };
             if block_type == 6 {
                 if let Some((pic_type, art)) = parse_flac_picture(body) {
-                    if pic_type == 3 {
-                        return Some(art);
+                    if let Some(winner) = cover_candidate(&mut fallback, pic_type, art) {
+                        return Some(winner);
                     }
-                    fallback.get_or_insert(art);
                 }
             }
             at += 4 + len;
@@ -1156,6 +1466,9 @@ fn folder_cover(path: &Path) -> Option<CoverArt> {
             ("webp", "image/webp"),
             ("gif", "image/gif"),
             ("bmp", "image/bmp"),
+            // Last: decodable formats win over AVIF (see
+            // cover_candidate).
+            ("avif", "image/avif"),
         ] {
             for candidate in [
                 dir.join(format!("{stem}.{ext}")),
@@ -2860,5 +3173,632 @@ mod proof222b_tests {
         let head = tag(4, 0, &body);
         assert_eq!(id3_tlen_duration(&head), None);
         assert_eq!(extract_cover_art(&head).expect("APIC").bytes, image);
+    }
+}
+
+#[cfg(test)]
+mod proof223b_tests {
+    use super::*;
+
+    fn syncsafe(size: usize) -> [u8; 4] {
+        [
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]
+    }
+    fn frame(version: u8, id: &[u8; 4], format: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        if version >= 4 {
+            out.extend_from_slice(&syncsafe(body.len()));
+        } else {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        }
+        out.extend_from_slice(&[0, format]);
+        out.extend_from_slice(body);
+        out
+    }
+    fn frame_encoded(id: &[u8; 4], format: u8, decoded: &[u8], encoded: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&syncsafe(decoded.len()));
+        out.extend_from_slice(&[0, format]);
+        out.extend_from_slice(encoded);
+        out
+    }
+    fn tag(version: u8, flags: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = b"ID3".to_vec();
+        out.extend_from_slice(&[version, 0, flags]);
+        out.extend_from_slice(&syncsafe(body.len()));
+        out.extend_from_slice(body);
+        out
+    }
+    fn unsync_encode(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, &b) in data.iter().enumerate() {
+            out.push(b);
+            if b == 0xFF && data.get(i + 1).is_some_and(|n| n & 0xE0 == 0xE0) {
+                out.push(0);
+            }
+        }
+        out
+    }
+    fn jpeg(w: u16, h: u16) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 4, b'J', b'F'];
+        out.extend_from_slice(&[0xFF, 0xC0, 0, 11, 8]);
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&[1, 1, 0x11, 0]);
+        out
+    }
+    fn apic_mime(mime: &[u8], pic_type: u8, image: &[u8]) -> Vec<u8> {
+        let mut body = vec![0u8];
+        body.extend_from_slice(mime);
+        body.push(0);
+        body.push(pic_type);
+        body.extend_from_slice(b"cover\0");
+        body.extend_from_slice(image);
+        body
+    }
+    fn apic(image: &[u8]) -> Vec<u8> {
+        apic_mime(b"image/jpeg", 3, image)
+    }
+    fn title_of(head: &[u8]) -> String {
+        let mut track = Track::from_path(0, PathBuf::from("/m/Filename Title.mp3"), 1).unwrap();
+        track.apply_tags(head);
+        track.title
+    }
+    fn frame22(id: &[u8; 3], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&[
+            ((body.len() >> 16) & 0xff) as u8,
+            ((body.len() >> 8) & 0xff) as u8,
+            (body.len() & 0xff) as u8,
+        ]);
+        out.extend_from_slice(body);
+        out
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+    /// A real zlib stream (RFC 1950) around the tree's own
+    /// pure-Rust DEFLATE encoder.
+    fn zlib(plain: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x9C];
+        out.extend_from_slice(&crabby_core::archive::deflate(plain));
+        out.extend_from_slice(&adler32(plain).to_be_bytes());
+        out
+    }
+    fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+    fn ispe(w: u32, h: u32) -> Vec<u8> {
+        let mut payload = vec![0, 0, 0, 0]; // version/flags
+        payload.extend_from_slice(&w.to_be_bytes());
+        payload.extend_from_slice(&h.to_be_bytes());
+        bx(b"ispe", &payload)
+    }
+    fn avif(major: &[u8; 4], compat: &[&[u8; 4]], ipco_children: &[u8]) -> Vec<u8> {
+        let mut ftyp = major.to_vec();
+        ftyp.extend_from_slice(&0u32.to_be_bytes());
+        for brand in compat {
+            ftyp.extend_from_slice(*brand);
+        }
+        let mut out = bx(b"ftyp", &ftyp);
+        let iprp = bx(b"iprp", &bx(b"ipco", ipco_children));
+        let mut meta_payload = vec![0, 0, 0, 0]; // full-box header
+        meta_payload.extend_from_slice(&iprp);
+        out.extend_from_slice(&bx(b"meta", &meta_payload));
+        out.extend_from_slice(&bx(b"mdat", b"av1-data"));
+        out
+    }
+
+    #[test]
+    fn proof223b_id3_grouping_dli_combined() {
+        let image = jpeg(8, 8);
+        // v2.4 grouping + data-length indicator together:
+        // additional fields in flag order (group byte, then
+        // the syncsafe DLI stating the plain body length).
+        let plain = b"\x03187000";
+        let mut body = vec![7u8];
+        body.extend_from_slice(&syncsafe(plain.len()));
+        body.extend_from_slice(plain);
+        let head = tag(4, 0, &frame(4, b"TLEN", 0x41, &body));
+        assert_eq!(id3_tlen_duration(&head), Some(187.0));
+        let plain = b"\x03Grouped DLI Title";
+        let mut body = vec![7u8];
+        body.extend_from_slice(&syncsafe(plain.len()));
+        body.extend_from_slice(plain);
+        let head = tag(4, 0, &frame(4, b"TIT2", 0x41, &body));
+        assert_eq!(title_of(&head), "Grouped DLI Title");
+        let plain = apic(&image);
+        let mut body = vec![7u8];
+        body.extend_from_slice(&syncsafe(plain.len()));
+        body.extend_from_slice(&plain);
+        let head = tag(4, 0, &frame(4, b"APIC", 0x41, &body));
+        assert_eq!(
+            extract_cover_art(&head).expect("grouped DLI APIC").bytes,
+            image
+        );
+        // Grouping + DLI + frame unsynchronisation: the
+        // unsync layer decodes first, then both prefixes.
+        let plain = b"\x00A\xff\xe0B";
+        let mut decoded = vec![7u8];
+        decoded.extend_from_slice(&syncsafe(plain.len()));
+        decoded.extend_from_slice(plain);
+        let head = tag(
+            4,
+            0,
+            &frame_encoded(b"TIT2", 0x43, &decoded, &unsync_encode(&decoded)),
+        );
+        assert_eq!(title_of(&head), "A\u{ff}\u{e0}B");
+        // A DLI that also counts the group byte, a
+        // non-syncsafe DLI, and truncated prefixes do not
+        // validate: skipped, never guessed, later frames win.
+        let plain = b"\x03187000";
+        for bad in [
+            {
+                let mut b = vec![7u8];
+                b.extend_from_slice(&syncsafe(plain.len() + 1));
+                b.extend_from_slice(plain);
+                b
+            },
+            {
+                let mut b = vec![7u8, 0, 0, 0, 0x87];
+                b.extend_from_slice(plain);
+                b
+            },
+            vec![7u8],
+            vec![7u8, 0, 0],
+        ] {
+            let mut body = frame(4, b"TIT2", 0x41, &bad);
+            body.extend_from_slice(&frame(4, b"TLEN", 0, plain));
+            let head = tag(4, 0, &body);
+            assert_eq!(title_of(&head), "Filename Title", "{bad:?}");
+            assert_eq!(id3_tlen_duration(&head), Some(187.0), "{bad:?}");
+        }
+        // Encryption combined with grouping/DLI: the body is
+        // not plain however well-formed the prefixes look.
+        let plain = b"\x03Forged";
+        let mut body = vec![7u8, 1]; // group, encryption method
+        body.extend_from_slice(&syncsafe(plain.len()));
+        body.extend_from_slice(plain);
+        let head = tag(4, 0, &frame(4, b"TIT2", 0x45, &body));
+        assert_eq!(title_of(&head), "Filename Title");
+        let mut body = vec![1u8]; // encryption method
+        body.extend_from_slice(&syncsafe(plain.len()));
+        body.extend_from_slice(plain);
+        let head = tag(4, 0, &frame(4, b"TIT2", 0x05, &body));
+        assert_eq!(title_of(&head), "Filename Title");
+    }
+
+    #[test]
+    fn proof223b_id3_compressed_frames_decoded() {
+        let image = jpeg(8, 8);
+        // v2.3 compression: 4-byte decompressed size, then a
+        // zlib stream of the plain body.
+        let plain = b"\x03Compressed Title";
+        let mut body = (plain.len() as u32).to_be_bytes().to_vec();
+        body.extend_from_slice(&zlib(plain));
+        let head = tag(3, 0, &frame(3, b"TIT2", 0x80, &body));
+        assert_eq!(title_of(&head), "Compressed Title");
+        let plain = apic(&image);
+        let mut body = (plain.len() as u32).to_be_bytes().to_vec();
+        body.extend_from_slice(&zlib(&plain));
+        let head = tag(3, 0, &frame(3, b"APIC", 0x80, &body));
+        assert_eq!(
+            extract_cover_art(&head).expect("compressed APIC").bytes,
+            image
+        );
+        // v2.3 compression + grouping: size, then group byte
+        // (flag order), then the stream. The reversed prefix
+        // order is not the layout and must not decode.
+        let plain = b"\x03187000";
+        let mut body = (plain.len() as u32).to_be_bytes().to_vec();
+        body.push(7);
+        body.extend_from_slice(&zlib(plain));
+        let head = tag(3, 0, &frame(3, b"TLEN", 0xA0, &body));
+        assert_eq!(id3_tlen_duration(&head), Some(187.0));
+        let mut body = vec![7u8];
+        body.extend_from_slice(&(plain.len() as u32).to_be_bytes());
+        body.extend_from_slice(&zlib(plain));
+        let head = tag(3, 0, &frame(3, b"TLEN", 0xA0, &body));
+        assert_eq!(id3_tlen_duration(&head), None);
+        // v2.4 compression requires the DLI (syncsafe
+        // decompressed length); grouping precedes it.
+        let plain = b"\x03187000";
+        let mut body = syncsafe(plain.len()).to_vec();
+        body.extend_from_slice(&zlib(plain));
+        let head = tag(4, 0, &frame(4, b"TLEN", 0x09, &body));
+        assert_eq!(id3_tlen_duration(&head), Some(187.0));
+        let plain = b"\x03Grouped Compressed";
+        let mut body = vec![7u8];
+        body.extend_from_slice(&syncsafe(plain.len()));
+        body.extend_from_slice(&zlib(plain));
+        let head = tag(4, 0, &frame(4, b"TIT2", 0x49, &body));
+        assert_eq!(title_of(&head), "Grouped Compressed");
+        // Compression without a DLI in v2.4 has no stated
+        // length to validate against: refused, not guessed.
+        let head = tag(4, 0, &frame(4, b"TIT2", 0x08, &zlib(plain)));
+        assert_eq!(title_of(&head), "Filename Title");
+        // v2.4 compression + DLI + frame unsynchronisation.
+        // The compressed bytes must actually carry an escape
+        // (a no-escape unsync claim stays refused, proof222b
+        // pin), so pad the description until the zlib stream
+        // contains an FF sync pattern.
+        let mut plain = apic(&image);
+        let mut decoded = Vec::new();
+        for seed in 0..512u32 {
+            let mut body = vec![0u8];
+            body.extend_from_slice(b"image/jpeg\0");
+            body.push(3);
+            // Deterministic pseudo-random description (no
+            // NUL, so the terminator stays unambiguous).
+            let mut state = seed.wrapping_mul(2654435761).wrapping_add(1);
+            for _ in 0..64 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                body.push((state >> 24) as u8 | 1);
+            }
+            body.push(0);
+            body.extend_from_slice(&image);
+            plain = body;
+            decoded = syncsafe(plain.len()).to_vec();
+            decoded.extend_from_slice(&zlib(&plain));
+            if unsync_encode(&decoded).len() > decoded.len() {
+                break;
+            }
+        }
+        assert!(
+            unsync_encode(&decoded).len() > decoded.len(),
+            "escape fixture"
+        );
+        let head = tag(
+            4,
+            0,
+            &frame_encoded(b"APIC", 0x0B, &decoded, &unsync_encode(&decoded)),
+        );
+        assert_eq!(
+            extract_cover_art(&head)
+                .expect("unsync compressed APIC")
+                .bytes,
+            image
+        );
+        // v2.3 whole-tag unsynchronisation over a compressed
+        // frame (the APIC after it evidences the escapes).
+        let plain = b"\x00A\xff\xe0B";
+        let mut body = (plain.len() as u32).to_be_bytes().to_vec();
+        body.extend_from_slice(&zlib(plain));
+        let mut frames = frame(3, b"TIT2", 0x80, &body);
+        frames.extend_from_slice(&frame(3, b"APIC", 0, &apic(&image)));
+        let head = tag(3, 0x80, &unsync_encode(&frames));
+        assert_eq!(title_of(&head), "A\u{ff}\u{e0}B");
+        assert_eq!(extract_cover_art(&head).expect("APIC").bytes, image);
+        // Encrypted + compressed is never decoded, however
+        // valid the zlib stream inside claims to be; a later
+        // plain frame still wins.
+        let plain = b"\x03Forged";
+        let mut body = (plain.len() as u32).to_be_bytes().to_vec();
+        body.push(1); // encryption method
+        body.extend_from_slice(&zlib(plain));
+        let mut frames = frame(3, b"TIT2", 0xC0, &body);
+        frames.extend_from_slice(&frame(3, b"TIT2", 0, b"\x03Real Title"));
+        assert_eq!(title_of(&tag(3, 0, &frames)), "Real Title");
+        let mut body = vec![7u8, 1]; // group, encryption method
+        body.extend_from_slice(&syncsafe(plain.len()));
+        body.extend_from_slice(&zlib(plain));
+        let head = tag(4, 0, &frame(4, b"TIT2", 0x4D, &body));
+        assert_eq!(title_of(&head), "Filename Title");
+    }
+
+    #[test]
+    fn proof223b_id3_compressed_hostile_refused() {
+        // Every malformed/hostile compressed shape is
+        // skipped without leaking a title and without
+        // poisoning the plain frame after it.
+        let plain = b"\x03Forged";
+        let good = zlib(plain);
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        let mut with_stated = |stated: u32, stream: &[u8]| {
+            let mut body = stated.to_be_bytes().to_vec();
+            body.extend_from_slice(stream);
+            cases.push(body);
+        };
+        with_stated(plain.len() as u32 + 1, &good); // stated too long
+        with_stated(plain.len() as u32 - 1, &good); // stated too short
+        with_stated(100_000_000, &good); // decompression-bomb claim
+        with_stated(4, &good); // stream expands past the stated cap
+        let mut bad_adler = good.clone();
+        *bad_adler.last_mut().unwrap() ^= 0xFF;
+        with_stated(plain.len() as u32, &bad_adler);
+        let mut bad_check = good.clone();
+        bad_check[1] = 0x9D; // zlib header check bits fail
+        with_stated(plain.len() as u32, &bad_check);
+        let mut fdict = vec![0x78, 0x20]; // preset dictionary claimed
+        fdict.extend_from_slice(&[0, 0, 0, 1]); // dictionary id
+        fdict.extend_from_slice(&good[2..]);
+        with_stated(plain.len() as u32, &fdict);
+        let mut big_window = vec![0x88, 0x1C]; // CINFO past the zlib maximum
+        big_window.extend_from_slice(&good[2..]);
+        with_stated(plain.len() as u32, &big_window);
+        let mut trailing = good.clone();
+        trailing.push(0x42); // garbage after the Adler-32
+        with_stated(plain.len() as u32, &trailing);
+        with_stated(plain.len() as u32, &good[..good.len() - 3]); // truncated
+        with_stated(plain.len() as u32, &good[2..]); // raw DEFLATE, no zlib wrapper
+        with_stated(plain.len() as u32, b"not a zlib stream at all");
+        for body in &cases {
+            let mut frames = frame(3, b"TIT2", 0x80, body);
+            frames.extend_from_slice(&frame(3, b"TIT2", 0, b"\x03Real Title"));
+            assert_eq!(title_of(&tag(3, 0, &frames)), "Real Title", "{body:?}");
+        }
+        // v2.4: a non-syncsafe DLI on a compressed frame.
+        let mut body = vec![0, 0, 0, 0x87];
+        body.extend_from_slice(&good);
+        let mut frames = frame(4, b"TIT2", 0x09, &body);
+        frames.extend_from_slice(&frame(4, b"TIT2", 0, b"\x03Real Title"));
+        assert_eq!(title_of(&tag(4, 0, &frames)), "Real Title");
+    }
+
+    #[test]
+    fn proof223b_id3v22_unmapped_frames_translated() {
+        let frames_of = |head: &[u8]| -> Vec<([u8; 4], Vec<u8>)> {
+            let (version, tag) = id3_tag_frames(head).expect("tag frames");
+            assert_eq!(version, 3);
+            let mut out = Vec::new();
+            let mut at = 0usize;
+            while at + 10 <= tag.len() {
+                let id: [u8; 4] = tag[at..at + 4].try_into().unwrap();
+                if id[0] == 0 {
+                    break;
+                }
+                let size = id3_frame_size(3, &tag[at + 4..at + 8]).unwrap();
+                out.push((id, tag[at + 10..at + 10 + size].to_vec()));
+                at += 10 + size;
+            }
+            out
+        };
+        // Every v2.2 text frame with a defined v2.3
+        // equivalent translates, body preserved.
+        let text_map: &[(&[u8; 3], &[u8; 4])] = &[
+            (b"TT1", b"TIT1"),
+            (b"TT3", b"TIT3"),
+            (b"TOT", b"TOAL"),
+            (b"TP2", b"TPE2"),
+            (b"TP3", b"TPE3"),
+            (b"TP4", b"TPE4"),
+            (b"TPA", b"TPOS"),
+            (b"TBP", b"TBPM"),
+            (b"TCR", b"TCOP"),
+            (b"TDA", b"TDAT"),
+            (b"TDY", b"TDLY"),
+            (b"TEN", b"TENC"),
+            (b"TFT", b"TFLT"),
+            (b"TIM", b"TIME"),
+            (b"TKE", b"TKEY"),
+            (b"TLA", b"TLAN"),
+            (b"TMT", b"TMED"),
+            (b"TOA", b"TOPE"),
+            (b"TOF", b"TOFN"),
+            (b"TOL", b"TOLY"),
+            (b"TOR", b"TORY"),
+            (b"TPB", b"TPUB"),
+            (b"TRC", b"TSRC"),
+            (b"TRD", b"TRDA"),
+            (b"TSI", b"TSIZ"),
+            (b"TSS", b"TSSE"),
+            (b"TXT", b"TEXT"),
+            (b"TXX", b"TXXX"),
+        ];
+        let mut body = Vec::new();
+        for (id22, _) in text_map {
+            body.extend_from_slice(&frame22(id22, b"\x00value"));
+        }
+        let frames = frames_of(&tag(2, 0, &body));
+        assert_eq!(frames.len(), text_map.len());
+        for ((_, want), (got, got_body)) in text_map.iter().zip(&frames) {
+            assert_eq!(&got, want);
+            assert_eq!(got_body, b"\x00value");
+        }
+        // URL frames (no encoding byte, except WXX) and the
+        // same-layout non-text frames.
+        let other_map: &[(&[u8; 3], &[u8; 4], &[u8])] = &[
+            (b"WAF", b"WOAF", b"http://example.invalid/"),
+            (b"WAR", b"WOAR", b"http://example.invalid/"),
+            (b"WAS", b"WOAS", b"http://example.invalid/"),
+            (b"WCM", b"WCOM", b"http://example.invalid/"),
+            (b"WCP", b"WCOP", b"http://example.invalid/"),
+            (b"WPB", b"WPUB", b"http://example.invalid/"),
+            (b"WXX", b"WXXX", b"\x00desc\0http://example.invalid/"),
+            (b"COM", b"COMM", b"\x00eng\0a comment"),
+            (b"IPL", b"IPLS", b"\x00Producer\0Name"),
+            (b"GEO", b"GEOB", b"\x00application/octet-stream\0f\0d\0data"),
+            // No encoding byte in these layouts: a first
+            // byte past 1 is data, not an encoding claim.
+            (b"UFI", b"UFID", b"owner\0\x09\x08id"),
+            (b"MCI", b"MCDI", b"\x09\x08toc"),
+            (b"CNT", b"PCNT", b"\x09\x08\x07\x06"),
+            (b"POP", b"POPM", b"a@b.invalid\0\x80\x09"),
+            (b"BUF", b"RBUF", b"\x09\x08\x07\x01"),
+            (b"ETC", b"ETCO", b"\x02\x09\x08"),
+            (b"MLL", b"MLLT", b"\x09\x08\x07\x06"),
+            (b"STC", b"SYTC", b"\x02\x09\x08"),
+            (b"RVA", b"RVAD", b"\x03\x10\x09\x08"),
+            (b"EQU", b"EQUA", b"\x10\x09\x08"),
+            (b"REV", b"RVRB", b"\x09\x08\x07\x06\x05"),
+            (b"CRA", b"AENC", b"owner\0\x09\x08"),
+        ];
+        let mut body = Vec::new();
+        for (id22, _, frame_body) in other_map {
+            body.extend_from_slice(&frame22(id22, frame_body));
+        }
+        let frames = frames_of(&tag(2, 0, &body));
+        assert_eq!(frames.len(), other_map.len());
+        for ((_, want, want_body), (got, got_body)) in other_map.iter().zip(&frames) {
+            assert_eq!(&got, want);
+            assert_eq!(got_body, want_body);
+        }
+        // No defined equivalent (CRM encrypted meta, LNK
+        // whose linked-frame identifier changes width, the
+        // nonstandard TCP) and unknown frames are stepped
+        // over, never guessed; later frames survive.
+        let mut body = Vec::new();
+        for id22 in [b"CRM", b"LNK", b"TCP", b"XYZ"] {
+            body.extend_from_slice(&frame22(id22, b"\x00junk"));
+        }
+        body.extend_from_slice(&frame22(b"TT2", b"\x00Real Title"));
+        assert_eq!(title_of(&tag(2, 0, &body)), "Real Title");
+        // v2.2 text encodings are only 0/1, in the newly
+        // mapped frames too.
+        let body = frame22(b"TT1", b"\x03utf8 claim");
+        assert!(frames_of(&tag(2, 0, &body)).is_empty());
+        let body = frame22(b"COM", b"\x03eng\0comment");
+        assert!(frames_of(&tag(2, 0, &body)).is_empty());
+        // Whole-tag compression (v2.2 header flag 0x40) was
+        // never defined: even a valid zlib payload is
+        // refused rather than decoded on a guessed layout.
+        let head = tag(2, 0x40, &zlib(&frame22(b"TT2", b"\x00Forged")));
+        assert_eq!(title_of(&head), "Filename Title");
+    }
+
+    #[test]
+    fn proof223b_avif_cover_dimensions() {
+        // AVIF cover art: ftyp brand plus meta>iprp>ipco>ispe
+        // dimensions under the same caps as every format.
+        let small = avif(b"avif", &[b"avif", b"mif1"], &ispe(8, 8));
+        let art = cover_from("image/avif", &small).expect("small AVIF");
+        assert_eq!(art.mime, "image/avif");
+        assert_eq!(art.bytes, small);
+        assert!(cover_from("image/avif", &avif(b"avis", &[b"avis"], &ispe(8, 8))).is_some());
+        // A HEIF image brand carrying avif as a compatible
+        // brand is an AVIF; a video brand is not, whatever
+        // its compatible list claims.
+        assert!(cover_from(
+            "image/avif",
+            &avif(b"mif1", &[b"mif1", b"avif"], &ispe(8, 8))
+        )
+        .is_some());
+        assert!(cover_from(
+            "image/avif",
+            &avif(b"isom", &[b"isom", b"avif"], &ispe(8, 8))
+        )
+        .is_none());
+        // Dimension bombs and zero geometry are refused.
+        for (w, h) in [
+            (100_000, 100_000),
+            (8193, 8),
+            (8, 8193),
+            (8000, 8000),
+            (0, 8),
+            (8, 0),
+        ] {
+            let bomb = avif(b"avif", &[b"avif"], &ispe(w, h));
+            assert!(cover_from("image/avif", &bomb).is_none(), "{w}x{h}");
+        }
+        // No ispe on the meta>iprp>ipco path: unparseable
+        // dimensions are refused, and a planted small ispe
+        // in a free box neither counts nor hides the real
+        // (huge) one.
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], b"")).is_none());
+        let mut planted = bx(b"ftyp", b"avif\0\0\0\0avif");
+        planted.extend_from_slice(&bx(b"free", &ispe(8, 8)));
+        assert!(cover_from("image/avif", &planted).is_none());
+        let mut planted = bx(b"ftyp", b"avif\0\0\0\0avif");
+        planted.extend_from_slice(&bx(b"free", &ispe(8, 8)));
+        let iprp = bx(b"iprp", &bx(b"ipco", &ispe(100_000, 100_000)));
+        let mut meta_payload = vec![0, 0, 0, 0];
+        meta_payload.extend_from_slice(&iprp);
+        planted.extend_from_slice(&bx(b"meta", &meta_payload));
+        assert!(cover_from("image/avif", &planted).is_none());
+        // Multiple ispe properties (thumbnail + main): the
+        // largest geometry is what the cap must bound.
+        let mut children = ispe(8, 8);
+        children.extend_from_slice(&ispe(100_000, 100_000));
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], &children)).is_none());
+        let mut children = ispe(8, 8);
+        children.extend_from_slice(&ispe(16, 16));
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], &children)).is_some());
+        // Malformed ispe: too short to hold both dimensions,
+        // nonzero version, truncated by its parent.
+        let mut short = vec![0, 0, 0, 0];
+        short.extend_from_slice(&8u32.to_be_bytes());
+        assert!(cover_from(
+            "image/avif",
+            &avif(b"avif", &[b"avif"], &bx(b"ispe", &short))
+        )
+        .is_none());
+        let mut versioned = vec![1, 0, 0, 0];
+        versioned.extend_from_slice(&8u32.to_be_bytes());
+        versioned.extend_from_slice(&8u32.to_be_bytes());
+        assert!(cover_from(
+            "image/avif",
+            &avif(b"avif", &[b"avif"], &bx(b"ispe", &versioned))
+        )
+        .is_none());
+        let mut truncated = ispe(8, 8);
+        truncated.truncate(14);
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], &truncated)).is_none());
+        // A meta box without its full-box header shifts the
+        // children: not the layout, refused.
+        let mut no_full = bx(b"ftyp", b"avif\0\0\0\0avif");
+        no_full.extend_from_slice(&bx(b"meta", &bx(b"iprp", &bx(b"ipco", &ispe(8, 8)))));
+        assert!(cover_from("image/avif", &no_full).is_none());
+        // Largesize (64-bit) meta box is a defined layout.
+        let iprp = bx(b"iprp", &bx(b"ipco", &ispe(8, 8)));
+        let mut meta_payload = vec![0, 0, 0, 0];
+        meta_payload.extend_from_slice(&iprp);
+        let mut large = bx(b"ftyp", b"avif\0\0\0\0avif");
+        large.extend_from_slice(&1u32.to_be_bytes());
+        large.extend_from_slice(b"meta");
+        large.extend_from_slice(&((meta_payload.len() + 16) as u64).to_be_bytes());
+        large.extend_from_slice(&meta_payload);
+        assert!(cover_from("image/avif", &large).is_some());
+        // ftyp that is not the first box, or whose size does
+        // not hold whole brands, is not an AVIF claim.
+        let mut late = bx(b"free", b"junk");
+        late.extend_from_slice(&small);
+        assert!(cover_from("image/avif", &late).is_none());
+        let mut odd_brands = bx(b"ftyp", b"avif\0\0\0\0avi");
+        let iprp = bx(b"iprp", &bx(b"ipco", &ispe(8, 8)));
+        let mut meta_payload = vec![0, 0, 0, 0];
+        meta_payload.extend_from_slice(&iprp);
+        odd_brands.extend_from_slice(&bx(b"meta", &meta_payload));
+        assert!(cover_from("image/avif", &odd_brands).is_none());
+        // Through APIC: AVIF alone is the cover; a decodable
+        // JPEG is preferred over AVIF (the render crate has
+        // no AV1 decoder yet), whichever order they appear.
+        let head = tag(
+            3,
+            0,
+            &frame(3, b"APIC", 0, &apic_mime(b"image/avif", 3, &small)),
+        );
+        assert_eq!(
+            extract_cover_art(&head).expect("AVIF APIC").mime,
+            "image/avif"
+        );
+        let image = jpeg(8, 8);
+        let mut body = frame(3, b"APIC", 0, &apic_mime(b"image/avif", 3, &small));
+        body.extend_from_slice(&frame(3, b"APIC", 0, &apic_mime(b"image/jpeg", 0, &image)));
+        assert_eq!(
+            extract_cover_art(&tag(3, 0, &body))
+                .expect("JPEG preferred")
+                .bytes,
+            image
+        );
+        let mut body = frame(3, b"APIC", 0, &apic_mime(b"image/jpeg", 0, &image));
+        body.extend_from_slice(&frame(3, b"APIC", 0, &apic_mime(b"image/avif", 3, &small)));
+        assert_eq!(
+            extract_cover_art(&tag(3, 0, &body))
+                .expect("JPEG kept")
+                .bytes,
+            image
+        );
     }
 }
