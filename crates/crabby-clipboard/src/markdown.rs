@@ -1252,13 +1252,20 @@ pub fn markdown_outline(markdown: &str) -> Result<Outline, String> {
         } else {
             base
         };
+        // Uniqueness is against every slug already
+        // emitted, generated or literal: `Intro`, `Intro`,
+        // `Intro-1` must not yield `intro-1` twice.
         let count = slug_counts.entry(base.clone()).or_insert(0);
-        let slug = if *count == 0 {
+        let mut slug = if *count == 0 {
             base.clone()
         } else {
             format!("{base}-{count}")
         };
         *count += 1;
+        while outline.headings.iter().any(|h| h.slug == slug) {
+            slug = format!("{base}-{}", *count);
+            *count += 1;
+        }
         if *prev_level > 0 && level > prev_level.saturating_add(1) {
             outline.has_level_skip = true;
         }

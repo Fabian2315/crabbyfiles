@@ -159,6 +159,20 @@ pub fn parse_cf_html(payload: &str) -> Result<CfHtml, String> {
     }
     let (fields, header_bytes) = parse_offset_header(payload);
     let mut diagnostics: Vec<String> = Vec::new();
+    // Duplicate headers are ambiguous (first-wins here,
+    // last-wins elsewhere): never well-formed.
+    for key in [
+        "Version",
+        "StartHTML",
+        "EndHTML",
+        "StartFragment",
+        "EndFragment",
+        "SourceURL",
+    ] {
+        if fields.iter().filter(|(k, _)| k == key).count() > 1 {
+            diagnostics.push(format!("duplicate {key} header"));
+        }
+    }
     let version = fields
         .iter()
         .find(|(k, _)| k == "Version")
@@ -233,7 +247,14 @@ pub fn parse_cf_html(payload: &str) -> Result<CfHtml, String> {
     // many producers embed.
     let mut fragment_text: Option<String> = None;
     if let (Some(s), Some(e)) = (start_fragment, end_fragment) {
-        if s <= e && e <= bytes.len() && payload.is_char_boundary(s) && payload.is_char_boundary(e)
+        // Offsets into the header would return header text
+        // (offsets, SourceURL line) as the fragment: the
+        // diagnostic above is not enough, withhold it.
+        if s >= header_bytes
+            && s <= e
+            && e <= bytes.len()
+            && payload.is_char_boundary(s)
+            && payload.is_char_boundary(e)
         {
             fragment_text = Some(payload[s..e].to_string());
         } else if s <= e && e <= bytes.len() {
@@ -333,6 +354,13 @@ pub fn build_cf_html(fragment: &str, source_url: Option<&str>) -> Result<String,
          StartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n{source_line}"
     );
     debug_assert_eq!(header.len(), header_template.len());
+    // The built payload must stay inside the parse cap:
+    // header, markers and suffix count against it too.
+    if end_html > MAX_INTERCHANGE_BYTES {
+        return Err(format!(
+            "built CF_HTML payload would be {end_html} bytes; the limit is {MAX_INTERCHANGE_BYTES}"
+        ));
+    }
     Ok(format!("{header}{html_prefix}{fragment}{html_suffix}"))
 }
 
@@ -559,9 +587,24 @@ pub fn build_uri_list(items: &[&str]) -> Result<String, String> {
     for item in items {
         // Length first: no sensitivity scan/oracle for
         // an item too large to package, and the total
-        // output stays inside the interchange cap.
+        // output stays inside the interchange cap. The
+        // charge is the packaged size: percent-encoding
+        // triples escaped bytes and each line carries a
+        // `file://` prefix and CRLF, so charging the raw
+        // item length built payloads the parser refuses.
+        let packaged = if item.contains("://") || item.starts_with("mailto:") {
+            item.len()
+        } else {
+            let escaped = item
+                .bytes()
+                .filter(|b| {
+                    !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/'))
+                })
+                .count();
+            "file://".len() + item.len() + escaped * 2
+        } + "\r\n".len();
         if item.len() > MAX_INTERCHANGE_BYTES
-            || out.len().saturating_add(item.len()) > MAX_INTERCHANGE_BYTES
+            || out.len().saturating_add(packaged) > MAX_INTERCHANGE_BYTES
         {
             return Err(format!(
                 "uri-list exceeds the {MAX_INTERCHANGE_BYTES}-byte limit"
@@ -714,6 +757,46 @@ impl ItemSink {
     }
 }
 
+/// Bounded problem list: a hostile container with
+/// millions of bad chunks must not allocate a problem
+/// string per chunk. The first problems are kept and the
+/// rest counted into one summary line.
+struct ProblemSink {
+    list: Vec<String>,
+    total: usize,
+}
+
+impl ProblemSink {
+    const MAX_LISTED: usize = 128;
+    fn new() -> Self {
+        Self {
+            list: Vec::new(),
+            total: 0,
+        }
+    }
+    fn push(&mut self, problem: String) {
+        self.total += 1;
+        if self.list.len() < Self::MAX_LISTED {
+            self.list.push(problem);
+        }
+    }
+    fn finish(mut self) -> Vec<String> {
+        if self.total > self.list.len() {
+            let more = self.total - self.list.len();
+            self.list.push(format!("... and {more} more problem(s)"));
+        }
+        self.list
+    }
+}
+
+/// Flags are a small closed set; pushing per chunk/frame
+/// grew the vec with the input. Dedupe on push.
+fn push_flag(flags: &mut Vec<&'static str>, flag: &'static str) {
+    if !flags.contains(&flag) {
+        flags.push(flag);
+    }
+}
+
 fn be_u32_at(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
@@ -728,7 +811,7 @@ fn inspect_png(
     bytes: &[u8],
     sink: &mut ItemSink,
     flags: &mut Vec<&'static str>,
-    problems: &mut Vec<String>,
+    problems: &mut ProblemSink,
 ) {
     let mut offset = 8usize; // signature
     let mut saw_iend = false;
@@ -738,7 +821,19 @@ fn inspect_png(
         };
         let length = length as usize;
         let name_bytes = &bytes[offset + 4..offset + 8];
-        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        // Chunk names are raw bytes: keep only the ASCII
+        // letters the format allows so control/escape
+        // bytes never ride into items or problem strings.
+        let name: String = name_bytes
+            .iter()
+            .map(|b| {
+                if b.is_ascii_alphabetic() {
+                    *b as char
+                } else {
+                    '?'
+                }
+            })
+            .collect();
         let data_start = offset + 8;
         let data_end = data_start.saturating_add(length);
         if data_end + 4 > bytes.len() {
@@ -758,9 +853,9 @@ fn inspect_png(
             problems.push(format!("PNG chunk {name} at {offset} has a bad CRC"));
         }
         match name.as_str() {
-            "tEXt" | "zTXt" | "iTXt" => flags.push("has-text-chunk"),
-            "tRNS" => flags.push("alpha"),
-            "acTL" => flags.push("animated"),
+            "tEXt" | "zTXt" | "iTXt" => push_flag(flags, "has-text-chunk"),
+            "tRNS" => push_flag(flags, "alpha"),
+            "acTL" => push_flag(flags, "animated"),
             "IEND" => saw_iend = true,
             _ => {}
         }
@@ -779,7 +874,7 @@ fn inspect_png(
         problems.push("PNG has no IEND chunk".into());
     }
     if offset < bytes.len() && saw_iend {
-        flags.push("trailing-data");
+        push_flag(flags, "trailing-data");
     }
 }
 
@@ -807,7 +902,7 @@ fn inspect_jpeg(
     bytes: &[u8],
     sink: &mut ItemSink,
     flags: &mut Vec<&'static str>,
-    problems: &mut Vec<String>,
+    problems: &mut ProblemSink,
 ) {
     let mut offset = 0usize;
     let mut saw_eoi = false;
@@ -855,7 +950,7 @@ fn inspect_jpeg(
                     size,
                     crc_ok: None,
                 });
-                flags.push("scan-data");
+                push_flag(flags, "scan-data");
                 if bytes.windows(2).any(|w| w == [0xff, 0xd9]) {
                     saw_eoi = true;
                 }
@@ -879,7 +974,7 @@ fn inspect_jpeg(
                     return;
                 }
                 if marker == 0xc2 {
-                    flags.push("progressive");
+                    push_flag(flags, "progressive");
                 }
                 if marker == 0xe1
                     && bytes
@@ -887,7 +982,7 @@ fn inspect_jpeg(
                         .map(|s| s == b"Exif\0\0")
                         .unwrap_or(false)
                 {
-                    flags.push("exif");
+                    push_flag(flags, "exif");
                 }
                 sink.push(ContainerItem {
                     name,
@@ -908,7 +1003,7 @@ fn inspect_gif(
     bytes: &[u8],
     sink: &mut ItemSink,
     flags: &mut Vec<&'static str>,
-    problems: &mut Vec<String>,
+    problems: &mut ProblemSink,
 ) {
     // Header (6) + logical screen descriptor (7).
     if bytes.len() < 13 {
@@ -972,7 +1067,7 @@ fn inspect_gif(
                     0
                 };
                 if ipacked & 0x40 != 0 {
-                    flags.push("interlaced");
+                    push_flag(flags, "interlaced");
                 }
                 let data_start = offset + 10 + lct_size + 1;
                 match skip_sub_blocks(data_start) {
@@ -1016,10 +1111,10 @@ fn inspect_gif(
                                 .map(|s| s == b"NETSCAPE2.0")
                                 .unwrap_or(false)
                         {
-                            flags.push("looping");
+                            push_flag(flags, "looping");
                         }
                         if label == 0xfe {
-                            flags.push("has-comment");
+                            push_flag(flags, "has-comment");
                         }
                         sink.push(ContainerItem {
                             name: name.into(),
@@ -1042,7 +1137,7 @@ fn inspect_gif(
         }
     }
     if frames > 1 {
-        flags.push("animated");
+        push_flag(flags, "animated");
     }
     if !saw_trailer {
         problems.push("GIF has no trailer".into());
@@ -1053,7 +1148,7 @@ fn inspect_webp(
     bytes: &[u8],
     sink: &mut ItemSink,
     flags: &mut Vec<&'static str>,
-    problems: &mut Vec<String>,
+    problems: &mut ProblemSink,
 ) {
     // RIFF header (12) then chunks: FourCC + LE size,
     // payload padded to even.
@@ -1076,28 +1171,28 @@ fn inspect_webp(
             return;
         }
         match name.as_str() {
-            "VP8 " => flags.push("lossy"),
-            "VP8L" => flags.push("lossless"),
+            "VP8 " => push_flag(flags, "lossy"),
+            "VP8L" => push_flag(flags, "lossless"),
             "VP8X" => {
                 if let Some(&feature) = bytes.get(data_start) {
                     if feature & 0x10 != 0 {
-                        flags.push("alpha");
+                        push_flag(flags, "alpha");
                     }
                     if feature & 0x02 != 0 {
-                        flags.push("animated");
+                        push_flag(flags, "animated");
                     }
                     if feature & 0x08 != 0 {
-                        flags.push("exif");
+                        push_flag(flags, "exif");
                     }
                     if feature & 0x04 != 0 {
-                        flags.push("xmp");
+                        push_flag(flags, "xmp");
                     }
                 }
             }
-            "ANIM" => flags.push("animated"),
-            "ALPH" => flags.push("alpha"),
-            "EXIF" => flags.push("exif"),
-            "XMP " => flags.push("xmp"),
+            "ANIM" => push_flag(flags, "animated"),
+            "ALPH" => push_flag(flags, "alpha"),
+            "EXIF" => push_flag(flags, "exif"),
+            "XMP " => push_flag(flags, "xmp"),
             _ => {}
         }
         sink.push(ContainerItem {
@@ -1117,7 +1212,7 @@ fn inspect_bmp(
     bytes: &[u8],
     sink: &mut ItemSink,
     flags: &mut Vec<&'static str>,
-    problems: &mut Vec<String>,
+    problems: &mut ProblemSink,
 ) {
     // BITMAPFILEHEADER (14) + DIB header.
     if bytes.len() < 18 {
@@ -1141,12 +1236,12 @@ fn inspect_bmp(
     if dib_size >= 40 {
         if let Some(height) = le_u32_at(bytes, 22).map(|v| v as i32) {
             if height < 0 {
-                flags.push("top-down");
+                push_flag(flags, "top-down");
             }
         }
         if let Some(compression) = le_u32_at(bytes, 30) {
             if compression != 0 {
-                flags.push("compressed");
+                push_flag(flags, "compressed");
             }
         }
         if let Some(planes) = le_u16_at(bytes, 26) {
@@ -1176,14 +1271,14 @@ pub fn inspect_image_container(bytes: &[u8]) -> Option<ImageContainer> {
     let info = sniff_image(bytes)?;
     let mut sink = ItemSink::new();
     let mut flags: Vec<&'static str> = Vec::new();
-    let mut problems: Vec<String> = Vec::new();
+    let mut problems = ProblemSink::new();
     match info.format {
         ImageFormat::Png => inspect_png(bytes, &mut sink, &mut flags, &mut problems),
         ImageFormat::Jpeg => inspect_jpeg(bytes, &mut sink, &mut flags, &mut problems),
         ImageFormat::Gif => inspect_gif(bytes, &mut sink, &mut flags, &mut problems),
         ImageFormat::WebP => inspect_webp(bytes, &mut sink, &mut flags, &mut problems),
         ImageFormat::Bmp => inspect_bmp(bytes, &mut sink, &mut flags, &mut problems),
-        ImageFormat::Ico => flags.push("icon-directory"),
+        ImageFormat::Ico => push_flag(&mut flags, "icon-directory"),
     }
     flags.sort_unstable();
     flags.dedup();
@@ -1192,7 +1287,7 @@ pub fn inspect_image_container(bytes: &[u8]) -> Option<ImageContainer> {
         items: sink.items,
         items_truncated: sink.truncated,
         flags,
-        problems,
+        problems: problems.finish(),
     })
 }
 

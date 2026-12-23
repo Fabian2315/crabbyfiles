@@ -2519,6 +2519,13 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         "masterauth",
         "ospf",
         "standby",
+        // Round-13 CLI credential shapes.
+        "schtasks",
+        "dsadd",
+        "dsmod",
+        "mkpasswd",
+        "pdftk",
+        "twine",
     ];
     let gated = match ctx {
         Some(ctx) => ctx.contains_any(GATE),
@@ -3749,6 +3756,19 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 }
             }
             "cargo" => {
+                // `cargo login <token>`: the positional is
+                // the registry token; bare `cargo login`
+                // prompts and stays visible.
+                if word(i + 1) == "login" {
+                    for candidate in &tokens[i + 2..(i + 8).min(tokens.len())] {
+                        if candidate.len() >= 32
+                            && candidate.bytes().all(|b| b.is_ascii_alphanumeric())
+                            && real_value(candidate)
+                        {
+                            return true;
+                        }
+                    }
+                }
                 // `cargo publish --token <token>`; a bare
                 // `cargo publish` reads the stored credential.
                 if tokens[i + 1..(i + 6).min(tokens.len())]
@@ -4216,6 +4236,78 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 if let (Some(_ssid), Some(value)) = (tokens.get(i + 1), tokens.get(i + 2)) {
                     if !value.starts_with('-') && value.len() >= 4 && real_value(value) {
                         return true;
+                    }
+                }
+            }
+            "schtasks" => {
+                // `schtasks /create /ru bob /rp <pw> …`:
+                // /rp is the run-as password. Query/create
+                // forms without /rp stay visible.
+                for j in i + 1..(i + 20).min(tokens.len()) {
+                    if lower[j] == "/rp" {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    } else if let Some(v) = lower[j].strip_prefix("/rp:") {
+                        if real_value(&tokens[j][tokens[j].len() - v.len()..]) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "dsadd" | "dsmod" => {
+                // `dsadd user <dn> -pwd <pw>` sets the
+                // account password inline.
+                for j in i + 1..(i + 20).min(tokens.len()) {
+                    if lower[j] == "-pwd" {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "mkpasswd" => {
+                // `mkpasswd [-m method] [-S salt] <password>`
+                // hashes the positional password; the
+                // prompting form has no positional.
+                let mut j = i + 1;
+                while j < (i + 12).min(tokens.len()) {
+                    if matches!(
+                        lower[j].as_str(),
+                        "-m" | "--method" | "-s" | "--salt" | "-r" | "--rounds" | "-p"
+                    ) {
+                        j += 2;
+                        continue;
+                    }
+                    if !tokens[j].starts_with('-') && tokens[j].len() >= 4 && real_value(tokens[j])
+                    {
+                        return true;
+                    }
+                    j += 1;
+                }
+            }
+            "pdftk" => {
+                // `pdftk in.pdf output out.pdf user_pw <pw>
+                // owner_pw <pw>` sets PDF passwords inline.
+                for j in i + 1..(i + 20).min(tokens.len()) {
+                    if matches!(lower[j].as_str(), "user_pw" | "owner_pw" | "input_pw") {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "twine" => {
+                // `twine upload -u bob -p <pw> dist/*`.
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if matches!(lower[j].as_str(), "-p" | "--password") {
+                        if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
+                            return true;
+                        }
+                    } else if let Some(v) = lower[j].strip_prefix("--password=") {
+                        if real_value(&tokens[j][tokens[j].len() - v.len()..]) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -5400,6 +5492,19 @@ fn caesar_or_atbash_looks_sensitive(t: &str) -> bool {
 /// and secret-named query parameters are caught by their
 /// own rules before this exemption is consulted.
 fn plain_url_slug(t: &str) -> bool {
+    // A Markdown link wrapping a plain URL (`[docs](HTTPS://…)`)
+    // is the same plain link; the uppercase scheme alone
+    // made it a long mixed token. The label must be short
+    // and carry no secret marker, and the destination
+    // must pass the same slug rules.
+    if let Some(inner) = t.strip_prefix('[').and_then(|t| t.strip_suffix(')')) {
+        if let Some((label, url)) = inner.split_once("](") {
+            return label.len() <= 64
+                && !label.contains(['[', ']'])
+                && !has_secret_marker(label)
+                && plain_url_slug(url);
+        }
+    }
     let rest = match t.split_once("://") {
         Some((scheme, rest))
             // Schemes are case-insensitive (`FILE://…`
@@ -5600,6 +5705,39 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
             && groups
                 .iter()
                 .all(|g| g.len() == 4 && g.bytes().all(|b| b.is_ascii_lowercase()))
+        {
+            return true;
+        }
+    }
+    // Bare BIP39-style mnemonic as the whole text: exactly
+    // 12/15/18/21/24 plain lowercase words of 3-8 letters
+    // and no prose function words (the wordlist contains
+    // none of the stopwords below, so a sentence of the
+    // same length stays visible). Labelled and numbered
+    // forms are handled in has_secret_phrase_or_cli.
+    {
+        let words: Vec<&str> = t.split_whitespace().collect();
+        const STOPWORDS: &[&str] = &[
+            "the", "and", "that", "with", "this", "from", "they", "have", "been", "were", "will",
+            "would", "there", "their", "what", "when", "your", "said", "each", "which", "then",
+            "them", "these", "some", "than", "into", "under", "after", "before", "between",
+            "through", "during", "because", "should", "could", "being", "where", "while", "those",
+            "until", "against",
+        ];
+        // NATO phonetic transcriptions have the same shape
+        // but none of their words are in the BIP39 list.
+        const NATO: &[&str] = &[
+            "alfa", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+            "juliett", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo",
+            "sierra", "tango", "uniform", "victor", "whiskey", "xray", "yankee", "zulu",
+        ];
+        if matches!(words.len(), 12 | 15 | 18 | 21 | 24)
+            && words.iter().filter(|w| NATO.contains(w)).count() < 2
+            && words.iter().all(|w| {
+                (3..=8).contains(&w.len())
+                    && w.bytes().all(|b| b.is_ascii_lowercase())
+                    && !STOPWORDS.contains(w)
+            })
         {
             return true;
         }

@@ -159,7 +159,17 @@ pub fn export_history(history: &History, format: ExportFormat) -> ExportOutcome 
     let mut exported = 0usize;
     let mut withheld_sensitive = 0usize;
     let mut truncated = 0usize;
-    let mut charged = 0usize;
+    // Framing is output too: JSON field names/numbers,
+    // CSV columns and text separators were uncharged, so
+    // a full-budget export exceeded the import cap while
+    // reporting truncated=0 and could not round-trip.
+    // Charge a worst-case per-entry framing plus the
+    // format header up front.
+    let (mut charged, framing) = match format {
+        ExportFormat::Json => (128usize, 192usize),
+        ExportFormat::Csv => (64usize, 96usize),
+        ExportFormat::Text => (0usize, 8usize),
+    };
     let mut visible = Vec::new();
     // Examined cap: flagged-sensitive entries skip the
     // byte charge, so a forged history of them must
@@ -189,7 +199,11 @@ pub fn export_history(history: &History, format: ExportFormat) -> ExportOutcome 
             .filter(|b| *b < 0x20 || matches!(b, b'"' | b'\\'))
             .count()
             .saturating_mul(5);
-        let cost = entry.text.len().saturating_add(escape_extra);
+        let cost = entry
+            .text
+            .len()
+            .saturating_add(escape_extra)
+            .saturating_add(framing);
         if charged.saturating_add(cost) > MAX_EXPORT_BYTES {
             truncated = history.entries.len() - index;
             break;
@@ -557,7 +571,13 @@ fn parse_csv_rows(text: &str) -> Result<(Vec<Vec<String>>, usize), String> {
     }
     macro_rules! push_row {
         () => {
-            if rows.len() <= MAX_IMPORT_ENTRIES {
+            if row.is_empty() {
+                // No field could be stored: the global
+                // field budget was already spent when this
+                // row began. It is truncated by the budget,
+                // not an invalid (empty) candidate.
+                extra_rows += 1;
+            } else if rows.len() <= MAX_IMPORT_ENTRIES {
                 rows.push(std::mem::take(&mut row));
             } else {
                 extra_rows += 1;

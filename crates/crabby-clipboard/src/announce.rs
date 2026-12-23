@@ -616,6 +616,7 @@ pub fn plan_announcements(events: &[TimedEvent], config: AnnounceConfig) -> Anno
         .filter(|g| g.last.event.priority() == Priority::Polite)
         .count();
     let mut dropped_polite = 0usize;
+    let mut dropped_sensitive = false;
     let mut summary_at: Option<i64> = None;
     // `max_polite: 0` means no polite announcement passes
     // verbatim — all collapse into the summary. It must
@@ -629,6 +630,7 @@ pub fn plan_announcements(events: &[TimedEvent], config: AnnounceConfig) -> Anno
                 seen_polite += 1;
                 if seen_polite <= excess {
                     dropped_polite += group.count;
+                    dropped_sensitive |= group.sensitive;
                     summary_at = Some(group.last.at_ms);
                     continue;
                 }
@@ -653,7 +655,7 @@ pub fn plan_announcements(events: &[TimedEvent], config: AnnounceConfig) -> Anno
                 }
             ),
             covers: dropped_polite,
-            involves_sensitive: false,
+            involves_sensitive: dropped_sensitive,
         });
     }
     let mut next_polite_at: Option<i64> = None;
