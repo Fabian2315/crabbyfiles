@@ -864,7 +864,9 @@ impl ArchiveProbe {
             });
         }
         if let Some(c) = self.container {
-            parts.push(c.to_string());
+            // Public field: never embed it raw in a
+            // one-line summary.
+            parts.push(crate::sanitize_metadata_line(c));
         }
         if let Some(t) = &self.tar {
             parts.push(t.variant.label().to_string());
@@ -907,6 +909,34 @@ impl ArchiveProbe {
                 }
             }
         }
+        // Warnings are findings, not decoration: a summary
+        // that drops them (smuggled entries, list-only
+        // cabinet entries, unverified signatures) reads
+        // clean beside them. Bounded and sanitized; the
+        // tail is counted, never silently dropped.
+        if !self.warnings.is_empty() {
+            let shown: Vec<String> = self
+                .warnings
+                .iter()
+                .take(2)
+                .map(|w| {
+                    let clean = crate::sanitize_metadata_line(w);
+                    if clean.chars().count() > 128 {
+                        clean.chars().take(128).collect::<String>() + "…"
+                    } else {
+                        clean
+                    }
+                })
+                .collect();
+            let mut text = format!("warning(s): {}", shown.join("; "));
+            if self.warnings.len() > shown.len() {
+                text.push_str(&format!(
+                    "; +{} more warning(s)",
+                    self.warnings.len() - shown.len()
+                ));
+            }
+            parts.push(text);
+        }
         parts.join(", ")
     }
 }
@@ -929,7 +959,14 @@ pub(crate) fn parseable_local_entry(data: &[u8], at: usize, limit: usize) -> Opt
     let el = u16le(data, at + 28)? as usize;
     if version > 63
         || flags & !(0x003f | 0x0040 | 0x0800 | 0x2000) != 0
-        || !matches!(method, 0 | 8 | 9 | 12 | 14 | 93 | 95 | 99)
+        // Every assigned APPNOTE method: a smuggled entry
+        // using a legacy method (Implode, Reduced, ...) is
+        // still a complete entry streaming readers extract.
+        || !matches!(
+            method,
+            0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 14 | 18 | 19 | 93 | 94 | 95
+                | 96 | 97 | 98 | 99
+        )
         || nl == 0
         || nl > 4096
     {
@@ -1436,7 +1473,14 @@ mod tests {
         assert_eq!(z.entries_total, 70_000);
         let probe = probe_archive("big.zip", &data);
         assert!(probe.warnings.iter().any(|w| w.contains("ZIP64")));
-        assert_eq!(probe.notable_summary(), "ZIP64, encryption unknown");
+        // Summary names the warnings too (proof13), not
+        // only the selected probe fields.
+        let summary = probe.notable_summary();
+        assert!(
+            summary.starts_with("ZIP64, encryption unknown, warning(s): ")
+                && summary.contains("ZIP64 directory"),
+            "notable summary: {summary:?}"
+        );
     }
 
     #[test]
