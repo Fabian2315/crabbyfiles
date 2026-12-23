@@ -11407,6 +11407,20 @@ fn evaluate_split_run<'a>(
     targets: &mut [SplitTarget],
     families: &mut [SplitTarget],
     dead_runs: &mut std::collections::HashSet<(usize, std::rc::Rc<str>)>,
+    // Prefilter-dead verdicts by exact remaining
+    // counts, packed four bits per character
+    // (proof223 perf: most branch-and-bound leaves
+    // repeat a remaining-count vector whose
+    // candidates all failed the count prefilters,
+    // and rescanning the candidate slice at every
+    // leaf cost more than the search it gated).
+    // Only a verdict no candidate passed the
+    // prefilters for is stored: it depends on the
+    // counts alone, never on the run's segments or
+    // the budget, so a hit charges nothing and
+    // settles exactly as the scan would. A count
+    // past fifteen is not packed and not cached.
+    dead_counts: &mut Vec<Option<[u64; 3]>>,
     budget: &mut u32,
 ) -> bool {
     // A run spelling a target/family base exactly or
@@ -11417,13 +11431,40 @@ fn evaluate_split_run<'a>(
     // the letter-count slice (proof206 perf: an
     // all-candidate mask scan before it multiplied
     // the eleven-skip remaining runs).
-    let present_mask = (0..36).fold(0u64, |mask, i| {
-        if run_counts[i] > 0 {
-            mask | (1u64 << i)
-        } else {
-            mask
+    let mut present_mask = 0u64;
+    let mut packed_counts = [0u64; 3];
+    let mut packable = true;
+    for (i, count) in run_counts.iter().enumerate() {
+        if *count > 0 {
+            present_mask |= 1u64 << i;
         }
-    });
+        if *count > 15 {
+            packable = false;
+        } else {
+            packed_counts[i / 16] |= u64::from(*count) << ((i % 16) * 4);
+        }
+    }
+    let dead_slot = if packable && !dead_counts.is_empty() {
+        let hash = packed_counts[0].wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ packed_counts[1].wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ packed_counts[2].wrapping_mul(0x94d0_49bb_1331_11eb);
+        let slot = ((hash ^ (hash >> 33)) as usize) & (dead_counts.len() - 1);
+        if dead_counts[slot] == Some(packed_counts) {
+            return false;
+        }
+        slot
+    } else if packable {
+        let hash = packed_counts[0].wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ packed_counts[1].wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ packed_counts[2].wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((hash ^ (hash >> 33)) as usize) & ((1 << 14) - 1)
+    } else {
+        0
+    };
+    // Whether any candidate passed the count
+    // prefilters: then the verdict depends on the
+    // run or the budget and is never cached above.
+    let mut prefilter_only = true;
     // Letter/digit count differences from a target:
     // one edit plus a suffix letter adds at most two
     // letters and removes at most one; digits only
@@ -11488,6 +11529,7 @@ fn evaluate_split_run<'a>(
         {
             continue;
         }
+        prefilter_only = false;
         let key = (
             index,
             run_key
@@ -11550,6 +11592,7 @@ fn evaluate_split_run<'a>(
         {
             continue;
         }
+        prefilter_only = false;
         let key = (
             family_offset + index,
             run_key
@@ -11582,6 +11625,12 @@ fn evaluate_split_run<'a>(
             return true;
         }
         dead_runs.insert(key);
+    }
+    if prefilter_only && packable {
+        if dead_counts.is_empty() {
+            dead_counts.resize_with(1 << 14, || None);
+        }
+        dead_counts[dead_slot] = Some(packed_counts);
     }
     false
 }
@@ -12013,6 +12062,34 @@ fn permuted_segment_predefined_name(
         // in a hostile name is not searched again.
         let mut dead_runs: std::collections::HashSet<(usize, std::rc::Rc<str>)> =
             std::collections::HashSet::new();
+        // Prefilter-dead remaining counts for
+        // `evaluate_split_run` (proof223 perf, see
+        // there), direct-mapped and exact-keyed.
+        let mut dead_counts: Vec<Option<[u64; 3]>> = Vec::new();
+        // Lost-character candidate-mask verdicts by
+        // exact (possible mask, low, high), as the
+        // bitmask of remaining letter counts in that
+        // range some candidate mask still covers
+        // (proof223 perf: a branch that skipped the
+        // last spelling of a character rescanned
+        // every candidate mask of every reachable
+        // remaining count, at millions of branches
+        // spelling the same few masks).
+        let mut lost_cache: Vec<Option<(u64, u32, u32, u64)>> = Vec::new();
+        // Per-letter counts among the skippable
+        // segments, as a histogram by count value,
+        // maintained as the window grows (proof223
+        // perf: the skip gate assumed every skip
+        // could shed the whole name's largest
+        // per-segment count of a letter, so windows
+        // whose skippable segments spell it once
+        // each entered branch and bound although no
+        // skip count could shed its excess; the
+        // actual top-k counts among skippable
+        // segments settle the smallest skip count
+        // that could, exactly).
+        let mut skippable_hist: [[u32; 16]; 36];
+        let mut skippable_hist_overflow: bool;
         let mut budget: u32 = 2_000_000;
         // Skip-enumeration verdicts by window segment
         // multiset and edge segments (proof214 perf:
@@ -12394,8 +12471,37 @@ fn permuted_segment_predefined_name(
             let mut top_segment_sum = top_segment_letters[0];
             let mut bottom_segment_letters = [u32::MAX; 28];
             bottom_segment_letters[0] = segment_facts[letter_positions[li]].letters;
+            // The skippable histogram for this run of
+            // windows (proof223 perf, see
+            // `skippable_hist` above): it holds the
+            // interior skippable positions
+            // `skip_start..lj`, each segment entering
+            // as the window grows past it; the last
+            // letter segment, skippable only behind a
+            // trailing digit run, is folded in at the
+            // gate itself.
+            skippable_hist = [[0u32; 16]; 36];
+            skippable_hist_overflow = false;
+            let hist_skip_start = if start_seg < letter_positions[li] {
+                li
+            } else {
+                li + 1
+            };
             for lj in li..letter_positions.len() {
                 if lj > li {
+                    if lj - 1 >= hist_skip_start {
+                        for (count_index, count) in
+                            &distinct_count_pairs[segment_ids[letter_positions[lj - 1]] as usize]
+                        {
+                            if *count_index >= 10 {
+                                if *count >= 16 {
+                                    skippable_hist_overflow = true;
+                                } else {
+                                    skippable_hist[*count_index][*count as usize] += 1;
+                                }
+                            }
+                        }
+                    }
                     for index in letter_positions[lj - 1] + 1..=letter_positions[lj] {
                         body_hash = (body_hash ^ u64::from(segment_ids[index] + 1))
                             .wrapping_mul(0x0000_0100_0000_01b3);
@@ -12666,6 +12772,13 @@ fn permuted_segment_predefined_name(
                 // the full gate list is settled below
                 // only for a window that actually
                 // enumerates, by the same formula).
+                // The smallest skip count that could
+                // shed every letter's excess, tightened
+                // below from the whole-name per-segment
+                // maxima to the actual top-k counts
+                // among skippable segments (proof223
+                // perf, see `skippable_hist` above).
+                let mut gate_min_skip = min_skip_excess;
                 let window_key_possible =
                     if sequence_dead || possible_remaining == 0 || min_skip_excess > 28 {
                         false
@@ -12674,6 +12787,7 @@ fn permuted_segment_predefined_name(
                             .min(skip_end.saturating_sub(skip_start))
                             .min(window_segments.saturating_sub(2));
                         let (mut top_prefix, mut bottom_prefix) = (0u32, 0u32);
+                        let mut range_ok = [false; 29];
                         let mut any = false;
                         for skips in 1..=max_skips {
                             top_prefix += top_segment_letters[skips - 1];
@@ -12684,15 +12798,72 @@ fn permuted_segment_predefined_name(
                             let remaining_low = run_letters.saturating_sub(top_prefix).max(3);
                             let remaining_high =
                                 run_letters.saturating_sub(bottom_prefix).min(letter_cap);
-                            if remaining_low <= remaining_high
+                            range_ok[skips] = remaining_low <= remaining_high
                                 && possible_remaining
                                     & (((1u64 << (remaining_high + 1)) - 1)
                                         ^ ((1u64 << remaining_low) - 1))
-                                    != 0
-                            {
-                                any = true;
-                                break;
+                                    != 0;
+                            any |= range_ok[skips];
+                        }
+                        if any && !skippable_hist_overflow {
+                            // Each excess letter's own
+                            // smallest skip count: the
+                            // fewest skippable segments
+                            // whose counts of it reach
+                            // the excess, largest first.
+                            // A letter no skip count can
+                            // shed settles the window
+                            // whole. The last letter
+                            // segment counts only when
+                            // a trailing digit run makes
+                            // it skippable, exactly as
+                            // the enumeration allows.
+                            let edge_pairs: &[(usize, u32)] = if skip_end == lj + 1 {
+                                &distinct_count_pairs[segment_ids[letter_positions[lj]] as usize]
+                            } else {
+                                &[]
+                            };
+                            let mut exact_min = min_skip_excess;
+                            let mut present = window_mask & !0x3ff;
+                            while present != 0 && exact_min <= 28 {
+                                let index = present.trailing_zeros() as usize;
+                                present &= present - 1;
+                                if run_counts[index] <= bound_max[index] {
+                                    continue;
+                                }
+                                let mut excess = run_counts[index] - bound_max[index];
+                                let edge_count = edge_pairs
+                                    .iter()
+                                    .find(|(count_index, _)| *count_index == index)
+                                    .map_or(0, |(_, count)| *count);
+                                if edge_count >= 16 {
+                                    // Not histogrammed:
+                                    // fall back to the
+                                    // whole-name bound.
+                                    exact_min = min_skip_excess;
+                                    break;
+                                }
+                                let mut needed = 0u32;
+                                for value in (1..16u32).rev() {
+                                    if excess == 0 {
+                                        break;
+                                    }
+                                    let available = skippable_hist[index][value as usize]
+                                        + u32::from(edge_count == value);
+                                    let taken = available.min(excess.div_ceil(value));
+                                    needed += taken;
+                                    excess = excess.saturating_sub(taken * value);
+                                }
+                                if excess > 0 {
+                                    exact_min = u32::MAX;
+                                    break;
+                                }
+                                exact_min = exact_min.max(needed);
                             }
+                            gate_min_skip = exact_min;
+                            if exact_min > min_skip_excess {}
+                            any = exact_min <= 28
+                                && (exact_min as usize..=max_skips).any(|skips| range_ok[skips]);
                         }
                         any
                     };
@@ -12740,6 +12911,7 @@ fn permuted_segment_predefined_name(
                             &mut targets,
                             &mut families,
                             &mut dead_runs,
+                            &mut dead_counts,
                             &mut budget,
                         ) {
                             return true;
@@ -12915,7 +13087,7 @@ fn permuted_segment_predefined_name(
                         for skips in 1..29usize {
                             top_prefix += top_segment_letters[skips - 1];
                             bottom_prefix += bottom_segment_letters[skips - 1].min(run_letters);
-                            if (skips as u32) < min_skip_excess {
+                            if (skips as u32) < gate_min_skip {
                                 continue;
                             }
                             let remaining_low = run_letters.saturating_sub(top_prefix).max(3);
@@ -13246,17 +13418,54 @@ fn permuted_segment_predefined_name(
                                 {
                                     continue;
                                 }
-                                if lost
-                                    && !(low..=high).any(|remaining| {
-                                        possible_remaining & (1u64 << remaining) != 0
-                                            && candidate_masks_by_remaining[remaining as usize]
-                                                .iter()
-                                                .any(|candidate| {
-                                                    (candidate & !possible_mask).count_ones() <= 1
-                                                })
-                                    })
-                                {
-                                    continue;
+                                if lost {
+                                    // Memoised by exact
+                                    // (possible mask, low,
+                                    // high) as the covered
+                                    // remaining counts
+                                    // (proof223 perf, see
+                                    // `lost_cache` above);
+                                    // the window's possible
+                                    // counts still gate the
+                                    // verdict, exactly as
+                                    // the scan did.
+                                    if lost_cache.is_empty() {
+                                        lost_cache.resize_with(1 << 15, || None);
+                                    }
+                                    let lost_hash = possible_mask
+                                        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                                        ^ (u64::from(low) << 32 | u64::from(high));
+                                    let lost_slot = ((lost_hash ^ (lost_hash >> 33)) as usize)
+                                        & (lost_cache.len() - 1);
+                                    let covered = match lost_cache[lost_slot] {
+                                        Some((mask, known_low, known_high, covered))
+                                            if mask == possible_mask
+                                                && known_low == low
+                                                && known_high == high =>
+                                        {
+                                            covered
+                                        }
+                                        _ => {
+                                            let mut covered = 0u64;
+                                            for remaining in low..=high {
+                                                if candidate_masks_by_remaining[remaining as usize]
+                                                    .iter()
+                                                    .any(|candidate| {
+                                                        (candidate & !possible_mask).count_ones()
+                                                            <= 1
+                                                    })
+                                                {
+                                                    covered |= 1u64 << remaining;
+                                                }
+                                            }
+                                            lost_cache[lost_slot] =
+                                                Some((possible_mask, low, high, covered));
+                                            covered
+                                        }
+                                    };
+                                    if covered & possible_remaining == 0 {
+                                        continue;
+                                    }
                                 }
                                 if need_keep == remaining_positions
                                     && (10..36).any(|count_index| {
@@ -13312,6 +13521,7 @@ fn permuted_segment_predefined_name(
                                                 &mut targets,
                                                 &mut families,
                                                 &mut dead_runs,
+                                                &mut dead_counts,
                                                 &mut budget,
                                             ) {
                                                 return true;
