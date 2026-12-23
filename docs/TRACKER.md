@@ -109,6 +109,9 @@ claim is made for current main.
   Procedure: `docs/PACKAGING.md`.
 
 ## Log
+- 2026-12-23: **Files natural-sort corpus (#918).** Added offline
+  ordering-law and seeded-shuffle checks for path completion, plus
+  coverage of the directory listing's raw-name tie-break.
 - 2026-12-21: **Search reference tests (#822).** Added checks for
   length, mass, temperature, data, time and compound arithmetic.
   No changes to the overlay or providers.
