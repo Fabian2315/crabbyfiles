@@ -14,11 +14,13 @@
 mod tests {
     use crate::leap11::FocusProtocol;
     use crate::leap12::{expand_rrule2, next_rrule2_occurrence, parse_rrule2};
+    use crate::leap13::{lilian_date_checked, rata_die_checked};
     use crate::leap14::{
-        cutover_classify, cutover_preset, cutover_skipped_days, format_iso_week_date,
-        historical_to_gregorian14, julian_from_gregorian14, leap_file_expired,
-        parse_leap_seconds_file, revised_julian_from_gregorian, CutoverPreset, CutoverSide14,
-        IsoWeekDate, LeapSecondEntry, LeapSecondsFile,
+        cutover_classify, cutover_classify_checked, cutover_preset, cutover_skipped_days,
+        format_iso_week_date, historical_to_gregorian14, iso_week_date_checked,
+        julian_from_gregorian14, leap_file_expired, parse_leap_seconds_file,
+        revised_julian_from_gregorian, CutoverPreset, CutoverSide14, IsoWeekDate, LeapSecondEntry,
+        LeapSecondsFile,
     };
     use crate::planner::CivilDate;
 
@@ -166,6 +168,10 @@ mod tests {
             cutover_classify(britain, date(1752, 9, 10)),
             CutoverSide14::Skipped
         );
+        assert_eq!(
+            cutover_classify_checked(britain, date(1752, 9, 14)),
+            Some(CutoverSide14::Gregorian)
+        );
         // Forged nominal date on the Gregorian side was
         // returned as itself.
         let forged_nominal = CivilDate {
@@ -174,6 +180,7 @@ mod tests {
             day: 40,
         };
         assert_eq!(historical_to_gregorian14(britain, forged_nominal), None);
+        assert_eq!(cutover_classify_checked(britain, forged_nominal), None);
         // The infallible classify must not call it Gregorian.
         assert_eq!(
             cutover_classify(britain, forged_nominal),
@@ -200,6 +207,7 @@ mod tests {
         };
         for preset in [reversed, invalid_dates, padded_name] {
             assert_eq!(cutover_skipped_days(preset), -1, "{preset:?}");
+            assert_eq!(cutover_classify_checked(preset, date(1752, 9, 2)), None);
             assert_eq!(historical_to_gregorian14(preset, date(1752, 9, 2)), None);
         }
         // Forged Gregorian dates converted as the epoch.
@@ -249,6 +257,111 @@ mod tests {
             updated_unix: None,
         };
         assert!(leap_file_expired(&empty, 1_700_000_000));
+    }
+
+    // ---- proof22 candidate: rata_die/lilian_date merged a
+    // ---- forged date into the epoch's day count. Checked
+    // ---- forms refuse, mirroring CivilDate::to_days_checked
+    // ---- (proof 17).
+
+    #[test]
+    fn proof23_rata_die_and_lilian_checked_refuse_forged() {
+        assert_eq!(rata_die_checked(date(1, 1, 1)), Some(1));
+        assert_eq!(lilian_date_checked(date(1582, 10, 15)), Some(1));
+        for forged in [
+            CivilDate {
+                year: 2026,
+                month: 13,
+                day: 40,
+            },
+            CivilDate {
+                year: 2023,
+                month: 2,
+                day: 29,
+            },
+            CivilDate {
+                year: 10_000,
+                month: 1,
+                day: 1,
+            },
+            CivilDate {
+                year: i64::MAX,
+                month: 1,
+                day: 1,
+            },
+        ] {
+            assert_eq!(rata_die_checked(forged), None, "{forged:?}");
+            assert_eq!(lilian_date_checked(forged), None, "{forged:?}");
+        }
+        let d = date(2026, 12, 23);
+        assert_eq!(rata_die_checked(d), Some(crate::leap13::rata_die(d)));
+        assert_eq!(lilian_date_checked(d), Some(crate::leap13::lilian_date(d)));
+    }
+
+    // ---- leap14 sweep: ISO week date forged fields.
+
+    #[test]
+    fn proof23_iso_week_date_checked_and_format_refuse_forged() {
+        // 2026-12-23 is ISO 2026-W52-3.
+        let w = iso_week_date_checked(date(2026, 12, 23)).unwrap();
+        assert_eq!(
+            w,
+            IsoWeekDate {
+                iso_year: 2026,
+                week: 52,
+                weekday: 3,
+            }
+        );
+        assert_eq!(format_iso_week_date(w), "2026-W52-3");
+        assert_eq!(
+            iso_week_date_checked(CivilDate {
+                year: 2026,
+                month: 13,
+                day: 40,
+            }),
+            None
+        );
+        assert_eq!(
+            iso_week_date_checked(CivilDate {
+                year: i64::MIN,
+                month: 1,
+                day: 1,
+            }),
+            None
+        );
+        for forged in [
+            IsoWeekDate {
+                iso_year: 2026,
+                week: 0,
+                weekday: 1,
+            },
+            IsoWeekDate {
+                iso_year: 2026,
+                week: 54,
+                weekday: 1,
+            },
+            IsoWeekDate {
+                iso_year: 2026,
+                week: 52,
+                weekday: 0,
+            },
+            IsoWeekDate {
+                iso_year: 2026,
+                week: 52,
+                weekday: 8,
+            },
+            IsoWeekDate {
+                iso_year: 10_000,
+                week: 1,
+                weekday: 1,
+            },
+        ] {
+            assert_eq!(
+                format_iso_week_date(forged),
+                "Invalid ISO week date",
+                "{forged:?}"
+            );
+        }
     }
 
     // ---- leap14/15/16 sweep (hunt batch 1).
