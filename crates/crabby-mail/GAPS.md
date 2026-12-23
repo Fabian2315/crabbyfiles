@@ -49,8 +49,25 @@ Known gaps / not proven:
   database. The sibling `index` extension (`:index`/`:last`)
   and the relational/variables/subaddress/duplicate/
   editheader/ihave/mailbox/special-use/mime/foreverypart/
-  spamtest/virustest/include extensions remain recognised
-  but not implemented, named in validation. PGP still absent.
+  spamtest/virustest/include extensions landed 2026-12-22
+  (chief lane 3, `src/sieve_ext.rs` wired through parser,
+  validator, and local preview evaluator): relational
+  `:count`/`:value` incl. `i;ascii-numeric`, index selection,
+  subaddress `:user`/`:detail`, variables `set` modifiers +
+  `${...}` expansion incl. match variables, duplicate
+  tracking ledger, editheader add/delete planning (protected
+  headers and CRLF injection refused), ihave capability
+  check, mailboxexists + special-use mapping + fileinto
+  `:create` planning, spamtest/virustest percent scores,
+  mime/foreverypart part walking with break, include
+  resolution with cycle/depth refusal — all bounded, facts
+  only a server/host can know (scores, mailbox lists,
+  duplicate ledgers, included scripts) caller-supplied and
+  never guessed. Honest limits: local preview semantics
+  only, no real ManageSieve server proof; server-side
+  execution/storage (duplicate ledger persistence, included
+  scripts, mailbox creation) remains host/server concern;
+  GUI surface unchanged. PGP still absent.
 - Sender authentication (Leap-8): SPF/DKIM/DMARC verdicts are
   read from the receiving server's `Authentication-Results`
   (topmost only) / `Received-SPF` headers at import, aligned

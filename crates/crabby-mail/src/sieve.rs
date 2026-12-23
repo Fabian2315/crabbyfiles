@@ -24,8 +24,13 @@
 //!   `Date` instant and caller-supplied clock/zone facts from
 //!   [`SieveContext`], never guessing them (missing facts are
 //!   a named diagnostic plus false). The sibling `index`
-//!   extension (`:index`/`:last`) is recognised but not
-//!   implemented and is named as such in validation;
+//!   extension (`:index`/`:last`) plus the relational /
+//!   variables / subaddress / duplicate / editheader /
+//!   ihave / mailbox / special-use / mime / foreverypart /
+//!   spamtest / virustest / include family are implemented
+//!   in [`crate::sieve_ext`] and wired through the parser,
+//!   validator, and preview evaluator below (caller-supplied
+//!   facts only; server storage/execution stays host-side);
 //! - a validator that reports missing `require`s, unknown
 //!   capabilities, and unsupported constructs; `:regex` is
 //!   implemented locally since Leap-5 ([`crate::regex`]:
@@ -63,6 +68,12 @@
 //! daemon lives in this crate). Envelope addresses come
 //! from the caller, never guessed from headers.
 
+use crate::sieve_ext::{
+    duplicate_key, extract_text, flatten_parts, glob_captures, ihave as ihave_check, ihave_missing,
+    is_special_use_attribute, mailbox_exists as mailbox_exists_check, plan_fileinto, score_matches,
+    subaddress_parts, validate_include_name, EditHeaderOp, FileIntoPlan, IndexSpec, MimePart,
+    RelOp, SetModifier, VariableStore,
+};
 use crate::{base64_encode, ComposeDraft, Condition, MatchMode, Message, Rule, RuleAction};
 
 pub const MAX_SIEVE_SCRIPT_BYTES: usize = 256 * 1024;
@@ -101,12 +112,18 @@ pub enum MatchType {
     /// POSIX-ERE-style pattern (Leap-5, [`crate::regex`]);
     /// unanchored search, never approximated as a substring.
     Regex,
+    /// RFC 5231 `:count "op"` (relational).
+    Count(RelOp),
+    /// RFC 5231 `:value "op"` (relational).
+    Value(RelOp),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Comparator {
     AsciiCasemap,
     Octet,
+    /// RFC 4790 `i;ascii-numeric` (relational).
+    AsciiNumeric,
     Unknown(String),
 }
 
@@ -132,6 +149,10 @@ pub enum AddressPart {
     All,
     LocalPart,
     Domain,
+    /// RFC 5233 `:user` (local-part before the separator).
+    User,
+    /// RFC 5233 `:detail` (local-part after the separator).
+    Detail,
 }
 
 /// RFC 5260 section 4.2 date-part values. Every part renders
@@ -205,6 +226,7 @@ pub enum SieveTest {
         keys: Vec<String>,
         match_type: MatchType,
         comparator: Comparator,
+        index: Option<IndexSpec>,
     },
     Address {
         names: Vec<String>,
@@ -212,6 +234,7 @@ pub enum SieveTest {
         match_type: MatchType,
         comparator: Comparator,
         part: AddressPart,
+        index: Option<IndexSpec>,
     },
     Envelope {
         names: Vec<String>,
@@ -219,6 +242,7 @@ pub enum SieveTest {
         match_type: MatchType,
         comparator: Comparator,
         part: AddressPart,
+        index: Option<IndexSpec>,
     },
     Exists(Vec<String>),
     Size {
@@ -244,7 +268,38 @@ pub enum SieveTest {
         comparator: Comparator,
         zone_offset_minutes: Option<i32>,
         original_zone: bool,
+        index: Option<IndexSpec>,
     },
+    /// RFC 5229 `string` test over literal/variable values.
+    String {
+        values: Vec<String>,
+        keys: Vec<String>,
+        match_type: MatchType,
+        comparator: Comparator,
+    },
+    /// RFC 7352 `duplicate`.
+    Duplicate {
+        handle: Option<String>,
+        header: Option<String>,
+        uniqueid: Option<String>,
+        seconds: Option<u64>,
+        last: bool,
+    },
+    /// RFC 5235 `spamtest` (`percent` = `:percent` given).
+    SpamTest {
+        percent: bool,
+        op: Option<RelOp>,
+        keys: Vec<String>,
+    },
+    /// RFC 5235 `virustest`.
+    VirusTest {
+        op: Option<RelOp>,
+        keys: Vec<String>,
+    },
+    /// RFC 5463 `ihave`.
+    Ihave(Vec<String>),
+    /// RFC 5490 `mailboxexists`.
+    MailboxExists(Vec<String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -257,6 +312,29 @@ pub enum SieveAction {
         folder: String,
         flags: Vec<String>,
         copy: bool,
+        /// RFC 5490 `:create`.
+        create: bool,
+        /// RFC 8579 `:specialuse "\\Sent"` etc.
+        special_use: Option<String>,
+    },
+    /// RFC 5293 `addheader`.
+    AddHeader {
+        name: String,
+        value: String,
+        last: bool,
+    },
+    /// RFC 5293 `deleteheader`.
+    DeleteHeader {
+        name: String,
+        index: Option<IndexSpec>,
+        keys: Vec<String>,
+        contains: bool,
+    },
+    /// Variables form of flag actions: `setflag "var" "flags"`.
+    FlagVariable {
+        variable: String,
+        flags: Vec<String>,
+        kind: String,
     },
     Redirect {
         address: String,
@@ -307,9 +385,34 @@ impl SieveAction {
                 }
             }
             SieveAction::Discard => "discard".into(),
-            SieveAction::FileInto { folder, copy, .. } => {
-                format!("file into {folder:?}{}", if *copy { " (copy)" } else { "" })
+            SieveAction::FileInto {
+                folder,
+                copy,
+                create,
+                special_use,
+                ..
+            } => {
+                let mut out = format!("file into {folder:?}");
+                if let Some(attr) = special_use {
+                    out.push_str(&format!(" (special-use {attr})"));
+                }
+                if *create {
+                    out.push_str(" (create if missing)");
+                }
+                if *copy {
+                    out.push_str(" (copy)");
+                }
+                out
             }
+            SieveAction::AddHeader { name, value, .. } => {
+                format!("add header {name}: {value}")
+            }
+            SieveAction::DeleteHeader { name, .. } => format!("delete header {name}"),
+            SieveAction::FlagVariable {
+                variable,
+                flags,
+                kind,
+            } => format!("{kind} variable {variable:?} = {}", flags.join(" ")),
             SieveAction::Redirect { address, copy } => {
                 format!(
                     "redirect to {address}{}",
@@ -358,6 +461,31 @@ pub enum SieveCommand {
     },
     Action(SieveAction),
     Stop,
+    /// RFC 5229 `set`.
+    SetVariable {
+        name: String,
+        value: String,
+        modifiers: Vec<SetModifier>,
+    },
+    /// RFC 6609 `include`.
+    Include {
+        name: String,
+        global: bool,
+        optional: bool,
+        once: bool,
+    },
+    /// RFC 5703 `foreverypart { ... }`.
+    Foreverypart(Vec<SieveCommand>),
+    /// RFC 5703 `break` (exits foreverypart).
+    Break,
+    /// RFC 6609 `return` (exits included script).
+    Return,
+    /// RFC 5703 `extracttext`.
+    ExtractText {
+        variable: String,
+        first: Option<usize>,
+        modifiers: Vec<SetModifier>,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -776,6 +904,7 @@ struct TestArgs {
     transform: BodyTransform,
     zone_offset_minutes: Option<i32>,
     original_zone: bool,
+    index: Option<IndexSpec>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -787,6 +916,8 @@ enum TestKind {
     Date,
     /// RFC 5260 `currentdate`: `:zone` only.
     CurrentDate,
+    /// RFC 5229 `string`: match/comparator/index-free.
+    StringTest,
 }
 
 /// Decode an RFC 5260 `:zone` value: sign plus exactly four
@@ -823,10 +954,12 @@ fn parse_test_tags(p: &mut Parser, kind: TestKind) -> Result<TestArgs, SieveErro
         transform: BodyTransform::default(),
         zone_offset_minutes: None,
         original_zone: false,
+        index: None,
     };
     let (mut seen_match, mut seen_comparator, mut seen_part, mut seen_transform) =
         (false, false, false, false);
     let mut seen_zone = false;
+    let (mut seen_index, mut seen_last) = (false, false);
     loop {
         let Some(Lexed {
             tok: Tok::Tag(tag),
@@ -837,7 +970,7 @@ fn parse_test_tags(p: &mut Parser, kind: TestKind) -> Result<TestArgs, SieveErro
         };
         p.next();
         match tag.as_str() {
-            "contains" | "is" | "matches" | "regex" => {
+            "contains" | "is" | "matches" | "regex" | "count" | "value" => {
                 if seen_match {
                     return Err(err(line, "more than one match type given"));
                 }
@@ -846,7 +979,23 @@ fn parse_test_tags(p: &mut Parser, kind: TestKind) -> Result<TestArgs, SieveErro
                     "contains" => MatchType::Contains,
                     "is" => MatchType::Is,
                     "matches" => MatchType::Matches,
-                    _ => MatchType::Regex,
+                    "regex" => MatchType::Regex,
+                    relational => {
+                        let raw = p.one_string(&format!(":{relational}"))?;
+                        let op = RelOp::parse(&raw).ok_or_else(|| {
+                            err(
+                                line,
+                                format!(
+                                    ":{relational} {raw:?} is not a relational operator (gt/ge/lt/le/eq/ne)"
+                                ),
+                            )
+                        })?;
+                        if relational == "count" {
+                            MatchType::Count(op)
+                        } else {
+                            MatchType::Value(op)
+                        }
+                    }
                 };
             }
             "comparator" => {
@@ -858,10 +1007,11 @@ fn parse_test_tags(p: &mut Parser, kind: TestKind) -> Result<TestArgs, SieveErro
                 args.comparator = match name.to_ascii_lowercase().as_str() {
                     "i;ascii-casemap" => Comparator::AsciiCasemap,
                     "i;octet" => Comparator::Octet,
+                    "i;ascii-numeric" => Comparator::AsciiNumeric,
                     other => Comparator::Unknown(other.to_string()),
                 };
             }
-            "all" | "localpart" | "domain" => {
+            "all" | "localpart" | "domain" | "user" | "detail" => {
                 if kind != TestKind::Address {
                     return Err(err(
                         line,
@@ -875,7 +1025,9 @@ fn parse_test_tags(p: &mut Parser, kind: TestKind) -> Result<TestArgs, SieveErro
                 args.part = match tag.as_str() {
                     "all" => AddressPart::All,
                     "localpart" => AddressPart::LocalPart,
-                    _ => AddressPart::Domain,
+                    "domain" => AddressPart::Domain,
+                    "user" => AddressPart::User,
+                    _ => AddressPart::Detail,
                 };
             }
             // RFC 5173 body transforms: retained in the AST.
@@ -941,16 +1093,43 @@ fn parse_test_tags(p: &mut Parser, kind: TestKind) -> Result<TestArgs, SieveErro
                     args.original_zone = true;
                 }
             }
-            // RFC 5260 index extension: recognised, refused by
-            // name rather than silently matching every field.
-            "index" | "last" => {
-                return Err(err(
-                    line,
-                    format!(":{tag} (index extension) is not implemented (refused, not ignored)"),
-                ));
+            // RFC 5260 index extension.
+            "index" => {
+                if seen_index {
+                    return Err(err(line, "more than one :index given"));
+                }
+                seen_index = true;
+                match p.next() {
+                    Some(Lexed {
+                        tok: Tok::Number(n),
+                        ..
+                    }) => {
+                        if n == 0 || n > u64::from(u32::MAX) {
+                            return Err(err(line, ":index must be a positive number"));
+                        }
+                        args.index = Some(IndexSpec {
+                            index: n as u32,
+                            last: seen_last,
+                        });
+                    }
+                    Some(t) => return Err(err(t.line, ":index takes a number")),
+                    None => return Err(err(line, ":index takes a number")),
+                }
+            }
+            "last" => {
+                if seen_last {
+                    return Err(err(line, "more than one :last given"));
+                }
+                seen_last = true;
+                if let Some(spec) = &mut args.index {
+                    spec.last = true;
+                }
             }
             other => return Err(err(line, format!("unknown test tag :{other}"))),
         }
+    }
+    if seen_last && !seen_index {
+        return Err(err(p.line(), ":last without :index (RFC 5260)"));
     }
     Ok(args)
 }
@@ -998,6 +1177,7 @@ fn parse_test(p: &mut Parser, depth: usize) -> Result<SieveTest, SieveError> {
                 keys,
                 match_type: a.match_type,
                 comparator: a.comparator,
+                index: a.index,
             })
         }
         "address" | "envelope" => {
@@ -1011,6 +1191,7 @@ fn parse_test(p: &mut Parser, depth: usize) -> Result<SieveTest, SieveError> {
                     match_type: a.match_type,
                     comparator: a.comparator,
                     part: a.part,
+                    index: a.index,
                 })
             } else {
                 Ok(SieveTest::Envelope {
@@ -1019,6 +1200,7 @@ fn parse_test(p: &mut Parser, depth: usize) -> Result<SieveTest, SieveError> {
                     match_type: a.match_type,
                     comparator: a.comparator,
                     part: a.part,
+                    index: a.index,
                 })
             }
         }
@@ -1087,11 +1269,84 @@ fn parse_test(p: &mut Parser, depth: usize) -> Result<SieveTest, SieveError> {
                 comparator: a.comparator,
                 zone_offset_minutes: a.zone_offset_minutes,
                 original_zone: a.original_zone,
+                index: a.index,
             })
         }
+        "string" => {
+            let a = parse_test_tags(p, TestKind::StringTest)?;
+            let values = p.string_list()?;
+            let keys = p.string_list()?;
+            Ok(SieveTest::String {
+                values,
+                keys,
+                match_type: a.match_type,
+                comparator: a.comparator,
+            })
+        }
+        "duplicate" => {
+            let (mut handle, mut header, mut uniqueid, mut seconds, mut last) =
+                (None, None, None, None, false);
+            let mut seen: Vec<String> = Vec::new();
+            loop {
+                let Some(Lexed { tok: Tok::Tag(tag), line: l }) = p.peek().cloned() else {
+                    break;
+                };
+                p.next();
+                if seen.contains(&tag) {
+                    return Err(err(l, format!("more than one :{tag} given")));
+                }
+                seen.push(tag.clone());
+                match tag.as_str() {
+                    "handle" => handle = Some(p.one_string(":handle")?),
+                    "header" => header = Some(p.one_string(":header")?),
+                    "uniqueid" => uniqueid = Some(p.one_string(":uniqueid")?),
+                    "seconds" => match p.next() {
+                        Some(Lexed { tok: Tok::Number(n), .. }) => seconds = Some(n),
+                        Some(t) => return Err(err(t.line, ":seconds takes a number")),
+                        None => return Err(err(l, ":seconds takes a number")),
+                    },
+                    "last" => last = true,
+                    other => return Err(err(l, format!("unknown duplicate tag :{other}"))),
+                }
+            }
+            if header.is_some() && uniqueid.is_some() {
+                return Err(err(line, "duplicate takes :header or :uniqueid, not both"));
+            }
+            Ok(SieveTest::Duplicate { handle, header, uniqueid, seconds, last })
+        }
+        "spamtest" | "virustest" => {
+            let (mut percent, mut op) = (false, None);
+            loop {
+                let Some(Lexed { tok: Tok::Tag(tag), line: l }) = p.peek().cloned() else {
+                    break;
+                };
+                p.next();
+                match tag.as_str() {
+                    "percent" if name == "spamtest" => percent = true,
+                    "value" | "count" => {
+                        if op.is_some() {
+                            return Err(err(l, "more than one relational match given"));
+                        }
+                        let raw = p.one_string(&format!(":{tag}"))?;
+                        op = Some(RelOp::parse(&raw).ok_or_else(|| {
+                            err(l, format!(":{tag} {raw:?} is not a relational operator"))
+                        })?);
+                    }
+                    other => return Err(err(l, format!("unknown {name} tag :{other}"))),
+                }
+            }
+            let keys = p.string_list()?;
+            if name == "spamtest" {
+                Ok(SieveTest::SpamTest { percent, op, keys })
+            } else {
+                Ok(SieveTest::VirusTest { op, keys })
+            }
+        }
+        "ihave" => Ok(SieveTest::Ihave(p.string_list()?)),
+        "mailboxexists" => Ok(SieveTest::MailboxExists(p.string_list()?)),
         other => Err(err(
             line,
-            format!("unknown or unsupported test {other:?} (supported: header/address/envelope/exists/size/body/date/currentdate/allof/anyof/not/true/false)"),
+            format!("unknown or unsupported test {other:?} (supported: header/address/envelope/exists/size/body/date/currentdate/string/duplicate/spamtest/virustest/ihave/mailboxexists/allof/anyof/not/true/false)"),
         )),
     }
 }
@@ -1230,13 +1485,44 @@ fn parse_command(p: &mut Parser, depth: usize) -> Result<SieveCommand, SieveErro
             Ok(SieveCommand::Action(SieveAction::Discard))
         }
         "fileinto" => {
-            let (flags, copy) = parse_action_tags(p, "fileinto", true, true)?;
+            let (mut flags, mut copy, mut create, mut special_use) =
+                (Vec::new(), false, false, None);
+            let mut seen: Vec<String> = Vec::new();
+            loop {
+                let Some(Lexed {
+                    tok: Tok::Tag(tag),
+                    line: l,
+                }) = p.peek().cloned()
+                else {
+                    break;
+                };
+                p.next();
+                if seen.contains(&tag) {
+                    return Err(err(l, format!("more than one :{tag} given")));
+                }
+                seen.push(tag.clone());
+                match tag.as_str() {
+                    "flags" => {
+                        flags = p
+                            .one_string(":flags")?
+                            .split_whitespace()
+                            .map(|x| x.to_string())
+                            .collect()
+                    }
+                    "copy" => copy = true,
+                    "create" => create = true,
+                    "specialuse" => special_use = Some(p.one_string(":specialuse")?),
+                    other => return Err(err(l, format!("unknown fileinto tag :{other}"))),
+                }
+            }
             let folder = p.one_string("fileinto")?;
             p.expect(&Tok::Semicolon, "';'")?;
             Ok(SieveCommand::Action(SieveAction::FileInto {
                 folder,
                 flags,
                 copy,
+                create,
+                special_use,
             }))
         }
         "redirect" => {
@@ -1268,10 +1554,15 @@ fn parse_command(p: &mut Parser, depth: usize) -> Result<SieveCommand, SieveErro
                     ..
                 })
             ) {
-                return Err(err(
-                    line,
-                    format!("{name} with a variable name needs the variables extension, which is not implemented"),
-                ));
+                // RFC 5229 + imap4flags variable form:
+                // setflag "varname" "\\Seen".
+                let flag_raw = p.one_string(&name)?;
+                p.expect(&Tok::Semicolon, "';'")?;
+                return Ok(SieveCommand::Action(SieveAction::FlagVariable {
+                    variable: raw,
+                    flags: flag_raw.split_whitespace().map(|x| x.to_string()).collect(),
+                    kind: name.clone(),
+                }));
             }
             p.expect(&Tok::Semicolon, "';'")?;
             let flags: Vec<String> = raw.split_whitespace().map(|s| s.to_string()).collect();
@@ -1344,6 +1635,203 @@ fn parse_command(p: &mut Parser, depth: usize) -> Result<SieveCommand, SieveErro
                 addresses,
                 mime,
             }))
+        }
+        "set" => {
+            let mut modifiers = Vec::new();
+            loop {
+                let Some(Lexed {
+                    tok: Tok::Tag(tag),
+                    line: l,
+                }) = p.peek().cloned()
+                else {
+                    break;
+                };
+                p.next();
+                modifiers.push(
+                    SetModifier::parse(&tag)
+                        .ok_or_else(|| err(l, format!("unknown set modifier :{tag}")))?,
+                );
+            }
+            let var_name = p.one_string("set variable name")?;
+            let value = p.one_string("set value")?;
+            p.expect(&Tok::Semicolon, "';'")?;
+            Ok(SieveCommand::SetVariable {
+                name: var_name,
+                value,
+                modifiers,
+            })
+        }
+        "addheader" => {
+            let mut last = false;
+            loop {
+                let Some(Lexed {
+                    tok: Tok::Tag(tag),
+                    line: l,
+                }) = p.peek().cloned()
+                else {
+                    break;
+                };
+                p.next();
+                match tag.as_str() {
+                    "last" => last = true,
+                    other => return Err(err(l, format!("unknown addheader tag :{other}"))),
+                }
+            }
+            let hname = p.one_string("addheader field name")?;
+            let value = p.one_string("addheader value")?;
+            p.expect(&Tok::Semicolon, "';'")?;
+            Ok(SieveCommand::Action(SieveAction::AddHeader {
+                name: hname,
+                value,
+                last,
+            }))
+        }
+        "deleteheader" => {
+            let (mut index, mut last, mut contains) = (None, false, false);
+            loop {
+                let Some(Lexed {
+                    tok: Tok::Tag(tag),
+                    line: l,
+                }) = p.peek().cloned()
+                else {
+                    break;
+                };
+                p.next();
+                match tag.as_str() {
+                    "index" => match p.next() {
+                        Some(Lexed {
+                            tok: Tok::Number(n),
+                            ..
+                        }) => {
+                            if n == 0 || n > u64::from(u32::MAX) {
+                                return Err(err(l, ":index must be a positive number"));
+                            }
+                            index = Some(IndexSpec {
+                                index: n as u32,
+                                last,
+                            });
+                        }
+                        Some(t) => return Err(err(t.line, ":index takes a number")),
+                        None => return Err(err(l, ":index takes a number")),
+                    },
+                    "last" => {
+                        last = true;
+                        if let Some(spec) = &mut index {
+                            spec.last = true;
+                        }
+                    }
+                    "contains" => contains = true,
+                    "is" => contains = false,
+                    "comparator" => {
+                        let _ = p.one_string(":comparator")?;
+                    }
+                    other => return Err(err(l, format!("unknown deleteheader tag :{other}"))),
+                }
+            }
+            let hname = p.one_string("deleteheader field name")?;
+            let keys = if matches!(
+                p.peek(),
+                Some(Lexed {
+                    tok: Tok::Str(_) | Tok::LBracket,
+                    ..
+                })
+            ) {
+                p.string_list()?
+            } else {
+                Vec::new()
+            };
+            p.expect(&Tok::Semicolon, "';'")?;
+            Ok(SieveCommand::Action(SieveAction::DeleteHeader {
+                name: hname,
+                index,
+                keys,
+                contains,
+            }))
+        }
+        "include" => {
+            let (mut global, mut optional, mut once) = (false, false, false);
+            loop {
+                let Some(Lexed {
+                    tok: Tok::Tag(tag),
+                    line: l,
+                }) = p.peek().cloned()
+                else {
+                    break;
+                };
+                p.next();
+                match tag.as_str() {
+                    "global" => global = true,
+                    "personal" => global = false,
+                    "optional" => optional = true,
+                    "once" => once = true,
+                    other => return Err(err(l, format!("unknown include tag :{other}"))),
+                }
+            }
+            let inc_name = p.one_string("include script name")?;
+            p.expect(&Tok::Semicolon, "';'")?;
+            Ok(SieveCommand::Include {
+                name: inc_name,
+                global,
+                optional,
+                once,
+            })
+        }
+        "foreverypart" => {
+            // Optional :name tag (RFC 5703) is accepted and
+            // not retained: preview iterates all parts.
+            if matches!(p.peek(), Some(Lexed { tok: Tok::Tag(t), .. }) if t == "name") {
+                p.next();
+                let _ = p.one_string(":name")?;
+            }
+            Ok(SieveCommand::Foreverypart(parse_block(p, depth)?))
+        }
+        "break" => {
+            p.expect(&Tok::Semicolon, "';'")?;
+            Ok(SieveCommand::Break)
+        }
+        "return" => {
+            p.expect(&Tok::Semicolon, "';'")?;
+            Ok(SieveCommand::Return)
+        }
+        "extracttext" => {
+            let (mut first, mut modifiers) = (None, Vec::new());
+            loop {
+                let Some(Lexed {
+                    tok: Tok::Tag(tag),
+                    line: l,
+                }) = p.peek().cloned()
+                else {
+                    break;
+                };
+                p.next();
+                if tag == "first" {
+                    match p.next() {
+                        Some(Lexed {
+                            tok: Tok::Number(n),
+                            ..
+                        }) => {
+                            first = Some(
+                                usize::try_from(n).map_err(|_| err(l, ":first out of range"))?,
+                            )
+                        }
+                        Some(t) => return Err(err(t.line, ":first takes a number")),
+                        None => return Err(err(l, ":first takes a number")),
+                    }
+                } else {
+                    modifiers.push(
+                        SetModifier::parse(&tag).ok_or_else(|| {
+                            err(l, format!("unknown extracttext modifier :{tag}"))
+                        })?,
+                    );
+                }
+            }
+            let variable = p.one_string("extracttext variable name")?;
+            p.expect(&Tok::Semicolon, "';'")?;
+            Ok(SieveCommand::ExtractText {
+                variable,
+                first,
+                modifiers,
+            })
         }
         other => Err(err(
             line,
@@ -1503,6 +1991,28 @@ fn decode_encoded_in_test(test: &mut SieveTest) -> Result<(), SieveError> {
             }
             decode_encoded_in_strings(keys)?;
         }
+        SieveTest::String { values, keys, .. } => {
+            decode_encoded_in_strings(values)?;
+            decode_encoded_in_strings(keys)?;
+        }
+        SieveTest::Duplicate {
+            handle,
+            header,
+            uniqueid,
+            ..
+        } => {
+            for slot in [handle, header, uniqueid] {
+                if let Some(v) = slot {
+                    *v = decode_encoded_character(v)?;
+                }
+            }
+        }
+        SieveTest::SpamTest { keys, .. } | SieveTest::VirusTest { keys, .. } => {
+            decode_encoded_in_strings(keys)?;
+        }
+        SieveTest::Ihave(names) | SieveTest::MailboxExists(names) => {
+            decode_encoded_in_strings(names)?;
+        }
         SieveTest::True | SieveTest::False | SieveTest::Size { .. } => {}
     }
     Ok(())
@@ -1510,7 +2020,29 @@ fn decode_encoded_in_test(test: &mut SieveTest) -> Result<(), SieveError> {
 
 fn decode_encoded_in_command(cmd: &mut SieveCommand) -> Result<(), SieveError> {
     match cmd {
-        SieveCommand::Require(_) | SieveCommand::Stop => Ok(()),
+        SieveCommand::Require(_)
+        | SieveCommand::Stop
+        | SieveCommand::Break
+        | SieveCommand::Return => Ok(()),
+        SieveCommand::SetVariable { name, value, .. } => {
+            *name = decode_encoded_character(name)?;
+            *value = decode_encoded_character(value)?;
+            Ok(())
+        }
+        SieveCommand::Include { name, .. } => {
+            *name = decode_encoded_character(name)?;
+            Ok(())
+        }
+        SieveCommand::Foreverypart(block) => {
+            for c in block {
+                decode_encoded_in_command(c)?;
+            }
+            Ok(())
+        }
+        SieveCommand::ExtractText { variable, .. } => {
+            *variable = decode_encoded_character(variable)?;
+            Ok(())
+        }
         SieveCommand::If {
             branches,
             else_block,
@@ -1531,8 +2063,31 @@ fn decode_encoded_in_command(cmd: &mut SieveCommand) -> Result<(), SieveError> {
         SieveCommand::Action(action) => match action {
             SieveAction::Keep { flags } => decode_encoded_in_strings(flags),
             SieveAction::Discard => Ok(()),
-            SieveAction::FileInto { folder, flags, .. } => {
+            SieveAction::FileInto {
+                folder,
+                flags,
+                special_use,
+                ..
+            } => {
                 *folder = decode_encoded_character(folder)?;
+                if let Some(attr) = special_use {
+                    *attr = decode_encoded_character(attr)?;
+                }
+                decode_encoded_in_strings(flags)
+            }
+            SieveAction::AddHeader { name, value, .. } => {
+                *name = decode_encoded_character(name)?;
+                *value = decode_encoded_character(value)?;
+                Ok(())
+            }
+            SieveAction::DeleteHeader { name, keys, .. } => {
+                *name = decode_encoded_character(name)?;
+                decode_encoded_in_strings(keys)
+            }
+            SieveAction::FlagVariable {
+                variable, flags, ..
+            } => {
+                *variable = decode_encoded_character(variable)?;
                 decode_encoded_in_strings(flags)
             }
             SieveAction::Redirect { address, .. } => {
@@ -1597,6 +2152,7 @@ const KNOWN_CAPABILITIES: &[&str] = &[
     "envelope",
     "comparator-i;ascii-casemap",
     "comparator-i;octet",
+    "comparator-i;ascii-numeric",
     "regex",
     "variables",
     "relational",
@@ -1618,22 +2174,7 @@ const KNOWN_CAPABILITIES: &[&str] = &[
 /// Capabilities this client recognises but does not implement;
 /// requiring one is named in validation instead of silently
 /// previewing as if the script were fully understood.
-const UNSUPPORTED_CAPABILITIES: &[&str] = &[
-    "variables",
-    "relational",
-    "index",
-    "subaddress",
-    "spamtest",
-    "virustest",
-    "include",
-    "mailbox",
-    "special-use",
-    "duplicate",
-    "editheader",
-    "ihave",
-    "mime",
-    "foreverypart",
-];
+const UNSUPPORTED_CAPABILITIES: &[&str] = &[];
 
 fn diag(severity: SieveSeverity, message: impl Into<String>) -> SieveDiagnostic {
     SieveDiagnostic {
@@ -1701,14 +2242,38 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
                 comparator,
                 keys,
                 names,
+                index,
+            } => {
+                if index.is_some() {
+                    need(out, script, "index", ":index");
+                }
+                check_match(out, script, *match_type, comparator, keys);
+                if names.is_empty() || keys.is_empty() {
+                    out.push(diag(SieveSeverity::Error, "test with empty name/key list"));
+                }
+                for name in names {
+                    if !is_header_field_name(name) {
+                        out.push(diag(
+                            SieveSeverity::Error,
+                            format!("{name:?} is not a valid header field name"),
+                        ));
+                    }
+                }
             }
-            | SieveTest::Address {
+            SieveTest::Address {
                 match_type,
                 comparator,
                 keys,
                 names,
-                ..
+                part,
+                index,
             } => {
+                if index.is_some() {
+                    need(out, script, "index", ":index");
+                }
+                if matches!(part, AddressPart::User | AddressPart::Detail) {
+                    need(out, script, "subaddress", ":user/:detail");
+                }
                 check_match(out, script, *match_type, comparator, keys);
                 if names.is_empty() || keys.is_empty() {
                     out.push(diag(SieveSeverity::Error, "test with empty name/key list"));
@@ -1727,8 +2292,15 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
                 comparator,
                 keys,
                 names,
-                ..
+                part,
+                index,
             } => {
+                if index.is_some() {
+                    need(out, script, "index", ":index");
+                }
+                if matches!(part, AddressPart::User | AddressPart::Detail) {
+                    need(out, script, "subaddress", ":user/:detail");
+                }
                 check_match(out, script, *match_type, comparator, keys);
                 if names.is_empty() || keys.is_empty() {
                     out.push(diag(SieveSeverity::Error, "test with empty name/key list"));
@@ -1766,8 +2338,12 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
                 comparator,
                 zone_offset_minutes,
                 original_zone,
+                index,
                 ..
             } => {
+                if index.is_some() {
+                    need(out, script, "index", ":index");
+                }
                 need(
                     out,
                     script,
@@ -1824,6 +2400,70 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
                     }
                 }
             }
+            SieveTest::String {
+                values,
+                keys,
+                match_type,
+                comparator,
+            } => {
+                need(out, script, "variables", "string test");
+                check_match(out, script, *match_type, comparator, keys);
+                if values.is_empty() || keys.is_empty() {
+                    out.push(diag(
+                        SieveSeverity::Error,
+                        "string test with empty value/key list",
+                    ));
+                }
+            }
+            SieveTest::Duplicate {
+                header, seconds, ..
+            } => {
+                need(out, script, "duplicate", "duplicate test");
+                if let Some(name) = header {
+                    if !is_header_field_name(name) {
+                        out.push(diag(
+                            SieveSeverity::Error,
+                            format!("{name:?} is not a valid header field name"),
+                        ));
+                    }
+                }
+                if *seconds == Some(0) {
+                    out.push(diag(
+                        SieveSeverity::Error,
+                        "duplicate :seconds must be positive",
+                    ));
+                }
+            }
+            SieveTest::SpamTest { keys, .. } => {
+                need(out, script, "spamtest", "spamtest");
+                if keys.is_empty() {
+                    out.push(diag(SieveSeverity::Error, "spamtest with no keys"));
+                }
+            }
+            SieveTest::VirusTest { keys, .. } => {
+                need(out, script, "virustest", "virustest");
+                if keys.is_empty() {
+                    out.push(diag(SieveSeverity::Error, "virustest with no keys"));
+                }
+            }
+            SieveTest::Ihave(caps) => {
+                need(out, script, "ihave", "ihave test");
+                if caps.is_empty() {
+                    out.push(diag(SieveSeverity::Error, "ihave with no capabilities"));
+                }
+            }
+            SieveTest::MailboxExists(names) => {
+                need(out, script, "mailbox", "mailboxexists test");
+                if names.iter().any(|n| is_special_use_attribute(n)) {
+                    need(out, script, "special-use", "special-use mailbox name");
+                }
+                if names.is_empty() || names.iter().any(|n| n.trim().is_empty()) {
+                    out.push(diag(
+                        SieveSeverity::Error,
+                        "mailboxexists with empty mailbox name",
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -1834,6 +2474,17 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
         comparator: &Comparator,
         keys: &[String],
     ) {
+        if matches!(mt, MatchType::Count(_) | MatchType::Value(_)) {
+            need(out, script, "relational", ":count/:value match type");
+        }
+        if *comparator == Comparator::AsciiNumeric {
+            need(
+                out,
+                script,
+                "comparator-i;ascii-numeric",
+                "i;ascii-numeric comparator",
+            );
+        }
         if mt == MatchType::Regex {
             // Leap-5: :regex is implemented locally
             // (crate::regex); it still needs the capability
@@ -1863,7 +2514,7 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
             }
             out.push(diag(
                 SieveSeverity::Error,
-                format!("unsupported comparator {name:?} (i;ascii-casemap and i;octet only)"),
+                format!("unsupported comparator {name:?} (i;ascii-casemap, i;octet and i;ascii-numeric only)"),
             ));
         }
     }
@@ -1871,6 +2522,42 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
         for cmd in cmds {
             match cmd {
                 SieveCommand::Require(_) | SieveCommand::Stop => {}
+                SieveCommand::SetVariable { name, .. } => {
+                    need(out, script, "variables", "set");
+                    if !crate::sieve_ext::is_valid_variable_name(name) {
+                        out.push(diag(
+                            SieveSeverity::Error,
+                            format!("invalid variable name {name:?}"),
+                        ));
+                    }
+                }
+                SieveCommand::Include { name, .. } => {
+                    need(out, script, "include", "include");
+                    if let Err(e) = validate_include_name(name) {
+                        out.push(diag(SieveSeverity::Error, e));
+                    }
+                }
+                SieveCommand::Foreverypart(block) => {
+                    need(out, script, "foreverypart", "foreverypart");
+                    need(out, script, "mime", "foreverypart");
+                    walk_cmds(out, script, block);
+                }
+                SieveCommand::Break => {
+                    need(out, script, "foreverypart", "break");
+                }
+                SieveCommand::Return => {
+                    need(out, script, "include", "return");
+                }
+                SieveCommand::ExtractText { variable, .. } => {
+                    need(out, script, "mime", "extracttext");
+                    need(out, script, "variables", "extracttext");
+                    if !crate::sieve_ext::is_valid_variable_name(variable) {
+                        out.push(diag(
+                            SieveSeverity::Error,
+                            format!("invalid variable name {variable:?}"),
+                        ));
+                    }
+                }
                 SieveCommand::If {
                     branches,
                     else_block,
@@ -1894,6 +2581,8 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
                         folder,
                         flags,
                         copy,
+                        create,
+                        special_use,
                     } => {
                         need(out, script, "fileinto", "fileinto");
                         if !flags.is_empty() {
@@ -1902,8 +2591,54 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
                         if *copy {
                             need(out, script, "copy", ":copy");
                         }
-                        if folder.trim().is_empty() {
+                        if *create {
+                            need(out, script, "mailbox", "fileinto :create");
+                        }
+                        if let Some(attr) = special_use {
+                            need(out, script, "special-use", "fileinto :specialuse");
+                            if !is_special_use_attribute(attr) {
+                                out.push(diag(
+                                    SieveSeverity::Error,
+                                    format!("fileinto :specialuse {attr:?} is not a special-use attribute"),
+                                ));
+                            }
+                        }
+                        if folder.trim().is_empty() && special_use.is_none() {
                             out.push(diag(SieveSeverity::Error, "fileinto with empty folder"));
+                        }
+                    }
+                    SieveAction::AddHeader { name, value, .. } => {
+                        need(out, script, "editheader", "addheader");
+                        if !is_header_field_name(name) {
+                            out.push(diag(
+                                SieveSeverity::Error,
+                                format!("{name:?} is not a valid header field name"),
+                            ));
+                        }
+                        if value.contains(['\r', '\n']) {
+                            out.push(diag(
+                                SieveSeverity::Error,
+                                "addheader value contains a line break",
+                            ));
+                        }
+                    }
+                    SieveAction::DeleteHeader { name, .. } => {
+                        need(out, script, "editheader", "deleteheader");
+                        if !is_header_field_name(name) {
+                            out.push(diag(
+                                SieveSeverity::Error,
+                                format!("{name:?} is not a valid header field name"),
+                            ));
+                        }
+                    }
+                    SieveAction::FlagVariable { variable, .. } => {
+                        need(out, script, "imap4flags", "flag actions");
+                        need(out, script, "variables", "flag variable form");
+                        if !crate::sieve_ext::is_valid_variable_name(variable) {
+                            out.push(diag(
+                                SieveSeverity::Error,
+                                format!("invalid variable name {variable:?}"),
+                            ));
                         }
                     }
                     SieveAction::Redirect { address, copy } => {
@@ -2016,11 +2751,36 @@ pub struct SieveContext {
     /// `:originalzone` test false with a named diagnostic
     /// rather than silently previewing in UTC.
     pub original_zone_offset_minutes: Option<i32>,
+    /// Server capabilities for `ihave`; empty means the
+    /// local supported set (named in diagnostics).
+    pub capabilities: Vec<String>,
+    /// Known mailboxes for `mailboxexists` / fileinto
+    /// planning; empty = unknown, tests false by name.
+    pub known_mailboxes: Vec<String>,
+    /// Special-use attribute -> mailbox map.
+    pub special_use_mailboxes: Vec<(String, String)>,
+    /// Scanner scores as percents 0..=100; `None` = no
+    /// scanner ran, spamtest/virustest false by name.
+    pub spam_percent: Option<u32>,
+    pub virus_percent: Option<u32>,
+    /// Duplicate keys already seen (caller ledger snapshot
+    /// as (key, seen_unix)); preview never mutates it.
+    pub duplicate_seen: Vec<(String, i64)>,
+    /// Included scripts by name for `include` preview.
+    pub included_scripts: Vec<(String, String)>,
+    /// Subaddress separator (RFC 5233; default '+').
+    pub subaddress_separator: Option<char>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SieveOutcome {
     pub actions: Vec<SieveAction>,
+    /// Final variables (RFC 5229) after evaluation.
+    pub variables: Vec<(String, String)>,
+    /// Duplicate keys the host should record (RFC 7352).
+    pub duplicate_keys_to_record: Vec<String>,
+    /// Header list after editheader actions, when any ran.
+    pub edited_headers: Vec<(String, String)>,
     /// True when delivery to INBOX still happens implicitly
     /// (no explicit keep, nothing cancelled it).
     pub implicit_keep: bool,
@@ -2040,7 +2800,7 @@ impl SieveOutcome {
 
 fn fold(s: &str, comparator: &Comparator) -> String {
     match comparator {
-        Comparator::Octet | Comparator::Unknown(_) => s.to_string(),
+        Comparator::Octet | Comparator::Unknown(_) | Comparator::AsciiNumeric => s.to_string(),
         Comparator::AsciiCasemap => s.to_ascii_lowercase(),
     }
 }
@@ -2101,13 +2861,57 @@ pub fn sieve_matches(pattern: &str, value: &str, comparator: &Comparator) -> boo
     p == pat.len()
 }
 
+struct EvalState {
+    vars: VariableStore,
+    expand: bool,
+    current_part: Option<MimePart>,
+    duplicate_record: Vec<String>,
+    included_once: Vec<String>,
+    include_stack: Vec<String>,
+    break_flag: bool,
+    return_flag: bool,
+    edited_headers: Vec<(String, String)>,
+    headers_started: bool,
+}
+
+impl EvalState {
+    fn expand_str(&self, value: &str) -> String {
+        if self.expand {
+            self.vars.expand(value)
+        } else {
+            value.to_string()
+        }
+    }
+    fn expand_list(&self, values: &[String]) -> Vec<String> {
+        values.iter().map(|v| self.expand_str(v)).collect()
+    }
+}
+
 fn key_matches(
     values: &[String],
     keys: &[String],
     mt: MatchType,
     comparator: &Comparator,
     diagnostics: &mut Vec<String>,
+    state: &mut EvalState,
 ) -> bool {
+    let keys_owned = state.expand_list(keys);
+    let keys: &[String] = &keys_owned;
+    match mt {
+        MatchType::Count(op) => {
+            return crate::sieve_ext::count_matches(values.len(), op, keys);
+        }
+        MatchType::Value(op) => {
+            return crate::sieve_ext::value_matches(
+                values,
+                op,
+                keys,
+                *comparator == Comparator::AsciiNumeric,
+                *comparator == Comparator::AsciiCasemap,
+            );
+        }
+        _ => {}
+    }
     if mt == MatchType::Regex {
         // Leap-5: real local evaluation via crate::regex.
         // A pattern that does not compile, a value past the
@@ -2135,14 +2939,35 @@ fn key_matches(
         }
         return matched;
     }
-    values.iter().any(|value| {
-        keys.iter().any(|key| match mt {
-            MatchType::Contains => fold(value, comparator).contains(&fold(key, comparator)),
-            MatchType::Is => fold(value, comparator) == fold(key, comparator),
-            MatchType::Matches => sieve_matches(key, value, comparator),
-            MatchType::Regex => false,
-        })
-    })
+    for value in values {
+        for key in keys {
+            let hit = match mt {
+                MatchType::Contains => fold(value, comparator).contains(&fold(key, comparator)),
+                MatchType::Is => {
+                    if *comparator == Comparator::AsciiNumeric {
+                        crate::sieve_ext::compare_values(value, key, true, false)
+                            == std::cmp::Ordering::Equal
+                    } else {
+                        fold(value, comparator) == fold(key, comparator)
+                    }
+                }
+                MatchType::Matches => {
+                    match glob_captures(key, value, *comparator == Comparator::AsciiCasemap) {
+                        Some(caps) => {
+                            state.vars.set_match_vars(caps);
+                            true
+                        }
+                        None => sieve_matches(key, value, comparator),
+                    }
+                }
+                _ => false,
+            };
+            if hit {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Header values this client actually holds. Unknown headers are
@@ -2185,7 +3010,7 @@ fn header_values(msg: &Message, name: &str) -> Vec<String> {
     }
 }
 
-fn address_values(msg: &Message, name: &str, part: AddressPart) -> Vec<String> {
+fn address_values(msg: &Message, name: &str, part: AddressPart, separator: char) -> Vec<String> {
     let emails: Vec<String> = match name.to_ascii_lowercase().as_str() {
         "from" => vec![msg.from.email.clone()],
         "to" => msg.to.iter().map(|a| a.email.clone()).collect(),
@@ -2195,7 +3020,7 @@ fn address_values(msg: &Message, name: &str, part: AddressPart) -> Vec<String> {
     };
     emails
         .iter()
-        .filter_map(|e| address_part_value(e, part))
+        .filter_map(|e| address_part_value(e, part, separator))
         .collect()
 }
 
@@ -2204,7 +3029,7 @@ fn address_values(msg: &Message, name: &str, part: AddressPart) -> Vec<String> {
 /// matched by `:localpart`/`:domain` tests at all (it does not
 /// produce an empty-string value). A quoted localpart may
 /// contain `@`, so the split is at the last `@`.
-fn address_part_value(email: &str, part: AddressPart) -> Option<String> {
+fn address_part_value(email: &str, part: AddressPart, separator: char) -> Option<String> {
     if part == AddressPart::All {
         return Some(email.to_string());
     }
@@ -2217,6 +3042,8 @@ fn address_part_value(email: &str, part: AddressPart) -> Option<String> {
         return Some(match part {
             AddressPart::LocalPart => local.to_string(),
             AddressPart::Domain => domain.to_string(),
+            AddressPart::User => subaddress_parts(local, separator).0,
+            AddressPart::Detail => subaddress_parts(local, separator).1,
             AddressPart::All => unreachable!(),
         });
     }
@@ -2241,6 +3068,8 @@ fn address_part_value(email: &str, part: AddressPart) -> Option<String> {
     Some(match part {
         AddressPart::LocalPart => local.to_string(),
         AddressPart::Domain => domain.to_string(),
+        AddressPart::User => subaddress_parts(local, separator).0,
+        AddressPart::Detail => subaddress_parts(local, separator).1,
         AddressPart::All => unreachable!(),
     })
 }
@@ -2303,66 +3132,121 @@ pub fn date_part_value(unix: i64, offset_minutes: i32, part: DatePart) -> String
     }
 }
 
+fn indexed(values: Vec<String>, index: &Option<IndexSpec>) -> Vec<String> {
+    match index {
+        Some(spec) => spec.select_vec(&values),
+        None => values,
+    }
+}
+
+fn part_header_values(state: &EvalState, msg: &Message, name: &str) -> Vec<String> {
+    if let Some(part) = &state.current_part {
+        let values = part.header_values(name);
+        if !values.is_empty() {
+            return values;
+        }
+        if name.eq_ignore_ascii_case("content-type") {
+            return vec![part.content_type.clone()];
+        }
+    }
+    header_values(msg, name)
+}
+
 fn eval_test(
     t: &SieveTest,
     msg: &Message,
     ctx: &SieveContext,
     diagnostics: &mut Vec<String>,
+    state: &mut EvalState,
 ) -> bool {
+    let separator = ctx.subaddress_separator.unwrap_or('+');
     match t {
         SieveTest::True => true,
         SieveTest::False => false,
-        SieveTest::AllOf(ts) => ts.iter().all(|t| eval_test(t, msg, ctx, diagnostics)),
-        SieveTest::AnyOf(ts) => ts.iter().any(|t| eval_test(t, msg, ctx, diagnostics)),
-        SieveTest::Not(t) => !eval_test(t, msg, ctx, diagnostics),
+        SieveTest::AllOf(ts) => {
+            for t in ts {
+                if !eval_test(t, msg, ctx, diagnostics, state) {
+                    return false;
+                }
+            }
+            true
+        }
+        SieveTest::AnyOf(ts) => {
+            for t in ts {
+                if eval_test(t, msg, ctx, diagnostics, state) {
+                    return true;
+                }
+            }
+            false
+        }
+        SieveTest::Not(t) => !eval_test(t, msg, ctx, diagnostics, state),
         SieveTest::Header {
             names,
             keys,
             match_type,
             comparator,
-        } => names.iter().any(|n| {
-            key_matches(
-                &header_values(msg, n),
-                keys,
-                *match_type,
-                comparator,
-                diagnostics,
-            )
-        }),
+            index,
+        } => {
+            // :count counts across all named headers.
+            if matches!(match_type, MatchType::Count(_)) {
+                let all: Vec<String> = names
+                    .iter()
+                    .flat_map(|n| part_header_values(state, msg, n))
+                    .collect();
+                return key_matches(&all, keys, *match_type, comparator, diagnostics, state);
+            }
+            for n in names {
+                let values = indexed(part_header_values(state, msg, n), index);
+                if key_matches(&values, keys, *match_type, comparator, diagnostics, state) {
+                    return true;
+                }
+            }
+            false
+        }
         SieveTest::Address {
             names,
             keys,
             match_type,
             comparator,
             part,
-        } => names.iter().any(|n| {
-            key_matches(
-                &address_values(msg, n, *part),
-                keys,
-                *match_type,
-                comparator,
-                diagnostics,
-            )
-        }),
+            index,
+        } => {
+            for n in names {
+                let values = indexed(address_values(msg, n, *part, separator), index);
+                if key_matches(&values, keys, *match_type, comparator, diagnostics, state) {
+                    return true;
+                }
+            }
+            false
+        }
         SieveTest::Envelope {
             names,
             keys,
             match_type,
             comparator,
             part,
-        } => names.iter().any(|n| {
-            let raw: Vec<String> = match n.to_ascii_lowercase().as_str() {
-                "from" => ctx.envelope_from.iter().cloned().collect(),
-                "to" => ctx.envelope_to.clone(),
-                _ => Vec::new(),
-            };
-            let values: Vec<String> = raw
-                .iter()
-                .filter_map(|e| address_part_value(e, *part))
-                .collect();
-            key_matches(&values, keys, *match_type, comparator, diagnostics)
-        }),
-        SieveTest::Exists(names) => names.iter().all(|n| !header_values(msg, n).is_empty()),
+            index,
+        } => {
+            for n in names {
+                let raw: Vec<String> = match n.to_ascii_lowercase().as_str() {
+                    "from" => ctx.envelope_from.iter().cloned().collect(),
+                    "to" => ctx.envelope_to.clone(),
+                    _ => Vec::new(),
+                };
+                let values: Vec<String> = raw
+                    .iter()
+                    .filter_map(|e| address_part_value(e, *part, separator))
+                    .collect();
+                let values = indexed(values, index);
+                if key_matches(&values, keys, *match_type, comparator, diagnostics, state) {
+                    return true;
+                }
+            }
+            false
+        }
+        SieveTest::Exists(names) => names
+            .iter()
+            .all(|n| !part_header_values(state, msg, n).is_empty()),
         SieveTest::Size { over, bytes } => {
             let size = ctx.size_bytes.unwrap_or_else(|| {
                 (msg.subject.len()
@@ -2389,13 +3273,108 @@ fn eval_test(
                 diagnostics
                     .push("body :raw preview searches extracted text, not raw body octets".into());
             }
-            key_matches(
-                &[msg.body_text.clone()],
-                keys,
-                *match_type,
-                comparator,
-                diagnostics,
-            )
+            let body = match &state.current_part {
+                Some(part) => part.body.clone(),
+                None => msg.body_text.clone(),
+            };
+            key_matches(&[body], keys, *match_type, comparator, diagnostics, state)
+        }
+        SieveTest::String {
+            values,
+            keys,
+            match_type,
+            comparator,
+        } => {
+            let values = state.expand_list(values);
+            key_matches(&values, keys, *match_type, comparator, diagnostics, state)
+        }
+        SieveTest::Duplicate {
+            handle,
+            header,
+            uniqueid,
+            seconds,
+            last,
+        } => {
+            let _ = last;
+            let header_name = header.as_deref().unwrap_or("message-id");
+            let header_value = header_values(msg, header_name).into_iter().next();
+            let expanded_unique = uniqueid.as_ref().map(|u| state.expand_str(u));
+            let Some(key) = duplicate_key(
+                handle.as_deref(),
+                expanded_unique.as_deref(),
+                header_value.as_deref(),
+            ) else {
+                diagnostics
+                    .push("duplicate test: no uniqueid/Message-ID locally; test is false".into());
+                return false;
+            };
+            let window = seconds.unwrap_or(crate::sieve_ext::DEFAULT_DUPLICATE_SECONDS);
+            let now = ctx.now_unix.unwrap_or(0);
+            if ctx.now_unix.is_none() {
+                diagnostics.push(
+                    "duplicate test: no clock supplied; window check uses epoch, host ledger decides"
+                        .into(),
+                );
+            }
+            let seen = ctx.duplicate_seen.iter().any(|(k, seen_at)| {
+                k == &key && now.saturating_sub(*seen_at) < window.min(i64::MAX as u64) as i64
+            }) || state.duplicate_record.contains(&key);
+            if !seen && !state.duplicate_record.contains(&key) {
+                state.duplicate_record.push(key);
+            }
+            seen
+        }
+        SieveTest::SpamTest { percent, op, keys } => match ctx.spam_percent {
+            Some(score) => {
+                if !percent {
+                    diagnostics.push(
+                        "spamtest without :percent previews against the percent score".into(),
+                    );
+                }
+                let keys = state.expand_list(keys);
+                score_matches(score, *op, &keys, *percent)
+            }
+            None => {
+                diagnostics.push("spamtest: no scanner score supplied; test is false".into());
+                false
+            }
+        },
+        SieveTest::VirusTest { op, keys } => match ctx.virus_percent {
+            Some(score) => {
+                let keys = state.expand_list(keys);
+                score_matches(score, *op, &keys, true)
+            }
+            None => {
+                diagnostics.push("virustest: no scanner score supplied; test is false".into());
+                false
+            }
+        },
+        SieveTest::Ihave(caps) => {
+            let caps = state.expand_list(caps);
+            if ctx.capabilities.is_empty() {
+                diagnostics.push(
+                    "ihave: no server capabilities supplied; local supported set used".into(),
+                );
+                let local: Vec<String> = KNOWN_CAPABILITIES.iter().map(|c| c.to_string()).collect();
+                ihave_check(&local, &caps)
+            } else {
+                let missing = ihave_missing(&ctx.capabilities, &caps);
+                if !missing.is_empty() {
+                    diagnostics.push(format!(
+                        "ihave: server does not advertise {}",
+                        missing.join(", ")
+                    ));
+                }
+                missing.is_empty()
+            }
+        }
+        SieveTest::MailboxExists(names) => {
+            let names = state.expand_list(names);
+            if ctx.known_mailboxes.is_empty() {
+                diagnostics.push("mailboxexists: no mailbox list supplied; test is false".into());
+                return false;
+            }
+            mailbox_exists_check(&names, &ctx.known_mailboxes, &ctx.special_use_mailboxes)
         }
         SieveTest::Date {
             header,
@@ -2405,12 +3384,8 @@ fn eval_test(
             comparator,
             zone_offset_minutes,
             original_zone,
+            index,
         } => {
-            // Instant: the stored Date header instant, or the
-            // caller-supplied clock for currentdate. Anything
-            // the model does not carry is false plus a named
-            // diagnostic, never a guessed value (RFC 5260
-            // section 4: missing/invalid header date is false).
             let instant = match header {
                 Some(name) if name.eq_ignore_ascii_case("date") => {
                     if msg.date_unix == 0 {
@@ -2470,14 +3445,107 @@ fn eval_test(
                 return false;
             }
             let value = date_part_value(instant, offset, *part);
-            key_matches(&[value], keys, *match_type, comparator, diagnostics)
+            let values = indexed(vec![value], index);
+            key_matches(&values, keys, *match_type, comparator, diagnostics, state)
         }
     }
+}
+
+fn message_mime_root(msg: &Message) -> MimePart {
+    let mut children = vec![MimePart {
+        content_type: "text/plain".into(),
+        headers: vec![("Content-Type".into(), "text/plain".into())],
+        body: msg.body_text.clone(),
+        children: Vec::new(),
+    }];
+    for att in &msg.attachments {
+        children.push(MimePart {
+            content_type: if att.content_type.is_empty() {
+                "application/octet-stream".into()
+            } else {
+                att.content_type.clone()
+            },
+            headers: vec![
+                (
+                    "Content-Type".into(),
+                    if att.content_type.is_empty() {
+                        "application/octet-stream".into()
+                    } else {
+                        att.content_type.clone()
+                    },
+                ),
+                (
+                    "Content-Disposition".into(),
+                    format!("attachment; filename=\"{}\"", att.filename),
+                ),
+            ],
+            body: String::new(),
+            children: Vec::new(),
+        });
+    }
+    MimePart {
+        content_type: if msg.attachments.is_empty() {
+            "text/plain".into()
+        } else {
+            "multipart/mixed".into()
+        },
+        headers: vec![
+            ("Subject".into(), msg.subject.clone()),
+            ("From".into(), msg.from.email.clone()),
+        ],
+        body: msg.body_text.clone(),
+        children: if msg.attachments.is_empty() {
+            Vec::new()
+        } else {
+            children
+        },
+    }
+}
+
+fn initial_headers(msg: &Message) -> Vec<(String, String)> {
+    let mut out = vec![
+        ("Subject".into(), msg.subject.clone()),
+        ("From".into(), msg.from.email.clone()),
+    ];
+    for to in &msg.to {
+        out.push(("To".into(), to.email.clone()));
+    }
+    if let Some(id) = &msg.message_id_header {
+        out.push(("Message-ID".into(), format!("<{id}>")));
+    }
+    out
 }
 
 /// Preview what a script would do to one message, locally.
 /// This never sends, files, or deletes anything.
 pub fn evaluate_sieve(script: &SieveScript, msg: &Message, ctx: &SieveContext) -> SieveOutcome {
+    fn expand_action(action: &SieveAction, state: &EvalState) -> SieveAction {
+        let mut action = action.clone();
+        match &mut action {
+            SieveAction::FileInto { folder, .. } => *folder = state.expand_str(folder),
+            SieveAction::Redirect { address, .. } => *address = state.expand_str(address),
+            SieveAction::Reject { reason, .. } => *reason = state.expand_str(reason),
+            SieveAction::AddHeader { name, value, .. } => {
+                *name = state.expand_str(name);
+                *value = state.expand_str(value);
+            }
+            SieveAction::DeleteHeader { name, keys, .. } => {
+                *name = state.expand_str(name);
+                *keys = state.expand_list(keys);
+            }
+            SieveAction::Vacation {
+                subject, message, ..
+            } => {
+                if let Some(subject) = subject {
+                    *subject = state.expand_str(subject);
+                }
+                *message = state.expand_str(message);
+            }
+            _ => {}
+        }
+        action
+    }
+    #[allow(clippy::too_many_arguments)]
     fn run(
         cmds: &[SieveCommand],
         msg: &Message,
@@ -2485,15 +3553,116 @@ pub fn evaluate_sieve(script: &SieveScript, msg: &Message, ctx: &SieveContext) -
         out: &mut SieveOutcome,
         cancelled: &mut bool,
         explicit_keep: &mut bool,
+        state: &mut EvalState,
     ) {
         for cmd in cmds {
-            if out.stopped {
+            if out.stopped || state.break_flag || state.return_flag {
                 return;
             }
             match cmd {
                 SieveCommand::Require(_) => {}
                 SieveCommand::Stop => out.stopped = true,
+                SieveCommand::Break => state.break_flag = true,
+                SieveCommand::Return => state.return_flag = true,
+                SieveCommand::SetVariable {
+                    name,
+                    value,
+                    modifiers,
+                } => {
+                    if let Err(e) = state.vars.set(name, value, modifiers) {
+                        out.diagnostics.push(format!("set {name:?}: {e}"));
+                    }
+                }
+                SieveCommand::ExtractText {
+                    variable,
+                    first,
+                    modifiers,
+                } => {
+                    let text = match &state.current_part {
+                        Some(part) => extract_text(part, *first),
+                        None => {
+                            out.diagnostics.push(
+                                "extracttext outside foreverypart; variable left unchanged".into(),
+                            );
+                            continue;
+                        }
+                    };
+                    if let Err(e) = state.vars.set(variable, &text, modifiers) {
+                        out.diagnostics
+                            .push(format!("extracttext {variable:?}: {e}"));
+                    }
+                }
+                SieveCommand::Include {
+                    name,
+                    global,
+                    optional,
+                    once,
+                } => {
+                    let name = state.expand_str(name);
+                    if *once && state.included_once.contains(&name) {
+                        continue;
+                    }
+                    if state.include_stack.contains(&name)
+                        || state.include_stack.len() >= crate::sieve_ext::MAX_INCLUDE_DEPTH
+                    {
+                        out.diagnostics
+                            .push(format!("include {name:?}: cycle/depth refused"));
+                        continue;
+                    }
+                    let Some((_, text)) = ctx.included_scripts.iter().find(|(n, _)| n == &name)
+                    else {
+                        if *optional {
+                            out.diagnostics.push(format!(
+                                "include {name:?}: not supplied, :optional skips it"
+                            ));
+                        } else {
+                            out.diagnostics.push(format!(
+                                "include {name:?}: script not supplied to preview{}; skipped by name",
+                                if *global { " (global)" } else { "" }
+                            ));
+                        }
+                        continue;
+                    };
+                    match parse_sieve(text) {
+                        Ok(included) => {
+                            state.included_once.push(name.clone());
+                            state.include_stack.push(name);
+                            run(
+                                &included.commands,
+                                msg,
+                                ctx,
+                                out,
+                                cancelled,
+                                explicit_keep,
+                                state,
+                            );
+                            state.include_stack.pop();
+                            // return ends the included script only.
+                            state.return_flag = false;
+                        }
+                        Err(e) => out
+                            .diagnostics
+                            .push(format!("include {name:?}: parse error: {e}")),
+                    }
+                }
+                SieveCommand::Foreverypart(block) => {
+                    let parts = flatten_parts(&message_mime_root(msg));
+                    let saved = state.current_part.clone();
+                    for part in parts {
+                        state.current_part = Some(part);
+                        run(block, msg, ctx, out, cancelled, explicit_keep, state);
+                        if state.break_flag {
+                            state.break_flag = false;
+                            break;
+                        }
+                        if out.stopped || state.return_flag {
+                            break;
+                        }
+                    }
+                    state.current_part = saved;
+                }
                 SieveCommand::Action(action) => {
+                    let action = expand_action(action, state);
                     if matches!(action, SieveAction::Keep { .. }) {
                         *explicit_keep = true;
                     }
@@ -2505,7 +3674,84 @@ pub fn evaluate_sieve(script: &SieveScript, msg: &Message, ctx: &SieveContext) -
                             "vacation modelled only; this client does not send replies".into(),
                         );
                     }
-                    out.actions.push(action.clone());
+                    if let SieveAction::FileInto {
+                        folder,
+                        create,
+                        special_use,
+                        ..
+                    } = &action
+                    {
+                        if !ctx.known_mailboxes.is_empty() || special_use.is_some() {
+                            match plan_fileinto(
+                                folder,
+                                *create,
+                                special_use.as_deref(),
+                                &ctx.known_mailboxes,
+                                &ctx.special_use_mailboxes,
+                            ) {
+                                FileIntoPlan::Existing(_) => {}
+                                FileIntoPlan::Create(name) => out.diagnostics.push(format!(
+                                    "fileinto: mailbox {name:?} would be created (:create)"
+                                )),
+                                FileIntoPlan::Missing(name) => out.diagnostics.push(format!(
+                                    "fileinto: mailbox {name:?} does not exist and no :create; server delivery would fail"
+                                )),
+                            }
+                        }
+                    }
+                    match &action {
+                        SieveAction::AddHeader { name, value, last } => {
+                            if !state.headers_started {
+                                state.edited_headers = initial_headers(msg);
+                                state.headers_started = true;
+                            }
+                            match crate::sieve_ext::apply_edit_header(
+                                &state.edited_headers,
+                                &EditHeaderOp::Add {
+                                    name: name.clone(),
+                                    value: value.clone(),
+                                    last: *last,
+                                },
+                            ) {
+                                Ok(headers) => state.edited_headers = headers,
+                                Err(e) => out.diagnostics.push(e),
+                            }
+                        }
+                        SieveAction::DeleteHeader {
+                            name,
+                            index,
+                            keys,
+                            contains,
+                        } => {
+                            if !state.headers_started {
+                                state.edited_headers = initial_headers(msg);
+                                state.headers_started = true;
+                            }
+                            match crate::sieve_ext::apply_edit_header(
+                                &state.edited_headers,
+                                &EditHeaderOp::Delete {
+                                    name: name.clone(),
+                                    index: *index,
+                                    keys: keys.clone(),
+                                    contains: *contains,
+                                    casemap: true,
+                                },
+                            ) {
+                                Ok(headers) => state.edited_headers = headers,
+                                Err(e) => out.diagnostics.push(e),
+                            }
+                        }
+                        SieveAction::FlagVariable {
+                            variable, flags, ..
+                        } => {
+                            let value = flags.join(" ");
+                            if let Err(e) = state.vars.set(variable, &value, &[]) {
+                                out.diagnostics.push(format!("flag variable: {e}"));
+                            }
+                        }
+                        _ => {}
+                    }
+                    out.actions.push(action);
                 }
                 SieveCommand::If {
                     branches,
@@ -2513,15 +3759,15 @@ pub fn evaluate_sieve(script: &SieveScript, msg: &Message, ctx: &SieveContext) -
                 } => {
                     let mut taken = false;
                     for (test, block) in branches {
-                        if eval_test(test, msg, ctx, &mut out.diagnostics) {
-                            run(block, msg, ctx, out, cancelled, explicit_keep);
+                        if eval_test(test, msg, ctx, &mut out.diagnostics, state) {
+                            run(block, msg, ctx, out, cancelled, explicit_keep, state);
                             taken = true;
                             break;
                         }
                     }
                     if !taken {
                         if let Some(block) = else_block {
-                            run(block, msg, ctx, out, cancelled, explicit_keep);
+                            run(block, msg, ctx, out, cancelled, explicit_keep, state);
                         }
                     }
                 }
@@ -2530,6 +3776,18 @@ pub fn evaluate_sieve(script: &SieveScript, msg: &Message, ctx: &SieveContext) -
     }
     let mut out = SieveOutcome::default();
     let (mut cancelled, mut explicit_keep) = (false, false);
+    let mut state = EvalState {
+        vars: VariableStore::new(),
+        expand: script.requires.iter().any(|r| r == "variables"),
+        current_part: None,
+        duplicate_record: Vec::new(),
+        included_once: Vec::new(),
+        include_stack: Vec::new(),
+        break_flag: false,
+        return_flag: false,
+        edited_headers: Vec::new(),
+        headers_started: false,
+    };
     run(
         &script.commands,
         msg,
@@ -2537,8 +3795,12 @@ pub fn evaluate_sieve(script: &SieveScript, msg: &Message, ctx: &SieveContext) -
         &mut out,
         &mut cancelled,
         &mut explicit_keep,
+        &mut state,
     );
     out.implicit_keep = !cancelled && !explicit_keep;
+    out.variables = state.vars.snapshot();
+    out.duplicate_keys_to_record = state.duplicate_record;
+    out.edited_headers = state.edited_headers;
     out
 }
 
@@ -5104,13 +6366,11 @@ mod tests {
             "{:?}",
             validate_sieve(&parsed)
         );
-        // Known-but-unimplemented capability is named, not silent
-        // ("date" itself is implemented since RFC 5260 landed).
+        // variables is implemented (RFC 5229, sieve_ext):
+        // requiring it alone validates clean.
         let parsed = parse_sieve("require \"variables\"; keep;").unwrap();
         assert!(
-            validate_sieve(&parsed)
-                .iter()
-                .any(|d| d.message.contains("variables") && d.message.contains("not implemented")),
+            validate_sieve(&parsed).is_empty(),
             "{:?}",
             validate_sieve(&parsed)
         );
@@ -5267,7 +6527,7 @@ mod tests {
         assert!(parse_sieve(&"keep;".repeat(MAX_SIEVE_SCRIPT_BYTES)).is_err());
         // Unsupported extension command/test/tag: explicit error,
         // never silently ignored.
-        assert!(parse_sieve("require \"editheader\"; addheader \"X\" \"y\";").is_err());
+        assert!(parse_sieve("require \"editheader\"; addheader \"X\" \"y\";").is_ok());
         assert!(parse_sieve("if date :is \"day\" \"1\" { keep; }").is_err());
         assert!(parse_sieve("keep :frobnicate;").is_err());
         assert!(parse_sieve("vacation :frobnicate \"away\";").is_err());
@@ -5365,9 +6625,18 @@ mod tests {
             "{:?}",
             out.diagnostics
         );
-        // Variables two-string flag form refused by name.
-        let e = parse_sieve("require \"imap4flags\"; setflag \"myvar\" \"\\\\Seen\";").unwrap_err();
-        assert!(e.message.contains("variables"), "{e}");
+        // Variables two-string flag form now implemented
+        // (RFC 5229 + 5232): parses to FlagVariable, and
+        // validation names the missing "variables" require.
+        let parsed =
+            parse_sieve("require \"imap4flags\"; setflag \"myvar\" \"\\\\Seen\";").unwrap();
+        assert!(matches!(
+            parsed.commands[1],
+            SieveCommand::Action(SieveAction::FlagVariable { .. })
+        ));
+        assert!(validate_sieve(&parsed)
+            .iter()
+            .any(|d| d.message.contains("variables")));
     }
 
     #[test]
@@ -5582,16 +6851,15 @@ mod tests {
             "{:?}",
             out.diagnostics
         );
-        // Missing require is an error; "date" is no longer an
-        // unsupported-capability warning, "index" still is.
+        // Missing require is an error; "date" and "index" are
+        // both implemented, no unsupported warning remains.
         let parsed = parse_sieve("if currentdate :is \"year\" \"2023\" { keep; }").unwrap();
         assert!(validate_sieve(&parsed).iter().any(|d| {
             d.severity == SieveSeverity::Error && d.message.contains("needs require \"date\"")
         }));
         let parsed = parse_sieve("require [\"date\", \"index\"]; keep;").unwrap();
         let diags = validate_sieve(&parsed);
-        assert_eq!(diags.len(), 1, "{diags:?}");
-        assert!(diags[0].message.contains("\"index\" is not implemented"));
+        assert!(diags.is_empty(), "{diags:?}");
         // Parse refusals, each by name.
         for script in [
             "require \"date\"; if date :zone \"+0000\" :originalzone \"date\" \"hour\" \"22\" { keep; }",
@@ -5601,7 +6869,7 @@ mod tests {
             "require \"date\"; if date :zone \"0530\" \"date\" \"hour\" \"22\" { keep; }",
             "require \"date\"; if date :zone \"+0000\" :zone \"-0500\" \"date\" \"hour\" \"22\" { keep; }",
             "require \"date\"; if date \"date\" \"century\" \"21\" { keep; }",
-            "require [\"date\", \"index\"]; if date :index 2 \"received\" \"hour\" \"22\" { keep; }",
+            "require [\"date\", \"index\"]; if date :index 0 \"date\" \"hour\" \"22\" { keep; }",
             "if header :zone \"+0000\" :is \"Subject\" \"x\" { keep; }",
             "require \"date\"; if date [\"date\"] \"hour\" \"22\" { keep; }",
         ] {
@@ -5621,6 +6889,7 @@ mod tests {
                         comparator: Comparator::AsciiCasemap,
                         zone_offset_minutes: Some(99_999),
                         original_zone: true,
+                        index: None,
                     },
                     vec![SieveCommand::Action(SieveAction::Discard)],
                 )],
@@ -5670,5 +6939,100 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sieve_extensions_end_to_end_preview() {
+        // Whole family: variables+matches captures, subaddress,
+        // relational count/value, index, duplicate, editheader,
+        // ihave, mailbox/special-use, spam/virus, include,
+        // foreverypart/extracttext/break.
+        let script = r#"
+require ["variables","subaddress","relational","comparator-i;ascii-numeric","index","duplicate","editheader","ihave","mailbox","special-use","spamtest","virustest","include","foreverypart","mime","fileinto"];
+if address :detail :is "to" "billing" { set "tag" "billing"; }
+if header :matches "Subject" "Invoice *" { set "num" "${1}"; }
+if header :count "ge" "To" "1" { set "counted" "yes"; }
+if string :value "gt" :comparator "i;ascii-numeric" "${num}" "9" { set "big" "yes"; }
+if ihave "fileinto" { set "have" "yes"; }
+if mailboxexists ["INBOX", "\\Sent"] { set "boxes" "yes"; }
+if spamtest :percent :value "ge" "50" { set "spam" "yes"; }
+if virustest :value "lt" "10" { set "clean" "yes"; }
+if duplicate { set "dup" "yes"; }
+addheader "X-Tag" "${tag}";
+deleteheader :index 1 "X-Tag";
+addheader :last "X-Num" "${num}";
+include :optional "helpers";
+foreverypart {
+  if header :contains "Content-Type" "text/plain" {
+    extracttext :first 5 "snippet";
+    break;
+  }
+}
+if string :is "${tag}" "billing" { fileinto :create :specialuse "\\Sent" "Sent"; }
+"#;
+        let parsed = parse_sieve(script).unwrap();
+        assert!(
+            validate_sieve(&parsed).is_empty(),
+            "{:?}",
+            validate_sieve(&parsed)
+        );
+        let mut m = msg("alice@example.com", "Invoice 42");
+        m.to = vec![Address::new(None, "me+billing@example.com")];
+        let ctx = SieveContext {
+            now_unix: Some(1_700_000_000),
+            capabilities: vec!["fileinto".into()],
+            known_mailboxes: vec!["INBOX".into(), "Sent".into()],
+            special_use_mailboxes: vec![("\\Sent".into(), "Sent".into())],
+            spam_percent: Some(80),
+            virus_percent: Some(0),
+            included_scripts: vec![(
+                "helpers".into(),
+                "require \"variables\"; set \"included\" \"yes\";".into(),
+            )],
+            ..Default::default()
+        };
+        let out = evaluate_sieve(&parsed, &m, &ctx);
+        let var = |name: &str| {
+            out.variables
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(var("tag").as_deref(), Some("billing"));
+        assert_eq!(var("num").as_deref(), Some("42"));
+        assert_eq!(var("counted").as_deref(), Some("yes"));
+        assert_eq!(var("big").as_deref(), Some("yes"));
+        assert_eq!(var("have").as_deref(), Some("yes"));
+        assert_eq!(var("boxes").as_deref(), Some("yes"));
+        assert_eq!(var("spam").as_deref(), Some("yes"));
+        assert_eq!(var("clean").as_deref(), Some("yes"));
+        assert_eq!(var("dup"), None, "first sight is not a duplicate");
+        assert_eq!(out.duplicate_keys_to_record.len(), 1);
+        assert_eq!(var("included").as_deref(), Some("yes"));
+        assert_eq!(var("snippet").as_deref(), Some("hello"));
+        assert!(out
+            .edited_headers
+            .iter()
+            .any(|(n, v)| n == "X-Num" && v == "42"));
+        assert!(!out.edited_headers.iter().any(|(n, _)| n == "X-Tag"));
+        assert!(out.actions.iter().any(|a| matches!(
+            a,
+            SieveAction::FileInto { create: true, special_use: Some(attr), .. } if attr == "\\Sent"
+        )));
+        // Second sight inside the window is a duplicate.
+        let ctx2 = SieveContext {
+            duplicate_seen: vec![(out.duplicate_keys_to_record[0].clone(), 1_700_000_000)],
+            ..ctx.clone()
+        };
+        let out2 = evaluate_sieve(&parsed, &m, &ctx2);
+        assert!(out2.variables.iter().any(|(k, v)| k == "dup" && v == "yes"));
+        // Missing requires are named errors, not silent.
+        let bare = parse_sieve("if duplicate { discard; }").unwrap();
+        assert!(validate_sieve(&bare)
+            .iter()
+            .any(|d| d.message.contains("duplicate")));
+        // Hostile include names refused in validation.
+        let bad = parse_sieve("require \"include\"; include \"../etc\";").unwrap();
+        assert!(!validate_sieve(&bad).is_empty());
     }
 }

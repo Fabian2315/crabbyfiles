@@ -139,6 +139,25 @@ version (currently 0.2.0, pre-release; packaging prep on
   onChanged firing, executing extension code, and
   real-Windows Browser/TLS proof remain owed and are not
   claimed.
+### Mail: Sieve extensions family (2026-12-22)
+- **Sieve `index`/relational/variables/subaddress/duplicate/
+  editheader/ihave/mailbox/special-use/mime/foreverypart/
+  spamtest/virustest/include implemented**
+  (AI-assisted, Roshan-directed; chief lane 3), closing the
+  documented "recognised but not implemented" gap: new
+  `crates/crabby-mail/src/sieve_ext.rs` pure semantics wired
+  into the Sieve parser/validator/local preview evaluator.
+  Relational `:count`/`:value` incl. `i;ascii-numeric`, index
+  selection, subaddress parts, variables with modifiers and
+  match captures, duplicate ledger, editheader planning
+  (protected headers/CRLF injection refused), ihave,
+  mailboxexists/special-use/fileinto-`:create` planning,
+  spam/virus percent scores, mime/foreverypart walking with
+  break, include cycle/depth refusal. Bounded hostile-input
+  handling throughout; server-only facts caller-supplied,
+  never guessed. Honest limits: local preview only, no real
+  ManageSieve server proof, server storage/execution and GUI
+  surface unchanged.
 
 ### Files: per-volume routing for app delete paths (2026-12-22)
 - **Deletes now land in the file's own volume trash**
