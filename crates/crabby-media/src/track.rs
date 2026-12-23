@@ -720,6 +720,10 @@ enum IpcoProp {
     /// Crop width/height fractions, then signed horizontal
     /// and vertical centre-offset fractions.
     Clap(u32, u32, u32, u32, i32, u32, i32, u32),
+    /// Colour type, normalised: `nclx` or `icc ` (the
+    /// `prof`/`rICC` ICC forms share one slot per item).
+    Colr([u8; 4]),
+    Pixi,
     Other,
 }
 
@@ -958,7 +962,7 @@ fn parse_grpl(
     bytes: &[u8],
     payload: usize,
     end: usize,
-) -> Option<Vec<([u8; 4], u32, u32, Vec<u32>)>> {
+) -> Option<Vec<([u8; 4], u32, u32, Vec<u32>, Vec<u8>)>> {
     let mut groups = Vec::new();
     let mut at = payload;
     while at < end {
@@ -979,7 +983,17 @@ fn parse_grpl(
             ));
         }
         let version_flags = u32::from_be_bytes(body[..4].try_into().ok()?);
-        groups.push((kind.try_into().ok()?, version_flags, group_id, entities));
+        // Extension bytes after the entity list are
+        // grouping-type-specific (a `pymd` layer table);
+        // the caller exacts them for defined types.
+        let tail = body[12 + 4 * count as usize..].to_vec();
+        groups.push((
+            kind.try_into().ok()?,
+            version_flags,
+            group_id,
+            entities,
+            tail,
+        ));
         if groups.len() > 4096 {
             return None;
         }
@@ -1017,6 +1031,8 @@ fn parse_ipro(bytes: &[u8], payload: usize, end: usize) -> Option<()> {
             return None;
         }
         let (mut frma, mut schm, mut schi) = (0u32, 0u32, 0u32);
+        let mut scheme: Option<[u8; 4]> = None;
+        let mut tenc_body: Option<Vec<u8>> = None;
         let mut child = sinf_payload;
         while child < sinf_end {
             let (kind, child_payload, child_end) = isobmff_box(bytes, child, sinf_end)?;
@@ -1035,6 +1051,7 @@ fn parse_ipro(bytes: &[u8], payload: usize, end: usize) -> Option<()> {
                     // NUL-terminated string consumed whole
                     // (no bytes after its NUL).
                     let uri = &body[12.min(body.len())..];
+                    scheme = body.get(4..8).and_then(|v| v.try_into().ok());
                     if body.len() < 12
                         || body[..3] != [0, 0, 0]
                         || body[3] & !1 != 0
@@ -1054,8 +1071,12 @@ fn parse_ipro(bytes: &[u8], payload: usize, end: usize) -> Option<()> {
                     let mut inner = child_payload;
                     let mut child_types: Vec<[u8; 4]> = Vec::new();
                     while inner < child_end {
-                        let (kind, _, inner_end) = isobmff_box(bytes, inner, child_end)?;
+                        let (kind, inner_payload, inner_end) =
+                            isobmff_box(bytes, inner, child_end)?;
                         let kind: [u8; 4] = kind.try_into().ok()?;
+                        if &kind == b"tenc" {
+                            tenc_body = Some(bytes[inner_payload..inner_end].to_vec());
+                        }
                         if child_types.contains(&kind) {
                             return None;
                         }
@@ -1075,10 +1096,57 @@ fn parse_ipro(bytes: &[u8], payload: usize, end: usize) -> Option<()> {
             // no stated scheme.
             return None;
         }
+        // Common-encryption schemes state their defaults
+        // in exactly one `tenc` (ISO/IEC 23001-7: version
+        // 0 for cenc/cbc1, version 1 with pattern blocks
+        // for cens/cbcs); a `tenc` under any other scheme
+        // names defaults no scheme defines.
+        let cenc_version = match scheme.as_ref() {
+            Some(b"cenc" | b"cbc1") => Some(0u8),
+            Some(b"cens" | b"cbcs") => Some(1u8),
+            _ => None,
+        };
+        match (cenc_version, &tenc_body) {
+            (Some(version), Some(body)) if tenc_exact(body, version) => {}
+            (None, None) => {}
+            _ => return None,
+        }
         entries += 1;
         at = sinf_end;
     }
     (entries == count).then_some(())
+}
+
+/// Whether a `tenc` body is exactly the ISO/IEC
+/// 23001-7 TrackEncryptionBox of the given version:
+/// flags and reserved byte zero, version 1 carrying
+/// the crypt/skip pattern byte, `default_isProtected`
+/// 0 or 1, `default_Per_Sample_IV_Size` 0, 8, or 16,
+/// the 16-byte `default_KID`, and — only when
+/// protected with per-sample IV size 0 — a constant
+/// IV of 8 or 16 bytes, consumed whole.
+fn tenc_exact(body: &[u8], version: u8) -> bool {
+    if body.len() < 5 || body[0] != version || body[1..5] != [0, 0, 0, 0] {
+        return false;
+    }
+    let mut at = 5usize;
+    if version == 1 {
+        at += 1; // crypt/skip pattern byte
+    }
+    let (Some(&protected), Some(&iv_size)) = (body.get(at), body.get(at + 1)) else {
+        return false;
+    };
+    if protected > 1 || !matches!(iv_size, 0 | 8 | 16) || (protected == 0 && iv_size != 0) {
+        return false;
+    }
+    at += 2 + 16; // isProtected, IV size, KID
+    if protected == 1 && iv_size == 0 {
+        match body.get(at) {
+            Some(&size @ (8 | 16)) => at += 1 + size as usize,
+            _ => return false,
+        }
+    }
+    at == body.len()
 }
 
 /// Parse a `meta` > `keys` box exactly: a version-0
@@ -1086,7 +1154,7 @@ fn parse_ipro(bytes: &[u8], payload: usize, end: usize) -> Option<()> {
 /// each (size, namespace fourcc, non-empty NUL-free
 /// name) consumed whole. A malformed key table names
 /// metadata keys no reader can agree on.
-fn parse_keys(bytes: &[u8], payload: usize, end: usize) -> Option<()> {
+fn parse_keys(bytes: &[u8], payload: usize, end: usize) -> Option<u32> {
     if end - payload < 8 || bytes[payload..payload + 4] != [0, 0, 0, 0] {
         return None;
     }
@@ -1095,6 +1163,7 @@ fn parse_keys(bytes: &[u8], payload: usize, end: usize) -> Option<()> {
         return None;
     }
     let mut at = payload + 8;
+    let mut seen: Vec<([u8; 4], Vec<u8>)> = Vec::new();
     for _ in 0..count {
         let size = u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize;
         if size < 9 || at + size > end {
@@ -1104,9 +1173,16 @@ fn parse_keys(bytes: &[u8], payload: usize, end: usize) -> Option<()> {
         if entry[4..8] == [0, 0, 0, 0] || entry[8..].contains(&0) {
             return None; // namespace fourcc and a real name
         }
+        // One entry per (namespace, name): a duplicate
+        // makes two ilst indices name the same key.
+        let key: ([u8; 4], Vec<u8>) = (entry[4..8].try_into().ok()?, entry[8..].to_vec());
+        if seen.contains(&key) {
+            return None;
+        }
+        seen.push(key);
         at += size;
     }
-    (at == end).then_some(())
+    (at == end).then_some(count)
 }
 
 /// Whether a `tmap` item body is exactly a version-0
@@ -1179,9 +1255,14 @@ fn tmap_body_exact(body: &[u8]) -> bool {
 /// postfix stack never underflows, ends with exactly
 /// one value, and no byte trails the tokens.
 fn sato_body_exact(body: &[u8], inputs: usize) -> bool {
-    if body.len() < 2 || body[0] & 0xFC != 0 || body[1] == 0 {
+    // Input tokens name at most 32 dimg inputs, and
+    // every named input must be used by the expression:
+    // an unused input is a derivation input the output
+    // does not derive from.
+    if body.len() < 2 || body[0] & 0xFC != 0 || body[1] == 0 || inputs > 32 {
         return false;
     }
+    let mut used = [false; 32];
     let constant_bytes = 1usize << (body[0] & 0x03);
     let mut at = 2usize;
     let mut stack = 0usize;
@@ -1202,6 +1283,7 @@ fn sato_body_exact(body: &[u8], inputs: usize) -> bool {
                 if token as usize > inputs {
                     return false;
                 }
+                used[token as usize - 1] = true;
                 stack += 1;
             }
             64..=67 => {
@@ -1218,7 +1300,7 @@ fn sato_body_exact(body: &[u8], inputs: usize) -> bool {
             _ => return false, // reserved token
         }
     }
-    at == body.len() && stack == 1
+    at == body.len() && stack == 1 && used[..inputs].iter().all(|u| *u)
 }
 
 /// ISOBMFF image (AVIF/HEIC/HEIF) dimensions from the
@@ -1276,7 +1358,16 @@ fn sato_body_exact(body: &[u8], inputs: usize) -> bool {
 /// self/cyclic group entity), a duplicate or malformed
 /// `ipro` protection table (empty or scheme-less
 /// `schi`, unknown `sinf` children), duplicate or
-/// malformed `xml `/`bxml`/`keys` meta boxes, and a
+/// malformed `xml `/`bxml`/`keys`/`ilst` meta boxes
+/// (ilst indices naming keys, duplicate keys refused),
+/// malformed or duplicate-per-item `colr`/`pixi`, a
+/// `pymd` layer extension that is not one
+/// falling-binning record per layer, `brst`/`eqiv`/
+/// `stem` groups contradicting their semantics, an
+/// `altr` group holding a `tmap` without its base (or
+/// with its gain map), a `sato` leaving a `dimg` input
+/// unused or naming over 32, a common-encryption
+/// `sinf` without an exact scheme-versioned `tenc`, and a
 /// second `ftyp`
 /// likewise fail closed. A grid payload is exactly its
 /// header and an overlay payload its header plus one
@@ -1319,11 +1410,14 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut saw_meta = false;
     let mut saw_dinf = false;
     let mut saw_grpl = false;
-    let mut groups: Vec<([u8; 4], u32, u32, Vec<u32>)> = Vec::new();
+    let mut groups: Vec<([u8; 4], u32, u32, Vec<u32>, Vec<u8>)> = Vec::new();
     let mut saw_ipro = false;
     let mut saw_xml = false;
     let mut saw_bxml = false;
     let mut saw_keys = false;
+    let mut keys_count: Option<u32> = None;
+    let mut saw_ilst = false;
+    let mut ilst_indices: Vec<u32> = Vec::new();
     let mut saw_iinf = false;
     let mut saw_hdlr = false;
     let mut idat: Option<(usize, usize)> = None;
@@ -1497,6 +1591,37 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                                                 return None;
                                             }
                                             props.push((*b"auxC", IpcoProp::Other));
+                                        }
+                                        // Colour: nclx CICP (u16s + full-range
+                                        // flag byte, reserved bits zero) or a
+                                        // non-empty ICC profile (prof/rICC).
+                                        b"colr" => {
+                                            let colour_type: [u8; 4] = match prop_bytes.get(..4) {
+                                                Some(b"nclx")
+                                                    if prop_bytes.len() == 11
+                                                        && prop_bytes[10] & 0x7F == 0 =>
+                                                {
+                                                    *b"nclx"
+                                                }
+                                                Some(b"prof" | b"rICC") if prop_bytes.len() > 4 => {
+                                                    *b"icc "
+                                                }
+                                                _ => return None,
+                                            };
+                                            props.push((*b"colr", IpcoProp::Colr(colour_type)));
+                                        }
+                                        // Pixel info: v0, channel count, one
+                                        // nonzero bits byte per channel, whole.
+                                        b"pixi" => {
+                                            if prop_bytes.len() < 6
+                                                || prop_bytes[..4] != [0, 0, 0, 0]
+                                                || prop_bytes[4] == 0
+                                                || prop_bytes.len() != 5 + prop_bytes[4] as usize
+                                                || prop_bytes[5..].contains(&0)
+                                            {
+                                                return None;
+                                            }
+                                            props.push((*b"pixi", IpcoProp::Pixi));
                                         }
                                         _ => props.push((kind.try_into().ok()?, IpcoProp::Other)),
                                     }
@@ -1710,7 +1835,51 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                             return None; // one metadata key table
                         }
                         saw_keys = true;
-                        parse_keys(bytes, payload, child_end)?;
+                        keys_count = Some(parse_keys(bytes, payload, child_end)?);
+                    }
+                    b"ilst" => {
+                        if saw_ilst {
+                            return None;
+                        }
+                        saw_ilst = true;
+                        // Item box type is its 1-based keys index;
+                        // each carries at least one data value
+                        // (type-set byte zero). Range checked
+                        // after the walk (box order may vary).
+                        let mut item = payload;
+                        while item < child_end {
+                            let (kind, item_payload, item_end) =
+                                isobmff_box(bytes, item, child_end)?;
+                            let index = u32::from_be_bytes(kind.try_into().ok()?);
+                            if index == 0 || ilst_indices.contains(&index) {
+                                return None;
+                            }
+                            ilst_indices.push(index);
+                            if ilst_indices.len() > 4096 {
+                                return None;
+                            }
+                            let mut data = 0u32;
+                            let mut inner = item_payload;
+                            while inner < item_end {
+                                let (kind, inner_payload, inner_end) =
+                                    isobmff_box(bytes, inner, item_end)?;
+                                if kind == b"data" {
+                                    data += 1;
+                                    let body = &bytes[inner_payload..inner_end];
+                                    if body.len() < 8 || body[0] != 0 {
+                                        return None;
+                                    }
+                                }
+                                inner = inner_end;
+                            }
+                            if data == 0 {
+                                return None;
+                            }
+                            item = item_end;
+                        }
+                        if ilst_indices.is_empty() {
+                            return None;
+                        }
                     }
                     b"meta" => {
                         return None; // meta does not nest in meta
@@ -1721,6 +1890,9 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             }
         }
         at = box_end;
+    }
+    if saw_ilst && !keys_count.is_some_and(|c| ilst_indices.iter().all(|i| *i <= c)) {
+        return None; // ilst indices name keys that exist
     }
     let mut largest = largest?;
     // Every clap crop fits the caps and the largest-ispe
@@ -1823,7 +1995,7 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     // resolve to a track or another group, which this
     // still-image walk does not model; an unknown
     // grouping type is inert beyond its structure.
-    let mut group_ids: Vec<u32> = groups.iter().map(|(_, _, id, _)| *id).collect();
+    let mut group_ids: Vec<u32> = groups.iter().map(|(_, _, id, ..)| *id).collect();
     group_ids.sort_unstable();
     if group_ids.windows(2).any(|pair| pair[0] == pair[1])
         || group_ids
@@ -1834,7 +2006,9 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
     let mut altr_entities: Vec<u32> = Vec::new();
     let mut ster_entities: Vec<u32> = Vec::new();
-    for (kind, version_flags, group_id, entities) in &groups {
+    let mut eqiv_entities: Vec<u32> = Vec::new();
+    let mut stem_entities: Vec<u32> = Vec::new();
+    for (kind, version_flags, group_id, entities, tail) in &groups {
         let mut sorted = entities.clone();
         sorted.sort_unstable();
         if sorted.windows(2).any(|pair| pair[0] == pair[1])
@@ -1844,13 +2018,74 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         {
             return None;
         }
-        if matches!(kind, b"altr" | b"ster" | b"pymd" | b"brst") && *version_flags != 0 {
+        if matches!(
+            kind,
+            b"altr" | b"ster" | b"pymd" | b"brst" | b"eqiv" | b"stem"
+        ) && *version_flags != 0
+        {
             return None;
         }
-        if matches!(kind, b"altr" | b"pymd" | b"brst") && entities.len() < 2 {
-            // Alternatives, pyramid layers, and burst
-            // captures are each a plurality by definition.
-            return None;
+        if matches!(kind, b"altr" | b"pymd" | b"eqiv") && entities.len() < 2 {
+            return None; // alternatives/layers/equivalents are plural
+        }
+        if kind == b"stem" && entities.len() != 3 {
+            return None; // stereo pair plus monoscopic fallback
+        }
+        if kind == b"brst" {
+            // Burst image items, or the single image-sequence
+            // track form (sole entity names no declared item);
+            // a mixture is neither form.
+            let declared = entities.iter().filter(|e| item_at(**e).is_some()).count();
+            if (entities.len() == 1 && declared == 1)
+                || (entities.len() > 1 && declared != entities.len())
+            {
+                return None;
+            }
+        }
+        if kind == b"pymd" && !tail.is_empty() {
+            // Layer extension: one record per entity (binning
+            // u16, tile rows/columns u32), entities ordered
+            // lowest to highest resolution, so binning
+            // strictly falls to the base layer's 1.
+            if tail.len() != entities.len() * 10 {
+                return None;
+            }
+            let mut previous = u16::MAX;
+            for (i, record) in tail.chunks_exact(10).enumerate() {
+                let binning = u16::from_be_bytes(record[..2].try_into().ok()?);
+                let rows = u32::from_be_bytes(record[2..6].try_into().ok()?);
+                let cols = u32::from_be_bytes(record[6..10].try_into().ok()?);
+                if binning == 0
+                    || binning >= previous
+                    || rows == 0
+                    || cols == 0
+                    || (i + 1 == entities.len() && binning != 1)
+                {
+                    return None;
+                }
+                previous = binning;
+            }
+        }
+        if kind == b"altr" {
+            // An altr group containing a tmap contains its
+            // base image (the alternatives), never its gain map.
+            for entity in entities {
+                if let Some(at) = item_at(*entity) {
+                    if &items[at].1 == b"tmap" {
+                        let inputs = references
+                            .iter()
+                            .find(|(k, from, _)| k == b"dimg" && from == entity)
+                            .map(|(_, _, to)| to);
+                        match inputs {
+                            Some(to)
+                                if to.len() == 2
+                                    && entities.contains(&to[0])
+                                    && !entities.contains(&to[1]) => {}
+                            _ => return None,
+                        }
+                    }
+                }
+            }
         }
         if kind == b"altr" {
             altr_entities.extend_from_slice(entities);
@@ -1861,18 +2096,34 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             }
             ster_entities.extend_from_slice(entities);
         }
-        if matches!(kind, b"altr" | b"ster" | b"pymd" | b"brst") {
+        if kind == b"eqiv" {
+            eqiv_entities.extend_from_slice(entities);
+        }
+        if kind == b"stem" {
+            stem_entities.extend_from_slice(entities);
+        }
+        if matches!(
+            kind,
+            b"altr" | b"ster" | b"pymd" | b"brst" | b"eqiv" | b"stem"
+        ) {
             for entity in entities {
                 if let Some(at) = item_at(*entity) {
                     let (_, item_type, hidden) = &items[at];
-                    if matches!(item_type, b"Exif" | b"mime") || (kind == b"ster" && *hidden) {
+                    if matches!(item_type, b"Exif" | b"mime")
+                        || (matches!(kind, b"ster" | b"eqiv" | b"stem") && *hidden)
+                    {
                         return None;
                     }
                 }
             }
         }
     }
-    for mapped in [&mut altr_entities, &mut ster_entities] {
+    for mapped in [
+        &mut altr_entities,
+        &mut ster_entities,
+        &mut eqiv_entities,
+        &mut stem_entities,
+    ] {
         mapped.sort_unstable();
         if mapped.windows(2).any(|pair| pair[0] == pair[1]) {
             return None;
@@ -1893,7 +2144,7 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             if *next < entities.len() {
                 let entity = entities[*next];
                 *next += 1;
-                if let Some(target) = groups.iter().position(|(_, _, id, _)| *id == entity) {
+                if let Some(target) = groups.iter().position(|(_, _, id, ..)| *id == entity) {
                     match group_colour[target] {
                         1 => return None, // containment cycle
                         0 => {
@@ -1938,8 +2189,14 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     for (item_id, index, _) in &associations {
         let at = item_at(*item_id)?;
         let (kind, prop) = props.get(index - 1)?;
-        if matches!(kind, b"ispe" | b"clap" | b"irot" | b"imir" | b"auxC") {
+        if matches!(
+            kind,
+            b"ispe" | b"clap" | b"irot" | b"imir" | b"auxC" | b"pixi"
+        ) {
             singletons.push((*item_id, *kind));
+        }
+        if let IpcoProp::Colr(colour_type) = prop {
+            singletons.push((*item_id, *colour_type));
         }
         if kind == b"irot" {
             item_rotated[at] = true;
@@ -1962,7 +2219,7 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                 item_canvas[at] = Some((*w, *h));
             }
             IpcoProp::Clap(..) => clap_items[index - 1].push(at),
-            IpcoProp::Other => {}
+            IpcoProp::Colr(_) | IpcoProp::Pixi | IpcoProp::Other => {}
         }
     }
     singletons.sort_unstable();
@@ -9520,6 +9777,17 @@ mod proof223b_tests {
         };
         let mut good_sinf_children = frma.clone();
         good_sinf_children.extend_from_slice(&schm(0));
+        // proof231: a cenc scheme states its defaults in
+        // an exact schi/tenc, so the good form carries one.
+        good_sinf_children.extend_from_slice(&bx(
+            b"schi",
+            &bx(
+                b"tenc",
+                &[
+                    0, 0, 0, 0, 0, 1, 8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+                ],
+            ),
+        ));
         let good = ipro(0, 1, &sinf(&good_sinf_children));
         assert!(
             cover_from("image/heic", &p226_heic(&good, ok)).is_some(),
@@ -9909,15 +10177,20 @@ mod proof223b_tests {
             .is_some(),
             "256*in1+in2 sato"
         );
-        for (payload, label) in [
-            (&[0u8, 2, 1, 64][..], "unary negation of in1"),
+        // proof231: every dimg input must be used, so
+        // these single-input expressions name one input
+        // (the constant names none, over one input it
+        // would leave that input unused).
+        for (inputs, payload, label) in [
+            (&[1u32][..], &[0u8, 2, 1, 64][..], "unary negation of in1"),
             (
-                &[3u8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 7][..],
-                "64-bit constant alone",
+                &[1u32][..],
+                &[3u8, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 7, 128][..],
+                "64-bit constant plus in1",
             ),
         ] {
             assert!(
-                cover_from("image/heic", &p230_derived(b"sato", &[1, 3], payload)).is_some(),
+                cover_from("image/heic", &p230_derived(b"sato", inputs, payload)).is_some(),
                 "{label}"
             );
         }
@@ -10065,7 +10338,15 @@ mod proof223b_tests {
             body.extend_from_slice(&bx(b"sinf", sinf_children));
             bx(b"ipro", &body)
         };
-        let schi = bx(b"schi", &bx(b"tenc", &[0, 0, 0, 0]));
+        let schi = bx(
+            b"schi",
+            &bx(
+                b"tenc",
+                &[
+                    0, 0, 0, 0, 0, 1, 8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+                ],
+            ),
+        );
         let mut good = frma.clone();
         good.extend_from_slice(&schm(b"cenc", b""));
         good.extend_from_slice(&schi);
@@ -10082,8 +10363,18 @@ mod proof223b_tests {
         unknown_child.extend_from_slice(&bx(b"free", b"planted!"));
         let mut dup_schi_child = frma.clone();
         dup_schi_child.extend_from_slice(&schm(b"cenc", b""));
-        let mut two_tenc = bx(b"tenc", &[0, 0, 0, 0]);
-        two_tenc.extend_from_slice(&bx(b"tenc", &[0, 0, 0, 0]));
+        let mut two_tenc = bx(
+            b"tenc",
+            &[
+                0, 0, 0, 0, 0, 1, 8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+            ],
+        );
+        two_tenc.extend_from_slice(&bx(
+            b"tenc",
+            &[
+                0, 0, 0, 0, 0, 1, 8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+            ],
+        ));
         dup_schi_child.extend_from_slice(&bx(b"schi", &two_tenc));
         let mut bad_uri = frma.clone();
         bad_uri.extend_from_slice(&schm(b"cenc", b"a\0b\0"));
@@ -10176,6 +10467,531 @@ mod proof223b_tests {
             ),
             (keys(0, 1, &entry(b"mdta", b"")), "keys name empty"),
             (keys(0, 1, &keys_trailing), "keys trailing bytes"),
+        ] {
+            assert!(
+                cover_from("image/heic", &p226_heic(&extra, ok)).is_none(),
+                "{label}"
+            );
+        }
+    }
+    // ---- proof231 seeded helpers ----
+    fn p231_group(kind: &[u8; 4], gid: u32, entities: &[u32], tail: &[u8]) -> Vec<u8> {
+        let mut body = 0u32.to_be_bytes().to_vec();
+        body.extend_from_slice(&gid.to_be_bytes());
+        body.extend_from_slice(&(entities.len() as u32).to_be_bytes());
+        for e in entities {
+            body.extend_from_slice(&e.to_be_bytes());
+        }
+        body.extend_from_slice(tail);
+        bx(b"grpl", &bx(kind, &body))
+    }
+    fn p231_layer(binning: u16, rows: u32, cols: u32) -> Vec<u8> {
+        let mut v = binning.to_be_bytes().to_vec();
+        v.extend_from_slice(&rows.to_be_bytes());
+        v.extend_from_slice(&cols.to_be_bytes());
+        v
+    }
+
+    #[test]
+    fn proof231_heif_pymd_layer_extension_exact() {
+        // A pymd extension, when present, is one layer
+        // record per entity (binning, tile rows, tile
+        // columns), entities ordered lowest to highest
+        // resolution so binning strictly falls to 1.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut tail = p231_layer(2, 1, 1);
+        tail.extend_from_slice(&p231_layer(1, 2, 2));
+        assert!(
+            cover_from(
+                "image/heic",
+                &p226_heic(&p231_group(b"pymd", 100, &[1, 2], &tail), ok)
+            )
+            .is_some(),
+            "exact pymd layers"
+        );
+        assert!(
+            cover_from(
+                "image/heic",
+                &p226_heic(&p231_group(b"pymd", 100, &[1, 2], &[]), ok)
+            )
+            .is_some(),
+            "pymd no extension"
+        );
+        let mut zero_binning = p231_layer(0, 1, 1);
+        zero_binning.extend_from_slice(&p231_layer(1, 1, 1));
+        let mut zero_rows = p231_layer(2, 0, 1);
+        zero_rows.extend_from_slice(&p231_layer(1, 1, 1));
+        let mut flat = p231_layer(1, 1, 1);
+        flat.extend_from_slice(&p231_layer(1, 1, 1));
+        let mut rising = p231_layer(1, 1, 1);
+        rising.extend_from_slice(&p231_layer(2, 1, 1));
+        let mut not_base = p231_layer(4, 1, 1);
+        not_base.extend_from_slice(&p231_layer(2, 1, 1));
+        for (tail, label) in [
+            (vec![0u8; 4], "pymd tail not per-layer"),
+            (p231_layer(2, 1, 1), "pymd one record two layers"),
+            (
+                {
+                    let mut t = tail.clone();
+                    t.push(0);
+                    t
+                },
+                "pymd tail trailing byte",
+            ),
+            (zero_binning, "pymd binning zero"),
+            (zero_rows, "pymd tile rows zero"),
+            (flat, "pymd binning not falling"),
+            (rising, "pymd binning rising"),
+            (not_base, "pymd highest layer binning not 1"),
+        ] {
+            assert!(
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p231_group(b"pymd", 100, &[1, 2], &tail), ok)
+                )
+                .is_none(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof231_heif_brst_eqiv_stem_semantics() {
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        // brst: a set of burst items, or the single
+        // image-sequence track form (entity naming no
+        // declared item). Mixing a track entity with
+        // items is neither form.
+        assert!(
+            cover_from(
+                "image/heic",
+                &p226_heic(&p231_group(b"brst", 100, &[99], &[]), ok)
+            )
+            .is_some(),
+            "brst single track"
+        );
+        assert!(
+            cover_from(
+                "image/heic",
+                &p226_heic(&p231_group(b"brst", 100, &[1, 2], &[]), ok)
+            )
+            .is_some(),
+            "brst items"
+        );
+        // eqiv: equivalent displayed images (item and/or
+        // track entities), at least two, no metadata or
+        // hidden entity, an entity in only one eqiv.
+        assert!(
+            cover_from(
+                "image/heic",
+                &p226_heic(&p231_group(b"eqiv", 100, &[1, 99], &[]), ok)
+            )
+            .is_some(),
+            "eqiv item+track"
+        );
+        // stem: stereo pair plus monoscopic fallback:
+        // exactly three displayed images.
+        let items4 = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+            (4, b"hvc1", 0),
+        ];
+        let stem_ok = p_heic(
+            &items4,
+            None,
+            None,
+            &p231_group(b"stem", 100, &[1, 2, 4], &[]),
+            &ispe(640, 480),
+            &[],
+            Some(ok),
+            b"hevc-data",
+        );
+        assert!(
+            cover_from("image/heic", &stem_ok).is_some(),
+            "stem three images"
+        );
+        let two_eqiv;
+        // second group inside same grpl: rebuild manually
+        let mut g = Vec::new();
+        for (gid, ents) in [(100u32, [1u32, 2]), (101, [2, 99])] {
+            let mut body = 0u32.to_be_bytes().to_vec();
+            body.extend_from_slice(&gid.to_be_bytes());
+            body.extend_from_slice(&2u32.to_be_bytes());
+            for e in ents {
+                body.extend_from_slice(&e.to_be_bytes());
+            }
+            g.extend_from_slice(&bx(b"eqiv", &body));
+        }
+        two_eqiv = bx(b"grpl", &g);
+        for (extra, label) in [
+            (
+                p231_group(b"brst", 100, &[1, 99], &[]),
+                "brst item+track mixed",
+            ),
+            (p231_group(b"brst", 100, &[1], &[]), "brst single item"),
+            (p231_group(b"eqiv", 100, &[1], &[]), "eqiv one entity"),
+            (p231_group(b"eqiv", 100, &[1, 3], &[]), "eqiv Exif entity"),
+            (two_eqiv, "entity in two eqiv groups"),
+            (
+                p231_group(b"stem", 100, &[1, 2], &[]),
+                "stem pair without fallback",
+            ),
+            (
+                p231_group(b"stem", 100, &[1, 2, 3], &[]),
+                "stem Exif entity",
+            ),
+            (
+                p231_group(b"stem", 100, &[1, 2, 99, 98], &[]),
+                "stem four entities",
+            ),
+        ] {
+            assert!(
+                cover_from("image/heic", &p226_heic(&extra, ok)).is_none(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof231_heif_colr_pixi_exact_and_singleton() {
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let nclx = bx(b"colr", b"nclx\0\x01\0\x0d\0\x06\x80");
+        let prof = bx(b"colr", b"profICCxxxx");
+        let pixi = bx(b"pixi", &[0, 0, 0, 0, 3, 8, 8, 8]);
+        let build = |props: &[u8], ipma: &[u8]| {
+            p_heic(&items, None, None, &[], props, ipma, Some(ok), b"hevc-data")
+        };
+        let mut props = ispe(640, 480);
+        props.extend_from_slice(&nclx);
+        props.extend_from_slice(&prof);
+        props.extend_from_slice(&pixi);
+        assert!(
+            cover_from(
+                "image/heic",
+                &build(
+                    &props,
+                    &e_ipma(
+                        0,
+                        0,
+                        &[(1, &[(true, 1), (false, 2), (false, 3), (false, 4)])]
+                    )
+                )
+            )
+            .is_some(),
+            "nclx+prof+pixi"
+        );
+        for (bad, label) in [
+            (bx(b"colr", b"nclx\0\x01\0\x0d\0\x06"), "nclx truncated"),
+            (
+                bx(b"colr", b"nclx\0\x01\0\x0d\0\x06\x81"),
+                "nclx reserved range bits",
+            ),
+            (
+                bx(b"colr", b"nclx\0\x01\0\x0d\0\x06\x80\0"),
+                "nclx trailing",
+            ),
+            (bx(b"colr", b"prof"), "prof empty profile"),
+            (bx(b"colr", b"xxxx1234"), "colr unknown colour_type"),
+            (bx(b"pixi", &[0, 0, 0, 0, 0]), "pixi zero channels"),
+            (bx(b"pixi", &[0, 0, 0, 0, 3, 8, 8]), "pixi short channels"),
+            (bx(b"pixi", &[0, 0, 0, 0, 2, 8, 0]), "pixi zero bits"),
+            (bx(b"pixi", &[1, 0, 0, 0, 1, 8]), "pixi version nonzero"),
+            (bx(b"pixi", &[0, 0, 0, 0, 1, 8, 8]), "pixi trailing"),
+        ] {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&bad);
+            assert!(
+                cover_from("image/heic", &build(&props, &[])).is_none(),
+                "{label}"
+            );
+        }
+        // Two nclx (or two pixi) on one item: ambiguous.
+        let mut props = ispe(640, 480);
+        props.extend_from_slice(&nclx);
+        props.extend_from_slice(&nclx);
+        assert!(
+            cover_from(
+                "image/heic",
+                &build(
+                    &props,
+                    &e_ipma(0, 0, &[(1, &[(true, 1), (false, 2), (false, 3)])])
+                )
+            )
+            .is_none(),
+            "two nclx one item"
+        );
+        let mut props = ispe(640, 480);
+        props.extend_from_slice(&pixi);
+        props.extend_from_slice(&pixi);
+        assert!(
+            cover_from(
+                "image/heic",
+                &build(
+                    &props,
+                    &e_ipma(0, 0, &[(1, &[(true, 1), (false, 2), (false, 3)])])
+                )
+            )
+            .is_none(),
+            "two pixi one item"
+        );
+        // prof + rICC are both ICC forms: one ICC per item.
+        let mut props = ispe(640, 480);
+        props.extend_from_slice(&prof);
+        props.extend_from_slice(&bx(b"colr", b"rICCyyyy"));
+        assert!(
+            cover_from(
+                "image/heic",
+                &build(
+                    &props,
+                    &e_ipma(0, 0, &[(1, &[(true, 1), (false, 2), (false, 3)])])
+                )
+            )
+            .is_none(),
+            "prof+rICC one item"
+        );
+    }
+
+    #[test]
+    fn proof231_heif_tmap_altr_and_sato_input_use() {
+        // An altr group containing a tmap must contain
+        // its base input (alternatives), not its gain
+        // map (a hidden component, not an alternative).
+        let payload = p230_tmap_payload(false);
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"tmap", 0),
+            (3, b"hvc1", 1),
+            (4, b"hvc1", 1),
+        ];
+        let iref = e_iref(0, &[(b"dimg", 2, &[1, 3])]);
+        let iloc: &[(u16, u16, u16, &[(u32, u32)])] = &[
+            (1, 0, 0, &[(u32::MAX, 9)]),
+            (2, 0, 0, &[(u32::MAX, payload.len() as u32)]),
+        ];
+        let mut mdat = payload.clone();
+        mdat.resize(mdat.len().max(9), 0);
+        for (entities, expect, label) in [
+            (&[1u32, 2][..], true, "altr base+tmap"),
+            (&[2, 3][..], false, "altr tmap+gainmap"),
+            (&[2, 4][..], false, "altr tmap without base"),
+        ] {
+            let extra = p231_group(b"altr", 100, entities, &[]);
+            let file = p_heic(
+                &items,
+                None,
+                Some(&iref),
+                &extra,
+                &ispe(640, 480),
+                &[],
+                Some(iloc),
+                &mdat,
+            );
+            assert_eq!(cover_from("image/heic", &file).is_some(), expect, "{label}");
+        }
+        // sato: every dimg input must be named by a
+        // token, and at most 32 inputs can be named.
+        assert!(
+            cover_from("image/heic", &p230_derived(b"sato", &[1, 3], &[0, 1, 1])).is_none(),
+            "sato unused input"
+        );
+        assert!(
+            cover_from(
+                "image/heic",
+                &p230_derived(b"sato", &[1, 3], &[0, 5, 1, 2, 128, 1, 128])
+            )
+            .is_some(),
+            "sato input reused by tokens"
+        );
+    }
+
+    #[test]
+    fn proof231_heif_keys_ilst_exact() {
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let entry = |ns: &[u8; 4], name: &[u8]| {
+            let mut e = ((8 + name.len()) as u32).to_be_bytes().to_vec();
+            e.extend_from_slice(ns);
+            e.extend_from_slice(name);
+            e
+        };
+        let keys = |entries: &[u8], count: u32| {
+            let mut b = 0u32.to_be_bytes().to_vec();
+            b.extend_from_slice(&count.to_be_bytes());
+            b.extend_from_slice(entries);
+            bx(b"keys", &b)
+        };
+        let mut two = entry(b"mdta", b"com.example.a");
+        two.extend_from_slice(&entry(b"mdta", b"com.example.b"));
+        let good_keys = keys(&two, 2);
+        let data = bx(b"data", &[0, 0, 0, 1, 0, 0, 0, 0, b'v']);
+        let item = |index: u32, children: &[u8]| bx(&index.to_be_bytes(), children);
+        let ilst = bx(b"ilst", &item(2, &data));
+        let mut extra = good_keys.clone();
+        extra.extend_from_slice(&ilst);
+        assert!(
+            cover_from("image/heic", &p226_heic(&extra, ok)).is_some(),
+            "keys+ilst index 2"
+        );
+        let mut dup_keys_entries = entry(b"mdta", b"com.example.a");
+        dup_keys_entries.extend_from_slice(&entry(b"mdta", b"com.example.a"));
+        let mut dup_item = item(1, &data);
+        dup_item.extend_from_slice(&item(1, &data));
+        for (extra, label) in [
+            (ilst.clone(), "ilst without keys"),
+            (
+                {
+                    let mut e = good_keys.clone();
+                    e.extend_from_slice(&bx(b"ilst", &item(3, &data)));
+                    e
+                },
+                "ilst index past keys",
+            ),
+            (
+                {
+                    let mut e = good_keys.clone();
+                    e.extend_from_slice(&bx(b"ilst", &item(0, &data)));
+                    e
+                },
+                "ilst index zero",
+            ),
+            (
+                {
+                    let mut e = good_keys.clone();
+                    e.extend_from_slice(&bx(b"ilst", &dup_item));
+                    e
+                },
+                "ilst duplicate index",
+            ),
+            (
+                {
+                    let mut e = good_keys.clone();
+                    e.extend_from_slice(&bx(b"ilst", &item(1, &[])));
+                    e
+                },
+                "ilst item no data",
+            ),
+            (
+                {
+                    let mut e = good_keys.clone();
+                    e.extend_from_slice(&bx(
+                        b"ilst",
+                        &item(1, &bx(b"data", &[1, 0, 0, 1, 0, 0, 0, 0, b'v'])),
+                    ));
+                    e
+                },
+                "data type-set nonzero",
+            ),
+            (
+                {
+                    let mut e = good_keys.clone();
+                    e.extend_from_slice(&bx(b"ilst", &item(1, &bx(b"data", &[0, 0, 0, 1]))));
+                    e
+                },
+                "data truncated header",
+            ),
+            (
+                {
+                    let mut e = extra.clone();
+                    e.extend_from_slice(&ilst);
+                    e
+                },
+                "duplicate ilst",
+            ),
+            (keys(&dup_keys_entries, 2), "duplicate keys entry"),
+        ] {
+            assert!(
+                cover_from("image/heic", &p226_heic(&extra, ok)).is_none(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof231_heif_schi_tenc_exact() {
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let frma = bx(b"frma", b"hvc1");
+        let schm = |scheme: &[u8; 4]| {
+            let mut b = vec![0u8, 0, 0, 0];
+            b.extend_from_slice(scheme);
+            b.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            bx(b"schm", &b)
+        };
+        let tenc = |version: u8, pattern: Option<u8>, protected: u8, iv: u8, tail: &[u8]| {
+            let mut b = vec![version, 0, 0, 0, 0];
+            if let Some(p) = pattern {
+                b.push(p);
+            }
+            b.push(protected);
+            b.push(iv);
+            b.extend_from_slice(&[7u8; 16]);
+            b.extend_from_slice(tail);
+            bx(b"tenc", &b)
+        };
+        let ipro = |scheme: &[u8; 4], schi_children: Option<&[u8]>| {
+            let mut sinf = frma.clone();
+            sinf.extend_from_slice(&schm(scheme));
+            if let Some(c) = schi_children {
+                sinf.extend_from_slice(&bx(b"schi", c));
+            }
+            let mut b = 0u32.to_be_bytes().to_vec();
+            b.extend_from_slice(&1u16.to_be_bytes());
+            b.extend_from_slice(&bx(b"sinf", &sinf));
+            bx(b"ipro", &b)
+        };
+        let good_v0 = tenc(0, None, 1, 8, &[]);
+        let mut const_iv = vec![16u8];
+        const_iv.extend_from_slice(&[9u8; 16]);
+        let good_v1 = tenc(1, Some(0x19), 1, 0, &const_iv);
+        for (extra, label) in [
+            (ipro(b"cenc", Some(&good_v0)), "cenc tenc v0"),
+            (ipro(b"cbcs", Some(&good_v1)), "cbcs tenc v1 constant IV"),
+            (
+                ipro(b"cenc", Some(&tenc(0, None, 0, 0, &[]))),
+                "tenc not protected",
+            ),
+        ] {
+            assert!(
+                cover_from("image/heic", &p226_heic(&extra, ok)).is_some(),
+                "{label}"
+            );
+        }
+        for (extra, label) in [
+            (ipro(b"cenc", None), "cenc schi missing"),
+            (
+                ipro(b"cenc", Some(&bx(b"free", b"x"))),
+                "cenc schi without tenc",
+            ),
+            (
+                ipro(b"cenc", Some(&bx(b"tenc", &[0, 0, 0, 0]))),
+                "tenc truncated",
+            ),
+            (
+                ipro(b"cenc", Some(&tenc(1, Some(0), 1, 8, &[]))),
+                "cenc tenc version 1",
+            ),
+            (ipro(b"cbcs", Some(&good_v0)), "cbcs tenc version 0"),
+            (
+                ipro(b"cenc", Some(&tenc(0, None, 2, 8, &[]))),
+                "tenc isProtected 2",
+            ),
+            (
+                ipro(b"cenc", Some(&tenc(0, None, 1, 7, &[]))),
+                "tenc IV size 7",
+            ),
+            (
+                ipro(b"cenc", Some(&tenc(0, None, 1, 0, &[]))),
+                "tenc protected IV0 no constant IV",
+            ),
+            (
+                ipro(b"cenc", Some(&tenc(0, None, 1, 8, &[0]))),
+                "tenc trailing byte",
+            ),
+            (ipro(b"xxxx", Some(&good_v0)), "tenc under unknown scheme"),
         ] {
             assert!(
                 cover_from("image/heic", &p226_heic(&extra, ok)).is_none(),
