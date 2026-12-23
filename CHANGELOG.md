@@ -7,6 +7,13 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Paint: flood-fill geometry verification (2026-12-23)
+
+- Add deterministic canvas tests for enclosed regions, boundary-colour
+  seeds, diagonal and orthogonal gaps, inclusive seed-relative tolerance,
+  edge-to-edge fills, and a 1×1 canvas. Check exact changed-pixel counts
+  and every resulting pixel. [#916](https://github.com/crabbyfiles/crabbyfiles/issues/916)
+
 ### Mail: IMAP URLAUTH authorized URLs (2026-12-23)
 - **RFC 4467 URLAUTH** (AI-assisted, Roshan-directed; chief
   lane 3), previously the named gap under CATENATE: new
