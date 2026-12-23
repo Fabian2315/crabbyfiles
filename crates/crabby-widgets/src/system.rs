@@ -890,3 +890,25 @@ mod proof21_tests {
         assert_eq!(parse_uptime("100.00 9999999999.00\n"), None);
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_loopback_alias_is_not_primary_interface() {
+        let mk = |name: &str, bytes: u64| NetInterface {
+            name: name.into(),
+            rx_bytes: bytes,
+            tx_bytes: 0,
+            rx_packets: 0,
+            tx_packets: 0,
+        };
+        assert!(mk("lo0", 0).is_loopback());
+        assert!(mk("lo:0", 0).is_loopback());
+        let ifaces = vec![mk("lo0", u64::MAX / 2), mk("eth0", 10)];
+        assert_eq!(
+            primary_interface(&ifaces).map(|i| i.name.as_str()),
+            Some("eth0")
+        );
+    }
+}

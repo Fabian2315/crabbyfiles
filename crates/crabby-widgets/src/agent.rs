@@ -977,3 +977,15 @@ mod proof17_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_audit_reads_gated_by_can_read() {
+        let mut api = AgentApi::new(Board::starter(), AgentPermissions::default());
+        let _ = api.list_widgets(1_797_372_330);
+        assert!(api.audit().is_empty(), "audit readable without can_read");
+        assert_eq!(api.dropped_audit_entries(), 0);
+    }
+}

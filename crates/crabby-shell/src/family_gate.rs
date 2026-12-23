@@ -900,3 +900,24 @@ mod tests {
         .is_err());
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_bidi_identity_and_sentinel_bypass_refused() {
+        let d = FamilyDecision::Allowed {
+            remaining_mins: Some(30),
+        };
+        assert!(
+            render_family_gate_stamped("sam\u{202e}max", "2026-12-18", 12, &d, None, 0, 1_000_000)
+                .is_err(),
+            "bidi child name rendered into gate seam"
+        );
+        assert!(
+            validate_app(Some("none\u{200b}")).is_err(),
+            "zero-width sentinel bypass accepted"
+        );
+        assert!(validate_category(Some("games\u{202e}")).is_err());
+    }
+}

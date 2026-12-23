@@ -920,3 +920,28 @@ mod proof21_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_remove_consumes_twin_and_tag_cannot_inject() {
+        let mut s = SpeechSettings::default();
+        s.profiles = vec![
+            SpeechProfile::new("Sam", "en").unwrap(),
+            SpeechProfile::new("sam", "en").unwrap(),
+        ];
+        s.remove_profile("sam").unwrap();
+        assert!(s.profile("sam").is_none(), "duplicate profile resurrected");
+        let mut forged = SpeechProfile::new("Eve", "en").unwrap();
+        forged.language_tag = "en\nspeech.profile=Evil:en:mic:calibrated:0:100".into();
+        let mut s = SpeechSettings::default();
+        s.profiles = vec![forged];
+        let (back, _) = SpeechSettings::from_text(&s.to_text()).unwrap();
+        assert!(
+            back.profiles.iter().all(|p| p.name != "Evil"),
+            "language tag injected a profile: {:?}",
+            back.profiles
+        );
+    }
+}

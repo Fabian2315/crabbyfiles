@@ -2218,3 +2218,27 @@ mod proof22_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_readback_duplicate_rfkill_name_and_muted_volume() {
+        let dup = "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n\
+                   1: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n";
+        assert_eq!(
+            parse_readback(&Change::Toggle(Toggle::Wifi, false), "rfkill", dup),
+            None,
+            "duplicate rfkill name verified wifi off"
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Slider(Slider::Volume, 50),
+                "wpctl",
+                "Volume: 0.50 [MUTED]"
+            ),
+            Some(false),
+            "muted output verified as audible 50%"
+        );
+    }
+}

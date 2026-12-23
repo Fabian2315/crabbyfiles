@@ -1312,3 +1312,17 @@ mod proof21_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_wrong_arity_record_still_claims_its_key() {
+        let (state, repairs) =
+            deserialize("crabby-quicksettings 1\ntoggle wifi on extra\ntoggle wifi off\n").unwrap();
+        assert!(state.wifi, "appended twin stole the wifi slot: {repairs:?}");
+        assert!(!repairs.is_empty());
+        let (state, _) = deserialize("crabby-quicksettings 1\nmuted on extra\nmuted on\n").unwrap();
+        assert!(!state.muted, "appended twin stole the muted slot");
+    }
+}

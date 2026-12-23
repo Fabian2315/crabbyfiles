@@ -9112,3 +9112,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_audit_reads_gated_by_can_read() {
+        let perms = AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        };
+        let mut api = AgentApi::new(
+            NotificationCenter::default(),
+            ClipboardHistory::new(4),
+            Vec::new(),
+            perms,
+        );
+        let _ = api.dismiss_notification(1, true, 0);
+        assert!(api.audit().is_empty(), "audit readable without can_read");
+        assert_eq!(api.audit_dropped(), 0);
+    }
+    #[test]
+    fn proof23_policy_value_typo_is_not_enabled() {
+        assert!(
+            AgentApi::parse_policy_action("set", "user", "agent.access", "disabeld").is_err(),
+            "typo manufactured an enabled policy"
+        );
+        assert!(
+            AgentApi::parse_policy_action("set", "user", "agent.access", "enabled:nightly").is_ok()
+        );
+        assert!(AgentApi::parse_policy_action("set", "user", "agent.access", "disabled").is_ok());
+    }
+}

@@ -2044,3 +2044,19 @@ mod proof22_tests {
         assert!(s.schedule_changes(2640).is_empty());
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_group_master_radios_off_forged_airplane_on_radio_on() {
+        let mut s = QuickState::default();
+        s.airplane = true;
+        s.wifi = true;
+        let changes = s.group_master_changes(ToggleGroup::Radios, false);
+        assert!(
+            changes.contains(&Change::Toggle(Toggle::Wifi, false)),
+            "radios-off claimed already matched with wifi on: {changes:?}"
+        );
+    }
+}

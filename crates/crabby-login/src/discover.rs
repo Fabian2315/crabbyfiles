@@ -1520,3 +1520,16 @@ mod proof22_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_three_field_passwd_row_claims_uid() {
+        let text = "alice:x:1000\nbob:x:1000:1000:Bob:/home/bob:/bin/bash\n";
+        assert!(
+            parse_passwd(text).iter().all(|u| u.username != "bob"),
+            "missing-gid first row surrendered the uid to a twin"
+        );
+    }
+}

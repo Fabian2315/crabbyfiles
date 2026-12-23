@@ -868,3 +868,17 @@ mod tests {
         assert!(!last.detail.contains(&title));
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    use crate::model::demo_wm;
+    #[test]
+    fn proof23_audit_reads_gated_by_can_read() {
+        let mut api = AgentApi::new(demo_wm(), AgentPermissions::default());
+        let id = api.wm.windows[0].id;
+        let _ = api.focus(id, 1);
+        assert!(api.audit().is_empty(), "audit readable without can_read");
+        assert_eq!(api.audit_dropped(), 0);
+    }
+}

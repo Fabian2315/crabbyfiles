@@ -2067,3 +2067,72 @@ mod persistence_tests {
         assert_eq!(relative_age_label(200_000, 0), "2d ago");
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_config_bool_fail_open_and_duplicate_flip() {
+        assert!(
+            !ShellConfig::parse("notifications=false\nnotifications=garbage\n")
+                .notifications_enabled,
+            "appended garbage re-enabled notifications"
+        );
+        assert!(
+            !ShellConfig::parse("notifications=FALSE\n").notifications_enabled
+                || !ShellConfig::default().notifications_enabled,
+            "non-canonical FALSE enabled notifications"
+        );
+        assert!(
+            !ShellConfig::parse("show_clock=0\n").show_clock || !ShellConfig::default().show_clock
+        );
+    }
+    #[test]
+    fn proof23_persisted_notification_cleaned_and_id_saturates() {
+        let actions = (0..5)
+            .map(|_| "open\u{1f}Open")
+            .collect::<Vec<_>>()
+            .join("\u{1e}");
+        let text = format!(
+            "crabby-shell-notifications 1\n{}\t100\t1\t0\t0\tPay\u{202e}evil\tHi\tbody\t\t\t{actions}\n",
+            u64::MAX);
+        let c = NotificationCenter::deserialize(&text, 50).unwrap();
+        assert_eq!(c.items().len(), 1);
+        let n = &c.items()[0];
+        assert!(
+            !n.app.contains('\u{202e}'),
+            "bidi app survived: {:?}",
+            n.app
+        );
+        assert!(
+            n.actions.len() <= 3,
+            "duplicate actions kept: {}",
+            n.actions.len()
+        );
+        let mut c2 = NotificationCenter::default();
+        c2.upsert(Notification::new(
+            u64::MAX,
+            "A",
+            "t",
+            "",
+            Urgency::Normal,
+            0,
+        ));
+        c2.restore_items(vec![Notification::new(
+            u64::MAX - 1,
+            "A",
+            "t",
+            "",
+            Urgency::Normal,
+            0,
+        )]);
+        let mut old = Notification::new(9, "A", "t", "", Urgency::Normal, 0);
+        old.created_unix = i64::MIN;
+        c2.upsert(old);
+        assert_eq!(
+            c2.expire(i64::MAX, 60),
+            1,
+            "expire wrapped and kept ancient row"
+        );
+    }
+}

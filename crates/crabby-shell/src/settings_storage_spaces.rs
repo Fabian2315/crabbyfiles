@@ -857,3 +857,17 @@ mod proof22_tests {
         assert!(pool.space_at_risk(&pool.spaces[0]));
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_duplicate_scalar_first_wins_counted() {
+        let (s, skipped) = StorageSpacesSettings::from_text_counted(
+            "storage_spaces.warn_overcommit=true\nstorage_spaces.warn_overcommit=false\n",
+        )
+        .unwrap();
+        assert!(s.warn_overcommit, "appended duplicate disabled the warning");
+        assert!(skipped >= 1, "duplicate not counted");
+    }
+}

@@ -908,3 +908,13 @@ mod proof20_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_prefs_spoof_ranges_not_remembered() {
+        let prefs = GreeterPrefs::deserialize("crabby-greeter\t1\nuser\talice\u{fff0}\n");
+        assert_eq!(prefs.last_user, None, "spoof-bearing user remembered");
+    }
+}

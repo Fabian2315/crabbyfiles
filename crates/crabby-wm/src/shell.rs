@@ -1263,3 +1263,12 @@ mod proof22_tests {
         assert!(t.ends_with('…'), "truncation unmarked: {t:?}");
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_sanitise_tag_and_format_holes() {
+        assert_eq!(sanitize_display_text("a\u{2065}b\u{e0080}c", 80), "abc");
+    }
+}

@@ -3351,3 +3351,22 @@ mod proof22_tests {
         assert!(notification_is_sensitive("", "\u{1e61}ecret", "", ""));
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_spoof_ranges_refused_in_entry_and_folded_in_sensitivity() {
+        for c in ['\u{fff0}', '\u{e0000}', '\u{e0080}'] {
+            let mut e = SecureEntry::new();
+            assert!(
+                !e.push(CredentialKind::Password, c),
+                "invisible {c:?} accepted into masked entry"
+            );
+        }
+        assert!(
+            notification_is_sensitive("", "p\u{fff0}in", "", ""),
+            "spoof-split keyword not sensitive"
+        );
+    }
+}

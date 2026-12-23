@@ -3468,3 +3468,69 @@ mod proof22_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_three_field_passwd_row_claims_uid() {
+        let text = "alice:x:1000\nbob:x:1000:1000:Bob:/home/bob:/bin/bash\n";
+        assert_eq!(
+            username_for_uid(text, 1000),
+            None,
+            "missing-gid first row surrendered the uid to a twin"
+        );
+        assert!(parse_passwd_users(text, None).iter().all(|u| u.id != "bob"));
+        // Non-login uids have no signed-in agreement check to
+        // save them: the missing-gid row must claim there too.
+        let root = "alice:x:0\nroot:x:0:0:Root:/root:/bin/bash\n";
+        assert_eq!(username_for_uid(root, 0), None);
+    }
+    #[test]
+    fn proof23_notification_malformed_twins_fail_closed() {
+        let head = "crabby-shell-notifications 1\n";
+        let unread = "1\t100\t1\t0\t0\tMail\tHello\tbody\t\t\t\n";
+        let read01 = "1\t101\t1\t01\t0\tMail\tHello\tbody\t\t\t\n";
+        assert!(
+            parse_notifications_at(&format!("{head}{unread}{read01}"), 200).is_empty(),
+            "non-canonical read marker resurrected unread row"
+        );
+        let secret = format!("pass{}word 123456", "w");
+        let benign = "1\t100\t1\t0\t0\tMail\tHello\tbody\t\t\t\n";
+        let malformed = format!("1\t101\t1\t0\t0\tMail\t{secret}\tbody\t\tbad\\q\t\n");
+        let items = parse_notifications_at(&format!("{head}{benign}{malformed}"), 200);
+        assert_eq!(items.len(), 1);
+        assert!(
+            items[0].sensitive,
+            "malformed sensitive twin left benign row non-sensitive"
+        );
+    }
+    #[test]
+    fn proof23_battery_present_garbage_is_not_present() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-proof23-battery-{}", std::process::id()));
+        let dir = root.join("BAT0");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (k, v) in [
+            ("type", "Battery"),
+            ("status", "Discharging"),
+            ("capacity", "50"),
+            ("present", "garbage"),
+        ] {
+            std::fs::write(dir.join(k), v).unwrap();
+        }
+        let (status, _) = read_battery_from(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            status.state,
+            crate::model::BatteryState::NoBattery,
+            "garbage present treated as a present battery: {status:?}"
+        );
+    }
+    #[test]
+    fn proof23_default_route_garbage_fields_refused() {
+        let text = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
+                    eth0 00000000 0101A8C0 0003 garbage garbage 100 00000000 garbage 0 0\n";
+        assert_eq!(parse_default_route(text), None);
+    }
+}

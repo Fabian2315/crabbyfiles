@@ -1766,3 +1766,25 @@ mod proof22_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_exec_and_debug_wrappers_refused() {
+        for exec in [
+            "script -c crabby-shell /dev/null",
+            "watch crabby-shell",
+            "strace crabby-shell",
+            "gdb --args crabby-shell",
+            "fakeroot crabby-shell",
+            "proot crabby-shell",
+            "flatpak run org.example.App",
+            "busybox.static sh",
+        ] {
+            assert!(parse_exec_argv(exec).is_err(), "wrapper accepted: {exec}");
+        }
+        assert!(is_wrapper_program("/usr/bin/script"));
+        assert!(is_wrapper_program("/bin/busybox.static"));
+    }
+}

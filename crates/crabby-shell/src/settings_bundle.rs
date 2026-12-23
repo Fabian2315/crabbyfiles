@@ -2592,3 +2592,21 @@ mod proof12_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_spoof_holes_closed() {
+        for c in [
+            '\u{2065}',
+            '\u{fff9}',
+            '\u{e0041}',
+            '\u{fe0f}',
+            '\u{180b}',
+            '\u{034f}',
+        ] {
+            assert!(is_bidi_or_zero_width(c), "{c:?} not treated as spoof");
+        }
+    }
+}

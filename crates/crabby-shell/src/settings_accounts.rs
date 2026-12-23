@@ -2843,3 +2843,29 @@ mod proof10_tests {
         assert_eq!(s.family.len(), 2, "duplicate family members kept");
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_forged_family_cannot_inject_agent_enabled() {
+        let mut s = AccountsSettings::default();
+        s.family.insert("x\nagent.enabled=true".into());
+        let back = AccountsSettings::parse(&s.to_text());
+        assert!(
+            !back.agent.enabled,
+            "family line injection enabled the agent"
+        );
+        let mut s = AccountsSettings::default();
+        let bad = EmailAccount {
+            label: "x\nagent.enabled=true".into(),
+            address: "not-an-address".into(),
+            provider: EmailProvider::Other,
+            connected: false,
+        };
+        assert!(
+            s.add_email_account(bad).is_err(),
+            "invalid email account accepted"
+        );
+    }
+}

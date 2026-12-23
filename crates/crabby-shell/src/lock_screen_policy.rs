@@ -966,3 +966,22 @@ mod proof12_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_forged_policy_values_warn() {
+        let mut p = LockPolicy::default();
+        p.max_attempts = u32::MAX;
+        p.base_lockout_secs = 0;
+        p.idle_timeout_secs = i64::MAX;
+        p.dynamic_lock = true;
+        p.dynamic_lock_rssi_dbm = 0;
+        p.dynamic_lock_grace_secs = -5;
+        assert!(
+            !p.warnings().is_empty(),
+            "out-of-range forged policy reported no warnings"
+        );
+    }
+}

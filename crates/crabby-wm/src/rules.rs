@@ -1389,3 +1389,22 @@ mod proof22_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    use crate::model::demo_wm;
+    #[test]
+    fn proof23_follow_dropped_when_workspace_missing() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let resolved = ResolvedPlacement {
+            workspace: Some(WorkspaceTarget::Name("no such place".into())),
+            follow_on_open: Some(true),
+            ..Default::default()
+        };
+        let report = apply_to_window(&mut wm, id, &resolved, None);
+        assert!(report.workspace_missing);
+        assert!(!report.want_follow, "follow claimed to a missing workspace");
+    }
+}

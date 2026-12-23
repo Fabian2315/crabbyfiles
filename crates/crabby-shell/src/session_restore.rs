@@ -1781,3 +1781,32 @@ mod proof20_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_total_stagger_saturates() {
+        let plan = SessionRestorePlan {
+            waves: vec![
+                LaunchWave {
+                    delay_ms: u32::MAX,
+                    steps: vec![],
+                },
+                LaunchWave {
+                    delay_ms: u32::MAX,
+                    steps: vec![],
+                },
+            ],
+            verdict: SessionVerdict::Full,
+            skips: vec![],
+            warnings: vec![],
+            active_workspace: 0,
+            focus_app: None,
+            mru_apps: vec![],
+            session_age_secs: 0,
+            clean_shutdown: true,
+        };
+        assert_eq!(plan.total_stagger_ms(), u32::MAX);
+    }
+}

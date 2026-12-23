@@ -1371,3 +1371,28 @@ mod proof20_tests {
         assert_eq!(p.schedules[0].id, "custom");
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_digest_summary_count_saturates() {
+        let section = DigestSection {
+            app: "Mail".into(),
+            items: vec![DigestItem {
+                id: 1,
+                app: "Mail".into(),
+                title: "Hi".into(),
+                urgency: Urgency::Normal,
+                created_unix: 0,
+                repeats: usize::MAX,
+            }],
+            overflow: usize::MAX,
+        };
+        assert!(
+            section.summary().contains(&usize::MAX.to_string()),
+            "digest count wrapped: {}",
+            section.summary()
+        );
+    }
+}

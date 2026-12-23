@@ -1517,3 +1517,18 @@ mod proof21_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    use crate::model::demo_wm;
+    #[test]
+    fn proof23_alt_tab_filter_dedupes_and_matches_sanitised_title() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        wm.windows[0].title = "Re\u{200b}al".into();
+        wm.mru = vec![id, id, 999_999];
+        assert_eq!(alt_tab_filter(&wm, ""), vec![id]);
+        assert_eq!(alt_tab_filter(&wm, "real"), vec![id]);
+    }
+}

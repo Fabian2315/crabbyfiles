@@ -760,3 +760,25 @@ mod proof18_tests {
         assert_eq!(estimate_minutes(60.0, 1.0), Some(3600));
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_seed_brightness_dark_and_forged_not_clamped() {
+        let mut s = QuickState::default();
+        Probe {
+            brightness_pct: Some(0),
+            ..Default::default()
+        }
+        .seed_state(&mut s);
+        assert_eq!(s.brightness, 0, "dark panel seeded as floor brightness");
+        let mut s = QuickState::default();
+        Probe {
+            brightness_pct: Some(255),
+            ..Default::default()
+        }
+        .seed_state(&mut s);
+        assert_eq!(s.brightness, 70, "forged 255 seeded as full brightness");
+    }
+}

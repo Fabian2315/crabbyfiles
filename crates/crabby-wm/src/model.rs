@@ -2407,3 +2407,49 @@ mod proof22_tests {
         assert_eq!(wm.apply_snap_layout(ws, SnapLayout::Quad).unwrap(), 1);
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_snap_layout_dedupes_before_taking_zones() {
+        let mut wm = demo_wm();
+        let ws = wm.workspaces[0].id;
+        let ids: Vec<u64> = wm
+            .windows
+            .iter()
+            .filter(|w| {
+                w.workspace == ws
+                    && w.state != WindowState::Minimized
+                    && w.placement != Placement::Floating
+            })
+            .map(|w| w.id)
+            .collect();
+        assert!(ids.len() >= 4, "fixture needs 4 eligible windows: {ids:?}");
+        wm.mru = vec![ids[0], ids[0], ids[1], ids[2], ids[3]];
+        let n = wm.apply_snap_layout(ws, SnapLayout::Quad).unwrap();
+        assert_eq!(n, 4, "duplicate MRU entry crowded out a distinct window");
+    }
+    #[test]
+    fn proof23_upsert_external_minimized_repairs_focus() {
+        let mut wm = demo_wm();
+        let w = wm.windows[0].clone();
+        wm.focus(w.id);
+        assert_eq!(wm.focused, Some(w.id));
+        wm.upsert_external_window(ExternalWindow {
+            id: w.id,
+            title: w.title.clone(),
+            app: w.app.clone(),
+            workspace: w.workspace,
+            monitor: w.monitor,
+            rect: None,
+            sticky: false,
+            urgent: false,
+            minimized: true,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
+        });
+        assert_ne!(wm.focused, Some(w.id), "focus stranded on minimized window");
+    }
+}

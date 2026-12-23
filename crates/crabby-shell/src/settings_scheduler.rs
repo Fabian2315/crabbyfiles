@@ -1469,3 +1469,45 @@ mod proof20_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    fn mk(id: &str, enabled: bool) -> Task {
+        Task {
+            id: id.into(),
+            name: format!("Task {id}"),
+            program: "crabby-backup".into(),
+            args: vec![],
+            trigger: Trigger::Daily { hour: 2, min: 0 },
+            enabled,
+            missed: MissedPolicy::RunOnce,
+            last_run: None,
+            last_result: None,
+        }
+    }
+    #[test]
+    fn proof23_remove_consumes_forged_duplicate_twin() {
+        let now = DateTime::new(2026, 12, 18, 9, 0).unwrap();
+        let mut s = Scheduler {
+            tasks: vec![mk("x", false), mk("x", true)],
+            enabled: true,
+        };
+        assert!(s.due_tasks(now).is_empty());
+        s.remove("x").unwrap();
+        assert!(
+            s.due_tasks(now).is_empty(),
+            "enabled twin resurrected after remove"
+        );
+        assert!(s.tasks.iter().all(|t| t.id != "x"));
+        let mut s = Scheduler {
+            tasks: vec![mk("x", true), mk("x", true)],
+            enabled: true,
+        };
+        s.set_enabled("x", false).unwrap();
+        assert!(
+            s.due_tasks(now).is_empty(),
+            "set_enabled touched only first twin"
+        );
+    }
+}

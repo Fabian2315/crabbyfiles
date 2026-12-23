@@ -1339,3 +1339,12 @@ mod proof22_tests {
         assert_ne!(r.staleness_label(-100_000), "Live");
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_title_spoof_ranges_stripped() {
+        assert_eq!(sanitise_title("a\u{fff0}b\u{e0000}c\u{e0080}d"), "abcd");
+    }
+}

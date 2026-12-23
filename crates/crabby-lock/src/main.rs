@@ -2916,3 +2916,14 @@ mod proof17_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    #[test]
+    fn proof23_offset_below_minus_twelve_hours_refused() {
+        let p = |v: &[&str]| super::parse_args(v.iter().map(|s| s.to_string()).collect());
+        assert!(p(&["--offset-min", "-800"]).is_err());
+        assert!(p(&["--offset-min", "-720"]).is_ok());
+        assert!(p(&["--offset-min", "840"]).is_ok());
+    }
+}

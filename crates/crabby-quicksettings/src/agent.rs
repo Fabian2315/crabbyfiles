@@ -1028,3 +1028,22 @@ mod proof19_tests {
         assert_eq!(snap.brightness, None, "below-floor brightness reported");
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    use crate::tray::demo_registry;
+    #[test]
+    fn proof23_audit_and_undo_reads_gated_by_can_read() {
+        let perms = AgentPermissions {
+            can_read: false,
+            can_control: true,
+            require_confirmation: false,
+        };
+        let mut a = AgentApi::new(QuickState::default(), demo_registry(), perms);
+        let _ = a.set_toggle(0, "dnd", true, true);
+        assert!(a.audit().is_empty(), "audit readable without can_read");
+        assert_eq!(a.audit_dropped(), 0);
+        assert_eq!(a.undo_depth(), 0, "undo depth readable without can_read");
+    }
+}

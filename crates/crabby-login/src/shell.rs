@@ -1015,3 +1015,12 @@ mod proof22_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_sanitise_truncation_through_space_is_marked() {
+        assert_eq!(sanitize_display_text("ab c", 2), "a\u{2026}");
+    }
+}
