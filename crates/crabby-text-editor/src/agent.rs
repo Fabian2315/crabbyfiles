@@ -3487,7 +3487,22 @@ impl AgentApi {
         self.body_gate("ts_query_tab", tab, now)?;
         self.doc_or_err("ts_query_tab", tab, now)?;
         let text = &self.editor.tabs[tab].text;
-        let tree = parse_syntax_tree(text).map_err(|e| e)?;
+        // Parse refusal is audited like the invalid-query
+        // refusal below (proof23: it propagated with no
+        // audit entry, invisible in the log).
+        let tree = match parse_syntax_tree(text) {
+            Ok(tree) => tree,
+            Err(e) => {
+                self.log(
+                    now,
+                    "ts_query_tab",
+                    format!("ts query on tab {tab}: parse refused"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
         let report = ts_query_report(query, &tree, text).map_err(|e| {
             self.log(
                 now,

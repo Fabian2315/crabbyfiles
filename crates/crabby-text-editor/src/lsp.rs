@@ -2927,6 +2927,14 @@ impl LspClient {
                         diags.push(diag);
                     }
                 }
+                // All-malformed array (proof23): replacing
+                // with the empty parse result is the same
+                // false all-clear as a missing array. Only
+                // an explicit empty array (or one with at
+                // least one well-formed entry) replaces.
+                if !items.is_empty() && diags.is_empty() {
+                    return None;
+                }
                 self.diagnostics.insert(uri.clone(), diags);
                 Some(LspEvent::Diagnostics { uri })
             }

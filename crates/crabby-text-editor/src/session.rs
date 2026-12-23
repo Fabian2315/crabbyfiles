@@ -956,7 +956,13 @@ fn parse_cursor_set(entries: &str) -> Option<Vec<(usize, usize)>> {
 /// hand-built state is idempotent under parse. Returns the
 /// encoding and how many entries it used.
 fn encode_folds(folds: &[(usize, u64)], budget: usize) -> (String, usize) {
-    let mut sorted: Vec<(usize, u64)> = folds.to_vec();
+    // Bounded scan, mirroring decode_folds' collection cap
+    // (proof23): cloning and sorting a hand-built
+    // multi-million-entry vec to keep 4096 was unbounded
+    // work. Real collapsed sets arrive sorted by line, so
+    // the smallest lines are inside the scanned prefix.
+    let scan = folds.len().min(MAX_FOLDS_PER_FILE.saturating_mul(4));
+    let mut sorted: Vec<(usize, u64)> = folds[..scan].to_vec();
     sorted.sort_by_key(|e| e.0);
     sorted.dedup_by_key(|e| e.0);
     sorted.truncate(MAX_FOLDS_PER_FILE.min(budget));

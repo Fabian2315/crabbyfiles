@@ -456,30 +456,49 @@ impl MultiCursor {
             self.sync(doc);
             return self.count();
         }
+        // Anchored at the primary occurrence (proof23): a
+        // primary selection off the greedy scan grid
+        // (`aa` at offset 1 in `aaa`) was silently replaced
+        // by the grid occurrence at 0, discarding the
+        // user's actual selection. Occurrences before the
+        // primary must end at or before it, occurrences
+        // after start at or after its end, and the primary
+        // itself is always in the set. Past MAX_SELECTIONS
+        // the capped set is selected (primary slot
+        // reserved) instead of abandoning the operation.
         let mut sels = Vec::new();
         let mut from = 0;
-        while let Some(rel) = doc.text[from..].find(&needle) {
+        while sels.len() + 1 < MAX_SELECTIONS {
+            let Some(rel) = doc.text[from..s].find(&needle) else {
+                break;
+            };
             let a = from + rel;
-            if sels.len() >= MAX_SELECTIONS {
-                self.sync(doc);
-                return self.count();
-            }
             sels.push(Selection {
                 anchor: a,
                 head: a + needle.len(),
             });
             from = a + needle.len().max(1);
         }
-        if !sels.is_empty() {
-            self.primary = sels.iter().position(|x| x.range() == (s, e)).unwrap_or(0);
-            self.goal_cols = vec![None; sels.len()];
-            self.sels = sels;
-            self.normalize(doc);
-            doc.break_coalesce();
-            self.sync(doc);
-        } else {
-            self.sync(doc);
+        let primary_at = sels.len();
+        sels.push(self.primary());
+        let mut from = e;
+        while sels.len() < MAX_SELECTIONS {
+            let Some(rel) = doc.text[from..].find(&needle) else {
+                break;
+            };
+            let a = from + rel;
+            sels.push(Selection {
+                anchor: a,
+                head: a + needle.len(),
+            });
+            from = a + needle.len().max(1);
         }
+        self.primary = primary_at;
+        self.goal_cols = vec![None; sels.len()];
+        self.sels = sels;
+        self.normalize(doc);
+        doc.break_coalesce();
+        self.sync(doc);
         self.count()
     }
 
@@ -1566,14 +1585,16 @@ mod proof_tests {
         assert!(mc.count() <= before.max(8192));
         assert!(!mc.add_cursor_vertical(&mut d, 1) || mc.count() <= 8192);
 
-        // Select-all over more occurrences than the cap leaves
-        // the current set untouched instead of building an
-        // unbounded cursor set.
+        // Select-all over more occurrences than the cap
+        // selects the capped set (proof23: it used to
+        // abandon the operation and keep the single
+        // selection, although the cap exists to bound the
+        // set, not to refuse it).
         let mut d = doc(&"a ".repeat(10_000));
         d.move_to(0, false);
         d.move_to(1, true);
         let mut mc = MultiCursor::from_doc(&d);
-        assert_eq!(mc.select_all_occurrences(&mut d), 1);
+        assert_eq!(mc.select_all_occurrences(&mut d), MAX_SELECTIONS);
         assert_eq!(mc.primary().range(), (0, 1));
         // Under the cap it still selects everything.
         let mut d = doc(&"a ".repeat(100));

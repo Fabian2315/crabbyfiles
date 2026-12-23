@@ -209,7 +209,9 @@ mod tests {
             ..Default::default()
         };
         let mut api = AgentApi::new(editor, perms);
-        assert!(api.ts_query_tab(0, "(identifier) @x", 1_700_000_000).is_err());
+        assert!(api
+            .ts_query_tab(0, "(identifier) @x", 1_700_000_000)
+            .is_err());
         assert!(
             api.audit()
                 .iter()
@@ -297,7 +299,10 @@ mod tests {
         // Binary and combined diffs are refused by name;
         // these must be too (FilePatch cannot carry them).
         let mode = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n--- a/run.sh\n+++ b/run.sh\n@@ -1 +1 @@\n-echo a\n+echo b\n";
-        assert!(crate::patch::parse_patch(mode).is_err(), "mode change dropped");
+        assert!(
+            crate::patch::parse_patch(mode).is_err(),
+            "mode change dropped"
+        );
         let copy = "diff --git a/a b/b\nsimilarity index 100%\ncopy from a\ncopy to b\n";
         assert!(crate::patch::parse_patch(copy).is_err(), "copy dropped");
         // Guard: `new file mode` accompanies a creation the
@@ -370,7 +375,10 @@ mod tests {
         let tabs = vec![desired("/gone", None), desired("/gone", None)];
         let facts = vec![fact("/gone", false, true)];
         let plan = plan_restore(&tabs, &facts, &RestoreOptions::default());
-        assert!(matches!(plan.actions[0], RestoreAction::SkipMissing { tab: 0 }));
+        assert!(matches!(
+            plan.actions[0],
+            RestoreAction::SkipMissing { tab: 0 }
+        ));
         assert!(
             matches!(plan.actions[1], RestoreAction::SkipMissing { tab: 1 }),
             "duplicate deduped to skipped tab: {:?}",
@@ -390,7 +398,10 @@ mod tests {
         let plan = plan_restore(&tabs, &facts, &RestoreOptions::default());
         assert!(matches!(
             plan.actions[1],
-            RestoreAction::Dedupe { tab: 1, kept_tab: 0 }
+            RestoreAction::Dedupe {
+                tab: 1,
+                kept_tab: 0
+            }
         ));
     }
 
@@ -452,7 +463,9 @@ mod tests {
         let folds = compute_folds(&doc);
         assert_fast(t, "indent folds monotonic");
         assert!(
-            folds.iter().any(|f| f.start_line == 0 && f.end_line == 3_999),
+            folds
+                .iter()
+                .any(|f| f.start_line == 0 && f.end_line == 3_999),
             "outermost indent fold missing: {} folds",
             folds.len()
         );
@@ -522,8 +535,7 @@ mod tests {
         // operation was abandoned and the old single
         // selection kept, instead of selecting the capped
         // set the cap exists to bound.
-        let mut doc =
-            Document::from_path(std::path::PathBuf::from("x.txt"), "a ".repeat(9_000));
+        let mut doc = Document::from_path(std::path::PathBuf::from("x.txt"), "a ".repeat(9_000));
         doc.anchor = 0;
         doc.cursor = 1;
         let mut mc = MultiCursor::from_doc(&doc);
@@ -564,7 +576,10 @@ mod tests {
             !text.contains(",1:7") && !text.contains("\t1:7"),
             "fold past the scan bound was considered"
         );
-        assert!(text.contains("10000:1"), "smallest scanned fold kept: {text}");
+        assert!(
+            text.contains("10000:1"),
+            "smallest scanned fold kept: {text}"
+        );
     }
 
     #[test]

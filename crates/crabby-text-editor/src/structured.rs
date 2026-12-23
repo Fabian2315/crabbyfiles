@@ -680,76 +680,127 @@ impl JsonValue {
 /// the count).
 fn collect_dupes(root: &JsonValue, out: &mut Vec<String>) -> usize {
     let mut total = 0usize;
-    // Iterative with a segment stack: formatting a fresh
-    // path String per node copied long keys once per
-    // descendant (quadratic under a long key), and the
-    // duplicate scan was a Vec::contains per key (quadratic
-    // in object size). Paths materialise only for dupes.
-    enum Work<'a> {
-        Visit(&'a JsonValue, Option<String>),
-        PopSegment,
+    // Iterator frames over containers only (proof23: the
+    // work stack pushed an item AND a formatted segment
+    // String per child, leaves included, so a wide forged
+    // array allocated a String per element). Segments are
+    // borrowed; paths materialise only for dupes, capped.
+    #[derive(Clone, Copy)]
+    enum Segment<'a> {
+        Index(usize),
+        Key(&'a str),
     }
-    let mut segments: Vec<String> = Vec::new();
-    let mut stack: Vec<Work> = vec![Work::Visit(root, None)];
-    while let Some(work) = stack.pop() {
-        match work {
-            Work::PopSegment => {
-                segments.pop();
-            }
-            Work::Visit(v, segment) => {
-                if let Some(segment) = segment {
-                    segments.push(segment);
-                    stack.push(Work::PopSegment);
-                }
-                match v {
-                    JsonValue::Array(items) => {
-                        for (i, item) in items.iter().enumerate().rev() {
-                            stack.push(Work::Visit(item, Some(format!("[{i}]"))));
+    fn check_object(
+        entries: &[(String, JsonValue)],
+        segments: &[Segment],
+        out: &mut Vec<String>,
+        total: &mut usize,
+    ) {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (k, _) in entries {
+            if !seen.insert(k.as_str()) {
+                *total += 1;
+                if out.len() < MAX_DIAGNOSTICS {
+                    // Cap path bytes (proof21: each of 200
+                    // paths copied a 200k ancestor key,
+                    // amplifying diagnostics ~200x input).
+                    const MAX_PATH_BYTES: usize = 512;
+                    let mut path = String::from("$");
+                    for seg in segments {
+                        if path.len() >= MAX_PATH_BYTES {
+                            break;
                         }
-                    }
-                    JsonValue::Object(entries) => {
-                        let mut seen: std::collections::HashSet<&str> =
-                            std::collections::HashSet::new();
-                        for (k, _) in entries {
-                            if !seen.insert(k.as_str()) {
-                                total += 1;
-                                if out.len() < MAX_DIAGNOSTICS {
-                                    // Cap path bytes (proof21:
-                                    // each of 200 paths copied a
-                                    // 200k ancestor key,
-                                    // amplifying diagnostics
-                                    // ~200x the input).
-                                    const MAX_PATH_BYTES: usize = 512;
-                                    let mut path = String::from("$");
-                                    for seg in &segments {
-                                        if path.len() >= MAX_PATH_BYTES {
-                                            break;
-                                        }
-                                        let room = MAX_PATH_BYTES - path.len();
-                                        let mut end = room.min(seg.len());
-                                        while end > 0 && !seg.is_char_boundary(end) {
-                                            end -= 1;
-                                        }
-                                        path.push_str(&seg[..end]);
-                                    }
-                                    if path.len() < MAX_PATH_BYTES {
-                                        path.push('.');
-                                        let room = MAX_PATH_BYTES - path.len();
-                                        let mut end = room.min(k.len());
-                                        while end > 0 && !k.is_char_boundary(end) {
-                                            end -= 1;
-                                        }
-                                        path.push_str(&k[..end]);
-                                    }
-                                    out.push(path);
+                        let room = MAX_PATH_BYTES - path.len();
+                        match seg {
+                            Segment::Index(i) => {
+                                let text = format!("[{i}]");
+                                path.push_str(&text[..room.min(text.len())]);
+                            }
+                            Segment::Key(key) => {
+                                path.push('.');
+                                let room = room.saturating_sub(1);
+                                let mut end = room.min(key.len());
+                                while end > 0 && !key.is_char_boundary(end) {
+                                    end -= 1;
                                 }
+                                path.push_str(&key[..end]);
                             }
                         }
-                        for (k, val) in entries.iter().rev() {
-                            stack.push(Work::Visit(val, Some(format!(".{k}"))));
-                        }
                     }
-                    _ => {}
+                    if path.len() < MAX_PATH_BYTES {
+                        path.push('.');
+                        let room = MAX_PATH_BYTES - path.len();
+                        let mut end = room.min(k.len());
+                        while end > 0 && !k.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        path.push_str(&k[..end]);
+                    }
+                    out.push(path);
+                }
+            }
+        }
+    }
+    struct Frame<'a> {
+        value: &'a JsonValue,
+        next_child: usize,
+        segment_pushed: bool,
+    }
+    let mut segments: Vec<Segment> = Vec::new();
+    if let JsonValue::Object(entries) = root {
+        check_object(entries, &segments, out, &mut total);
+    }
+    let mut stack: Vec<Frame> = vec![Frame {
+        value: root,
+        next_child: 0,
+        segment_pushed: false,
+    }];
+    while let Some(frame) = stack.last_mut() {
+        // Next container child, skipping leaves in place.
+        let child: Option<(&JsonValue, Segment)> = match frame.value {
+            JsonValue::Array(items) => {
+                let mut found = None;
+                while frame.next_child < items.len() {
+                    let i = frame.next_child;
+                    frame.next_child += 1;
+                    if matches!(items[i], JsonValue::Array(_) | JsonValue::Object(_)) {
+                        found = Some((&items[i], Segment::Index(i)));
+                        break;
+                    }
+                }
+                found
+            }
+            JsonValue::Object(entries) => {
+                let mut found = None;
+                while frame.next_child < entries.len() {
+                    let i = frame.next_child;
+                    frame.next_child += 1;
+                    let (k, v) = &entries[i];
+                    if matches!(v, JsonValue::Array(_) | JsonValue::Object(_)) {
+                        found = Some((v, Segment::Key(k.as_str())));
+                        break;
+                    }
+                }
+                found
+            }
+            _ => None,
+        };
+        match child {
+            Some((value, segment)) => {
+                segments.push(segment);
+                if let JsonValue::Object(entries) = value {
+                    check_object(entries, &segments, out, &mut total);
+                }
+                stack.push(Frame {
+                    value,
+                    next_child: 0,
+                    segment_pushed: true,
+                });
+            }
+            None => {
+                let done = stack.pop().expect("frame checked above");
+                if done.segment_pushed {
+                    segments.pop();
                 }
             }
         }

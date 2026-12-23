@@ -313,17 +313,28 @@ impl UndoTree {
     }
 
     /// Charge replay work for a sequence of
-    /// `(from_len, to_len)` delta applications starting
-    /// from a text of `start_len`: each application
-    /// memmoves/compares up to the whole text.
+    /// `(pos, from_len, to_len)` delta applications starting
+    /// from a text of `start_len`. The initial clone costs
+    /// `start_len` once; each application memmoves only the
+    /// tail after the edit (proof23: charging the whole
+    /// text per delta made a legitimately built tree —
+    /// 1 MiB root, 100 EOF appends — fail its own
+    /// serialize/deserialize round-trip, although each
+    /// append moves ~no tail; deserialize already charged
+    /// tail-aware). Edits at offset 0 still charge ~the
+    /// whole text each, as they should.
     fn charge_replay(
         start_len: usize,
-        deltas: impl Iterator<Item = (usize, usize)>,
+        deltas: impl Iterator<Item = (usize, usize, usize)>,
     ) -> Result<(), String> {
         let mut len = start_len;
-        let mut work = 0usize;
-        for (from, to) in deltas {
-            work = work.saturating_add(len);
+        let mut work = start_len;
+        for (pos, from, to) in deltas {
+            let tail = len.saturating_sub(pos.saturating_add(from));
+            work = work
+                .saturating_add(tail)
+                .saturating_add(from)
+                .saturating_add(to);
             if work > MAX_REPLAY_BYTES {
                 return Err("history replay work budget exceeded; undo/redo in steps".to_string());
             }
@@ -342,7 +353,7 @@ impl UndoTree {
             self.root_text.len(),
             path.iter().skip(1).map(|&node_id| {
                 let node = &self.nodes[node_id];
-                (node.removed.len(), node.inserted.len())
+                (node.pos, node.removed.len(), node.inserted.len())
             }),
         )?;
         let mut text = self.root_text.clone();
@@ -411,11 +422,11 @@ impl UndoTree {
             up.iter()
                 .map(|&id| {
                     let node = &self.nodes[id];
-                    (node.inserted.len(), node.removed.len())
+                    (node.pos, node.inserted.len(), node.removed.len())
                 })
                 .chain(down.iter().map(|&id| {
                     let node = &self.nodes[id];
-                    (node.removed.len(), node.inserted.len())
+                    (node.pos, node.removed.len(), node.inserted.len())
                 })),
         )?;
         let mut text = self.current_text.clone();
