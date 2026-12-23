@@ -110,6 +110,16 @@
 //! incognito never persisted); the API host owns the store
 //! and exposes its jars for the shell to adopt, while live
 //! fetch/`document.cookie` sync remains owed.
+//! [`extension_history`] is the `chrome.history` backing
+//! model (search/getVisits/addUrl/deleteUrl/deleteRange/
+//! deleteAll over per-URL items and per-navigation visits
+//! with transition types and referring-visit chains,
+//! `onVisited`/`onVisitRemoved` change planning, incognito
+//! visits never recorded, seeding from the library history,
+//! bounded persistence re-validated whole on load); the API
+//! host owns the store and exposes it for the shell to
+//! adopt, while live navigation recording into it remains
+//! owed.
 //! [`extension_registry`] is
 //! the installed-extension registry above those layers
 //! (consent-gated install/update/uninstall, permission/host
@@ -231,6 +241,7 @@ pub mod extension_bookmarks;
 pub mod extension_menus;
 pub mod extension_api;
 pub mod extension_cookies;
+pub mod extension_history;
 pub mod extension_action;
 pub mod extension_install;
 pub mod extension_package;
@@ -373,6 +384,12 @@ pub use extension_cookies::{
     PartitionKeyInput, RemoveDetails as CookieRemoveDetails, RemoveOutcome as CookieRemoveOutcome,
     SetDetails as CookieSetDetails, SetOutcome as CookieSetOutcome, INCOGNITO_STORE_ID,
     MAX_COOKIE_STATE_BYTES, MAX_COOKIE_TABS, NORMAL_STORE_ID,
+};
+pub use extension_history::{
+    DeleteRangeOutcome as HistoryDeleteRangeOutcome, ExtensionHistory, HistoryItem,
+    HistoryRemoved, HistorySearchQuery, RecordOutcome as HistoryRecordOutcome, TransitionType,
+    VisitItem, MAX_HISTORY_ITEMS, MAX_HISTORY_SEARCH_CHARS, MAX_HISTORY_SEARCH_RESULTS,
+    MAX_HISTORY_STATE_BYTES, MAX_HISTORY_VISITS,
 };
 pub use extension_action::{
     ActionChange, ActionClickEvent, ActionField, ActionKind, ActionStateView, ActionUiUsage,

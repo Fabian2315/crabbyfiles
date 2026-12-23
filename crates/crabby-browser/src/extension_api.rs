@@ -49,6 +49,13 @@
 //!   (with `bookmarks.on*` deliveries broadcast to every
 //!   listening extension, since the tree is shared), and
 //!   `i18n` predefined messages plus UI language.
+//!   [`crate::extension_menus`], `history.search` /
+//!   `getVisits` / `addUrl` / `deleteUrl` / `deleteRange` /
+//!   `deleteAll` into [`crate::extension_history`] (with
+//!   `history.onVisited` / `onVisitRemoved` deliveries gated
+//!   per listener extension; the host owns the store and
+//!   exposes it for the shell to adopt), and `i18n` predefined
+//!   messages plus UI language.
 //! - Event listeners are registered per context and gated by
 //!   the same catalog; deliveries are planned values the
 //!   runtime would hand to those contexts. Alarms and global
@@ -72,6 +79,9 @@ use crate::extension_cookies::{
 use crate::extension_bookmarks::{
     BookmarkCreate, BookmarkDestination, BookmarkEvent, BookmarkNode, BookmarkSearch, BookmarkTree,
     BookmarkUnmodifiable, BookmarkUpdate,
+};
+use crate::extension_history::{
+    ExtensionHistory, HistoryItem, HistoryRemoved, HistorySearchQuery, TransitionType, VisitItem,
 };
 use crate::extension_menus::{
     ExtensionMenus, MenuContext, MenuCreate, MenuItemType, MenuUpdate, ShortcutPlatform,
@@ -724,18 +734,24 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         CTX_MAIN,
         true,
     ),
-    // Known namespaces with no backing model yet. Each entry
-    // still gates on its permission and context, then refuses
-    // by name; the list is the owed inventory, not a claim.
-    api("history", "search", Some("history"), Both, CTX_MAIN, false),
-    api("history", "addUrl", Some("history"), Both, CTX_MAIN, false),
+    // history (backing model in extension_history)
+    api("history", "search", Some("history"), Both, CTX_MAIN, true),
+    api(
+        "history",
+        "getVisits",
+        Some("history"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    api("history", "addUrl", Some("history"), Both, CTX_MAIN, true),
     api(
         "history",
         "deleteUrl",
         Some("history"),
         Both,
         CTX_MAIN,
-        false,
+        true,
     ),
     // bookmarks: backed by the profile-global tree in
     // extension_bookmarks (see dispatch_bookmarks).
@@ -756,6 +772,41 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         CTX_MAIN,
         true,
     ),
+    api(
+        "history",
+        "deleteRange",
+        Some("history"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    api(
+        "history",
+        "deleteAll",
+        Some("history"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "history",
+        "onVisited",
+        Some("history"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "history",
+        "onVisitRemoved",
+        Some("history"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    // Known namespaces with no backing model yet. Each entry
+    // still gates on its permission and context, then refuses
+    // by name; the list is the owed inventory, not a claim.
     api(
         "bookmarks",
         "getTree",
@@ -1428,6 +1479,7 @@ pub struct ExtensionApiHost {
     bookmarks: BookmarkTree,
     last_error: BTreeMap<String, String>,
     cookies: ExtensionCookies,
+    history: ExtensionHistory,
     next_port_id: u64,
     next_message_id: u64,
     next_request_id: u64,
@@ -1458,6 +1510,7 @@ impl ExtensionApiHost {
             bookmarks: BookmarkTree::new(),
             last_error: BTreeMap::new(),
             cookies: ExtensionCookies::new(),
+            history: ExtensionHistory::new(),
             next_port_id: 1,
             next_message_id: 1,
             next_request_id: 1,
@@ -1929,6 +1982,8 @@ impl ExtensionApiHost {
             self.dispatch_tabs(registry, caller, ext, call)
         } else if path.starts_with("cookies.") {
             self.dispatch_cookies(registry, ext, call, now_ms)
+        } else if path.starts_with("history.") {
+            self.dispatch_history(registry, call, now_ms)
         } else {
             Err(format!("{path} is not implemented in Crabby yet"))
         };
@@ -4509,6 +4564,257 @@ impl ExtensionApiHost {
     }
 }
 
+// ---------------------------------------------------------------- history dispatch
+
+fn history_item_value(item: &HistoryItem) -> StorageValue {
+    let mut pairs = vec![
+        ("id", s(&item.id)),
+        ("url", s(&item.url)),
+        ("title", s(&item.title)),
+        ("visitCount", StorageValue::Num(item.visit_count as f64)),
+        ("typedCount", StorageValue::Num(item.typed_count as f64)),
+    ];
+    if let Some(last) = item.last_visit_time_ms {
+        pairs.push(("lastVisitTime", StorageValue::Num(last as f64)));
+    }
+    obj(pairs)
+}
+
+fn visit_item_value(visit: &VisitItem) -> StorageValue {
+    let mut pairs = vec![
+        ("id", s(&visit.id)),
+        ("visitId", s(&visit.visit_id)),
+        ("referringVisitId", s(&visit.referring_visit_id)),
+        ("transition", s(visit.transition.label())),
+        ("isLocal", StorageValue::Bool(visit.is_local)),
+    ];
+    if let Some(time) = visit.visit_time_ms {
+        pairs.push(("visitTime", StorageValue::Num(time as f64)));
+    }
+    obj(pairs)
+}
+
+fn history_removed_value(removed: &HistoryRemoved) -> StorageValue {
+    // Chrome shapes deleteAll as {allHistory: true} with no
+    // urls member; a partial removal names the URLs.
+    if removed.all_history {
+        obj(vec![("allHistory", StorageValue::Bool(true))])
+    } else {
+        obj(vec![
+            ("allHistory", StorageValue::Bool(false)),
+            ("urls", str_arr(&removed.urls)),
+        ])
+    }
+}
+
+/// An epoch-ms argument: finite, non-negative, inside the
+/// accepted visit-time range. Fractional milliseconds are
+/// truncated, as Chrome's double times resolve to whole ms.
+fn time_ms_arg(value: &StorageValue, what: &str) -> Result<u64, String> {
+    let n = as_num(value, what)?;
+    if n < 0.0 || n > 253_402_300_799_999.0 {
+        return Err(format!("{what} is outside the accepted time range"));
+    }
+    Ok(n as u64)
+}
+
+fn opt_time_ms(map: &BTreeMap<String, StorageValue>, key: &str) -> Result<Option<u64>, String> {
+    match map.get(key) {
+        None | Some(StorageValue::Null) => Ok(None),
+        Some(value) => Ok(Some(time_ms_arg(value, key)?)),
+    }
+}
+
+impl ExtensionApiHost {
+    /// The history store this host owns. The shell adopts it
+    /// (seed from the library history, record live
+    /// navigations, persist it beside the profile); that
+    /// adoption is not wired yet.
+    pub fn history(&self) -> &ExtensionHistory {
+        &self.history
+    }
+    pub fn history_mut(&mut self) -> &mut ExtensionHistory {
+        &mut self.history
+    }
+
+    /// Plan `history.onVisited` deliveries for one item,
+    /// gated per listener extension on the `history`
+    /// permission (a grant revoked after registration stops
+    /// deliveries, as with cookies).
+    pub fn history_visited_events(
+        &self,
+        registry: &ExtensionRegistry,
+        item: &HistoryItem,
+    ) -> Vec<ApiEventDelivery> {
+        self.history_events(registry, "history.onVisited", history_item_value(item))
+    }
+
+    /// Plan `history.onVisitRemoved` deliveries for one
+    /// removal record, gated the same way.
+    pub fn history_removed_events(
+        &self,
+        registry: &ExtensionRegistry,
+        removed: &HistoryRemoved,
+    ) -> Vec<ApiEventDelivery> {
+        self.history_events(
+            registry,
+            "history.onVisitRemoved",
+            history_removed_value(removed),
+        )
+    }
+
+    fn history_events(
+        &self,
+        registry: &ExtensionRegistry,
+        event: &str,
+        payload: StorageValue,
+    ) -> Vec<ApiEventDelivery> {
+        self.listeners
+            .iter()
+            .filter(|l| l.event == event)
+            .filter(|l| {
+                registry
+                    .get(&l.extension_id)
+                    .is_some_and(|ext| ext.enabled && ext.has_permission("history"))
+            })
+            .map(|l| ApiEventDelivery {
+                extension_id: l.extension_id.clone(),
+                context: l.kind,
+                tab_id: l.tab_id,
+                event: event.to_string(),
+                payload: payload.clone(),
+            })
+            .collect()
+    }
+
+    /// Shell navigation hook: record one visit and plan the
+    /// `onVisited` (and any cap-eviction `onVisitRemoved`)
+    /// deliveries. Incognito visits record nothing and plan
+    /// no deliveries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_history_visit(
+        &mut self,
+        registry: &ExtensionRegistry,
+        url: &str,
+        title: &str,
+        transition: TransitionType,
+        referring_visit_id: Option<&str>,
+        incognito: bool,
+        now_ms: u64,
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        let Some(outcome) = self.history.record_visit(
+            url,
+            title,
+            transition,
+            referring_visit_id,
+            incognito,
+            now_ms,
+        )?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut events = self.history_visited_events(registry, &outcome.item);
+        if let Some(evicted) = &outcome.evicted {
+            events.extend(self.history_removed_events(registry, evicted));
+        }
+        Ok(events)
+    }
+
+    fn dispatch_history(
+        &mut self,
+        registry: &ExtensionRegistry,
+        call: &ApiCall,
+        now_ms: u64,
+    ) -> Result<ApiOutcome, String> {
+        let method = call.path.strip_prefix("history.").unwrap_or_default();
+        let mut outcome = ApiOutcome::ok(None);
+        match method {
+            "search" => {
+                arg_count(&call.args, 1, 1, &call.path)?;
+                let map = as_obj(&call.args[0], "history.search query")?;
+                check_keys(
+                    map,
+                    &["text", "startTime", "endTime", "maxResults"],
+                    "history.search query",
+                )?;
+                let text = req_str(map, "text")?.to_string();
+                // Chrome defaults: last 24 hours, 100 results.
+                // An explicit endTime with no startTime gets
+                // the 24-hour window ending there, so a past
+                // window is searchable instead of inverted.
+                let end = opt_time_ms(map, "endTime")?.unwrap_or(now_ms);
+                let start = opt_time_ms(map, "startTime")?
+                    .unwrap_or_else(|| end.saturating_sub(86_400_000));
+                let max_results = match map.get("maxResults") {
+                    None | Some(StorageValue::Null) => 100,
+                    Some(value) => {
+                        let n = as_num(value, "maxResults")?;
+                        if n < 0.0 || n.fract() != 0.0 || n > usize::MAX as f64 {
+                            return Err("maxResults must be a non-negative integer".into());
+                        }
+                        n as usize
+                    }
+                };
+                let hits = self.history.search(&HistorySearchQuery {
+                    text,
+                    start_time_ms: start,
+                    end_time_ms: end,
+                    max_results,
+                })?;
+                outcome.value = Some(arr(hits.iter().map(history_item_value).collect()));
+            }
+            "getVisits" => {
+                arg_count(&call.args, 1, 1, &call.path)?;
+                let map = as_obj(&call.args[0], "history.getVisits details")?;
+                check_keys(map, &["url"], "history.getVisits details")?;
+                let visits = self.history.get_visits(req_str(map, "url")?)?;
+                outcome.value = Some(arr(visits.iter().map(visit_item_value).collect()));
+            }
+            "addUrl" => {
+                arg_count(&call.args, 1, 1, &call.path)?;
+                let map = as_obj(&call.args[0], "history.addUrl details")?;
+                check_keys(map, &["url"], "history.addUrl details")?;
+                let url = req_str(map, "url")?.to_string();
+                let recorded = self.history.add_url(&url, now_ms)?;
+                outcome.events = self.history_visited_events(registry, &recorded.item);
+                if let Some(evicted) = &recorded.evicted {
+                    outcome
+                        .events
+                        .extend(self.history_removed_events(registry, evicted));
+                }
+            }
+            "deleteUrl" => {
+                arg_count(&call.args, 1, 1, &call.path)?;
+                let map = as_obj(&call.args[0], "history.deleteUrl details")?;
+                check_keys(map, &["url"], "history.deleteUrl details")?;
+                if let Some(removed) = self.history.delete_url(req_str(map, "url")?)? {
+                    outcome.events = self.history_removed_events(registry, &removed);
+                }
+            }
+            "deleteRange" => {
+                arg_count(&call.args, 1, 1, &call.path)?;
+                let map = as_obj(&call.args[0], "history.deleteRange range")?;
+                check_keys(map, &["startTime", "endTime"], "history.deleteRange range")?;
+                let start = opt_time_ms(map, "startTime")?
+                    .ok_or_else(|| "startTime is required".to_string())?;
+                let end = opt_time_ms(map, "endTime")?
+                    .ok_or_else(|| "endTime is required".to_string())?;
+                let deleted = self.history.delete_range(start, end)?;
+                if let Some(removed) = &deleted.removed {
+                    outcome.events = self.history_removed_events(registry, removed);
+                }
+            }
+            "deleteAll" => {
+                arg_count(&call.args, 0, 0, &call.path)?;
+                let removed = self.history.delete_all();
+                outcome.events = self.history_removed_events(registry, &removed);
+            }
+            _ => return Err(format!("no such API: {}", call.path)),
+        }
+        Ok(outcome)
+    }
+}
+
 // ---------------------------------------------------------------- persistence
 
 impl ExtensionApiHost {
@@ -5933,6 +6239,166 @@ mod tests {
         // State still round-trips after the sweep.
         let state = fx.host.save_state();
         assert!(ExtensionApiHost::from_state(&state).is_ok());
+    }
+
+    #[test]
+    fn history_dispatch_into_backing_model() {
+        let mut fx = fixture();
+        let manifest = r#"{"manifest_version":3,"name":"History","version":"1.0",
+            "permissions":["history"],
+            "background":{"service_worker":"bg.js"}}"#;
+        let id = install(&mut fx.registry, manifest, "/ext/history");
+        let bg = ApiCaller::background(&id);
+        // The fixture extension has no history grant: calls and
+        // listener registration both refuse by name.
+        let plain = fx.bg();
+        assert!(fx
+            .call(&plain, "history.search", vec![v(r#"{"text":""}"#)])
+            .error
+            .unwrap()
+            .contains("requires the \"history\" permission"));
+        assert!(fx
+            .host
+            .register_listener(&fx.registry, &plain, "history.onVisited")
+            .is_err());
+        fx.host
+            .register_listener(&fx.registry, &bg, "history.onVisited")
+            .unwrap();
+        fx.host
+            .register_listener(&fx.registry, &bg, "history.onVisitRemoved")
+            .unwrap();
+        for path in [
+            "history.search",
+            "history.getVisits",
+            "history.addUrl",
+            "history.deleteUrl",
+            "history.deleteRange",
+            "history.deleteAll",
+        ] {
+            assert!(api_descriptor(path).unwrap().implemented, "{path}");
+        }
+        assert!(api_descriptor("history.onVisited").unwrap().event);
+        assert!(api_descriptor("history.onVisitRemoved").unwrap().event);
+
+        // addUrl records and fires onVisited to the listener.
+        let out = fx.call(
+            &bg,
+            "history.addUrl",
+            vec![v(r#"{"url":"https://example.com/rust"}"#)],
+        );
+        assert!(out.is_ok(), "{:?}", out.error);
+        assert_eq!(out.events.len(), 1);
+        assert_eq!(out.events[0].event, "history.onVisited");
+        let payload = out.events[0].payload.to_canonical_json();
+        assert!(
+            payload.contains(r#""url":"https://example.com/rust""#),
+            "{payload}"
+        );
+        assert!(payload.contains(r#""visitCount":1"#), "{payload}");
+
+        // Shell hook: a typed visit counts as typed; an
+        // incognito visit records and fires nothing.
+        let events = fx
+            .host
+            .record_history_visit(
+                &fx.registry,
+                "https://example.com/rust",
+                "Rust",
+                TransitionType::Typed,
+                None,
+                false,
+                fx.now + 100,
+            )
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        let events = fx
+            .host
+            .record_history_visit(
+                &fx.registry,
+                "https://secret.example/",
+                "Secret",
+                TransitionType::Typed,
+                None,
+                true,
+                fx.now + 101,
+            )
+            .unwrap();
+        assert!(events.is_empty());
+        fx.now += 200;
+
+        // Search with Chrome defaults finds it; shaping is
+        // Chrome's HistoryItem.
+        let out = fx.call(&bg, "history.search", vec![v(r#"{"text":"rust"}"#)]);
+        assert!(out.is_ok(), "{:?}", out.error);
+        let json = out.value.unwrap().to_canonical_json();
+        assert!(json.contains(r#""title":"Rust""#), "{json}");
+        assert!(json.contains(r#""visitCount":2"#), "{json}");
+        assert!(json.contains(r#""typedCount":1"#), "{json}");
+        assert!(json.contains(r#""lastVisitTime":"#), "{json}");
+        let out = fx.call(&bg, "history.search", vec![v(r#"{"text":"secret"}"#)]);
+        assert_eq!(out.value, Some(v("[]")));
+
+        // getVisits shapes VisitItems oldest first.
+        let out = fx.call(
+            &bg,
+            "history.getVisits",
+            vec![v(r#"{"url":"https://example.com/rust"}"#)],
+        );
+        let json = out.value.unwrap().to_canonical_json();
+        assert!(json.contains(r#""transition":"link""#), "{json}");
+        assert!(json.contains(r#""transition":"typed""#), "{json}");
+        assert!(json.contains(r#""referringVisitId":"0""#), "{json}");
+        assert!(json.contains(r#""isLocal":true"#), "{json}");
+
+        // Hostile arguments refuse by name, nothing recorded.
+        for (path, arg) in [
+            ("history.search", r#"{}"#),
+            ("history.search", r#"{"text":"x","bogus":1}"#),
+            ("history.search", r#"{"text":"x","maxResults":1.5}"#),
+            ("history.search", r#"{"text":"x","startTime":-1}"#),
+            ("history.addUrl", r#"{"url":"javascript:alert(1)"}"#),
+            ("history.deleteRange", r#"{"startTime":5}"#),
+            ("history.deleteRange", r#"{"startTime":9,"endTime":5}"#),
+        ] {
+            let out = fx.call(&bg, path, vec![v(arg)]);
+            assert!(out.error.is_some(), "{path} {arg} must refuse");
+        }
+        assert_eq!(fx.host.history().item_count(), 1);
+
+        // deleteUrl fires onVisitRemoved naming the URL;
+        // deleting again is a silent no-op.
+        let out = fx.call(
+            &bg,
+            "history.deleteUrl",
+            vec![v(r#"{"url":"https://example.com/rust"}"#)],
+        );
+        assert!(out.is_ok(), "{:?}", out.error);
+        assert_eq!(out.events.len(), 1);
+        let payload = out.events[0].payload.to_canonical_json();
+        assert!(payload.contains(r#""allHistory":false"#), "{payload}");
+        assert!(
+            payload.contains(r#""urls":["https://example.com/rust"]"#),
+            "{payload}"
+        );
+        let out = fx.call(
+            &bg,
+            "history.deleteUrl",
+            vec![v(r#"{"url":"https://example.com/rust"}"#)],
+        );
+        assert!(out.is_ok() && out.events.is_empty());
+
+        // deleteAll shapes {allHistory:true} with no urls.
+        fx.call(
+            &bg,
+            "history.addUrl",
+            vec![v(r#"{"url":"https://b.example/"}"#)],
+        );
+        let out = fx.call(&bg, "history.deleteAll", vec![]);
+        assert!(out.is_ok(), "{:?}", out.error);
+        assert_eq!(out.events.len(), 1);
+        let payload = out.events[0].payload.to_canonical_json();
+        assert_eq!(payload, r#"{"allHistory":true}"#);
+        assert_eq!(fx.host.history().item_count(), 0);
     }
 
     #[test]

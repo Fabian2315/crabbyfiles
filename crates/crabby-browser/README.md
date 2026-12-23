@@ -587,7 +587,11 @@ Real today:
   `cookies.get`/`getAll`/`set`/`remove`/
   `getAllCookieStores` into the cookies backing model below
   (with `cookies.onChanged` deliveries gated per listener
-  extension). Namespaces without a backing model (history,
+  extension), and `history.search`/`getVisits`/`addUrl`/
+  `deleteUrl`/`deleteRange`/`deleteAll` into the history
+  backing model below (with `history.onVisited`/
+  `onVisitRemoved` deliveries gated per listener
+  extension). Namespaces without a backing model (
   bookmarks, downloads, notifications, scripting, tabs
   inventory, ...) are catalogued and refuse by name after
   gating, never fake success. Alarms + global action state
@@ -627,6 +631,21 @@ Real today:
   re-validated; listeners/ports/pending/per-tab state are
   session-only. Dispatch/planning only: no extension script
   executes and no JS facade is injected yet (see GAPS.md).
+- **Extension history backing model**
+  (`src/extension_history.rs`): `chrome.history` over
+  per-URL items and per-navigation visits -- all eleven
+  transition types with typed counting and referring-visit
+  chains, token-AND search (Chrome's 24-hour/100-result
+  defaults at dispatch), `getVisits`, `addUrl`,
+  `deleteUrl`, `deleteRange` (partial ranges decrement
+  counts; emptied items named in `onVisitRemoved`),
+  `deleteAll` with `allHistory` shaping, incognito visits
+  never recorded, seeding from the library history with
+  counts preserved, cap eviction/pruning, and bounded
+  persistence re-validated whole on load. Decision/model
+  layer: live navigation recording into the store, shell
+  seeding/persistence adoption, and executing extension
+  code remain owed (see GAPS.md).
 - **Extension action/popup/options/side-panel UI model**
   (`src/extension_action.rs`): per-extension toolbar state
   over the manifest -- global vs per-tab overrides for
@@ -838,6 +857,9 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   dispatch core: gated catalog, storage/DNR/permissions/
   runtime-messaging/alarms/action dispatch, event delivery
   planning, persistence.
+- `src/extension_history.rs` -- `chrome.history` backing
+  model: items/visits, transitions, search, deletions,
+  onVisited/onVisitRemoved planning, persistence.
 - `src/extension_update.rs` -- extension update-check
   model: `update_url` planning, `gupdate` XML parsing,
   offer decisions, check scheduling/backoff, persistence.

@@ -482,9 +482,22 @@ what is real today; this file is the owed list.
   planning (explicit/overwrite/expired_overwrite/expired/
   evicted) gated per listener extension, a tab-to-store
   registry, and bounded persistence re-validated on load
-  with incognito never persisted. Namespaces still without
-  a backing model (history, bookmarks, downloads,
-  notifications, contextMenus, webNavigation, webRequest,
+  with incognito never persisted. The `chrome.history`
+  backing model landed next (2026-12-23,
+  `src/extension_history.rs`): per-URL HistoryItems and
+  per-navigation VisitItems with all eleven transition
+  types, typed counting, referring-visit chains,
+  token-AND search with Chrome's 24-hour/100-result
+  defaults, getVisits, addUrl, deleteUrl, deleteRange
+  (partial ranges decrement counts; emptied items are
+  named in onVisitRemoved), deleteAll (`allHistory`
+  shaping), onVisited/onVisitRemoved deliveries gated per
+  listener extension, incognito visits never recorded,
+  seeding from the library history with counts preserved,
+  cap eviction/pruning, and bounded persistence
+  re-validated whole on load. Namespaces still without
+  a backing model (bookmarks, downloads,
+  notifications, webNavigation, webRequest,
   management, identity, scripting, tabs/windows inventory,
   and the rest of the catalog) refuse by name after gating.
   Still owed there: a runtime that executes extension code
@@ -494,7 +507,11 @@ what is real today; this file is the owed list.
   backing models, live fetch/`document.cookie` sync with
   the cookies store and web `Set-Cookie` onChanged firing
   (the API host owns the store and exposes its jars for the
-  shell to adopt; that adoption is not wired yet),
+  shell to adopt; that adoption is not wired yet), live
+  navigation recording into the history store and seeding
+  it from the library history in the running shell (the
+  host exposes the store and a record hook; neither is
+  called by the shell yet),
   `i18n.getMessage` locale-catalog loading,
   `runtime.getContexts`, native messaging, and
   real-Windows proof.

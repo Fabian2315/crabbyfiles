@@ -160,6 +160,27 @@ version (currently 0.2.0, pre-release; packaging prep on
   stay lossy and its timezone bias is current-rules only;
   GNOME/KDE and real-zone/DST proof still owed
   (TESTING_BACKLOG); VM tests only.
+### Browser: chrome.history backing model (2026-12-23)
+- **`chrome.history` now has a backing model**
+  the documented history-namespace gap in
+  `crates/crabby-browser` (`src/extension_history.rs`,
+  dispatch wiring in `src/extension_api.rs`).
+  `history.search`/`getVisits`/`addUrl`/`deleteUrl`/
+  `deleteRange`/`deleteAll` dispatch into per-URL
+  HistoryItems and per-navigation VisitItems with all
+  eleven transition types, typed counting,
+  referring-visit chains, token-AND search with Chrome's
+  24-hour/100-result defaults, partial-range deletions
+  that decrement counts, `allHistory` delete-all shaping,
+  and `onVisited`/`onVisitRemoved` deliveries gated per
+  listener extension. Incognito visits are never
+  recorded; the store seeds from the library history with
+  counts preserved, evicts/prunes at labeled caps, and
+  persists bounded with whole-state re-validation on
+  load. Honest limits: dispatch/model layer only -- live
+  navigation recording into the store, shell
+  seeding/persistence adoption, executing extension code,
+  and real-Windows Browser TLS proof remain owed.
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —
