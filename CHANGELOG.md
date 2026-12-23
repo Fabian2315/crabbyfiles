@@ -253,6 +253,14 @@ version (currently 0.2.0, pre-release; packaging prep on
   NOAA-derived reference within two minutes, including four
   polar cases with solar noon and no sunrise or sunset.
   [#850](https://github.com/crabbyfiles/crabbyfiles/issues/850)
+
+### Calendar: ICS line folding verification (#913)
+
+- Added offline round-trip coverage for the 75-octet export limit,
+  UTF-8 boundaries, escaped and empty text values, and CRLF continuations
+  with a space or tab. Tests also pin bare-LF import compatibility and
+  the error for orphan continuations, including truncated input.
+
 ### Files: JPEG EXIF Details editing (2026-12-22)
 - **JPEG Title/Artist/Year/Comment are writable in Properties**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

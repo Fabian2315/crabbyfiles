@@ -128,6 +128,11 @@ claim is made for current main.
   independent definition checks and round trips across the unit catalog.
   Corrected pressure and rounding errors, enforced absolute zero in the
   input scale, and fixed intermediate overflow between fuel-economy units.
+- 2026-12-23: **Calendar ICS line folding verification (#913).** Added
+  deterministic tests for the 75-octet limit, emoji and CJK text, escaped
+  and empty text values, CRLF space/tab continuations, bare LF, and
+  truncated orphan continuations.
+  [#913](https://github.com/crabbyfiles/crabbyfiles/issues/913)
 - 2026-12-21: **Search reference tests (#822).** Added checks for
   length, mass, temperature, data, time and compound arithmetic.
   No changes to the overlay or providers.
