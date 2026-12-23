@@ -84,6 +84,33 @@ version (currently 0.2.0, pre-release; packaging prep on
   plain `UID SEARCH` + local sort/thread, fuzzy matching
   is server-defined and never approximated locally, no
   real-server proof; mock-server tests only.
+### Office/Sheets: probability-distribution family (2026-12-22)
+- **The entire Excel distribution family is now evaluated**
+  (AI-assisted, Roshan-directed; chief lane 4, 23:11 EST
+  cycle), previously absent (zero occurrences), so
+  statistical workbooks imported these as dead names.
+  New `crates/crabby-office/src/dist_funcs.rs` (pure Rust,
+  no dependencies): Lanczos log-gamma, regularized
+  incomplete gamma/beta (series + continued fractions,
+  tail-accurate), erf/erfc, normal CDF + Halley-refined
+  inverse, bisection gamma/beta/chi-square/F/t inverses.
+  Modern names `NORM.DIST`/`NORM.S.DIST`/`NORM.INV`/
+  `NORM.S.INV`, `LOGNORM.*`, `EXPON.DIST`,
+  `WEIBULL.DIST`, `BINOM.DIST`/`BINOM.INV`/
+  `BINOM.DIST.RANGE`, `POISSON.DIST`, `HYPGEOM.DIST`,
+  `NEGBINOM.DIST`, `GAMMA.DIST`/`GAMMA.INV`/
+  `GAMMALN.PRECISE`, `BETA.DIST`/`BETA.INV`,
+  `CHISQ.*`, `F.*`, `T.*`, `CONFIDENCE.NORM`/
+  `CONFIDENCE.T`, `ERF.PRECISE`/`ERFC.PRECISE`, plus all
+  legacy compatibility names (`NORMSDIST`, `CHIDIST`,
+  `TDIST`, `CRITBINOM`, `ERF`, ...). Excel semantics:
+  count/df truncation, cumulative flags, `#NUM!` domain
+  refusals, elementwise broadcast/spill; dotted names
+  carry `_xlfn.` in .xlsx and `COM.MICROSOFT.*` in .ods,
+  legacy names bare, all stripped back on import.
+  Honest limits: `HYPGEOM.DIST` cumulative refuses past
+  a bounded term count, Excel/LibreOffice recalculation
+  unverified, no GUI function-picker entry.
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —

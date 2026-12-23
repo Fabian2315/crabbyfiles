@@ -6790,6 +6790,68 @@ fn is_elementwise_function(name: &str) -> bool {
             | "ODDLYIELD"
             | "AMORLINC"
             | "AMORDEGRC"
+            | "NORM.DIST"
+            | "NORM.S.DIST"
+            | "NORM.INV"
+            | "NORM.S.INV"
+            | "LOGNORM.DIST"
+            | "LOGNORM.INV"
+            | "EXPON.DIST"
+            | "WEIBULL.DIST"
+            | "BINOM.DIST"
+            | "BINOM.INV"
+            | "BINOM.DIST.RANGE"
+            | "POISSON.DIST"
+            | "HYPGEOM.DIST"
+            | "NEGBINOM.DIST"
+            | "GAMMA.DIST"
+            | "GAMMA.INV"
+            | "GAMMALN.PRECISE"
+            | "BETA.DIST"
+            | "BETA.INV"
+            | "CHISQ.DIST"
+            | "CHISQ.DIST.RT"
+            | "CHISQ.INV"
+            | "CHISQ.INV.RT"
+            | "F.DIST"
+            | "F.DIST.RT"
+            | "F.INV"
+            | "F.INV.RT"
+            | "T.DIST"
+            | "T.DIST.2T"
+            | "T.DIST.RT"
+            | "T.INV"
+            | "T.INV.2T"
+            | "CONFIDENCE.NORM"
+            | "CONFIDENCE.T"
+            | "ERF.PRECISE"
+            | "ERFC.PRECISE"
+            | "NORMDIST"
+            | "NORMSDIST"
+            | "NORMINV"
+            | "NORMSINV"
+            | "LOGNORMDIST"
+            | "EXPONDIST"
+            | "WEIBULL"
+            | "BINOMDIST"
+            | "CRITBINOM"
+            | "POISSON"
+            | "HYPGEOMDIST"
+            | "NEGBINOMDIST"
+            | "GAMMADIST"
+            | "GAMMAINV"
+            | "GAMMALN"
+            | "BETADIST"
+            | "BETAINV"
+            | "CHIDIST"
+            | "CHIINV"
+            | "FDIST"
+            | "FINV"
+            | "TDIST"
+            | "TINV"
+            | "CONFIDENCE"
+            | "ERF"
+            | "ERFC"
     )
 }
 
@@ -10011,6 +10073,25 @@ impl Sheet {
                     values.push(self.eval(arg, visiting)?);
                 }
                 return crate::bond_funcs::eval_bond_family(name, &values);
+            }
+            "NORM.DIST" | "NORM.S.DIST" | "NORM.INV" | "NORM.S.INV" | "LOGNORM.DIST" | "LOGNORM.INV" | "EXPON.DIST" | "WEIBULL.DIST" | "BINOM.DIST" | "BINOM.INV" | "BINOM.DIST.RANGE" | "POISSON.DIST" | "HYPGEOM.DIST" | "NEGBINOM.DIST" | "GAMMA.DIST" | "GAMMA.INV" | "GAMMALN.PRECISE" | "BETA.DIST" | "BETA.INV" | "CHISQ.DIST" | "CHISQ.DIST.RT" | "CHISQ.INV" | "CHISQ.INV.RT" | "F.DIST" | "F.DIST.RT" | "F.INV" | "F.INV.RT" | "T.DIST" | "T.DIST.2T" | "T.DIST.RT" | "T.INV" | "T.INV.2T" | "CONFIDENCE.NORM" | "CONFIDENCE.T" | "ERF.PRECISE" | "ERFC.PRECISE" | "NORMDIST" | "NORMSDIST" | "NORMINV" | "NORMSINV" | "LOGNORMDIST" | "EXPONDIST" | "WEIBULL" | "BINOMDIST" | "CRITBINOM" | "POISSON" | "HYPGEOMDIST" | "NEGBINOMDIST" | "GAMMADIST" | "GAMMAINV" | "GAMMALN" | "BETADIST" | "BETAINV" | "CHIDIST" | "CHIINV" | "FDIST" | "FINV" | "TDIST" | "TINV" | "CONFIDENCE" | "ERF" | "ERFC" => {
+                // Probability-distribution family (chief
+                // lane 4, 2026-12-22 23:11 EST): modern
+                // dotted names plus legacy compatibility
+                // names in `dist_funcs`; every name
+                // broadcasts elementwise over array
+                // arguments via the elementwise path.
+                // Missing (,,) arguments stay missing so
+                // arity refuses honestly instead of
+                // coercing to zero.
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    if matches!(arg, Expr::Missing) {
+                        return Err("#VALUE!".into());
+                    }
+                    values.push(self.eval(arg, visiting)?);
+                }
+                return crate::dist_funcs::eval_dist_family(name, &values);
             }
             "XNPV" | "XIRR" => {
                 // XNPV(rate, values, dates) discounts each flow
@@ -18569,6 +18650,42 @@ mod tests {
         assert_eq!(s.display(addr("C3")), "#NUM!");
         // Nested composition round-trips.
         assert_eq!(put(&mut s, "D1", "=BIN2DEC(DEC2BIN(-100))"), "-100");
+    }
+
+    #[test]
+    fn probability_distribution_family() {
+        let mut s = Sheet::new("t");
+        let put = |s: &mut Sheet, addr_: &str, formula: &str| {
+            s.set(CellAddr::parse(addr_).unwrap(), formula);
+            s.display(CellAddr::parse(addr_).unwrap())
+        };
+        assert_eq!(
+            put(&mut s, "A1", "=ROUND(NORM.DIST(42,40,1.5,TRUE),7)"),
+            "0.9087888"
+        );
+        assert_eq!(
+            put(&mut s, "A2", "=ROUND(NORMSINV(0.9087888),6)"),
+            "1.333333"
+        );
+        assert_eq!(put(&mut s, "A3", "=BINOM.DIST.RANGE(10,0.5,3,5)"), "0.568359375");
+        assert_eq!(put(&mut s, "A4", "=ROUND(T.DIST.2T(1.96,60),6)"), "0.054645");
+        assert_eq!(put(&mut s, "A5", "=NORMSINV(1)"), "#NUM!");
+        assert_eq!(put(&mut s, "A6", "=NORM.DIST(42,,1.5,TRUE)"), "#VALUE!");
+        // Broadcast: CHIDIST over a column of x values
+        // spills right-tail probabilities, a negative
+        // element stays an error cell in the spill.
+        s.set(addr("H1"), "18.307");
+        s.set(addr("H2"), "3.94");
+        s.set(addr("H3"), "-1");
+        s.set(addr("C1"), "=ROUND(CHIDIST(H1:H3,10),4)");
+        assert_eq!(s.display(addr("C1")), "0.05");
+        assert_eq!(s.display(addr("C2")), "0.95");
+        assert_eq!(s.display(addr("C3")), "#NUM!");
+        // Nested composition: NORM.S.INV inverts NORM.S.DIST.
+        assert_eq!(
+            put(&mut s, "D1", "=ROUND(NORM.S.INV(NORM.S.DIST(1.5,TRUE)),10)"),
+            "1.5"
+        );
     }
 
     #[test]

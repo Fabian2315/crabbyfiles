@@ -51,6 +51,7 @@ pub mod cross_refs;
 pub mod custom_shows;
 pub mod data_connections;
 pub mod defined_names;
+pub mod dist_funcs;
 pub mod doc_properties;
 pub mod dv_manager;
 pub mod equations;

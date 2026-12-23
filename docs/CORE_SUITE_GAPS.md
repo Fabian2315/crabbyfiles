@@ -29,6 +29,25 @@ nothing here claims real-Windows/Mac proof.
   semantics unverified, no GUI function-picker entry, no
   real Windows/macOS proof.
 
+## Office/Sheets probability-distribution family (2026-12-22, chief lane 4)
+
+- Closed: the whole distribution family (modern dotted
+  `NORM.*`/`LOGNORM.*`/`EXPON.DIST`/`WEIBULL.DIST`/
+  `BINOM.*`/`POISSON.DIST`/`HYPGEOM.DIST`/
+  `NEGBINOM.DIST`/`GAMMA.*`/`BETA.*`/`CHISQ.*`/`F.*`/
+  `T.*`/`CONFIDENCE.*`/`ERF.PRECISE`/`ERFC.PRECISE` plus
+  legacy `NORMSDIST`/`CHIDIST`/`TDIST`/`CRITBINOM`/
+  `ERF`-style names) was absent (zero occurrences).
+  Now real evaluated functions (`dist_funcs.rs`,
+  pure-Rust incomplete gamma/beta numerics), elementwise
+  broadcast, `_xlfn.`/`COM.MICROSOFT.*` spelling for the
+  dotted names, bare legacy names. VM tests only.
+- Still open: hypothesis tests (`T.TEST`/`F.TEST`/
+  `CHISQ.TEST`/`Z.TEST`) and Bessel functions absent;
+  bounded `HYPGEOM.DIST` cumulative; Excel/LibreOffice
+  recalculation unverified, no GUI function-picker
+  entry, no real Windows/macOS proof.
+
 ## Notes reminders fire while closed (2026-12-22, chief lane 5)
 
 - Closed: reminders were in-app only; nothing fired while

@@ -1616,6 +1616,42 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "BYCOL"
                         | "MAKEARRAY"
                         | "ISOMITTED"
+                        | "NORM.DIST"
+                        | "NORM.S.DIST"
+                        | "NORM.INV"
+                        | "NORM.S.INV"
+                        | "LOGNORM.DIST"
+                        | "LOGNORM.INV"
+                        | "EXPON.DIST"
+                        | "WEIBULL.DIST"
+                        | "BINOM.DIST"
+                        | "BINOM.INV"
+                        | "BINOM.DIST.RANGE"
+                        | "POISSON.DIST"
+                        | "HYPGEOM.DIST"
+                        | "NEGBINOM.DIST"
+                        | "GAMMA.DIST"
+                        | "GAMMA.INV"
+                        | "GAMMALN.PRECISE"
+                        | "BETA.DIST"
+                        | "BETA.INV"
+                        | "CHISQ.DIST"
+                        | "CHISQ.DIST.RT"
+                        | "CHISQ.INV"
+                        | "CHISQ.INV.RT"
+                        | "F.DIST"
+                        | "F.DIST.RT"
+                        | "F.INV"
+                        | "F.INV.RT"
+                        | "T.DIST"
+                        | "T.DIST.2T"
+                        | "T.DIST.RT"
+                        | "T.INV"
+                        | "T.INV.2T"
+                        | "CONFIDENCE.NORM"
+                        | "CONFIDENCE.T"
+                        | "ERF.PRECISE"
+                        | "ERFC.PRECISE"
                 ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -2116,6 +2152,42 @@ fn crabby_formula_to_odf(body: &str) -> String {
                         "BYCOL" => "COM.MICROSOFT.BYCOL",
                         "MAKEARRAY" => "COM.MICROSOFT.MAKEARRAY",
                         "ISOMITTED" => "COM.MICROSOFT.ISOMITTED",
+                        "NORM.DIST" => "COM.MICROSOFT.NORM.DIST",
+                        "NORM.S.DIST" => "COM.MICROSOFT.NORM.S.DIST",
+                        "NORM.INV" => "COM.MICROSOFT.NORM.INV",
+                        "NORM.S.INV" => "COM.MICROSOFT.NORM.S.INV",
+                        "LOGNORM.DIST" => "COM.MICROSOFT.LOGNORM.DIST",
+                        "LOGNORM.INV" => "COM.MICROSOFT.LOGNORM.INV",
+                        "EXPON.DIST" => "COM.MICROSOFT.EXPON.DIST",
+                        "WEIBULL.DIST" => "COM.MICROSOFT.WEIBULL.DIST",
+                        "BINOM.DIST" => "COM.MICROSOFT.BINOM.DIST",
+                        "BINOM.INV" => "COM.MICROSOFT.BINOM.INV",
+                        "BINOM.DIST.RANGE" => "COM.MICROSOFT.BINOM.DIST.RANGE",
+                        "POISSON.DIST" => "COM.MICROSOFT.POISSON.DIST",
+                        "HYPGEOM.DIST" => "COM.MICROSOFT.HYPGEOM.DIST",
+                        "NEGBINOM.DIST" => "COM.MICROSOFT.NEGBINOM.DIST",
+                        "GAMMA.DIST" => "COM.MICROSOFT.GAMMA.DIST",
+                        "GAMMA.INV" => "COM.MICROSOFT.GAMMA.INV",
+                        "GAMMALN.PRECISE" => "COM.MICROSOFT.GAMMALN.PRECISE",
+                        "BETA.DIST" => "COM.MICROSOFT.BETA.DIST",
+                        "BETA.INV" => "COM.MICROSOFT.BETA.INV",
+                        "CHISQ.DIST" => "COM.MICROSOFT.CHISQ.DIST",
+                        "CHISQ.DIST.RT" => "COM.MICROSOFT.CHISQ.DIST.RT",
+                        "CHISQ.INV" => "COM.MICROSOFT.CHISQ.INV",
+                        "CHISQ.INV.RT" => "COM.MICROSOFT.CHISQ.INV.RT",
+                        "F.DIST" => "COM.MICROSOFT.F.DIST",
+                        "F.DIST.RT" => "COM.MICROSOFT.F.DIST.RT",
+                        "F.INV" => "COM.MICROSOFT.F.INV",
+                        "F.INV.RT" => "COM.MICROSOFT.F.INV.RT",
+                        "T.DIST" => "COM.MICROSOFT.T.DIST",
+                        "T.DIST.2T" => "COM.MICROSOFT.T.DIST.2T",
+                        "T.DIST.RT" => "COM.MICROSOFT.T.DIST.RT",
+                        "T.INV" => "COM.MICROSOFT.T.INV",
+                        "T.INV.2T" => "COM.MICROSOFT.T.INV.2T",
+                        "CONFIDENCE.NORM" => "COM.MICROSOFT.CONFIDENCE.NORM",
+                        "CONFIDENCE.T" => "COM.MICROSOFT.CONFIDENCE.T",
+                        "ERF.PRECISE" => "COM.MICROSOFT.ERF.PRECISE",
+                        "ERFC.PRECISE" => "COM.MICROSOFT.ERFC.PRECISE",
                         _ => &upper,
                     });
                     i = next;
@@ -6794,6 +6866,19 @@ mod tests {
         assert_eq!(
             xlsx_formula_text("PRICE(A1,B1,0.05,0.06,100,2)+DAYS360(A1,B1)"),
             "PRICE(A1,B1,0.05,0.06,100,2)+DAYS360(A1,B1)"
+        );
+        // Probability-distribution family (chief lane 4,
+        // 2026-12-22 23:11 EST): dotted modern names are
+        // post-2007 (_xlfn. in XLSX, COM.MICROSOFT.* in
+        // ODS); legacy names (NORMSDIST, CHIDIST, ERF)
+        // stay bare in both.
+        assert_eq!(
+            xlsx_formula_text("NORM.DIST(A1,40,1.5,TRUE)+T.DIST.2T(A1,60)+NORMSDIST(A1)+CHIDIST(A1,10)+ERF(A1)"),
+            "_xlfn.NORM.DIST(A1,40,1.5,TRUE)+_xlfn.T.DIST.2T(A1,60)+NORMSDIST(A1)+CHIDIST(A1,10)+ERF(A1)"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("NORM.DIST(A1,40,1.5,1)+NORMSDIST(A1)"),
+            "COM.MICROSOFT.NORM.DIST([.A1];40;1.5;1)+NORMSDIST([.A1])"
         );
         assert_eq!(
             crabby_formula_to_odf("COUPNUM(A1,B1,2,1)"),

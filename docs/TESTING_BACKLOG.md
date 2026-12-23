@@ -6544,3 +6544,22 @@ app, the testing still owed before the app can be called done.
       Windows/macOS/Linux; offline model + dispatch only.
 - [ ] Real-Windows Browser proof incl. TLS ROOT-store
       retest (still owed by Roshan; not claimed here).
+## Office probability-distribution family (2026-12-22, chief lane 4 23:11 EST)
+- [ ] Excel/LibreOffice recalculation owed: open a
+      workbook exercising NORM.DIST/NORM.S.INV,
+      LOGNORM.DIST, BINOM.DIST.RANGE, GAMMA.INV,
+      BETA.DIST/INV with A/B bounds, CHISQ/F/T
+      right-tail and inverse forms, CONFIDENCE.T and
+      ERF.PRECISE in real Excel and LibreOffice and
+      compare against Crabby values, including the
+      `_xlfn.` XLSX and `COM.MICROSOFT.*` ODS spellings
+      round-tripping both ways. VM unit tests against
+      Microsoft documented examples only so far.
+- [ ] Edge semantics unverified against Excel:
+      endpoint densities (WEIBULL/GAMMA/BETA/CHISQ/F
+      pdf at 0 with shape < 1), CONFIDENCE.T with
+      size 1, extreme-tail underflow (NORMSINV near
+      0/1), and HYPGEOM.DIST cumulative past the
+      2,000,000-term bound (Crabby refuses `#NUM!`).
+- [ ] GUI function-picker entry + Light/Dark/Glass
+      screenshots owed; no real Windows/macOS proof.
