@@ -61,6 +61,14 @@ mod tests {
             "<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"red\" style=\"transform:rotate(45deg)\"/></svg>",
             "<svg viewBox=\"0 0 10 10\"><style>.r{fill:red}</style><rect class=\"r\" width=\"10\" height=\"10\"/></svg>",
             "<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"red\" visibility=\"collapse\"/></svg>",
+            // `!important` and CSS comments do not unhide
+            // (Glint cross-review of #922): exact-matching
+            // the raw value drew this hidden art visible.
+            "<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"red\" style=\"display:none !important\"/></svg>",
+            "<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"red\" style=\"visibility:hidden !IMPORTANT\"/></svg>",
+            "<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"red\" style=\"visibility:collapse ! important\"/></svg>",
+            "<svg viewBox=\"0 0 10 10\"><g style=\"display:/*x*/none !/*x*/important\"><rect width=\"10\" height=\"10\" fill=\"red\"/></g></svg>",
+            "<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"red\" style=\"display/*;*/:none\"/></svg>",
         ] {
             let doc = parse_svg(text).unwrap();
             assert!(
@@ -84,6 +92,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(doc.shapes.len(), 1);
+        // Visible `!important` values and noop-valued
+        // declarations still draw.
+        for text in [
+            "<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"red\" style=\"display:block !important\"/></svg>",
+            "<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"red\" style=\"visibility:visible !important;clip-path:none !important;fill-rule:evenodd !important\"/></svg>",
+        ] {
+            let doc = parse_svg(text).unwrap();
+            assert_eq!(doc.shapes.len(), 1, "{text} wrongly suppressed: {doc:?}");
+        }
     }
 
     #[test]
