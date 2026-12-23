@@ -4455,6 +4455,82 @@ mod gui_wiring_tests {
             .expect("Cairo world-clock entry");
         assert!(crabby_clock::dst::next_transition(cairo, DEMO_NOW_UNIX).is_some());
     }
+    // Proof19 seeded (compile-failing pre-fix): arg/env
+    // strictness. Boolean flags took `=anything` (so
+    // `--demo=false` enabled demo), duplicates silently
+    // last-won, value flags swallowed the next flag as a
+    // path, empty paths panicked/silently unsaved, and
+    // non-UTF8 argv panicked in std::env::args.
+    #[test]
+    fn proof19_args_bool_values_and_duplicates_refused() {
+        for argv in [
+            vec!["--demo=false"],
+            vec!["--help=foo"],
+            vec!["-h=x"],
+            vec!["--store", "a", "--store", "b"],
+            vec!["--locale", "en", "--lang", "fr"],
+            vec!["--now", "1", "--now", "2"],
+            vec!["--demo", "--store", "a"],
+        ] {
+            assert!(parse_args_from(argv).is_err(), "{argv:?} must refuse");
+        }
+        assert!(parse_args_from(["--demo"]).is_ok());
+        assert!(parse_args_from(["--offset-min", "-300"]).is_ok());
+    }
+
+    #[test]
+    fn proof19_args_value_swallows_flag_and_empty_paths() {
+        for argv in [
+            vec!["--render", "--demo"],
+            vec!["--store", "--help"],
+            vec!["--render="],
+            vec!["--store="],
+            vec!["--theme="],
+        ] {
+            assert!(parse_args_from(argv).is_err(), "{argv:?} must refuse");
+        }
+        let args = parse_args_from(["--render=out.png"]).unwrap();
+        assert_eq!(args.render, Some(PathBuf::from("out.png")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof19_args_non_utf8_paths_not_panic() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_vec(vec![0xff]);
+        assert!(parse_args_from([bad.clone()]).is_err());
+        // A non-UTF8 store path is a real path: accept it.
+        let args = parse_args_from([std::ffi::OsString::from("--store"), bad.clone()]).unwrap();
+        assert_eq!(args.store, Some(PathBuf::from(bad)));
+    }
+
+    #[test]
+    fn proof19_env_empty_paths_and_bogus_theme() {
+        // Empty env paths behaved as Some(""): render
+        // panicked on write, store silently never saved.
+        assert_eq!(env_path_value(Some(std::ffi::OsString::new())), None);
+        assert_eq!(
+            env_path_value(Some(std::ffi::OsString::from("x.store"))),
+            Some(PathBuf::from("x.store"))
+        );
+        // A bogus theme env silently started Light while
+        // the flag equivalent exits 2.
+        assert!(env_theme_value(Some("bogus".into())).is_err());
+        assert_eq!(env_theme_value(None).unwrap(), None);
+        assert!(env_theme_value(Some("dark".into())).unwrap().is_some());
+    }
+
+    #[test]
+    fn proof19_sun_day_length_wrapped_sunset() {
+        // Reykjavik midsummer: sunset wraps past midnight;
+        // (sunset - sunrise) read as negative -> "now".
+        let sun = SunTimes::RiseSet {
+            sunrise_min: 175.0,
+            sunset_min: 4.0,
+        };
+        assert_eq!(sun_day_length_label(&sun), "21 h 9 min");
+    }
+
     #[test]
     fn city_search_filters_and_upcoming_alarms_sort() {
         let mut app = App::new(
