@@ -471,9 +471,29 @@ nothing here claims real-Windows/Mac proof.
   trash-itself/ancestor refused; `empty()` sweeps orphans
   and reports failures honestly. VM tests only.
 - Still open: Windows/macOS use the OS bin (read-only
-  `$I`/`.Trash` scans only); non-UTF-8 names lossy in
-  `.trashinfo`; `DeletionDate` written in UTC, not local
-  time. No real-hardware (removable volume) proof yet.
+  `$I`/`.Trash` scans only). No real-hardware (removable
+  volume) proof yet.
+- Closed (2026-12-23, chief lane 1): non-UTF-8 names are
+  byte-exact end to end and `DeletionDate` is local time.
+  `Path=` percent-encoding/decoding runs over raw Unix path
+  bytes (strict decode still refuses control/`..`/relative
+  injection byte-wise; percent-encoded non-UTF-8 is a real
+  name, not hostile); payload/info names keep their real
+  bytes on trash, and foreign GNOME/KDE items list, restore
+  (incl. restore-to keeping the exact original name),
+  delete, empty, health/purge, prune (fingerprint binds raw
+  name bytes, lossy twins distinct), multi-root keys, and
+  the `directorysizes` cache all key on `name_os` — the
+  `String` name is display-only. Backslash names list/
+  restore on Unix (legal byte; still refused for unlisted
+  string-API names). `DeletionDate` writes local wall clock
+  via the core TZif/POSIX-TZ resolver (lifted from the app,
+  which now delegates; Windows uses current-rule bias, so a
+  historical DST-crossing stamp can skew there), and naive
+  timestamps parse as local (age/retention match foreign
+  writers; `parse_deletion_date_at` takes an explicit
+  offset). VM tests only; GNOME/KDE + real-zone proof owed
+  (TESTING_BACKLOG).
 - Closed (2026-12-22, chief lane 1, same day): app delete
   paths route per-volume. `Trash::for_path_current` had zero
   production callers — op-queue trash went to the flat

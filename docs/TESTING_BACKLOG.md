@@ -421,6 +421,17 @@ app, the testing still owed before the app can be called done.
       real-Windows/Mac proof; agent `files.properties` on a real
       profile
 
+## Explorer Trash non-UTF-8 + local DeletionDate (2026-12-23, chief lane1)
+- [ ] GNOME/KDE interop: a non-UTF-8-named file trashed in
+      Files/Dolphin lists/restores in CrabbyFiles byte-exactly
+      and vice versa; lossy-twin names checked/restored
+      independently in the Trash browser (Light/Dark/Glass)
+- [ ] Real-zone proof: DeletionDate written/read in a DST
+      zone (spring-forward/fall-back days) matches GNOME's
+      stamp and age/retention; Windows current-rule bias skew
+      for historical stamps assessed on real Windows
+      (VM fixture tests only)
+
 ## Explorer per-volume delete routing (2026-12-22, chief lane1)
 - [ ] Real removable-volume proof: Explorer Del, cleanup
       execution, and duplicate execution on a USB/SD volume

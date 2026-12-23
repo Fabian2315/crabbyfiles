@@ -139,6 +139,27 @@ version (currently 0.2.0, pre-release; packaging prep on
   to the player undecoded, no volume/device selection yet,
   and real Windows/macOS/PipeWire-desktop playback proof is
   still owed (docs/TESTING_BACKLOG.md).
+### Files: Trash byte-exact non-UTF-8 names + local DeletionDate (2026-12-23)
+- **Trash no longer mangles non-UTF-8 names, and
+  `DeletionDate` is local time** (AI-assisted,
+  Roshan-directed; chief lane 1), closing the two
+  still-open items in `docs/CORE_SUITE_GAPS.md`
+  § Files/Trash. `.trashinfo` `Path=` percent-codecs run
+  over raw Unix path bytes; payload/info naming, listing,
+  restore/restore-to, delete, empty, health/orphan purge,
+  retention prune (fingerprint binds raw name bytes),
+  multi-root entry keys, and the `directorysizes` cache
+  key on the new byte-exact `name_os` (`name` is
+  display-only), so foreign GNOME/KDE items and lossy
+  display twins work exactly. `DeletionDate` writes the
+  local wall clock through the core TZif/POSIX-TZ offset
+  resolver (lifted from the app, which delegates), and
+  naive timestamps parse as local for age/retention
+  (`parse_deletion_date_at` for an explicit offset).
+  Honest limits: Windows names with unpaired surrogates
+  stay lossy and its timezone bias is current-rules only;
+  GNOME/KDE and real-zone/DST proof still owed
+  (TESTING_BACKLOG); VM tests only.
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —

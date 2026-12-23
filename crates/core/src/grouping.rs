@@ -892,9 +892,11 @@ pub fn grouped_grid_hit(
 
 // ---------------------------------------------------------------------
 // Local UTC offset (Modified buckets / structured-filter dates use
-// the local day, not the UTC day). Pure parsers: the app supplies
-// /etc/localtime bytes and/or the TZ environment value on Unix and
-// the Win32 timezone bias on Windows; no clock or file access here.
+// the local day, not the UTC day; trash DeletionDate is local time
+// per the freedesktop spec). The TZif/POSIX parsers below are pure;
+// `local_utc_offset_minutes` is the one resolver that reads the TZ
+// environment / zoneinfo files on Unix and the Win32 timezone bias
+// on Windows, so every caller agrees on what "local" means.
 // ---------------------------------------------------------------------
 
 /// UTC offset in minutes from TZif file bytes (`/etc/localtime`)
@@ -1035,6 +1037,106 @@ pub fn posix_tz_utc_offset_minutes(tz: &str) -> Option<i32> {
     }
     // POSIX: local + offset = UTC, so UTC offset = -offset.
     Some((-sign * (hours * 60 + minutes)) as i32)
+}
+
+/// Local UTC offset in minutes at `unix`. Unix: `TZ` fixed-offset
+/// form first, then its zoneinfo TZif file for a zone name
+/// (`America/New_York`, path escapes refused), then
+/// `/etc/localtime`. Windows: `GetTimeZoneInformation` bias + DST
+/// bias for the *current* rules — a historical timestamp across a
+/// DST change can be off by the DST delta there (no tz database
+/// walk); Unix resolves the offset at `unix` exactly. Falls back
+/// to 0 (UTC) when no source answers — never guesses. Zone files
+/// are cached; `TZ` is re-read per call so a changed environment
+/// is honoured.
+pub fn local_utc_offset_minutes(unix: i64) -> i32 {
+    #[cfg(windows)]
+    {
+        if let Some(offset) = windows_utc_offset_minutes() {
+            return offset;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(tz) = std::env::var("TZ") {
+            if let Some(offset) = posix_tz_utc_offset_minutes(&tz) {
+                return offset;
+            }
+            // Zone name: read its TZif file (reject path escapes).
+            let name = tz.trim().trim_start_matches(':');
+            if !name.is_empty()
+                && !name.contains("..")
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+' | '.'))
+            {
+                if let Some(bytes) = zoneinfo_bytes(name) {
+                    if let Some(offset) = tzif_utc_offset_minutes(&bytes, unix) {
+                        return offset;
+                    }
+                }
+            }
+        }
+        if let Some(bytes) = localtime_bytes() {
+            if let Some(offset) = tzif_utc_offset_minutes(bytes, unix) {
+                return offset;
+            }
+        }
+    }
+    let _ = unix;
+    0
+}
+
+#[cfg(not(windows))]
+fn localtime_bytes() -> Option<&'static [u8]> {
+    static CACHE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| std::fs::read("/etc/localtime").ok())
+        .as_deref()
+}
+
+#[cfg(not(windows))]
+fn zoneinfo_bytes(name: &str) -> Option<Vec<u8>> {
+    static CACHE: std::sync::Mutex<Option<(String, Vec<u8>)>> = std::sync::Mutex::new(None);
+    if let Ok(cache) = CACHE.lock() {
+        if let Some((cached_name, bytes)) = &*cache {
+            if cached_name == name {
+                return Some(bytes.clone());
+            }
+        }
+    }
+    for base in ["/usr/share/zoneinfo", "/usr/share/lib/zoneinfo"] {
+        if let Ok(bytes) = std::fs::read(format!("{base}/{name}")) {
+            if let Ok(mut cache) = CACHE.lock() {
+                *cache = Some((name.to_string(), bytes.clone()));
+            }
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn windows_utc_offset_minutes() -> Option<i32> {
+    // TIME_ZONE_INFORMATION: LONG bias, WCHAR[32] standard name,
+    // SYSTEMTIME (8 x WORD) standard date, LONG standard bias,
+    // WCHAR[32] daylight name, SYSTEMTIME daylight date, LONG
+    // daylight bias = 172 bytes. Returns 1 = standard, 2 =
+    // daylight, 0xFFFF_FFFF = failure. UTC = local + bias, so the
+    // UTC offset is the negated effective bias.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTimeZoneInformation(info: *mut u8) -> u32;
+    }
+    let mut info = [0u8; 172];
+    let rc = unsafe { GetTimeZoneInformation(info.as_mut_ptr()) };
+    if rc == 0xFFFF_FFFF {
+        return None;
+    }
+    let long_at = |at: usize| i32::from_ne_bytes(info[at..at + 4].try_into().ok()?);
+    let bias = long_at(0);
+    let extra = if rc == 2 { long_at(168) } else { long_at(84) };
+    Some(-(bias + extra))
 }
 
 /// Where folders sit relative to files.

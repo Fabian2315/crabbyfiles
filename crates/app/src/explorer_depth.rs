@@ -3663,6 +3663,7 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                     entry: crabby_core::TrashEntry {
                         item: crabby_core::TrashItem {
                             name: name.to_string(),
+                            name_os: std::ffi::OsString::from(name),
                             trashed_path: root.join("Trash/files").join(name),
                             original_path: PathBuf::from(original),
                             deletion_date: date.to_string(),
@@ -3699,6 +3700,7 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 dlg.checked.insert(crabby_core::TrashEntryKey {
                     root: root.join("Trash"),
                     name: "report.pdf".to_string(),
+                    name_os: std::ffi::OsString::from("report.pdf"),
                 });
             }
         }
