@@ -113,6 +113,19 @@ impl ListingHealth {
                 && self.total_unpacked > limits.ratio_allowance_bytes)
             // Largest-entry names are judged too: empty
             // problem lists must not contradict them.
+            // Unknown-packed accounting must describe a
+            // real analyze_listing output: when every file's
+            // packed size is unknown the known total is 0
+            // and savings is None; savings can never exceed
+            // what the known-packed bytes allow.
+            && (self.packed_unknown < self.files
+                || (self.total_packed_known == 0 && self.savings_ratio.is_none()))
+            && self.savings_ratio.is_none_or(|r| {
+                self.total_unpacked == 0
+                    || r <= 1.0
+                        - self.total_packed_known as f64 / self.total_unpacked as f64
+                        + 1e-9
+            })
             && self.largest.iter().all(|(name, _)| {
                 let canonical = destination_key(name);
                 !canonical.is_empty()
@@ -150,6 +163,32 @@ impl ListingHealth {
                 })
             }
             && self.empty_files <= self.files
+            // Empty-file accounting must describe the
+            // largest list: positive largest entries are
+            // non-empty files, zero largest entries are
+            // empty files, and a top-5 ending in zero
+            // means every unlisted file is empty too.
+            && {
+                let positive = self.largest.iter().filter(|(_, s)| *s > 0).count();
+                let zero = self.largest.len() - positive;
+                positive <= self.files - self.empty_files.min(self.files)
+                    && zero <= self.empty_files
+                    && (self.largest.len() != self.files || zero == self.empty_files)
+                    && (self.largest.last().is_none_or(|(_, s)| *s > 0)
+                        || self.largest.len() >= self.files
+                        || self.empty_files >= zero + (self.files - self.largest.len()))
+            }
+            // Savings presence/lower bound: all-known
+            // packed sizes with data always produce a
+            // ratio, and a ratio over a known subset of
+            // at least one byte cannot go below
+            // 1 - total_packed_known.
+            && (self.packed_unknown > 0
+                || self.total_unpacked == 0
+                || self.savings_ratio.is_some())
+            && self
+                .savings_ratio
+                .is_none_or(|r| r >= 1.0 - self.total_packed_known as f64 - 1e-9)
             && self.packed_unknown <= self.files
             && entries.is_some_and(|n| {
                 self.encrypted <= n
@@ -226,7 +265,30 @@ impl ListingHealth {
 
     /// One-line health verdict for the sidebar/status bar.
     pub fn summary(&self) -> String {
-        if self.files.checked_add(self.directories) == Some(0) {
+        if self.files.checked_add(self.directories) == Some(0)
+            && self.total_unpacked == 0
+            && self.total_packed_known == 0
+            && self.packed_unknown == 0
+            && self.savings_ratio.is_none()
+            && self.empty_files == 0
+            && self.encrypted == 0
+            && self.links == 0
+            && self.escaping_links.is_empty()
+            && self.special == 0
+            && self.split == 0
+            && self.duplicate_names.is_empty()
+            && self.case_collisions.is_empty()
+            && self.unsafe_names.is_empty()
+            && self.largest.is_empty()
+            && self.nested_archives.is_empty()
+            && self.extreme_ratio.is_empty()
+            && self.windows_hostile.is_empty()
+            && self.file_is_parent.is_empty()
+            && self.unknown_encryption == 0
+            && self.dirs_with_data.is_empty()
+            && !self.aggregate_over_budget
+            && !self.aggregate_ratio_unknown
+        {
             return "Empty listing".into();
         }
         if self.is_clean() {
@@ -544,6 +606,33 @@ fn decompose_latin(c: char, out: &mut String) {
         '\u{0fa7}' => Some("\u{0fa6}\u{0fb7}"),
         '\u{0fac}' => Some("\u{0fab}\u{0fb7}"),
         '\u{0fb9}' => Some("\u{0f90}\u{0fb5}"),
+        // Greek capital varia/oxia/macron/vrachy letters,
+        // prosgegrammeni, and Hebrew yod-hiriq: canonical
+        // decompositions the tables below did not reach
+        // (the oxia capitals decompose via the tonos
+        // capitals, e.g. U+1FBB -> U+0386 -> alpha+0301).
+        '\u{1fb8}' => Some("\u{03b1}\u{0306}"),
+        '\u{1fb9}' => Some("\u{03b1}\u{0304}"),
+        '\u{1fba}' => Some("\u{03b1}\u{0300}"),
+        '\u{1fbb}' => Some("\u{03b1}\u{0301}"),
+        '\u{1fbe}' => Some("\u{03b9}"),
+        '\u{1fc8}' => Some("\u{03b5}\u{0300}"),
+        '\u{1fc9}' => Some("\u{03b5}\u{0301}"),
+        '\u{1fca}' => Some("\u{03b7}\u{0300}"),
+        '\u{1fcb}' => Some("\u{03b7}\u{0301}"),
+        '\u{1fd8}' => Some("\u{03b9}\u{0306}"),
+        '\u{1fd9}' => Some("\u{03b9}\u{0304}"),
+        '\u{1fda}' => Some("\u{03b9}\u{0300}"),
+        '\u{1fdb}' => Some("\u{03b9}\u{0301}"),
+        '\u{1fe8}' => Some("\u{03c5}\u{0306}"),
+        '\u{1fe9}' => Some("\u{03c5}\u{0304}"),
+        '\u{1fea}' => Some("\u{03c5}\u{0300}"),
+        '\u{1feb}' => Some("\u{03c5}\u{0301}"),
+        '\u{1ff8}' => Some("\u{03bf}\u{0300}"),
+        '\u{1ff9}' => Some("\u{03bf}\u{0301}"),
+        '\u{1ffa}' => Some("\u{03c9}\u{0300}"),
+        '\u{1ffb}' => Some("\u{03c9}\u{0301}"),
+        '\u{fb1d}' => Some("\u{05d9}\u{05b4}"),
         _ => None,
     };
     if let Some(decomposed) = extra11 {
@@ -1601,7 +1690,7 @@ impl std::fmt::Display for CreateProblem {
                 crate::format_size(crate::MAX_CREATE_BYTES)
             ),
             Self::Truncated(n) => {
-                write!(f, "... and {n} more problem(s) (truncated)")
+                write!(f, "... and {} more problem(s) (truncated)", (*n).max(1))
             }
         }
     }
@@ -1626,6 +1715,9 @@ impl CreatePreflight {
                 .checked_add(self.directories)
                 .is_some_and(|n| n > 0 && n <= crate::MAX_CREATE_ITEMS)
             && self.total_bytes <= crate::MAX_CREATE_BYTES
+            // total_bytes accumulates from files only: a
+            // folder-only preflight quoting bytes is forged.
+            && (self.files > 0 || self.total_bytes == 0)
     }
     pub fn summary(&self) -> String {
         if self.is_ready() {
@@ -1640,8 +1732,10 @@ impl CreatePreflight {
             // state the reason instead of a bare colon.
             let reason = if self.total_bytes > crate::MAX_CREATE_BYTES {
                 "items exceed the in-memory create limit"
-            } else if self.files.checked_add(self.directories).is_none()
-                || self.files + self.directories > crate::MAX_CREATE_ITEMS
+            } else if self
+                .files
+                .checked_add(self.directories)
+                .is_none_or(|n| n > crate::MAX_CREATE_ITEMS)
             {
                 "more items than one archive may hold"
             } else {
@@ -1658,11 +1752,22 @@ impl CreatePreflight {
                 .take(SHOWN)
                 .map(|p| p.to_string())
                 .collect();
-            if self.problems.len() > SHOWN {
-                parts.push(format!(
-                    "... and {} more problem(s)",
-                    self.problems.len() - SHOWN
-                ));
+            // A Truncated(n) marker stands for n suppressed
+            // problems, not one: count it as n in the tail.
+            // Saturating: forged Truncated counts must
+            // not overflow, and Truncated(0) still stands
+            // for a (forged) suppressed-problem claim,
+            // never "0 more".
+            let total: usize = self
+                .problems
+                .iter()
+                .map(|p| match p {
+                    CreateProblem::Truncated(n) => (*n).max(1),
+                    _ => 1,
+                })
+                .fold(0usize, |acc, n| acc.saturating_add(n));
+            if total > SHOWN {
+                parts.push(format!("... and {} more problem(s)", total - SHOWN));
             }
             format!("Not ready: {}", parts.join("; "))
         }
