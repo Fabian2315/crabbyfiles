@@ -128,6 +128,12 @@
 //! re-validated whole on load); the API host owns it for
 //! the shell to render, while OS notification-center
 //! wiring remains owed.
+//! [`extension_web_navigation`] is the
+//! `chrome.webNavigation` backing model (frame tree per tab,
+//! checked navigation lifecycle, Chrome `UrlFilter` listener
+//! filtering, incognito gating); the API host owns it and
+//! exposes shell feeds, while live navigation feeding from
+//! the running shell remains owed.
 //! [`extension_tabs`] is the `chrome.tabs`/`chrome.windows`/
 //! `chrome.tabGroups` backing model (window/tab/group
 //! inventory with pinned/active/highlighted invariants,
@@ -267,6 +273,7 @@ pub mod extension_package;
 pub mod extension_registry;
 pub mod extension_storage;
 pub mod extension_tabs;
+pub mod extension_web_navigation;
 pub mod extension_update;
 pub mod extensions;
 pub mod favicon;
@@ -421,6 +428,11 @@ pub use extension_notifications::{
     MAX_NOTIFICATION_BUTTONS, MAX_NOTIFICATION_ID_CHARS, MAX_NOTIFICATION_ITEMS,
     MAX_NOTIFICATION_MESSAGE_CHARS, MAX_NOTIFICATION_STATE_BYTES,
     MAX_NOTIFICATION_TITLE_CHARS, MAX_NOTIFICATION_URL_CHARS,
+pub use extension_web_navigation::{
+    nav_filters_match, ExtensionWebNavigation, NavEvent, NavFrame, NavUrlFilter, NavigationStart,
+    TransitionQualifier, MAX_DOCUMENT_ID_CHARS, MAX_FILTER_CRITERION_CHARS, MAX_FILTER_PORTS,
+    MAX_FILTER_SCHEMES, MAX_NAV_ERROR_CHARS, MAX_NAV_FRAMES, MAX_NAV_FRAMES_PER_TAB, MAX_NAV_TABS,
+    MAX_NAV_URL_BYTES, MAX_URL_FILTERS,
 };
 pub use extension_history::{
     DeleteRangeOutcome as HistoryDeleteRangeOutcome, ExtensionHistory, HistoryItem,

@@ -67,6 +67,12 @@
 //!   incognito access, and print/save-as-PDF/reader-mode
 //!   return shell plans), and `i18n` predefined
 //!   messages plus UI language.
+//!   `webNavigation.getFrame` / `getAllFrames` into
+//!   [`crate::extension_web_navigation`] (the frame tree and
+//!   checked navigation lifecycle; shell feeds plan all nine
+//!   `webNavigation.on*` events, gated per listener extension
+//!   on permission, incognito access, and the listener's
+//!   Chrome `UrlFilter` list).
 //! - Event listeners are registered per context and gated by
 //!   the same catalog; deliveries are planned values the
 //!   runtime would hand to those contexts. Alarms and global
@@ -111,6 +117,10 @@ use crate::extension_tabs::{
     CreateTabProps, CreateWindowProps, ExtTab, ExtTabGroup, ExtWindow, ExtensionTabs, GroupColor,
     GroupQuery, TabChangeInfo, TabQuery, TabStatus, TabWindowEvent, UpdateTabProps,
     UpdateWindowProps, WindowState, WindowType, ZoomSettings, TAB_GROUP_ID_NONE, WINDOW_ID_NONE,
+};
+use crate::extension_web_navigation::{
+    nav_filters_match, ExtensionWebNavigation, NavEvent, NavFrame, NavUrlFilter, NavigationStart,
+    TransitionQualifier, MAX_URL_FILTERS,
 };
 use crate::url::parse_absolute;
 
@@ -1178,13 +1188,30 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         CTX_BACKGROUND,
         true,
     ),
+    // webNavigation (backing model in extension_web_navigation)
     api(
         "webNavigation",
         "getFrame",
         Some("webNavigation"),
         Both,
         CTX_MAIN,
-        false,
+        true,
+    ),
+    api(
+        "webNavigation",
+        "getAllFrames",
+        Some("webNavigation"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "webNavigation",
+        "onBeforeNavigate",
+        Some("webNavigation"),
+        Both,
+        CTX_MAIN,
+        true,
     ),
     evt(
         "webNavigation",
@@ -1192,7 +1219,63 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         Some("webNavigation"),
         Both,
         CTX_MAIN,
-        false,
+        true,
+    ),
+    evt(
+        "webNavigation",
+        "onDOMContentLoaded",
+        Some("webNavigation"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "webNavigation",
+        "onCompleted",
+        Some("webNavigation"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "webNavigation",
+        "onErrorOccurred",
+        Some("webNavigation"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "webNavigation",
+        "onHistoryStateUpdated",
+        Some("webNavigation"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "webNavigation",
+        "onReferenceFragmentUpdated",
+        Some("webNavigation"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "webNavigation",
+        "onCreatedNavigationTarget",
+        Some("webNavigation"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "webNavigation",
+        "onTabReplaced",
+        Some("webNavigation"),
+        Both,
+        CTX_MAIN,
+        true,
     ),
     evt(
         "webRequest",
@@ -1581,6 +1664,10 @@ struct Listener {
     tab_id: Option<i64>,
     frame_id: Option<i64>,
     event: String,
+    /// Chrome `UrlFilter` list for webNavigation listeners;
+    /// `None` for every other event (and unfiltered
+    /// webNavigation listeners).
+    url_filters: Option<Vec<NavUrlFilter>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1657,6 +1744,7 @@ pub struct ExtensionApiHost {
     history: ExtensionHistory,
     tabs: ExtensionTabs,
     notifications: ExtensionNotifications,
+    web_navigation: ExtensionWebNavigation,
     next_port_id: u64,
     next_message_id: u64,
     next_request_id: u64,
@@ -1690,6 +1778,7 @@ impl ExtensionApiHost {
             history: ExtensionHistory::new(),
             tabs: ExtensionTabs::new(),
             notifications: ExtensionNotifications::new(),
+            web_navigation: ExtensionWebNavigation::new(),
             next_port_id: 1,
             next_message_id: 1,
             next_request_id: 1,
@@ -1793,6 +1882,7 @@ impl ExtensionApiHost {
     /// content-script listeners, close ports into it.
     pub fn clear_tab(&mut self, tab_id: i64) -> Vec<ApiEventDelivery> {
         self.cookies.unregister_tab(tab_id);
+        self.web_navigation.tab_closed(tab_id);
         // Keep the tabs/windows inventory in sync when the
         // shell closes a tab outside dispatch.
         let inventory_events = if self.tabs.get_tab(tab_id).is_some() {
@@ -1843,6 +1933,7 @@ impl ExtensionApiHost {
     pub fn browser_restart(&mut self) {
         self.cookies.browser_restart();
         self.tabs.browser_restart();
+        self.web_navigation.browser_restart();
         self.listeners.clear();
         self.ports.clear();
         self.pending_messages.clear();
@@ -1964,6 +2055,51 @@ impl ExtensionApiHost {
         caller: &ApiCaller,
         event: &str,
     ) -> Result<(), String> {
+        self.register_listener_filtered(registry, caller, event, None)
+    }
+
+    /// Register a `webNavigation.on*` listener with Chrome's
+    /// `addListener(callback, filters)` URL filters: a list
+    /// of `events.UrlFilter` objects, OR-matched at delivery.
+    /// Filters on any other event, an over-cap list, unknown
+    /// filter keys, and invalid patterns refuse by name.
+    pub fn register_web_navigation_listener(
+        &mut self,
+        registry: &ExtensionRegistry,
+        caller: &ApiCaller,
+        event: &str,
+        filters: Option<Vec<StorageValue>>,
+    ) -> Result<(), String> {
+        if !event.starts_with("webNavigation.") {
+            return Err(format!(
+                "{event} does not take URL filters; only webNavigation events do"
+            ));
+        }
+        let parsed = match filters {
+            None => None,
+            Some(list) => {
+                if list.len() > MAX_URL_FILTERS {
+                    return Err(format!(
+                        "url filter list exceeds the {MAX_URL_FILTERS}-entry subset cap"
+                    ));
+                }
+                let mut out = Vec::new();
+                for item in &list {
+                    out.push(nav_url_filter(as_obj(item, "url filter")?)?);
+                }
+                Some(out)
+            }
+        };
+        self.register_listener_filtered(registry, caller, event, parsed)
+    }
+
+    fn register_listener_filtered(
+        &mut self,
+        registry: &ExtensionRegistry,
+        caller: &ApiCaller,
+        event: &str,
+        url_filters: Option<Vec<NavUrlFilter>>,
+    ) -> Result<(), String> {
         let desc = api_descriptor(event).ok_or_else(|| format!("no such API: {event}"))?;
         if !desc.event && event != "storage.onChanged" {
             return Err(format!("{event} is not an event"));
@@ -1976,6 +2112,7 @@ impl ExtensionApiHost {
             tab_id: caller.tab_id,
             frame_id: caller.frame_id,
             event: event.to_string(),
+            url_filters,
         };
         if self.listeners.contains(&listener) {
             return Ok(());
@@ -2183,6 +2320,8 @@ impl ExtensionApiHost {
             self.dispatch_cookies(registry, ext, call, now_ms)
         } else if path.starts_with("notifications.") {
             self.dispatch_notifications(registry, ext, call, now_ms)
+        } else if path.starts_with("webNavigation.") {
+            self.dispatch_web_navigation(registry, ext, call)
         } else if path.starts_with("history.") {
             self.dispatch_history(registry, call, now_ms)
         } else {
@@ -6485,6 +6624,115 @@ fn notification_value(n: &ExtNotification) -> StorageValue {
     }
     if let Some(progress) = n.progress {
         pairs.push(("progress", StorageValue::Num(f64::from(progress))));
+// ---------------------------------------------------------------- webNavigation dispatch
+
+/// Parse one Chrome `events.UrlFilter` object. Unknown keys,
+/// wrong types, and invalid patterns refuse by name.
+fn nav_url_filter(map: &BTreeMap<String, StorageValue>) -> Result<NavUrlFilter, String> {
+    check_keys(
+        map,
+        &[
+            "hostContains",
+            "hostEquals",
+            "hostPrefix",
+            "hostSuffix",
+            "pathContains",
+            "pathEquals",
+            "pathPrefix",
+            "pathSuffix",
+            "queryContains",
+            "queryEquals",
+            "queryPrefix",
+            "querySuffix",
+            "urlContains",
+            "urlEquals",
+            "urlPrefix",
+            "urlSuffix",
+            "urlMatches",
+            "originAndPathMatches",
+            "schemes",
+            "ports",
+        ],
+        "url filter",
+    )?;
+    let text = |key: &str| -> Result<Option<String>, String> {
+        Ok(opt_str(map, key)?.map(str::to_string))
+    };
+    let schemes = match map.get("schemes") {
+        None | Some(StorageValue::Null) => Vec::new(),
+        Some(value) => as_str_list(value, "schemes")?,
+    };
+    let mut ports = Vec::new();
+    match map.get("ports") {
+        None | Some(StorageValue::Null) => {}
+        Some(StorageValue::Arr(items)) => {
+            for item in items {
+                match item {
+                    StorageValue::Arr(range) if range.len() == 2 => {
+                        let min = int_value(&range[0], "ports")?;
+                        let max = int_value(&range[1], "ports")?;
+                        if !(0..=65_535).contains(&min) || !(0..=65_535).contains(&max) {
+                            return Err("ports entries must be between 0 and 65535".into());
+                        }
+                        ports.push((min as u16, max as u16));
+                    }
+                    StorageValue::Num(_) => {
+                        let port = int_value(item, "ports")?;
+                        if !(0..=65_535).contains(&port) {
+                            return Err("ports entries must be between 0 and 65535".into());
+                        }
+                        ports.push((port as u16, port as u16));
+                    }
+                    _ => {
+                        return Err("ports entries must be numbers or [min, max] ranges".into());
+                    }
+                }
+            }
+        }
+        Some(_) => return Err("ports must be an array".into()),
+    }
+    let filter = NavUrlFilter {
+        host_contains: text("hostContains")?,
+        host_equals: text("hostEquals")?,
+        host_prefix: text("hostPrefix")?,
+        host_suffix: text("hostSuffix")?,
+        path_contains: text("pathContains")?,
+        path_equals: text("pathEquals")?,
+        path_prefix: text("pathPrefix")?,
+        path_suffix: text("pathSuffix")?,
+        query_contains: text("queryContains")?,
+        query_equals: text("queryEquals")?,
+        query_prefix: text("queryPrefix")?,
+        query_suffix: text("querySuffix")?,
+        url_contains: text("urlContains")?,
+        url_equals: text("urlEquals")?,
+        url_prefix: text("urlPrefix")?,
+        url_suffix: text("urlSuffix")?,
+        url_matches: text("urlMatches")?,
+        origin_and_path_matches: text("originAndPathMatches")?,
+        schemes,
+        ports,
+    };
+    filter.validate()?;
+    Ok(filter)
+}
+
+/// Chrome's `FrameInfo` value.
+fn nav_frame_value(frame: &NavFrame) -> StorageValue {
+    let mut pairs: Vec<(&str, StorageValue)> = vec![
+        ("frameId", StorageValue::Num(frame.frame_id as f64)),
+        (
+            "parentFrameId",
+            StorageValue::Num(frame.parent_frame_id as f64),
+        ),
+        ("url", s(&frame.url)),
+        ("documentId", s(&frame.document_id)),
+        ("documentLifecycle", s(frame.document_lifecycle())),
+        ("frameType", s(frame.frame_type())),
+        ("errorOccurred", StorageValue::Bool(frame.error_occurred)),
+    ];
+    if let Some(parent) = &frame.parent_document_id {
+        pairs.push(("parentDocumentId", s(parent)));
     }
     obj(pairs)
 }
@@ -6504,6 +6752,215 @@ fn notification_event_payload(event: &NotificationEvent) -> StorageValue {
             obj(vec![("level", s(level.label()))])
         }
         NotificationEvent::ShowSettings => obj(vec![]),
+fn nav_event_payload(event: &NavEvent) -> StorageValue {
+    fn base(
+        tab_id: i64,
+        url: &str,
+        process_id: i64,
+        frame_id: i64,
+        parent_frame_id: i64,
+        time_ms: u64,
+    ) -> Vec<(&'static str, StorageValue)> {
+        vec![
+            ("tabId", StorageValue::Num(tab_id as f64)),
+            ("url", s(url)),
+            ("processId", StorageValue::Num(process_id as f64)),
+            ("frameId", StorageValue::Num(frame_id as f64)),
+            ("parentFrameId", StorageValue::Num(parent_frame_id as f64)),
+            ("timeStamp", StorageValue::Num(time_ms as f64)),
+        ]
+    }
+    fn transition(
+        pairs: &mut Vec<(&'static str, StorageValue)>,
+        transition_type: TransitionType,
+        qualifiers: &[TransitionQualifier],
+    ) {
+        pairs.push(("transitionType", s(transition_type.label())));
+        pairs.push((
+            "transitionQualifiers",
+            arr(qualifiers.iter().map(|q| s(q.label())).collect()),
+        ));
+    }
+    match event {
+        NavEvent::BeforeNavigate {
+            tab_id,
+            frame_id,
+            parent_frame_id,
+            url,
+            process_id,
+            time_ms,
+            document_id,
+            parent_document_id,
+            ..
+        } => {
+            let mut pairs = base(
+                *tab_id,
+                url,
+                *process_id,
+                *frame_id,
+                *parent_frame_id,
+                *time_ms,
+            );
+            pairs.push(("documentId", s(document_id)));
+            if let Some(parent) = parent_document_id {
+                pairs.push(("parentDocumentId", s(parent)));
+            }
+            pairs.push(("documentLifecycle", s("active")));
+            pairs.push((
+                "frameType",
+                s(if *parent_frame_id == -1 {
+                    "outermost_frame"
+                } else {
+                    "sub_frame"
+                }),
+            ));
+            obj(pairs)
+        }
+        NavEvent::Committed {
+            tab_id,
+            frame_id,
+            parent_frame_id,
+            url,
+            process_id,
+            time_ms,
+            transition_type,
+            transition_qualifiers,
+            document_id,
+            parent_document_id,
+            ..
+        } => {
+            let mut pairs = base(
+                *tab_id,
+                url,
+                *process_id,
+                *frame_id,
+                *parent_frame_id,
+                *time_ms,
+            );
+            transition(&mut pairs, *transition_type, transition_qualifiers);
+            pairs.push(("documentId", s(document_id)));
+            if let Some(parent) = parent_document_id {
+                pairs.push(("parentDocumentId", s(parent)));
+            }
+            pairs.push(("documentLifecycle", s("active")));
+            pairs.push((
+                "frameType",
+                s(if *parent_frame_id == -1 {
+                    "outermost_frame"
+                } else {
+                    "sub_frame"
+                }),
+            ));
+            obj(pairs)
+        }
+        NavEvent::DomContentLoaded {
+            tab_id,
+            frame_id,
+            parent_frame_id,
+            url,
+            process_id,
+            time_ms,
+            ..
+        }
+        | NavEvent::Completed {
+            tab_id,
+            frame_id,
+            parent_frame_id,
+            url,
+            process_id,
+            time_ms,
+            ..
+        } => obj(base(
+            *tab_id,
+            url,
+            *process_id,
+            *frame_id,
+            *parent_frame_id,
+            *time_ms,
+        )),
+        NavEvent::ErrorOccurred {
+            tab_id,
+            frame_id,
+            parent_frame_id,
+            url,
+            process_id,
+            time_ms,
+            error,
+            ..
+        } => {
+            let mut pairs = base(
+                *tab_id,
+                url,
+                *process_id,
+                *frame_id,
+                *parent_frame_id,
+                *time_ms,
+            );
+            pairs.push(("error", s(error)));
+            obj(pairs)
+        }
+        NavEvent::HistoryStateUpdated {
+            tab_id,
+            frame_id,
+            parent_frame_id,
+            url,
+            process_id,
+            time_ms,
+            transition_type,
+            transition_qualifiers,
+            ..
+        }
+        | NavEvent::ReferenceFragmentUpdated {
+            tab_id,
+            frame_id,
+            parent_frame_id,
+            url,
+            process_id,
+            time_ms,
+            transition_type,
+            transition_qualifiers,
+            ..
+        } => {
+            let mut pairs = base(
+                *tab_id,
+                url,
+                *process_id,
+                *frame_id,
+                *parent_frame_id,
+                *time_ms,
+            );
+            transition(&mut pairs, *transition_type, transition_qualifiers);
+            obj(pairs)
+        }
+        NavEvent::CreatedNavigationTarget {
+            source_tab_id,
+            source_frame_id,
+            source_process_id,
+            url,
+            tab_id,
+            time_ms,
+            ..
+        } => obj(vec![
+            ("sourceTabId", StorageValue::Num(*source_tab_id as f64)),
+            (
+                "sourceProcessId",
+                StorageValue::Num(*source_process_id as f64),
+            ),
+            ("sourceFrameId", StorageValue::Num(*source_frame_id as f64)),
+            ("url", s(url)),
+            ("tabId", StorageValue::Num(*tab_id as f64)),
+            ("timeStamp", StorageValue::Num(*time_ms as f64)),
+        ]),
+        NavEvent::TabReplaced {
+            replaced_tab_id,
+            tab_id,
+            time_ms,
+            ..
+        } => obj(vec![
+            ("replacedTabId", StorageValue::Num(*replaced_tab_id as f64)),
+            ("tabId", StorageValue::Num(*tab_id as f64)),
+            ("timeStamp", StorageValue::Num(*time_ms as f64)),
+        ]),
     }
 }
 
@@ -6542,6 +6999,53 @@ impl ExtensionApiHost {
                 event.event_name(),
                 notification_event_payload(event),
             ));
+    /// The frame-tree store this host owns; the shell feeds
+    /// real navigations through the `web_navigation_*`
+    /// methods below. That adoption is not wired yet.
+    pub fn web_navigation(&self) -> &ExtensionWebNavigation {
+        &self.web_navigation
+    }
+    pub fn web_navigation_mut(&mut self) -> &mut ExtensionWebNavigation {
+        &mut self.web_navigation
+    }
+
+    /// Deliveries for webNavigation events: every listener
+    /// extension still holding the `webNavigation`
+    /// permission, incognito events only to extensions with
+    /// incognito access, and each listener's URL filters
+    /// applied to the event URL.
+    fn web_navigation_deliveries(
+        &self,
+        registry: &ExtensionRegistry,
+        events: &[NavEvent],
+    ) -> Vec<ApiEventDelivery> {
+        let mut out = Vec::new();
+        for event in events {
+            for listener in self
+                .listeners
+                .iter()
+                .filter(|l| l.event == event.event_name())
+            {
+                let permitted = registry.get(&listener.extension_id).is_some_and(|ext| {
+                    ext.enabled
+                        && ext.has_permission("webNavigation")
+                        && (!event.incognito()
+                            || ext.manifest.incognito.as_deref() != Some("not_allowed"))
+                });
+                if !permitted {
+                    continue;
+                }
+                if !nav_filters_match(listener.url_filters.as_deref(), event.filter_url()) {
+                    continue;
+                }
+                out.push(ApiEventDelivery {
+                    extension_id: listener.extension_id.clone(),
+                    context: listener.kind,
+                    tab_id: listener.tab_id,
+                    event: event.event_name().to_string(),
+                    payload: nav_event_payload(event),
+                });
+            }
         }
         out
     }
@@ -6614,6 +7118,167 @@ impl ExtensionApiHost {
     }
 
     fn dispatch_notifications(
+    /// Shell feed: navigation about to happen in a frame.
+    pub fn web_navigation_before_navigate(
+        &mut self,
+        registry: &ExtensionRegistry,
+        start: NavigationStart,
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        let events = self.web_navigation.before_navigate(start)?;
+        Ok(self.web_navigation_deliveries(registry, &events))
+    }
+
+    /// Shell feed: navigation committed in a frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn web_navigation_committed(
+        &mut self,
+        registry: &ExtensionRegistry,
+        tab_id: i64,
+        frame_id: i64,
+        url: &str,
+        transition_type: TransitionType,
+        qualifiers: &[TransitionQualifier],
+        time_ms: u64,
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        let events = self.web_navigation.committed(
+            tab_id,
+            frame_id,
+            url,
+            transition_type,
+            qualifiers,
+            time_ms,
+        )?;
+        Ok(self.web_navigation_deliveries(registry, &events))
+    }
+
+    /// Shell feed: DOMContentLoaded in a frame.
+    pub fn web_navigation_dom_content_loaded(
+        &mut self,
+        registry: &ExtensionRegistry,
+        tab_id: i64,
+        frame_id: i64,
+        time_ms: u64,
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        let events = self
+            .web_navigation
+            .dom_content_loaded(tab_id, frame_id, time_ms)?;
+        Ok(self.web_navigation_deliveries(registry, &events))
+    }
+
+    /// Shell feed: frame finished loading.
+    pub fn web_navigation_completed(
+        &mut self,
+        registry: &ExtensionRegistry,
+        tab_id: i64,
+        frame_id: i64,
+        time_ms: u64,
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        let events = self.web_navigation.completed(tab_id, frame_id, time_ms)?;
+        Ok(self.web_navigation_deliveries(registry, &events))
+    }
+
+    /// Shell feed: frame load failed with a named error.
+    pub fn web_navigation_error_occurred(
+        &mut self,
+        registry: &ExtensionRegistry,
+        tab_id: i64,
+        frame_id: i64,
+        url: &str,
+        error: &str,
+        time_ms: u64,
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        let events = self
+            .web_navigation
+            .error_occurred(tab_id, frame_id, url, error, time_ms)?;
+        Ok(self.web_navigation_deliveries(registry, &events))
+    }
+
+    /// Shell feed: same-document history update in a frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn web_navigation_history_state_updated(
+        &mut self,
+        registry: &ExtensionRegistry,
+        tab_id: i64,
+        frame_id: i64,
+        url: &str,
+        transition_type: TransitionType,
+        qualifiers: &[TransitionQualifier],
+        time_ms: u64,
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        let events = self.web_navigation.history_state_updated(
+            tab_id,
+            frame_id,
+            url,
+            transition_type,
+            qualifiers,
+            time_ms,
+        )?;
+        Ok(self.web_navigation_deliveries(registry, &events))
+    }
+
+    /// Shell feed: reference-fragment update in a frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn web_navigation_reference_fragment_updated(
+        &mut self,
+        registry: &ExtensionRegistry,
+        tab_id: i64,
+        frame_id: i64,
+        url: &str,
+        transition_type: TransitionType,
+        qualifiers: &[TransitionQualifier],
+        time_ms: u64,
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        let events = self.web_navigation.reference_fragment_updated(
+            tab_id,
+            frame_id,
+            url,
+            transition_type,
+            qualifiers,
+            time_ms,
+        )?;
+        Ok(self.web_navigation_deliveries(registry, &events))
+    }
+
+    /// Shell feed: a frame created a navigation target.
+    pub fn web_navigation_created_target(
+        &self,
+        registry: &ExtensionRegistry,
+        source_tab_id: i64,
+        source_frame_id: i64,
+        url: &str,
+        tab_id: i64,
+        time_ms: u64,
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        let events = self.web_navigation.created_navigation_target(
+            source_tab_id,
+            source_frame_id,
+            url,
+            tab_id,
+            time_ms,
+        )?;
+        Ok(self.web_navigation_deliveries(registry, &events))
+    }
+
+    /// Shell feed: a tab was replaced; its frame tree moved.
+    pub fn web_navigation_tab_replaced(
+        &mut self,
+        registry: &ExtensionRegistry,
+        replaced_tab_id: i64,
+        tab_id: i64,
+        time_ms: u64,
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        let events = self
+            .web_navigation
+            .tab_replaced(replaced_tab_id, tab_id, time_ms)?;
+        Ok(self.web_navigation_deliveries(registry, &events))
+    }
+
+    /// Shell feed: a tab closed; drop its frame tree.
+    pub fn web_navigation_tab_closed(&mut self, tab_id: i64) -> usize {
+        self.web_navigation.tab_closed(tab_id)
+    }
+
+    fn dispatch_web_navigation(
         &mut self,
         registry: &ExtensionRegistry,
         ext: &(String, u8, BTreeSet<String>),
@@ -6676,6 +7341,62 @@ impl ExtensionApiHost {
             "getPermissionLevel" => {
                 arg_count(&call.args, 0, 0, &call.path)?;
                 outcome.value = Some(s(self.notifications.permission_level(&ext.0).label()));
+    ) -> Result<ApiOutcome, String> {
+        let method = call.path.strip_prefix("webNavigation.").unwrap_or_default();
+        let incognito_allowed = registry.get(&ext.0).is_some_and(|installed| {
+            installed.manifest.incognito.as_deref() != Some("not_allowed")
+        });
+        let mut outcome = ApiOutcome::ok(None);
+        match method {
+            "getFrame" => {
+                arg_count(&call.args, 1, 1, &call.path)?;
+                let details = as_obj(&call.args[0], "getFrame details")?;
+                check_keys(
+                    details,
+                    &["tabId", "frameId", "documentId"],
+                    "getFrame details",
+                )?;
+                let tab_id =
+                    opt_int(details, "tabId")?.ok_or_else(|| "tabId is required".to_string())?;
+                // Chrome: frameId or documentId identifies the
+                // frame; both together must agree.
+                let frame = match (
+                    opt_int(details, "frameId")?,
+                    opt_str(details, "documentId")?,
+                ) {
+                    (Some(frame_id), document_id) => {
+                        let frame =
+                            self.web_navigation
+                                .get_frame(tab_id, frame_id, incognito_allowed);
+                        match (frame, document_id) {
+                            (Some(frame), Some(wanted)) if frame.document_id != wanted => None,
+                            (frame, _) => frame,
+                        }
+                    }
+                    (None, Some(document_id)) => self
+                        .web_navigation
+                        .get_all_frames(tab_id, incognito_allowed)
+                        .into_iter()
+                        .find(|frame| frame.document_id == document_id),
+                    (None, None) => {
+                        return Err("getFrame needs a frameId or a documentId".into());
+                    }
+                };
+                outcome.value = Some(match frame {
+                    Some(frame) => nav_frame_value(&frame),
+                    None => StorageValue::Null,
+                });
+            }
+            "getAllFrames" => {
+                arg_count(&call.args, 1, 1, &call.path)?;
+                let details = as_obj(&call.args[0], "getAllFrames details")?;
+                check_keys(details, &["tabId"], "getAllFrames details")?;
+                let tab_id =
+                    opt_int(details, "tabId")?.ok_or_else(|| "tabId is required".to_string())?;
+                let frames = self
+                    .web_navigation
+                    .get_all_frames(tab_id, incognito_allowed);
+                outcome.value = Some(arr(frames.iter().map(nav_frame_value).collect()));
             }
             _ => return Err(format!("no such API: {}", call.path)),
         }
@@ -9003,5 +9724,98 @@ mod tests {
             .is_ok());
         fx.host.forget_extension(&nid);
         assert_eq!(fx.host.notifications().count_for(&nid), 0);
+    fn web_navigation_dispatch_model_and_hostile_cases() {
+        let mut fx = fixture();
+        let id = install(
+            &mut fx.registry,
+            &manifest_mv3("Navigator", r#""webNavigation""#),
+            "/ext/navigator",
+        );
+        let bg = ApiCaller::background(&id);
+        // Filtered listener: only example.com https commits.
+        fx.host
+            .register_web_navigation_listener(
+                &fx.registry,
+                &bg,
+                "webNavigation.onCommitted",
+                Some(vec![v(
+                    r#"{"hostSuffix":"example.com","schemes":["https"]}"#,
+                )]),
+            )
+            .expect("filtered listener");
+        fx.host
+            .register_listener(&fx.registry, &bg, "webNavigation.onBeforeNavigate")
+            .expect("listener");
+        fx.host
+            .register_listener(&fx.registry, &bg, "webNavigation.onCompleted")
+            .expect("listener");
+        let start = NavigationStart {
+            tab_id: 7,
+            frame_id: 0,
+            parent_frame_id: -1,
+            url: "https://example.com/start".into(),
+            process_id: 42,
+            time_ms: 20_000,
+            document_id: None,
+            incognito: false,
+        };
+        let events = fx
+            .host
+            .web_navigation_before_navigate(&fx.registry, start)
+            .expect("before navigate");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "webNavigation.onBeforeNavigate");
+        let committed = fx
+            .host
+            .web_navigation_committed(
+                &fx.registry,
+                7,
+                0,
+                "https://example.com/final",
+                TransitionType::Typed,
+                &[TransitionQualifier::FromAddressBar],
+                20_100,
+            )
+            .expect("commit");
+        assert_eq!(committed.len(), 1, "filter matches");
+        assert!(committed[0]
+            .payload
+            .to_canonical_json()
+            .contains("from_address_bar"));
+        let frame = fx.call(
+            &bg,
+            "webNavigation.getFrame",
+            vec![v(r#"{"tabId":7,"frameId":0}"#)],
+        );
+        assert!(frame.is_ok(), "{:?}", frame.error);
+        let text = frame.value.unwrap().to_canonical_json();
+        assert!(text.contains("example.com/final"), "{text}");
+        assert!(text.contains("outermost_frame"), "{text}");
+        let all = fx.call(&bg, "webNavigation.getAllFrames", vec![v(r#"{"tabId":7}"#)]);
+        assert!(all.is_ok(), "{:?}", all.error);
+        // Hostile: unknown keys, fractional ids, missing frame.
+        assert!(fx
+            .call(
+                &bg,
+                "webNavigation.getFrame",
+                vec![v(r#"{"tabId":7,"frameId":0,"x":1}"#)]
+            )
+            .error
+            .unwrap()
+            .contains("unknown key"));
+        assert!(fx
+            .call(
+                &bg,
+                "webNavigation.getFrame",
+                vec![v(r#"{"tabId":7.5,"frameId":0}"#)]
+            )
+            .error
+            .is_some());
+        let missing = fx.call(
+            &bg,
+            "webNavigation.getFrame",
+            vec![v(r#"{"tabId":7,"frameId":99}"#)],
+        );
+        assert_eq!(missing.value, Some(StorageValue::Null));
     }
 }

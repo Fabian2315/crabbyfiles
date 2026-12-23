@@ -548,6 +548,30 @@ what is real today; this file is the owed list.
   rendering and click/button/close/permission feeds in
   the running shell (dispatch/model layer only), and
   executing extension code.
+  The `chrome.webNavigation` backing model landed
+  (2026-12-23, `src/extension_web_navigation.rs`):
+  getFrame (by frameId and/or documentId) and getAllFrames
+  over a per-tab frame tree (outermost/sub frames,
+  documentId/parentDocumentId, errorOccurred), a checked
+  navigation lifecycle (beforeNavigate -> committed with
+  transition type/qualifiers -> DOMContentLoaded ->
+  completed, errorOccurred, history-state and
+  reference-fragment same-document updates with the
+  fragment-only rule, created-navigation-target source
+  validation, tab-replaced tree moves), commit-time
+  subframe-subtree pruning, out-of-order/time-regression/
+  credential-URL/javascript:/data: feed refusal, Chrome
+  `events.UrlFilter` listener filtering (host/path/query/
+  url criteria, schemes, ports incl. ranges and scheme
+  defaults, urlMatches/originAndPathMatches on our own
+  regex engine, invalid patterns refused at registration),
+  and incognito frame trees hidden from extensions without
+  incognito access. Still owed there: the running shell
+  feeding real navigations into the store (dispatch/model
+  layer only), prerender/cached document lifecycles and
+  fenced frames (only `active` / outermost/sub are modeled
+  and claimed), UUID document IDs (generated IDs are
+  `doc-<n>`), and executing extension code.
   Still owed there: a runtime that executes extension code
   and injects the JS facade into contexts (dispatch is a
   model; plans for reload/options/permission-prompt/update

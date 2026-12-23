@@ -116,6 +116,31 @@ version (currently 0.2.0, pre-release; packaging prep on
   as folders, no label surface yet, ID not sent
   automatically on connect); mock-server tests only, no
   real-Gmail proof yet.
+### Browser: chrome.webNavigation backing model (2026-12-23)
+
+- **`chrome.webNavigation` now has a backing model**
+  (AI-assisted, Roshan-directed; chief lane 2), closing
+  the documented owed-namespace gap in
+  `crates/crabby-browser`
+  (`src/extension_web_navigation.rs`, dispatch wiring in
+  `src/extension_api.rs`). `getFrame` (frameId and/or
+  documentId) and `getAllFrames` over a per-tab frame
+  tree, all nine `webNavigation.on*` events planned from
+  shell feeds through a checked lifecycle
+  (beforeNavigate, committed with transition
+  type/qualifiers, DOMContentLoaded, completed,
+  errorOccurred, history-state/reference-fragment
+  updates, created navigation target, tab replaced),
+  commit-time subframe pruning, Chrome `UrlFilter`
+  listener filtering (host/path/query/url criteria,
+  schemes, ports, `urlMatches`/`originAndPathMatches` on
+  our own regex engine), and incognito gating. Honest
+  limits: the running shell does not feed real
+  navigations into the store yet, only `active` document
+  lifecycle and outermost/sub frame types are modeled,
+  generated document IDs are `doc-<n>` not UUIDs,
+  credential-bearing and `javascript:`/`data:` navigation
+  URLs refuse by name, and no extension code executes.
 
 ### Clock: NOAA solar-time verification (2026-12-23)
 
