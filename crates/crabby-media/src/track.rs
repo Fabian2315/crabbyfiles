@@ -496,7 +496,7 @@ fn derived_output_dimensions(
     item_type: &[u8; 4],
     item: &IlocItem,
     idat: Option<(usize, usize)>,
-) -> Option<(u32, u32)> {
+) -> Option<(u32, u32, u64)> {
     let (_, construction, data_reference, extents) = item;
     if *data_reference != 0 || extents.is_empty() {
         return None; // external file / no payload
@@ -569,7 +569,170 @@ fn derived_output_dimensions(
     {
         return None;
     }
-    Some((w, h))
+    // Grid tile count from rows/columns-minus-one; an
+    // overlay states no tile grid (0).
+    let tiles = if item_type == b"grid" {
+        (*header.get(2)? as u64 + 1) * (*header.get(3)? as u64 + 1)
+    } else {
+        0
+    };
+    Some((w, h, tiles))
+}
+
+/// One `ipco` property, in box order (its 1-based position
+/// is what `ipma` associations name). Only the geometry
+/// properties carry data here; the rest are placeholders so
+/// indices stay aligned with the file.
+enum IpcoProp {
+    Ispe(u32, u32),
+    /// Crop width/height fractions, then signed horizontal
+    /// and vertical centre-offset fractions.
+    Clap(u32, u32, u32, u32, i32, u32, i32, u32),
+    Other,
+}
+
+/// Parse a `meta` > `iprp` > `ipma` box exactly: version
+/// 0 (u16 item_IDs) or 1 (u32), flag bit 0 selects 15-bit
+/// property indices over 7-bit, reserved flag bits zero,
+/// counts bounded, box consumed whole. Returns
+/// (item_ID, 1-based property_index, essential) triples.
+/// Index 0 names no property and an entry with no
+/// associations names nothing; both fail closed. The
+/// essential flag is parsed (it shares the index byte)
+/// but not acted on: codec-config properties such as
+/// `hvcC` are legitimately essential, and this walk only
+/// bounds geometry, it does not decode the item.
+fn parse_ipma(bytes: &[u8], payload: usize, end: usize) -> Option<Vec<(u32, usize, bool)>> {
+    if end - payload < 8 {
+        return None;
+    }
+    let version = bytes[payload];
+    let flags = bytes[payload + 3];
+    if version > 1 || flags & !1 != 0 || bytes[payload + 1..payload + 3] != [0, 0] {
+        return None;
+    }
+    let entry_count = u32::from_be_bytes(bytes[payload + 4..payload + 8].try_into().ok()?);
+    if entry_count > 4096 {
+        return None;
+    }
+    let wide_index = flags & 1 != 0;
+    let mut at = payload + 8;
+    let mut associations = Vec::new();
+    let mut seen_items: Vec<u32> = Vec::new();
+    for _ in 0..entry_count {
+        let item_id = if version == 0 {
+            let id = u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as u32;
+            at += 2;
+            id
+        } else {
+            let id = u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
+            at += 4;
+            id
+        };
+        if seen_items.contains(&item_id) {
+            return None; // one entry per item per box
+        }
+        seen_items.push(item_id);
+        let association_count = *bytes.get(at)? as usize;
+        at += 1;
+        if association_count == 0 {
+            return None;
+        }
+        for _ in 0..association_count {
+            let (essential, index) = if wide_index {
+                let v = u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
+                at += 2;
+                (v & 0x8000 != 0, (v & 0x7FFF) as usize)
+            } else {
+                let v = *bytes.get(at)?;
+                at += 1;
+                (v & 0x80 != 0, (v & 0x7F) as usize)
+            };
+            if index == 0 {
+                return None;
+            }
+            associations.push((item_id, index, essential));
+        }
+    }
+    if at != end {
+        return None; // trailing bytes are not associations
+    }
+    Some(associations)
+}
+
+/// Parse a `meta` > `iref` box exactly: version 0 (u16
+/// item_IDs) or 1 (u32), flags zero, each child a
+/// single-item-type reference (from_item_ID,
+/// reference_count, to_item_IDs) consumed whole. Returns
+/// (reference type, from_item_ID, to_item_IDs). An empty
+/// reference and a count past the item cap fail closed;
+/// target existence is checked by the caller, which owns
+/// the `iinf` item set.
+fn parse_iref(bytes: &[u8], payload: usize, end: usize) -> Option<Vec<([u8; 4], u32, Vec<u32>)>> {
+    if end - payload < 4 || bytes[payload] > 1 || bytes[payload + 1..payload + 4] != [0, 0, 0] {
+        return None;
+    }
+    let id_size = if bytes[payload] == 0 { 2 } else { 4 };
+    let read_id = |at: usize| -> Option<u32> {
+        if id_size == 2 {
+            Some(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as u32)
+        } else {
+            Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+        }
+    };
+    let mut references = Vec::new();
+    let mut at = payload + 4;
+    while at < end {
+        let (kind, ref_payload, ref_end) = isobmff_box(bytes, at, end)?;
+        let from_item = read_id(ref_payload)?;
+        let count_at = ref_payload + id_size;
+        let count =
+            u16::from_be_bytes(bytes.get(count_at..count_at + 2)?.try_into().ok()?) as usize;
+        if count == 0 || count > 4096 {
+            return None;
+        }
+        if count_at + 2 + count * id_size != ref_end {
+            return None; // truncated or trailing reference IDs
+        }
+        let mut to_items = Vec::with_capacity(count);
+        for i in 0..count {
+            to_items.push(read_id(count_at + 2 + i * id_size)?);
+        }
+        references.push((kind.try_into().ok()?, from_item, to_items));
+        at = ref_end;
+    }
+    Some(references)
+}
+
+/// Whether a `clap` crop, offset from the canvas centre
+/// by its signed offset fractions, stays inside a
+/// `canvas`: `2*|offset| + crop <= canvas` per axis,
+/// compared as exact rationals in `u128`, never rounded.
+/// The swapped orientation counts only when `rotated` —
+/// an `irot` actually applies to the item — since without
+/// one a crop hanging off the short axis is outside the
+/// canvas however well it would fit turned sideways.
+#[allow(clippy::too_many_arguments)]
+fn clap_fits_canvas(
+    wn: u32,
+    wd: u32,
+    hn: u32,
+    hd: u32,
+    hon: i32,
+    hod: u32,
+    von: i32,
+    vod: u32,
+    canvas: (u32, u32),
+    rotated: bool,
+) -> bool {
+    let axis = |crop_n: u32, crop_d: u32, off_n: i32, off_d: u32, extent: u32| -> bool {
+        let lhs = 2 * (off_n as i64).unsigned_abs() as u128 * crop_d as u128
+            + crop_n as u128 * off_d as u128;
+        let rhs = extent as u128 * crop_d as u128 * off_d as u128;
+        lhs <= rhs
+    };
+    (axis(wn, wd, hon, hod, canvas.0) && axis(hn, hd, von, vod, canvas.1))
+        || (rotated && axis(wn, wd, hon, hod, canvas.1) && axis(hn, hd, von, vod, canvas.0))
 }
 
 /// ISOBMFF image (AVIF/HEIC/HEIF) dimensions from the
@@ -589,13 +752,27 @@ fn derived_output_dimensions(
 /// `ispe` alone does not bound. Derived `grid`/`iovl`
 /// items (named in `iinf`/`infe`, located via `iloc`)
 /// must state an output canvas inside the caps, however
-/// small their tile `ispe`s are. A malformed box anywhere
-/// on the walk fails closed.
+/// small their tile `ispe`s are. When present, `ipma`
+/// associations and `iref` references are exact: indices
+/// inside the `ipco` property count, no duplicates, every
+/// named item declared in `iinf`, no self-references, a
+/// grid's `dimg` count equal to its rows x columns, and
+/// a `clap`'s signed centre offsets keeping its crop
+/// inside its own item's canvas (the largest `ispe` when
+/// no association ties it to an item). A malformed box
+/// anywhere on the walk fails closed.
 fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     isobmff_image_mime(bytes)?;
     let mut largest: Option<(u32, u32)> = None;
     let mut claps: Vec<(u64, u64)> = Vec::new();
     let mut derived: Vec<(u32, [u8; 4])> = Vec::new();
+    let mut props: Vec<([u8; 4], IpcoProp)> = Vec::new();
+    let mut associations: Vec<(u32, usize, bool)> = Vec::new();
+    let mut references: Vec<([u8; 4], u32, Vec<u32>)> = Vec::new();
+    let mut items: Vec<(u32, [u8; 4])> = Vec::new();
+    let mut saw_iprp = false;
+    let mut saw_ipco = false;
+    let mut saw_iref = false;
     let mut iloc_items: Vec<IlocItem> = Vec::new();
     let mut saw_iloc = false;
     let mut idat: Option<(usize, usize)> = None;
@@ -612,11 +789,24 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                 let (kind, payload, child_end) = isobmff_box(bytes, child, box_end)?;
                 match kind {
                     b"iprp" => {
+                        if saw_iprp {
+                            return None; // one property set per meta
+                        }
+                        saw_iprp = true;
                         let mut grandchild = payload;
                         while grandchild < child_end {
                             let (kind, payload, gc_end) =
                                 isobmff_box(bytes, grandchild, child_end)?;
-                            if kind == b"ipco" {
+                            if kind == b"ipma" {
+                                associations.extend(parse_ipma(bytes, payload, gc_end)?);
+                                if associations.len() > 16384 {
+                                    return None;
+                                }
+                            } else if kind == b"ipco" {
+                                if saw_ipco {
+                                    return None; // indices would be ambiguous
+                                }
+                                saw_ipco = true;
                                 let mut prop = payload;
                                 while prop < gc_end {
                                     let (kind, payload, prop_end) =
@@ -648,6 +838,7 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                                             }) {
                                                 largest = Some((w, h));
                                             }
+                                            props.push((*b"ispe", IpcoProp::Ispe(w, h)));
                                         }
                                         // Rotation/mirror: one byte,
                                         // reserved bits zero. They
@@ -659,11 +850,13 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                                             if prop_bytes.len() != 1 || prop_bytes[0] & 0xFC != 0 {
                                                 return None;
                                             }
+                                            props.push((*b"irot", IpcoProp::Other));
                                         }
                                         b"imir" => {
                                             if prop_bytes.len() != 1 || prop_bytes[0] & 0xFE != 0 {
                                                 return None;
                                             }
+                                            props.push((*b"imir", IpcoProp::Other));
                                         }
                                         b"clap" => {
                                             if prop_bytes.len() != 32 {
@@ -695,8 +888,24 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                                                 (wn as u64).div_ceil(wd as u64),
                                                 (hn as u64).div_ceil(hd as u64),
                                             ));
+                                            props.push((
+                                                *b"clap",
+                                                IpcoProp::Clap(
+                                                    wn,
+                                                    wd,
+                                                    hn,
+                                                    hd,
+                                                    field(4) as i32,
+                                                    field(5),
+                                                    field(6) as i32,
+                                                    field(7),
+                                                ),
+                                            ));
                                         }
-                                        _ => {}
+                                        _ => props.push((kind.try_into().ok()?, IpcoProp::Other)),
+                                    }
+                                    if props.len() > 4096 {
+                                        return None;
                                     }
                                     prop = prop_end;
                                 }
@@ -730,9 +939,11 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                                 let body = &bytes[payload..entry_end];
                                 // v2: item_ID u16, protection
                                 // u16, item_type; v3: item_ID
-                                // u32. Older versions carry no
-                                // item type, so no derived
-                                // item can hide in one.
+                                // u32. Older versions carry an
+                                // item_ID but no item type, so
+                                // no derived item can hide in
+                                // one, yet ipma/iref can still
+                                // name the item.
                                 let (item_id, item_type) = match body.first() {
                                     Some(2) if body.len() >= 12 => (
                                         u16::from_be_bytes(body[4..6].try_into().ok()?) as u32,
@@ -742,19 +953,36 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                                         u32::from_be_bytes(body[4..8].try_into().ok()?),
                                         &body[10..14],
                                     ),
-                                    Some(0..=1) => (0, &[][..]),
+                                    Some(0..=1) if body.len() >= 6 => (
+                                        u16::from_be_bytes(body[4..6].try_into().ok()?) as u32,
+                                        &[][..],
+                                    ),
                                     _ => return None,
                                 };
-                                if item_type == b"grid" || item_type == b"iovl" {
-                                    if derived.iter().any(|(id, _)| *id == item_id) {
-                                        return None;
-                                    }
-                                    derived.push((item_id, item_type.try_into().ok()?));
+                                if items.iter().any(|(id, _)| *id == item_id) || items.len() >= 4096
+                                {
+                                    return None; // duplicate item_ID
+                                }
+                                let item_type: [u8; 4] = item_type.try_into().unwrap_or([0; 4]);
+                                items.push((item_id, item_type));
+                                if &item_type == b"grid" || &item_type == b"iovl" {
+                                    derived.push((item_id, item_type));
                                 }
                             }
                             entry = entry_end;
                         }
                         if entry != child_end {
+                            return None;
+                        }
+                    }
+                    b"iref" => {
+                        if saw_iref {
+                            return None;
+                        }
+                        saw_iref = true;
+                        references = parse_iref(bytes, payload, child_end)?;
+                        let total: usize = references.iter().map(|(_, _, to)| to.len()).sum();
+                        if references.len() > 4096 || total > 16384 {
                             return None;
                         }
                     }
@@ -794,11 +1022,134 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
     // Every derived item's output canvas is bounded, and
     // counts toward the reported geometry.
+    let mut derived_dims: Vec<(u32, [u8; 4], (u32, u32), u64)> = Vec::new();
     for (item_id, item_type) in &derived {
         let item = iloc_items.iter().find(|(id, ..)| id == item_id)?;
-        let dims = derived_output_dimensions(bytes, item_type, item, idat)?;
-        if dims.0 as u64 * dims.1 as u64 > largest.0 as u64 * largest.1 as u64 {
-            largest = dims;
+        let (w, h, tiles) = derived_output_dimensions(bytes, item_type, item, idat)?;
+        if w as u64 * h as u64 > largest.0 as u64 * largest.1 as u64 {
+            largest = (w, h);
+        }
+        derived_dims.push((*item_id, *item_type, (w, h), tiles));
+    }
+    // Item lookup by ID (sorted positions; IDs are unique
+    // by the iinf walk above).
+    let mut item_positions: Vec<(u32, usize)> = items
+        .iter()
+        .enumerate()
+        .map(|(at, (id, _))| (*id, at))
+        .collect();
+    item_positions.sort_unstable();
+    let item_at = |item_id: u32| -> Option<usize> {
+        item_positions
+            .binary_search_by_key(&item_id, |(id, _)| *id)
+            .ok()
+            .map(|at| item_positions[at].1)
+    };
+    // ipma associations are exact: the item is declared,
+    // the index names a real ipco property, no association
+    // repeats (across ipma boxes either), and an item
+    // carries at most one of each singleton geometry
+    // property. Per-item canvas (associated ispe, or a
+    // derived item's output) and per-clap item lists are
+    // gathered in the same pass.
+    let mut sorted_associations: Vec<(u32, usize)> = associations
+        .iter()
+        .map(|(item, index, _)| (*item, *index))
+        .collect();
+    sorted_associations.sort_unstable();
+    if sorted_associations
+        .windows(2)
+        .any(|pair| pair[0] == pair[1])
+    {
+        return None;
+    }
+    let mut singletons: Vec<(u32, [u8; 4])> = Vec::new();
+    let mut item_canvas: Vec<Option<(u32, u32)>> = vec![None; items.len()];
+    for (item_id, _, dims, _) in &derived_dims {
+        item_canvas[item_at(*item_id)?] = Some(*dims);
+    }
+    let mut clap_items: Vec<Vec<usize>> = vec![Vec::new(); props.len()];
+    let mut item_rotated: Vec<bool> = vec![false; items.len()];
+    for (item_id, index, _) in &associations {
+        let at = item_at(*item_id)?;
+        let (kind, prop) = props.get(index - 1)?;
+        if matches!(kind, b"ispe" | b"clap" | b"irot" | b"imir") {
+            singletons.push((*item_id, *kind));
+        }
+        if kind == b"irot" {
+            item_rotated[at] = true;
+        }
+        match prop {
+            IpcoProp::Ispe(w, h) => item_canvas[at] = Some((*w, *h)),
+            IpcoProp::Clap(..) => clap_items[index - 1].push(at),
+            IpcoProp::Other => {}
+        }
+    }
+    singletons.sort_unstable();
+    if singletons.windows(2).any(|pair| pair[0] == pair[1]) {
+        return None;
+    }
+    // iref references are exact: both ends declared, no
+    // self or duplicate targets, one reference box per
+    // (item, type), a thumbnail names one master, and a
+    // grid's dimg list is exactly its tile grid.
+    let mut reference_keys: Vec<(u32, [u8; 4])> = references
+        .iter()
+        .map(|(kind, from, _)| (*from, *kind))
+        .collect();
+    reference_keys.sort_unstable();
+    if reference_keys.windows(2).any(|pair| pair[0] == pair[1]) {
+        return None;
+    }
+    for (kind, from_item, to_items) in &references {
+        item_at(*from_item)?;
+        let mut targets = to_items.clone();
+        targets.sort_unstable();
+        if targets.windows(2).any(|pair| pair[0] == pair[1]) {
+            return None;
+        }
+        for to_item in to_items {
+            if to_item == from_item {
+                return None;
+            }
+            item_at(*to_item)?;
+        }
+        if kind == b"thmb" && to_items.len() != 1 {
+            return None;
+        }
+        if kind == b"dimg" {
+            if let Some((_, _, _, tiles)) = derived_dims
+                .iter()
+                .find(|(id, ty, _, _)| id == from_item && ty == b"grid")
+            {
+                if to_items.len() as u64 != *tiles {
+                    return None;
+                }
+            }
+        }
+    }
+    // Every clap's signed centre offsets keep the crop
+    // inside its canvas: its own item's canvas when ipma
+    // ties it to item(s) — an associated clap whose item
+    // states no canvas is unverifiable — else the largest
+    // ispe, matching the crop-size envelope above.
+    for (at, (_, prop)) in props.iter().enumerate() {
+        if let IpcoProp::Clap(wn, wd, hn, hd, hon, hod, von, vod) = prop {
+            let fits = |canvas: (u32, u32), rotated: bool| {
+                clap_fits_canvas(*wn, *wd, *hn, *hd, *hon, *hod, *von, *vod, canvas, rotated)
+            };
+            if clap_items[at].is_empty() {
+                let any_irot = props.iter().any(|(kind, _)| kind == b"irot");
+                if !fits(largest, any_irot) {
+                    return None;
+                }
+            } else {
+                for item in &clap_items[at] {
+                    if !fits(item_canvas[*item]?, item_rotated[*item]) {
+                        return None;
+                    }
+                }
+            }
         }
     }
     Some(largest)
@@ -5226,6 +5577,412 @@ mod proof223b_tests {
         assert!(
             cover_from("image/tiff", &partial).is_none(),
             "partial SubIFD"
+        );
+    }
+
+    // ---- proof223e seeded helpers ----
+    fn e_clap(
+        wn: u32,
+        wd: u32,
+        hn: u32,
+        hd: u32,
+        hon: i32,
+        hod: u32,
+        von: i32,
+        vod: u32,
+    ) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for v in [wn, wd, hn, hd] {
+            payload.extend_from_slice(&v.to_be_bytes());
+        }
+        payload.extend_from_slice(&hon.to_be_bytes());
+        payload.extend_from_slice(&hod.to_be_bytes());
+        payload.extend_from_slice(&von.to_be_bytes());
+        payload.extend_from_slice(&vod.to_be_bytes());
+        bx(b"clap", &payload)
+    }
+    fn e_infe(id: u16, item_type: &[u8; 4]) -> Vec<u8> {
+        let mut body = vec![2u8, 0, 0, 0];
+        body.extend_from_slice(&id.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(item_type);
+        body.push(0);
+        bx(b"infe", &body)
+    }
+    fn e_iinf(items: &[(u16, &[u8; 4])]) -> Vec<u8> {
+        let mut body = vec![0u8, 0, 0, 0];
+        body.extend_from_slice(&(items.len() as u16).to_be_bytes());
+        for (id, ty) in items {
+            body.extend_from_slice(&e_infe(*id, ty));
+        }
+        bx(b"iinf", &body)
+    }
+    /// ipma: version 0 = u16 item_IDs, 1 = u32; flags bit 0
+    /// = 15-bit property_index, else 7-bit. Associations are
+    /// (essential, 1-based property_index).
+    fn e_ipma(version: u8, flags: u8, entries: &[(u32, &[(bool, u16)])]) -> Vec<u8> {
+        let mut body = vec![version, 0, 0, flags];
+        body.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for (item, assocs) in entries {
+            if version == 0 {
+                body.extend_from_slice(&(*item as u16).to_be_bytes());
+            } else {
+                body.extend_from_slice(&item.to_be_bytes());
+            }
+            body.push(assocs.len() as u8);
+            for (essential, index) in *assocs {
+                if flags & 1 != 0 {
+                    let v = ((*essential as u16) << 15) | index;
+                    body.extend_from_slice(&v.to_be_bytes());
+                } else {
+                    body.push(((*essential as u8) << 7) | (*index as u8));
+                }
+            }
+        }
+        bx(b"ipma", &body)
+    }
+    fn e_iref(version: u8, refs: &[(&[u8; 4], u32, &[u32])]) -> Vec<u8> {
+        let mut body = vec![version, 0, 0, 0];
+        for (kind, from, to) in refs {
+            let mut payload = Vec::new();
+            if version == 0 {
+                payload.extend_from_slice(&(*from as u16).to_be_bytes());
+            } else {
+                payload.extend_from_slice(&from.to_be_bytes());
+            }
+            payload.extend_from_slice(&(to.len() as u16).to_be_bytes());
+            for id in *to {
+                if version == 0 {
+                    payload.extend_from_slice(&(*id as u16).to_be_bytes());
+                } else {
+                    payload.extend_from_slice(&id.to_be_bytes());
+                }
+            }
+            body.extend_from_slice(&bx(kind, &payload));
+        }
+        bx(b"iref", &body)
+    }
+    /// HEIC from raw meta children (full-box header added).
+    fn e_heic(meta_children: &[u8]) -> Vec<u8> {
+        let mut out = bx(b"ftyp", b"heic\0\0\0\0heicmif1");
+        let mut meta_payload = vec![0u8, 0, 0, 0];
+        meta_payload.extend_from_slice(meta_children);
+        out.extend_from_slice(&bx(b"meta", &meta_payload));
+        out.extend_from_slice(&bx(b"mdat", b"hevc-data"));
+        out
+    }
+    fn e_iprp(props: &[u8], ipmas: &[u8]) -> Vec<u8> {
+        let mut iprp = bx(b"ipco", props);
+        iprp.extend_from_slice(ipmas);
+        bx(b"iprp", &iprp)
+    }
+
+    #[test]
+    fn proof223e_heif_ipma_associations_exact() {
+        let items = [(1u16, b"hvc1" as &[u8; 4])];
+        let mut props = ispe(640, 480);
+        props.extend_from_slice(&clap(400, 1, 300, 1));
+        let build = |ipma: &[u8], with_iinf: bool| {
+            let mut meta = Vec::new();
+            if with_iinf {
+                meta.extend_from_slice(&e_iinf(&items));
+            }
+            meta.extend_from_slice(&e_iprp(&props, ipma));
+            e_heic(&meta)
+        };
+        // Valid: essential ispe (index 1) + clap (index 2),
+        // in both the 7-bit and 15-bit association forms.
+        let ok = e_ipma(0, 0, &[(1, &[(true, 1), (false, 2)])]);
+        assert!(
+            cover_from("image/heic", &build(&ok, true)).is_some(),
+            "valid ipma"
+        );
+        let ok15 = e_ipma(1, 1, &[(1, &[(true, 1), (true, 2)])]);
+        assert!(
+            cover_from("image/heic", &build(&ok15, true)).is_some(),
+            "15-bit ipma"
+        );
+        // Two ipma boxes with disjoint associations merge.
+        let mut two = e_ipma(0, 0, &[(1, &[(true, 1)])]);
+        two.extend_from_slice(&e_ipma(0, 0, &[(1, &[(false, 2)])]));
+        assert!(
+            cover_from("image/heic", &build(&two, true)).is_some(),
+            "two ipma"
+        );
+        // Index 0 names no property (1-based), essential or
+        // not; an index past the ipco property count names
+        // a property that does not exist.
+        for bad in [
+            e_ipma(0, 0, &[(1, &[(false, 0)])]),
+            e_ipma(0, 0, &[(1, &[(true, 0)])]),
+            e_ipma(0, 0, &[(1, &[(true, 3)])]),
+            e_ipma(1, 1, &[(1, &[(true, 0x7FFF)])]),
+            // Duplicate association, even with the essential
+            // flag flipped between the two copies.
+            e_ipma(0, 0, &[(1, &[(true, 1), (false, 1)])]),
+            // Duplicate item entry in one ipma.
+            e_ipma(0, 0, &[(1, &[(true, 1)]), (1, &[(false, 2)])]),
+            // Association for an item iinf never declares.
+            e_ipma(0, 0, &[(99, &[(true, 1)])]),
+            // Entry with no associations at all.
+            e_ipma(0, 0, &[(1, &[])]),
+            // Bad version / reserved flag bits.
+            e_ipma(2, 0, &[(1, &[(true, 1)])]),
+            e_ipma(0, 2, &[(1, &[(true, 1)])]),
+        ] {
+            assert!(
+                cover_from("image/heic", &build(&bad, true)).is_none(),
+                "bad ipma {bad:?}"
+            );
+        }
+        // Duplicate association split across two ipma boxes.
+        let mut dup = e_ipma(0, 0, &[(1, &[(true, 1)])]);
+        dup.extend_from_slice(&e_ipma(0, 0, &[(1, &[(false, 1)])]));
+        assert!(
+            cover_from("image/heic", &build(&dup, true)).is_none(),
+            "cross-box dup"
+        );
+        // ipma with no iinf: every association target is
+        // unverifiable, not implicitly item 1.
+        assert!(
+            cover_from("image/heic", &build(&ok, false)).is_none(),
+            "ipma w/o iinf"
+        );
+        // Entry-count bomb and truncated association list.
+        let mut bomb = vec![0u8, 0, 0, 0];
+        bomb.extend_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        assert!(cover_from("image/heic", &build(&bx(b"ipma", &bomb), true)).is_none());
+        let mut trunc = vec![0u8, 0, 0, 0];
+        trunc.extend_from_slice(&1u32.to_be_bytes());
+        trunc.extend_from_slice(&1u16.to_be_bytes());
+        trunc.push(5); // claims 5 associations, carries 1
+        trunc.push(0x81);
+        assert!(cover_from("image/heic", &build(&bx(b"ipma", &trunc), true)).is_none());
+        // Trailing bytes after the last entry are not an
+        // association a decoder may read differently.
+        let mut trail = ok.clone();
+        let n = trail.len();
+        trail[3] += 1; // box size
+        trail.push(0x81);
+        assert_eq!(trail.len(), n + 1);
+        assert!(
+            cover_from("image/heic", &build(&trail, true)).is_none(),
+            "ipma trailing"
+        );
+        // One item, two ispe properties associated: the
+        // item's geometry is ambiguous, not the larger one.
+        let mut props2 = ispe(640, 480);
+        props2.extend_from_slice(&ispe(320, 240));
+        let mut meta = e_iinf(&items);
+        meta.extend_from_slice(&e_iprp(
+            &props2,
+            &e_ipma(0, 0, &[(1, &[(true, 1), (true, 2)])]),
+        ));
+        assert!(
+            cover_from("image/heic", &e_heic(&meta)).is_none(),
+            "two ispe one item"
+        );
+    }
+
+    #[test]
+    fn proof223e_heif_iref_references_exact() {
+        // Grid item 1 (1 row x 2 cols, 1024x512 canvas)
+        // over tiles 2,3; item 4 is its thumbnail.
+        let items = [
+            (1u16, b"grid" as &[u8; 4]),
+            (2, b"hvc1"),
+            (3, b"hvc1"),
+            (4, b"hvc1"),
+        ];
+        let payload = grid_payload(1, 1, 2, 1024, 512);
+        let build = |iref: Option<&[u8]>, with_iinf: bool| -> Vec<u8> {
+            let make = |extent_offset: u32| -> Vec<u8> {
+                let mut meta = Vec::new();
+                if with_iinf {
+                    meta.extend_from_slice(&e_iinf(&items));
+                }
+                let mut iloc_body = vec![0u8, 0, 0, 0];
+                iloc_body.push(0x44);
+                iloc_body.push(0x00);
+                iloc_body.extend_from_slice(&1u16.to_be_bytes());
+                iloc_body.extend_from_slice(&1u16.to_be_bytes());
+                iloc_body.extend_from_slice(&0u16.to_be_bytes());
+                iloc_body.extend_from_slice(&1u16.to_be_bytes());
+                iloc_body.extend_from_slice(&extent_offset.to_be_bytes());
+                iloc_body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                meta.extend_from_slice(&bx(b"iloc", &iloc_body));
+                if let Some(iref) = iref {
+                    meta.extend_from_slice(iref);
+                }
+                meta.extend_from_slice(&e_iprp(&ispe(512, 512), &[]));
+                let mut out = bx(b"ftyp", b"heic\0\0\0\0heicmif1");
+                let mut meta_payload = vec![0u8, 0, 0, 0];
+                meta_payload.extend_from_slice(&meta);
+                out.extend_from_slice(&bx(b"meta", &meta_payload));
+                out
+            };
+            let offset = (make(0).len() + 8) as u32;
+            let mut out = make(offset);
+            out.extend_from_slice(&bx(b"mdat", &payload));
+            out
+        };
+        let ok = e_iref(0, &[(b"dimg", 1, &[2, 3]), (b"thmb", 4, &[1])]);
+        assert!(
+            cover_from("image/heic", &build(Some(&ok), true)).is_some(),
+            "valid iref"
+        );
+        let ok_v1 = e_iref(1, &[(b"dimg", 1, &[2, 3])]);
+        assert!(
+            cover_from("image/heic", &build(Some(&ok_v1), true)).is_some(),
+            "iref v1"
+        );
+        for bad in [
+            e_iref(0, &[(b"dimg", 1, &[2, 99])]),   // missing tile
+            e_iref(0, &[(b"dimg", 1, &[1, 2])]),    // self reference
+            e_iref(0, &[(b"dimg", 1, &[2, 2])]),    // duplicate tile
+            e_iref(0, &[(b"dimg", 1, &[2])]),       // fewer than rows*cols
+            e_iref(0, &[(b"dimg", 1, &[2, 3, 4])]), // more than rows*cols
+            e_iref(0, &[(b"dimg", 99, &[2, 3])]),   // unknown source
+            e_iref(0, &[(b"dimg", 1, &[])]),        // empty reference
+            e_iref(0, &[(b"thmb", 4, &[1, 2])]),    // thumbnail of two masters
+            e_iref(0, &[(b"thmb", 4, &[4])]),       // thumbnail of itself
+            e_iref(0, &[(b"dimg", 1, &[2, 3]), (b"dimg", 1, &[3, 2])]), // dup dimg
+            e_iref(2, &[(b"dimg", 1, &[2, 3])]),    // bad version
+        ] {
+            assert!(
+                cover_from("image/heic", &build(Some(&bad), true)).is_none(),
+                "bad iref {bad:?}"
+            );
+        }
+        // iref with no iinf: no reference target is known.
+        assert!(
+            cover_from("image/heic", &build(Some(&ok), false)).is_none(),
+            "iref w/o iinf"
+        );
+        // Reference-count bomb: claims 65535 tiles, carries 2.
+        let mut bomb_payload = Vec::new();
+        bomb_payload.extend_from_slice(&1u16.to_be_bytes());
+        bomb_payload.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        bomb_payload.extend_from_slice(&2u16.to_be_bytes());
+        bomb_payload.extend_from_slice(&3u16.to_be_bytes());
+        let bomb = bx(
+            b"iref",
+            &[&[0u8, 0, 0, 0][..], &bx(b"dimg", &bomb_payload)].concat(),
+        );
+        assert!(
+            cover_from("image/heic", &build(Some(&bomb), true)).is_none(),
+            "count bomb"
+        );
+        // Trailing bytes inside a reference box.
+        let mut trail_payload = Vec::new();
+        trail_payload.extend_from_slice(&1u16.to_be_bytes());
+        trail_payload.extend_from_slice(&2u16.to_be_bytes());
+        trail_payload.extend_from_slice(&2u16.to_be_bytes());
+        trail_payload.extend_from_slice(&3u16.to_be_bytes());
+        trail_payload.push(0);
+        let trail = bx(
+            b"iref",
+            &[&[0u8, 0, 0, 0][..], &bx(b"dimg", &trail_payload)].concat(),
+        );
+        assert!(
+            cover_from("image/heic", &build(Some(&trail), true)).is_none(),
+            "iref trailing"
+        );
+    }
+
+    #[test]
+    fn proof223e_heif_clap_offset_geometry() {
+        // 640x480 canvas, 400x300 crop: horizontal offset
+        // may reach (640-400)/2 = 120, vertical (480-300)/2
+        // = 90, exactly; one pixel further pushes the crop
+        // outside the canvas a decoder allocates from.
+        let build = |clap_box: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(clap_box);
+            heic_props(&props)
+        };
+        for (hon, von) in [(0, 0), (120, 90), (-120, -90), (120, -90)] {
+            let ok = e_clap(400, 1, 300, 1, hon, 1, von, 1);
+            assert!(
+                cover_from("image/heic", &build(&ok)).is_some(),
+                "offset {hon},{von} at edge"
+            );
+        }
+        for (hon, von) in [
+            (121, 0),
+            (-121, 0),
+            (0, 91),
+            (0, -91),
+            (i32::MAX, 0),
+            (0, i32::MIN),
+        ] {
+            let bad = e_clap(400, 1, 300, 1, hon, 1, von, 1);
+            assert!(
+                cover_from("image/heic", &build(&bad)).is_none(),
+                "offset {hon},{von} outside"
+            );
+        }
+        // The vertical offset that hangs off the 480 axis
+        // fits once an irot turns the canvas sideways.
+        let mut props = ispe(640, 480);
+        props.extend_from_slice(&bx(b"irot", &[1]));
+        props.extend_from_slice(&e_clap(400, 1, 300, 1, 0, 1, 91, 1));
+        assert!(
+            cover_from("image/heic", &heic_props(&props)).is_some(),
+            "offset inside rotated canvas"
+        );
+        // Fractional offsets are exact rationals, not
+        // rounded toward the canvas: 241/2 = 120.5 is out,
+        // and a fractional crop plus offset landing exactly
+        // on the edge (399.5 + 2*120.25 = 640) is in.
+        let out = e_clap(400, 1, 300, 1, 241, 2, 0, 1);
+        assert!(
+            cover_from("image/heic", &build(&out)).is_none(),
+            "120.5 offset"
+        );
+        let edge = e_clap(799, 2, 300, 1, 481, 4, 0, 1);
+        assert!(
+            cover_from("image/heic", &build(&edge)).is_some(),
+            "fractional edge"
+        );
+        // clap vs its own item's ispe, via ipma: the crop
+        // fits the largest ispe (640x480, item 2) but is
+        // associated to item 1 whose ispe is 320x240, so
+        // the offset crop hangs off item 1's canvas.
+        let items = [(1u16, b"hvc1" as &[u8; 4]), (2, b"hvc1")];
+        let mut props = ispe(320, 240);
+        props.extend_from_slice(&ispe(640, 480));
+        props.extend_from_slice(&e_clap(300, 1, 200, 1, 100, 1, 0, 1));
+        let mut meta = e_iinf(&items);
+        meta.extend_from_slice(&e_iprp(
+            &props,
+            &e_ipma(0, 0, &[(1, &[(true, 1), (false, 3)]), (2, &[(true, 2)])]),
+        ));
+        assert!(
+            cover_from("image/heic", &e_heic(&meta)).is_none(),
+            "clap offset past own ispe"
+        );
+        // The same clap associated to the large item fits.
+        let mut meta = e_iinf(&items);
+        meta.extend_from_slice(&e_iprp(
+            &props,
+            &e_ipma(0, 0, &[(1, &[(true, 1)]), (2, &[(true, 2), (false, 3)])]),
+        ));
+        assert!(
+            cover_from("image/heic", &e_heic(&meta)).is_some(),
+            "clap offset inside own ispe"
+        );
+        // A clap associated to an item with no associated
+        // ispe has no verifiable canvas, however large an
+        // unassociated ispe elsewhere in ipco is.
+        let mut meta = e_iinf(&items);
+        meta.extend_from_slice(&e_iprp(
+            &props,
+            &e_ipma(0, 0, &[(1, &[(false, 3)]), (2, &[(true, 2)])]),
+        ));
+        assert!(
+            cover_from("image/heic", &e_heic(&meta)).is_none(),
+            "clap without own ispe"
         );
     }
 }
