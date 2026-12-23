@@ -6699,3 +6699,17 @@ app, the testing still owed before the app can be called done.
       adopting `ImapClient::multisearch` (Light/Dark/Glass
       screenshots) — protocol layer only, selected-folder
       `UID SEARCH` remains the live path.
+## Office hypothesis-test family (2026-12-23, chief lane 4 12:11 EST)
+- [ ] Excel/LibreOffice recalculation owed: T.TEST
+      types 1/2/3 (incl. whether Excel truncates the
+      Welch degrees of freedom; Crabby uses the exact
+      Welch-Satterthwaite value), F.TEST, CHISQ.TEST
+      (one-row table df, non-numeric pairs, zero
+      expected) and Z.TEST with/without sigma in real
+      Excel and LibreOffice, including `_xlfn.` XLSX
+      and `COM.MICROSOFT.*` ODS spellings round-tripping
+      both ways. VM unit tests against Microsoft
+      documented examples + independent SciPy values
+      only so far.
+- [ ] GUI function-picker entry + Light/Dark/Glass
+      screenshots owed; no real Windows/macOS proof.

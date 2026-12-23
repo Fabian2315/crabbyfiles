@@ -3669,6 +3669,10 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "CONFIDENCE.T",
                     "ERF.PRECISE",
                     "ERFC.PRECISE",
+                    "T.TEST",
+                    "F.TEST",
+                    "CHISQ.TEST",
+                    "Z.TEST",
                     "BITAND",
                     "BITOR",
                     "BITXOR",
@@ -4964,6 +4968,10 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     "CONFIDENCE.T",
                     "ERF.PRECISE",
                     "ERFC.PRECISE",
+                    "T.TEST",
+                    "F.TEST",
+                    "CHISQ.TEST",
+                    "Z.TEST",
                     "BITAND",
                     "BITOR",
                     "BITXOR",
@@ -7196,6 +7204,19 @@ mod tests {
             odf_formula_to_crabby("of:=COM.MICROSOFT.FORECAST.LINEAR(6;[.B1:.B5];[.A1:.A5])")
                 .as_deref(),
             Some("FORECAST.LINEAR(6,B1:B5,A1:A5)")
+        );
+        // Hypothesis-test dotted spellings (chief lane 4,
+        // 2026-12-23) strip back to live functions.
+        assert_eq!(
+            normalize_xlsx_formula(
+                "_xlfn.T.TEST(A1:A5,B1:B5,2,1)+_xlfn.CHISQ.TEST(A1:B2,C1:D2)+_xlfn.Z.TEST(A1:A5,4)"
+            )
+            .as_deref(),
+            Some("T.TEST(A1:A5,B1:B5,2,1)+CHISQ.TEST(A1:B2,C1:D2)+Z.TEST(A1:A5,4)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.F.TEST([.A1:.A5];[.B1:.B5])").as_deref(),
+            Some("F.TEST(A1:A5,B1:B5)")
         );
         // MODE.MULT / UNICHAR / UNICODE are implemented, so
         // Excel's _xlfn. spelling strips to a live formula

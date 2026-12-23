@@ -10316,6 +10316,73 @@ impl Sheet {
                 }
                 return crate::bond_funcs::eval_bond_family(name, &values);
             }
+            "T.TEST" | "TTEST" | "F.TEST" | "FTEST" | "CHISQ.TEST" | "CHITEST" | "Z.TEST"
+            | "ZTEST" => {
+                // Hypothesis-test family (chief lane 4,
+                // 2026-12-23): array arguments plus scalar
+                // tails/type (T.TEST) or x[, sigma] (Z.TEST),
+                // evaluated in `dist_funcs::eval_test_family`.
+                // CHISQ.TEST also passes grid dimensions,
+                // which fix its degrees of freedom. Missing
+                // (,,) arguments refuse #VALUE! instead of
+                // coercing to zero. These are aggregate (not
+                // elementwise) functions: an array argument
+                // is the sample, never a broadcast axis.
+                let (arrays, scalars_from) = match name {
+                    "T.TEST" | "TTEST" => (2usize, 2usize),
+                    "Z.TEST" | "ZTEST" => (1, 1),
+                    _ => (2, 2),
+                };
+                let scalar_count = match name {
+                    "T.TEST" | "TTEST" => 2usize,
+                    "Z.TEST" | "ZTEST" => 2,
+                    _ => 0,
+                };
+                if args.len() < arrays
+                    || args.len() > arrays + scalar_count
+                    || (matches!(name, "T.TEST" | "TTEST") && args.len() != 4)
+                    || (matches!(name, "F.TEST" | "FTEST" | "CHISQ.TEST" | "CHITEST")
+                        && args.len() != 2)
+                {
+                    return Err("#VALUE!".into());
+                }
+                if args.iter().any(|a| matches!(a, Expr::Missing)) {
+                    return Err("#VALUE!".into());
+                }
+                let mut dims = None;
+                let first = if matches!(name, "CHISQ.TEST" | "CHITEST") {
+                    let g1 = self.eval_array(&args[0], visiting)?;
+                    let g2 = self.eval_array(&args[1], visiting)?;
+                    dims = Some(((g1.height(), g1.width()), (g2.height(), g2.width())));
+                    let second = g2.flatten();
+                    let first = g1.flatten();
+                    return crate::dist_funcs::eval_test_family(
+                        name,
+                        &first,
+                        Some(&second),
+                        dims,
+                        &[],
+                    );
+                } else {
+                    self.arg_values(&args[0], visiting)?
+                };
+                let second = if arrays == 2 {
+                    Some(self.arg_values(&args[1], visiting)?)
+                } else {
+                    None
+                };
+                let mut scalars = Vec::new();
+                for arg in &args[scalars_from..] {
+                    scalars.push(self.eval(arg, visiting)?);
+                }
+                return crate::dist_funcs::eval_test_family(
+                    name,
+                    &first,
+                    second.as_deref(),
+                    dims,
+                    &scalars,
+                );
+            }
             "NORM.DIST" | "NORM.S.DIST" | "NORM.INV" | "NORM.S.INV" | "LOGNORM.DIST" | "LOGNORM.INV" | "EXPON.DIST" | "WEIBULL.DIST" | "BINOM.DIST" | "BINOM.INV" | "BINOM.DIST.RANGE" | "POISSON.DIST" | "HYPGEOM.DIST" | "NEGBINOM.DIST" | "GAMMA.DIST" | "GAMMA.INV" | "GAMMALN.PRECISE" | "BETA.DIST" | "BETA.INV" | "CHISQ.DIST" | "CHISQ.DIST.RT" | "CHISQ.INV" | "CHISQ.INV.RT" | "F.DIST" | "F.DIST.RT" | "F.INV" | "F.INV.RT" | "T.DIST" | "T.DIST.2T" | "T.DIST.RT" | "T.INV" | "T.INV.2T" | "CONFIDENCE.NORM" | "CONFIDENCE.T" | "ERF.PRECISE" | "ERFC.PRECISE" | "NORMDIST" | "NORMSDIST" | "NORMINV" | "NORMSINV" | "LOGNORMDIST" | "EXPONDIST" | "WEIBULL" | "BINOMDIST" | "CRITBINOM" | "POISSON" | "HYPGEOMDIST" | "NEGBINOMDIST" | "GAMMADIST" | "GAMMAINV" | "GAMMALN" | "BETADIST" | "BETAINV" | "CHIDIST" | "CHIINV" | "FDIST" | "FINV" | "TDIST" | "TINV" | "CONFIDENCE" | "ERF" | "ERFC" => {
                 // Probability-distribution family (chief
                 // lane 4, 2026-12-22 23:11 EST): modern
@@ -18928,6 +18995,90 @@ mod tests {
             put(&mut s, "D1", "=ROUND(NORM.S.INV(NORM.S.DIST(1.5,TRUE)),10)"),
             "1.5"
         );
+    }
+
+    #[test]
+    fn hypothesis_test_family() {
+        let mut s = Sheet::new("t");
+        let put = |s: &mut Sheet, addr_: &str, formula: &str| {
+            s.set(CellAddr::parse(addr_).unwrap(), formula);
+            s.display(CellAddr::parse(addr_).unwrap())
+        };
+        // Microsoft's documented example arrays in columns.
+        for (i, (x, y)) in [
+            (3, 6),
+            (4, 19),
+            (5, 3),
+            (8, 2),
+            (9, 14),
+            (1, 4),
+            (2, 5),
+            (4, 17),
+            (5, 1),
+        ]
+        .iter()
+        .enumerate()
+        {
+            s.set(addr(&format!("H{}", i + 1)), &x.to_string());
+            s.set(addr(&format!("I{}", i + 1)), &y.to_string());
+        }
+        assert_eq!(
+            put(&mut s, "A1", "=ROUND(T.TEST(H1:H9,I1:I9,2,1),6)"),
+            "0.196016"
+        );
+        assert_eq!(
+            put(&mut s, "A2", "=ROUND(TTEST(H1:H9,I1:I9,1,3),6)"),
+            "0.101147"
+        );
+        assert_eq!(put(&mut s, "A3", "=T.TEST(H1:H9,I1:I8,2,1)"), "#N/A");
+        assert_eq!(put(&mut s, "A4", "=T.TEST(H1:H9,I1:I9,2,4)"), "#NUM!");
+        assert_eq!(put(&mut s, "A5", "=T.TEST(H1:H9,I1:I9,,1)"), "#VALUE!");
+        assert_eq!(
+            put(
+                &mut s,
+                "A6",
+                "=ROUND(F.TEST({6,7,9,15,21},{20,28,31,38,40}),6)"
+            ),
+            "0.648318"
+        );
+        // CHISQ.TEST grid shape fixes df: 2x4 table.
+        for (i, (x, y)) in [
+            (58, 45),
+            (35, 55),
+            (14, 17),
+            (5, 5),
+            (62, 70),
+            (45, 35),
+            (20, 23),
+            (10, 11),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let row = i / 4 + 1;
+            let col = (b'K' + (i % 4) as u8) as char;
+            s.set(addr(&format!("{col}{row}")), &x.to_string());
+            let col = (b'O' + (i % 4) as u8) as char;
+            s.set(addr(&format!("{col}{row}")), &y.to_string());
+        }
+        assert_eq!(
+            put(&mut s, "A7", "=ROUND(CHISQ.TEST(K1:N2,O1:R2),6)"),
+            "0.00124"
+        );
+        assert_eq!(
+            put(&mut s, "A8", "=ROUND(CHITEST(K1:N1,O1:R1),6)"),
+            "0.009063"
+        );
+        assert_eq!(
+            put(&mut s, "A9", "=ROUND(Z.TEST({3,6,7,8,6,5,4,2,1,9},4),6)"),
+            "0.090574"
+        );
+        assert_eq!(
+            put(&mut s, "B1", "=ROUND(ZTEST({3,6,7,8,6,5,4,2,1,9},4,1.9),6)"),
+            "0.033566"
+        );
+        assert_eq!(put(&mut s, "B2", "=Z.TEST(H1:H9,4,0)"), "#NUM!");
+        assert_eq!(put(&mut s, "B3", "=F.TEST(H1:H9)"), "#VALUE!");
     }
 
     #[test]

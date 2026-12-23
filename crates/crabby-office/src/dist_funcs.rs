@@ -17,7 +17,10 @@
 //! `HYPGEOMDIST`, `NEGBINOMDIST`, `GAMMADIST`,
 //! `GAMMAINV`, `GAMMALN`, `BETADIST`, `BETAINV`,
 //! `CHIDIST`, `CHIINV`, `FDIST`, `FINV`, `TDIST`, `TINV`,
-//! `CONFIDENCE`, `ERF`, `ERFC`).
+//! `CONFIDENCE`, `ERF`, `ERFC`), plus the hypothesis-test
+//! family (`T.TEST`/`TTEST`, `F.TEST`/`FTEST`,
+//! `CHISQ.TEST`/`CHITEST`, `Z.TEST`/`ZTEST`; chief lane 4,
+//! 2026-12-23) in [`eval_test_family`] below.
 //!
 //! The whole family was entirely absent (zero occurrences
 //! in this crate), so statistical workbooks imported these
@@ -1003,6 +1006,278 @@ fn t_inv(p: f64, d: f64) -> f64 {
     }
 }
 
+// ----------------------------------------------------------------
+// Hypothesis tests (chief lane 4, 2026-12-23)
+//
+// `T.TEST`/`TTEST`, `F.TEST`/`FTEST`, `CHISQ.TEST`/`CHITEST`
+// and `Z.TEST`/`ZTEST` were the documented remainder of the
+// statistical family (GAPS.md: "hypothesis-test functions
+// remain absent"), so workbooks using them imported dead
+// names. `sheet.rs` evaluates the array arguments (and, for
+// `CHISQ.TEST`, their grid dimensions, which fix the degrees
+// of freedom) and delegates here; the tail probabilities reuse
+// this module's incomplete-beta / incomplete-gamma / erfc
+// numerics on the accurate side, so no new dependency and no
+// cancellation in small p-values.
+//
+// Semantics follow Microsoft's documented contract: text,
+// logical and empty cells in the arrays are ignored and errors
+// propagate (as in the paired-statistics family in
+// `sheet.rs`); `tails`/`type` truncate toward zero and refuse
+// `#NUM!` outside 1..=2 / 1..=3; a paired test over arrays of
+// different lengths is `#N/A`; too few numeric points, or a
+// zero standard error (constant differences / both samples
+// constant), is `#DIV/0!` rather than an invented p-value.
+// One-tailed `T.TEST` is half the two-tailed probability, as
+// in Excel, regardless of the sign of the statistic. The
+// unequal-variance (type 3) test uses the exact Welch
+// degrees of freedom (not truncated); Excel/LibreOffice
+// recalculation of that corner is unverified (testing
+// backlog).
+// ----------------------------------------------------------------
+
+/// Numeric points of an array argument: numbers kept (a
+/// non-finite number refuses `#NUM!`), errors propagate,
+/// text/logical/empty ignored.
+fn numeric_points(values: &[CellValue]) -> Result<Vec<f64>, String> {
+    let mut out = Vec::new();
+    for v in values {
+        match v {
+            CellValue::Number(n) if n.is_finite() => out.push(*n),
+            CellValue::Number(_) => return num_err(),
+            CellValue::Error(e) => return Err(e.clone()),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn mean(xs: &[f64]) -> f64 {
+    xs.iter().sum::<f64>() / xs.len() as f64
+}
+
+/// Sample variance (n - 1 denominator); caller ensures
+/// at least two points.
+fn sample_variance(xs: &[f64]) -> f64 {
+    let m = mean(xs);
+    xs.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (xs.len() - 1) as f64
+}
+
+/// Two-tailed t probability P(|T| >= |t|) on `d` degrees of
+/// freedom, on the accurate (incomplete-beta) side.
+fn t_two_tail(t: f64, d: f64) -> f64 {
+    beta_inc(d / 2.0, 0.5, d / (d + t * t))
+}
+
+fn div_zero<T>() -> Result<T, String> {
+    Err("#DIV/0!".into())
+}
+
+/// Evaluate one hypothesis-test function. `first`/`second`
+/// are the flattened array arguments (`second` is `None` for
+/// `Z.TEST`), `dims` carries the `(rows, cols)` of both
+/// arrays for `CHISQ.TEST` (whose degrees of freedom depend
+/// on the grid shape) and is ignored otherwise, and
+/// `scalars` are the evaluated scalar arguments after the
+/// arrays (`tails, type` for `T.TEST`; `x[, sigma]` for
+/// `Z.TEST`; empty for `F.TEST`/`CHISQ.TEST`).
+pub fn eval_test_family(
+    name: &str,
+    first: &[CellValue],
+    second: Option<&[CellValue]>,
+    dims: Option<((usize, usize), (usize, usize))>,
+    scalars: &[CellValue],
+) -> R {
+    match name {
+        "T.TEST" | "TTEST" => {
+            arity(scalars, 2, 2)?;
+            let tails = count(&scalars[0])?;
+            let kind = count(&scalars[1])?;
+            if !(1..=2).contains(&tails) || !(1..=3).contains(&kind) {
+                return num_err();
+            }
+            let second = second.ok_or_else(|| "#VALUE!".to_string())?;
+            let (t, d) = if kind == 1 {
+                // Paired: raw lengths must agree (#N/A), then
+                // pairs with a non-numeric side are ignored.
+                if first.len() != second.len() {
+                    return Err("#N/A".into());
+                }
+                let mut diffs = Vec::new();
+                for (a, b) in first.iter().zip(second) {
+                    if let (CellValue::Error(e), _) | (_, CellValue::Error(e)) = (a, b) {
+                        return Err(e.clone());
+                    }
+                    match (a, b) {
+                        (CellValue::Number(x), CellValue::Number(y))
+                            if x.is_finite() && y.is_finite() =>
+                        {
+                            diffs.push(x - y)
+                        }
+                        (CellValue::Number(_), _) | (_, CellValue::Number(_)) => {
+                            // A non-finite number on either side
+                            // of a would-be pair refuses; a
+                            // finite number beside text/empty is
+                            // an ignored pair, handled below.
+                            let bad = [a, b]
+                                .iter()
+                                .any(|v| matches!(v, CellValue::Number(n) if !n.is_finite()));
+                            if bad {
+                                return num_err();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if diffs.len() < 2 {
+                    return div_zero();
+                }
+                let var = sample_variance(&diffs);
+                if var == 0.0 {
+                    return div_zero();
+                }
+                let t = mean(&diffs) / (var / diffs.len() as f64).sqrt();
+                (t, (diffs.len() - 1) as f64)
+            } else {
+                let xs = numeric_points(first)?;
+                let ys = numeric_points(second)?;
+                if xs.len() < 2 || ys.len() < 2 {
+                    return div_zero();
+                }
+                let (n1, n2) = (xs.len() as f64, ys.len() as f64);
+                let (v1, v2) = (sample_variance(&xs), sample_variance(&ys));
+                if kind == 2 {
+                    // Equal variance: pooled estimate.
+                    let pooled = ((n1 - 1.0) * v1 + (n2 - 1.0) * v2) / (n1 + n2 - 2.0);
+                    if pooled == 0.0 {
+                        return div_zero();
+                    }
+                    let t = (mean(&xs) - mean(&ys)) / (pooled * (1.0 / n1 + 1.0 / n2)).sqrt();
+                    (t, n1 + n2 - 2.0)
+                } else {
+                    // Unequal variance: Welch statistic and
+                    // Welch-Satterthwaite degrees of freedom.
+                    let (a, b) = (v1 / n1, v2 / n2);
+                    if a + b == 0.0 {
+                        return div_zero();
+                    }
+                    let t = (mean(&xs) - mean(&ys)) / (a + b).sqrt();
+                    let d = (a + b) * (a + b) / (a * a / (n1 - 1.0) + b * b / (n2 - 1.0));
+                    (t, d)
+                }
+            };
+            if !t.is_finite() || !d.is_finite() || d <= 0.0 {
+                return num_err();
+            }
+            let p = t_two_tail(t, d);
+            finite(if tails == 1 { p / 2.0 } else { p })
+        }
+        "F.TEST" | "FTEST" => {
+            arity(scalars, 0, 0)?;
+            let second = second.ok_or_else(|| "#VALUE!".to_string())?;
+            let xs = numeric_points(first)?;
+            let ys = numeric_points(second)?;
+            if xs.len() < 2 || ys.len() < 2 {
+                return div_zero();
+            }
+            let (v1, v2) = (sample_variance(&xs), sample_variance(&ys));
+            if v1 == 0.0 && v2 == 0.0 {
+                return div_zero();
+            }
+            if v1 == 0.0 || v2 == 0.0 {
+                // F is 0 or infinite: the two-tailed
+                // probability is 0.
+                return finite(0.0);
+            }
+            let f = v1 / v2;
+            let (d1, d2) = ((xs.len() - 1) as f64, (ys.len() - 1) as f64);
+            // Both tails on their accurate beta side.
+            let lower = beta_inc(d1 / 2.0, d2 / 2.0, d1 * f / (d1 * f + d2));
+            let upper = beta_inc(d2 / 2.0, d1 / 2.0, d2 / (d1 * f + d2));
+            finite((2.0 * lower.min(upper)).min(1.0))
+        }
+        "CHISQ.TEST" | "CHITEST" => {
+            arity(scalars, 0, 0)?;
+            let second = second.ok_or_else(|| "#VALUE!".to_string())?;
+            let ((r1, c1), (r2, c2)) = dims.ok_or_else(|| "#VALUE!".to_string())?;
+            if (r1, c1) != (r2, c2) || first.len() != second.len() {
+                return Err("#N/A".into());
+            }
+            let mut chi = 0.0f64;
+            let mut pairs = 0usize;
+            for (a, e) in first.iter().zip(second) {
+                match (a, e) {
+                    (CellValue::Number(actual), CellValue::Number(expected)) => {
+                        if !actual.is_finite() || !expected.is_finite() {
+                            return num_err();
+                        }
+                        if *expected == 0.0 {
+                            return div_zero();
+                        }
+                        if *expected < 0.0 || *actual < 0.0 {
+                            return num_err();
+                        }
+                        let diff = actual - expected;
+                        chi += diff * diff / expected;
+                        pairs += 1;
+                    }
+                    (CellValue::Error(e), _) | (_, CellValue::Error(e)) => return Err(e.clone()),
+                    _ => {}
+                }
+            }
+            if pairs < 2 || !chi.is_finite() {
+                return if pairs < 2 {
+                    Err("#N/A".into())
+                } else {
+                    num_err()
+                };
+            }
+            // A one-dimensional table has n - 1 degrees of
+            // freedom; a genuine r x c table (r - 1)(c - 1).
+            let d = if r1 == 1 || c1 == 1 {
+                (r1 * c1 - 1) as f64
+            } else {
+                ((r1 - 1) * (c1 - 1)) as f64
+            };
+            if d < 1.0 {
+                return Err("#N/A".into());
+            }
+            finite(gamma_q(d / 2.0, chi / 2.0))
+        }
+        "Z.TEST" | "ZTEST" => {
+            arity(scalars, 1, 2)?;
+            let x = num(&scalars[0])?;
+            let xs = numeric_points(first)?;
+            if xs.is_empty() {
+                return div_zero();
+            }
+            let sigma = match scalars.get(1) {
+                Some(v) => {
+                    let s = num(v)?;
+                    if s <= 0.0 {
+                        return num_err();
+                    }
+                    s
+                }
+                None => {
+                    if xs.len() < 2 {
+                        return div_zero();
+                    }
+                    let sd = sample_variance(&xs).sqrt();
+                    if sd == 0.0 {
+                        return div_zero();
+                    }
+                    sd
+                }
+            };
+            let z = (mean(&xs) - x) / (sigma / (xs.len() as f64).sqrt());
+            // 1 - Phi(z) on the accurate erfc side.
+            finite(0.5 * erfc(z / std::f64::consts::SQRT_2))
+        }
+        _ => Err("#NAME?".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1358,5 +1633,205 @@ mod tests {
             Err("#VALUE!".to_string())
         );
         assert_eq!(eval_dist_family("NOPE", &[]), Err("#NAME?".to_string()));
+    }
+    #[test]
+    fn hypothesis_test_family() {
+        fn nums(xs: &[f64]) -> Vec<CellValue> {
+            xs.iter().map(|n| CellValue::Number(*n)).collect()
+        }
+        fn p_of(r: R) -> f64 {
+            match r {
+                Ok(CellValue::Number(n)) => n,
+                other => panic!("expected number, got {other:?}"),
+            }
+        }
+        // Microsoft's documented T.TEST example arrays;
+        // expected values cross-checked against an
+        // independent implementation (SciPy ttest_rel /
+        // ttest_ind) offline.
+        let a = nums(&[3.0, 4.0, 5.0, 8.0, 9.0, 1.0, 2.0, 4.0, 5.0]);
+        let b = nums(&[6.0, 19.0, 3.0, 2.0, 14.0, 4.0, 5.0, 17.0, 1.0]);
+        for (kind, want) in [
+            (1.0, 0.19601578492528215),
+            (2.0, 0.19199588676039628),
+            (3.0, 0.2022939233686779),
+        ] {
+            let two = p_of(eval_test_family(
+                "T.TEST",
+                &a,
+                Some(&b),
+                None,
+                &nums(&[2.0, kind]),
+            ));
+            assert!((two - want).abs() < 1e-12, "type {kind}: {two} vs {want}");
+            // One-tailed is exactly half, legacy name agrees,
+            // tails/type truncate.
+            let one = p_of(eval_test_family(
+                "TTEST",
+                &a,
+                Some(&b),
+                None,
+                &nums(&[1.9, kind + 0.5]),
+            ));
+            assert!((one - want / 2.0).abs() < 1e-12, "type {kind} one-tail");
+        }
+        // Identical samples: p = 1 unpaired, constant paired
+        // differences refuse #DIV/0!.
+        assert_eq!(
+            p_of(eval_test_family(
+                "T.TEST",
+                &a,
+                Some(&a),
+                None,
+                &nums(&[2.0, 2.0])
+            )),
+            1.0
+        );
+        assert_eq!(
+            eval_test_family("T.TEST", &a, Some(&a), None, &nums(&[2.0, 1.0])),
+            Err("#DIV/0!".to_string())
+        );
+        // Paired length mismatch #N/A; bad tails/type #NUM!;
+        // text/empty ignored, errors propagate.
+        assert_eq!(
+            eval_test_family("T.TEST", &a, Some(&b[..8]), None, &nums(&[2.0, 1.0])),
+            Err("#N/A".to_string())
+        );
+        for scalars in [&[3.0, 1.0][..], &[2.0, 4.0][..], &[0.0, 1.0][..]] {
+            assert_eq!(
+                eval_test_family("T.TEST", &a, Some(&b), None, &nums(scalars)),
+                Err("#NUM!".to_string())
+            );
+        }
+        let mut mixed = a.clone();
+        mixed.push(CellValue::Text("x".into()));
+        mixed.push(CellValue::Empty);
+        let mut mixed_b = b.clone();
+        mixed_b.push(CellValue::Bool(true));
+        mixed_b.push(CellValue::Empty);
+        let p = p_of(eval_test_family(
+            "T.TEST",
+            &mixed,
+            Some(&mixed_b),
+            None,
+            &nums(&[2.0, 1.0]),
+        ));
+        assert!((p - 0.19601578492528215).abs() < 1e-12);
+        let mut err = a.clone();
+        err[0] = CellValue::Error("#REF!".into());
+        assert_eq!(
+            eval_test_family("F.TEST", &err, Some(&b), None, &[]),
+            Err("#REF!".to_string())
+        );
+
+        // Microsoft's documented F.TEST example.
+        let fa = nums(&[6.0, 7.0, 9.0, 15.0, 21.0]);
+        let fb = nums(&[20.0, 28.0, 31.0, 38.0, 40.0]);
+        let p = p_of(eval_test_family("F.TEST", &fa, Some(&fb), None, &[]));
+        assert!((p - 0.6483178467861745).abs() < 1e-12, "{p}");
+        assert_eq!(
+            p_of(eval_test_family("FTEST", &fa, Some(&fa), None, &[])),
+            1.0
+        );
+        assert_eq!(
+            eval_test_family("F.TEST", &fa[..1], Some(&fb), None, &[]),
+            Err("#DIV/0!".to_string())
+        );
+        // One constant sample: p = 0; both constant: #DIV/0!.
+        assert_eq!(
+            p_of(eval_test_family(
+                "F.TEST",
+                &nums(&[5.0, 5.0, 5.0]),
+                Some(&fb),
+                None,
+                &[]
+            )),
+            0.0
+        );
+        assert_eq!(
+            eval_test_family(
+                "F.TEST",
+                &nums(&[5.0, 5.0]),
+                Some(&nums(&[7.0, 7.0])),
+                None,
+                &[]
+            ),
+            Err("#DIV/0!".to_string())
+        );
+
+        // CHISQ.TEST: 2x4 table (df 3) and one-row table
+        // (df n - 1); expected values cross-checked offline
+        // against SciPy chi2.sf.
+        let act = nums(&[58.0, 35.0, 14.0, 5.0, 62.0, 45.0, 20.0, 10.0]);
+        let exp = nums(&[45.0, 55.0, 17.0, 5.0, 70.0, 35.0, 23.0, 11.0]);
+        let p = p_of(eval_test_family(
+            "CHISQ.TEST",
+            &act,
+            Some(&exp),
+            Some(((2, 4), (2, 4))),
+            &[],
+        ));
+        assert!((p - 0.0012395789163474784).abs() < 1e-12, "{p}");
+        let p = p_of(eval_test_family(
+            "CHITEST",
+            &act[..4],
+            Some(&exp[..4]),
+            Some(((1, 4), (1, 4))),
+            &[],
+        ));
+        assert!((p - 0.009062612570740891).abs() < 1e-12, "{p}");
+        // Perfect fit p = 1; shape mismatch #N/A; zero
+        // expected #DIV/0!; negative counts #NUM!.
+        assert_eq!(
+            p_of(eval_test_family(
+                "CHISQ.TEST",
+                &act,
+                Some(&act),
+                Some(((2, 4), (2, 4))),
+                &[]
+            )),
+            1.0
+        );
+        assert_eq!(
+            eval_test_family("CHISQ.TEST", &act, Some(&exp), Some(((2, 4), (4, 2))), &[]),
+            Err("#N/A".to_string())
+        );
+        let mut zero_exp = exp.clone();
+        zero_exp[0] = CellValue::Number(0.0);
+        assert_eq!(
+            eval_test_family(
+                "CHISQ.TEST",
+                &act,
+                Some(&zero_exp),
+                Some(((2, 4), (2, 4))),
+                &[]
+            ),
+            Err("#DIV/0!".to_string())
+        );
+
+        // Microsoft's documented Z.TEST example array.
+        let z = nums(&[3.0, 6.0, 7.0, 8.0, 6.0, 5.0, 4.0, 2.0, 1.0, 9.0]);
+        let p = p_of(eval_test_family("Z.TEST", &z, None, None, &nums(&[4.0])));
+        assert!((p - 0.09057419685136381).abs() < 1e-12, "{p}");
+        let p = p_of(eval_test_family(
+            "ZTEST",
+            &z,
+            None,
+            None,
+            &nums(&[4.0, 1.9]),
+        ));
+        assert!((p - 0.03356577283200601).abs() < 1e-12, "{p}");
+        assert_eq!(
+            eval_test_family("Z.TEST", &z, None, None, &nums(&[4.0, 0.0])),
+            Err("#NUM!".to_string())
+        );
+        assert_eq!(
+            eval_test_family("Z.TEST", &z[..1], None, None, &nums(&[4.0])),
+            Err("#DIV/0!".to_string())
+        );
+        assert_eq!(
+            eval_test_family("NOPE", &z, None, None, &[]),
+            Err("#NAME?".to_string())
+        );
     }
 }

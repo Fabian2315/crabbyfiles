@@ -1278,9 +1278,9 @@ legacy names are bare in both. Still open:
 `HYPGEOM.DIST` cumulative sums a bounded pmf
 recurrence and refuses `#NUM!` past 2,000,000 terms
 instead of running unbounded on a hostile population;
-hypothesis-test functions (`T.TEST`, `F.TEST`,
-`CHISQ.TEST`, `Z.TEST`) and Bessel functions remain
-absent; Excel/LibreOffice recalculation of edge
+hypothesis-test functions and Bessel functions were
+absent then and have since landed (Bessel below;
+hypothesis tests at the end of this file); Excel/LibreOffice recalculation of edge
 semantics (endpoint densities, `CONFIDENCE.T` size 1,
 extreme-tail underflow) unverified (testing backlog);
 no GUI function-picker entry; no real Windows/macOS
@@ -1337,3 +1337,31 @@ follow house aggregate semantics (ignored, not coerced);
 Excel/LibreOffice recalculation of spellings and edge
 semantics unverified (testing backlog); no GUI
 function-picker entry; no real Windows/macOS proof.
+
+- Hypothesis-test family closed (chief lane 4,
+  2026-12-23 12:11 EST cycle): `T.TEST`/`TTEST`
+  (paired / equal-variance pooled / unequal-variance
+  Welch, one-tailed = half the two-tailed probability,
+  tails/type truncate, paired length mismatch `#N/A`),
+  `F.TEST`/`FTEST` (two-tailed variance-ratio
+  probability, both beta tails on their accurate side),
+  `CHISQ.TEST`/`CHITEST` (grid shape fixes df: one-
+  dimensional n-1, r x c (r-1)(c-1); shape mismatch
+  `#N/A`, zero expected `#DIV/0!`, negative counts
+  `#NUM!`) and `Z.TEST`/`ZTEST` (sample sd when sigma
+  omitted, sigma <= 0 `#NUM!`) as real evaluated
+  functions (previously absent: the documented remainder
+  of the statistical family). `dist_funcs::eval_test_family`
+  reuses the distribution module's incomplete-beta /
+  incomplete-gamma / erfc numerics, so small p-values do
+  not cancel; text/logical/empty cells are ignored and
+  errors propagate, too few points or a zero standard
+  error refuses `#DIV/0!` instead of inventing a
+  p-value. Dotted names carry `_xlfn.` in .xlsx and
+  `COM.MICROSOFT.` in .ods and strip back on import;
+  legacy names are bare in both. Still open:
+  Excel/LibreOffice recalculation of edge semantics
+  (exact vs truncated Welch df, constant-sample
+  refusals, one-row CHISQ.TEST df, non-numeric pairs in
+  CHISQ.TEST) unverified (testing backlog); no GUI
+  function-picker entry; no real Windows/macOS proof.

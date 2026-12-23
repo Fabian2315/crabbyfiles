@@ -1652,6 +1652,10 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "CONFIDENCE.T"
                         | "ERF.PRECISE"
                         | "ERFC.PRECISE"
+                        | "T.TEST"
+                        | "F.TEST"
+                        | "CHISQ.TEST"
+                        | "Z.TEST"
                         // 2013 bitwise family (chief lane 4,
                         // 2026-12-23); BESSEL* are legacy and
                         // stay bare.
@@ -2214,6 +2218,10 @@ fn crabby_formula_to_odf(body: &str) -> String {
                         "CONFIDENCE.T" => "COM.MICROSOFT.CONFIDENCE.T",
                         "ERF.PRECISE" => "COM.MICROSOFT.ERF.PRECISE",
                         "ERFC.PRECISE" => "COM.MICROSOFT.ERFC.PRECISE",
+                        "T.TEST" => "COM.MICROSOFT.T.TEST",
+                        "F.TEST" => "COM.MICROSOFT.F.TEST",
+                        "CHISQ.TEST" => "COM.MICROSOFT.CHISQ.TEST",
+                        "Z.TEST" => "COM.MICROSOFT.Z.TEST",
                         // 2013 bitwise family, same rule
                         // (recalculation unverified).
                         "BITAND" => "COM.MICROSOFT.BITAND",
@@ -6930,6 +6938,17 @@ mod tests {
         assert_eq!(
             crabby_formula_to_odf("NORM.DIST(A1,40,1.5,1)+NORMSDIST(A1)"),
             "COM.MICROSOFT.NORM.DIST([.A1];40;1.5;1)+NORMSDIST([.A1])"
+        );
+        // Hypothesis-test family (chief lane 4,
+        // 2026-12-23): dotted names post-2007, legacy
+        // TTEST/FTEST/CHITEST/ZTEST bare in both.
+        assert_eq!(
+            xlsx_formula_text("T.TEST(A1:A5,B1:B5,2,1)+F.TEST(A1:A5,B1:B5)+CHISQ.TEST(A1:B2,C1:D2)+Z.TEST(A1:A5,4)+TTEST(A1:A5,B1:B5,2,1)+ZTEST(A1:A5,4)"),
+            "_xlfn.T.TEST(A1:A5,B1:B5,2,1)+_xlfn.F.TEST(A1:A5,B1:B5)+_xlfn.CHISQ.TEST(A1:B2,C1:D2)+_xlfn.Z.TEST(A1:A5,4)+TTEST(A1:A5,B1:B5,2,1)+ZTEST(A1:A5,4)"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("T.TEST(A1:A5,B1:B5,2,1)+CHITEST(A1:B2,C1:D2)"),
+            "COM.MICROSOFT.T.TEST([.A1:.A5];[.B1:.B5];2;1)+CHITEST([.A1:.B2];[.C1:.D2])"
         );
         assert_eq!(
             crabby_formula_to_odf("COUPNUM(A1,B1,2,1)"),
