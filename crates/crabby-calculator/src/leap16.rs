@@ -431,6 +431,32 @@ fn scaled_simultaneous_roots(
         })
         .collect();
     let lead = poly[degree];
+    // Term-scaled residual |p(r)| / max_j |a_j r^j|: the
+    // convergence gate below, and the reported residual.
+    let term_scaled_residual = |r: &Sc| -> f64 {
+        let p = eval(&poly, *r);
+        let mut term_max = ScaledFloat::zero();
+        let mut power = Sc {
+            re: ScaledFloat::from_f64(1.0),
+            im: ScaledFloat::zero(),
+        };
+        for c in &poly {
+            let term = c.mul(power).abs_sq().sqrt();
+            if term.cmp_abs(term_max) == std::cmp::Ordering::Greater {
+                term_max = term;
+            }
+            power = power.mul(*r);
+        }
+        if term_max.is_zero() {
+            0.0
+        } else {
+            p.abs_sq()
+                .sqrt()
+                .div(term_max)
+                .to_f64()
+                .unwrap_or(f64::INFINITY)
+        }
+    };
     let mut z = starts;
     let mut converged = false;
     let mut iterations = 0usize;
@@ -504,7 +530,12 @@ fn scaled_simultaneous_roots(
             max_correction = max_correction.max(ratio);
         }
         z = next;
-        if max_correction < 1e-13 {
+        if max_correction < 1e-13 && z.iter().all(|r| term_scaled_residual(r) <= 1e-10) {
+            // Correction size alone is not convergence: a
+            // stalled iterate can have tiny corrections and
+            // a large residual (false-ready converged,
+            // proof20). The term-scaled residual is the
+            // backward-error check.
             converged = true;
             break;
         }
@@ -516,28 +547,7 @@ fn scaled_simultaneous_roots(
         roots.push(Complex::new(0.0, 0.0)?);
     }
     for r in &z {
-        let p = eval(&poly, *r);
-        let mut term_max = ScaledFloat::zero();
-        let mut power = Sc {
-            re: ScaledFloat::from_f64(1.0),
-            im: ScaledFloat::zero(),
-        };
-        for c in &poly {
-            let term = c.mul(power).abs_sq().sqrt();
-            if term.cmp_abs(term_max) == std::cmp::Ordering::Greater {
-                term_max = term;
-            }
-            power = power.mul(*r);
-        }
-        let residual = if term_max.is_zero() {
-            0.0
-        } else {
-            p.abs_sq()
-                .sqrt()
-                .div(term_max)
-                .to_f64()
-                .unwrap_or(f64::INFINITY)
-        };
+        let residual = term_scaled_residual(r);
         if !finite(residual) {
             return None;
         }
@@ -572,6 +582,27 @@ fn simultaneous_roots(
     if degree == 1 {
         let root = coeffs[0].mul(Complex::new(-1.0, 0.0)?)?.div(coeffs[1])?;
         return root_set(&coeffs, vec![root], 0, true);
+    }
+    // Factor exact zero roots out first (as the scaled path
+    // does): an iterate approaching a zero root has
+    // term-scaled residual ~1 until it underflows to exactly
+    // 0, and the absolute correction floor below declared
+    // x(x^2 - 1e16 x + 1) converged with the 1e-16 root
+    // resolved only to ~1e-12 and max_residual 0.55
+    // (proof20). The reported residual is the reduced
+    // polynomial's, matching the scaled path.
+    if coeffs[0].abs() == 0.0 {
+        let zero_roots = coeffs.iter().take_while(|c| c.abs() == 0.0).count();
+        if zero_roots == degree {
+            let roots = vec![Complex::new(0.0, 0.0)?; degree];
+            return root_set(&coeffs, roots, 0, true);
+        }
+        let mut set = simultaneous_roots(&coeffs[zero_roots..], max_iterations, aberth)?;
+        for _ in 0..zero_roots {
+            set.roots.push(Complex::new(0.0, 0.0)?);
+        }
+        sort_roots(&mut set.roots);
+        return Some(set);
     }
     // Normalise coefficients by a power of two (exact):
     // roots are unchanged, but Horner evaluation at the
@@ -726,8 +757,38 @@ fn simultaneous_roots(
         }
         z = next;
         if max_correction < 1e-12 {
-            converged = true;
-            break;
+            // Correction size alone is not convergence: the
+            // 1 + |z| scale is an absolute 1e-12 floor, so a
+            // root at 1e-16 beside one at 1e16 declared
+            // convergence while ~1e-12 away (proof20). Gate
+            // on the term-scaled residual |p(z)| /
+            // max_j |a_j z^j| (backward error) as well, and
+            // keep iterating while it is large.
+            use crate::numeric::ScaledFloat;
+            let residual_ok = z.iter().all(|root| {
+                let Some(p) = cpoly_eval(&coeffs, *root) else {
+                    return false;
+                };
+                let mut term_max = ScaledFloat::zero();
+                let mut power = ScaledFloat::from_f64(1.0);
+                let z_abs = ScaledFloat::from_f64(root.abs());
+                for c in &coeffs {
+                    let term = ScaledFloat::from_f64(c.abs()).mul(power);
+                    if term.cmp_abs(term_max) == std::cmp::Ordering::Greater {
+                        term_max = term;
+                    }
+                    power = power.mul(z_abs);
+                }
+                !term_max.is_zero()
+                    && ScaledFloat::from_f64(p.abs())
+                        .div(term_max)
+                        .to_f64()
+                        .is_some_and(|ratio| ratio <= 1e-10)
+            });
+            if residual_ok {
+                converged = true;
+                break;
+            }
         }
     }
     let mut set = root_set(&coeffs, z, iterations, converged)?;

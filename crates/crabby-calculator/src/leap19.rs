@@ -2913,6 +2913,36 @@ pub fn expint_e1(x: f64) -> Option<f64> {
     }
 }
 
+/// Adaptive Simpson integral of `f` on `[0, x]` (x <= 30),
+/// absolute tolerance ~1e-14. Used for Si/Ci between the
+/// series and asymptotic regimes.
+fn adaptive_simpson_0(f: &dyn Fn(f64) -> f64, x: f64) -> f64 {
+    fn simpson(f: &dyn Fn(f64) -> f64, lo: f64, hi: f64) -> f64 {
+        (hi - lo) / 6.0 * (f(lo) + 4.0 * f(0.5 * (lo + hi)) + f(hi))
+    }
+    fn adapt(f: &dyn Fn(f64) -> f64, lo: f64, hi: f64, whole: f64, tol: f64, depth: u32) -> f64 {
+        let mid = 0.5 * (lo + hi);
+        let left = simpson(f, lo, mid);
+        let right = simpson(f, mid, hi);
+        if depth == 0 || (left + right - whole).abs() <= 15.0 * tol {
+            left + right + (left + right - whole) / 15.0
+        } else {
+            adapt(f, lo, mid, left, tol / 2.0, depth - 1)
+                + adapt(f, mid, hi, right, tol / 2.0, depth - 1)
+        }
+    }
+    // Split at period boundaries so each piece is a single
+    // hump; adaptivity then only resolves the 1/t envelope.
+    let mut total = 0.0;
+    let mut lo = 0.0;
+    while lo < x {
+        let hi = (lo + std::f64::consts::PI).min(x);
+        total += adapt(f, lo, hi, simpson(f, lo, hi), 1e-15, 24);
+        lo = hi;
+    }
+    total
+}
+
 /// Sine integral Si(x) = ∫₀ˣ sin(t)/t dt, by series for
 /// `|x| <= 8` and asymptotic auxiliary functions beyond.
 pub fn sine_integral(x: f64) -> Option<f64> {
@@ -2938,6 +2968,13 @@ pub fn sine_integral(x: f64) -> Option<f64> {
             term *= a * a / ((2 * k + 2) * (2 * k + 3)) as f64;
         }
         sum
+    } else if a < 30.0 {
+        // The asymptotic series' smallest term at a = 8 is
+        // ~3e-4, so switching there jumped by ~1e-4 relative;
+        // it only reaches f64 accuracy near a = 30 (smallest
+        // term ~e^-a). In between, integrate sin(t)/t
+        // directly (proof20, same pattern as Dawson above).
+        adaptive_simpson_0(&|t: f64| if t == 0.0 { 1.0 } else { t.sin() / t }, a)
     } else {
         // Si(x) = π/2 - f(x)cos x - g(x)sin x with asymptotic
         // f ~ Σ (-1)^k (2k)!/x^(2k+1), g ~ Σ (-1)^k (2k+1)!/x^(2k+2),
@@ -3006,6 +3043,23 @@ pub fn cosine_integral(x: f64) -> Option<f64> {
             }
         }
         EULER_GAMMA + x.ln() + sum
+    } else if x < 30.0 {
+        // As in Si: integrate (cos t - 1)/t in the gap
+        // between series and asymptotic accuracy (proof20).
+        EULER_GAMMA
+            + x.ln()
+            + adaptive_simpson_0(
+                &|t: f64| {
+                    if t == 0.0 {
+                        0.0
+                    } else {
+                        // (cos t - 1)/t = -2 sin^2(t/2)/t, no
+                        // cancellation near t = 0.
+                        -2.0 * (0.5 * t).sin().powi(2) / t
+                    }
+                },
+                x,
+            )
     } else {
         // Ci(x) = f(x) sin x - g(x) cos x, f/g as in Si.
         let mut f = 0.0;

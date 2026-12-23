@@ -705,6 +705,31 @@ pub fn lambert_w_branch(x: f64, branch: i32) -> Option<f64> {
     }
 }
 
+/// `(sin x, cos x)` with accurate argument reduction for
+/// huge `x`: the platform libm reduction loses the phase
+/// entirely at x ~ 1e308 (J0 read 4.9e-155 for 9.0e-156,
+/// proof20). Reduce x modulo 2pi in `BigFloat` arithmetic
+/// at exponent+200 bits of pi (Machin), so the reduced
+/// angle is accurate to ~2^-200 absolute; ordinary x uses
+/// libm directly.
+fn sin_cos_reduced(x: f64) -> Option<(f64, f64)> {
+    if x.abs() <= 1e8 {
+        return Some(x.sin_cos());
+    }
+    use crate::leap14::{bigfloat_pi, BigFloat, FloatRounding};
+    let e = x.abs().log2().floor() as i32;
+    let prec = (e + 220).clamp(300, 2048) as usize;
+    let two_pi = bigfloat_pi(prec)?.mul(&BigFloat::from_i64(2, prec)?)?;
+    let x_bf = BigFloat::from_f64(x, prec)?;
+    let q = x_bf.div(&two_pi)?;
+    // Round q to an integer: significant bits = integer-part
+    // bits of q (~e-2), so the ulp is exactly 1.
+    let int_bits = (e - 2).max(8) as usize;
+    let q_int = q.round_to(int_bits, FloatRounding::NearestEven)?;
+    let reduced = x_bf.sub(&q_int.mul(&two_pi)?)?.to_f64()?;
+    Some(reduced.sin_cos())
+}
+
 fn bessel_j_series(nu: u32, x: f64) -> f64 {
     // J_nu(x) = sum_k (-1)^k (x/2)^(2k+nu) / (k! Gamma(k+nu+1))
     let half = x / 2.0;
@@ -737,8 +762,18 @@ fn bessel_j_asymptotic(nu: u32, x: f64) -> f64 {
             p += if (k / 2) % 2 == 1 { -term } else { term };
         }
     }
-    let theta = x - nu as f64 * std::f64::consts::FRAC_PI_2 - std::f64::consts::FRAC_PI_4;
-    (2.0 / (std::f64::consts::PI * x)).sqrt() * (p * theta.cos() - q * theta.sin())
+    // theta = x - nu*pi/2 - pi/4, reduced accurately: libm
+    // cos/sin of the unreduced theta loses the phase at
+    // huge x (proof20).
+    let phase = nu as f64 * std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4;
+    let (sin_x, cos_x) = sin_cos_reduced(x).unwrap_or_else(|| x.sin_cos());
+    let (sin_t, cos_t) = (
+        sin_x * phase.cos() - cos_x * phase.sin(),
+        cos_x * phase.cos() + sin_x * phase.sin(),
+    );
+    // sqrt(2/pi)/sqrt(x), not sqrt(2/(pi x)): pi*x overflowed
+    // at x ~ 1e308 and zeroed a ~1e-154 result (proof20).
+    (2.0 / std::f64::consts::PI).sqrt() / x.sqrt() * (p * cos_t - q * sin_t)
 }
 
 /// Bessel function of the first kind J0(x).
@@ -1152,14 +1187,34 @@ pub fn chi_square_quantile(p: f64, df: f64) -> Option<f64> {
         // representable p < 1 (log quantile ~ ln p / (df/2)).
         return Some(0.0);
     }
-    let cdf = |x: f64| regularized_gamma_p(df / 2.0, x / 2.0);
+    // Bisect on the tail that is small: on the CDF itself the
+    // upper tail saturates to exactly 1.0 (tail below f64
+    // spacing at 1), so p -> 1 quantiles stopped at the
+    // saturation point, percent-level low (proof20). The
+    // survival function Q keeps full relative accuracy there.
+    // 1 - p is exact for p in [1/2, 1] (Sterbenz).
+    let upper = p > 0.5;
+    let tail = |x: f64| -> Option<f64> {
+        if upper {
+            regularized_gamma_q(df / 2.0, x / 2.0)
+        } else {
+            regularized_gamma_p(df / 2.0, x / 2.0)
+        }
+    };
+    let target = if upper { 1.0 - p } else { p };
+    // tail is decreasing in x for the upper tail, increasing
+    // for the lower; `below` means x is under the quantile.
+    let below = |x: f64| -> Option<bool> {
+        let t = tail(x)?;
+        Some(if upper { t > target } else { t < target })
+    };
     let mut lo = 0.0;
     let mut hi = df.max(1.0);
-    while cdf(hi)? < p {
+    while below(hi)? {
         lo = hi;
         if hi > f64::MAX / 2.0 {
             hi = f64::MAX;
-            if cdf(hi)? < p {
+            if below(hi)? {
                 return None;
             }
             break;
@@ -1176,7 +1231,7 @@ pub fn chi_square_quantile(p: f64, df: f64) -> Option<f64> {
         if mid == lo || mid == hi {
             break;
         }
-        if cdf(mid)? < p {
+        if below(mid)? {
             lo = mid;
         } else {
             hi = mid;
@@ -1212,10 +1267,23 @@ pub fn student_t_pdf(t: f64, df: f64) -> Option<f64> {
             - (z + 0.5) * ln_ratio;
         return fin(ln.exp());
     }
+    // ln1p(t^2/df) without forming t^2: t*t overflowed for
+    // df < 32 at huge t, zeroing representable densities
+    // (proof20; the df >= 32 branch already did this).
+    let ln_ratio = if t == 0.0 {
+        0.0
+    } else {
+        let e = 2.0 * t.abs().ln() - df.ln();
+        if e > 0.0 {
+            e + (-e).exp().ln_1p()
+        } else {
+            e.exp().ln_1p()
+        }
+    };
     let ln = lgamma((df + 1.0) / 2.0).ok()?
         - lgamma(df / 2.0).ok()?
         - 0.5 * (df * std::f64::consts::PI).ln()
-        - (df + 1.0) / 2.0 * (1.0 + t * t / df).ln();
+        - (df + 1.0) / 2.0 * ln_ratio;
     fin(ln.exp())
 }
 
@@ -1347,7 +1415,11 @@ pub fn cauchy_pdf(x: f64, x0: f64, gamma: f64) -> Option<f64> {
         .div(crate::numeric::ScaledFloat::from_f64(gamma));
     crate::numeric::ScaledFloat::from_f64(1.0)
         .div(
-            crate::numeric::ScaledFloat::from_f64(std::f64::consts::PI * gamma)
+            // pi*gamma as a ScaledFloat product: the f64
+            // product overflowed for gamma >~ 5.7e307,
+            // zeroing a subnormal density (proof20).
+            crate::numeric::ScaledFloat::from_f64(gamma)
+                .mul_f64(std::f64::consts::PI)
                 .mul(crate::numeric::ScaledFloat::from_f64(1.0).add(z.mul(z))),
         )
         .to_f64()
@@ -1386,7 +1458,9 @@ pub fn laplace_pdf(x: f64, mu: f64, b: f64) -> Option<f64> {
     // factor could rescue a representable density at
     // tiny b.
     let z = location_scale_z(x, mu, b).abs();
-    fin((-z - (2.0 * b).ln()).exp())
+    // ln2 + ln b, not ln(2b): 2b overflowed for b >~ 8.9e307
+    // (proof20).
+    fin((-z - std::f64::consts::LN_2 - b.ln()).exp())
 }
 
 pub fn laplace_cdf(x: f64, mu: f64, b: f64) -> Option<f64> {
@@ -1455,8 +1529,22 @@ pub fn pareto_pdf(x: f64, xm: f64, alpha: f64) -> Option<f64> {
     }
     // alpha/x * (xm/x)^alpha: xm^alpha and x^(alpha+1)
     // both overflowed at large xm although the density
-    // alpha/x at x = xm is modest.
-    fin(alpha / x * (xm / x).powf(alpha))
+    // alpha/x at x = xm is modest. But xm/x itself
+    // underflows for xm << x (tiny alpha rescues a
+    // representable density), and for huge alpha the
+    // rounding of xm/x shifts alpha*ln(xm/x) by ~alpha*eps
+    // when x is near xm: log form there, with ln(xm/x)
+    // from ln1p((xm-x)/x) near xm (proof20).
+    let ratio = xm / x;
+    if ratio == 0.0 || alpha > 1e6 {
+        let ln_ratio = if xm > 0.5 * x {
+            ((xm - x) / x).ln_1p()
+        } else {
+            xm.ln() - x.ln()
+        };
+        return fin((alpha.ln() - x.ln() + alpha * ln_ratio).exp());
+    }
+    fin(alpha / x * ratio.powf(alpha))
 }
 
 pub fn pareto_cdf(x: f64, xm: f64, alpha: f64) -> Option<f64> {
@@ -1524,72 +1612,94 @@ pub fn rayleigh_quantile(p: f64, sigma: f64) -> Option<f64> {
     fin(sigma * (-2.0 * (-p).ln_1p()).sqrt())
 }
 
-/// Triangular distribution on [a, b] with mode c. All
-/// three helpers scale coordinates by max(|a|, |b|) first:
-/// b - a overflows for a wide finite support such as
-/// [-1e308, 1e308] although every answer is finite.
-fn triangular_scaled(a: f64, b: f64, c: f64) -> Option<(f64, f64, f64, f64)> {
-    if !(a.is_finite() && b.is_finite() && c.is_finite() && a < b && (a..=b).contains(&c)) {
-        return None;
-    }
-    let m = a.abs().max(b.abs());
-    Some((a / m, b / m, c / m, m))
+/// Triangular distribution on [a, b] with mode c. All three
+/// helpers work with coordinate differences as
+/// `ScaledFloat`s: scaling coordinates by max(|a|, |b|)
+/// collapsed a narrow support at a huge offset (width 6 at
+/// a = 1e16 rounded to 2 ulps of 1, CDF 0.04 for 1/9), while
+/// raw differences overflow only for a wide support across
+/// zero, which the scaled form absorbs (proof20).
+fn triangular_check(a: f64, b: f64, c: f64) -> Option<()> {
+    (a.is_finite() && b.is_finite() && c.is_finite() && a < b && (a..=b).contains(&c)).then_some(())
+}
+
+fn scaled_diff(u: f64, v: f64) -> crate::numeric::ScaledFloat {
+    crate::numeric::ScaledFloat::from_f64(u).sub(crate::numeric::ScaledFloat::from_f64(v))
 }
 
 pub fn triangular_pdf(x: f64, a: f64, b: f64, c: f64) -> Option<f64> {
-    let (a, b, c, m) = triangular_scaled(a, b, c)?;
+    triangular_check(a, b, c)?;
     if !x.is_finite() {
         return None;
     }
-    let x = x / m;
     if !(a..=b).contains(&x) {
         return Some(0.0);
     }
-    let scaled = if x <= c {
+    let width = scaled_diff(b, a);
+    let density = if x <= c {
         if c == a {
-            2.0 / (b - a)
+            crate::numeric::ScaledFloat::from_f64(2.0).div(width)
         } else {
-            2.0 * (x - a) / ((b - a) * (c - a))
+            crate::numeric::ScaledFloat::from_f64(2.0)
+                .mul(scaled_diff(x, a))
+                .div(width.mul(scaled_diff(c, a)))
         }
     } else if c == b {
-        2.0 / (b - a)
+        crate::numeric::ScaledFloat::from_f64(2.0).div(width)
     } else {
-        2.0 * (b - x) / ((b - a) * (b - c))
+        crate::numeric::ScaledFloat::from_f64(2.0)
+            .mul(scaled_diff(b, x))
+            .div(width.mul(scaled_diff(b, c)))
     };
-    fin(scaled / m)
+    density.to_f64()
 }
 
 pub fn triangular_cdf(x: f64, a: f64, b: f64, c: f64) -> Option<f64> {
-    let (a, b, c, m) = triangular_scaled(a, b, c)?;
+    triangular_check(a, b, c)?;
     if !x.is_finite() {
         return None;
     }
-    let x = x / m;
     if x <= a {
         return Some(0.0);
     }
     if x >= b {
         return Some(1.0);
     }
+    let width = scaled_diff(b, a);
     if x <= c {
-        fin((x - a).powi(2) / ((b - a) * (c - a)))
+        // c > a here (x > a and x <= c).
+        let num = scaled_diff(x, a);
+        fin(num.div(width).mul(num.div(scaled_diff(c, a))).to_f64()?)
     } else {
-        fin(1.0 - (b - x).powi(2) / ((b - a) * (b - c)))
+        let num = scaled_diff(b, x);
+        fin(1.0 - num.div(width).mul(num.div(scaled_diff(b, c))).to_f64()?)
     }
 }
 
 pub fn triangular_quantile(p: f64, a: f64, b: f64, c: f64) -> Option<f64> {
-    let (a, b, c, m) = triangular_scaled(a, b, c)?;
+    triangular_check(a, b, c)?;
     if !(0.0..=1.0).contains(&p) {
         return None;
     }
-    let fc = (c - a) / (b - a);
-    let scaled = if p <= fc {
-        a + (p * (b - a) * (c - a)).sqrt()
+    let width = scaled_diff(b, a);
+    let fc = scaled_diff(c, a).div(width).to_f64()?;
+    if p <= fc {
+        let offset = crate::numeric::ScaledFloat::from_f64(p)
+            .mul(width)
+            .mul(scaled_diff(c, a))
+            .sqrt();
+        crate::numeric::ScaledFloat::from_f64(a)
+            .add(offset)
+            .to_f64()
     } else {
-        b - ((1.0 - p) * (b - a) * (b - c)).sqrt()
-    };
-    fin(scaled * m)
+        let offset = crate::numeric::ScaledFloat::from_f64(1.0 - p)
+            .mul(width)
+            .mul(scaled_diff(b, c))
+            .sqrt();
+        crate::numeric::ScaledFloat::from_f64(b)
+            .sub(offset)
+            .to_f64()
+    }
 }
 
 /// Gumbel (maxima) pdf/cdf/quantile (location mu, scale beta).
