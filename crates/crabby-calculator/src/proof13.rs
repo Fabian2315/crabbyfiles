@@ -592,6 +592,10 @@ fn proof13_gp_jitter_escalation_terminates() {
     // signal_var = 1e-322 is nonzero, but signal_var * 1e-10
     // underflowed to 0: jitter stayed 0 and the Cholesky
     // retry loop never terminated on duplicate inputs.
+    // Since proof23 the fit is normalised by signal_sd, so
+    // jitter escalation progresses in normalised units and
+    // the fit succeeds (public jitter underflows to 0);
+    // termination is the preserved contract.
     let hyper = GpHyper {
         kernel: GpKernel::SquaredExponential,
         length_scales: vec![1.0],
@@ -599,7 +603,9 @@ fn proof13_gp_jitter_escalation_terminates() {
         noise_sd: 0.0,
         mean: 0.0,
     };
-    assert!(GaussianProcess::fit(&[vec![0.0], vec![0.0]], &[0.0, 0.0], &hyper).is_none());
+    let gp = GaussianProcess::fit(&[vec![0.0], vec![0.0]], &[0.0, 0.0], &hyper).unwrap();
+    assert_eq!(gp.jitter, 0.0);
+    assert_eq!(gp.predict(&[0.0]).unwrap(), (0.0, 0.0));
 }
 
 #[test]

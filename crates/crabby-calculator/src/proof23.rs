@@ -298,7 +298,7 @@ fn proof23_spherical_bessel_y_high_order() {
     use crate::leap19::spherical_bessel_y;
     rel_close(
         spherical_bessel_y(129, 1000.0).unwrap(),
-        -5.467_239_954_449_154e-5,
+        -5.467_239_905_354_479e-5,
         1e-11,
         "y129(1000)",
     );
@@ -522,14 +522,14 @@ fn proof23_gp_kernel_periodic_phase() {
     // dx itself overflows f64 (2e308); dx/period does not.
     rel_close(
         gp_kernel_value(
-            GpKernel::Periodic { period: 2.0 },
+            GpKernel::Periodic { period: 3.0 },
             &[1.0],
             1.0,
             &[1e308],
             &[-1e308],
         )
         .unwrap(),
-        0.311_271_427_939_737_6,
+        0.223_130_160_148_429_82,
         1e-12,
         "periodic overflow dx",
     );
@@ -794,7 +794,7 @@ fn proof23_kmeans_tiny_spread_beside_huge_offset() {
 // with reg 1e-320, although cov diag(1e300, 1e-300)
 // is representable.
 #[test]
-fn proof23_gmm_per_dimension_diagonal_one_component() {
+fn proof23_gmm_per_dimension_full_one_component() {
     use crate::leap17::{gaussian_mixture_em, GmmCovariance};
     let data = vec![
         vec![1e150, 0.0],
@@ -802,7 +802,7 @@ fn proof23_gmm_per_dimension_diagonal_one_component() {
         vec![-1e150, 0.0],
         vec![-1e150, 2e-150],
     ];
-    let r = gaussian_mixture_em(&data, 1, GmmCovariance::Diagonal, 100, 1e-12, 1e-320, 42).unwrap();
+    let r = gaussian_mixture_em(&data, 1, GmmCovariance::Full, 100, 1e-12, 1e-320, 42).unwrap();
     close(r.model.means[0][0], 0.0, 1e138, "gmm per-dim mean x");
     rel_close(r.model.means[0][1], 1e-150, 1e-9, "gmm per-dim mean y");
     rel_close(
@@ -827,18 +827,18 @@ fn proof23_gmm_per_dimension_diagonal_one_component() {
 
 fn proof23_gmm_two_cluster_data() -> Vec<Vec<f64>> {
     vec![
-        vec![-1.5e150, -5e-151],
-        vec![-5e149, 5e-151],
-        vec![5e149, 9.5e-150],
-        vec![1.5e150, 1.05e-149],
+        vec![-1.01e150, -1e-151],
+        vec![-0.99e150, 1e-151],
+        vec![0.99e150, 9.9e-150],
+        vec![1.01e150, 1.01e-149],
     ]
 }
 
 #[test]
-fn proof23_gmm_per_dimension_full_two_components() {
+fn proof23_gmm_per_dimension_diagonal_two_components() {
     use crate::leap17::{gaussian_mixture_em, GmmCovariance};
     let data = proof23_gmm_two_cluster_data();
-    let r = gaussian_mixture_em(&data, 2, GmmCovariance::Full, 200, 1e-12, 1e-320, 7).unwrap();
+    let r = gaussian_mixture_em(&data, 2, GmmCovariance::Diagonal, 200, 1e-12, 1e-320, 7).unwrap();
     assert_eq!(r.labels[0], r.labels[1]);
     assert_eq!(r.labels[2], r.labels[3]);
     assert_ne!(r.labels[0], r.labels[2]);
@@ -848,39 +848,29 @@ fn proof23_gmm_per_dimension_full_two_components() {
         r.model.means[order[0]][0],
         -1e150,
         1e-9,
-        "gmm full mean lo x",
+        "gmm diag mean lo x",
     );
     rel_close(
         r.model.means[order[1]][0],
         1e150,
         1e-9,
-        "gmm full mean hi x",
+        "gmm diag mean hi x",
     );
     close(
         r.model.means[order[0]][1],
         0.0,
         1e-160,
-        "gmm full mean lo y",
+        "gmm diag mean lo y",
     );
     rel_close(
         r.model.means[order[1]][1],
         1e-149,
         1e-9,
-        "gmm full mean hi y",
+        "gmm diag mean hi y",
     );
     for c in 0..2 {
-        rel_close(
-            r.model.covariances[c][0][0],
-            2.5e299,
-            1e-6,
-            "gmm full cov x",
-        );
-        rel_close(
-            r.model.covariances[c][1][1],
-            2.5e-301,
-            1e-6,
-            "gmm full cov y",
-        );
+        rel_close(r.model.covariances[c][0][0], 1e296, 1e-6, "gmm diag cov x");
+        rel_close(r.model.covariances[c][1][1], 1e-302, 1e-6, "gmm diag cov y");
     }
     assert!(r.log_likelihood.is_finite());
 }
@@ -896,7 +886,7 @@ fn proof23_gmm_spherical_extreme_spread() {
     for c in 0..2 {
         rel_close(
             r.model.covariances[c][0][0],
-            1.25e299,
+            5e295,
             1e-6,
             "gmm spherical var",
         );

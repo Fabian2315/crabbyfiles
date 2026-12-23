@@ -3645,6 +3645,8 @@ mod tests {
         assert!((ev("2airyai(0)") - 2.0 * 0.355_028_053_887_817).abs() < 1e-12);
         // Fresnel past the old |x| <= 20 cap (proof21).
         assert!((ev("fresnelc(100)") - 0.499_999_898_678_817_9).abs() < 1e-12);
+        // Elliptic K at negative m (proof23).
+        assert!((ev("ellipk(-0.5)") - 1.415_737_208_425_956_2).abs() < 1e-12);
         for bad in [
             "airyai(1e999)",
             "expinte1(0)",
@@ -3652,7 +3654,6 @@ mod tests {
             "ci(0)",
             "eta(0)",
             "ellipk(1)",
-            "ellipk(-0.5)",
             "hurwitzzeta(1,1)",
             "hurwitzzeta(2,0)",
             "legendrep(2.5,0.5)",

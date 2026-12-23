@@ -68,7 +68,7 @@ pub const MAX_EXACT_NODES: usize = 2_000_000;
 /// Largest item/job count for packing and scheduling routines.
 pub const MAX_SCHEDULE_ITEMS: usize = 4_096;
 /// Largest order for spherical Bessel functions.
-pub const MAX_BESSEL_ORDER: usize = 128;
+pub const MAX_BESSEL_ORDER: usize = 4096;
 
 fn finite(x: f64) -> bool {
     x.is_finite()
@@ -1430,15 +1430,32 @@ pub fn carlson_rf(x: f64, y: f64, z: f64) -> Option<f64> {
     if !finite(x) || !finite(y) || !finite(z) || x < 0.0 || y < 0.0 || z < 0.0 {
         return None;
     }
-    let zeros = [x, y, z].iter().filter(|v| **v == 0.0).count();
-    if zeros > 1 {
-        return None;
-    }
-    let (mut x, mut y, mut z) = (
+    carlson_rf_scaled(
         ScaledFloat::from_f64(x),
         ScaledFloat::from_f64(y),
         ScaledFloat::from_f64(z),
-    );
+    )?
+    .to_f64()
+}
+
+/// Scaled-argument RF: elliptic integrals at negative `m`
+/// need arguments like `1 - m = 1e308 + 1` and products
+/// that overflow/underflow f64 while the result is
+/// ordinary (proof23).
+fn carlson_rf_scaled(
+    x: crate::numeric::ScaledFloat,
+    y: crate::numeric::ScaledFloat,
+    z: crate::numeric::ScaledFloat,
+) -> Option<crate::numeric::ScaledFloat> {
+    use crate::numeric::ScaledFloat;
+    if x.is_negative() || y.is_negative() || z.is_negative() {
+        return None;
+    }
+    let zeros = [x, y, z].iter().filter(|v| v.is_zero()).count();
+    if zeros > 1 {
+        return None;
+    }
+    let (mut x, mut y, mut z) = (x, y, z);
     for _ in 0..200 {
         let (sx, sy, sz) = (x.sqrt(), y.sqrt(), z.sqrt());
         let lambda = sx.mul(sy).add(sy.mul(sz)).add(sz.mul(sx));
@@ -1454,7 +1471,7 @@ pub fn carlson_rf(x: f64, y: f64, z: f64) -> Option<f64> {
             .map(|v| mu.sub(*v).div(mu).to_f64().map_or(f64::INFINITY, f64::abs))
             .fold(0.0f64, f64::max);
         if dev < 1e-15 {
-            return ScaledFloat::from_f64(1.0).div(mu.sqrt()).to_f64();
+            return Some(ScaledFloat::from_f64(1.0).div(mu.sqrt()));
         }
     }
     None
@@ -1468,14 +1485,27 @@ pub fn carlson_rd(x: f64, y: f64, z: f64) -> Option<f64> {
     if !finite(x) || !finite(y) || !finite(z) || x < 0.0 || y < 0.0 || z <= 0.0 {
         return None;
     }
-    if x == 0.0 && y == 0.0 {
-        return None;
-    }
-    let (mut x, mut y, mut z) = (
+    carlson_rd_scaled(
         ScaledFloat::from_f64(x),
         ScaledFloat::from_f64(y),
         ScaledFloat::from_f64(z),
-    );
+    )?
+    .to_f64()
+}
+
+fn carlson_rd_scaled(
+    x: crate::numeric::ScaledFloat,
+    y: crate::numeric::ScaledFloat,
+    z: crate::numeric::ScaledFloat,
+) -> Option<crate::numeric::ScaledFloat> {
+    use crate::numeric::ScaledFloat;
+    if x.is_negative() || y.is_negative() || z.is_negative() || z.is_zero() {
+        return None;
+    }
+    if x.is_zero() && y.is_zero() {
+        return None;
+    }
+    let (mut x, mut y, mut z) = (x, y, z);
     let mut sum = ScaledFloat::zero();
     let mut factor = ScaledFloat::from_f64(1.0);
     for _ in 0..200 {
@@ -1495,97 +1525,250 @@ pub fn carlson_rd(x: f64, y: f64, z: f64) -> Option<f64> {
             .map(|v| mu.sub(*v).div(mu).to_f64().map_or(f64::INFINITY, f64::abs))
             .fold(0.0f64, f64::max);
         if dev < 1e-15 {
-            return sum.mul_f64(3.0).add(factor.div(mu.mul(mu.sqrt()))).to_f64();
+            return Some(sum.mul_f64(3.0).add(factor.div(mu.mul(mu.sqrt()))));
         }
     }
     None
 }
 
-/// Complete elliptic integral of the first kind K(m), parameter
-/// `m = k²` in `[0, 1)`, via Carlson RF: K(m) = RF(0, 1-m, 1).
+/// RF and RD together in BigFloat, for the `E(m -> 1)`
+/// cancellation `RF - (m/3) RD` (~19.75 against ~18.75
+/// leaving `1 + 1e-15`): f64 Carlson values each carry
+/// ~1e-15 absolute error there, so the difference read
+/// the wrong side of 1 (proof23). Arguments are the
+/// represented f64 values; only used for `0.9 < m <= 1`,
+/// where every argument is in `[0, 1]`.
+fn carlson_rf_rd_big(
+    x: f64,
+    y: f64,
+    z: f64,
+) -> Option<(crate::leap14::BigFloat, crate::leap14::BigFloat)> {
+    use crate::leap14::BigFloat;
+    let prec = 256usize;
+    let bf = |v: f64| BigFloat::from_f64(v, prec);
+    let (mut x, mut y, mut z) = (bf(x)?, bf(y)?, bf(z)?);
+    let mut sum = BigFloat::zero(prec)?;
+    let mut factor = BigFloat::one(prec)?;
+    let quarter = bf(0.25)?;
+    for _ in 0..200 {
+        let (sx, sy, sz) = (x.sqrt()?, y.sqrt()?, z.sqrt()?);
+        let lambda = sx.mul(&sy)?.add(&sy.mul(&sz)?)?.add(&sz.mul(&sx)?)?;
+        sum = sum.add(&factor.div(&sz.mul(&z.add(&lambda)?)?)?)?;
+        factor = factor.mul(&quarter)?;
+        x = x.add(&lambda)?.mul(&quarter)?;
+        y = y.add(&lambda)?.mul(&quarter)?;
+        z = z.add(&lambda)?.mul(&quarter)?;
+        let mu_rf = x.add(&y)?.add(&z)?.div(&bf(3.0)?)?;
+        let mu_rd = x.add(&y)?.add(&z.mul(&bf(3.0)?)?)?.div(&bf(5.0)?)?;
+        if mu_rf.is_zero() || mu_rd.is_zero() {
+            return None;
+        }
+        let dev = [&x, &y, &z]
+            .iter()
+            .map(|v| {
+                mu_rf
+                    .sub(v)
+                    .and_then(|d| d.div(&mu_rf))
+                    .and_then(|d| d.to_f64())
+                    .map_or(f64::INFINITY, f64::abs)
+            })
+            .fold(0.0f64, f64::max);
+        if dev < 1e-30 {
+            let rf = BigFloat::one(prec)?.div(&mu_rf.sqrt()?)?;
+            let rd = sum
+                .mul(&bf(3.0)?)?
+                .add(&factor.div(&mu_rd.mul(&mu_rd.sqrt()?)?)?)?;
+            return Some((rf, rd));
+        }
+    }
+    None
+}
+
+/// Complete elliptic integral of the first kind K(m),
+/// parameter `m = k² < 1` (negative `m` included, proof23:
+/// K(-1) = 1.311..., K(-1e308) = 3.56e-152), via Carlson
+/// RF: K(m) = RF(0, 1-m, 1) in scaled arithmetic.
 pub fn elliptic_k(m: f64) -> Option<f64> {
-    if !finite(m) || !(0.0..1.0).contains(&m) {
+    use crate::numeric::ScaledFloat;
+    if !finite(m) || m >= 1.0 {
         return None;
     }
-    carlson_rf(0.0, 1.0 - m, 1.0)
+    carlson_rf_scaled(
+        ScaledFloat::zero(),
+        ScaledFloat::from_f64(1.0).sub(ScaledFloat::from_f64(m)),
+        ScaledFloat::from_f64(1.0),
+    )?
+    .to_f64()
 }
 
 /// Complete elliptic integral of the second kind E(m),
-/// `m` in `[0, 1]`, via Carlson RF/RD.
+/// `m <= 1` (negative `m` included: E(-1e308) = 1e154),
+/// via Carlson RF/RD; BigFloat near `m = 1`, where the
+/// RF/RD difference cancels (proof23).
 pub fn elliptic_e(m: f64) -> Option<f64> {
-    if !finite(m) || !(0.0..=1.0).contains(&m) {
+    use crate::numeric::ScaledFloat;
+    if !finite(m) || m > 1.0 {
         return None;
     }
     if m == 1.0 {
         return Some(1.0);
     }
-    let rf = carlson_rf(0.0, 1.0 - m, 1.0)?;
-    let rd = carlson_rd(0.0, 1.0 - m, 1.0)?;
-    let result = rf - (m / 3.0) * rd;
-    if result.is_finite() {
-        Some(result)
-    } else {
-        None
+    if m > 0.9 {
+        use crate::leap14::BigFloat;
+        let prec = 256usize;
+        let (rf, rd) = carlson_rf_rd_big(0.0, 1.0 - m, 1.0)?;
+        return rf
+            .sub(
+                &BigFloat::from_f64(m, prec)?
+                    .div(&BigFloat::from_i64(3, prec)?)?
+                    .mul(&rd)?,
+            )?
+            .to_f64();
     }
+    let y = ScaledFloat::from_f64(1.0).sub(ScaledFloat::from_f64(m));
+    let rf = carlson_rf_scaled(ScaledFloat::zero(), y, ScaledFloat::from_f64(1.0))?;
+    let rd = carlson_rd_scaled(ScaledFloat::zero(), y, ScaledFloat::from_f64(1.0))?;
+    rf.sub(ScaledFloat::from_f64(m).div_f64(3.0).mul(rd))
+        .to_f64()
+}
+
+/// Reduce `phi` by whole periods of pi in BigFloat,
+/// returning `(periods, sin(reduced), cos(reduced)^2)`.
+/// The f64 reduction `phi - round(phi/pi) * pi` carries
+/// ~1e-8 of angle error at `phi ~ 3e8`, which the F
+/// integrand `1/sqrt(1-m)` amplifies into whole units as
+/// `m -> 1` (proof23). Near `|reduced| = pi/2` the cosine
+/// comes from `delta = pi/2 - |reduced|` formed in
+/// BigFloat, so `cos^2` keeps relative accuracy where
+/// `(1-m) + m cos^2` is dominated by it.
+fn elliptic_reduce(phi: f64) -> Option<(crate::leap14::BigFloat, usize, f64, f64)> {
+    use crate::leap14::{bigfloat_pi, BigFloat, FloatRounding};
+    let e = phi.abs().log2().ceil() as i32;
+    let prec = (e + 220).clamp(320, 2048) as usize;
+    let pi = bigfloat_pi(prec)?;
+    let phi_bf = BigFloat::from_f64(phi, prec)?;
+    let q = phi_bf.div(&pi)?;
+    let int_bits = q.exponent() + q.precision() as i32;
+    let periods = if int_bits < 8 {
+        BigFloat::from_f64(q.to_f64()?.round(), prec)?
+    } else {
+        q.round_to(int_bits as usize, FloatRounding::NearestEven)?
+    };
+    let reduced_bf = phi_bf.sub(&periods.mul(&pi)?)?;
+    let reduced = reduced_bf.to_f64()?;
+    let (s, c2) = if reduced.abs() > 0.7 {
+        // delta = pi/2 - |reduced| in [0, pi/4].
+        let delta = pi
+            .div(&BigFloat::from_i64(2, prec)?)?
+            .sub(&reduced_bf.abs())?
+            .to_f64()?;
+        let sign = if reduced < 0.0 { -1.0 } else { 1.0 };
+        (sign * delta.cos(), delta.sin().powi(2))
+    } else {
+        (reduced.sin(), reduced.cos().powi(2))
+    };
+    Some((periods, prec, s, c2))
+}
+
+/// Assemble `reduced_part + periods * 2 * complete` in
+/// BigFloat so the period term does not round before the
+/// (possibly cancelling) reduced part is added.
+fn elliptic_assemble(
+    periods: &crate::leap14::BigFloat,
+    prec: usize,
+    reduced_part: f64,
+    complete: f64,
+) -> Option<f64> {
+    use crate::leap14::BigFloat;
+    if periods.is_zero() {
+        return finite(reduced_part).then_some(reduced_part);
+    }
+    periods
+        .mul(&BigFloat::from_i64(2, prec)?)?
+        .mul(&BigFloat::from_f64(complete, prec)?)?
+        .add(&BigFloat::from_f64(reduced_part, prec)?)?
+        .to_f64()
 }
 
 /// Incomplete elliptic integral of the first kind F(φ | m),
-/// `m` in `[0, 1]`, any finite φ (reduced by periodicity).
+/// `m < 1` (negative `m` included) or `m = 1` on
+/// `|φ| <= pi/2`, any finite φ (reduced by periodicity
+/// in BigFloat, proof23).
 pub fn elliptic_f(phi: f64, m: f64) -> Option<f64> {
-    if !finite(phi) || !finite(m) || !(0.0..=1.0).contains(&m) {
+    use crate::numeric::ScaledFloat;
+    if !finite(phi) || !finite(m) || m > 1.0 {
         return None;
     }
-    // Reduce phi modulo pi using F(phi + pi) = F(phi) + 2K(m)
-    // (for m = 1, K diverges; restrict to |phi| < pi/2 there).
+    if m == 0.0 {
+        return Some(phi);
+    }
     if m == 1.0 {
         // F(phi | 1) = atanh(sin phi), divergent only at true
         // |phi| = pi/2. Represented pi/2 lies below true pi/2,
         // so F(pi/2, 1) = 38.025... is finite (proof22); one
         // ulp above represented pi/2 the integral diverges.
-        // Form it as (log1p|sin phi| - ln|cos phi|) with sign:
-        // atanh(sin phi) cancels as sin phi -> 1.
         if phi.abs() > std::f64::consts::FRAC_PI_2 {
             return None;
         }
         let s = phi.sin();
         let result = s.signum() * (s.abs().ln_1p() - phi.cos().abs().ln());
-        return if result.is_finite() {
-            Some(result)
-        } else {
-            None
-        };
+        return finite(result).then_some(result);
     }
-    let periods = (phi / std::f64::consts::PI).round();
-    let reduced = phi - periods * std::f64::consts::PI;
-    let s = reduced.sin();
-    let c2 = reduced.cos().powi(2);
-    let rf = carlson_rf(c2, 1.0 - m * s * s, 1.0)?;
-    let result = s * rf + periods * 2.0 * elliptic_k(m)?;
-    if result.is_finite() {
-        Some(result)
-    } else {
-        None
-    }
+    let (periods, prec, s, c2) = elliptic_reduce(phi)?;
+    // 1 - m sin^2 = (1 - m) + m cos^2: no cancellation for
+    // m in [0, 1), no overflow for negative m.
+    let y = ScaledFloat::from_f64(1.0)
+        .sub(ScaledFloat::from_f64(m))
+        .add(ScaledFloat::from_f64(m).mul_f64(c2));
+    let rf = carlson_rf_scaled(ScaledFloat::from_f64(c2), y, ScaledFloat::from_f64(1.0))?;
+    let reduced_part = ScaledFloat::from_f64(s).mul(rf).to_f64()?;
+    elliptic_assemble(&periods, prec, reduced_part, elliptic_k(m)?)
 }
 
-/// Incomplete elliptic integral of the second kind E(φ | m),
-/// `m` in `[0, 1]`, any finite φ (reduced by periodicity).
+/// Incomplete elliptic integral of the second kind
+/// E(φ | m), `m <= 1` (negative `m` included), any finite
+/// φ (reduced by periodicity in BigFloat, proof23).
 pub fn elliptic_e_incomplete(phi: f64, m: f64) -> Option<f64> {
-    if !finite(phi) || !finite(m) || !(0.0..=1.0).contains(&m) {
+    use crate::numeric::ScaledFloat;
+    if !finite(phi) || !finite(m) || m > 1.0 {
         return None;
     }
-    let periods = (phi / std::f64::consts::PI).round();
-    let reduced = phi - periods * std::f64::consts::PI;
-    let s = reduced.sin();
-    let c2 = reduced.cos().powi(2);
-    let rf = carlson_rf(c2, 1.0 - m * s * s, 1.0)?;
-    let rd = carlson_rd(c2, 1.0 - m * s * s, 1.0)?;
-    let result = s * rf - (m * s * s * s / 3.0) * rd + periods * 2.0 * elliptic_e(m)?;
-    if result.is_finite() {
-        Some(result)
-    } else {
-        None
+    if m == 0.0 {
+        return Some(phi);
     }
+    let (periods, prec, s, c2) = elliptic_reduce(phi)?;
+    let reduced_part = if m == 1.0 {
+        // Integral of |cos| over the reduced interval.
+        s
+    } else if m > 0.9 {
+        // Same RF/RD cancellation as elliptic_e.
+        use crate::leap14::BigFloat;
+        let bprec = 256usize;
+        let y = (1.0 - m) + m * c2;
+        let (rf, rd) = carlson_rf_rd_big(c2, y, 1.0)?;
+        let s_bf = BigFloat::from_f64(s, bprec)?;
+        s_bf.mul(&rf)?
+            .sub(
+                &BigFloat::from_f64(m, bprec)?
+                    .mul(&s_bf)?
+                    .mul(&s_bf)?
+                    .mul(&s_bf)?
+                    .div(&BigFloat::from_i64(3, bprec)?)?
+                    .mul(&rd)?,
+            )?
+            .to_f64()?
+    } else {
+        let y = ScaledFloat::from_f64(1.0)
+            .sub(ScaledFloat::from_f64(m))
+            .add(ScaledFloat::from_f64(m).mul_f64(c2));
+        let rf = carlson_rf_scaled(ScaledFloat::from_f64(c2), y, ScaledFloat::from_f64(1.0))?;
+        let rd = carlson_rd_scaled(ScaledFloat::from_f64(c2), y, ScaledFloat::from_f64(1.0))?;
+        ScaledFloat::from_f64(s)
+            .mul(rf)
+            .sub(ScaledFloat::from_f64(m).mul_f64(s * s * s / 3.0).mul(rd))
+            .to_f64()?
+    };
+    elliptic_assemble(&periods, prec, reduced_part, elliptic_e(m)?)
 }
 
 /// Hurwitz zeta ζ(s, a) for `s > 1`, `a > 0`, by Euler–Maclaurin
@@ -1683,7 +1866,9 @@ pub fn dirichlet_eta(s: f64) -> Option<f64> {
 }
 
 /// Spherical Bessel function of the first kind j_n(x),
-/// `n <= 128` (any finite x; proof21 lifted the |x| <= 1e4
+/// `n <= 4096` (any finite x; proof21 lifted the |x| <= 1e4,
+/// proof23 the order cap 128 -> 4096: j_4096(4096) is an
+/// ordinary O(1/x) value and every regime below is O(n))
 /// cap — past it n << x and upward recurrence from the
 /// closed forms is stable, down to subnormal results at
 /// x ~ 1e308), by downward (Miller) recurrence normalised
@@ -1756,7 +1941,7 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
     // Start above both n and x: capping the x term at 200
     // left the recurrence unconverged for large x
     // (j_5(500) had the wrong sign). This branch has
-    // n > x, so x < 128 here and this is ~160 cheap steps.
+    // n > x, so x < 4096 here and this is ~8k cheap steps.
     let start = n + 30 + x as usize;
     let mut j_next = 0.0; // j_{k+1}
     let mut j_cur = 1.0; // j_k (unnormalised)
@@ -3735,7 +3920,8 @@ mod tests {
         close(elliptic_e(0.5).unwrap(), 1.350_643_881_047_676, 1e-12);
         close(elliptic_e(1.0).unwrap(), 1.0, 0.0);
         assert!(elliptic_k(1.0).is_none());
-        assert!(elliptic_k(-0.1).is_none());
+        // Negative m is in domain since proof23.
+        close(elliptic_k(-0.1).unwrap(), 1.533_592_819_713_456_9, 1e-12);
         // Incomplete at pi/2 equals complete; at 0 is 0.
         let half_pi = std::f64::consts::FRAC_PI_2;
         close(
