@@ -596,6 +596,12 @@ Real today:
   `onVisitRemoved` deliveries gated per listener
   extension). Namespaces without a backing model (
   bookmarks, downloads, notifications, scripting, tabs
+  extension), and `downloads.*` into the downloads backing
+  model below (with `onCreated`/`onChanged`/
+  `onDeterminingFilename`/`onErased` deliveries and shell
+  plans for transfers, prompts and file actions).
+  Namespaces without a backing model (history,
+  bookmarks, notifications, scripting, tabs
   inventory, ...) are catalogued and refuse by name after
   extension). Namespaces without a backing model (history,
   bookmarks, downloads, notifications, scripting, ...)
@@ -665,6 +671,22 @@ Real today:
   written. Decision/model layer: shell adoption of real
   windows, pixel capture, language detection, and
   executing extension code remain owed (see GAPS.md).
+- **Extension downloads backing model**
+  (`src/extension_downloads.rs`): `chrome.downloads` as a
+  profile download-history registry -- `download` with
+  URL/filename/method/header/body validation and
+  uniquify/overwrite/prompt conflict handling,
+  `onDeterminingFilename` suggestion arbitration,
+  pause/resume/cancel with Chrome danger types and
+  interrupt reasons, shell progress/completion hooks
+  returning `DownloadDelta` records, two-step
+  `acceptDanger`, full `DownloadQuery` search, erase/
+  removeFile, open/show/showDefaultFolder/getFileIcon/
+  setShelfEnabled shell plans, and bounded persistence
+  re-validated on load (incognito never persisted, live
+  transfers restore interrupted). Decision/model layer:
+  the shell still owes the real transfer wiring, prompts,
+  shelf UI and file actions (see GAPS.md).
 - **Extension action/popup/options/side-panel UI model**
   (`src/extension_action.rs`): per-extension toolbar state
   over the manifest -- global vs per-tab overrides for

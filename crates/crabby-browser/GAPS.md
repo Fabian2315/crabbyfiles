@@ -501,6 +501,33 @@ what is real today; this file is the owed list.
   management, identity, scripting, tabs/windows inventory,
   with incognito never persisted. Namespaces still without
   a backing model (history, bookmarks, downloads,
+  with incognito never persisted. The `chrome.downloads`
+  backing model landed above the dispatch core (2026-12-23,
+  `src/extension_downloads.rs`): a profile download-history
+  registry shared by `downloads`-permission extensions
+  (browser-initiated downloads included, initiator recorded
+  as `byExtensionId`/`byExtensionName`, incognito items
+  session-only), `download` URL/filename/method/header/body
+  validation (http/https/data/blob only, credentials and
+  traversal refused, segments sanitized), uniquify/
+  overwrite/prompt conflict handling with save-as prompts
+  parked for the shell, `onDeterminingFilename` suggestion
+  arbitration (first valid suggestion wins, server name as
+  fallback), pause/resume/cancel lifecycle with all Chrome
+  danger types and interrupt reasons, shell progress/
+  redirect/response/completion/interruption hooks returning
+  `DownloadDelta`-shaped `onChanged` records, two-step
+  `acceptDanger`, full `DownloadQuery` search (regexes,
+  time windows, byte bounds, multi-key `orderBy`, limit),
+  erase (history only, live items skipped), removeFile,
+  open/show/showDefaultFolder/getFileIcon/setShelfEnabled
+  as shell plans (`downloads.open`/`downloads.ui` gated),
+  `onCreated`/`onChanged`/`onDeterminingFilename`/
+  `onErased` deliveries gated per listener extension, and
+  bounded persistence re-validated on load (incognito
+  never persisted; live transfers restore interrupted/
+  `USER_SHUTDOWN`). Namespaces still without
+  a backing model (history, bookmarks,
   notifications, contextMenus, webNavigation, webRequest,
   management, identity, scripting,
   and the rest of the catalog) refuse by name after gating.
@@ -585,7 +612,10 @@ what is real today; this file is the owed list.
   host exposes the store and a record hook; neither is
   called by the shell yet),
   `i18n.getMessage` locale-catalog loading,
-  `runtime.getContexts`, native messaging, and
+  `runtime.getContexts`, native messaging, shell adoption
+  of the downloads plans (real transfer wiring into
+  `PartDownload`, save-as/accept-danger prompts, shelf UI,
+  file open/show/icon), and
   real-Windows proof.
   The install/consent/management flow model landed beside
   the registry (2026-12-22, `src/extension_install.rs`):

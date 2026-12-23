@@ -144,6 +144,18 @@
 //! access, and exposes it for the shell to seed/adopt, while
 //! live adoption, pixel capture, and language detection
 //! remain owed.
+//! [`extension_downloads`] is the `chrome.downloads`
+//! backing model (download-history registry shared by
+//! `downloads`-permission extensions, URL/filename/header
+//! validation, uniquify/overwrite/prompt conflict handling,
+//! filename-determination arbitration, pause/resume/cancel
+//! lifecycle with Chrome danger types and interrupt
+//! reasons, full `DownloadQuery` search, erase/removeFile,
+//! accept-danger prompting, per-extension shelf visibility,
+//! bounded persistence with incognito never persisted and
+//! live transfers restoring interrupted); it fetches,
+//! writes and opens nothing -- the API host turns calls
+//! into shell plans and the shell reports progress back.
 //! [`extension_registry`] is
 //! the installed-extension registry above those layers
 //! (consent-gated install/update/uninstall, permission/host
@@ -267,6 +279,7 @@ pub mod extension_notifications;
 pub mod extension_api;
 pub mod extension_cookies;
 pub mod extension_history;
+pub mod extension_downloads;
 pub mod extension_action;
 pub mod extension_install;
 pub mod extension_package;
@@ -439,6 +452,17 @@ pub use extension_history::{
     HistoryRemoved, HistorySearchQuery, RecordOutcome as HistoryRecordOutcome, TransitionType,
     VisitItem, MAX_HISTORY_ITEMS, MAX_HISTORY_SEARCH_CHARS, MAX_HISTORY_SEARCH_RESULTS,
     MAX_HISTORY_STATE_BYTES, MAX_HISTORY_VISITS,
+pub use extension_downloads::{
+    iso8601_ms as download_iso8601_ms,
+    parse_iso8601_ms as parse_download_iso8601_ms, validate_download_filename,
+    validate_download_url as validate_extension_download_url,
+    DangerType as DownloadDangerType,
+    DeltaValue as DownloadDeltaValue, DownloadChange, DownloadDelta, DownloadItem,
+    DownloadOptions, DownloadQuery, DownloadState as ExtensionDownloadState,
+    ExtensionDownloads,
+    FilenameConflictAction, InterruptReason as DownloadInterruptReason,
+    MAX_DOWNLOAD_BODY_BYTES, MAX_DOWNLOAD_FILENAME_CHARS, MAX_DOWNLOAD_HEADERS,
+    MAX_DOWNLOAD_ITEMS, MAX_DOWNLOAD_STATE_BYTES, MAX_DOWNLOAD_URL_CHARS,
 };
 pub use extension_action::{
     ActionChange, ActionClickEvent, ActionField, ActionKind, ActionStateView, ActionUiUsage,

@@ -159,6 +159,34 @@ version (currently 0.2.0, pre-release; packaging prep on
   protocol layer only (sync/GUI still search the selected
   folder; no cross-folder search surface yet) and no
   real-server proof yet; mock-server + unit tests offline.
+### Browser: chrome.downloads extension API (2026-12-23)
+
+- **Full `chrome.downloads` family** (AI-assisted,
+  Roshan-directed; chief lane 2), previously three catalog
+  stubs refusing by name. New
+  `crates/crabby-browser/src/extension_downloads.rs`:
+  profile download-history registry shared by
+  `downloads`-permission extensions (initiator recorded,
+  incognito session-only), `download` URL/filename/method/
+  header/body validation, uniquify/overwrite/prompt
+  conflicts with save-as prompts parked for the shell,
+  `onDeterminingFilename` suggestion arbitration,
+  pause/resume/cancel lifecycle with all Chrome danger
+  types and interrupt reasons, shell progress/redirect/
+  response/completion/interruption hooks returning
+  `DownloadDelta`-shaped `onChanged` records, two-step
+  `acceptDanger`, full `DownloadQuery` search, erase/
+  removeFile, and open/show/showDefaultFolder/
+  getFileIcon/setShelfEnabled as shell plans
+  (`downloads.open`/`downloads.ui` gated), with
+  `onCreated`/`onChanged`/`onDeterminingFilename`/
+  `onErased` deliveries gated per listener extension and
+  bounded persistence re-validated on load (host state
+  v3; incognito never persisted, live transfers restore
+  interrupted/`USER_SHUTDOWN`). Honest limits: dispatch/
+  model layer only -- shell transfer wiring, prompts,
+  shelf UI and file actions remain owed, no extension
+  code executes, real-Windows proof still owed.
 
 ### Clock: NOAA solar-time verification (2026-12-23)
 
