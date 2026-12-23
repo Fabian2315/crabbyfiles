@@ -805,14 +805,85 @@ fn new_notebook_rect(sidebar: Rect, section_y: f32) -> Rect {
         24.0 * text_scale(),
     )
 }
+/// Editor header geometry. Below 640px of editor width the
+/// title, actions, tags and inspector tabs cannot share rows
+/// (at a 1024px window the editor is ~461px: the 408px action
+/// row overlapped the title and the six inspector tabs
+/// overlapped the tag chips), so compact tiers stack them:
+/// full-width title, actions on their own row, tags, then
+/// inspector tabs (wrapping to two rows under 500px). Offsets
+/// are relative to `editor.y()`; draw, hit registration and
+/// the inspector panel all read this one source so pointer,
+/// keyboard and AT rects cannot drift from the paint.
+#[derive(Clone, Copy)]
+struct EditorHeader {
+    compact: bool,
+    title_w: f32,
+    meta_y: f32,
+    chip_y: f32,
+    tab_y: f32,
+    divider_y: f32,
+    body_y: f32,
+    panel_y: f32,
+}
+fn editor_header(editor: Rect) -> EditorHeader {
+    let w = editor.width();
+    if w >= 640.0 {
+        EditorHeader {
+            compact: false,
+            title_w: (w - 470.0).max(120.0),
+            meta_y: 66.0,
+            chip_y: 76.0,
+            tab_y: 76.0,
+            divider_y: 110.0,
+            body_y: 124.0,
+            panel_y: 108.0,
+        }
+    } else if w >= 500.0 {
+        EditorHeader {
+            compact: true,
+            title_w: (w - 56.0).max(120.0),
+            meta_y: 104.0,
+            chip_y: 112.0,
+            tab_y: 140.0,
+            divider_y: 170.0,
+            body_y: 184.0,
+            panel_y: 178.0,
+        }
+    } else {
+        EditorHeader {
+            compact: true,
+            title_w: (w - 56.0).max(120.0),
+            meta_y: 104.0,
+            chip_y: 112.0,
+            tab_y: 140.0,
+            divider_y: 198.0,
+            body_y: 212.0,
+            panel_y: 206.0,
+        }
+    }
+}
 fn editor_action_rect(i: usize, editor: Rect) -> Rect {
-    // Right-aligned Pin / Archive / Trash / Export buttons.
-    Rect::new(
-        editor.right() - 18.0 - (4 - i) as f32 * 102.0,
-        editor.y() + 16.0,
-        94.0,
-        control_h() * 0.94,
-    )
+    if editor_header(editor).compact {
+        // Own row under the title, spread across the content
+        // width so labels keep room down to the 720px minimum
+        // window (icon-only paint under 360px editor width).
+        let w = ((editor.width() - 56.0 - 24.0) / 4.0).max(36.0);
+        Rect::new(
+            editor.x() + 28.0 + i as f32 * (w + 8.0),
+            editor.y() + 56.0,
+            w,
+            control_h() * 0.94,
+        )
+    } else {
+        // Right-aligned Pin / Archive / Trash / Export buttons.
+        Rect::new(
+            editor.right() - 18.0 - (4 - i) as f32 * 102.0,
+            editor.y() + 16.0,
+            94.0,
+            control_h() * 0.94,
+        )
+    }
 }
 
 /// Expand a leading `~/` (picker presets and typed paths use
@@ -3372,7 +3443,7 @@ fn register_hits(app: &mut App, w: f32, h: f32) {
         let title_rect = Rect::new(
             l.editor.x() + 20.0,
             l.editor.y() + 10.0,
-            (l.editor.width() - 454.0).max(120.0),
+            editor_header(l.editor).title_w + 16.0,
             44.0,
         );
         app.hits.push_semantic(
@@ -3448,11 +3519,12 @@ fn register_hits(app: &mut App, w: f32, h: f32) {
         }
         // Body editor (below the meta/tag row). Checklist
         // boxes register after it so they win pointer hits.
+        let header = editor_header(l.editor);
         let body_rect = Rect::new(
             l.editor.x() + 20.0,
-            l.editor.y() + 112.0,
+            l.editor.y() + header.body_y - 12.0,
             (l.editor.width() - 40.0).max(80.0),
-            (l.editor.height() - 112.0).max(40.0),
+            (l.editor.height() - header.body_y + 12.0).max(40.0),
         );
         app.hits.push_semantic(
             body_rect,
@@ -3545,14 +3617,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         "Autosaves locally  ·  Ctrl+N new  ·  Ctrl+D duplicate  ·  Ctrl+F search"
     };
     let rw = text.width(right, 12.0);
-    text.draw(
-        &mut p,
-        right,
-        w - rw - 14.0,
-        h - 10.0,
-        12.0,
-        pal.on_chrome_muted,
-    );
+    if w - rw - 14.0 > 14.0 + text.width(&status, 12.0) + 16.0 {
+        text.draw(
+            &mut p,
+            right,
+            w - rw - 14.0,
+            h - 10.0,
+            12.0,
+            pal.on_chrome_muted,
+        );
+    }
     // One registry for pointer, keyboard and AT: register
     // this frame's controls, sync focus, paint the ring on
     // top, and publish the audited snapshot for the bridge.
@@ -3787,7 +3861,11 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
         );
         y += 30.0;
     }
+    let bottom_limit = l.sidebar.bottom() - (nav_row_h() * 2.0 + 28.0);
     for nb in &notebooks {
+        if y + nav_row_h() > bottom_limit {
+            break;
+        }
         let count = app.store.notebook_note_count(nb.id);
         nav_row(
             app,
@@ -3806,10 +3884,19 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
     }
 
     y += 12.0;
-    section_label(text, p, pal, x, y + 10.0, app.tr(ChromeKey::Tags));
+    // Short windows: skip the Tags section entirely rather
+    // than painting it under Archived/Trash pinned below.
+    let show_tags = y + 22.0 + nav_row_h() <= bottom_limit;
+    if show_tags {
+        section_label(text, p, pal, x, y + 10.0, app.tr(ChromeKey::Tags));
+    }
     y += 22.0;
-    let tags = app.store.tag_counts();
-    if tags.is_empty() {
+    let tags = if show_tags {
+        app.store.tag_counts()
+    } else {
+        Vec::new()
+    };
+    if show_tags && tags.is_empty() {
         text.draw(
             p,
             app.tr(ChromeKey::NoTags),
@@ -3821,7 +3908,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
         y += 30.0;
     }
     for (tag, count) in tags.iter().take(6) {
-        if y + nav_row_h() + 4.0 > l.sidebar.bottom() - 96.0 {
+        if y + nav_row_h() > bottom_limit {
             break;
         }
         nav_row(
@@ -3904,7 +3991,11 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
         }
     };
     let ids = app.visible_ids();
-    let heading = text.fit(&heading, 19.0, l.list.width() - 150.0);
+    let heading = text.fit(
+        &heading,
+        19.0,
+        (new_note_rect(l.list).x() - l.list.x() - 24.0).max(40.0),
+    );
     text.draw_styled(
         p,
         &heading,
@@ -3942,6 +4033,7 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
             .to_string()
         }
     );
+    let count_label = text.fit(&count_label, 12.0, (l.list.width() - 32.0).max(40.0));
     text.draw(
         p,
         &count_label,
@@ -4000,9 +4092,14 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
         pal.faint,
     );
     if app.query.is_empty() {
+        let placeholder = text.fit(
+            &format!("{}, #tags, is:pinned…", app.tr(ChromeKey::SearchNotes)),
+            13.0,
+            (sr.width() - 52.0).max(40.0),
+        );
         text.draw(
             p,
-            &format!("{}, #tags, is:pinned…", app.tr(ChromeKey::SearchNotes)),
+            &placeholder,
             sr.x() + 38.0,
             sr.center().y + 4.5,
             13.0,
@@ -4230,7 +4327,8 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
     let content_w = (l.editor.width() - 56.0).max(160.0);
 
     // Title (editable field).
-    let title_w = (l.editor.width() - 470.0).max(120.0);
+    let header = editor_header(l.editor);
+    let title_w = header.title_w;
     if app.focus == Focus::Title {
         p.border(
             Rect::new(x - 8.0, l.editor.y() + 10.0, title_w + 16.0, 44.0),
@@ -4295,16 +4393,22 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         );
         p.border(r, 8.0, 1.0, pal.border);
         let color = if danger { hex(0xdc2626) } else { pal.muted };
-        icon(p, *ic, Point::new(r.x() + 17.0, r.center().y), 7.0, color);
-        let label = text.fit(label, 12.5, r.width() - 36.0);
-        text.draw(
-            p,
-            &label,
-            r.x() + 30.0,
-            r.center().y + 4.5,
-            12.5,
-            if danger { color } else { pal.ink },
-        );
+        if r.width() < 64.0 {
+            // Icon-only at the narrowest widths; the semantic
+            // hit label still names the action for AT/keyboard.
+            icon(p, *ic, r.center(), 7.0, color);
+        } else {
+            icon(p, *ic, Point::new(r.x() + 17.0, r.center().y), 7.0, color);
+            let label = text.fit(label, 12.5, r.width() - 36.0);
+            text.draw(
+                p,
+                &label,
+                r.x() + 30.0,
+                r.center().y + 4.5,
+                12.5,
+                if danger { color } else { pal.ink },
+            );
+        }
     }
 
     // Meta line + tag chips.
@@ -4325,19 +4429,37 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         meta.push_str("  ·  Archived");
     }
     let meta = text.fit(&meta, 12.5, content_w);
-    text.draw(p, &meta, x, l.editor.y() + 66.0, 12.5, pal.muted);
+    text.draw(p, &meta, x, l.editor.y() + header.meta_y, 12.5, pal.muted);
     let mut chip_x = x;
-    let chip_y = l.editor.y() + 76.0;
+    let chip_y = l.editor.y() + header.chip_y;
+    // Wide mode shares this row with the inspector tabs:
+    // tags stop before them. Compact tabs sit below, so the
+    // tag row keeps the full content width.
+    let chip_limit = if header.compact {
+        x + content_w
+    } else {
+        (l.editor.right() - 28.0 - panel_tabs_width(app, text) - 16.0).max(x)
+    };
+    let mut hidden_tags = 0usize;
     for tag in &note.tags {
         let label = format!("#{tag}");
-        if chip_x + text.width(&label, 11.5) + 18.0 > x + content_w {
-            break;
+        // Reserve room for the "+ Tag" chip (and an overflow
+        // count) so narrow widths never silently drop either.
+        if chip_x + text.width(&label, 11.5) + 18.0 + 76.0 > chip_limit {
+            hidden_tags += 1;
+            continue;
         }
         chip_x += chip(text, p, &label, chip_x, chip_y, pal) + 8.0;
     }
+    if hidden_tags > 0 {
+        let label = format!("+{hidden_tags}");
+        if chip_x + text.width(&label, 11.5) + 18.0 <= chip_limit {
+            chip_x += chip(text, p, &label, chip_x, chip_y, pal) + 8.0;
+        }
+    }
     if app.demo {
         let label = app.tr(ChromeKey::DemoNote);
-        if chip_x + text.width(label, 11.5) + 18.0 <= x + content_w {
+        if chip_x + text.width(label, 11.5) + 18.0 <= chip_limit {
             chip_x += chip(text, p, label, chip_x, chip_y, pal) + 8.0;
         }
     }
@@ -4349,7 +4471,7 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
             app.tr(ChromeKey::AddTag).to_string()
         };
         let w = text.width(&label, 11.5) + 18.0;
-        if chip_x + w <= x + content_w {
+        if chip_x + w <= chip_limit {
             let r = Rect::new(chip_x, chip_y, w, 22.0);
             app.add_tag_rect = Some(r);
             p.rounded_rect(
@@ -4372,12 +4494,12 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         }
     }
     p.fill_rect(
-        Rect::new(x, l.editor.y() + 110.0, content_w, 1.0),
+        Rect::new(x, l.editor.y() + header.divider_y, content_w, 1.0),
         pal.border,
     );
 
     // Body blocks, clipped and scrolled.
-    let body_top = l.editor.y() + 124.0;
+    let body_top = l.editor.y() + header.body_y;
     let attach_h = if note.attachments.is_empty() {
         0.0
     } else {
@@ -4502,13 +4624,8 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
 
 // ---------- inspector panels (History / Links / Library) ----------
 
-/// History / Links / Library chips at the right of the tag row.
-fn draw_panel_tabs(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal) {
-    app.panel_rects.retain(|(_, id)| !id.starts_with("panel:"));
-    if app.selected.is_none() {
-        return;
-    }
-    let labels = [
+fn panel_tab_labels(app: &App) -> [(&str, Panel, &'static str); 6] {
+    [
         (app.tr(ChromeKey::History), Panel::History, "panel:history"),
         (app.tr(ChromeKey::Links), Panel::Links, "panel:links"),
         (app.tr(ChromeKey::Library), Panel::Library, "panel:library"),
@@ -4519,12 +4636,56 @@ fn draw_panel_tabs(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal:
         ),
         (app.tr(ChromeKey::Remind), Panel::Remind, "panel:remind"),
         ("Health", Panel::Health, "panel:health"),
-    ];
-    let mut x = l.editor.right() - 28.0;
-    for (label, panel, id) in labels.iter().rev() {
+    ]
+}
+/// Painted width of all six inspector tabs incl. gaps, so the
+/// tag row can reserve it in wide mode instead of sliding
+/// under the tabs.
+fn panel_tabs_width(app: &App, text: &Text) -> f32 {
+    panel_tab_labels(app)
+        .iter()
+        .map(|(label, _, _)| text.width(label, 11.5) + 20.0)
+        .sum::<f32>()
+        + 8.0 * 5.0
+}
+
+/// History / Links / Library chips at the right of the tag row
+/// (own wrapping row(s) under the tags when compact).
+fn draw_panel_tabs(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal) {
+    app.panel_rects.retain(|(_, id)| !id.starts_with("panel:"));
+    if app.selected.is_none() {
+        return;
+    }
+    let labels: Vec<(String, Panel, &str)> = panel_tab_labels(app)
+        .into_iter()
+        .map(|(label, panel, id)| (label.to_string(), panel, id))
+        .collect();
+    let header = editor_header(l.editor);
+    // Compact: tabs get their own row(s) under the tags,
+    // left-aligned and wrapping; wide: right-aligned on the
+    // tag row as before.
+    let mut x = if header.compact {
+        l.editor.x() + 28.0
+    } else {
+        l.editor.right() - 28.0
+    };
+    let mut tab_y = l.editor.y() + header.tab_y;
+    let ordered: Vec<_> = if header.compact {
+        labels.iter().collect()
+    } else {
+        labels.iter().rev().collect()
+    };
+    for (label, panel, id) in ordered {
         let w = text.width(label, 11.5) + 20.0;
-        x -= w;
-        let r = Rect::new(x, l.editor.y() + 76.0, w, 22.0);
+        if header.compact {
+            if x + w > l.editor.right() - 28.0 && x > l.editor.x() + 28.0 {
+                x = l.editor.x() + 28.0;
+                tab_y += 28.0;
+            }
+        } else {
+            x -= w;
+        }
+        let r = Rect::new(x, tab_y, w, 22.0);
         let active = app.panel == Some(*panel);
         p.rounded_rect(
             r,
@@ -4547,7 +4708,11 @@ fn draw_panel_tabs(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal:
             active,
         );
         app.panel_rects.push((r, id.to_string()));
-        x -= 8.0;
+        if header.compact {
+            x += w + 8.0;
+        } else {
+            x -= 8.0;
+        }
     }
 }
 
@@ -4627,11 +4792,12 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
     app.panel_rects.retain(|(_, id)| id.starts_with("panel:"));
     let panel = app.panel.unwrap();
     let w = 392.0f32.min(l.editor.width() - 32.0);
+    let header = editor_header(l.editor);
     let r = Rect::new(
         l.editor.right() - w - 16.0,
-        l.editor.y() + 108.0,
+        l.editor.y() + header.panel_y,
         w,
-        l.editor.height() - 124.0,
+        (l.editor.height() - header.panel_y - 16.0).max(80.0),
     );
     p.shadow(
         r,
@@ -7297,6 +7463,82 @@ mod gui_wiring_tests {
         let mut fb = Framebuffer::new(1440, 900);
         draw(&mut app, &text, &mut fb, 1440.0, 900.0, 1.0);
         app
+    }
+
+    #[test]
+    fn narrow_editor_header_stacks_without_overlap() {
+        fn overlaps(a: Rect, b: Rect) -> bool {
+            a.x() < b.right() && b.x() < a.right() && a.y() < b.bottom() && b.y() < a.bottom()
+        }
+        // 720 = minimum window, 1024 = reported crowding,
+        // 1152/1280 = previously clean widths (must stay so).
+        for (w, h) in [
+            (720.0, 480.0),
+            (1024.0, 768.0),
+            (1152.0, 800.0),
+            (1280.0, 820.0),
+        ] {
+            let l = layout(w, h);
+            let header = editor_header(l.editor);
+            let title = Rect::new(
+                l.editor.x() + 28.0,
+                l.editor.y() + 10.0,
+                header.title_w,
+                44.0,
+            );
+            let actions: Vec<Rect> = (0..4).map(|i| editor_action_rect(i, l.editor)).collect();
+            for (i, r) in actions.iter().enumerate() {
+                assert!(!overlaps(title, *r), "{w}x{h} action {i} overlaps title");
+                assert!(
+                    r.x() >= l.editor.x() && r.right() <= l.editor.right() + 0.5,
+                    "{w}x{h} action {i} escapes editor: {r:?} vs {:?}",
+                    l.editor
+                );
+                for other in &actions[i + 1..] {
+                    assert!(!overlaps(*r, *other), "{w}x{h} actions overlap");
+                }
+            }
+            assert!(
+                header.chip_y + 22.0 <= header.divider_y,
+                "{w} chips cross divider"
+            );
+            assert!(header.body_y > header.divider_y, "{w} body above divider");
+            if header.compact {
+                assert!(
+                    header.tab_y >= header.chip_y + 22.0,
+                    "{w} tabs share tag row"
+                );
+            }
+            // Painted inspector tabs + add-tag chip: inside the
+            // editor, pairwise clear, tabs clear of the tag row.
+            let mut app = demo_app();
+            let text = Text::load();
+            let mut fb = Framebuffer::new(w as u32, h as u32);
+            draw(&mut app, &text, &mut fb, w, h, 1.0);
+            let tabs: Vec<Rect> = app
+                .panel_rects
+                .iter()
+                .filter(|(_, id)| id.starts_with("panel:") && id != "panel:bg")
+                .map(|(r, _)| *r)
+                .collect();
+            assert_eq!(tabs.len(), 6, "{w}x{h} inspector tabs");
+            for (i, r) in tabs.iter().enumerate() {
+                assert!(
+                    r.x() >= l.editor.x() && r.right() <= l.editor.right() + 0.5,
+                    "{w}x{h} tab {i} escapes editor"
+                );
+                assert!(
+                    r.bottom() <= l.editor.y() + header.divider_y + 0.5,
+                    "{w}x{h} tab {i} crosses divider"
+                );
+                for other in &tabs[i + 1..] {
+                    assert!(!overlaps(*r, *other), "{w}x{h} tabs overlap");
+                }
+                if let Some(tag) = app.add_tag_rect {
+                    assert!(!overlaps(*r, tag), "{w}x{h} tab {i} overlaps add-tag chip");
+                }
+            }
+        }
     }
 
     fn tab(app: &mut App) {

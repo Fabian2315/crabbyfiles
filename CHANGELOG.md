@@ -50,6 +50,25 @@ version (currently 0.2.0, pre-release; packaging prep on
   refs cannot exclude hidden/nested cells (values-only
   snapshots), Excel/LibreOffice recalculation unverified,
   no GUI function-picker entry.
+### Notes: narrow-window responsive editor header (2026-12-23)
+- **Editor toolbar/chips no longer crowd or overlap below
+  ~1152px** (AI-assisted, Roshan-directed; chief lane 5).
+  Under 640px of editor width the header stacks: full-width
+  title, Pin/Archive/Trash/Export on their own row
+  (icon-only at the narrowest widths, semantic labels
+  unchanged), meta, tag chips with a `+N` overflow count,
+  then History/Links/Library/Organize/Remind/Health tabs on
+  their own wrapping row(s); the body, hit registry and
+  inspector panel all shift from the same header geometry.
+  Wide mode now reserves the measured tab width on the tag
+  row instead of sliding chips under the tabs. Short
+  windows also stop sidebar notebook/tag rows before the
+  pinned Archived/Trash rows, and the list heading, count,
+  search placeholder and status hint fit instead of
+  overlapping neighbours. Proof: overlap regression test at
+  720x480/1024x768/1152x800/1280x820 plus headless
+  Light/Dark/Glass renders at 1024x768 inspected; real-host
+  resize-drag proof still owed (TESTING_BACKLOG).
 
 ### Clock: NOAA solar-time verification (2026-12-23)
 

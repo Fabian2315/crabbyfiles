@@ -1357,10 +1357,13 @@ app, the testing still owed before the app can be called done.
       real-host resize-drag then relaunch restores size and
       list scroll on Windows/macOS/Wayland (VM unit + headless
       render proof only so far); window position restore
-      stays owed until the platform grows a position API;
-      below ~1152px wide the editor toolbar/chips crowd and
-      overlap (pre-existing responsive gap, seen in 1024x768
-      Light/Dark/Glass renders; 1152x800 and 1280x820 clean)
+      stays owed until the platform grows a position API.
+      Narrow-window header stacking landed 2026-12-23
+      (chief lane 5): overlap test at 720x480/1024x768/
+      1152x800/1280x820 + 1024x768 Light/Dark/Glass renders
+      inspected; real-host resize-drag across the compact
+      breakpoints still owed, and at 720x480 the sidebar
+      truncates notebook/tag rows (no sidebar scroll yet)
 
 - [ ] Notes hardening follow-up: real folder-transport sync
       (#254) re-verified against the hardened manifest/apply
