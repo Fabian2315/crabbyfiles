@@ -332,6 +332,64 @@ pub fn plan_pair(fg: Rgb, bg: Rgb, depth: ColorDepth, min_ratio: f32) -> PairPla
         };
     }
     // Candidates ordered by distance from requested fg.
+    // Mono's palette is black/white, not palette entries 0/1
+    // (black/red): repair must not invent red (proof 12).
+    if depth == ColorDepth::Mono {
+        for candidate in [Rgb::BLACK, Rgb::WHITE] {
+            if candidate.contrast(qbg.shown) >= min_ratio {
+                return PairPlan {
+                    fg: Quantized {
+                        depth,
+                        index: None,
+                        shown: candidate,
+                        distance: color_distance(fg, candidate),
+                        exact: candidate == fg,
+                    },
+                    bg: qbg,
+                    requested_contrast,
+                    shown_contrast: candidate.contrast(qbg.shown),
+                    repaired: candidate != qfg.shown,
+                    below_minimum: false,
+                };
+            }
+        }
+        // Try moving bg to the opposite mono pole.
+        for bg_candidate in [Rgb::BLACK, Rgb::WHITE] {
+            for fg_candidate in [Rgb::BLACK, Rgb::WHITE] {
+                let ratio = fg_candidate.contrast(bg_candidate);
+                if ratio >= min_ratio {
+                    return PairPlan {
+                        fg: Quantized {
+                            depth,
+                            index: None,
+                            shown: fg_candidate,
+                            distance: color_distance(fg, fg_candidate),
+                            exact: fg_candidate == fg,
+                        },
+                        bg: Quantized {
+                            depth,
+                            index: None,
+                            shown: bg_candidate,
+                            distance: color_distance(bg, bg_candidate),
+                            exact: bg_candidate == bg,
+                        },
+                        requested_contrast,
+                        shown_contrast: ratio,
+                        repaired: true,
+                        below_minimum: false,
+                    };
+                }
+            }
+        }
+        return PairPlan {
+            fg: qfg,
+            bg: qbg,
+            requested_contrast,
+            shown_contrast: shown,
+            repaired: false,
+            below_minimum: true,
+        };
+    }
     let limit = depth.palette_size();
     if limit == 0 {
         return PairPlan {

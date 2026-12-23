@@ -359,34 +359,102 @@ impl AudioState {
 /// `wpctl get-volume @DEFAULT_AUDIO_SINK@` -> "Volume: 0.60" or
 /// "Volume: 0.60 [MUTED]".
 pub fn parse_wpctl_volume(text: &str) -> Option<(u8, bool)> {
-    let muted = text.contains("[MUTED]");
-    let frac: f64 = text
-        .split_whitespace()
-        .find_map(|t| t.parse::<f64>().ok())?;
-    Some((((frac * 100.0).round()).clamp(0.0, 100.0) as u8, muted))
+    // Exact readback shape: `Volume: 0.60` / `Volume: 0.60
+    // [MUTED]` (optional trailing newline). Over-range is
+    // refused, never clamped into a false 100%.
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let (value, muted) = match text.strip_suffix(" [MUTED]") {
+        Some(v) => (v, true),
+        None => (text, false),
+    };
+    let frac = value.strip_prefix("Volume: ")?;
+    let (whole, digits) = frac.split_once('.')?;
+    if !matches!(whole, "0" | "1")
+        || digits.is_empty()
+        || digits.len() > 4
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let value: f64 = frac.parse().ok()?;
+    if !(0.0..=1.0).contains(&value) {
+        return None;
+    }
+    Some((((value * 100.0).round()) as u8, muted))
 }
 
-/// `pactl get-sink-volume @DEFAULT_SINK@` first "NN%" and
+/// `pactl get-sink-volume @DEFAULT_SINK@` "NN%" and
 /// `pactl get-sink-mute` "Mute: yes|no".
 pub fn parse_pactl_volume(volume_text: &str, mute_text: &str) -> Option<(u8, bool)> {
-    let pct = volume_text.split_whitespace().find_map(|t| {
-        t.trim_end_matches('%')
-            .parse::<i64>()
-            .ok()
-            .filter(|_| t.ends_with('%'))
-    })?;
-    let muted = mute_text.to_ascii_lowercase().contains("mute: yes");
-    Some((pct.clamp(0, 100) as u8, muted))
+    let muted = match mute_text.strip_suffix('\n').unwrap_or(mute_text) {
+        "Mute: yes" => true,
+        "Mute: no" => false,
+        _ => return None,
+    };
+    if !volume_text.starts_with("Volume: ") {
+        return None;
+    }
+    // Every channel percent must agree and be in range;
+    // an over-range or conflicting channel is not a readout.
+    let mut pct: Option<u8> = None;
+    for token in volume_text.split_whitespace() {
+        if let Some(num) = token.strip_suffix('%') {
+            if num.is_empty()
+                || !num.bytes().all(|b| b.is_ascii_digit())
+                || (num.len() > 1 && num.starts_with('0'))
+            {
+                return None;
+            }
+            let value: u32 = num.parse().ok()?;
+            if value > 100 {
+                return None;
+            }
+            match pct {
+                None => pct = Some(value as u8),
+                Some(prev) if prev != value as u8 => return None,
+                _ => {}
+            }
+        }
+    }
+    Some((pct?, muted))
 }
 
 /// `amixer sget Master` -> "... [60%] [on]" / "[off]" when muted.
 pub fn parse_amixer_volume(text: &str) -> Option<(u8, bool)> {
-    let pct = text.split('[').find_map(|seg| {
-        let inner = seg.split(']').next()?;
-        inner.strip_suffix('%').and_then(|v| v.parse::<i64>().ok())
-    })?;
-    let muted = text.contains("[off]") && !text.contains("[on]");
-    Some((pct.clamp(0, 100) as u8, muted))
+    // Exactly one percent and exactly one on/off marker:
+    // both markers (or an over-range percent) is ambiguous.
+    let mut pct: Option<u8> = None;
+    let mut state: Option<bool> = None; // muted
+    for seg in text.split('[').skip(1) {
+        let Some(inner) = seg.split(']').next() else {
+            continue;
+        };
+        if let Some(num) = inner.strip_suffix('%') {
+            if num.is_empty()
+                || !num.bytes().all(|b| b.is_ascii_digit())
+                || (num.len() > 1 && num.starts_with('0'))
+            {
+                return None;
+            }
+            let value: u32 = num.parse().ok()?;
+            if value > 100 {
+                return None;
+            }
+            match pct {
+                None => pct = Some(value as u8),
+                Some(prev) if prev != value as u8 => return None,
+                _ => {}
+            }
+        } else if inner == "on" || inner == "off" {
+            let muted = inner == "off";
+            match state {
+                None => state = Some(muted),
+                Some(prev) if prev != muted => return None,
+                _ => {}
+            }
+        }
+    }
+    Some((pct?, state?))
 }
 
 /// Read live volume/mute from the first backend that answers.
@@ -2101,5 +2169,40 @@ mod host_core_tests {
         assert!(valid_host_path("/home/ros/Documents"));
         assert!(!valid_host_path("relative/path"));
         assert!(!valid_host_path("/tmp/it's"));
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    #[test]
+    fn proof10_volume_readback_exact_shape() {
+        assert_eq!(parse_wpctl_volume("Volume: 0.60\n"), Some((60, false)));
+        assert_eq!(
+            parse_wpctl_volume("Volume: 1.50"),
+            None,
+            "over-range clamped"
+        );
+        assert_eq!(parse_wpctl_volume("junk 1.0 [MUTED] Volume: 0.10"), None);
+        assert_eq!(parse_wpctl_volume("Volume: 0.60 [MUTED] extra"), None);
+        assert_eq!(parse_wpctl_volume("Volume: nan"), None);
+        assert_eq!(
+            parse_pactl_volume("Volume: front-left: 1 / 150% / 0 dB", "Mute: no"),
+            None,
+            "pactl over-range clamped"
+        );
+        assert_eq!(
+            parse_pactl_volume("Volume: front-left: 1 / 60% / 0 dB", "junk Mute: yes"),
+            None
+        );
+        assert_eq!(
+            parse_amixer_volume("Front Left: Playback 1 [150%] [off] [on]"),
+            None
+        );
+        assert_eq!(
+            parse_amixer_volume("Front Left: Playback 1 [60%] [off] [on]"),
+            None
+        );
     }
 }

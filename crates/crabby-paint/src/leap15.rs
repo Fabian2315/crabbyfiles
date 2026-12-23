@@ -130,6 +130,12 @@ fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 }
 
 fn rgb(px: u32) -> [f32; 3] {
+    // Fully transparent pixels are canonical transparent
+    // black: stored RGB is invisible and must not drive
+    // analysis (proof round 5).
+    if px >> 24 == 0 {
+        return [0.0; 3];
+    }
     [
         ((px >> 16) & 0xff) as f32 / 255.0,
         ((px >> 8) & 0xff) as f32 / 255.0,
@@ -220,8 +226,26 @@ fn box_mean(field: &[f32], w: usize, h: usize, radius: usize) -> Option<Vec<f32>
 
 /// Separable Gaussian blur of a field (edge-clamped), sigma
 /// in pixels. Radius is `ceil(3*sigma)`, capped.
+/// Kernel-tap budget for one separable blur (both
+/// passes). The pixel cap alone allowed 4M px x 2049
+/// taps x 2 passes per blur, and Retinex multiplies that
+/// by scales x channels (~4e11 taps at the caps).
+const MAX_BLUR_TAPS: u64 = 268_435_456;
+
+fn blur_taps(w: usize, h: usize, sigma: f32) -> u64 {
+    let sigma = sane(sigma, 0.05, 512.0, 1.0);
+    let radius = ((3.0 * sigma).ceil() as usize).clamp(1, 1024);
+    (w as u64)
+        .saturating_mul(h as u64)
+        .saturating_mul(2 * radius as u64 + 1)
+        .saturating_mul(2)
+}
+
 fn gaussian_blur_field(field: &[f32], w: usize, h: usize, sigma: f32) -> Option<Vec<f32>> {
     if !checked_field(field, w, h) {
+        return None;
+    }
+    if blur_taps(w, h, sigma) > MAX_BLUR_TAPS {
         return None;
     }
     let sigma = sane(sigma, 0.05, 512.0, 1.0);
@@ -963,6 +987,16 @@ pub fn retinex_msr(
     }
     let gain = sane(gain, -16.0, 16.0, 1.0) as f64;
     let offset = sane(offset, -4.0, 4.0, 0.5) as f64;
+    // Total tap budget across scales x channels: each
+    // blur is individually capped, but 8 scales x 3
+    // channels of near-cap blurs is still a hang.
+    let total_taps: u64 = sigmas
+        .iter()
+        .map(|&sigma| blur_taps(w, h, sane(sigma, 0.5, 512.0, 16.0)).saturating_mul(3))
+        .fold(0u64, u64::saturating_add);
+    if total_taps > MAX_BLUR_TAPS * 2 {
+        return None;
+    }
     let fields = channel_fields(canvas);
     let mut acc: [Vec<f64>; 3] = [vec![0.0; n], vec![0.0; n], vec![0.0; n]];
     for &sigma in sigmas {
@@ -1147,7 +1181,7 @@ fn convolve_field(
     kernel: &[f32],
     side: usize,
 ) -> Option<Vec<f32>> {
-    if !checked_field(field, w, h) || side == 0 || kernel.len() != side * side {
+    if !checked_field(field, w, h) || side == 0 || side.checked_mul(side) != Some(kernel.len()) {
         return None;
     }
     let work = (w as u64)
@@ -1228,6 +1262,26 @@ pub fn gabor_bank_report(
     {
         return None;
     }
+    // Charge the bank total (proof round 8): each
+    // convolution was capped at 2e9 taps, but 8 scales x
+    // 16 orientations x 2 convolutions ran ~5e11 taps
+    // with no total. Kernel side depends only on
+    // wavelength, so price the bank before running it.
+    let mut total_taps = 0u64;
+    for &wl in wavelengths {
+        let kernel = gabor_kernel(wl, 0.0, 1.0, 0.5)?;
+        let side = kernel.side as u64;
+        total_taps = total_taps.saturating_add(
+            (n as u64)
+                .saturating_mul(side)
+                .saturating_mul(side)
+                .saturating_mul(2)
+                .saturating_mul(orientations as u64),
+        );
+        if total_taps > 2_000_000_000 {
+            return None;
+        }
+    }
     let mut energies = Vec::new();
     for &wl in wavelengths {
         for o in 0..orientations {
@@ -1297,15 +1351,26 @@ pub fn texture_distance(a: &[f32], b: &[f32]) -> Option<f64> {
         return None;
     }
     let mut sum = 0f64;
+    let (mut mass_a, mut mass_b) = (0f64, 0f64);
     for (x, y) in a.iter().zip(b) {
-        if !x.is_finite() || !y.is_finite() {
+        // Negative entries are not a histogram: they made
+        // the denominator <= 0 and reported opposites as
+        // identical (distance 0).
+        if !x.is_finite() || !y.is_finite() || *x < 0.0 || *y < 0.0 {
             return None;
         }
+        mass_a += *x as f64;
+        mass_b += *y as f64;
         let denom = *x as f64 + *y as f64;
         if denom > 0.0 {
             let d = *x as f64 - *y as f64;
             sum += d * d / denom;
         }
+    }
+    // Zero-mass histograms are no evidence, not a
+    // perfect match (proof round 11).
+    if mass_a <= 0.0 || mass_b <= 0.0 {
+        return None;
     }
     Some(sum)
 }

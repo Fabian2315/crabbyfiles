@@ -878,7 +878,7 @@ pub fn write_config_document(cfg: &Config) -> std::io::Result<()> {
     write_config_atomic(&Settings::file_path(), cfg)
 }
 
-fn write_config_atomic(path: &Path, cfg: &Config) -> std::io::Result<()> {
+pub(crate) fn write_config_atomic(path: &Path, cfg: &Config) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir)?;
@@ -5636,10 +5636,27 @@ impl AgentApi {
         value: &str,
         confirmed: bool,
     ) -> Result<(Effect, String), String> {
-        let result = self.set_inner(id, value, confirmed);
+        let result = self.set_inner(id, value, confirmed, false);
         match &result {
             Ok((_, status)) => self.record("set", id, status.clone(), true),
             Err(e) => self.record("set", id, e.clone(), false),
+        }
+        result
+    }
+
+    /// The user's own set (Settings GUI journal undo/redo
+    /// buttons, confirmed CLI): same validation, writability
+    /// and backend legs as [`AgentApi::set`], but the
+    /// Privacy > Agent access gate does not apply — the user
+    /// acting on their own settings is not an agent. The
+    /// explicit click/`--confirm` is the confirmation, so
+    /// sensitive/consequential ids are treated as confirmed;
+    /// redacted journal entries never reach here.
+    pub fn set_as_user(&mut self, id: &str, value: &str) -> Result<(Effect, String), String> {
+        let result = self.set_inner(id, value, true, true);
+        match &result {
+            Ok((_, status)) => self.record("set_as_user", id, status.clone(), true),
+            Err(e) => self.record("set_as_user", id, e.clone(), false),
         }
         result
     }
@@ -5649,8 +5666,11 @@ impl AgentApi {
         id: &str,
         value: &str,
         confirmed: bool,
+        as_user: bool,
     ) -> Result<(Effect, String), String> {
-        self.write_gate()?;
+        if !as_user {
+            self.write_gate()?;
+        }
         let desc = self.get(id)?;
         if !desc.writable {
             return Err(format!(

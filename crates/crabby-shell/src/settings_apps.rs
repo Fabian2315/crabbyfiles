@@ -2898,6 +2898,12 @@ pub fn execute_uninstall_with(
         a.leg_refused(&label, "plan does not match the app");
         return a.finish("Uninstall");
     }
+    if os == OsKind::Windows && is_protected_winget_id(&app.id) {
+        // Defense in depth: even a crafted InstalledApp with
+        // system=false cannot uninstall OS/runtime packages.
+        a.leg_refused(&label, "protected Windows system package");
+        return a.finish("Uninstall");
+    }
     match (os, app.source) {
         (OsKind::Linux, InstallSource::Flatpak) => {
             if valid_host_token(&app.id) {
@@ -2982,6 +2988,114 @@ pub fn discover_flatpak_apps(roots: &[std::path::PathBuf]) -> Vec<InstalledApp> 
         }
     }
     out
+}
+
+/// Windows packages Crabby never uninstalls: OS components,
+/// runtimes other apps depend on, and the shell/Store itself.
+/// Case-insensitive prefix match on the winget id.
+pub fn is_protected_winget_id(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    const PROTECTED_PREFIXES: &[&str] = &[
+        "microsoft.windows",
+        "microsoft.vclibs",
+        "microsoft.ui.xaml",
+        "microsoft.net",
+        "microsoft.dotnet",
+        "microsoft.edge",
+        "microsoft.store",
+        "microsoft.winget",
+        "microsoft.appinstaller",
+        "microsoft.powershell",
+        "microsoft.terminal",
+        "microsoft.win32webviewhost",
+        "microsoft.webview2",
+    ];
+    PROTECTED_PREFIXES.iter().any(|p| id.starts_with(p))
+}
+
+/// WinGet package roots Crabby may list for the uninstall picker.
+/// Portable packages land under `%LOCALAPPDATA%\Microsoft\WinGet\
+/// Packages\<Id>_<source>`; that directory listing is the Windows
+/// filesystem equivalent of the Flatpak app roots, so discovery
+/// needs no process spawn while rendering (the previous in-row
+/// refusal claimed no equivalent existed — it does).
+pub fn winget_package_roots(local_app_data: &std::path::Path) -> Vec<std::path::PathBuf> {
+    vec![local_app_data
+        .join("Microsoft")
+        .join("WinGet")
+        .join("Packages")]
+}
+
+/// Package id from a WinGet Packages directory name
+/// (`Git.Git_Microsoft.Winget.Source_8wekyb3d8bbwe` -> `Git.Git`).
+/// Only the documented source suffix is stripped; anything else
+/// must already be a valid dotted id, so a crafted directory name
+/// can never reach the uninstall argv.
+pub fn parse_winget_package_dir(name: &str) -> Option<String> {
+    let id = match name.split_once("_Microsoft.Winget.Source_") {
+        Some((id, _hash)) => id,
+        None => name,
+    };
+    let ok = id.contains('.')
+        && validate_app_id(id).is_ok()
+        && valid_host_token(id)
+        && !id.starts_with('-');
+    ok.then(|| id.to_string())
+}
+
+/// Discover winget-installed portable packages from the
+/// filesystem (no spawn, render-safe), sorted and deduplicated.
+/// Protected system packages are listed with `system = true` so
+/// the picker can show why they refuse; the executor re-checks.
+pub fn discover_winget_apps(roots: &[std::path::PathBuf]) -> Vec<InstalledApp> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut ids: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter_map(|name| parse_winget_package_dir(&name))
+            .collect();
+        ids.sort();
+        for id in ids {
+            if seen.insert(id.clone()) {
+                let mut app = InstalledApp::new(&id, &id, "");
+                app.source = InstallSource::Sideloaded;
+                app.system = is_protected_winget_id(&id);
+                out.push(app);
+            }
+        }
+    }
+    out
+}
+
+/// The uninstall picker's single discovery entry point, shared
+/// by the Settings row and the confirmed executor so they can
+/// never disagree about what is installed: Flatpak on Linux,
+/// winget portable packages on Windows, honestly empty elsewhere
+/// (macOS bundle removal is not an argv operation Crabby fakes).
+pub fn discover_uninstallable_apps(
+    os: OsKind,
+    home: &std::path::Path,
+    local_app_data: &std::path::Path,
+) -> Vec<InstalledApp> {
+    match os {
+        OsKind::Linux => discover_flatpak_apps(&flatpak_app_roots(home)),
+        OsKind::Windows => discover_winget_apps(&winget_package_roots(local_app_data)),
+        OsKind::MacOs | OsKind::Other => Vec::new(),
+    }
+}
+
+/// `%LOCALAPPDATA%`, falling back to the profile layout.
+pub fn local_app_data_dir(home: &std::path::Path) -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData").join("Local"))
 }
 
 #[cfg(test)]
@@ -3141,6 +3255,86 @@ mod executor_tests {
         assert_eq!(ids, ["org.example.Browser", "org.example.Mail"]);
         assert!(apps.iter().all(|a| a.source == InstallSource::Flatpak));
         assert!(apps.iter().all(|a| !a.system && a.uninstallable()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn discover_winget_apps_lists_safe_ids_and_protects_system() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-winget-discovery-{}", std::process::id()));
+        let root = base.join("Microsoft").join("WinGet").join("Packages");
+        for dir in [
+            "Git.Git_Microsoft.Winget.Source_8wekyb3d8bbwe",
+            "Microsoft.WindowsTerminal_Microsoft.Winget.Source_8wekyb3d8bbwe",
+            "Microsoft.VCLibs.140.00_Microsoft.Winget.Source_8wekyb3d8bbwe",
+            "not a valid id_Microsoft.Winget.Source_8wekyb3d8bbwe",
+            "-leading.dash_Microsoft.Winget.Source_8wekyb3d8bbwe",
+            "nodot_Microsoft.Winget.Source_8wekyb3d8bbwe",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("File.App_Microsoft.Winget.Source_x"), "").unwrap();
+        let apps = discover_winget_apps(&winget_package_roots(&base));
+        let ids: Vec<&str> = apps.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "Git.Git",
+                "Microsoft.VCLibs.140.00",
+                "Microsoft.WindowsTerminal"
+            ]
+        );
+        assert!(apps.iter().all(|a| a.source == InstallSource::Sideloaded));
+        let git = apps.iter().find(|a| a.id == "Git.Git").unwrap();
+        assert!(!git.system && git.uninstallable());
+        assert!(apps
+            .iter()
+            .filter(|a| a.id != "Git.Git")
+            .all(|a| a.system && !a.uninstallable()));
+        assert!(is_protected_winget_id("microsoft.edge"));
+        assert!(!is_protected_winget_id("Git.Git"));
+        assert_eq!(
+            parse_winget_package_dir("Python.Python.3.12_Microsoft.Winget.Source_8wekyb3d8bbwe")
+                .as_deref(),
+            Some("Python.Python.3.12")
+        );
+        // Protected id refuses in the executor even when crafted
+        // as a non-system app with a confirmed plan.
+        let crafted = app("Microsoft.WindowsTerminal", InstallSource::Sideloaded);
+        let plan = UninstallPlan {
+            app_id: crafted.id.clone(),
+            app_name: crafted.name.clone(),
+            remove_data: false,
+            reclaim_bytes: 0,
+            kept_data_bytes: 0,
+            affected_defaults: Vec::new(),
+            startup_entry_ids: Vec::new(),
+            explicit_permissions: 0,
+            requires_admin: false,
+            warnings: Vec::new(),
+            state: PlanState::Confirmed,
+        };
+        let out = execute_uninstall_with(&MockRunner::new(), OsKind::Windows, &plan, &crafted);
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(out.attempted.is_empty());
+        // Unprotected winget app uninstalls through winget argv.
+        let git_app = app("Git.Git", InstallSource::Sideloaded);
+        let plan = UninstallPlan {
+            app_id: git_app.id.clone(),
+            ..plan.clone()
+        };
+        let mock = MockRunner::new().on(
+            &[
+                "winget",
+                "uninstall",
+                "--id",
+                "Git.Git",
+                "--exact",
+                "--accept-source-agreements",
+            ],
+            CommandOutput::ok(""),
+        );
+        let out = execute_uninstall_with(&mock, OsKind::Windows, &plan, &git_app);
+        assert_eq!(out.status, HostStatus::Applied, "{}", out.message);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -16,7 +16,7 @@
 //! deliberately not load errors: they depend on the machine the
 //! plan runs on, not on the stored spec.
 
-use crate::textfmt::{esc, open_store_file, refuse_symlinked_store_parent, unesc};
+use crate::textfmt::{esc, open_store_file, refuse_symlinked_store_parent, unesc_strict};
 use crate::vfio::PciAddress;
 use crate::vm::{
     validate_vm_spec, FirmwareSpec, GuestOs, HostCaps, LookingGlassVm, NetworkMode, SeamlessVmSpec,
@@ -326,7 +326,7 @@ fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
     }
     let flag_at = |i: usize| parse_flag(&flags[i].to_string());
     Some(SeamlessVmSpec {
-        name: unesc(fields[1]),
+        name: unesc_strict(fields[1])?,
         guest,
         vcpus: fields[3].parse().ok()?,
         ram_mib: fields[4].parse().ok()?,
@@ -342,7 +342,7 @@ fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
         vfio_primary_gpu: None,
         firmware: None,
         tpm_socket: None,
-        disk_path: PathBuf::from(unesc(fields[8])),
+        disk_path: PathBuf::from(unesc_strict(fields[8])?),
         looking_glass: None,
         guest_agent_socket: None,
         qmp_socket: None,
@@ -353,7 +353,9 @@ fn parse_vfio_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
     if fields.len() != 3 {
         return false;
     }
-    let name = unesc(fields[1]);
+    let Some(name) = unesc_strict(fields[1]) else {
+        return false;
+    };
     let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
         return false;
     };
@@ -382,7 +384,9 @@ fn parse_looking_glass_line(fields: &[&str], registry: &mut VmRegistry) -> bool 
     if fields.len() != 5 {
         return false;
     }
-    let name = unesc(fields[1]);
+    let Some(name) = unesc_strict(fields[1]) else {
+        return false;
+    };
     let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
         return false;
     };
@@ -395,8 +399,11 @@ fn parse_looking_glass_line(fields: &[&str], registry: &mut VmRegistry) -> bool 
     let (Ok(width), Ok(height)) = (fields[2].parse(), fields[3].parse()) else {
         return false;
     };
+    let Some(shm_path) = unesc_strict(fields[4]) else {
+        return false;
+    };
     vm.looking_glass = Some(LookingGlassVm {
-        shm_path: PathBuf::from(unesc(fields[4])),
+        shm_path: PathBuf::from(shm_path),
         width,
         height,
     });
@@ -407,14 +414,19 @@ fn parse_spice_socket_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
     if fields.len() != 3 {
         return false;
     }
-    let name = unesc(fields[1]);
+    let Some(name) = unesc_strict(fields[1]) else {
+        return false;
+    };
     let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
         return false;
     };
     if vm.spice_socket.is_some() || fields[2].is_empty() {
         return false;
     }
-    vm.spice_socket = Some(PathBuf::from(unesc(fields[2])));
+    let Some(socket) = unesc_strict(fields[2]) else {
+        return false;
+    };
+    vm.spice_socket = Some(PathBuf::from(socket));
     true
 }
 
@@ -422,7 +434,9 @@ fn parse_guest_agent_socket_line(fields: &[&str], registry: &mut VmRegistry) -> 
     if fields.len() != 3 {
         return false;
     }
-    let name = unesc(fields[1]);
+    let Some(name) = unesc_strict(fields[1]) else {
+        return false;
+    };
     let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
         return false;
     };
@@ -432,7 +446,10 @@ fn parse_guest_agent_socket_line(fields: &[&str], registry: &mut VmRegistry) -> 
     if vm.guest_agent_socket.is_some() || fields[2].is_empty() {
         return false;
     }
-    vm.guest_agent_socket = Some(PathBuf::from(unesc(fields[2])));
+    let Some(socket) = unesc_strict(fields[2]) else {
+        return false;
+    };
+    vm.guest_agent_socket = Some(PathBuf::from(socket));
     true
 }
 
@@ -440,14 +457,19 @@ fn parse_qmp_socket_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
     if fields.len() != 3 {
         return false;
     }
-    let name = unesc(fields[1]);
+    let Some(name) = unesc_strict(fields[1]) else {
+        return false;
+    };
     let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
         return false;
     };
     if vm.qmp_socket.is_some() || fields[2].is_empty() {
         return false;
     }
-    vm.qmp_socket = Some(PathBuf::from(unesc(fields[2])));
+    let Some(socket) = unesc_strict(fields[2]) else {
+        return false;
+    };
+    vm.qmp_socket = Some(PathBuf::from(socket));
     true
 }
 /// Named `firmware` line (not a vm-line field, so it unions
@@ -457,7 +479,9 @@ fn parse_firmware_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
     if fields.len() != 5 {
         return false;
     }
-    let name = unesc(fields[1]);
+    let Some(name) = unesc_strict(fields[1]) else {
+        return false;
+    };
     let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
         return false;
     };
@@ -467,9 +491,13 @@ fn parse_firmware_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
     let Some(secure_boot) = parse_flag(fields[2]) else {
         return false;
     };
+    let (Some(code_path), Some(vars_path)) = (unesc_strict(fields[3]), unesc_strict(fields[4]))
+    else {
+        return false;
+    };
     vm.firmware = Some(FirmwareSpec {
-        code_path: PathBuf::from(unesc(fields[3])),
-        vars_path: PathBuf::from(unesc(fields[4])),
+        code_path: PathBuf::from(code_path),
+        vars_path: PathBuf::from(vars_path),
         secure_boot,
     });
     true
@@ -479,14 +507,19 @@ fn parse_tpm_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
     if fields.len() != 3 {
         return false;
     }
-    let name = unesc(fields[1]);
+    let Some(name) = unesc_strict(fields[1]) else {
+        return false;
+    };
     let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
         return false;
     };
     if vm.tpm_socket.is_some() {
         return false;
     }
-    vm.tpm_socket = Some(PathBuf::from(unesc(fields[2])));
+    let Some(socket) = unesc_strict(fields[2]) else {
+        return false;
+    };
+    vm.tpm_socket = Some(PathBuf::from(socket));
     true
 }
 
@@ -494,7 +527,9 @@ fn parse_share_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
     if fields.len() != 6 {
         return false;
     }
-    let name = unesc(fields[1]);
+    let Some(name) = unesc_strict(fields[1]) else {
+        return false;
+    };
     let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
         return false;
     };
@@ -509,9 +544,12 @@ fn parse_share_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
         "virtiofs" => SharedFolderBackend::Virtiofs,
         _ => return false,
     };
+    let (Some(host_path), Some(tag)) = (unesc_strict(fields[5]), unesc_strict(fields[2])) else {
+        return false;
+    };
     vm.shared_folders.push(SharedFolder {
-        host_path: PathBuf::from(unesc(fields[5])),
-        tag: unesc(fields[2]),
+        host_path: PathBuf::from(host_path),
+        tag,
         read_only,
         backend,
     });
@@ -1101,5 +1139,19 @@ mod tests {
         assert_eq!(std::fs::read(&tmp).unwrap(), b"planted");
         assert!(!target.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof31_unknown_escapes_skip_not_rewrite_vm_or_paths() {
+        let text = "vm\tbad\\qvm\twindows\t4\t8192\t64\tnat\t1111\t/vm/bad.qcow2\n\
+                    vm\tgood\twindows\t4\t8192\t64\tnat\t1111\t/vm/go\\qod.qcow2\n\
+                    vm\tkeeper\twindows\t4\t8192\t64\tnat\t1111\t/vm/keeper.qcow2\n\
+                    share\tkeeper\tta\\qg\t1\t9p\t/home/u/share\n\
+                    spice-socket\tkeeper\t/run/bad\\qsock\n";
+        let (registry, skipped) = VmRegistry::parse(text);
+        assert_eq!(skipped, 4, "{:?}", registry.vms);
+        assert_eq!(registry.vms.len(), 1);
+        let keeper = registry.get("keeper").unwrap();
+        assert!(keeper.shared_folders.is_empty());
+        assert!(keeper.spice_socket.is_none());
     }
 }

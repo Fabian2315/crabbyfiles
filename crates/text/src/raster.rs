@@ -124,9 +124,21 @@ impl Font {
 /// (far beyond any UI glyph; display-size text still fits).
 pub const MAX_BITMAP_DIM: u32 = 8192;
 pub const MAX_BITMAP_PIXELS: u64 = 16 * 1024 * 1024;
+/// Cap on total polygon points after Bézier flattening.
+pub const MAX_FLATTENED_POINTS: usize = 262_144;
 
 pub fn rasterize_outline(outline: &Outline, scale: f32) -> AlphaBitmap {
     if !scale.is_finite() || scale <= 0.0 {
+        return AlphaBitmap::empty();
+    }
+    // A non-finite point anywhere poisons the outline: bounds()
+    // skips it, which would silently reshape the glyph.
+    if outline
+        .contours
+        .iter()
+        .flat_map(|c| &c.points)
+        .any(|p| !p.x.is_finite() || !p.y.is_finite())
+    {
         return AlphaBitmap::empty();
     }
     let Some((x_min, y_min, x_max, y_max)) = outline.bounds() else {
@@ -160,13 +172,18 @@ pub fn rasterize_outline(outline: &Outline, scale: f32) -> AlphaBitmap {
     let width = width_f as u32;
     let height = height_f as u32;
 
-    // Flatten to polygons in bitmap pixel coordinates (y down).
-    let polygons: Vec<Vec<(f32, f32)>> = outline
-        .contours
-        .iter()
-        .map(|c| flatten_contour(&c.points, scale, left as f32, top as f32))
-        .filter(|p| p.len() >= 2)
-        .collect();
+    // Flatten to polygons in bitmap pixel coordinates (y down),
+    // under a total flattened-point budget: subdivision can expand
+    // a hostile outline far beyond its input point count.
+    let mut budget = MAX_FLATTENED_POINTS;
+    let mut polygons: Vec<Vec<(f32, f32)>> = Vec::new();
+    for c in &outline.contours {
+        match flatten_contour(&c.points, scale, left as f32, top as f32, &mut budget) {
+            Some(p) if p.len() >= 2 => polygons.push(p),
+            Some(_) => {}
+            None => return AlphaBitmap::empty(),
+        }
+    }
     if polygons.is_empty() {
         return AlphaBitmap::empty();
     }
@@ -221,10 +238,13 @@ pub fn rasterize_outline(outline: &Outline, scale: f32) -> AlphaBitmap {
     }
 
     let max = (ss * ss) as u32;
-    let data = coverage
+    let data: Vec<u8> = coverage
         .into_iter()
         .map(|c| ((c as u32 * 255 + max / 2) / max) as u8)
         .collect();
+    if data.iter().all(|&a| a == 0) {
+        return AlphaBitmap::empty();
+    }
     AlphaBitmap {
         width,
         height,
@@ -236,9 +256,15 @@ pub fn rasterize_outline(outline: &Outline, scale: f32) -> AlphaBitmap {
 
 /// Flatten one contour (with implied on-curve points) into a polygon in
 /// bitmap pixel coordinates: `px = x*scale - left`, `py = top - y*scale`.
-fn flatten_contour(points: &[Point], scale: f32, left: f32, top: f32) -> Vec<(f32, f32)> {
+fn flatten_contour(
+    points: &[Point],
+    scale: f32,
+    left: f32,
+    top: f32,
+    budget: &mut usize,
+) -> Option<Vec<(f32, f32)>> {
     if points.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let conv = |p: Point| {
         let x = p.x * scale - left;
@@ -264,6 +290,10 @@ fn flatten_contour(points: &[Point], scale: f32, left: f32, top: f32) -> Vec<(f3
     };
     let start_index = first_on.unwrap_or(0);
 
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
     let mut polygon = vec![conv(start_point)];
     let mut current = start_point;
     let mut i = 0usize;
@@ -271,6 +301,10 @@ fn flatten_contour(points: &[Point], scale: f32, left: f32, top: f32) -> Vec<(f3
         let p = points[(start_index + 1 + i) % n];
         i += 1;
         if p.on_curve {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
             polygon.push(conv(p));
             current = p;
         } else {
@@ -287,11 +321,13 @@ fn flatten_contour(points: &[Point], scale: f32, left: f32, top: f32) -> Vec<(f3
                     on_curve: true,
                 }
             };
-            subdivide_quadratic(conv(current), conv(p), conv(end), 0, &mut polygon);
+            if !subdivide_quadratic(conv(current), conv(p), conv(end), 0, &mut polygon, budget) {
+                return None;
+            }
             current = end;
         }
     }
-    polygon
+    Some(polygon)
 }
 
 fn subdivide_quadratic(
@@ -300,21 +336,26 @@ fn subdivide_quadratic(
     p2: (f32, f32),
     depth: u32,
     out: &mut Vec<(f32, f32)>,
-) {
+    budget: &mut usize,
+) -> bool {
     // Flatness: distance from control point to chord midpoint.
     let mx = (p0.0 + p2.0) / 2.0;
     let my = (p0.1 + p2.1) / 2.0;
     let dx = p1.0 - mx;
     let dy = p1.1 - my;
     if depth >= 10 || dx * dx + dy * dy < 0.05 {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
         out.push(p2);
-        return;
+        return true;
     }
     let q0 = ((p0.0 + p1.0) / 2.0, (p0.1 + p1.1) / 2.0);
     let q1 = ((p1.0 + p2.0) / 2.0, (p1.1 + p2.1) / 2.0);
     let m = ((q0.0 + q1.0) / 2.0, (q0.1 + q1.1) / 2.0);
-    subdivide_quadratic(p0, q0, m, depth + 1, out);
-    subdivide_quadratic(m, q1, p2, depth + 1, out);
+    subdivide_quadratic(p0, q0, m, depth + 1, out, budget)
+        && subdivide_quadratic(m, q1, p2, depth + 1, out, budget)
 }
 
 #[cfg(test)]
@@ -397,5 +438,55 @@ mod tests {
         assert_eq!(bmp.ink_bounds(), Some((0, 0, 10, 10)));
         assert_eq!(bmp.cropped().data.len(), 100);
         assert!(AlphaBitmap::empty().ink_bounds().is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    use crate::font::{Contour, Point};
+    fn pt(x: f32, y: f32, on: bool) -> Point {
+        Point { x, y, on_curve: on }
+    }
+    #[test]
+    fn proof82_degenerate_and_nan_outlines_empty() {
+        let point = Outline {
+            contours: vec![Contour {
+                points: vec![pt(0.5, 0.5, true)],
+            }],
+        };
+        assert!(rasterize_outline(&point, 10.0).is_empty());
+        let line = Outline {
+            contours: vec![Contour {
+                points: vec![pt(0.0, 0.0, true), pt(10.0, 0.0, true)],
+            }],
+        };
+        assert!(rasterize_outline(&line, 1.0).is_empty());
+        let mut square = Outline {
+            contours: vec![Contour {
+                points: vec![
+                    pt(0.0, 0.0, true),
+                    pt(100.0, 0.0, true),
+                    pt(100.0, 100.0, true),
+                    pt(0.0, 100.0, true),
+                ],
+            }],
+        };
+        square.contours[0].points.push(pt(f32::NAN, 0.0, true));
+        assert!(rasterize_outline(&square, 0.1).is_empty());
+    }
+    #[test]
+    fn proof82_flatten_budget_refused() {
+        let contour = Contour {
+            points: vec![
+                pt(0.0, 0.0, true),
+                pt(50_000.0, 100_000.0, false),
+                pt(100_000.0, 0.0, true),
+            ],
+        };
+        let outline = Outline {
+            contours: vec![contour; 10_000],
+        };
+        assert!(rasterize_outline(&outline, 0.001).is_empty());
     }
 }

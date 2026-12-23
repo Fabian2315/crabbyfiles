@@ -46,11 +46,21 @@ impl Resolution {
     }
     /// "1920x1080" as found in `/sys/class/drm/*/modes`.
     pub fn parse(text: &str) -> Option<Resolution> {
-        let (w, h) = text.trim().split_once(['x', 'X'])?;
-        Some(Resolution::new(
-            w.trim().parse().ok()?,
-            h.trim().parse().ok()?,
-        ))
+        // Canonical "1920x1080" only, and in the valid range:
+        // signed/leading-zero/padded/uppercase-separator or
+        // absurd dimensions are not a mode.
+        let text = text.trim();
+        let (w, h) = text.split_once('x')?;
+        let canonical = |v: &str| {
+            !v.is_empty()
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && !(v.len() > 1 && v.starts_with('0'))
+        };
+        if !canonical(w) || !canonical(h) {
+            return None;
+        }
+        let res = Resolution::new(w.parse().ok()?, h.parse().ok()?);
+        res.is_valid().then_some(res)
     }
     pub fn aspect_ratio(self) -> f64 {
         if self.height == 0 {
@@ -95,7 +105,11 @@ pub struct RefreshRate {
 
 impl RefreshRate {
     pub const fn from_hz(hz: u32) -> RefreshRate {
-        RefreshRate { millihz: hz * 1000 }
+        // Saturating: a forged huge Hz must not panic (debug)
+        // or wrap into a plausible rate (release).
+        RefreshRate {
+            millihz: hz.saturating_mul(1000),
+        }
     }
     pub fn hz(self) -> f64 {
         f64::from(self.millihz) / 1000.0
@@ -159,34 +173,144 @@ pub struct Scale {
 impl Scale {
     pub const MIN_PERCENT: u16 = 50;
     pub const MAX_PERCENT: u16 = 300;
-    /// Steps offered by the UI slider.
-    pub const STEPS: [u16; 12] = [50, 75, 100, 125, 150, 175, 200, 225, 250, 275, 300, 0];
+    /// Steps offered by the UI slider (25-point steps; no
+    /// sentinel — every entry is a real, selectable scale).
+    pub const STEPS: [u16; 11] = [50, 75, 100, 125, 150, 175, 200, 225, 250, 275, 300];
+    /// The presets Windows/Ubuntu offer by name. Custom values
+    /// between presets are legal in this model (KDE-style 5%
+    /// steps, compositor fractional scale), but a Settings page
+    /// should present these first.
+    pub const PRESETS: [u16; 5] = [100, 125, 150, 175, 200];
 
     pub fn new(percent: u16) -> Scale {
         Scale {
             percent: percent.clamp(Scale::MIN_PERCENT, Scale::MAX_PERCENT),
         }
     }
+    /// The percent actually used for geometry. `percent` is a
+    /// public field (persistence and tests assign it directly),
+    /// so a hostile/hand-edited 0 or 65535 must never reach a
+    /// division: geometry always sees the clamped value, while
+    /// `is_valid`/`validate` still report the stored value.
+    pub fn effective_percent(self) -> u16 {
+        self.percent.clamp(Scale::MIN_PERCENT, Scale::MAX_PERCENT)
+    }
     pub fn factor(self) -> f64 {
-        f64::from(self.percent) / 100.0
+        f64::from(self.effective_percent()) / 100.0
     }
     pub fn is_valid(self) -> bool {
         (Scale::MIN_PERCENT..=Scale::MAX_PERCENT).contains(&self.percent)
     }
+    /// Logical DPI (96 at 100%): 125% = 120, 150% = 144,
+    /// 175% = 168, 200% = 192 — exact for every preset.
+    pub fn dpi(self) -> u32 {
+        (96 * u32::from(self.effective_percent()) + 50) / 100
+    }
+    /// From a compositor/host scale factor (1.25, 1.5, ...).
+    /// Non-finite or out-of-range factors are refused, never
+    /// clamped into a plausible-looking scale.
+    pub fn from_factor(factor: f64) -> Option<Scale> {
+        if !factor.is_finite() || !(0.5..=3.0).contains(&factor) {
+            return None;
+        }
+        Some(Scale::new((factor * 100.0).round() as u16))
+    }
+    /// Nearest slider step (ties round up, matching the density
+    /// slider snap rule).
+    pub fn snapped(self) -> Scale {
+        Scale::new(nearest_in(&Scale::STEPS, self.effective_percent()))
+    }
+    /// Nearest named preset (100/125/150/175/200).
+    pub fn nearest_preset(self) -> Scale {
+        Scale::new(nearest_in(&Scale::PRESETS, self.effective_percent()))
+    }
+    pub fn is_preset(self) -> bool {
+        Scale::PRESETS.contains(&self.percent)
+    }
+    /// Physical pixels -> logical pixels, rounded half away
+    /// from zero in exact integer arithmetic. This is the one
+    /// rounding rule for the whole model: converting the two
+    /// *edges* of a rect (not origin + size) keeps adjacent
+    /// windows gapless and makes the conversion its own
+    /// inverse up to one physical pixel.
+    pub fn logical_from_physical(self, physical: i64) -> i64 {
+        div_round_half_away(
+            physical.saturating_mul(100),
+            i64::from(self.effective_percent()),
+        )
+    }
+    /// Logical pixels -> physical pixels; same rounding rule.
+    pub fn physical_from_logical(self, logical: i64) -> i64 {
+        div_round_half_away(
+            logical.saturating_mul(i64::from(self.effective_percent())),
+            100,
+        )
+    }
+    /// Size conversion: a non-zero physical size never collapses
+    /// to zero logical pixels (a 1px sliver at 300% is still a
+    /// visible, hit-testable sliver), and vice versa.
+    pub fn logical_size_from_physical(self, physical: u32) -> u32 {
+        if physical == 0 {
+            return 0;
+        }
+        u32::try_from(self.logical_from_physical(i64::from(physical)))
+            .unwrap_or(u32::MAX)
+            .max(1)
+    }
+    pub fn physical_size_from_logical(self, logical: u32) -> u32 {
+        if logical == 0 {
+            return 0;
+        }
+        u32::try_from(self.physical_from_logical(i64::from(logical)))
+            .unwrap_or(u32::MAX)
+            .max(1)
+    }
     /// Suggested scale for a panel: high-DPI panels get >100%.
-    /// Heuristic only; the user choice always wins.
+    /// Heuristic only; the user choice always wins. A
+    /// non-finite/absurd diagonal is treated as unknown rather
+    /// than producing a confident wrong answer.
     pub fn recommended(resolution: Resolution, diagonal_inches: Option<f64>) -> Scale {
-        let dpi = diagonal_inches.filter(|d| *d > 0.0).map(|d| {
-            let diag_px =
-                (f64::from(resolution.width).powi(2) + f64::from(resolution.height).powi(2)).sqrt();
-            diag_px / d
-        });
+        let dpi = diagonal_inches
+            .filter(|d| d.is_finite() && (5.0..=120.0).contains(d))
+            .map(|d| {
+                let diag_px = (f64::from(resolution.width).powi(2)
+                    + f64::from(resolution.height).powi(2))
+                .sqrt();
+                diag_px / d
+            });
         match dpi {
             Some(d) if d >= 220.0 => Scale::new(200),
+            Some(d) if d >= 190.0 => Scale::new(175),
             Some(d) if d >= 165.0 => Scale::new(150),
             Some(d) if d >= 130.0 => Scale::new(125),
             _ => Scale::new(100),
         }
+    }
+}
+
+/// Nearest entry in a sorted step table; ties round up.
+fn nearest_in(steps: &[u16], value: u16) -> u16 {
+    let mut best = steps[0];
+    for &step in steps {
+        let dist = (i32::from(step) - i32::from(value)).abs();
+        let best_dist = (i32::from(best) - i32::from(value)).abs();
+        if dist < best_dist || (dist == best_dist && step > best) {
+            best = step;
+        }
+    }
+    best
+}
+
+/// `numer / denom` (denom > 0) rounded half away from zero,
+/// exact for the magnitudes display geometry produces.
+fn div_round_half_away(numer: i64, denom: i64) -> i64 {
+    debug_assert!(denom > 0);
+    let q = numer / denom;
+    let r = numer % denom;
+    if 2 * r.abs() >= denom {
+        q + numer.signum()
+    } else {
+        q
     }
 }
 
@@ -701,13 +825,20 @@ impl MonitorSettings {
         }
     }
     /// Size in logical pixels after rotation and scaling.
+    /// Integer edge rounding via [`Scale`]; a hostile stored
+    /// scale (0%, 65535%) is clamped for geometry so this can
+    /// never return an absurd size before `validate` runs.
     pub fn logical_size(&self) -> (u32, u32) {
         let r = self.orientation.apply(self.mode.resolution);
-        let f = self.scale.factor();
         (
-            ((f64::from(r.width) / f).round() as u32).max(1),
-            ((f64::from(r.height) / f).round() as u32).max(1),
+            self.scale.logical_size_from_physical(r.width).max(1),
+            self.scale.logical_size_from_physical(r.height).max(1),
         )
+    }
+    /// Size in physical (device) pixels after rotation.
+    pub fn physical_size(&self) -> (u32, u32) {
+        let r = self.orientation.apply(self.mode.resolution);
+        (r.width.max(1), r.height.max(1))
     }
     /// Rectangle in the virtual desktop: (x, y, width, height).
     pub fn logical_rect(&self) -> (i32, i32, u32, u32) {
@@ -793,7 +924,7 @@ impl DisplaySettings {
             mon.scale = Scale::recommended(mode.resolution, info.diagonal_inches);
             mon.primary = settings.monitors.is_empty();
             mon.position_x = next_x;
-            next_x += mon.logical_size().0 as i32;
+            next_x = next_x.saturating_add(mon.logical_size().0 as i32);
             settings.monitors.push(mon);
         }
         settings
@@ -810,16 +941,253 @@ impl DisplaySettings {
     }
     /// Bounding box of the virtual desktop in logical pixels.
     pub fn desktop_bounds(&self) -> Option<(i32, i32, u32, u32)> {
-        let mut bounds: Option<(i32, i32, i32, i32)> = None; // min_x,min_y,max_x,max_y
+        let mut bounds: Option<(i64, i64, i64, i64)> = None; // min_x,min_y,max_x,max_y
         for m in self.monitors.iter().filter(|m| m.enabled) {
             let (x, y, w, h) = m.logical_rect();
-            let (x2, y2) = (x + w as i32, y + h as i32);
+            // i64 edges: a hostile position near i32::MAX must
+            // not overflow-panic (debug) or wrap (release).
+            let (x, y) = (i64::from(x), i64::from(y));
+            let (x2, y2) = (x + i64::from(w), y + i64::from(h));
             bounds = Some(match bounds {
                 None => (x, y, x2, y2),
                 Some((a, b, c, d)) => (a.min(x), b.min(y), c.max(x2), d.max(y2)),
             });
         }
-        bounds.map(|(a, b, c, d)| (a, b, (c - a) as u32, (d - b) as u32))
+        bounds.map(|(a, b, c, d)| {
+            (
+                a.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                b.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                u32::try_from(c - a).unwrap_or(u32::MAX),
+                u32::try_from(d - b).unwrap_or(u32::MAX),
+            )
+        })
+    }
+}
+
+/// Largest absolute virtual-desktop coordinate (logical px)
+/// this model accepts. Real desktops are a few 10k px across;
+/// beyond this a persisted position is corruption, and letting
+/// it through risks overflow in every rect computation.
+pub const MAX_DESKTOP_COORD: i32 = 65_536;
+/// Most monitors one persisted config may declare. Bounds the
+/// O(n^2) overlap validation against a hostile file.
+pub const MAX_MONITORS: usize = 32;
+
+// ---------------------------------------------------------------------------
+// Mixed-DPI window placement
+// ---------------------------------------------------------------------------
+//
+// Per-monitor scaling means one window has three rects: logical
+// (virtual-desktop, scale-independent), monitor-local logical,
+// and monitor-local physical (what the framebuffer is). The
+// rules below are the Windows per-monitor-v2 / Wayland
+// fractional-scale semantics Crabby chrome follows:
+//
+// * A window keeps its *logical* size when it crosses to a
+//   monitor with a different scale; its physical size changes
+//   by the scale ratio (that is the whole point of DIP).
+// * The monitor a window "belongs" to is the enabled monitor
+//   with the largest overlap area; ties go to the primary,
+//   then to declaration order. A window overlapping nothing
+//   (monitor unplugged, stale restore) belongs to the nearest
+//   monitor by centre distance, so it can be pulled back.
+// * Clamping keeps the whole window inside when it fits; a
+//   window larger than the monitor pins its top-left to the
+//   monitor origin so the title bar stays reachable.
+// * Edge-based rounding (convert left and right separately)
+//   so two windows sharing a logical edge share the physical
+//   edge exactly — no 1px gaps or overlaps at 125/150/175%.
+
+/// A window rectangle in virtual-desktop logical pixels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl WindowRect {
+    pub fn new(x: i32, y: i32, width: u32, height: u32) -> WindowRect {
+        WindowRect {
+            x: x.clamp(-MAX_DESKTOP_COORD, MAX_DESKTOP_COORD),
+            y: y.clamp(-MAX_DESKTOP_COORD, MAX_DESKTOP_COORD),
+            width: width.clamp(1, 65_536),
+            height: height.clamp(1, 65_536),
+        }
+    }
+    pub fn right(self) -> i64 {
+        i64::from(self.x) + i64::from(self.width)
+    }
+    pub fn bottom(self) -> i64 {
+        i64::from(self.y) + i64::from(self.height)
+    }
+    pub fn center(self) -> (i64, i64) {
+        (
+            i64::from(self.x) + i64::from(self.width) / 2,
+            i64::from(self.y) + i64::from(self.height) / 2,
+        )
+    }
+    /// Overlap area with a monitor's logical rect (0 = none).
+    pub fn overlap_area(self, monitor: &MonitorSettings) -> i64 {
+        let (mx, my, mw, mh) = monitor.logical_rect();
+        let w = (self.right().min(i64::from(mx) + i64::from(mw))
+            - i64::from(self.x).max(i64::from(mx)))
+        .max(0);
+        let h = (self.bottom().min(i64::from(my) + i64::from(mh))
+            - i64::from(self.y).max(i64::from(my)))
+        .max(0);
+        w.saturating_mul(h)
+    }
+}
+
+impl DisplaySettings {
+    /// The enabled monitor a window belongs to (largest
+    /// overlap; primary wins ties; nearest centre when it
+    /// overlaps nothing). `None` only when no monitor is
+    /// enabled.
+    pub fn monitor_for_window(&self, rect: WindowRect) -> Option<&MonitorSettings> {
+        let enabled: Vec<&MonitorSettings> = self.monitors.iter().filter(|m| m.enabled).collect();
+        let mut best: Option<(&MonitorSettings, i64)> = None;
+        for m in &enabled {
+            let area = rect.overlap_area(m);
+            let better = match best {
+                None => true,
+                Some((b, best_area)) => {
+                    area > best_area || (area == best_area && m.primary && !b.primary)
+                }
+            };
+            if better {
+                best = Some((m, area));
+            }
+        }
+        match best {
+            Some((m, area)) if area > 0 => Some(m),
+            _ => {
+                // Stranded window: nearest monitor centre.
+                let (cx, cy) = rect.center();
+                enabled.into_iter().min_by_key(|m| {
+                    let (mx, my, mw, mh) = m.logical_rect();
+                    let dx = cx - (i64::from(mx) + i64::from(mw) / 2);
+                    let dy = cy - (i64::from(my) + i64::from(mh) / 2);
+                    // Primary breaks exact ties via a 1-unit bias
+                    // far below any real distance difference.
+                    dx.saturating_mul(dx)
+                        .saturating_add(dy.saturating_mul(dy))
+                        .saturating_sub(i64::from(m.primary))
+                })
+            }
+        }
+    }
+
+    /// Clamp a window fully inside `monitor` when it fits; pin
+    /// top-left to the monitor origin when it does not.
+    pub fn clamp_window_to_monitor(rect: WindowRect, monitor: &MonitorSettings) -> WindowRect {
+        let (mx, my, mw, mh) = monitor.logical_rect();
+        let clamp_axis = |pos: i32, size: u32, origin: i32, span: u32| -> i32 {
+            if size >= span {
+                origin
+            } else {
+                // i64 bounds: a hostile origin near i32::MAX
+                // must not overflow the upper bound.
+                let hi = i64::from(origin) + i64::from(span - size);
+                i64::from(pos).clamp(i64::from(origin), hi) as i32
+            }
+        };
+        WindowRect {
+            x: clamp_axis(rect.x, rect.width, mx, mw),
+            y: clamp_axis(rect.y, rect.height, my, mh),
+            width: rect.width,
+            height: rect.height,
+        }
+    }
+
+    /// Move a window from one monitor to another, preserving
+    /// its logical size and its relative position (fraction of
+    /// the free space on each axis), then clamping inside the
+    /// target. This is what a drag across a mixed-DPI boundary
+    /// or a "move to display 2" command should land on.
+    pub fn move_window_between(
+        rect: WindowRect,
+        from: &MonitorSettings,
+        to: &MonitorSettings,
+    ) -> WindowRect {
+        let axis = |pos: i32,
+                    size: u32,
+                    from_origin: i32,
+                    from_span: u32,
+                    to_origin: i32,
+                    to_span: u32|
+         -> i32 {
+            let free_from = i64::from(from_span) - i64::from(size);
+            let free_to = i64::from(to_span) - i64::from(size);
+            if free_from <= 0 || free_to <= 0 {
+                return to_origin;
+            }
+            let offset = (i64::from(pos) - i64::from(from_origin)).clamp(0, free_from);
+            // Round half up in exact integer arithmetic.
+            let moved = (offset * free_to + free_from / 2) / free_from;
+            to_origin + moved as i32
+        };
+        let (fx, fy, fw, fh) = from.logical_rect();
+        let (tx, ty, tw, th) = to.logical_rect();
+        let moved = WindowRect {
+            x: axis(rect.x, rect.width, fx, fw, tx, tw),
+            y: axis(rect.y, rect.height, fy, fh, ty, th),
+            width: rect.width,
+            height: rect.height,
+        };
+        Self::clamp_window_to_monitor(moved, to)
+    }
+
+    /// Monitor-local physical rect for a logical desktop rect:
+    /// the framebuffer size/offset a backend must allocate.
+    /// Edge-based conversion (see module rules above).
+    pub fn window_physical_rect(rect: WindowRect, monitor: &MonitorSettings) -> WindowRect {
+        let scale = monitor.scale;
+        let left = scale.physical_from_logical(i64::from(rect.x) - i64::from(monitor.position_x));
+        let right = scale.physical_from_logical(rect.right() - i64::from(monitor.position_x));
+        let top = scale.physical_from_logical(i64::from(rect.y) - i64::from(monitor.position_y));
+        let bottom = scale.physical_from_logical(rect.bottom() - i64::from(monitor.position_y));
+        WindowRect {
+            x: i32::try_from(left).unwrap_or(i32::MAX),
+            y: i32::try_from(top).unwrap_or(i32::MAX),
+            width: u32::try_from((right - left).max(1)).unwrap_or(u32::MAX),
+            height: u32::try_from((bottom - top).max(1)).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// Inverse of [`Self::window_physical_rect`].
+    pub fn window_logical_rect(physical: WindowRect, monitor: &MonitorSettings) -> WindowRect {
+        let scale = monitor.scale;
+        let left =
+            i64::from(monitor.position_x) + scale.logical_from_physical(i64::from(physical.x));
+        let right = i64::from(monitor.position_x) + scale.logical_from_physical(physical.right());
+        let top =
+            i64::from(monitor.position_y) + scale.logical_from_physical(i64::from(physical.y));
+        let bottom = i64::from(monitor.position_y) + scale.logical_from_physical(physical.bottom());
+        WindowRect {
+            x: i32::try_from(left).unwrap_or(i32::MAX),
+            y: i32::try_from(top).unwrap_or(i32::MAX),
+            width: u32::try_from((right - left).max(1)).unwrap_or(u32::MAX),
+            height: u32::try_from((bottom - top).max(1)).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// Physical rect after the window's monitor scale changes
+/// (WM_DPICHANGED suggested-rect semantics): logical size is
+/// preserved, physical size scales by the ratio, top-left
+/// physical position is the caller's to place (the OS suggests
+/// one; here it is preserved so the caller can diff).
+pub fn rescale_physical_rect(rect: WindowRect, from: Scale, to: Scale) -> WindowRect {
+    let logical_w = from.logical_from_physical(i64::from(rect.width));
+    let logical_h = from.logical_from_physical(i64::from(rect.height));
+    WindowRect {
+        x: rect.x,
+        y: rect.y,
+        width: u32::try_from(to.physical_from_logical(logical_w).max(1)).unwrap_or(u32::MAX),
+        height: u32::try_from(to.physical_from_logical(logical_h).max(1)).unwrap_or(u32::MAX),
     }
 }
 
@@ -853,6 +1221,7 @@ pub enum DisplayError {
     InvalidGamma(MonitorId),
     MissingIccProfile(MonitorId),
     OverlappingDisplays(MonitorId, MonitorId),
+    InvalidPosition(MonitorId, i32, i32),
     MirrorResolutionMismatch,
     InvalidSleepTimeout(u16),
     ParseError { line: usize, message: String },
@@ -893,6 +1262,12 @@ impl fmt::Display for DisplayError {
             InvalidGamma(id) => write!(f, "invalid gamma for {id}"),
             MissingIccProfile(id) => write!(f, "custom ICC profile not set for {id}"),
             OverlappingDisplays(a, b) => write!(f, "displays {a} and {b} overlap"),
+            InvalidPosition(id, x, y) => {
+                write!(
+                    f,
+                    "display {id} position ({x}, {y}) is outside the virtual desktop"
+                )
+            }
             MirrorResolutionMismatch => {
                 write!(f, "mirrored displays must share a resolution")
             }
@@ -906,9 +1281,19 @@ impl fmt::Display for DisplayError {
 impl std::error::Error for DisplayError {}
 
 fn rects_overlap(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
-    let (ax, ay, aw, ah) = a;
-    let (bx, by, bw, bh) = b;
-    ax < bx + bw as i32 && bx < ax + aw as i32 && ay < by + bh as i32 && by < ay + ah as i32
+    let (ax, ay, aw, ah) = (
+        i64::from(a.0),
+        i64::from(a.1),
+        i64::from(a.2),
+        i64::from(a.3),
+    );
+    let (bx, by, bw, bh) = (
+        i64::from(b.0),
+        i64::from(b.1),
+        i64::from(b.2),
+        i64::from(b.3),
+    );
+    ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
 }
 
 impl DisplaySettings {
@@ -969,6 +1354,15 @@ impl DisplaySettings {
             }
             if !m.scale.is_valid() {
                 return Err(DisplayError::InvalidScale(m.id.clone(), m.scale.percent));
+            }
+            if !(-MAX_DESKTOP_COORD..=MAX_DESKTOP_COORD).contains(&m.position_x)
+                || !(-MAX_DESKTOP_COORD..=MAX_DESKTOP_COORD).contains(&m.position_y)
+            {
+                return Err(DisplayError::InvalidPosition(
+                    m.id.clone(),
+                    m.position_x,
+                    m.position_y,
+                ));
             }
             if !m.advanced.fractional_scaling && m.scale.percent % 100 != 0 {
                 return Err(DisplayError::FractionalScaleNotAllowed(
@@ -1200,9 +1594,15 @@ impl DisplaySettings {
             message: msg.to_string(),
         };
 
+        // First occurrence of a known key wins: appended
+        // duplicate lines (a second writer, a hostile edit)
+        // cannot rewrite earlier settings. Unknown keys stay
+        // ignored for forward compatibility.
+        let mut seen_keys: Vec<String> = Vec::new();
         for (idx, raw) in text.lines().enumerate() {
             let line = idx + 1;
-            let trimmed = raw.trim();
+            // Tolerate a UTF-8 BOM (Windows editors) on line 1.
+            let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
@@ -1211,6 +1611,53 @@ impl DisplaySettings {
             };
             let key = key.trim();
             let value = value.trim();
+            const KNOWN_TOP: &[&str] = &[
+                "arrangement",
+                "sleep_after_minutes",
+                "lock_on_sleep",
+                "night_light.enabled",
+                "night_light.temperature_k",
+                "night_light.schedule",
+                "night_light.start_minute",
+                "night_light.end_minute",
+            ];
+            const KNOWN_MONITOR_FIELDS: &[&str] = &[
+                "enabled",
+                "primary",
+                "resolution",
+                "refresh_millihz",
+                "scale_percent",
+                "orientation",
+                "position_x",
+                "position_y",
+                "brightness_percent",
+                "color_space",
+                "icc_profile",
+                "color_temperature_k",
+                "gamma",
+                "hdr_mode",
+                "hdr_panel_supports",
+                "hdr_peak_nits",
+                "hdr_sdr_brightness_percent",
+                "vrr",
+                "vrr_panel_supports",
+                "fractional_scaling",
+                "color_depth_bits",
+                "rgb_range",
+                "overscan_percent",
+                "prevent_sleep",
+            ];
+            let known = KNOWN_TOP.contains(&key)
+                || key
+                    .strip_prefix("monitor.")
+                    .and_then(|rest| rest.split_once('.'))
+                    .is_some_and(|(_, field)| KNOWN_MONITOR_FIELDS.contains(&field));
+            if known {
+                if seen_keys.iter().any(|k| k == key) {
+                    continue;
+                }
+                seen_keys.push(key.to_string());
+            }
             let parse_num = |v: &str| -> Result<i64, DisplayError> {
                 v.parse::<i64>().map_err(|_| err(line, "expected a number"))
             };
@@ -1252,6 +1699,17 @@ impl DisplaySettings {
                         let Some((id, field)) = rest.split_once('.') else {
                             return Err(err(line, "expected monitor.<id>.<field>"));
                         };
+                        // The writer only emits canonical ids
+                        // (MonitorId-sanitised, bounded). A
+                        // non-canonical id would sanitise into a
+                        // *different* monitor's id and collide
+                        // with it, so refuse it by name.
+                        if id.is_empty() || id.len() > 64 || MonitorId::new(id).0 != id {
+                            return Err(err(line, "non-canonical monitor id"));
+                        }
+                        if !monitors.contains_key(id) && monitors.len() >= MAX_MONITORS {
+                            return Err(err(line, "too many displays"));
+                        }
                         if !monitors.contains_key(id) {
                             order.push(id.to_string());
                             monitors.insert(
@@ -1291,8 +1749,16 @@ impl DisplaySettings {
                                 m.orientation = Orientation::from_name(value)
                                     .ok_or_else(|| err(line, "unknown orientation"))?
                             }
-                            "position_x" => m.position_x = parse_num(value)? as i32,
-                            "position_y" => m.position_y = parse_num(value)? as i32,
+                            "position_x" => {
+                                m.position_x = parse_num(value)?
+                                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                                    as i32
+                            }
+                            "position_y" => {
+                                m.position_y = parse_num(value)?
+                                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                                    as i32
+                            }
                             "brightness_percent" => {
                                 m.brightness_pct = Some(parse_num(value)?.clamp(0, 255) as u8)
                             }
@@ -1300,17 +1766,25 @@ impl DisplaySettings {
                                 m.color.space = ColorSpace::from_name(value)
                                     .ok_or_else(|| err(line, "unknown color space"))?
                             }
-                            "icc_profile" => m.color.icc_profile = Some(value.to_string()),
+                            "icc_profile" => {
+                                if value.chars().count() > 1024 {
+                                    return Err(err(line, "icc profile path too long"));
+                                }
+                                m.color.icc_profile = Some(value.to_string())
+                            }
                             "color_temperature_k" => {
                                 m.color.temperature_k =
                                     Some(parse_num(value)?.clamp(0, i64::from(u16::MAX)) as u16)
                             }
                             "gamma" => {
-                                m.color.gamma = Some(
-                                    value
-                                        .parse::<f32>()
-                                        .map_err(|_| err(line, "expected gamma number"))?,
-                                )
+                                // "NaN"/"inf" parse as f32; they
+                                // are not gamma values.
+                                let gamma = value
+                                    .parse::<f32>()
+                                    .ok()
+                                    .filter(|g| g.is_finite())
+                                    .ok_or_else(|| err(line, "expected gamma number"))?;
+                                m.color.gamma = Some(gamma)
                             }
                             "hdr_mode" => {
                                 m.hdr.mode = HdrMode::from_name(value)
@@ -1510,8 +1984,13 @@ pub fn connector_name_from_sysfs(entry: &str) -> Option<String> {
 /// as a placeholder the compositor backend must replace with real
 /// rates; callers must not present 60 Hz as measured fact.
 pub fn parse_drm_modes(text: &str) -> Vec<DisplayMode> {
+    // Bounded: a hostile modes file cannot grow the list (or
+    // the dedupe scan) without limit.
     let mut modes: Vec<DisplayMode> = Vec::new();
-    for line in text.lines() {
+    for line in text.lines().take(4096) {
+        if modes.len() >= 256 {
+            break;
+        }
         let Some(res) = Resolution::parse(line) else {
             continue;
         };
@@ -1554,23 +2033,43 @@ pub fn edid_monitor_name(edid: &[u8]) -> Option<String> {
     if edid.len() < 128 {
         return None;
     }
-    // Four 18-byte descriptors start at offset 54.
+    // Same fixed-header check as edid_manufacturer: random
+    // bytes with an 0xFC tag are not a monitor name.
+    const HEADER: [u8; 8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
+    if edid[..8] != HEADER {
+        return None;
+    }
+    // Four 18-byte descriptors start at offset 54. Conflicting
+    // name descriptors are ambiguous; control/non-ASCII bytes
+    // are not a display name.
+    let mut found: Option<String> = None;
     for i in 0..4 {
         let start = 54 + i * 18;
         let block = &edid[start..start + 18];
         if block[0] == 0 && block[1] == 0 && block[2] == 0 && block[3] == 0xFC {
-            let text: String = block[5..]
+            if block[4] != 0 {
+                return None;
+            }
+            let raw: Vec<u8> = block[5..]
                 .iter()
                 .take_while(|&&b| b != 0x0A && b != 0)
-                .map(|&b| b as char)
+                .copied()
                 .collect();
-            let name = text.trim().to_string();
-            if !name.is_empty() {
-                return Some(name);
+            if raw.iter().any(|&b| !(0x20..0x7F).contains(&b)) {
+                return None;
+            }
+            let name = String::from_utf8_lossy(&raw).trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            match &found {
+                Some(prev) if *prev != name => return None,
+                Some(_) => {}
+                None => found = Some(name),
             }
         }
     }
-    None
+    found
 }
 
 /// Read connected displays from a DRM sysfs root (normally
@@ -2048,21 +2547,55 @@ fn valid_output_name(name: &str) -> bool {
 /// Current mode for one output from `xrandr --query` text: the
 /// mode line carrying `*`. Returns (resolution, refresh Hz).
 pub fn parse_xrandr_current(text: &str, output: &str) -> Option<(Resolution, u32)> {
+    // Exactly one section for the output and exactly one
+    // current (`*`) rate in it, spelled as a plain decimal
+    // in range: NaN/inf/signed/scientific rates and duplicate
+    // sections are ambiguous, not a current mode.
     let mut in_output = false;
-    for line in text.lines() {
+    let mut seen_output = false;
+    let mut found: Option<(Resolution, u32)> = None;
+    for line in text.lines().take(8192) {
         if !line.starts_with(char::is_whitespace) {
-            in_output = line.split_whitespace().next() == Some(output);
+            let is_output = line.split_whitespace().next() == Some(output);
+            if is_output {
+                if seen_output {
+                    return None;
+                }
+                seen_output = true;
+            }
+            in_output = is_output;
             continue;
         }
         if in_output && line.contains('*') {
+            if found.is_some() {
+                return None;
+            }
             let mut parts = line.split_whitespace();
             let res = Resolution::parse(parts.next()?)?;
-            let rate = parts.find(|t| t.contains('*'))?;
-            let hz: f64 = rate.trim_end_matches(['*', '+']).parse().ok()?;
-            return Some((res, hz.round() as u32));
+            let mut rates = parts.filter(|t| t.contains('*'));
+            let rate = rates.next()?;
+            if rates.next().is_some() {
+                return None;
+            }
+            let rate = rate.strip_suffix('+').unwrap_or(rate);
+            let num = rate.strip_suffix('*')?;
+            let (whole, frac) = num.split_once('.')?;
+            if whole.is_empty()
+                || !whole.bytes().all(|b| b.is_ascii_digit())
+                || (whole.len() > 1 && whole.starts_with('0'))
+                || frac.len() != 2
+                || !frac.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let hz: f64 = num.parse().ok()?;
+            if !(10.0..=1000.0).contains(&hz) {
+                return None;
+            }
+            found = Some((res, hz.round() as u32));
         }
     }
-    None
+    found
 }
 
 /// First persistent screen id + its resolution from
@@ -2131,19 +2664,39 @@ Write-Output ("CRABBY_MODE " + $code + " " + $cur.dmPelsWidth + "x" + $cur.dmPel
 /// Parse the template's `CRABBY_MODE` line:
 /// (result code, width, height, Hz, orientation).
 pub fn parse_windows_mode_result(text: &str) -> Option<(i32, u32, u32, u32, u32)> {
-    let line = text.lines().find(|l| l.trim().starts_with("CRABBY_MODE"))?;
-    let mut parts = line.split_whitespace();
-    parts.next()?;
-    let code: i32 = parts.next()?.parse().ok()?;
-    let (res, hz) = parts.next()?.split_once('@')?;
+    // Exactly one marker line, exact field count, canonical
+    // integers, Hz/orientation in the ranges the script can
+    // legitimately report.
+    let mut lines = text
+        .lines()
+        .filter(|l| l.trim_start().starts_with("CRABBY_MODE"));
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let canonical = |v: &str| {
+        let digits = v.strip_prefix('-').unwrap_or(v);
+        !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && !(digits.len() > 1 && digits.starts_with('0'))
+            && v != "-0"
+    };
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() != 4 || parts[0] != "CRABBY_MODE" || !canonical(parts[1]) {
+        return None;
+    }
+    let code: i32 = parts[1].parse().ok()?;
+    let (res, hz) = parts[2].split_once('@')?;
     let res = Resolution::parse(res)?;
-    Some((
-        code,
-        res.width,
-        res.height,
-        hz.parse().ok()?,
-        parts.next()?.parse().ok()?,
-    ))
+    if !canonical(hz) || !canonical(parts[3]) {
+        return None;
+    }
+    let hz: u32 = hz.parse().ok()?;
+    let orientation: u32 = parts[3].parse().ok()?;
+    if !(10..=1000).contains(&hz) || orientation > 3 {
+        return None;
+    }
+    Some((code, res.width, res.height, hz, orientation))
 }
 
 fn powershell_argv(script: &str) -> Vec<String> {
@@ -2934,8 +3487,10 @@ pub fn apply_display_extras_host_with(
         a.leg_refused("color space, ICC profile, gamma and temperature",
             "ICC assignment belongs to colord/ColorSync profile stores; not writing profile blobs from Settings");
         if os != OsKind::Linux {
-            a.leg_refused("night light",
-                "no documented stock command on this OS; preference stored");
+            a.leg_refused(
+                "night light",
+                "no documented stock command on this OS; preference stored",
+            );
         }
     }
     a.finish("Display extras")
@@ -3578,7 +4133,9 @@ mod exec_tests {
         };
         let legs = night_light_gsettings(&nl);
         assert_eq!(legs[0].1, "uint32 4700");
-        assert!(legs.iter().any(|(k, v)| *k == "night-light-schedule-from" && v == "20.5000"));
+        assert!(legs
+            .iter()
+            .any(|(k, v)| *k == "night-light-schedule-from" && v == "20.5000"));
         assert_eq!(legs.last().unwrap().0, "night-light-enabled");
         let mut runner = MockRunner::new();
         for (key, value) in &legs {
@@ -3602,5 +4159,298 @@ mod exec_tests {
             apply_display_scale_with(&MockRunner::new(), Platform::Linux, Scale::new(125)).status,
             ExecStatus::Refused
         );
+    }
+    #[test]
+    fn scale_presets_steps_and_dpi() {
+        assert_eq!(Scale::PRESETS, [100, 125, 150, 175, 200]);
+        assert!(Scale::STEPS.iter().all(|&p| (50..=300).contains(&p)));
+        for (pct, dpi) in [(100, 96), (125, 120), (150, 144), (175, 168), (200, 192)] {
+            assert_eq!(Scale::new(pct).dpi(), dpi);
+            assert!(Scale::new(pct).is_preset());
+        }
+        assert_eq!(Scale::new(137).snapped().percent, 125);
+        assert_eq!(Scale::new(138).snapped().percent, 150);
+        assert_eq!(Scale::new(163).nearest_preset().percent, 175);
+        assert_eq!(Scale::from_factor(1.25).unwrap().percent, 125);
+        assert_eq!(Scale::from_factor(1.5).unwrap().percent, 150);
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -1.0, 0.25, 4.0] {
+            assert_eq!(Scale::from_factor(bad), None, "{bad}");
+        }
+        // Hostile stored percent: geometry clamps, validity reports.
+        let hostile = Scale { percent: 0 };
+        assert!(!hostile.is_valid());
+        assert_eq!(hostile.effective_percent(), 50);
+        assert_eq!(hostile.logical_size_from_physical(1920), 3840);
+        let hostile = Scale { percent: 65_535 };
+        assert_eq!(hostile.effective_percent(), 300);
+        assert_eq!(hostile.logical_size_from_physical(1920), 640);
+        // Recommended: 175% tier exists; absurd diagonals ignored.
+        assert_eq!(
+            Scale::recommended(Resolution::new(2560, 1440), Some(14.0)).percent,
+            175
+        );
+        assert_eq!(
+            Scale::recommended(Resolution::new(3840, 2160), Some(f64::NAN)).percent,
+            100
+        );
+        assert_eq!(
+            Scale::recommended(Resolution::new(3840, 2160), Some(10_000.0)).percent,
+            100
+        );
+    }
+
+    #[test]
+    fn scale_rounding_is_edge_exact_at_every_preset() {
+        for pct in Scale::PRESETS {
+            let scale = Scale::new(pct);
+            // Round trip physical->logical->physical within 1px,
+            // and logical sizes of common panels are exact.
+            for physical in [1i64, 3, 100, 1366, 1920, 2560, 3840] {
+                let logical = scale.logical_from_physical(physical);
+                let back = scale.physical_from_logical(logical);
+                assert!(
+                    (back - physical).abs() <= 1,
+                    "{pct}% {physical}->{logical}->{back}"
+                );
+            }
+            // Adjacent windows sharing a logical edge share the
+            // physical edge (edge conversion, not origin+size).
+            let mon = {
+                let mut m = MonitorSettings::new(
+                    MonitorId::new("DP-1"),
+                    DisplayMode::new(Resolution::new(3840, 2160), RefreshRate::from_hz(60)),
+                );
+                m.scale = scale;
+                m
+            };
+            let a = WindowRect::new(0, 0, 333, 200);
+            let b = WindowRect::new(333, 0, 333, 200);
+            let pa = DisplaySettings::window_physical_rect(a, &mon);
+            let pb = DisplaySettings::window_physical_rect(b, &mon);
+            assert_eq!(pa.x + pa.width as i32, pb.x, "{pct}% shared edge");
+            // Inverse conversion recovers the logical rect.
+            let back = DisplaySettings::window_logical_rect(pa, &mon);
+            assert!((back.x - a.x).abs() <= 1 && (back.width as i64 - 333).abs() <= 1);
+        }
+        // Known logical sizes.
+        assert_eq!(Scale::new(125).logical_size_from_physical(1920), 1536);
+        assert_eq!(Scale::new(150).logical_size_from_physical(3840), 2560);
+        assert_eq!(Scale::new(175).logical_size_from_physical(2560), 1463);
+        assert_eq!(Scale::new(200).logical_size_from_physical(3840), 1920);
+        // Non-zero never collapses to zero.
+        assert_eq!(Scale::new(300).logical_size_from_physical(1), 1);
+        assert_eq!(Scale::new(50).physical_size_from_logical(1), 1);
+        assert_eq!(Scale::new(125).logical_size_from_physical(0), 0);
+    }
+
+    fn mixed_dpi_settings() -> DisplaySettings {
+        // Laptop 4K at 200% (logical 1920x1080) + external
+        // 1440p at 100% to its right.
+        let mut laptop = MonitorSettings::new(
+            MonitorId::new("eDP-1"),
+            DisplayMode::new(Resolution::new(3840, 2160), RefreshRate::from_hz(60)),
+        );
+        laptop.primary = true;
+        laptop.scale = Scale::new(200);
+        let mut external = MonitorSettings::new(
+            MonitorId::new("HDMI-A-1"),
+            DisplayMode::new(Resolution::new(2560, 1440), RefreshRate::from_hz(60)),
+        );
+        external.position_x = 1920;
+        DisplaySettings {
+            monitors: vec![laptop, external],
+            ..DisplaySettings::default()
+        }
+    }
+
+    #[test]
+    fn mixed_dpi_window_ownership_and_moves() {
+        let settings = mixed_dpi_settings();
+        assert_eq!(settings.monitors[0].logical_size(), (1920, 1080));
+        // Mostly on the external monitor -> belongs there.
+        let rect = WindowRect::new(1800, 100, 800, 600);
+        assert_eq!(settings.monitor_for_window(rect).unwrap().id.0, "HDMI-A-1");
+        // Stranded (monitor unplugged): nearest centre wins.
+        let stranded = WindowRect::new(9000, 9000, 800, 600);
+        assert_eq!(
+            settings.monitor_for_window(stranded).unwrap().id.0,
+            "HDMI-A-1"
+        );
+        // Move preserves logical size + relative position.
+        let from = &settings.monitors[0];
+        let to = &settings.monitors[1];
+        let centred = WindowRect::new(560, 240, 800, 600);
+        let moved = DisplaySettings::move_window_between(centred, from, to);
+        assert_eq!((moved.width, moved.height), (800, 600));
+        assert_eq!(moved.x, 1920 + (2560 - 800) / 2);
+        assert_eq!(moved.y, (1440 - 600) / 2);
+        // Physical size doubles on the 200% panel, same logical.
+        let on_laptop = DisplaySettings::window_physical_rect(centred, from);
+        assert_eq!((on_laptop.width, on_laptop.height), (1600, 1200));
+        let on_external = DisplaySettings::window_physical_rect(moved, to);
+        assert_eq!((on_external.width, on_external.height), (800, 600));
+        // Clamp: partially off-screen pulls fully inside;
+        // oversized pins top-left (title bar reachable).
+        let clamped =
+            DisplaySettings::clamp_window_to_monitor(WindowRect::new(-500, 900, 800, 600), from);
+        assert_eq!((clamped.x, clamped.y), (0, 480));
+        let huge =
+            DisplaySettings::clamp_window_to_monitor(WindowRect::new(300, 300, 4000, 3000), from);
+        assert_eq!((huge.x, huge.y), (0, 0));
+        // Scale-change suggested rect: logical preserved.
+        let rescaled = rescale_physical_rect(
+            WindowRect::new(0, 0, 1600, 1200),
+            Scale::new(200),
+            Scale::new(125),
+        );
+        assert_eq!((rescaled.width, rescaled.height), (1000, 750));
+    }
+
+    #[test]
+    fn hostile_display_config_is_bounded() {
+        // Duplicate keys: first wins.
+        let parsed = DisplaySettings::from_config_str(
+            "monitor.DP-1.scale_percent=125\nmonitor.DP-1.scale_percent=300\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.monitors[0].scale.percent, 125);
+        // BOM tolerated.
+        let parsed = DisplaySettings::from_config_str("\u{feff}arrangement=mirror\n").unwrap();
+        assert_eq!(parsed.arrangement, ArrangementMode::Mirror);
+        // Huge positions clamp to i32 range (no wrap), then
+        // validation refuses them by name.
+        let parsed = DisplaySettings::from_config_str(
+            "monitor.DP-1.primary=true\nmonitor.DP-1.position_x=99999999999\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.monitors[0].position_x, i32::MAX);
+        assert!(matches!(
+            parsed.validate(&[]),
+            Err(DisplayError::InvalidPosition(..))
+        ));
+        // Non-canonical monitor id (would sanitise-collide).
+        assert!(DisplaySettings::from_config_str("monitor.HDMI A 1.enabled=true\n").is_err());
+        assert!(DisplaySettings::from_config_str("monitor..enabled=true\n").is_err());
+        // NaN gamma refused; monitor flood refused.
+        assert!(DisplaySettings::from_config_str("monitor.DP-1.gamma=NaN\n").is_err());
+        let mut flood = String::new();
+        for i in 0..(MAX_MONITORS + 1) {
+            flood.push_str(&format!("monitor.DP-{i}.enabled=true\n"));
+        }
+        assert!(DisplaySettings::from_config_str(&flood).is_err());
+        // Hostile scale in file: geometry stays sane pre-validate.
+        let parsed = DisplaySettings::from_config_str("monitor.DP-1.scale_percent=0\n").unwrap();
+        let (w, h) = parsed.monitors[0].logical_size();
+        assert!(w <= 7680 && h <= 4320, "{w}x{h}");
+        assert!(parsed.validate(&[]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_resolution_canonical_and_valid() {
+        assert_eq!(
+            Resolution::parse("1920x1080"),
+            Some(Resolution::new(1920, 1080))
+        );
+        for bad in [
+            "0x0",
+            "319x200",
+            "16385x1080",
+            "+1920x1080",
+            "01920x1080",
+            "1920 x 1080",
+            "1920X1080",
+            "1920x1080 junk",
+        ] {
+            assert_eq!(Resolution::parse(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn proof11_refresh_from_hz_no_overflow() {
+        assert_eq!(RefreshRate::from_hz(60).millihz, 60000);
+        assert!(!RefreshRate::from_hz(u32::MAX).is_valid());
+        assert_eq!(RefreshRate::from_hz(u32::MAX).millihz, u32::MAX);
+    }
+    #[test]
+    fn proof11_xrandr_rate_exact_and_unambiguous() {
+        let ok = "HDMI-A-1 connected\n   1920x1080     60.00*+  59.94\n";
+        assert_eq!(
+            parse_xrandr_current(ok, "HDMI-A-1"),
+            Some((Resolution::new(1920, 1080), 60))
+        );
+        for rate in [
+            "NaN*", "inf*", "-60.00*", "0.00*", "1e3*", "1001.00*", "60.00**",
+        ] {
+            let text = format!("HDMI-A-1 connected\n   1920x1080     {rate}\n");
+            assert_eq!(parse_xrandr_current(&text, "HDMI-A-1"), None, "{rate}");
+        }
+        let dup = "HDMI-A-1 connected\n   1920x1080     60.00*\nHDMI-A-1 connected\n   1280x720     60.00*\n";
+        assert_eq!(
+            parse_xrandr_current(dup, "HDMI-A-1"),
+            None,
+            "duplicate output section"
+        );
+        let two = "HDMI-A-1 connected\n   1920x1080     60.00*  59.94*\n";
+        assert_eq!(
+            parse_xrandr_current(two, "HDMI-A-1"),
+            None,
+            "two current rates"
+        );
+    }
+    #[test]
+    fn proof11_windows_mode_exact() {
+        assert_eq!(
+            parse_windows_mode_result("CRABBY_MODE 0 1920x1080@60 0"),
+            Some((0, 1920, 1080, 60, 0))
+        );
+        for bad in [
+            "CRABBY_MODE 0 1920x1080@60 0 extra",
+            "CRABBY_MODE 0 1920x1080@60 4",
+            "CRABBY_MODE 0 1920x1080@0 0",
+            "CRABBY_MODE 0 1920x1080@1001 0",
+            "CRABBY_MODE +0 1920x1080@60 0",
+            "CRABBY_MODEJUNK 0 1920x1080@60 0",
+            "CRABBY_MODE 0 1920x1080@60 0\nCRABBY_MODE 0 1280x720@60 0",
+        ] {
+            assert_eq!(parse_windows_mode_result(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn proof11_edid_name_needs_header_and_clean_descriptor() {
+        let mut edid = vec![0u8; 128];
+        edid[54 + 3] = 0xFC;
+        edid[54 + 5..54 + 10].copy_from_slice(b"DELL\n");
+        assert_eq!(
+            edid_monitor_name(&edid),
+            None,
+            "name decoded without EDID header"
+        );
+        edid[..8].copy_from_slice(&[0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0]);
+        assert_eq!(edid_monitor_name(&edid).as_deref(), Some("DELL"));
+        let mut ctrl = edid.clone();
+        ctrl[54 + 5] = 0x1b;
+        assert_eq!(edid_monitor_name(&ctrl), None, "control char in name");
+        let mut dup = edid.clone();
+        dup[72 + 3] = 0xFC;
+        dup[72 + 5..72 + 10].copy_from_slice(b"EVIL\n");
+        assert_eq!(
+            edid_monitor_name(&dup),
+            None,
+            "conflicting name descriptors"
+        );
+    }
+    #[test]
+    fn proof11_drm_modes_bounded_and_valid() {
+        let mut text = String::from("0x0\n99999x99999\n");
+        for i in 0..2000 {
+            text.push_str(&format!("{}x{}\n", 320 + i, 200 + i));
+        }
+        let modes = parse_drm_modes(&text);
+        assert!(modes.len() <= 256, "unbounded modes {}", modes.len());
+        assert!(modes.iter().all(|m| m.resolution.is_valid()));
+        assert!(modes[0].preferred);
     }
 }

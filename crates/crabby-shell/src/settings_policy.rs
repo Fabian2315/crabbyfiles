@@ -249,10 +249,21 @@ pub struct PolicySet {
 
 impl PolicySet {
     pub fn get(&self, scope: PolicyScope, id: &str) -> PolicyState {
+        // `entries` is pub, so a forged entry can carry a
+        // state `set` would have refused (a Toggle with a
+        // value, a value with control characters, an unknown
+        // id). Only entries that pass the same validation as
+        // `set` count; anything else reads Not Configured
+        // rather than becoming the effective policy.
+        let Some(def) = policy_def(id) else {
+            return PolicyState::NotConfigured;
+        };
         self.entries
             .iter()
-            .find(|(s, i, _)| *s == scope && i == id)
-            .map(|(_, _, st)| st.clone())
+            .filter(|(s, i, _)| *s == scope && i == id)
+            .map(|(_, _, st)| st)
+            .find(|st| st.is_configured() && validate(def, st).is_ok())
+            .cloned()
             .unwrap_or(PolicyState::NotConfigured)
     }
 
@@ -301,13 +312,33 @@ impl PolicySet {
     }
 
     pub fn configured_count(&self, scope: PolicyScope) -> usize {
-        self.entries.iter().filter(|(s, _, _)| *s == scope).count()
+        // Count what `get` would honour, not raw (possibly
+        // forged or duplicated) entries.
+        POLICY_CATALOG
+            .iter()
+            .filter(|def| self.get(scope, def.id).is_configured())
+            .count()
     }
 
     pub fn to_text(&self) -> String {
+        // Serialize only entries `get` would honour, first
+        // valid entry per scope+id. A forged value carrying
+        // a newline must not inject a second policy line
+        // that flips the reloaded state, and a forged
+        // duplicate must not sort ahead of the real entry.
+        let mut seen: Vec<(PolicyScope, &str)> = Vec::new();
         let mut lines: Vec<String> = self
             .entries
             .iter()
+            .filter(|(scope, id, state)| {
+                state.is_configured()
+                    && policy_def(id).is_some_and(|def| validate(def, state).is_ok())
+                    && !seen.contains(&(*scope, id.as_str()))
+                    && {
+                        seen.push((*scope, id.as_str()));
+                        true
+                    }
+            })
             .map(|(scope, id, state)| {
                 let value = match state {
                     PolicyState::Enabled(Some(v)) => format!("enabled:{v}"),
@@ -345,6 +376,15 @@ impl PolicySet {
                     "enabled" => PolicyState::Enabled(None),
                     _ => PolicyState::Enabled(Some(value.strip_prefix("enabled:")?.to_string())),
                 };
+                // A duplicate scope+id line is corrupt, not
+                // last-wins: an appended `=enabled` must not
+                // silently flip an earlier `=disabled` past
+                // the gate's fail-closed-on-corrupt check.
+                // The first line stands; the duplicate counts
+                // as skipped.
+                if set.get(scope, id).is_configured() {
+                    return None;
+                }
                 set.set(scope, id, state).ok()?;
                 Some(())
             })();
@@ -397,12 +437,18 @@ impl PolicySettings {
         }
         let mut s = PolicySettings::default();
         let mut skipped = 0usize;
+        let mut seen_open_scope = false;
         let mut rest = Vec::new();
         for line in text.lines() {
             match line.trim().split_once('=') {
                 Some(("policy.open_scope", v)) => match PolicyScope::from_slug(v.trim()) {
-                    Some(scope) => s.open_scope = scope,
-                    None => skipped += 1,
+                    // Duplicate open_scope is corrupt like any
+                    // duplicate policy line: first stands.
+                    Some(scope) if !seen_open_scope => {
+                        seen_open_scope = true;
+                        s.open_scope = scope;
+                    }
+                    _ => skipped += 1,
                 },
                 _ => rest.push(line),
             }
@@ -550,16 +596,27 @@ impl PolicySettings {
                 "policy.configured_count",
                 "Configured policies",
                 "Only policies Crabby actually honours are offered; computer scope wins over user scope",
-                format!("{} configured", self.set.entries.len()),
+                format!(
+                    "{} configured",
+                    self.set.configured_count(PolicyScope::Computer)
+                        + self.set.configured_count(PolicyScope::User)
+                ),
             ),
         ];
-        for (scope, id, _state) in self.set.entries.iter().take(32) {
-            rows.push(row_info(
-                &format!("policy.entry.{}.{}", scope.slug(), id),
-                id,
-                scope.label(),
-                "Configured".into(),
-            ));
+        // Rows come from the catalog via `get`, so a forged
+        // entry (unknown id, invalid value) cannot mint a
+        // row or smuggle text into a row id.
+        for scope in [PolicyScope::Computer, PolicyScope::User] {
+            for def in POLICY_CATALOG {
+                if self.set.get(scope, def.id).is_configured() {
+                    rows.push(row_info(
+                        &format!("policy.entry.{}.{}", scope.slug(), def.id),
+                        def.id,
+                        scope.label(),
+                        "Configured".into(),
+                    ));
+                }
+            }
         }
         rows
     }
@@ -594,5 +651,58 @@ mod integrity_tests {
             PolicySettings::from_text_counted("policy.computer.agent.access=disabled\n").unwrap();
         assert_eq!(skipped, 0);
         assert_eq!(s.set.effective("agent.access").0, PolicyState::Disabled);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn duplicate_policy_lines_are_corrupt_not_last_wins() {
+        let text = "policy.computer.agent.access=disabled\npolicy.computer.agent.access=enabled\n";
+        let (set, skipped) = PolicySet::from_text(text).unwrap();
+        assert!(
+            skipped >= 1,
+            "duplicate must count as skipped, got {skipped}"
+        );
+        assert_eq!(
+            set.effective("agent.access").0,
+            PolicyState::Disabled,
+            "first (denying) line must stand"
+        );
+        let (settings, skipped) = PolicySettings::from_text_counted(
+            "policy.open_scope=user\npolicy.open_scope=computer\n",
+        )
+        .unwrap();
+        assert!(skipped >= 1);
+        assert_eq!(settings.open_scope, PolicyScope::User);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_forged_entries_cannot_inject_policy_lines() {
+        let mut set = PolicySet::default();
+        // Direct pub-field forgery: value smuggles a second line
+        // that sorts first and would flip the reloaded state.
+        set.entries.push((
+            PolicyScope::Computer,
+            "agent.access".into(),
+            PolicyState::Enabled(Some("x\npolicy.computer.agent.access=disabled".into())),
+        ));
+        let (reloaded, _) = PolicySet::from_text(&set.to_text()).unwrap();
+        assert_ne!(
+            reloaded.effective("agent.access").0,
+            PolicyState::Disabled,
+            "injected line flipped effective policy: {:?}",
+            set.to_text()
+        );
+        // The forged entry itself is not a valid effective state.
+        assert_ne!(
+            set.effective("agent.access").0,
+            PolicyState::Enabled(Some("x\npolicy.computer.agent.access=disabled".into()))
+        );
     }
 }
