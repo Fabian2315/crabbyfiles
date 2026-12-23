@@ -221,11 +221,8 @@ mod tests {
     #[test]
     fn proof20_bundle_refuses_prose_password() {
         let h = history_of(&[&wifi()]);
-        let packed = crate::bundle::pack_bundle(
-            &h.entries,
-            &[crate::bundle::Representation::Plain],
-            1_000,
-        );
+        let packed =
+            crate::bundle::pack_bundle(&h.entries, &[crate::bundle::Representation::Plain], 1_000);
         assert!(packed.is_err(), "{packed:?}");
     }
 
@@ -239,15 +236,14 @@ mod tests {
         assert!(
             crate::share::redact_text(&wifi(), crate::share::RedactionPolicy::default()).is_err()
         );
-        assert!(crate::vault::scan_text(&wifi())
-            .map(|p| !p.spans.is_empty())
-            .unwrap_or(true));
+        assert!(crate::vault::tokenize_text(&wifi()).is_err());
     }
 
     #[test]
     fn proof20_transform_refuses_prose_password() {
-        assert!(crate::transform::apply_text(&wifi(), crate::transform::Transform::Slugify)
-            .is_err());
+        assert!(
+            crate::transform::apply_text(&wifi(), crate::transform::Transform::Slugify).is_err()
+        );
         assert!(crate::transform::apply_text(
             "otp code is 482913",
             crate::transform::Transform::LinesToJsonArray
@@ -266,10 +262,7 @@ mod tests {
         .is_err());
         assert!(crate::collections::diff_entries(&h.entries[0], &h.entries[1]).is_err());
         let topics = crate::leap15::topic_report(&h, 10).unwrap();
-        assert!(
-            !format!("{topics:?}").contains("huntertwo"),
-            "{topics:?}"
-        );
+        assert!(!format!("{topics:?}").contains("huntertwo"), "{topics:?}");
     }
 
     #[test]
@@ -344,10 +337,7 @@ mod tests {
             shell_verdict("docker run --cap-add=SYS_ADMIN alpine"),
             NoFindings
         );
-        assert_ne!(
-            shell_verdict("podman run --privileged alpine"),
-            NoFindings
-        );
+        assert_ne!(shell_verdict("podman run --privileged alpine"), NoFindings);
         assert_eq!(shell_verdict("docker run alpine echo hi"), NoFindings);
         assert_eq!(shell_verdict("docker ps"), NoFindings);
     }
@@ -361,10 +351,7 @@ mod tests {
             shell_verdict("aws s3 rm s3://bucket --recursive"),
             NoFindings
         );
-        assert_ne!(
-            shell_verdict("terraform destroy -auto-approve"),
-            NoFindings
-        );
+        assert_ne!(shell_verdict("terraform destroy -auto-approve"), NoFindings);
         assert_ne!(shell_verdict("helm uninstall prod"), NoFindings);
         assert_eq!(shell_verdict("kubectl get pods"), NoFindings);
         assert_eq!(shell_verdict("terraform plan"), NoFindings);
@@ -473,7 +460,11 @@ mod tests {
             crate::dlp::Destination::ExternalApp,
             crate::dlp::Channel::Paste,
         );
-        assert_eq!(decision.action, crate::dlp::DlpAction::Block, "{decision:?}");
+        assert_eq!(
+            decision.action,
+            crate::dlp::DlpAction::Block,
+            "{decision:?}"
+        );
     }
 
     #[test]
