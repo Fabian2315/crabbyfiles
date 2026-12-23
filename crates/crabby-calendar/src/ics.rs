@@ -3394,6 +3394,165 @@ END:VCALENDAR\r\n";
         assert_eq!(unescape_text("a\\;b\\,c\\\\d\\ne"), "a;b,c\\d\ne");
     }
 
+    fn ics_physical_line_lengths(wire: &str, case: &str) -> Vec<usize> {
+        wire.as_bytes()
+            .split_inclusive(|&byte| byte == b'\n')
+            .enumerate()
+            .map(|(index, bytes)| {
+                let line_no = index + 1;
+                let line = bytes
+                    .strip_suffix(b"\r\n")
+                    .unwrap_or_else(|| panic!("{case}: physical line {line_no} must end in CRLF"));
+                assert!(
+                    !line.contains(&b'\r') && std::str::from_utf8(line).is_ok(),
+                    "{case}: physical line {line_no} must be valid UTF-8 without embedded CR"
+                );
+                assert!(
+                    line.len() <= 75,
+                    "{case}: physical line {line_no} is {} octets including any continuation space",
+                    line.len()
+                );
+                line.len()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ics_folding_octet_boundary_corpus() {
+        // RFC 5545 §3.1 counts bytes excluding CRLF and including the fold's space.
+        let ascii: [(usize, &[usize]); 5] = [
+            (74, &[74]),
+            (75, &[75]),
+            (76, &[75, 2]),
+            (149, &[75, 75]),
+            (150, &[75, 75, 2]),
+        ];
+        let ascii = ascii.into_iter().map(|(octets, lengths)| {
+            let prefix = "SUMMARY:";
+            let line = format!("{prefix}{}", "a".repeat(octets - prefix.len()));
+            (line, lengths)
+        });
+        let other: [(String, &[usize]); 5] = [
+            (format!("SUMMARY:{}🦀!", "a".repeat(66)), &[74, 6]),
+            (format!("SUMMARY:{}会!", "a".repeat(65)), &[73, 5]),
+            (format!("DESCRIPTION:{}🦀!", "a".repeat(135)), &[75, 73, 6]),
+            ("SUMMARY:".into(), &[8]),
+            ("DESCRIPTION:".into(), &[12]),
+        ];
+        for (logical, expected_lengths) in ascii.chain(other) {
+            let mut wire = String::new();
+            fold_line(&logical, &mut wire);
+            assert_eq!(
+                ics_physical_line_lengths(&wire, &logical),
+                expected_lengths,
+                "physical line lengths for {logical:?}"
+            );
+            assert_eq!(
+                unfold(&wire),
+                Ok(vec![(1, logical)]),
+                "unfolded physical lines {wire:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ics_folded_text_properties_keep_escaped_values() {
+        let summary_prefix = "s".repeat(66);
+        let description_prefix = "d".repeat(62);
+        let title = format!("{summary_prefix}, room; A\n会議");
+        let description = format!("{description_prefix}\n🦀, bring notes; please");
+        let cal = Calendar::new("c", "Calendar", "#000000");
+        let start = DateTime::at(d(2026, 12, 16), 9, 0);
+        let end = DateTime::at(d(2026, 12, 16), 10, 0);
+        let mut event = Event::new("folded-text", "c", &title, start, end);
+        event.description.clone_from(&description);
+
+        let wire = write_ics(&cal, &[event], start);
+        ics_physical_line_lengths(&wire, "exported calendar");
+        // The backslash is octet 75 in each property. Its escape must survive the fold.
+        assert!(
+            wire.contains(&format!(
+                "SUMMARY:{summary_prefix}\\\r\n , room\\; A\\n会議\r\n"
+            )),
+            "exported SUMMARY: {wire:?}"
+        );
+        assert!(
+            wire.contains(&format!(
+                "DESCRIPTION:{description_prefix}\\\r\n n🦀\\, bring notes\\; please\r\n"
+            )),
+            "exported DESCRIPTION: {wire:?}"
+        );
+
+        let imported = parse_ics(&wire, "c", "Calendar", "#000000").unwrap();
+        assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
+        assert_eq!(imported.events.len(), 1);
+        assert_eq!(imported.events[0].title, title, "SUMMARY round trip");
+        assert_eq!(
+            imported.events[0].description, description,
+            "DESCRIPTION round trip"
+        );
+    }
+
+    #[test]
+    fn ics_unfolds_crlf_space_and_tab_from_other_clients() {
+        // The DESCRIPTION is from Python icalendar 7.3.3's Calendar.to_ical().
+        // SUMMARY is a separate fixture for HTAB and whitespace after the marker.
+        let wire = concat!(
+            "SUMMARY:Plan\r\n ning\r\n\t 会議\r\n",
+            "DESCRIPTION:Review meeting notes\\, room changes\\; bring the updated schedu\r\n",
+            " le.\\n会議の準備 🦀\r\n",
+        );
+        let summary = "SUMMARY:Planning 会議";
+        let description = r"DESCRIPTION:Review meeting notes\, room changes\; bring the updated schedule.\n会議の準備 🦀";
+        let unfolded = unfold(wire).expect("CRLF with space or tab must unfold");
+        assert_eq!(
+            unfolded,
+            [(1, summary.to_owned()), (4, description.to_owned())],
+            "only the first space or tab on each continuation is removed"
+        );
+
+        let mut refolded = String::new();
+        for (_, line) in &unfolded {
+            fold_line(line, &mut refolded);
+        }
+        ics_physical_line_lengths(&refolded, "refolded client input");
+        assert_eq!(
+            unfold(&refolded),
+            Ok(vec![(1, summary.to_owned()), (2, description.to_owned())]),
+            "refolding preserves both logical properties"
+        );
+    }
+
+    #[test]
+    fn ics_unfold_handles_nonstandard_line_endings_and_orphan_continuations() {
+        // LF-only input is a supported import extension. A plain LF still ends a property.
+        let wire = "SUMMARY:Plan\n\tning\nDESCRIPTION:Notes\n";
+        assert_eq!(
+            unfold(wire),
+            Ok(vec![
+                (1, "SUMMARY:Planning".into()),
+                (3, "DESCRIPTION:Notes".into())
+            ]),
+            "bare LF compatibility"
+        );
+
+        for (prefix, expected_line) in [("", 1), ("\r\n", 2), ("\n", 2)] {
+            for marker in [' ', '\t'] {
+                let wire = format!("{prefix}{marker}会議\r\n");
+                // Include a marker with no payload and every subsequent UTF-8 truncation.
+                for end in (prefix.len() + 1..=wire.len()).filter(|&i| wire.is_char_boundary(i)) {
+                    let truncated = &wire[..end];
+                    let error = unfold(truncated).expect_err("orphan continuation must fail");
+                    assert_eq!(error.line, expected_line, "input {truncated:?}");
+                    assert_eq!(
+                        error.message, "continuation line with no preceding property",
+                        "input {truncated:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// One event (09:00-10:00 in whatever frame `dtstart` declares,
     /// via the given DTSTART/DTEND lines) with one VALARM.
     fn import_trigger(dtstart: &str, dtend: &str, trigger: &str) -> IcsImport {
