@@ -571,3 +571,218 @@ fn proof19_vasicek_huge_kappa_sigma() {
     let p = vasicek_bond_price(0.0, 1e308, 0.0, 1e308, 1.0).unwrap();
     rel_close(p, std::f64::consts::E.sqrt(), 1e-12, "vasicek huge k=s");
 }
+
+// ---------------------------------------------------------------------
+// Supplement (hunter rounds): leap10/11/18/19/20 + applied.
+// ---------------------------------------------------------------------
+
+#[test]
+fn proof19_mmck_queue_cancellation() {
+    use crate::leap10::mmck_queue;
+    // mean_system and mean_busy both round to lambda/mu = 1e-8;
+    // their difference (the queue) read 0. True queue ~ a^3/4.
+    let m = mmck_queue(1e-8, 1.0, 2, 10).unwrap();
+    rel_close(m.mean_in_queue, 2.5e-25, 1e-9, "mmck mean queue");
+    rel_close(m.mean_wait, 2.5e-17, 1e-9, "mmck mean wait");
+}
+
+#[test]
+fn proof19_weibull_reliability_ratio_extremes() {
+    use crate::leap11::weibull_reliability;
+    // t/scale overflows to inf (refused) / underflows to 0
+    // (read 1) although (t/scale)^shape is ordinary.
+    rel_close(
+        weibull_reliability(0.001, 1e-308, 1e308).unwrap(),
+        0.016_075_240_949_287,
+        1e-9,
+        "weibull reliability huge ratio",
+    );
+    rel_close(
+        weibull_reliability(0.001, 1e308, 1e-308).unwrap(),
+        0.784_975_395_758_590_2,
+        1e-9,
+        "weibull reliability tiny ratio",
+    );
+}
+
+#[test]
+fn proof19_mixed_nash_scale_invariance() {
+    use crate::leap11::mixed_nash_2x2;
+    // Payoff differences overflow to inf at 1e308 scale; the
+    // mixes are scale-invariant and equal (1/2, 1/2).
+    let pay = vec![vec![1e308, -1e308], vec![-1e308, 1e308]];
+    let (p, q) = mixed_nash_2x2(&pay, &pay).unwrap();
+    close(p, 0.5, 1e-15, "nash row mix");
+    close(q, 0.5, 1e-15, "nash col mix");
+}
+
+#[test]
+fn proof19_second_order_huge_zeta_omega() {
+    use crate::leap11::second_order_metrics;
+    // zeta + sqrt(zeta^2-1) overflowed: dominant pole read 0
+    // and the metrics refused. True dom ~ omega/(2 zeta) = 0.5.
+    let m = second_order_metrics(1e308, 1e308).unwrap();
+    rel_close(m.settling_time_2pct, 8.0, 1e-12, "settling huge zeta");
+    rel_close(m.rise_time, 4.394_449_154_672_439, 1e-12, "rise huge zeta");
+    close(m.overshoot_percent, 0.0, 0.0, "overshoot huge zeta");
+}
+
+#[test]
+fn proof19_fourier_constant_huge_signal() {
+    use crate::leap18::{
+        fourier_advection_evolve, fourier_exponential_filter, fourier_heat_evolve,
+        fourier_spectral_derivative,
+    };
+    // Unscaled FFT DC bin 2e308 = inf refused constant signals
+    // whose derivative is 0 and evolution is identity.
+    let u = [1e308, 1e308];
+    let d = fourier_spectral_derivative(&u, std::f64::consts::TAU, 1).unwrap();
+    assert_eq!(d, vec![0.0, 0.0]);
+    assert_eq!(
+        fourier_heat_evolve(&u, std::f64::consts::TAU, 1.0, 1.0).unwrap(),
+        u
+    );
+    assert_eq!(fourier_exponential_filter(&u, 36.0, 2.0).unwrap(), u);
+    assert_eq!(
+        fourier_advection_evolve(&u, std::f64::consts::TAU, 1.0, 1.0).unwrap(),
+        u
+    );
+}
+
+#[test]
+fn proof19_cir_tiny_dt() {
+    use crate::leap18::cir_path;
+    // exp(-kappa dt) rounds to 1 at dt = 1e-17, so c = 0 and
+    // the exact transition refused.
+    let path = cir_path(1.0, 1.0, 1.0, 1.0, 1e-17, 1, 42).unwrap();
+    assert_eq!(path.len(), 2);
+    close(path[1], 1.0, 1e-6, "cir tiny dt step");
+}
+
+#[test]
+fn proof19_spherical_bessel_j_at_j0_zeros() {
+    use crate::leap19::spherical_bessel_j;
+    use crate::leap20::spherical_harmonic;
+    // Miller normalisation against j0 = sin(x)/x: near sin x = 0
+    // the downward recurrence's j0 cancels and j_n inherits its
+    // relative error (j2(pi) read 0.210, true 0.304).
+    rel_close(
+        spherical_bessel_j(2, std::f64::consts::PI).unwrap(),
+        0.303_963_550_927_013_3,
+        1e-12,
+        "j2(pi)",
+    );
+    rel_close(
+        spherical_bessel_j(5, std::f64::consts::TAU).unwrap(),
+        0.167_645_301_259_927_66,
+        1e-12,
+        "j5(2pi)",
+    );
+    rel_close(
+        spherical_bessel_j(2, 100.0 * std::f64::consts::PI).unwrap(),
+        -3.039_635_509_270_758_3e-5,
+        1e-9,
+        "j2(100pi)",
+    );
+    // sin(theta) recovered from cos(theta) lost theta^2:
+    // Y_1^1(1e-8, 0) read -0.0.
+    let y = spherical_harmonic(1, 1, 1e-8, 0.0).unwrap();
+    rel_close(y.re, -3.454_941_494_713_355e-9, 1e-9, "Y11 tiny theta");
+    close(y.im, 0.0, 0.0, "Y11 imag");
+}
+
+#[test]
+fn proof19_kepler_extremes() {
+    use crate::leap20::{kepler_solve_elliptic, kepler_solve_hyperbolic};
+    // Plain Newton from +pi diverges for m < 0, e -> 1.
+    close(
+        kepler_solve_elliptic(-3.0, 0.99).unwrap(),
+        -3.070_410_669_117_501_7,
+        1e-12,
+        "kepler elliptic negative m",
+    );
+    // 2m/e overflow / e*sinh(h) overflow refused representable H.
+    rel_close(
+        kepler_solve_hyperbolic(1e308, 2.0).unwrap(),
+        709.196_208_642_166_1,
+        1e-12,
+        "kepler hyperbolic huge m",
+    );
+    close(
+        kepler_solve_hyperbolic(1e308, 1e308).unwrap(),
+        0.881_373_587_019_543,
+        1e-12,
+        "kepler hyperbolic huge e",
+    );
+    rel_close(
+        kepler_solve_hyperbolic(1.0, 1e308).unwrap(),
+        1e-308,
+        1e-9,
+        "kepler hyperbolic tiny H",
+    );
+}
+
+#[test]
+fn proof19_digamma_trigamma_reflection_reduction() {
+    use crate::applied::{digamma, trigamma};
+    // pi*x formed before reducing x mod 1: at x = -2^51 - 1/2
+    // the product's rounding is ~1 rad (cot should be 0).
+    rel_close(
+        digamma(-2_251_799_813_685_248.5).unwrap(),
+        35.350_506_208_557_21,
+        1e-12,
+        "digamma huge negative half",
+    );
+    rel_close(
+        trigamma(-2_251_799_813_685_248.5).unwrap(),
+        9.869_604_401_089_358,
+        1e-12,
+        "trigamma huge negative half",
+    );
+    rel_close(
+        digamma(-99.999_999_998_999_996).unwrap(),
+        -999_996_359.949_004_8,
+        1e-12,
+        "digamma near pole",
+    );
+}
+
+#[test]
+fn proof19_lambert_w_minus_one_small() {
+    use crate::applied::lambert_w_branch;
+    // exp(w) underflows and the absolute residual check passes
+    // immediately: the asymptotic start was never corrected.
+    rel_close(
+        lambert_w_branch(-1e-30, -1).unwrap(),
+        -73.373_110_313_822_98,
+        1e-12,
+        "W-1(-1e-30)",
+    );
+    rel_close(
+        lambert_w_branch(-5e-324, -1).unwrap(),
+        -751.061_559_539_879_1,
+        1e-12,
+        "W-1(-5e-324)",
+    );
+}
+
+#[test]
+fn proof19_regularized_gamma_large_a() {
+    use crate::applied::{regularized_gamma_p, regularized_gamma_q};
+    // Series cap 10_000 silently truncated at a = 9.9e6 (needs
+    // ~38k terms, just below the Wilson-Hilferty switch):
+    // read 0.49930, true 0.50004.
+    close(
+        regularized_gamma_p(9.9e6, 9.9e6).unwrap(),
+        0.500_042_264_059_982_8,
+        1e-9,
+        "gamma P large a",
+    );
+    // Front factor -x + a ln x - lgamma(a) cancels ~1.4e8 terms.
+    close(
+        regularized_gamma_q(9e6, 9_000_001.0).unwrap(),
+        0.499_822_692_330_876,
+        1e-10,
+        "gamma Q large a",
+    );
+}
