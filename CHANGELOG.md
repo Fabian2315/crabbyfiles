@@ -345,6 +345,13 @@ version (currently 0.2.0, pre-release; packaging prep on
 - Added a deterministic 88-name corpus for path completion that checks
   exact order, comparator laws, and repeatability with digit runs up to
   4,097 digits. Added coverage for the Files listing's raw-name tie-break.
+### Browser: omnibox URL and search classification
+- Add a 97-case offline address-bar corpus for web and file URLs,
+  internal pages, data pages, searches, and invalid input (#911).
+  Recognize standalone IPv6 literals and punycode suffixes, keep
+  embedded URL markers in their surrounding query or phrase, and
+  handle malformed authorities, ports, and incomplete schemes
+  consistently.
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —

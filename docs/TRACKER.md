@@ -120,6 +120,10 @@ claim is made for current main.
 - 2026-12-23: **Files natural-sort corpus (#918).** Added offline
   ordering-law and seeded-shuffle checks for path completion, plus
   coverage of the directory listing's raw-name tie-break.
+- **Browser omnibox classification (#911).** Added a deterministic
+  97-case URL/search corpus beside the classifier in
+  `crates/crabby-browser/src/url.rs` and corrected the cases that
+  misclassified host, port, scheme, and IPv6 input.
 - 2026-12-21: **Search reference tests (#822).** Added checks for
   length, mass, temperature, data, time and compound arithmetic.
   No changes to the overlay or providers.
