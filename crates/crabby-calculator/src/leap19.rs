@@ -68,7 +68,7 @@ pub const MAX_EXACT_NODES: usize = 2_000_000;
 /// Largest item/job count for packing and scheduling routines.
 pub const MAX_SCHEDULE_ITEMS: usize = 4_096;
 /// Largest order for spherical Bessel functions.
-pub const MAX_BESSEL_ORDER: usize = 4096;
+pub const MAX_BESSEL_ORDER: usize = 65_536;
 
 fn finite(x: f64) -> bool {
     x.is_finite()
@@ -1866,9 +1866,11 @@ pub fn dirichlet_eta(s: f64) -> Option<f64> {
 }
 
 /// Spherical Bessel function of the first kind j_n(x),
-/// `n <= 4096` (any finite x; proof21 lifted the |x| <= 1e4,
-/// proof23 the order cap 128 -> 4096: j_4096(4096) is an
-/// ordinary O(1/x) value and every regime below is O(n))
+/// `n <= 65536` (any finite x; proof21 lifted the |x| <= 1e4,
+/// proof23 the order cap 128 -> 4096, proof24 4096 ->
+/// 65536: j_65536(65536) is an ordinary O(1/x) value and
+/// every regime below is O(n), at most ~131k recurrence
+/// steps)
 /// cap — past it n << x and upward recurrence from the
 /// closed forms is stable, down to subnormal results at
 /// x ~ 1e308), by downward (Miller) recurrence normalised
@@ -1941,7 +1943,7 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
     // Start above both n and x: capping the x term at 200
     // left the recurrence unconverged for large x
     // (j_5(500) had the wrong sign). This branch has
-    // n > x, so x < 4096 here and this is ~8k cheap steps.
+    // n > x, so x < 65536 here and this is ~131k cheap steps.
     let start = n + 30 + x as usize;
     let mut j_next = 0.0; // j_{k+1}
     let mut j_cur = 1.0; // j_k (unnormalised)

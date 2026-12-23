@@ -904,6 +904,7 @@ fn proof23_guard_refusals() {
     assert!(elliptic_k(2.0).is_none());
     assert!(elliptic_e(2.0).is_none());
     assert!(elliptic_f(0.5, 2.0).is_none());
-    assert!(spherical_bessel_j(4097, 1.0).is_none());
+    // proof24 raised the order cap 4096 -> 65536.
+    assert!(spherical_bessel_j(65_537, 1.0).is_none());
     assert!(gp_kernel_value(GpKernel::SquaredExponential, &[0.0], 1.0, &[0.0], &[0.0]).is_none());
 }

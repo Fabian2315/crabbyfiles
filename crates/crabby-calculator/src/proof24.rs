@@ -53,7 +53,12 @@ fn proof24_condition_wilkinson_ulp_perturbed() {
         a[i][i] = 1.0 + (i + 1) as f64 * 2f64.powi(-52);
         a[i][n - 1] = 1.0;
     }
-    rel_close(condition_number_one(&a).unwrap(), 60.0, 1e-9, "kappa W60 ulp");
+    rel_close(
+        condition_number_one(&a).unwrap(),
+        60.0,
+        1e-9,
+        "kappa W60 ulp",
+    );
 }
 
 // Same growth mechanism with a macroscopic last-column
@@ -205,7 +210,8 @@ fn proof24_gauss_seidel_tiny_row() {
     let a = vec![vec![1e-320, 1e-320], vec![0.0, 1.0]];
     let sol = gauss_seidel_solve(&a, &[0.0, 1.0], 1e-12, 100).unwrap();
     vec_close(&sol.x, &[-1.0, 1.0], 1e-9, "gs tiny row");
-    let sol = sor_solve(&a, &[0.0, 1.0], 1e-12, 1.0, 100).unwrap();
+    // sor_solve(a, b, omega, tol, max_iter)
+    let sol = sor_solve(&a, &[0.0, 1.0], 1.0, 1e-12, 100).unwrap();
     vec_close(&sol.x, &[-1.0, 1.0], 1e-9, "sor tiny row");
 }
 
@@ -342,4 +348,28 @@ fn proof24_spherical_bessel_past_cap() {
         1e-9,
         "y16384",
     );
+}
+
+// Supplement (added with the fixes): Bessel at the new
+// cap, and huge-tol acceptance must not false-converge at
+// x = 0 (equilibrated residual 1.5 there against tol
+// 1e190; the halving guard in tol_met rejects it).
+#[test]
+fn proof24_supplement_bessel_cap_and_huge_tol() {
+    use crate::leap19::{spherical_bessel_j, spherical_bessel_y};
+    rel_close(
+        spherical_bessel_j(65_536, 65_536.0).unwrap(),
+        5.369_788_121_806_589e-5,
+        1e-9,
+        "j65536",
+    );
+    rel_close(
+        spherical_bessel_y(65_536, 65_536.0).unwrap(),
+        -9.515_073_033_708_644e-5,
+        1e-9,
+        "y65536",
+    );
+    let a = vec![vec![2e200, 1e200], vec![0.0, 3e200]];
+    let sol = bicgstab_solve(&a, &[3e200, 3e200], 1e190, 100).unwrap();
+    vec_close(&sol.x, &[1.0, 1.0], 1e-12, "bicg huge tol");
 }
