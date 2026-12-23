@@ -243,7 +243,13 @@ fn proof22_sevenzip_inner_header_id_and_end() {
             warn22(
                 "x.7z",
                 &data,
-                &["header id", "streamsinfo", "filesinfo", "end marker", "inner header"]
+                &[
+                    "header id",
+                    "streamsinfo",
+                    "filesinfo",
+                    "end marker",
+                    "inner header"
+                ]
             ),
             "7z next header {next:02x?} probed clean: {:?}",
             probe_archive("x.7z", &data).warnings
@@ -463,7 +469,11 @@ fn proof22_bzip2_truncated_and_origptr_past_block() {
     let full = crate::bzip2_write::encode_bzip2(b"hi", 9);
     let data = full[..20].to_vec();
     assert!(
-        warn22("x.bz2", &data, &["truncated", "end of stream", "incomplete"]),
+        warn22(
+            "x.bz2",
+            &data,
+            &["truncated", "end of stream", "incomplete"]
+        ),
         "bzip2 truncated stream probed clean: {:?}",
         probe_archive("x.bz2", &data).warnings
     );
@@ -834,7 +844,11 @@ fn proof22_compatibility_fold_math_roman_letterlike() {
         NameClass::Safe,
         "math-bold CON classified safe"
     );
-    let entry = forged22(0, "\u{1d42b}\u{1d41e}\u{1d429}\u{1d428}\u{1d42b}\u{1d42d}.txt", 4);
+    let entry = forged22(
+        0,
+        "\u{1d42b}\u{1d41e}\u{1d429}\u{1d428}\u{1d42b}\u{1d42d}.txt",
+        4,
+    );
     assert!(
         entry_matches_query(&entry, "report"),
         "query report does not match math-bold report entry"
@@ -845,8 +859,8 @@ fn proof22_compatibility_fold_math_roman_letterlike() {
 #[test]
 fn proof22_small_form_punctuation_spellings() {
     for (a, b) in [
-        ("a\u{fe52}txt", "a.txt"),       // small form full stop
-        ("a\u{fe50}txt", "a,txt"),       // small comma
+        ("a\u{fe52}txt", "a.txt"),              // small form full stop
+        ("a\u{fe50}txt", "a,txt"),              // small comma
         ("dir\u{fe68}CON.txt", "dir\\con.txt"), // small backslash
     ] {
         assert!(

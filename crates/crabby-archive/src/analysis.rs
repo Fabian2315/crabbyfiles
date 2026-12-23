@@ -395,11 +395,12 @@ pub fn unsafe_entry_name(name: &str) -> bool {
     // normalized form, not only the ASCII one.
     let normalized: String = name
         .chars()
-        .map(|c| match c {
-            '\u{ff0f}' | '\u{ff3c}' => '/',
-            '\u{ff0e}' => '.',
-            '\u{ff1a}' => ':',
-            _ => c,
+        .flat_map(|c| match c {
+            '\u{ff0f}' | '\u{ff3c}' | '\u{fe68}' => "/".chars().collect::<Vec<_>>(),
+            '\u{ff0e}' | '\u{fe52}' | '\u{2024}' => ".".chars().collect(),
+            '\u{2025}' => "..".chars().collect(),
+            '\u{ff1a}' | '\u{fe55}' => ":".chars().collect(),
+            _ => vec![c],
         })
         .collect();
     let name = normalized.as_str();
@@ -443,7 +444,7 @@ pub fn unsafe_entry_name(name: &str) -> bool {
     // so ".. ", ".. ." and ".." are the same traversal there;
     // judge the stripped component, not the raw bytes.
     n.split(['/', '\\']).any(|c| {
-        let t = c.trim_end_matches(' ');
+        let t = c.trim_end_matches(|ch: char| ch.is_whitespace());
         t == ".."
             || (t.len() > 2 && t.starts_with("..") && t[2..].chars().all(|x| x == '.' || x == ' '))
     })
@@ -511,7 +512,7 @@ pub(crate) fn is_payload_root(name: &str) -> bool {
 /// returned as itself. This is deliberately not a general
 /// Unicode normalizer: it covers the collision shape that
 /// bites on APFS/NTFS without a Unicode table dependency.
-fn decompose_latin(c: char, out: &mut String) {
+pub(crate) fn decompose_latin(c: char, out: &mut String) {
     // Hangul syllables decompose algorithmically into
     // conjoining jamo (Unicode canonical decomposition);
     // APFS unifies the syllable and jamo spellings.
@@ -1166,7 +1167,51 @@ fn decompose_latin(c: char, out: &mut String) {
 /// only canonical decompositions let `\u{24b6}.txt` and
 /// `a.txt` (or a fullwidth reserved name) read as distinct
 /// destinations. Returns true when `c` was rewritten.
+/// Cyrillic/Greek letters that are visual homoglyphs of
+/// Latin letters (confusable skeleton): a name differing
+/// from a Latin name only by these renders as that name.
+pub(crate) fn confusable_latin(c: char) -> Option<char> {
+    Some(match c {
+        '\u{0410}' | '\u{0391}' => 'A',
+        '\u{0412}' | '\u{0392}' => 'B',
+        '\u{0415}' | '\u{0395}' => 'E',
+        '\u{041a}' | '\u{039a}' => 'K',
+        '\u{041c}' | '\u{039c}' => 'M',
+        '\u{041d}' | '\u{0397}' => 'H',
+        '\u{041e}' | '\u{039f}' => 'O',
+        '\u{0420}' | '\u{03a1}' => 'P',
+        '\u{0421}' => 'C',
+        '\u{0422}' | '\u{03a4}' => 'T',
+        '\u{0425}' | '\u{03a7}' => 'X',
+        '\u{0406}' | '\u{0399}' => 'I',
+        '\u{0408}' => 'J',
+        '\u{0405}' => 'S',
+        '\u{0413}' => 'r',
+        '\u{0430}' | '\u{03b1}' => 'a',
+        '\u{0435}' => 'e',
+        '\u{043e}' | '\u{03bf}' => 'o',
+        '\u{0440}' | '\u{03c1}' => 'p',
+        '\u{0441}' => 'c',
+        '\u{0443}' => 'y',
+        '\u{0445}' | '\u{03c7}' => 'x',
+        '\u{0456}' | '\u{03b9}' => 'i',
+        '\u{0458}' => 'j',
+        '\u{0455}' => 's',
+        '\u{04bb}' => 'h',
+        '\u{03b5}' => 'e',
+        '\u{03ba}' => 'k',
+        '\u{03bd}' => 'v',
+        '\u{03c4}' => 't',
+        '\u{03c5}' => 'u',
+        '\u{03c9}' => 'w',
+        _ => return None,
+    })
+}
+
 pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
+    if c.is_ascii() {
+        return false;
+    }
     let cp = c as u32;
     let simple: Option<&str> = match c {
         '\u{ff01}'..='\u{ff5e}' => {
@@ -1235,6 +1280,122 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
         out.push_str(text);
         return true;
     }
+    // Roman numerals past XII, letterlike symbols,
+    // modifier/subscript letters, small-form punctuation,
+    // dot leaders, and homoglyph skeletons.
+    let extra: Option<&str> = match c {
+        '\u{216c}' | '\u{217c}' => Some("l"),
+        '\u{216d}' | '\u{217d}' => Some("c"),
+        '\u{216e}' | '\u{217e}' => Some("d"),
+        '\u{216f}' | '\u{217f}' => Some("m"),
+        '\u{2102}' | '\u{212d}' => Some("c"),
+        '\u{2107}' | '\u{212f}' => Some("e"),
+        '\u{210a}' => Some("g"),
+        '\u{210b}' | '\u{210c}' | '\u{210d}' => Some("h"),
+        '\u{210e}' | '\u{210f}' => Some("h"),
+        '\u{2110}' | '\u{2111}' => Some("i"),
+        '\u{2112}' | '\u{2113}' => Some("l"),
+        '\u{2115}' => Some("n"),
+        '\u{2118}' => Some("p"),
+        '\u{2119}' => Some("p"),
+        '\u{211a}' => Some("q"),
+        '\u{211b}' | '\u{211c}' | '\u{211d}' => Some("r"),
+        '\u{2124}' => Some("z"),
+        '\u{212a}' => Some("k"),
+        '\u{212b}' => Some("a\u{030a}"),
+        '\u{212c}' => Some("b"),
+        '\u{2130}' => Some("e"),
+        '\u{2131}' => Some("f"),
+        '\u{2133}' => Some("m"),
+        '\u{2134}' => Some("o"),
+        '\u{2145}' => Some("d"),
+        '\u{2146}' => Some("d"),
+        '\u{2147}' => Some("e"),
+        '\u{2148}' => Some("i"),
+        '\u{2149}' => Some("j"),
+        '\u{1d43}' | '\u{2090}' => Some("a"),
+        '\u{1d47}' => Some("b"),
+        '\u{1d9c}' => Some("c"),
+        '\u{1d48}' => Some("d"),
+        '\u{1d49}' | '\u{2091}' => Some("e"),
+        '\u{1da0}' => Some("f"),
+        '\u{1d4d}' => Some("g"),
+        '\u{02b0}' | '\u{2095}' => Some("h"),
+        '\u{1d4f}' | '\u{2096}' => Some("k"),
+        '\u{02e1}' | '\u{2097}' | '\u{1dab}' => Some("l"),
+        '\u{1d50}' | '\u{2098}' | '\u{1dac}' => Some("m"),
+        '\u{207f}' | '\u{2099}' | '\u{1db0}' => Some("n"),
+        '\u{1d52}' | '\u{2092}' => Some("o"),
+        '\u{1d56}' | '\u{209a}' => Some("p"),
+        '\u{02b3}' | '\u{1d63}' => Some("r"),
+        '\u{02e2}' | '\u{209b}' => Some("s"),
+        '\u{1d57}' | '\u{209c}' => Some("t"),
+        '\u{1d58}' | '\u{1d64}' => Some("u"),
+        '\u{1d5b}' | '\u{1d65}' => Some("v"),
+        '\u{02b7}' => Some("w"),
+        '\u{02e3}' | '\u{2093}' => Some("x"),
+        '\u{02b8}' => Some("y"),
+        '\u{1dbb}' => Some("z"),
+        '\u{02b2}' | '\u{2c7c}' => Some("j"),
+        '\u{1d62}' => Some("i"),
+        '\u{fe50}' | '\u{fe51}' => Some(","),
+        '\u{fe52}' | '\u{2024}' => Some("."),
+        '\u{2025}' => Some(".."),
+        '\u{2026}' => Some("..."),
+        '\u{fe54}' => Some(";"),
+        '\u{fe55}' => Some(":"),
+        '\u{fe56}' => Some("?"),
+        '\u{fe57}' => Some("!"),
+        '\u{fe59}' => Some("("),
+        '\u{fe5a}' => Some(")"),
+        '\u{fe5b}' => Some("{"),
+        '\u{fe5c}' => Some("}"),
+        '\u{fe5f}' => Some("#"),
+        '\u{fe60}' => Some("@"),
+        '\u{fe61}' => Some("*"),
+        '\u{fe62}' => Some("+"),
+        '\u{fe63}' => Some("-"),
+        '\u{fe64}' => Some("<"),
+        '\u{fe65}' => Some(">"),
+        '\u{fe66}' => Some("="),
+        '\u{fe68}' => Some("\\"),
+        '\u{fe69}' => Some("$"),
+        '\u{fe6a}' => Some("%"),
+        _ => None,
+    };
+    if let Some(text) = extra {
+        out.push_str(text);
+        return true;
+    }
+    if let Some(latin) = confusable_latin(c) {
+        out.push(latin);
+        return true;
+    }
+    // Mathematical alphanumeric blocks: thirteen
+    // 52-letter alphabets (bold/italic/script/fraktur/
+    // double-struck/sans/mono and styles) plus five
+    // digit alphabets. Holes in script/fraktur/
+    // double-struck are unassigned; folding them is
+    // harmless.
+    const MATH_LETTERS: [u32; 13] = [
+        0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0, 0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+        0x1d608, 0x1d63c, 0x1d670,
+    ];
+    for start in MATH_LETTERS {
+        if (start..start + 52).contains(&cp) {
+            let offset = cp - start;
+            let base = if offset < 26 { 'A' } else { 'a' };
+            out.push(char::from_u32(base as u32 + offset % 26).unwrap_or(c));
+            return true;
+        }
+    }
+    const MATH_DIGITS: [u32; 5] = [0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6];
+    for start in MATH_DIGITS {
+        if (start..start + 10).contains(&cp) {
+            out.push(char::from_u32('0' as u32 + cp - start).unwrap_or(c));
+            return true;
+        }
+    }
     // Halfwidth katakana (U+FF66..=U+FF9F) onto fullwidth.
     if ('\u{ff66}'..='\u{ff9f}').contains(&c) {
         const FULL: &str = "\u{30f2}\u{30a1}\u{30a3}\u{30a5}\u{30a7}\u{30a9}\u{30e3}\u{30e5}\u{30e7}\u{30c3}\u{30fc}\u{30a2}\u{30a4}\u{30a6}\u{30a8}\u{30aa}\u{30ab}\u{30ad}\u{30af}\u{30b1}\u{30b3}\u{30b5}\u{30b7}\u{30b9}\u{30bb}\u{30bd}\u{30bf}\u{30c1}\u{30c4}\u{30c6}\u{30c8}\u{30ca}\u{30cb}\u{30cc}\u{30cd}\u{30ce}\u{30cf}\u{30d2}\u{30d5}\u{30d8}\u{30db}\u{30de}\u{30df}\u{30e0}\u{30e1}\u{30e2}\u{30e4}\u{30e6}\u{30e8}\u{30e9}\u{30ea}\u{30eb}\u{30ec}\u{30ed}\u{30ef}\u{30f3}\u{309b}\u{309c}";
@@ -1275,11 +1436,12 @@ pub(crate) fn destination_fold(name: &str) -> String {
     // read as distinct destinations.
     let normalized: String = name
         .chars()
-        .map(|c| match c {
-            '\u{ff0f}' | '\u{ff3c}' => '/',
-            '\u{ff0e}' => '.',
-            '\u{ff1a}' => ':',
-            _ => c,
+        .flat_map(|c| match c {
+            '\u{ff0f}' | '\u{ff3c}' | '\u{fe68}' => "/".chars().collect::<Vec<_>>(),
+            '\u{ff0e}' | '\u{fe52}' | '\u{2024}' => ".".chars().collect(),
+            '\u{2025}' => "..".chars().collect(),
+            '\u{ff1a}' | '\u{fe55}' => ":".chars().collect(),
+            _ => vec![c],
         })
         .collect();
     let mut out = String::new();
@@ -1305,8 +1467,28 @@ pub(crate) fn destination_fold(name: &str) -> String {
         }
         let mut decomposed = String::new();
         for c in comp.chars() {
-            if !compatibility_fold_char(c, &mut decomposed) {
-                decompose_latin(c, &mut decomposed);
+            if compatibility_fold_char(c, &mut decomposed) {
+                continue;
+            }
+            // Decompose, then compatibility-fold each
+            // piece: a precomposed Greek/Cyrillic letter
+            // and its decomposed spelling must reach the
+            // same skeleton fold.
+            let start = decomposed.len();
+            decompose_latin(c, &mut decomposed);
+            if decomposed[start..].chars().count() > 1
+                || decomposed[start..]
+                    .chars()
+                    .next()
+                    .is_some_and(|piece| confusable_latin(piece).is_some())
+            {
+                let pieces: Vec<char> = decomposed[start..].chars().collect();
+                decomposed.truncate(start);
+                for piece in pieces {
+                    if !compatibility_fold_char(piece, &mut decomposed) {
+                        decomposed.push(piece);
+                    }
+                }
             }
         }
         // Full case folding, not just lowercase: final sigma,
@@ -1552,9 +1734,12 @@ pub(crate) fn subtree_suffix(dir_name: &str, name: &str) -> Option<String> {
 pub fn looks_like_nested_archive(name: &str) -> bool {
     // Windows strips trailing dots/spaces from the final
     // component: `inner.zip.` extracts as `inner.zip`.
-    let name = name.trim_end_matches(['.', ' ']);
-    let lower = name.replace('\u{ff0e}', ".").to_ascii_lowercase();
-    const EXTS: [&str; 84] = [
+    let name = name.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    // Judge the destination fold: fullwidth/small-form
+    // dot and letters, ADS suffixes, and case spellings
+    // of an archive extension are that extension.
+    let lower = destination_fold(name);
+    const EXTS: &[&str] = &[
         ".zip",
         ".tar",
         ".tar.gz",
@@ -1639,6 +1824,35 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".squashfs",
         ".box",
         ".tar.zstd",
+        ".xlsx",
+        ".pptx",
+        ".odt",
+        ".ods",
+        ".odp",
+        ".vsdx",
+        ".ipsw",
+        ".aab",
+        ".appxbundle",
+        ".msixbundle",
+        ".apkg",
+        ".3mf",
+        ".usdz",
+        ".kmz",
+        ".lha",
+        ".vhd",
+        ".qcow",
+        ".tar.z",
+        ".tar.lzo",
+        ".cbt",
+        ".swm",
+        ".msp",
+        ".udeb",
+        ".ipk",
+        ".srpm",
+        ".aar",
+        ".nar",
+        ".mar",
+        ".cbz",
     ];
     if EXTS.iter().any(|e| lower.ends_with(e)) {
         return true;
@@ -2133,6 +2347,22 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
     // component at all (`.`, `./`) is hostile here; callers
     // that know it is a root directory entry exempt it.
     let mut any_real = false;
+    // Small-form/fullwidth separators split components
+    // exactly as ASCII ones do in normalizing toolchains.
+    let name_owned: std::borrow::Cow<'_, str> =
+        if name.contains(['\u{ff0f}', '\u{ff3c}', '\u{fe68}']) {
+            std::borrow::Cow::Owned(
+                name.chars()
+                    .map(|c| match c {
+                        '\u{ff0f}' | '\u{ff3c}' | '\u{fe68}' => '/',
+                        _ => c,
+                    })
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(name)
+        };
+    let name = name_owned.as_ref();
     let hostile = name
         .split(['/', '\\'])
         .filter(|comp| !comp.is_empty() && *comp != ".")
@@ -2145,25 +2375,41 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
             let unicode_space = |c: char| {
                 matches!(
                     c,
-                    '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+                    '\u{00a0}' | '\u{1680}' | '\u{2000}'
+                        ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
                 )
             };
-            let normalized: String = comp
-                .chars()
-                .map(|c| match c {
-                    '\u{ff01}'..='\u{ff5e}' => {
-                        char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c)
+            // Compatibility spellings (fullwidth, math
+            // alphanumeric, small forms, homoglyph
+            // skeleton) are the reserved/illegal names
+            // they render as.
+            let mixed_homoglyph = !comp.is_ascii()
+                && comp.chars().any(|c| c.is_ascii_alphabetic())
+                && comp.chars().any(|c| confusable_latin(c).is_some());
+            let normalized: std::borrow::Cow<'_, str> = if comp.is_ascii() {
+                std::borrow::Cow::Borrowed(comp)
+            } else {
+                let mut folded = String::new();
+                for c in comp.chars() {
+                    if !compatibility_fold_char(c, &mut folded) {
+                        folded.push(c);
                     }
-                    _ => c,
-                })
-                .collect();
-            let comp = normalized.as_str();
+                }
+                std::borrow::Cow::Owned(folded)
+            };
+            let comp = normalized.as_ref();
             let stem = comp.split('.').next().unwrap_or(comp);
             // Windows also strips trailing dots/spaces before the
-            // reserved-name check ("CON .txt", "CON. ").
-            let stem = stem.trim_end_matches(['.', ' ']);
+            // reserved-name check ("CON .txt", "CON. ");
+            // Unicode spaces inside the stem are the same
+            // disguise ("CON\u{a0}.txt").
+            let stem = stem.trim_end_matches(|c: char| c == '.' || c == ' ' || unicode_space(c));
+            // (mixed_homoglyph judged on the raw component
+            // above, before the skeleton fold erases it.)
             (stem.len() <= 8 && RESERVED.contains(&stem.to_ascii_uppercase().as_str()))
+                || mixed_homoglyph
                 || comp.len() > 255
+                || comp.starts_with(' ')
                 || comp.ends_with('.')
                 || comp.ends_with(' ')
                 || comp.starts_with(unicode_space)
