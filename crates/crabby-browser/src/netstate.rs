@@ -456,6 +456,34 @@ impl CookieJar {
             .retain(|c| c.expires_at.map(|e| e > now).unwrap_or(true));
     }
 
+    /// Owned snapshot of every cookie in insertion order.
+    /// The extension-cookies model reads through this instead
+    /// of reaching into jar internals; the snapshot is a copy,
+    /// so callers cannot mutate jar state through it.
+    pub fn snapshot(&self) -> Vec<Cookie> {
+        self.cookies.clone()
+    }
+
+    /// Remove the cookie with exactly this replacement
+    /// identity `(name, domain, path, partition_key)`,
+    /// returning it when present. `domain` is the stored
+    /// domain (no leading dot), matching [`Cookie::domain`].
+    pub fn remove_identity(
+        &mut self,
+        name: &str,
+        domain: &str,
+        path: &str,
+        partition_key: Option<&str>,
+    ) -> Option<Cookie> {
+        let index = self.cookies.iter().position(|c| {
+            c.name == name
+                && c.domain == domain
+                && c.path == path
+                && c.partition_key.as_deref() == partition_key
+        })?;
+        Some(self.cookies.remove(index))
+    }
+
     /// Schemeful cross-site: different registrable domain, or
     /// same domain under a different scheme than the top-level
     /// document. Unknown top-level scheme falls back to the

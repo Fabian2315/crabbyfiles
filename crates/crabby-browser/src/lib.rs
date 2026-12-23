@@ -101,6 +101,15 @@
 //! and event-listener delivery planning; namespaces without
 //! a backing model refuse by name, and there is still no
 //! extension runtime executing code (see GAPS.md).
+//! [`extension_cookies`] is the `chrome.cookies` backing
+//! model above the real [`netstate`] jar (normal + incognito
+//! stores, host-access gating per granted match pattern,
+//! get/getAll/set/remove/getAllCookieStores, CHIPS
+//! `partitionKey`, `onChanged` change planning with Chrome
+//! causes, tab-to-store registry, bounded persistence with
+//! incognito never persisted); the API host owns the store
+//! and exposes its jars for the shell to adopt, while live
+//! fetch/`document.cookie` sync remains owed.
 //! [`extension_registry`] is
 //! the installed-extension registry above those layers
 //! (consent-gated install/update/uninstall, permission/host
@@ -209,6 +218,7 @@ pub mod engine;
 pub mod extension_background;
 pub mod extension_menus;
 pub mod extension_api;
+pub mod extension_cookies;
 pub mod extension_action;
 pub mod extension_install;
 pub mod extension_package;
@@ -343,6 +353,14 @@ pub use extension_api::{
     ApiEventDelivery, ApiOutcome, ApiPlan, ExtensionApiHost, MvSupport, API_CATALOG,
     MAX_ALARMS_PER_EXTENSION, MAX_API_LISTENERS, MAX_API_PORTS, MAX_API_STATE_BYTES,
     MAX_BADGE_TEXT_CHARS, MAX_MESSAGE_BYTES, MAX_PENDING_MESSAGES, MIN_ALARM_PERIOD_MS,
+};
+pub use extension_cookies::{
+    ChangeCause as CookieChangeCause, CookieCaller, CookieChange, CookieStoreId, CookieStoreInfo,
+    ExtCookie, ExtSameSite, ExtensionCookies, GetAllDetails as CookieGetAllDetails,
+    GetDetails as CookieGetDetails, PartitionFilter, PartitionKey as CookiePartitionKey,
+    PartitionKeyInput, RemoveDetails as CookieRemoveDetails, RemoveOutcome as CookieRemoveOutcome,
+    SetDetails as CookieSetDetails, SetOutcome as CookieSetOutcome, INCOGNITO_STORE_ID,
+    MAX_COOKIE_STATE_BYTES, MAX_COOKIE_TABS, NORMAL_STORE_ID,
 };
 pub use extension_action::{
     ActionChange, ActionClickEvent, ActionField, ActionKind, ActionStateView, ActionUiUsage,

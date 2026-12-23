@@ -29,7 +29,12 @@
 //!   callback argument forces callback shaping in either.
 //! - Real dispatch: `storage.*` into
 //!   [`crate::extension_storage`] (with `storage.onChanged`
-//!   deliveries), `declarativeNetRequest.*` into
+//!   deliveries), `cookies.*` into
+//!   [`crate::extension_cookies`] (normal/incognito stores
+//!   over the real jar, host-access gating, `cookies.onChanged`
+//!   deliveries gated per listener extension; the host owns
+//!   the store and exposes its jars for the shell to adopt),
+//!   `declarativeNetRequest.*` into
 //!   [`crate::extension_registry`], `permissions.*` over the
 //!   registry's optional grants (a request that needs user
 //!   consent returns a plan the shell resolves), `runtime`
@@ -57,6 +62,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::extension_cookies::{
+    CookieCaller, CookieChange, ExtCookie, ExtSameSite, ExtensionCookies, GetAllDetails,
+    GetDetails, PartitionFilter, PartitionKeyInput, RemoveDetails, SetDetails,
+};
 use crate::extension_menus::{
     ExtensionMenus, MenuContext, MenuCreate, MenuItemType, MenuUpdate, ShortcutPlatform,
 };
@@ -687,21 +696,30 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         CTX_MAIN,
         false,
     ),
-    // Known namespaces with no backing model yet. Each entry
-    // still gates on its permission and context, then refuses
-    // by name; the list is the owed inventory, not a claim.
-    api("cookies", "get", Some("cookies"), Both, CTX_MAIN, false),
-    api("cookies", "getAll", Some("cookies"), Both, CTX_MAIN, false),
-    api("cookies", "set", Some("cookies"), Both, CTX_MAIN, false),
-    api("cookies", "remove", Some("cookies"), Both, CTX_MAIN, false),
+    // cookies (backing model in extension_cookies)
+    api("cookies", "get", Some("cookies"), Both, CTX_MAIN, true),
+    api("cookies", "getAll", Some("cookies"), Both, CTX_MAIN, true),
+    api("cookies", "set", Some("cookies"), Both, CTX_MAIN, true),
+    api("cookies", "remove", Some("cookies"), Both, CTX_MAIN, true),
+    api(
+        "cookies",
+        "getAllCookieStores",
+        Some("cookies"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
     evt(
         "cookies",
         "onChanged",
         Some("cookies"),
         Both,
         CTX_MAIN,
-        false,
+        true,
     ),
+    // Known namespaces with no backing model yet. Each entry
+    // still gates on its permission and context, then refuses
+    // by name; the list is the owed inventory, not a claim.
     api("history", "search", Some("history"), Both, CTX_MAIN, false),
     api("history", "addUrl", Some("history"), Both, CTX_MAIN, false),
     api(
@@ -1292,6 +1310,7 @@ pub struct ExtensionApiHost {
     pending_requests: BTreeMap<u64, PendingPermissionRequest>,
     menus: ExtensionMenus,
     last_error: BTreeMap<String, String>,
+    cookies: ExtensionCookies,
     next_port_id: u64,
     next_message_id: u64,
     next_request_id: u64,
@@ -1320,6 +1339,7 @@ impl ExtensionApiHost {
             pending_requests: BTreeMap::new(),
             menus: ExtensionMenus::new(ShortcutPlatform::host()),
             last_error: BTreeMap::new(),
+            cookies: ExtensionCookies::new(),
             next_port_id: 1,
             next_message_id: 1,
             next_request_id: 1,
@@ -1401,6 +1421,7 @@ impl ExtensionApiHost {
     /// A tab closed: drop its per-tab action overrides and
     /// content-script listeners, close ports into it.
     pub fn clear_tab(&mut self, tab_id: i64) -> Vec<ApiEventDelivery> {
+        self.cookies.unregister_tab(tab_id);
         for state in self.action.values_mut() {
             state.tabs.remove(&tab_id);
         }
@@ -1434,6 +1455,7 @@ impl ExtensionApiHost {
     /// pending, per-tab action) dies; alarms and global
     /// action state survive.
     pub fn browser_restart(&mut self) {
+        self.cookies.browser_restart();
         self.listeners.clear();
         self.ports.clear();
         self.pending_messages.clear();
@@ -1764,6 +1786,8 @@ impl ExtensionApiHost {
             self.dispatch_i18n(ext, call)
         } else if path.starts_with("tabs.") {
             self.dispatch_tabs(registry, caller, ext, call)
+        } else if path.starts_with("cookies.") {
+            self.dispatch_cookies(registry, ext, call, now_ms)
         } else {
             Err(format!("{path} is not implemented in Crabby yet"))
         };
@@ -3748,6 +3772,349 @@ impl ExtensionApiHost {
     }
 }
 
+// ---------------------------------------------------------------- cookies dispatch
+
+fn opt_str<'a>(
+    map: &'a BTreeMap<String, StorageValue>,
+    key: &str,
+) -> Result<Option<&'a str>, String> {
+    match map.get(key) {
+        None | Some(StorageValue::Null) => Ok(None),
+        Some(value) => Ok(Some(as_str(value, key)?)),
+    }
+}
+fn opt_bool(map: &BTreeMap<String, StorageValue>, key: &str) -> Result<Option<bool>, String> {
+    match map.get(key) {
+        None | Some(StorageValue::Null) => Ok(None),
+        Some(StorageValue::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("{key} must be a boolean")),
+    }
+}
+fn req_str<'a>(map: &'a BTreeMap<String, StorageValue>, key: &str) -> Result<&'a str, String> {
+    opt_str(map, key)?.ok_or_else(|| format!("{key} is required"))
+}
+
+fn parse_partition_filter(map: &BTreeMap<String, StorageValue>) -> Result<PartitionFilter, String> {
+    match map.get("partitionKey") {
+        None | Some(StorageValue::Null) => Ok(PartitionFilter::Any),
+        Some(value) => {
+            let key = as_obj(value, "partitionKey")?;
+            check_keys(
+                key,
+                &["topLevelSite", "hasCrossSiteAncestor"],
+                "partitionKey",
+            )?;
+            let top = opt_str(key, "topLevelSite")?.map(str::to_string);
+            let ancestor = opt_bool(key, "hasCrossSiteAncestor")?;
+            if top.is_none() && ancestor.is_none() {
+                Ok(PartitionFilter::Unpartitioned)
+            } else {
+                Ok(PartitionFilter::Key {
+                    top_level_site: top,
+                    has_cross_site_ancestor: ancestor,
+                })
+            }
+        }
+    }
+}
+
+fn cookie_value(cookie: &ExtCookie) -> StorageValue {
+    let mut pairs = vec![
+        ("name", s(&cookie.name)),
+        ("value", s(&cookie.value)),
+        ("domain", s(&cookie.domain)),
+        ("hostOnly", StorageValue::Bool(cookie.host_only)),
+        ("path", s(&cookie.path)),
+        ("secure", StorageValue::Bool(cookie.secure)),
+        ("httpOnly", StorageValue::Bool(cookie.http_only)),
+        ("session", StorageValue::Bool(cookie.session)),
+        ("storeId", s(&cookie.store_id)),
+        ("sameSite", s(cookie.same_site.label())),
+    ];
+    if let Some(expiration) = cookie.expiration_date {
+        pairs.push(("expirationDate", StorageValue::Num(expiration)));
+    }
+    if let Some(key) = &cookie.partition_key {
+        pairs.push((
+            "partitionKey",
+            obj(vec![
+                ("topLevelSite", s(&key.top_level_site)),
+                (
+                    "hasCrossSiteAncestor",
+                    StorageValue::Bool(key.has_cross_site_ancestor),
+                ),
+            ]),
+        ));
+    }
+    obj(pairs)
+}
+
+impl ExtensionApiHost {
+    /// The cookie store this host owns. The shell adopts its
+    /// jars (`adopt_normal` / `take_jars`), registers tabs
+    /// against stores, and ends incognito sessions through it.
+    pub fn cookies(&self) -> &ExtensionCookies {
+        &self.cookies
+    }
+    pub fn cookies_mut(&mut self) -> &mut ExtensionCookies {
+        &mut self.cookies
+    }
+
+    /// Plan `cookies.onChanged` deliveries for change records
+    /// the shell caused outside dispatch (expiry purge, web
+    /// `Set-Cookie` adoption): gated per listener extension on
+    /// the `cookies` permission, granted host access to the
+    /// cookie's domain, and incognito allowance.
+    pub fn cookie_change_events(
+        &self,
+        registry: &ExtensionRegistry,
+        changes: &[CookieChange],
+    ) -> Vec<ApiEventDelivery> {
+        let mut events = Vec::new();
+        for change in changes {
+            let payload = obj(vec![
+                ("removed", StorageValue::Bool(change.removed)),
+                ("cookie", cookie_value(&change.cookie)),
+                ("cause", s(change.cause.label())),
+            ]);
+            for listener in self
+                .listeners
+                .iter()
+                .filter(|l| l.event == "cookies.onChanged")
+            {
+                let Some(ext) = registry.get(&listener.extension_id) else {
+                    continue;
+                };
+                if !ext.enabled || !ext.has_permission("cookies") {
+                    continue;
+                }
+                let caller = CookieCaller {
+                    granted_host_patterns: &ext.granted_host_patterns,
+                    incognito_allowed: ext.manifest.incognito.as_deref() != Some("not_allowed"),
+                };
+                if ExtensionCookies::change_visible(&caller, change) {
+                    events.push(ApiEventDelivery {
+                        extension_id: listener.extension_id.clone(),
+                        context: listener.kind,
+                        tab_id: listener.tab_id,
+                        event: "cookies.onChanged".into(),
+                        payload: payload.clone(),
+                    });
+                }
+            }
+        }
+        events
+    }
+
+    /// Shell timer hook: purge expired cookies from both
+    /// stores and plan the `expired` onChanged deliveries.
+    pub fn purge_expired_cookies(
+        &mut self,
+        registry: &ExtensionRegistry,
+        now_ms: u64,
+    ) -> Vec<ApiEventDelivery> {
+        let changes = self.cookies.purge_expired((now_ms / 1000) as i64);
+        self.cookie_change_events(registry, &changes)
+    }
+
+    fn dispatch_cookies(
+        &mut self,
+        registry: &mut ExtensionRegistry,
+        ext: &(String, u8, BTreeSet<String>),
+        call: &ApiCall,
+        now_ms: u64,
+    ) -> Result<ApiOutcome, String> {
+        let method = call.path.strip_prefix("cookies.").unwrap_or_default();
+        let now = (now_ms / 1000) as i64;
+        let installed = registry
+            .get(&ext.0)
+            .ok_or_else(|| format!("no installed extension with ID {}", ext.0))?;
+        let patterns = installed.granted_host_patterns.clone();
+        let incognito_allowed = installed.manifest.incognito.as_deref() != Some("not_allowed");
+        let caller = CookieCaller {
+            granted_host_patterns: &patterns,
+            incognito_allowed,
+        };
+        let mut outcome = ApiOutcome::ok(None);
+        match method {
+            "getAllCookieStores" => {
+                arg_count(&call.args, 0, 0, &call.path)?;
+                let stores = self.cookies.get_all_cookie_stores(&caller);
+                outcome.value = Some(arr(stores
+                    .iter()
+                    .map(|store| {
+                        obj(vec![
+                            ("id", s(&store.id)),
+                            (
+                                "tabIds",
+                                arr(store
+                                    .tab_ids
+                                    .iter()
+                                    .map(|id| StorageValue::Num(*id as f64))
+                                    .collect()),
+                            ),
+                        ])
+                    })
+                    .collect()));
+            }
+            "get" => {
+                arg_count(&call.args, 1, 1, &call.path)?;
+                let map = as_obj(&call.args[0], "cookies.get details")?;
+                check_keys(
+                    map,
+                    &["url", "name", "storeId", "partitionKey"],
+                    "cookies.get details",
+                )?;
+                let details = GetDetails {
+                    url: req_str(map, "url")?.to_string(),
+                    name: req_str(map, "name")?.to_string(),
+                    store_id: opt_str(map, "storeId")?.map(str::to_string),
+                    partition: parse_partition_filter(map)?,
+                };
+                outcome.value = Some(match self.cookies.get(&caller, &details, now)? {
+                    Some(cookie) => cookie_value(&cookie),
+                    None => StorageValue::Null,
+                });
+            }
+            "getAll" => {
+                arg_count(&call.args, 0, 1, &call.path)?;
+                let empty = BTreeMap::new();
+                let map = match call.args.first() {
+                    None | Some(StorageValue::Null) => &empty,
+                    Some(value) => as_obj(value, "cookies.getAll details")?,
+                };
+                check_keys(
+                    map,
+                    &[
+                        "url",
+                        "name",
+                        "domain",
+                        "path",
+                        "secure",
+                        "session",
+                        "storeId",
+                        "partitionKey",
+                    ],
+                    "cookies.getAll details",
+                )?;
+                let details = GetAllDetails {
+                    url: opt_str(map, "url")?.map(str::to_string),
+                    name: opt_str(map, "name")?.map(str::to_string),
+                    domain: opt_str(map, "domain")?.map(str::to_string),
+                    path: opt_str(map, "path")?.map(str::to_string),
+                    secure: opt_bool(map, "secure")?,
+                    session: opt_bool(map, "session")?,
+                    store_id: opt_str(map, "storeId")?.map(str::to_string),
+                    partition: parse_partition_filter(map)?,
+                };
+                let cookies = self.cookies.get_all(&caller, &details, now)?;
+                outcome.value = Some(arr(cookies.iter().map(cookie_value).collect()));
+            }
+            "set" => {
+                arg_count(&call.args, 1, 1, &call.path)?;
+                let map = as_obj(&call.args[0], "cookies.set details")?;
+                check_keys(
+                    map,
+                    &[
+                        "url",
+                        "name",
+                        "value",
+                        "domain",
+                        "path",
+                        "secure",
+                        "httpOnly",
+                        "expirationDate",
+                        "storeId",
+                        "sameSite",
+                        "partitionKey",
+                    ],
+                    "cookies.set details",
+                )?;
+                let partition_key = match map.get("partitionKey") {
+                    None | Some(StorageValue::Null) => None,
+                    Some(value) => {
+                        let key = as_obj(value, "partitionKey")?;
+                        check_keys(
+                            key,
+                            &["topLevelSite", "hasCrossSiteAncestor"],
+                            "partitionKey",
+                        )?;
+                        match opt_str(key, "topLevelSite")? {
+                            Some(top) => Some(Some(PartitionKeyInput {
+                                top_level_site: top.to_string(),
+                                has_cross_site_ancestor: opt_bool(key, "hasCrossSiteAncestor")?,
+                            })),
+                            None => {
+                                if key.contains_key("hasCrossSiteAncestor") {
+                                    return Err(
+                                        "partitionKey.hasCrossSiteAncestor without topLevelSite cannot set a partitioned cookie"
+                                            .into(),
+                                    );
+                                }
+                                Some(None)
+                            }
+                        }
+                    }
+                };
+                let details = SetDetails {
+                    url: req_str(map, "url")?.to_string(),
+                    name: opt_str(map, "name")?.map(str::to_string),
+                    value: opt_str(map, "value")?.map(str::to_string),
+                    domain: opt_str(map, "domain")?.map(str::to_string),
+                    path: opt_str(map, "path")?.map(str::to_string),
+                    secure: opt_bool(map, "secure")?.unwrap_or(false),
+                    http_only: opt_bool(map, "httpOnly")?.unwrap_or(false),
+                    expiration_date: match map.get("expirationDate") {
+                        None | Some(StorageValue::Null) => None,
+                        Some(value) => Some(as_num(value, "expirationDate")?),
+                    },
+                    store_id: opt_str(map, "storeId")?.map(str::to_string),
+                    same_site: match opt_str(map, "sameSite")? {
+                        Some(raw) => Some(ExtSameSite::parse(raw)?),
+                        None => None,
+                    },
+                    partition_key,
+                };
+                let result = self.cookies.set(&caller, &details, now)?;
+                outcome.value = Some(match &result.cookie {
+                    Some(cookie) => cookie_value(cookie),
+                    None => StorageValue::Null,
+                });
+                outcome.events = self.cookie_change_events(registry, &result.changes);
+            }
+            "remove" => {
+                arg_count(&call.args, 1, 1, &call.path)?;
+                let map = as_obj(&call.args[0], "cookies.remove details")?;
+                check_keys(
+                    map,
+                    &["url", "name", "storeId", "partitionKey"],
+                    "cookies.remove details",
+                )?;
+                let details = RemoveDetails {
+                    url: req_str(map, "url")?.to_string(),
+                    name: req_str(map, "name")?.to_string(),
+                    store_id: opt_str(map, "storeId")?.map(str::to_string),
+                    partition: parse_partition_filter(map)?,
+                };
+                let result = self.cookies.remove(&caller, &details, now)?;
+                outcome.value = Some(match &result.details {
+                    Some((url, name, store_id)) => obj(vec![
+                        ("url", s(url)),
+                        ("name", s(name)),
+                        ("storeId", s(store_id)),
+                    ]),
+                    None => StorageValue::Null,
+                });
+                outcome.events = self.cookie_change_events(registry, &result.changes);
+            }
+            _ => return Err(format!("no such API: {}", call.path)),
+        }
+        Ok(outcome)
+    }
+}
+
+}
+
 // ---------------------------------------------------------------- persistence
 
 impl ExtensionApiHost {
@@ -4470,6 +4837,189 @@ mod tests {
             vec![s(&fx.id.clone()), v(r#"{"cross":1}"#)],
         );
         assert!(out.is_ok(), "{:?}", out.error);
+    }
+
+    #[test]
+    fn cookies_dispatch_into_backing_model() {
+        let mut fx = fixture();
+        let manifest = r#"{"manifest_version":3,"name":"Cookies","version":"1.0",
+            "permissions":["cookies"],
+            "host_permissions":["https://*.example.com/*"],
+            "background":{"service_worker":"bg.js"}}"#;
+        let id = install(&mut fx.registry, manifest, "/ext/cookies");
+        let bg = ApiCaller::background(&id);
+        // Second extension: cookies permission but host access
+        // only elsewhere; onChanged must not leak to it.
+        let manifest2 = r#"{"manifest_version":3,"name":"Outsider","version":"1.0",
+            "permissions":["cookies"],
+            "host_permissions":["https://other.test/*"],
+            "background":{"service_worker":"bg.js"}}"#;
+        let outsider = install(&mut fx.registry, manifest2, "/ext/outsider");
+        let out_bg = ApiCaller::background(&outsider);
+        fx.host
+            .register_listener(&fx.registry, &bg, "cookies.onChanged")
+            .unwrap();
+        fx.host
+            .register_listener(&fx.registry, &out_bg, "cookies.onChanged")
+            .unwrap();
+        assert!(api_descriptor("cookies.get").unwrap().implemented);
+        assert!(
+            api_descriptor("cookies.getAllCookieStores")
+                .unwrap()
+                .implemented
+        );
+        assert!(api_descriptor("cookies.onChanged").unwrap().event);
+
+        // Set: value shaping + onChanged only to the granted
+        // listener.
+        let out = fx.call(
+            &bg,
+            "cookies.set",
+            vec![v(
+                r#"{"url":"https://sub.example.com/","name":"sid","value":"v1","domain":"example.com","secure":true,"httpOnly":true,"expirationDate":1000000,"sameSite":"lax"}"#,
+            )],
+        );
+        assert!(out.is_ok(), "{:?}", out.error);
+        let value = out.value.clone().unwrap();
+        let json = value.to_canonical_json();
+        assert!(json.contains(r#""domain":".example.com""#), "{json}");
+        assert!(json.contains(r#""hostOnly":false"#), "{json}");
+        assert!(json.contains(r#""sameSite":"lax""#), "{json}");
+        assert!(json.contains(r#""expirationDate":1000000"#), "{json}");
+        assert_eq!(out.events.len(), 1);
+        assert_eq!(out.events[0].extension_id, id);
+        assert_eq!(out.events[0].event, "cookies.onChanged");
+        let payload = out.events[0].payload.to_canonical_json();
+        assert!(payload.contains(r#""cause":"explicit""#), "{payload}");
+        assert!(payload.contains(r#""removed":false"#), "{payload}");
+
+        // Outsider sees nothing and cannot write here.
+        let out = fx.call(&out_bg, "cookies.getAll", vec![v("{}")]);
+        assert_eq!(out.value, Some(v("[]")));
+        let out = fx.call(
+            &out_bg,
+            "cookies.set",
+            vec![v(
+                r#"{"url":"https://example.com/","name":"x","value":"y"}"#,
+            )],
+        );
+        assert!(out.error.unwrap().contains("host permission"));
+
+        // get / getAll / stores / remove round trip.
+        let out = fx.call(
+            &bg,
+            "cookies.get",
+            vec![v(r#"{"url":"https://example.com/","name":"sid"}"#)],
+        );
+        assert!(out
+            .value
+            .unwrap()
+            .to_canonical_json()
+            .contains(r#""value":"v1""#));
+        let out = fx.call(
+            &bg,
+            "cookies.getAll",
+            vec![v(r#"{"domain":"example.com","secure":true}"#)],
+        );
+        assert_eq!(
+            out.value
+                .unwrap()
+                .to_canonical_json()
+                .matches("sid")
+                .count(),
+            1
+        );
+        fx.host.cookies_mut().register_tab(3, false).unwrap();
+        fx.host.cookies_mut().register_tab(4, true).unwrap();
+        let out = fx.call(&bg, "cookies.getAllCookieStores", vec![]);
+        let json = out.value.unwrap().to_canonical_json();
+        assert!(
+            json.contains(r#""id":"0""#) && json.contains(r#""id":"1""#),
+            "{json}"
+        );
+        assert!(json.contains("[4]"), "{json}");
+        // Incognito store write/read stays separate.
+        let out = fx.call(
+            &bg,
+            "cookies.set",
+            vec![v(
+                r#"{"url":"https://example.com/","name":"sid","value":"incog","storeId":"1"}"#,
+            )],
+        );
+        assert!(out.is_ok(), "{:?}", out.error);
+        let out = fx.call(
+            &bg,
+            "cookies.get",
+            vec![v(
+                r#"{"url":"https://example.com/","name":"sid","storeId":"1"}"#,
+            )],
+        );
+        assert!(out
+            .value
+            .unwrap()
+            .to_canonical_json()
+            .contains(r#""value":"incog""#));
+        let out = fx.call(
+            &bg,
+            "cookies.remove",
+            vec![v(r#"{"url":"https://example.com/","name":"sid"}"#)],
+        );
+        assert!(out
+            .value
+            .unwrap()
+            .to_canonical_json()
+            .contains(r#""storeId":"0""#));
+        assert_eq!(out.events.len(), 1);
+        assert!(out.events[0]
+            .payload
+            .to_canonical_json()
+            .contains(r#""removed":true"#));
+
+        // Strict detail validation + model refusals by name.
+        let out = fx.call(
+            &bg,
+            "cookies.set",
+            vec![v(r#"{"url":"https://example.com/","name":"a","bogus":1}"#)],
+        );
+        assert!(out.error.unwrap().contains("unknown key"));
+        let out = fx.call(
+            &bg,
+            "cookies.set",
+            vec![v(
+                r#"{"url":"https://example.com/","name":"a","sameSite":"no_restriction"}"#,
+            )],
+        );
+        assert!(out.error.unwrap().contains("no_restriction"));
+        let out = fx.call(
+            &bg,
+            "cookies.set",
+            vec![v(
+                r#"{"url":"https://example.com/","name":"a","sameSite":"bogus"}"#,
+            )],
+        );
+        assert!(out.error.unwrap().contains("sameSite"));
+        // Permission gate: the fixture extension has no
+        // cookies permission.
+        let plain = fx.bg();
+        let out = fx.call(&plain, "cookies.getAll", vec![v("{}")]);
+        assert!(out.error.unwrap().contains("\"cookies\" permission"));
+
+        // Expiry purge plans gated deliveries.
+        let out = fx.call(
+            &bg,
+            "cookies.set",
+            vec![v(
+                r#"{"url":"https://example.com/","name":"short","value":"1","expirationDate":20}"#,
+            )],
+        );
+        assert!(out.is_ok(), "{:?}", out.error);
+        let events = fx.host.purge_expired_cookies(&fx.registry, 30_000);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].extension_id, id);
+        assert!(events[0]
+            .payload
+            .to_canonical_json()
+            .contains(r#""cause":"expired""#));
     }
 
     #[test]
