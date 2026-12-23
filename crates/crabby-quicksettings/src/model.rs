@@ -1040,6 +1040,17 @@ impl QuickState {
                     // One airplane change remembers both radios,
                     // instead of two radio changes losing them.
                     out.push(Change::Toggle(Toggle::Airplane, true));
+                } else if self.airplane && (self.wifi || self.bluetooth) {
+                    // Forged airplane-on with a radio still on
+                    // (proof23): empty would claim radios already
+                    // off, and an airplane-on change no-ops in
+                    // plan(), so name the radios explicitly.
+                    if self.wifi {
+                        out.push(Change::Toggle(Toggle::Wifi, false));
+                    }
+                    if self.bluetooth {
+                        out.push(Change::Toggle(Toggle::Bluetooth, false));
+                    }
                 }
             }
             ToggleGroup::Focus | ToggleGroup::Display => {

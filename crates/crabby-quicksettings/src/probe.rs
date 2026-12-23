@@ -506,9 +506,11 @@ impl Probe {
         if let Some(b) = &self.battery {
             state.battery = Some(b.clone());
         }
-        if let Some(v) = self.brightness_pct {
-            state.brightness = v.clamp(5, 100);
-        }
+        // Brightness seeding is deferred past repair below
+        // (proof23): a dark panel (0) is a real reading the
+        // summary reports unknown, not the 5% floor, and a
+        // forged >100 is unknown, not full brightness.
+        let seed_brightness = self.brightness_pct;
         // Adapter presence / interface operstate do not prove
         // radio power (unassociated wifi is operstate down with
         // the radio on; a present BT adapter may be powered
@@ -533,6 +535,11 @@ impl Probe {
         // state (rfkill blocked while an interface reports up);
         // repair cross-toggle invariants before anyone renders it.
         state.repair_invariants();
+        match seed_brightness {
+            Some(0) => state.brightness = 0,
+            Some(v) if v <= 100 => state.brightness = v.clamp(5, 100),
+            _ => {}
+        }
     }
 }
 

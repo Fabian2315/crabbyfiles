@@ -202,9 +202,14 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         // the first-row claim.
         let overlong = line.chars().count() > MAX_LINE_CHARS;
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() < 4 {
+        if f.len() < 3 {
             continue;
         }
+        // A three-field row (missing gid) still claims its
+        // name/uid (proof23, mirroring lock parse_passwd_users):
+        // NSS resolves this row, so a later twin must not
+        // become the listed identity. It is filtered below by
+        // the seven-field check.
         // Canonical fields only: trimming/sign/leading-zero
         // forms would let a second spelling of an identity
         // (or a duplicate uid) into the greeter list.
@@ -240,7 +245,7 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         // the row out below but must not let a later twin
         // steal the uid.
         let canonical = canonical_id(f[2]);
-        let gid_canonical = canonical_id(f[3]).is_some();
+        let gid_canonical = f.get(3).is_some_and(|g| canonical_id(g).is_some());
         // Same for uid resolution (getpwuid): the first row
         // with a uid shadows later rows even if filtered.
         let uid_claimed = match canonical {

@@ -347,7 +347,14 @@ pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
 
 impl NetInterface {
     pub fn is_loopback(&self) -> bool {
+        // Loopback aliases are loopback (proof23, mirroring
+        // lock/login proof22): lo0 and lo:<digits>.
         self.name == "lo"
+            || self.name == "lo0"
+            || self
+                .name
+                .strip_prefix("lo:")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     }
 }
 

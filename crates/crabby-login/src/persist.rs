@@ -265,9 +265,9 @@ fn clean_value(raw: &str) -> Option<String> {
                     | '\u{180B}'..='\u{180E}'
                     | '\u{034F}' | '\u{17B4}' | '\u{17B5}'
                     | '\u{FE00}'..='\u{FE0F}'
-                    | '\u{FFF9}'..='\u{FFFB}'
+                    | '\u{FFF0}'..='\u{FFFB}'
                     | '\u{1BCA0}'..='\u{1BCA3}'
-                    | '\u{E0001}' | '\u{E0020}'..='\u{E007F}'
+                    | '\u{E0000}'..='\u{E00FF}'
                     | '\u{00AD}'
                     | '\u{FEFF}'
                     // Supplementary variation selectors, braille

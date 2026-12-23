@@ -530,18 +530,29 @@ impl Scheduler {
 
     pub fn remove(&mut self, id: &str) -> Result<Task, SchedulerError> {
         match self.tasks.iter().position(|t| t.id == id) {
-            Some(i) => Ok(self.tasks.remove(i)),
+            Some(i) => {
+                let removed = self.tasks.remove(i);
+                // Consume forged duplicate twins too (proof23):
+                // the enabled twin must not resurrect as due.
+                self.tasks.retain(|t| t.id != id);
+                Ok(removed)
+            }
             None => Err(SchedulerError::NotFound(id.to_string())),
         }
     }
 
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), SchedulerError> {
-        match self.tasks.iter_mut().find(|t| t.id == id) {
-            Some(t) => {
-                t.enabled = enabled;
-                Ok(())
-            }
-            None => Err(SchedulerError::NotFound(id.to_string())),
+        // All copies (proof23): a forged twin must not keep
+        // the old enabled state.
+        let mut found = false;
+        for t in self.tasks.iter_mut().filter(|t| t.id == id) {
+            t.enabled = enabled;
+            found = true;
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(SchedulerError::NotFound(id.to_string()))
         }
     }
 
@@ -560,13 +571,16 @@ impl Scheduler {
                 "invalid run time {when:?}"
             )));
         }
-        match self.tasks.iter_mut().find(|t| t.id == id) {
-            Some(t) => {
-                t.last_run = Some(when);
-                t.last_result = Some(result);
-                Ok(())
-            }
-            None => Err(SchedulerError::NotFound(id.to_string())),
+        let mut found = false;
+        for t in self.tasks.iter_mut().filter(|t| t.id == id) {
+            t.last_run = Some(when);
+            t.last_result = Some(result);
+            found = true;
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(SchedulerError::NotFound(id.to_string()))
         }
     }
 

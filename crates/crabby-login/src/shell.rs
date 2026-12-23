@@ -83,6 +83,12 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
         }
         if pending_space {
             if chars >= max_chars {
+                // Truncation through a space is still
+                // truncation (proof23): mark it.
+                if max_chars > 0 {
+                    out.pop();
+                    out.push('\u{2026}');
+                }
                 break;
             }
             out.push(' ');

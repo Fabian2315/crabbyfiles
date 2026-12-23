@@ -448,7 +448,7 @@ fn fold_for_sensitivity(text: &str) -> String {
                     | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
                     | '\u{fe20}'..='\u{fe2f}'
                     | '\u{180e}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
-                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+                    | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e00ff}'
             )
         {
             continue;
@@ -1073,7 +1073,7 @@ impl SecureEntry {
                         // may hide in a masked credential.
                         | '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{34f}'
                         | '\u{17b4}' | '\u{17b5}' | '\u{fe00}'..='\u{fe0f}'
-                        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+                        | '\u{e0000}'..='\u{e00ff}'
                         | '\u{e0100}'..='\u{e01ef}'
                         // Extra invisible/filler chars (proof17),
                         // mirroring sanitize_display_text plus
@@ -1082,7 +1082,7 @@ impl SecureEntry {
                         // shorthand/musical/Egyptian format
                         // controls, object replacement and
                         // Hangul fillers.
-                        | '\u{180b}'..='\u{180d}' | '\u{fff9}'..='\u{fffb}'
+                        | '\u{180b}'..='\u{180d}' | '\u{fff0}'..='\u{fffb}'
                         | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d182}'
                         | '\u{13430}'..='\u{1343f}' | '\u{fffc}'
                         | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'

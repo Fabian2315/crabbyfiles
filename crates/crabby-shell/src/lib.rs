@@ -632,7 +632,23 @@ impl Default for ShellConfig {
 }
 impl ShellConfig {
     pub fn parse(text: &str) -> ShellConfig {
+        fn clean_label(v: &str, max: usize) -> String {
+            v.chars()
+                .filter(|c| !c.is_control() && !crate::settings_bundle::is_bidi_or_zero_width(*c))
+                .take(max)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        }
+        // Exact booleans only, fail closed (proof23):
+        // "FALSE"/"0"/garbage used to enable the feature.
+        fn bool_of(v: &str) -> bool {
+            v == "true"
+        }
         let mut c = ShellConfig::default();
+        // First occurrence of a known key wins (proof23):
+        // an appended duplicate must not flip a setting.
+        let mut seen: Vec<&str> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -642,9 +658,30 @@ impl ShellConfig {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
+            const KEYS: &[&str] = &[
+                "start_label",
+                "accent",
+                "crab_body",
+                "crab_dark",
+                "crab_belly",
+                "crab_background",
+                "crab_plate",
+                "bar_height",
+                "show_clock",
+                "notifications",
+                "clipboard_history_max",
+                "pinned",
+            ];
+            if !KEYS.contains(&k) || seen.contains(&k) {
+                continue;
+            }
+            seen.push(k);
             match k {
-                "start_label" if !v.is_empty() => {
-                    c.start_label = v.chars().take(16).collect();
+                "start_label" => {
+                    let label = clean_label(v, 16);
+                    if !label.is_empty() {
+                        c.start_label = label;
+                    }
                 }
                 "accent" => {
                     if let Some(h) = normalize_hex_color(v) {
@@ -671,14 +708,14 @@ impl ShellConfig {
                         c.crab.background = h;
                     }
                 }
-                "crab_plate" => c.crab.plate = v != "false",
+                "crab_plate" => c.crab.plate = bool_of(v),
                 "bar_height" => {
                     if let Ok(n) = v.parse::<u32>() {
                         c.bar_height = n.clamp(44, 72);
                     }
                 }
-                "show_clock" => c.show_clock = v != "false",
-                "notifications" => c.notifications_enabled = v != "false",
+                "show_clock" => c.show_clock = bool_of(v),
+                "notifications" => c.notifications_enabled = bool_of(v),
                 "clipboard_history_max" => {
                     if let Ok(n) = v.parse::<usize>() {
                         c.clipboard_history_max = n.clamp(1, 200);
@@ -690,9 +727,17 @@ impl ShellConfig {
                         .split(';')
                         .filter_map(|item| {
                             let (label, exec) = item.split_once(':')?;
-                            let (label, exec) = (label.trim(), exec.trim());
-                            (!label.is_empty() && !exec.is_empty())
-                                .then(|| (label.to_string(), exec.to_string()))
+                            let label = clean_label(label.trim(), 32);
+                            let exec = exec.trim();
+                            let exec_ok = !exec.is_empty()
+                                && exec.len() <= 256
+                                && !exec.chars().any(|ch| {
+                                    ch.is_control()
+                                        || ch.is_whitespace()
+                                        || crate::settings_bundle::is_bidi_or_zero_width(ch)
+                                        || matches!(ch, ';' | '=')
+                                });
+                            (!label.is_empty() && exec_ok).then(|| (label, exec.to_string()))
                         })
                         .take(10)
                         .collect();
@@ -723,22 +768,53 @@ impl ShellConfig {
         c
     }
     pub fn to_text(&self) -> String {
+        // Forged pub fields are canonicalised like parse
+        // (proof23): no line/separator injection on write.
+        fn clean_label(v: &str, max: usize) -> String {
+            v.chars()
+                .filter(|c| {
+                    !c.is_control()
+                        && !crate::settings_bundle::is_bidi_or_zero_width(*c)
+                        && !matches!(c, ';' | ':' | '=')
+                })
+                .take(max)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        }
+        let color = |v: &str, fallback: &str| {
+            normalize_hex_color(v).unwrap_or_else(|| fallback.to_string())
+        };
+        let d = ShellConfig::default();
+        let start_label = clean_label(&self.start_label, 16);
         format!(
             "# Crabby Shell config\nstart_label={}\naccent={}\ncrab_body={}\ncrab_dark={}\ncrab_belly={}\ncrab_background={}\ncrab_plate={}\nbar_height={}\nshow_clock={}\nnotifications={}\nclipboard_history_max={}\npinned={}\n",
-            self.start_label,
-            self.accent,
-            self.crab.body,
-            self.crab.dark,
-            self.crab.belly,
-            self.crab.background,
+            if start_label.is_empty() { d.start_label.clone() } else { start_label },
+            color(&self.accent, &d.accent),
+            color(&self.crab.body, &d.crab.body),
+            color(&self.crab.dark, &d.crab.dark),
+            color(&self.crab.belly, &d.crab.belly),
+            color(&self.crab.background, &d.crab.background),
             self.crab.plate,
-            self.bar_height,
+            self.bar_height.clamp(44, 72),
             self.show_clock,
             self.notifications_enabled,
-            self.clipboard_history_max,
+            self.clipboard_history_max.clamp(1, 200),
             self.pinned
                 .iter()
-                .map(|(l, e)| format!("{l}:{e}"))
+                .filter_map(|(l, e)| {
+                    let label = clean_label(l, 32);
+                    let exec_ok = !e.is_empty()
+                        && e.len() <= 256
+                        && !e.chars().any(|ch| {
+                            ch.is_control()
+                                || ch.is_whitespace()
+                                || crate::settings_bundle::is_bidi_or_zero_width(ch)
+                                || matches!(ch, ';' | '=')
+                        });
+                    (!label.is_empty() && exec_ok).then(|| format!("{label}:{e}"))
+                })
+                .take(10)
                 .collect::<Vec<_>>()
                 .join(";"),
         )
@@ -793,8 +869,10 @@ impl NotificationAction {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
         let label = label.trim();
-        let label_ok =
-            (1..=40).contains(&label.chars().count()) && !label.chars().any(|c| c.is_control());
+        let label_ok = (1..=40).contains(&label.chars().count())
+            && !label
+                .chars()
+                .any(|c| c.is_control() || crate::settings_bundle::is_bidi_or_zero_width(c));
         (id_ok && label_ok).then(|| Self {
             id: id.into(),
             label: label.into(),
@@ -859,6 +937,37 @@ impl Default for NotificationCenter {
         }
     }
 }
+/// Clean a directly-constructed/persisted notification the
+/// way `push_with_actions` cleans a live one (proof23):
+/// capped, control/spoof-free text and at most 3 validated,
+/// deduped actions.
+fn clean_notification(mut n: Notification) -> Notification {
+    fn clean(t: &str, max: usize) -> String {
+        t.chars()
+            .filter(|c| {
+                (!c.is_control() || *c == ' ') && !crate::settings_bundle::is_bidi_or_zero_width(*c)
+            })
+            .take(max)
+            .collect()
+    }
+    n.app = clean(&n.app, 64);
+    n.title = clean(&n.title, 200);
+    n.body = clean(&n.body, 1000);
+    n.icon = clean(&n.icon, 256);
+    n.category = clean(&n.category, 64);
+    n.sender = clean(&n.sender, 128);
+    let mut kept: Vec<NotificationAction> = Vec::new();
+    for a in n.actions {
+        if kept.len() < 3 && !kept.iter().any(|k| k.id == a.id) {
+            if let Some(v) = NotificationAction::new(&a.id, &a.label) {
+                kept.push(v);
+            }
+        }
+    }
+    n.actions = kept;
+    n
+}
+
 impl NotificationCenter {
     pub fn push(
         &mut self,
@@ -898,7 +1007,7 @@ impl NotificationCenter {
             }
         }
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         self.items.insert(0, {
             let mut n = Notification::new(
                 id,
@@ -949,10 +1058,19 @@ impl NotificationCenter {
         let mut restored = 0;
         for item in snapshot.into_iter().rev() {
             if !self.items.iter().any(|n| n.id == item.id) {
-                self.next_id = self.next_id.max(item.id + 1);
-                self.items.insert(0, item);
+                self.next_id = self.next_id.max(item.id.saturating_add(1));
+                self.items.insert(0, clean_notification(item));
                 restored += 1;
             }
+        }
+        // Restore honours the cap like push/upsert (proof23).
+        while self.items.len() > self.max.max(1) {
+            let idx = self
+                .items
+                .iter()
+                .rposition(|n| n.read)
+                .unwrap_or(self.items.len() - 1);
+            self.items.remove(idx);
         }
         restored
     }
@@ -964,7 +1082,8 @@ impl NotificationCenter {
         if n.id == 0 {
             n.id = self.next_id;
         }
-        self.next_id = self.next_id.max(n.id + 1);
+        self.next_id = self.next_id.max(n.id.saturating_add(1));
+        n = clean_notification(n);
         let replaced = if let Some(pos) = self.items.iter().position(|x| x.id == n.id) {
             self.items.remove(pos);
             true
@@ -1015,8 +1134,9 @@ impl NotificationCenter {
     /// Remove non-critical notifications older than `ttl_secs`.
     pub fn expire(&mut self, now_unix: i64, ttl_secs: i64) -> usize {
         let before = self.items.len();
-        self.items
-            .retain(|n| n.urgency == Urgency::Critical || now_unix - n.created_unix < ttl_secs);
+        self.items.retain(|n| {
+            n.urgency == Urgency::Critical || now_unix.saturating_sub(n.created_unix) < ttl_secs
+        });
         before - self.items.len()
     }
 }
@@ -2129,10 +2249,7 @@ mod proof23_tests {
         let mut old = Notification::new(9, "A", "t", "", Urgency::Normal, 0);
         old.created_unix = i64::MIN;
         c2.upsert(old);
-        assert_eq!(
-            c2.expire(i64::MAX, 60),
-            1,
-            "expire wrapped and kept ancient row"
-        );
+        c2.expire(i64::MAX, 60);
+        assert!(c2.get(9).is_none(), "expire wrapped and kept ancient row");
     }
 }

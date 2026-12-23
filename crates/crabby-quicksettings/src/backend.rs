@@ -468,6 +468,7 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
     let rfkill = |t: &str| -> Option<Vec<(Option<String>, bool, bool)>> {
         let mut entries: Vec<(Option<String>, Option<bool>, Option<bool>)> = Vec::new();
         let mut seen_indices: Vec<&str> = Vec::new();
+        let mut seen_names: Vec<&str> = Vec::new();
         for line in t.lines() {
             let line = line.trim();
             if let Some(v) = line.strip_prefix("Soft blocked:") {
@@ -510,6 +511,14 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
                             return None;
                         }
                         seen_indices.push(index);
+                        // A duplicated header name is the same
+                        // ambiguous enumeration (proof23).
+                        if let Some(name) = name {
+                            if seen_names.contains(&name) {
+                                return None;
+                            }
+                            seen_names.push(name);
+                        }
                     }
                 }
                 let ty = match (index, name, ty_raw) {
@@ -709,7 +718,12 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             }
         }
         (Change::Slider(Slider::Volume, v), "wpctl") => {
-            let (frac, _muted) = wpctl_volume(text)?;
+            let (frac, muted) = wpctl_volume(text)?;
+            // Muted output is not the audible end state a
+            // positive volume change asked for (proof23).
+            if muted && *v > 0 {
+                return Some(false);
+            }
             let pct = (frac * 100.0).round() as i64;
             Some(pct.abs_diff(i64::from(*v.min(&100))) <= 2)
         }

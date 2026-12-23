@@ -228,10 +228,13 @@ pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
     }
     let hh: i32 = rest[..2].parse().ok()?;
     let mm: i32 = rest[2..].parse().ok()?;
-    if hh > 14 || mm > 59 || (hh == 14 && mm > 0) || (sign < 0 && hh > 12) {
+    // Total signed range is -12:00..=+14:00 (proof23):
+    // -1230 has hh == 12 but is past the negative bound.
+    let total = sign * (hh * 60 + mm);
+    if hh > 14 || mm > 59 || !(-720..=840).contains(&total) {
         return None;
     }
-    Some(sign * (hh * 60 + mm))
+    Some(total)
 }
 
 /// Human duration: `3 d 4 h`, `2 h 5 min`, `45 min`, `30 s`.

@@ -235,6 +235,23 @@ impl LockPolicy {
         if self.preview_mode == PreviewMode::ShowAll {
             w.push("Notification contents are visible on the lock screen".into());
         }
+        // Out-of-from_text-range forged values warn instead of
+        // reporting clean (proof23).
+        if self.idle_timeout_secs > MAX_IDLE_TIMEOUT_SECS {
+            w.push("Auto-lock timeout is beyond the supported range".into());
+        }
+        if !(1..=20).contains(&self.max_attempts) {
+            w.push("Maximum sign-in attempts is outside the supported range".into());
+        }
+        if !(1..=MAX_LOCKOUT_SECS).contains(&self.base_lockout_secs) {
+            w.push("Lockout duration is outside the supported range".into());
+        }
+        if self.dynamic_lock
+            && (!(-120..=-30).contains(&self.dynamic_lock_rssi_dbm)
+                || !(0..=3600).contains(&self.dynamic_lock_grace_secs))
+        {
+            w.push("Dynamic lock proximity settings are outside the supported range".into());
+        }
         w
     }
 

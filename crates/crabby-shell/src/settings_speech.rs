@@ -313,6 +313,9 @@ impl SpeechSettings {
             .position(|p| p.name.to_lowercase() == name.to_lowercase())
             .ok_or_else(|| SpeechError::UnknownProfile(name.into()))?;
         let removed = self.profiles.remove(idx);
+        // Consume forged case-insensitive twins (proof23).
+        self.profiles
+            .retain(|p| p.name.to_lowercase() != removed.name.to_lowercase());
         if self
             .active_profile
             .as_deref()
@@ -405,7 +408,16 @@ impl SpeechSettings {
                 self.active_profile.as_deref().map(esc).unwrap_or_default()
             ),
         ];
-        for profile in &self.profiles {
+        // Only validate-clean, first-copy profiles are
+        // written (proof23): a forged language tag must not
+        // inject a second profile line.
+        let mut seen_profiles: Vec<String> = Vec::new();
+        for profile in self.profiles.iter().filter(|p| {
+            p.validate().is_ok() && !seen_profiles.contains(&p.name.to_lowercase()) && {
+                seen_profiles.push(p.name.to_lowercase());
+                true
+            }
+        }) {
             lines.push(format!(
                 "speech.profile={}:{}:{}:{}:{}:{}",
                 esc(&profile.name),

@@ -73,7 +73,7 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     // Zero-width space/joiners, word joiner,
                     // soft hyphen, Mongolian vowel separator, BOM.
                     | '\u{200B}'..='\u{200D}'
-                    | '\u{2060}'..='\u{2064}' | '\u{00AD}' | '\u{034F}'
+                    | '\u{2060}'..='\u{2065}' | '\u{00AD}' | '\u{034F}'
                     | '\u{180E}' | '\u{FEFF}'
                     // Variation selectors, interlinear anchors,
                     // object replacement, Hangul fillers and
@@ -89,7 +89,7 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     | '\u{206A}'..='\u{206F}' | '\u{180B}'..='\u{180D}'
                     | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D182}'
                     | '\u{13430}'..='\u{1343F}' | '\u{FFF0}'..='\u{FFF8}'
-                    | '\u{E0000}'..='\u{E007F}'
+                    | '\u{E0000}'..='\u{E00FF}'
             );
         if c.is_whitespace() {
             pending_space = !out.is_empty();

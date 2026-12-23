@@ -2437,8 +2437,8 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 let n: i32 = v
                     .parse()
                     .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?;
-                if !(-840..=840).contains(&n) {
-                    return Err(format!("--offset-min out of range -840..=840, got {n}"));
+                if !(-720..=840).contains(&n) {
+                    return Err(format!("--offset-min out of range -720..=840, got {n}"));
                 }
                 a.offset_min = Some(n);
             }

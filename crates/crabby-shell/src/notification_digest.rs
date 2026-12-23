@@ -231,7 +231,10 @@ pub struct DigestSection {
 
 impl DigestSection {
     pub fn summary(&self) -> String {
-        let n: usize = self.items.iter().map(|i| 1 + i.repeats).sum::<usize>() + self.overflow;
+        // Forged counts saturate, never wrap (proof23).
+        let n: usize = self.items.iter().fold(self.overflow, |acc, i| {
+            acc.saturating_add(1usize.saturating_add(i.repeats))
+        });
         if n == 1 {
             format!("{}: 1 notification", self.app)
         } else {

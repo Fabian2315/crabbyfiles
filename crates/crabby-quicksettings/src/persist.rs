@@ -457,6 +457,24 @@ pub fn deserialize_with_tray_pins(
                 }
             }
             "toggle" | "slider" | "muted" | "profile" | "saved-radios" | "tray-pin" => {
+                // Wrong arity claims its key like exact-arity
+                // malformed records do (proof23): an appended
+                // twin must not become the declared value.
+                let key = match parts[0] {
+                    "toggle" => parts
+                        .get(1)
+                        .and_then(|id| Toggle::from_id(id))
+                        .map(|t| format!("toggle {}", t.id())),
+                    "slider" => parts
+                        .get(1)
+                        .and_then(|id| Slider::from_id(id))
+                        .map(|s| format!("slider {}", s.id())),
+                    "muted" | "profile" | "saved-radios" => Some(parts[0].to_string()),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    let _ = is_duplicate(&key, &mut repairs);
+                }
                 repairs.push(format!(
                     "line {}: malformed {} record ignored",
                     lineno + 1,

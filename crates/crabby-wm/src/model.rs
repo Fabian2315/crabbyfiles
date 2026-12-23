@@ -1112,8 +1112,17 @@ impl Wm {
             w.sticky = ext.sticky;
             w.urgent = ext.urgent && !is_focused;
             w.always_on_top = ext.always_on_top;
+            if state == WindowState::Minimized && w.state != WindowState::Minimized {
+                w.prev_state = w.state;
+            }
             w.state = state;
             w.placement = Placement::Floating;
+            // An external update must not strand focus on a
+            // now-minimized/hidden window (proof23), matching
+            // move/set_state repair.
+            if is_focused && !self.window(ext.id).is_some_and(|w| self.is_visible(w)) {
+                self.focused = None;
+            }
             return;
         }
         let rect = ext.rect.map(|r| r.sanitized()).unwrap_or_else(|| {
@@ -1362,10 +1371,16 @@ impl Wm {
         if self.workspace(workspace).is_none() {
             return Err(format!("no workspace {workspace}"));
         }
+        // A forged MRU repeating one id is one window, not
+        // a full layout (proof22): dedupe before counting —
+        // and before taking zone slots, or the duplicate
+        // crowds a distinct window out (proof23).
+        let mut seen = std::collections::HashSet::new();
         let ids: Vec<u64> = self
             .mru
             .iter()
             .copied()
+            .filter(|id| seen.insert(*id))
             .filter(|id| {
                 self.window(*id).is_some_and(|w| {
                     w.workspace == workspace
@@ -1375,10 +1390,6 @@ impl Wm {
             })
             .take(layout.zones().len())
             .collect();
-        // A forged MRU repeating one id is one window, not
-        // a full layout (proof22): dedupe before counting.
-        let mut seen = std::collections::HashSet::new();
-        let ids: Vec<u64> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
         // Prevalidate every target (proof14): a fullscreen
         // window later in MRU errored after earlier windows
         // were already snapped — partial apply + Err.
@@ -2415,6 +2426,8 @@ mod proof23_tests {
     fn proof23_snap_layout_dedupes_before_taking_zones() {
         let mut wm = demo_wm();
         let ws = wm.workspaces[0].id;
+        let primary = wm.primary_monitor().unwrap().id;
+        wm.add_window("Extra", "Extra", ws, primary).unwrap();
         let ids: Vec<u64> = wm
             .windows
             .iter()

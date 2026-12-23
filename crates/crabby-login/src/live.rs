@@ -127,6 +127,8 @@ fn run_bounded(program: &str, args: &[&str]) -> Result<(bool, String), String> {
 /// program is injection around greetd's validation.
 pub(crate) fn is_wrapper_program(program: &str) -> bool {
     let base = program.rsplit('/').next().unwrap_or(program);
+    // Suffixed builds are the same wrapper (proof23).
+    let base = base.strip_suffix(".static").unwrap_or(base);
     matches!(
         base,
         "env"
@@ -158,6 +160,19 @@ pub(crate) fn is_wrapper_program(program: &str) -> bool {
             | "nohup"
             | "taskset"
             | "chrt"
+            // Exec/debug/sandbox wrappers (proof23): they run
+            // another program under caller-chosen options.
+            | "script"
+            | "watch"
+            | "strace"
+            | "ltrace"
+            | "gdb"
+            | "valgrind"
+            | "fakeroot"
+            | "proot"
+            | "flatpak"
+            | "firejail"
+            | "systemd-nspawn"
             | "ld.so"
     ) || base.starts_with("ld-linux")
         || base.starts_with("ld.so.")

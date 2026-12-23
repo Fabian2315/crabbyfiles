@@ -506,13 +506,29 @@ impl StorageSpacesSettings {
         let mut s = StorageSpacesSettings::default();
         let mut skipped = 0usize;
         let mut rest = Vec::new();
+        let mut seen_warn = false;
         for line in text.lines() {
             match line.trim().split_once('=') {
-                Some(("storage_spaces.warn_overcommit", v)) => match v.trim() {
-                    "true" => s.warn_overcommit = true,
-                    "false" => s.warn_overcommit = false,
-                    _ => skipped += 1,
-                },
+                Some(("storage_spaces.warn_overcommit", v)) => {
+                    // First valid wins, duplicates counted
+                    // (proof23): an appended line must not
+                    // disable the overcommit warning.
+                    if seen_warn {
+                        skipped += 1;
+                        continue;
+                    }
+                    match v.trim() {
+                        "true" => {
+                            s.warn_overcommit = true;
+                            seen_warn = true;
+                        }
+                        "false" => {
+                            s.warn_overcommit = false;
+                            seen_warn = true;
+                        }
+                        _ => skipped += 1,
+                    }
+                }
                 _ => rest.push(line),
             }
         }

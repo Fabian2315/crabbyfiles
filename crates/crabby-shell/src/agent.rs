@@ -671,10 +671,19 @@ impl AgentApi {
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        // Audit is a read like any other (proof23).
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
     pub fn audit_dropped(&self) -> usize {
-        self.audit_dropped
+        if self.permissions.can_read {
+            self.audit_dropped
+        } else {
+            0
+        }
     }
 
     fn gate(&mut self, action: &str, confirmed: bool, now: i64) -> Result<(), String> {
@@ -7002,7 +7011,20 @@ impl AgentApi {
                     "disabled" => PolicyState::Disabled,
                     "not-configured" => PolicyState::NotConfigured,
                     "enabled" => PolicyState::Enabled(None),
-                    other => PolicyState::Enabled(Some(other.to_string())),
+                    // Only the persisted enabled:<value> form
+                    // carries a value (proof23): a typo like
+                    // "disabeld" must not manufacture an
+                    // enabled policy.
+                    other => match other.strip_prefix("enabled:") {
+                        Some(v) if !v.is_empty() => {
+                            PolicyState::Enabled(Some(v.to_string()))
+                        }
+                        _ => {
+                            return Err(format!(
+                                "policy value must be disabled, not-configured, enabled or enabled:<value>, not {other:?}"
+                            ))
+                        }
+                    },
                 },
             },
             "open_scope" => PolicyAction::SetOpenScope { scope },

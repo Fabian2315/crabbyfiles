@@ -132,12 +132,21 @@ impl AgentApi {
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        // Audit is a read like any other (proof23).
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
 
     /// Audit entries dropped because the trail hit its bound.
     pub fn audit_dropped(&self) -> usize {
-        self.audit_dropped
+        if self.permissions.can_read {
+            self.audit_dropped
+        } else {
+            0
+        }
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {

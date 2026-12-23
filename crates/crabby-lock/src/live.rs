@@ -185,6 +185,21 @@ fn is_login_shell(shell: &str) -> bool {
                     | "nohup"
                     | "taskset"
                     | "chrt"
+                    // Exec/debug/sandbox wrappers (proof23),
+                    // mirroring crabby-login.
+                    | "script"
+                    | "watch"
+                    | "strace"
+                    | "ltrace"
+                    | "gdb"
+                    | "valgrind"
+                    | "fakeroot"
+                    | "proot"
+                    | "flatpak"
+                    | "firejail"
+                    | "systemd-nspawn"
+                    | "busybox.static"
+                    | "toybox.static"
                     | "ld.so"
             )
             || component.starts_with("ld-linux")
@@ -365,8 +380,13 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
     for line in content.lines() {
         let overlong = line.len() > 4096 || line.chars().count() > 4096;
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() < 4 || parse_canonical_id(f[2]) != Some(uid) {
+        if f.len() < 3 || parse_canonical_id(f[2]) != Some(uid) {
             continue;
+        }
+        // Missing gid claims the uid too (proof23): this row
+        // resolves to no identity, never to a later twin.
+        if f.len() < 4 {
+            return None;
         }
         // First row for the uid claims it even with a
         // non-canonical gid (proof22): it resolves to no
@@ -597,8 +617,13 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
                 continue;
             }
         }
-        if read_sys_i64(&dir, "present") == Some(0) {
-            continue;
+        // A readable present file must say exactly "1"
+        // (proof23): garbage/2/01 is not a present battery.
+        // A missing file stays allowed (older kernels).
+        if let Ok(present) = read_bounded(&dir.join("present"), 4096) {
+            if present.trim() != "1" {
+                continue;
+            }
         }
         let name = dir
             .file_name()
@@ -693,6 +718,14 @@ pub fn parse_default_route(content: &str) -> Option<String> {
         // route, and a present-but-non-canonical metric is not
         // metric 0 and must not win lowest-metric selection.
         if f[1] == "00000000" && f[7] == "00000000" && flags & 0x1 != 0 && is_valid_iface(f[0]) {
+            // Every present kernel field must be canonical
+            // (proof23): garbage RefCnt/Use/MTU/Window/IRTT
+            // is not a route row the kernel wrote.
+            if [f[4], f[5]].iter().any(|v| canonical_metric(v).is_none())
+                || f[8..].iter().any(|v| canonical_metric(v).is_none())
+            {
+                continue;
+            }
             let Some(metric) = canonical_metric(f[6]) else {
                 continue;
             };
@@ -1031,6 +1064,10 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
     // so per-row linear search made parsing O(rows^2).
     let mut seen_ids: HashSet<u64> = HashSet::new();
     let mut read_ids: HashSet<u64> = HashSet::new();
+    // Ids with a malformed duplicate row: its content could
+    // not be classified, so the shown twin is sensitive
+    // (proof23).
+    let mut malformed_ids: HashSet<u64> = HashSet::new();
     let mut out_index: HashMap<u64, usize> = HashMap::new();
     // Scan the whole byte-bounded file: a prefix cap froze
     // append-order history, resurrecting read rows whose
@@ -1045,7 +1082,10 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         // validation (length, urgency, timestamp): a
         // malformed read twin must not resurrect the unread
         // row on the lock screen.
-        if f.len() >= 4 && f[3] == "1" {
+        // Any read-flag spelling other than exact "0" claims
+        // the id as read (proof23): "01"/" 1" is a malformed
+        // read marker, not an unread row.
+        if f.len() >= 4 && f[3] != "0" {
             if let Ok(id) = f[0].parse::<u64>() {
                 if f[0].bytes().all(|b| b.is_ascii_digit())
                     && !(f[0].len() > 1 && f[0].starts_with('0'))
@@ -1109,6 +1149,10 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             unescape_field(f[9]),
             unescape_field(f[10]),
         ) else {
+            malformed_ids.insert(id);
+            if let Some(&slot) = out_index.get(&id) {
+                out[slot].sensitive = true;
+            }
             continue;
         };
         let app = sanitize_display_text(&app, 64);
@@ -1121,7 +1165,8 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         // normalising classifier (zero-width/homoglyph/leet/
         // spaced obfuscation and bare digit codes included),
         // not only the category an app chose.
-        let sensitive = notification_is_sensitive(&app, &title, &body, &category);
+        let sensitive = notification_is_sensitive(&app, &title, &body, &category)
+            || malformed_ids.contains(&id);
         let note = LockNotification {
             id,
             app,

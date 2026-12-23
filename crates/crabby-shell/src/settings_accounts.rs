@@ -1200,8 +1200,18 @@ impl AccountsSettings {
         issues
     }
 
-    /// Add an email placeholder, enforcing cap and duplicates.
+    /// Add an email placeholder, enforcing cap, duplicates
+    /// and the same validity `EmailAccount::new` requires
+    /// (proof23: a directly-constructed invalid account must
+    /// not enter through the add path).
     pub fn add_email_account(&mut self, account: EmailAccount) -> Result<(), String> {
+        validate_email_address(&account.address)?;
+        if account.label != sanitize(&account.label, 64)
+            || account.label.is_empty()
+            || account.label.chars().any(|c| matches!(c, '|' | ';' | '='))
+        {
+            return Err("Account label must be clean single-line text".into());
+        }
         if self.email_accounts.len() >= MAX_EMAIL_ACCOUNTS {
             return Err(format!("At most {MAX_EMAIL_ACCOUNTS} email accounts"));
         }
@@ -1226,10 +1236,34 @@ impl AccountsSettings {
             .map(|a| a.key())
             .collect::<Vec<_>>()
             .join(",");
-        let family = self.family.iter().cloned().collect::<Vec<_>>().join(",");
+        // Forged pub fields must not inject store lines
+        // (proof23): emit only entries parse would accept —
+        // valid usernames, and email accounts with a clean
+        // label and valid address, deduped and capped.
+        let family = self
+            .family
+            .iter()
+            .filter(|n| validate_username(n).is_ok())
+            .take(64)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut seen_email: Vec<String> = Vec::new();
         let email = self
             .email_accounts
             .iter()
+            .filter(|a| {
+                validate_email_address(&a.address).is_ok()
+                    && a.label == sanitize(&a.label, 64)
+                    && !a.label.is_empty()
+                    && !a.label.chars().any(|c| matches!(c, '|' | ';' | '='))
+                    && !seen_email.contains(&a.address.to_ascii_lowercase())
+                    && {
+                        seen_email.push(a.address.to_ascii_lowercase());
+                        true
+                    }
+            })
+            .take(MAX_EMAIL_ACCOUNTS)
             .map(|a| format!("{}|{}|{}", a.label, a.address, a.provider.label()))
             .collect::<Vec<_>>()
             .join(";");

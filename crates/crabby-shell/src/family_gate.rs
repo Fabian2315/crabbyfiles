@@ -82,7 +82,14 @@ pub fn family_gate_file(roots: &BackendRoots) -> PathBuf {
 }
 
 fn validate_name(what: &str, name: &str) -> Result<(), String> {
-    if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+    // Bidi/zero-width identity is refused like the family
+    // model refuses it (proof23).
+    if name.is_empty()
+        || name.len() > 64
+        || name
+            .chars()
+            .any(|c| c.is_control() || crate::settings_bundle::is_bidi_or_zero_width(c))
+    {
         return Err(format!(
             "invalid {what}: {name:?} (non-empty, at most 64 bytes, no control characters)"
         ));
@@ -92,7 +99,12 @@ fn validate_name(what: &str, name: &str) -> Result<(), String> {
 
 fn validate_app(app: Option<&str>) -> Result<(), String> {
     if let Some(app) = app {
-        if app.is_empty() || app.len() > 96 || app.chars().any(char::is_control) {
+        if app.is_empty()
+            || app.len() > 96
+            || app
+                .chars()
+                .any(|c| c.is_control() || crate::settings_bundle::is_bidi_or_zero_width(c))
+        {
             return Err(format!(
                 "invalid app: {app:?} (non-empty, at most 96 bytes, no control characters)"
             ));

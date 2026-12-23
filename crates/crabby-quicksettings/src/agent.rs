@@ -145,7 +145,10 @@ impl AgentApi {
                 .take(max.saturating_mul(4).saturating_add(64))
                 .map(|c| {
                     if c.is_control()
-                        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'..='\u{206f}' | '\u{061c}' | '\u{00ad}' | '\u{feff}'
+                            | '\u{180b}'..='\u{180e}' | '\u{034f}' | '\u{fe00}'..='\u{fe0f}'
+                            | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e00ff}')
                     {
                         ' '
                     } else {
@@ -170,14 +173,28 @@ impl AgentApi {
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        // Audit is a read like any other (proof23, mirroring
+        // lock/login proof22).
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
     pub fn undo_depth(&self) -> usize {
-        self.undo_stack.len()
+        if self.permissions.can_read {
+            self.undo_stack.len()
+        } else {
+            0
+        }
     }
     /// Audit entries dropped to enforce `MAX_AUDIT_ENTRIES`.
     pub fn audit_dropped(&self) -> usize {
-        self.audit_dropped
+        if self.permissions.can_read {
+            self.audit_dropped
+        } else {
+            0
+        }
     }
 
     pub fn get_state(&self) -> Result<StateSnapshot, String> {

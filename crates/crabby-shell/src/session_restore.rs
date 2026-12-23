@@ -344,7 +344,10 @@ impl SessionRestorePlan {
     }
     /// Total pacing span, first wave start to last wave start.
     pub fn total_stagger_ms(&self) -> u32 {
-        self.waves.iter().map(|w| w.delay_ms).sum()
+        // Forged waves saturate, never wrap (proof23).
+        self.waves
+            .iter()
+            .fold(0u32, |acc, w| acc.saturating_add(w.delay_ms))
     }
 }
 

@@ -846,11 +846,18 @@ pub fn apply_to_window(
             report.want_follow = false;
         }
     }
+    // Follow needs a workspace that exists and was targeted
+    // (proof23): a missing/unresolved target cannot be
+    // followed to.
+    if report.workspace_missing || resolved.workspace.is_none() {
+        report.want_follow = false;
+    }
     if let Some(state) = resolved.initial_state {
-        // Minimized + focus is contradictory; validation flags
-        // it, apply drops the focus request in that case.
+        // Minimized + focus/follow is contradictory;
+        // validation flags it, apply drops both requests.
         if state == WindowState::Minimized {
             report.want_focus = false;
+            report.want_follow = false;
         }
         if wm.set_state(window_id, state).is_err() {
             report.want_focus = false;

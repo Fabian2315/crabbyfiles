@@ -1016,17 +1016,25 @@ pub fn workspace_overview(wm: &Wm) -> Vec<WorkspaceCard> {
 pub fn alt_tab_filter(wm: &Wm, query: &str) -> Vec<u64> {
     // Cap the query: typeahead never needs more than a title.
     let q: String = sanitize_display_text(query, MAX_TITLE_CHARS).to_lowercase();
+    // Forged MRU duplicates/dangling ids are one/no window
+    // (proof23), and matching is against the sanitised
+    // label the user actually sees.
+    let mut seen = std::collections::HashSet::new();
     wm.mru
         .iter()
         .copied()
-        .filter(|id| {
-            if q.is_empty() {
-                return true;
+        .filter(|id| seen.insert(*id))
+        .filter(|id| match wm.window(*id) {
+            Some(w) => {
+                q.is_empty()
+                    || sanitize_display_text(&w.title, MAX_TITLE_CHARS)
+                        .to_lowercase()
+                        .contains(&q)
+                    || sanitize_display_text(&w.app, MAX_TITLE_CHARS)
+                        .to_lowercase()
+                        .contains(&q)
             }
-            match wm.window(*id) {
-                Some(w) => w.title.to_lowercase().contains(&q) || w.app.to_lowercase().contains(&q),
-                None => false,
-            }
+            None => false,
         })
         .collect()
 }

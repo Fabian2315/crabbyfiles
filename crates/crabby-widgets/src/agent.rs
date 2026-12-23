@@ -153,7 +153,13 @@ impl AgentApi {
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
-        let detail: String = detail.chars().take(MAX_AUDIT_DETAIL_CHARS).collect();
+        // Detail can embed a widget title: strip spoof/control
+        // kit like every other display surface (proof23).
+        let detail: String = detail
+            .chars()
+            .filter(|c| !crate::media::is_format_spoof(*c))
+            .take(MAX_AUDIT_DETAIL_CHARS)
+            .collect();
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -170,7 +176,12 @@ impl AgentApi {
 
     /// Audit entries dropped to keep the log bounded.
     pub fn dropped_audit_entries(&self) -> usize {
-        self.dropped_audit
+        // Audit is a read like any other (proof23).
+        if self.permissions.can_read {
+            self.dropped_audit
+        } else {
+            0
+        }
     }
 
     /// Discoverability: what this caller may do, and why not.
@@ -678,7 +689,11 @@ impl AgentApi {
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
 }
 
