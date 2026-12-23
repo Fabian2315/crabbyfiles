@@ -1276,18 +1276,29 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// Whether an eXIf chunk is a whole TIFF/Exif
 /// structure: byte order and 42, a first IFD after
 /// the header, and every IFD reached from it — the
-/// next-IFD chain and the Exif (0x8769), GPS
-/// (0x8825), Interoperability (0xA005, inside the
-/// Exif IFD only), and SubIFDs (0x014A) sub-IFDs —
-/// tag-sorted with entries of a TIFF type 1..=12 and
-/// a nonzero count. External values lie word-aligned
-/// inside the profile, outside the header and every
-/// IFD, overlapping other values only as exact
-/// aliases; ASCII values are NUL-terminated printable
-/// strings and rational denominators are nonzero.
-/// Sub-IFD pointers are LONG offsets (SubIFDs an
-/// array of them) to IFDs not visited before, and a
-/// sub-IFD states no next IFD.
+/// IFD0/IFD1 main chain (no third main IFD) and the
+/// Exif (0x8769, in IFD0), GPS (0x8825, in IFD0),
+/// Interoperability (0xA005, inside the Exif IFD
+/// only), and SubIFDs (0x014A) sub-IFDs — tag-sorted
+/// with entries of a TIFF type 1..=12 and a nonzero
+/// count. External values lie word-aligned inside
+/// the profile, outside the header and every IFD,
+/// overlapping other values only as exact aliases;
+/// ASCII values are NUL-terminated printable strings
+/// and rational denominators are nonzero. Sub-IFD
+/// pointers are LONG offsets (SubIFDs an array of
+/// them) to IFDs not visited before, and a sub-IFD
+/// states no next IFD. Known tags state their stated
+/// form in their stated IFD (type, count, and value
+/// range: dimensions positive, Compression 1/6,
+/// DateTime a stated date, versions digits, GPS
+/// references and coordinates in range). Thumbnail
+/// data is a pair: JPEGInterchangeFormat with its
+/// length in IFD1 under Compression 6 naming a JPEG
+/// stream inside the profile, or StripOffsets with
+/// matching StripByteCounts, never both; GPS
+/// latitude/longitude references pair with their
+/// coordinates.
 fn png_exif_exact(data: &[u8]) -> bool {
     if data.len() < 8 {
         return false;
@@ -1315,12 +1326,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
     };
     #[derive(Clone, Copy, PartialEq)]
     enum Ifd {
-        Main,
+        Main0,
+        Main1, // thumbnail IFD
         Exif,
-        Sub, // GPS, Interoperability, SubIFDs member
+        Gps,
+        Interop,
+        SubIfd,
     }
     let first = u32_at(4) as usize;
-    let mut work: Vec<(usize, Ifd)> = vec![(first, Ifd::Main)];
+    let mut work: Vec<(usize, Ifd)> = vec![(first, Ifd::Main0)];
     let mut visited: Vec<usize> = Vec::new();
     let mut ifd_ranges: Vec<(usize, usize)> = Vec::new();
     let mut value_ranges: Vec<(usize, usize)> = Vec::new();
@@ -1339,11 +1353,18 @@ fn png_exif_exact(data: &[u8]) -> bool {
         ifd_ranges.push((at, end + 4));
         let next = u32_at(end) as usize;
         if next != 0 {
-            if kind != Ifd::Main {
-                return false; // a sub-IFD has no next IFD
+            if kind != Ifd::Main0 {
+                return false; // only IFD0 chains, to IFD1
             }
-            work.push((next, Ifd::Main));
+            work.push((next, Ifd::Main1));
         }
+        // Pair state for this IFD.
+        let mut strip_offsets: Option<Vec<u32>> = None;
+        let mut strip_counts: Option<Vec<u32>> = None;
+        let mut jpeg_offset: Option<u32> = None;
+        let mut jpeg_length: Option<u32> = None;
+        let mut compression: Option<u16> = None;
+        let (mut lat_ref, mut lat, mut lon_ref, mut lon) = (false, false, false, false);
         for i in 0..count {
             let entry = at + 2 + 12 * i;
             let tag = u16_at(entry);
@@ -1366,10 +1387,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
             // Sub-IFD pointer tags state their target
             // IFD(s) in place of a value.
             let pointer = match (tag, kind) {
-                (0x8769, Ifd::Main) => Some(Ifd::Exif),
-                (0x8825, Ifd::Main) => Some(Ifd::Sub),
-                (0xA005, Ifd::Exif) => Some(Ifd::Sub),
-                (0x014A, Ifd::Main) => Some(Ifd::Sub),
+                (0x8769, Ifd::Main0) => Some(Ifd::Exif),
+                (0x8825, Ifd::Main0) => Some(Ifd::Gps),
+                (0xA005, Ifd::Exif) => Some(Ifd::Interop),
+                (0x014A, Ifd::Main0 | Ifd::Main1 | Ifd::SubIfd) => Some(Ifd::SubIfd),
                 (0x8769 | 0x8825 | 0xA005 | 0x014A, _) => return false,
                 _ => None,
             };
@@ -1435,6 +1456,388 @@ fn png_exif_exact(data: &[u8]) -> bool {
             if !ok {
                 return false;
             }
+            // Known tags in their stated IFD only.
+            let main_tag = matches!(
+                tag,
+                0x0100
+                    | 0x0101
+                    | 0x0102
+                    | 0x0103
+                    | 0x0106
+                    | 0x010E
+                    | 0x010F
+                    | 0x0110
+                    | 0x0111
+                    | 0x0112
+                    | 0x0115
+                    | 0x0116
+                    | 0x0117
+                    | 0x011A
+                    | 0x011B
+                    | 0x011C
+                    | 0x0128
+                    | 0x012D
+                    | 0x0131
+                    | 0x0132
+                    | 0x013B
+                    | 0x013C
+                    | 0x013E
+                    | 0x013F
+                    | 0x0152
+                    | 0x0201
+                    | 0x0202
+                    | 0x0211
+                    | 0x0212
+                    | 0x0213
+                    | 0x0214
+                    | 0x8298
+            );
+            let exif_tag = matches!(
+                tag,
+                0x829A
+                    | 0x829D
+                    | 0x8822
+                    | 0x8827
+                    | 0x8830
+                    | 0x9000
+                    | 0x9003
+                    | 0x9004
+                    | 0x9101
+                    | 0x9201..=0x920A
+                    | 0x927C
+                    | 0x9286
+                    | 0x9290
+                    | 0x9291
+                    | 0x9292
+                    | 0xA000
+                    | 0xA001
+                    | 0xA002
+                    | 0xA003
+                    | 0xA20B
+                    | 0xA20C
+                    | 0xA20E
+                    | 0xA20F
+                    | 0xA210
+                    | 0xA214
+                    | 0xA215
+                    | 0xA217
+                    | 0xA300
+                    | 0xA301
+                    | 0xA302
+                    | 0xA401..=0xA40C
+                    | 0xA420
+                    | 0xA430..=0xA435
+            );
+            let placed = match kind {
+                Ifd::Main0 | Ifd::Main1 | Ifd::SubIfd => !exif_tag && tag >= 0x00FE,
+                Ifd::Exif => !main_tag && tag >= 0x0100,
+                Ifd::Gps => tag <= 0x001F,
+                Ifd::Interop => matches!(tag, 0x0001 | 0x0002 | 0x1000..=0x1002),
+            };
+            if !placed {
+                return false;
+            }
+            // Value readers for the stated forms.
+            let shorts = |v: &[u8]| -> Vec<u16> {
+                v.chunks_exact(2)
+                    .map(|c| {
+                        if little {
+                            u16::from_le_bytes([c[0], c[1]])
+                        } else {
+                            u16::from_be_bytes([c[0], c[1]])
+                        }
+                    })
+                    .collect()
+            };
+            let longs = |v: &[u8]| -> Vec<u32> {
+                v.chunks_exact(4)
+                    .map(|c| {
+                        let b: [u8; 4] = c.try_into().unwrap();
+                        if little {
+                            u32::from_le_bytes(b)
+                        } else {
+                            u32::from_be_bytes(b)
+                        }
+                    })
+                    .collect()
+            };
+            let rats = |v: &[u8]| -> Vec<(u32, u32)> {
+                v.chunks_exact(8)
+                    .map(|c| {
+                        let read = |at: usize| {
+                            let b: [u8; 4] = c[at..at + 4].try_into().unwrap();
+                            if little {
+                                u32::from_le_bytes(b)
+                            } else {
+                                u32::from_be_bytes(b)
+                            }
+                        };
+                        (read(0), read(4))
+                    })
+                    .collect()
+            };
+            // A SHORT-or-LONG single positive value.
+            let dim = |ty: u16, n: u64, v: &[u8]| {
+                n == 1
+                    && match ty {
+                        3 => shorts(v)[0] > 0,
+                        4 => longs(v)[0] > 0,
+                        _ => false,
+                    }
+            };
+            let short1 = |v: &[u8]| shorts(v).first().copied().unwrap_or(0);
+            let datetime = |v: &[u8]| {
+                if v.len() != 20
+                    || v[4] != b':'
+                    || v[7] != b':'
+                    || v[10] != b' '
+                    || v[13] != b':'
+                    || v[16] != b':'
+                    || v[19] != 0
+                    || !v[..19]
+                        .iter()
+                        .enumerate()
+                        .all(|(i, b)| matches!(i, 4 | 7 | 10 | 13 | 16) || b.is_ascii_digit())
+                {
+                    return false;
+                }
+                let field = |at: usize| u32::from(v[at] - b'0') * 10 + u32::from(v[at + 1] - b'0');
+                let year = field(0) * 100 + field(2);
+                let (month, day) = (field(5), field(8));
+                let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+                let days = match month {
+                    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                    4 | 6 | 9 | 11 => 30,
+                    2 if leap => 29,
+                    2 => 28,
+                    _ => 0,
+                };
+                // A zeroed date states an unknown date.
+                ((month == 0 && day == 0) || (1..=days).contains(&day))
+                    && field(11) <= 23
+                    && field(14) <= 59
+                    && field(17) <= 60
+            };
+            let coord = |v: &[u8], max: u64| {
+                let r = rats(v);
+                r.len() == 3
+                    && u64::from(r[0].0) <= max * u64::from(r[0].1)
+                    && u64::from(r[1].0) < 60 * u64::from(r[1].1)
+                    && u64::from(r[2].0) < 60 * u64::from(r[2].1)
+                    && (u64::from(r[0].0) < max * u64::from(r[0].1) || (r[1].0 == 0 && r[2].0 == 0))
+            };
+            let form = match tag {
+                0x0100 | 0x0101 | 0x0116 => dim(ty, n, value),
+                0x0102 => ty == 3 && shorts(value).iter().all(|v| (1..=32).contains(v)),
+                0x0103 => {
+                    compression = Some(short1(value));
+                    ty == 3 && n == 1 && matches!(short1(value), 1 | 6)
+                }
+                0x0106 => ty == 3 && n == 1 && matches!(short1(value), 0 | 1 | 2 | 3 | 6),
+                0x010E | 0x010F | 0x0110 | 0x011D | 0x0131 | 0x013B | 0x013C | 0x8298 => ty == 2,
+                0x0111 => {
+                    strip_offsets = Some(match ty {
+                        3 => shorts(value).iter().map(|v| u32::from(*v)).collect(),
+                        4 => longs(value),
+                        _ => return false,
+                    });
+                    true
+                }
+                0x0112 => ty == 3 && n == 1 && (1..=8).contains(&short1(value)),
+                0x0115 => ty == 3 && n == 1 && short1(value) > 0,
+                0x0117 => {
+                    strip_counts = Some(match ty {
+                        3 => shorts(value).iter().map(|v| u32::from(*v)).collect(),
+                        4 => longs(value),
+                        _ => return false,
+                    });
+                    true
+                }
+                0x011A | 0x011B => ty == 5 && n == 1 && rats(value)[0].0 > 0,
+                0x011C => ty == 3 && n == 1 && matches!(short1(value), 1 | 2),
+                0x0128 => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
+                0x012D => ty == 3 && matches!(n, 256 | 768),
+                0x0132 | 0x9003 | 0x9004 => ty == 2 && datetime(value),
+                0x013E | 0x0211 => ty == 5 && n == if tag == 0x013E { 2 } else { 3 },
+                0x013F | 0x0214 => ty == 5 && n == 6,
+                0x0152 => ty == 3 && shorts(value).iter().all(|v| *v <= 2),
+                0x0201 => {
+                    jpeg_offset = Some(longs(value).first().copied().unwrap_or(0));
+                    ty == 4 && n == 1
+                }
+                0x0202 => {
+                    jpeg_length = Some(longs(value).first().copied().unwrap_or(0));
+                    ty == 4 && n == 1
+                }
+                0x0212 => {
+                    ty == 3
+                        && n == 2
+                        && matches!(
+                            shorts(value).as_slice(),
+                            [1, 1] | [2, 1] | [2, 2] | [4, 1] | [4, 2]
+                        )
+                }
+                0x0213 => ty == 3 && n == 1 && matches!(short1(value), 1 | 2),
+                0x829A | 0x829D | 0x920A => ty == 5 && n == 1 && rats(value)[0].0 > 0,
+                0x8822 => ty == 3 && n == 1 && short1(value) <= 8,
+                0x8827 => ty == 3 && shorts(value).iter().all(|v| *v > 0),
+                0x9000 | 0xA000 => ty == 7 && n == 4 && value.iter().all(|b| b.is_ascii_digit()),
+                0x9101 => {
+                    ty == 7
+                        && n == 4
+                        && value.iter().all(|b| *b <= 6)
+                        && value
+                            .iter()
+                            .enumerate()
+                            .all(|(i, b)| *b == 0 || !value[i + 1..].contains(b))
+                }
+                0x9207 => ty == 3 && n == 1 && (short1(value) <= 6 || short1(value) == 255),
+                0x927C => ty == 7,
+                0x9286 => {
+                    ty == 7
+                        && n >= 8
+                        && (matches!(
+                            &value[..8],
+                            b"ASCII\0\0\0" | b"JIS\0\0\0\0\0" | b"UNICODE\0"
+                        ) || value[..8] == [0; 8])
+                }
+                0xA001 => ty == 3 && n == 1 && matches!(short1(value), 1 | 2 | 0xFFFF),
+                0xA002 | 0xA003 => dim(ty, n, value),
+                0xA20E | 0xA20F => ty == 5 && n == 1,
+                0xA210 => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
+                0xA217 => ty == 3 && n == 1 && (1..=8).contains(&short1(value)),
+                0xA300 => ty == 7 && n == 1 && value[0] == 3,
+                0xA301 => ty == 7 && n == 1 && value[0] == 1,
+                0xA401 | 0xA403 => ty == 3 && n == 1 && short1(value) <= 1,
+                0xA402 => ty == 3 && n == 1 && short1(value) <= 2,
+                0xA405 => ty == 3 && n == 1,
+                0xA406 => ty == 3 && n == 1 && short1(value) <= 3,
+                0xA407 => ty == 3 && n == 1 && short1(value) <= 4,
+                0xA408 | 0xA409 | 0xA40A => ty == 3 && n == 1 && short1(value) <= 2,
+                0xA40C => ty == 3 && n == 1 && short1(value) <= 3,
+                0xA420 => ty == 2 && n == 33,
+                0xA430 | 0xA431 | 0xA433 | 0xA434 | 0xA435 => ty == 2,
+                0xA432 => ty == 5 && n == 4,
+                // GPS and Interop tags share low numbers;
+                // placement has already stated the IFD.
+                0x0000 => ty == 1 && n == 4,
+                0x0001 if kind == Ifd::Gps => {
+                    lat_ref = true;
+                    ty == 2 && n == 2 && matches!(value[0], b'N' | b'S')
+                }
+                0x0001 => ty == 2 && n == 4 && matches!(&value[..3], b"R98" | b"THM"),
+                0x0002 if kind == Ifd::Gps => {
+                    lat = true;
+                    ty == 5 && coord(value, 90)
+                }
+                0x0002 => ty == 7 && n == 4 && value.iter().all(|b| b.is_ascii_digit()),
+                0x0003 => {
+                    lon_ref = true;
+                    ty == 2 && n == 2 && matches!(value[0], b'E' | b'W')
+                }
+                0x0004 => {
+                    lon = true;
+                    ty == 5 && coord(value, 180)
+                }
+                0x0005 => ty == 1 && n == 1 && value[0] <= 1,
+                0x0006 | 0x000B | 0x000D | 0x000F | 0x0017 | 0x0019 | 0x001F => ty == 5 && n == 1,
+                0x0007 => {
+                    let r = rats(value);
+                    ty == 5
+                        && n == 3
+                        && u64::from(r[0].0) < 24 * u64::from(r[0].1)
+                        && u64::from(r[1].0) < 60 * u64::from(r[1].1)
+                        && u64::from(r[2].0) < 61 * u64::from(r[2].1)
+                }
+                0x0008 | 0x0012 | 0x001A => ty == 2,
+                0x0009 => ty == 2 && n == 2 && matches!(value[0], b'A' | b'V'),
+                0x000A => ty == 2 && n == 2 && matches!(value[0], b'2' | b'3'),
+                0x000C | 0x0018 => ty == 2 && n == 2 && matches!(value[0], b'K' | b'M' | b'N'),
+                0x000E | 0x0010 => ty == 2 && n == 2 && matches!(value[0], b'T' | b'M'),
+                0x0011 => {
+                    ty == 5
+                        && n == 1
+                        && u64::from(rats(value)[0].0) < 360 * u64::from(rats(value)[0].1)
+                }
+                0x0013 => ty == 2 && n == 2 && matches!(value[0], b'N' | b'S'),
+                0x0014 => ty == 5 && coord(value, 90),
+                0x0015 => ty == 2 && n == 2 && matches!(value[0], b'E' | b'W'),
+                0x0016 => ty == 5 && coord(value, 180),
+                0x001B | 0x001C => ty == 7,
+                0x001D => {
+                    ty == 2
+                        && n == 11
+                        && value[4] == b':'
+                        && value[7] == b':'
+                        && value[10] == 0
+                        && value[..10]
+                            .iter()
+                            .enumerate()
+                            .all(|(i, b)| matches!(i, 4 | 7) || b.is_ascii_digit())
+                        && {
+                            let field = |at: usize| {
+                                u32::from(value[at] - b'0') * 10 + u32::from(value[at + 1] - b'0')
+                            };
+                            (1..=12).contains(&field(5)) && (1..=31).contains(&field(8))
+                        }
+                }
+                0x001E => ty == 3 && n == 1 && short1(value) <= 1,
+                0x1000 => ty == 2,
+                0x1001 | 0x1002 => dim(ty, n, value),
+                _ => true,
+            };
+            if !form {
+                return false;
+            }
+        }
+        // Thumbnail/GPS pairs stated whole.
+        if lat_ref != lat || lon_ref != lon {
+            return false;
+        }
+        match (&strip_offsets, &strip_counts) {
+            (None, None) => {}
+            (Some(offsets), Some(counts)) => {
+                if offsets.len() != counts.len()
+                    || counts.iter().any(|c| *c == 0)
+                    || compression == Some(6)
+                {
+                    return false;
+                }
+                if kind == Ifd::Main1 {
+                    // Thumbnail strips lie in the profile.
+                    for (offset, count) in offsets.iter().zip(counts) {
+                        let (offset, count) = (*offset as usize, *count as usize);
+                        if offset < 8
+                            || offset % 2 != 0
+                            || offset.checked_add(count).is_none_or(|e| e > data.len())
+                        {
+                            return false;
+                        }
+                        value_ranges.push((offset, offset + count));
+                    }
+                }
+            }
+            _ => return false,
+        }
+        match (jpeg_offset, jpeg_length) {
+            (None, None) => {}
+            (Some(offset), Some(length)) => {
+                let (offset, length) = (offset as usize, length as usize);
+                if kind != Ifd::Main1
+                    || compression != Some(6)
+                    || strip_offsets.is_some()
+                    || length < 4
+                    || offset < 8
+                    || offset % 2 != 0
+                    || offset.checked_add(length).is_none_or(|e| e > data.len())
+                    || data[offset..offset + 2] != [0xFF, 0xD8]
+                    || data[offset + length - 2..offset + length] != [0xFF, 0xD9]
+                {
+                    return false;
+                }
+                value_ranges.push((offset, offset + length));
+            }
+            _ => return false,
         }
     }
     // IFDs overlap neither each other nor external
@@ -1484,8 +1887,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
 /// stated once across tEXt/zTXt/iTXt (iTXt repeating
 /// it only across languages) with exact text; sPLT
 /// entries are
-/// whole and frequency-sorted. APNG acTL/fcTL/fdAT
-/// sequence numbers run consecutively from zero,
+/// whole and frequency-sorted; text keywords and
+/// sPLT names are case-sensitive. APNG acTL stands
+/// before PLTE and IDAT, acTL/fcTL/fdAT sequence
+/// numbers run consecutively from zero,
 /// frame rectangles lie in the canvas, the pre-IDAT
 /// fcTL names the whole default image, and each later
 /// frame's fdAT data inflates to its exact scanlines.
@@ -1970,7 +2375,8 @@ fn png_value_exact(value: &[u8]) -> bool {
                 let Some(_) = ihdr else {
                     return false;
                 };
-                if apng_frames.is_some() || saw_idat || len != 8 {
+                // acTL stands before PLTE and IDAT.
+                if apng_frames.is_some() || saw_plte || saw_idat || len != 8 {
                     return false;
                 }
                 let frames = u32::from_be_bytes(data[..4].try_into().unwrap());
@@ -2786,7 +3192,9 @@ fn md5(data: &[u8]) -> [u8; 16] {
 
 /// Whether an ICC tag element is exactly the form
 /// its tag states, for the tags whose form is fixed:
-/// `desc`/`cprt` text forms with records inside the
+/// `desc`/`cprt` text forms (desc Macintosh
+/// language/script codes in range, mluc ISO codes
+/// in canonical case) with records inside the
 /// element, one non-negative XYZ triple for the
 /// primaries/white/black/luminance tags (white Y
 /// positive), exact `curv`/`para` TRCs, a 3x3 `sf32`
@@ -2832,10 +3240,10 @@ fn icc_tag_element_exact(
             let country: [u8; 2] = e[at + 2..at + 4].try_into().unwrap();
             let len = u32::from_be_bytes(e[at + 4..at + 8].try_into().unwrap()) as usize;
             let offset = u32::from_be_bytes(e[at + 8..at + 12].try_into().unwrap()) as usize;
-            if !language
-                .iter()
-                .chain(&country)
-                .all(|b| b.is_ascii_alphabetic())
+            // ISO 639 language / ISO 3166 country
+            // codes in canonical case.
+            if !language.iter().all(|b| b.is_ascii_lowercase())
+                || !country.iter().all(|b| b.is_ascii_uppercase())
                 || seen.iter().any(|(l, c)| {
                     l.eq_ignore_ascii_case(&language) && c.eq_ignore_ascii_case(&country)
                 })
@@ -2977,6 +3385,11 @@ fn icc_tag_element_exact(
                 }
         };
         let script_code = u16::from_be_bytes(tail[script_at..script_at + 2].try_into().unwrap());
+        // Macintosh codes: language 0..=151, script
+        // 0..=32 or 0x7E (the Unicode script).
+        if language > 151 || !(script_code <= 32 || script_code == 0x7E) {
+            return false;
+        }
         let script_count = tail[script_at + 2] as usize;
         let field = &tail[script_at + 3..];
         unicode_ok
@@ -19805,5 +20218,874 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "ICC desc Unicode cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof240_heif_ilst_png_text_case_apng_plte() {
+        // PNG keywords are case-sensitive: Title and
+        // title are different keywords, so the stated-
+        // once rule (proof239) does not merge case
+        // variants across tEXt/zTXt/iTXt, and sPLT
+        // palette names are likewise case-sensitive.
+        // The chunk-order table puts acTL before PLTE
+        // and IDAT (fcTL has no PLTE constraint: one
+        // may occur before IDAT, the rest after), and
+        // fdAT after IDAT.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let png = |ihdr: Vec<u8>, rest: &[(&[u8; 4], Vec<u8>)]| {
+            let mut chunks: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"IHDR", ihdr)];
+            chunks.extend_from_slice(rest);
+            chunks.push((b"IEND", Vec::new()));
+            p234_png(&chunks)
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |rest: &[(&[u8; 4], Vec<u8>)]| png(p234_ihdr(1, 1, 8, 2), rest);
+        let itxt = |keyword: &[u8], lang: &[u8]| {
+            let mut d = keyword.to_vec();
+            d.extend_from_slice(&[0, 0, 0]);
+            d.extend_from_slice(lang);
+            d.extend_from_slice(b"\0T\0a");
+            (b"iTXt" as &[u8; 4], d)
+        };
+        let ztxt = |keyword: &[u8]| {
+            let mut d = keyword.to_vec();
+            d.extend_from_slice(&[0, 0]);
+            d.extend_from_slice(&zlib(b"b"));
+            (b"zTXt" as &[u8; 4], d)
+        };
+        add(
+            &rgb(&[
+                (b"tEXt", b"Title\0a".to_vec()),
+                (b"tEXt", b"title\0b".to_vec()),
+                rgb_idat.clone(),
+            ]),
+            true,
+            "pin: tEXt keyword case variants",
+        );
+        add(
+            &rgb(&[
+                (b"tEXt", b"Title\0a".to_vec()),
+                ztxt(b"TITLE"),
+                rgb_idat.clone(),
+            ]),
+            true,
+            "pin: tEXt/zTXt keyword case variants",
+        );
+        add(
+            &rgb(&[
+                (b"tEXt", b"Title\0a".to_vec()),
+                itxt(b"title", b"en"),
+                rgb_idat.clone(),
+            ]),
+            true,
+            "pin: tEXt/iTXt keyword case variants",
+        );
+        add(
+            &rgb(&[
+                itxt(b"Title", b"en"),
+                itxt(b"title", b"en"),
+                rgb_idat.clone(),
+            ]),
+            true,
+            "pin: iTXt keyword case variants same language",
+        );
+        let splt = |name: &[u8]| {
+            let mut d = name.to_vec();
+            d.extend_from_slice(&[0, 8, 1, 2, 3, 255, 0, 1]);
+            (b"sPLT" as &[u8; 4], d)
+        };
+        add(
+            &rgb(&[splt(b"Pal"), splt(b"pal"), rgb_idat.clone()]),
+            true,
+            "pin: sPLT name case variants",
+        );
+        // APNG on a 2x1 canvas, palette and RGB.
+        let actl = |frames: u32| {
+            (
+                b"acTL" as &[u8; 4],
+                [frames.to_be_bytes(), 0u32.to_be_bytes()].concat(),
+            )
+        };
+        let fctl = |seq: u32, w: u32| {
+            let mut d = Vec::new();
+            for v in [seq, w, 1, 0, 0] {
+                d.extend_from_slice(&v.to_be_bytes());
+            }
+            d.extend_from_slice(&[0, 30, 0, 30, 0, 0]);
+            (b"fcTL" as &[u8; 4], d)
+        };
+        let fdat = |seq: u32, plain: &[u8]| {
+            let mut d = seq.to_be_bytes().to_vec();
+            d.extend_from_slice(&zlib(plain));
+            (b"fdAT" as &[u8; 4], d)
+        };
+        let plte = (b"PLTE" as &[u8; 4], vec![0u8; 6]);
+        let pal_png = |rest: &[(&[u8; 4], Vec<u8>)]| png(p234_ihdr(2, 1, 8, 3), rest);
+        let pal_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 0, 1]));
+        add(
+            &pal_png(&[
+                plte.clone(),
+                actl(2),
+                fctl(0, 2),
+                pal_idat.clone(),
+                fctl(1, 1),
+                fdat(2, &[0, 1]),
+            ]),
+            false,
+            "acTL after PLTE (palette)",
+        );
+        add(
+            &png(
+                p234_ihdr(2, 1, 8, 2),
+                &[
+                    plte.clone(),
+                    actl(2),
+                    fctl(0, 2),
+                    (b"IDAT", zlib(&[0, 1, 2, 3, 4, 5, 6])),
+                    fctl(1, 1),
+                    fdat(2, &[0, 9, 9, 9]),
+                ],
+            ),
+            false,
+            "acTL after suggested PLTE (RGB)",
+        );
+        add(
+            &pal_png(&[
+                actl(2),
+                plte.clone(),
+                fctl(0, 2),
+                pal_idat.clone(),
+                fctl(1, 1),
+                fdat(2, &[0, 1]),
+            ]),
+            true,
+            "pin: acTL before PLTE, fcTL after PLTE",
+        );
+        add(
+            &pal_png(&[
+                actl(2),
+                fctl(0, 2),
+                fdat(1, &[0, 0, 1]),
+                plte.clone(),
+                pal_idat.clone(),
+            ]),
+            false,
+            "fdAT before IDAT",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG text-case/APNG-PLTE cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof240_heif_ilst_png_exif_tag_forms() {
+        // Known TIFF/Exif tags state their stated form
+        // in their stated IFD: type, count, and value
+        // range (dimensions positive, Compression 1/6,
+        // DateTime a stated date, versions digits,
+        // GPS references and coordinates in range, and
+        // so on). Thumbnail data is stated as a pair:
+        // JPEGInterchangeFormat with its length in
+        // IFD1 under Compression 6 naming a JPEG
+        // stream inside the profile, or StripOffsets
+        // with matching StripByteCounts, never both.
+        // The main chain is IFD0 then IFD1 only, and
+        // Exif/GPS pointers stand in IFD0. GPS
+        // latitude/longitude references pair with
+        // their coordinates.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let rats = |pairs: &[(u32, u32)]| {
+            let mut d = Vec::new();
+            for (n, den) in pairs {
+                d.extend_from_slice(&n.to_le_bytes());
+                d.extend_from_slice(&den.to_le_bytes());
+            }
+            d
+        };
+        // One IFD0 entry; extra data stands at offset 26.
+        let one = |e: Vec<u8>, extra: &[u8]| rgb(exif(ifd(&[e], 0), extra));
+        let main = |entries: &[Vec<u8>], extra: &[u8]| rgb(exif(ifd(entries, 0), extra));
+        // A sub-IFD at offset 26 through `ptr`; its
+        // extra data follows it.
+        let sub = |ptr: u16, entries: &[Vec<u8>], extra: &[u8]| {
+            let mut d = ifd(entries, 0);
+            d.extend_from_slice(extra);
+            rgb(exif(ifd(&[entry(ptr, 4, 1, lg(26))], 0), &d))
+        };
+        // Pins: stated forms.
+        add(
+            &main(
+                &[
+                    entry(0x0100, 4, 1, lg(640)),
+                    entry(0x0101, 3, 1, sh(480)),
+                    entry(0x0103, 3, 1, sh(1)),
+                    entry(0x0106, 3, 1, sh(2)),
+                    entry(0x0112, 3, 1, sh(1)),
+                    entry(0x0115, 3, 1, sh(3)),
+                    entry(0x011C, 3, 1, sh(1)),
+                    entry(0x0128, 3, 1, sh(2)),
+                ],
+                &[],
+            ),
+            true,
+            "pin: eXIf IFD0 image tags",
+        );
+        add(
+            &one(entry(0x0132, 2, 20, lg(26)), b"2026:12:23 14:00:00\0"),
+            true,
+            "pin: eXIf DateTime",
+        );
+        add(
+            &sub(
+                0x8769,
+                &[
+                    entry(0x9000, 7, 4, *b"0232"),
+                    entry(0xA001, 3, 1, sh(1)),
+                    entry(0xA002, 4, 1, lg(640)),
+                    entry(0xA003, 3, 1, sh(480)),
+                ],
+                &[],
+            ),
+            true,
+            "pin: eXIf Exif tags",
+        );
+        // GPS: sub-IFD 3 entries ends at 68, rationals there.
+        add(
+            &sub(
+                0x8825,
+                &[
+                    entry(0x0000, 1, 4, [2, 3, 0, 0]),
+                    entry(0x0001, 2, 2, *b"N\0\0\0"),
+                    entry(0x0002, 5, 3, lg(68)),
+                ],
+                &rats(&[(37, 1), (30, 1), (0, 1)]),
+            ),
+            true,
+            "pin: eXIf GPS latitude",
+        );
+        // Interop inside Exif: Exif IFD at 26, Interop at 44.
+        let interop = [
+            ifd(&[entry(0xA005, 4, 1, lg(44))], 0),
+            ifd(
+                &[
+                    entry(0x0001, 2, 4, *b"R98\0"),
+                    entry(0x0002, 7, 4, *b"0100"),
+                ],
+                0,
+            ),
+        ]
+        .concat();
+        add(
+            &rgb(exif(ifd(&[entry(0x8769, 4, 1, lg(26))], 0), &interop)),
+            true,
+            "pin: eXIf Interop tags",
+        );
+        // Thumbnail JPEG pair: IFD0 (Make) ends at 26,
+        // IFD1 (3 entries) at 26 ends at 68, JPEG there.
+        let thumb = |ifd1: Vec<u8>, extra: &[u8]| {
+            let mut d = ifd1;
+            d.extend_from_slice(extra);
+            rgb(exif(ifd(&[entry(0x010F, 2, 3, *b"AB\0\0")], 26), &d))
+        };
+        add(
+            &thumb(
+                ifd(
+                    &[
+                        entry(0x0103, 3, 1, sh(6)),
+                        entry(0x0201, 4, 1, lg(68)),
+                        entry(0x0202, 4, 1, lg(4)),
+                    ],
+                    0,
+                ),
+                &[0xFF, 0xD8, 0xFF, 0xD9],
+            ),
+            true,
+            "pin: eXIf thumbnail JPEG pair",
+        );
+        // Thumbnail strips: IFD1 (2 entries) ends at 56.
+        add(
+            &thumb(
+                ifd(
+                    &[entry(0x0111, 4, 1, lg(56)), entry(0x0117, 4, 1, lg(4))],
+                    0,
+                ),
+                &[1, 2, 3, 4],
+            ),
+            true,
+            "pin: eXIf thumbnail strip pair",
+        );
+        // Main-tag form rejects.
+        for (e, extra, label) in [
+            (
+                entry(0x0100, 2, 2, *b"AB\0\0"),
+                &[][..],
+                "eXIf ImageWidth ASCII",
+            ),
+            (
+                entry(0x0100, 4, 2, lg(26)),
+                &[1, 0, 0, 0, 2, 0, 0, 0][..],
+                "eXIf ImageWidth count two",
+            ),
+            (entry(0x0100, 4, 1, lg(0)), &[][..], "eXIf ImageWidth zero"),
+            (entry(0x0101, 3, 1, sh(0)), &[][..], "eXIf ImageLength zero"),
+            (
+                entry(0x0102, 4, 1, lg(8)),
+                &[][..],
+                "eXIf BitsPerSample LONG",
+            ),
+            (entry(0x0103, 3, 1, sh(5)), &[][..], "eXIf Compression 5"),
+            (entry(0x0103, 4, 1, lg(1)), &[][..], "eXIf Compression LONG"),
+            (entry(0x0106, 3, 1, sh(5)), &[][..], "eXIf Photometric 5"),
+            (entry(0x010F, 3, 1, sh(1)), &[][..], "eXIf Make SHORT"),
+            (entry(0x0112, 3, 1, sh(9)), &[][..], "eXIf Orientation 9"),
+            (
+                entry(0x0115, 3, 1, sh(0)),
+                &[][..],
+                "eXIf SamplesPerPixel zero",
+            ),
+            (
+                entry(0x0116, 3, 1, sh(0)),
+                &[][..],
+                "eXIf RowsPerStrip zero",
+            ),
+            (
+                entry(0x011A, 5, 1, lg(26)),
+                &rats(&[(0, 1)])[..],
+                "eXIf XResolution zero",
+            ),
+            (
+                entry(0x011C, 3, 1, sh(3)),
+                &[][..],
+                "eXIf PlanarConfiguration 3",
+            ),
+            (entry(0x0128, 3, 1, sh(4)), &[][..], "eXIf ResolutionUnit 4"),
+            (
+                entry(0x012D, 3, 3, lg(26)),
+                &[0u8; 6][..],
+                "eXIf TransferFunction count 3",
+            ),
+            (
+                entry(0x0132, 2, 19, lg(26)),
+                &b"2026:12:23 14:00:0\0"[..],
+                "eXIf DateTime count 19",
+            ),
+            (
+                entry(0x0132, 2, 20, lg(26)),
+                &b"2026-12-23 14:00:00\0"[..],
+                "eXIf DateTime dashes",
+            ),
+            (
+                entry(0x0132, 2, 20, lg(26)),
+                &b"2026:13:23 14:00:00\0"[..],
+                "eXIf DateTime month 13",
+            ),
+            (
+                entry(0x013E, 5, 3, lg(26)),
+                &rats(&[(1, 1), (1, 1), (1, 1)])[..],
+                "eXIf WhitePoint count 3",
+            ),
+            (
+                entry(0x0212, 3, 1, sh(2)),
+                &[][..],
+                "eXIf YCbCrSubSampling count 1",
+            ),
+            (
+                entry(0x0212, 3, 2, [3, 0, 1, 0]),
+                &[][..],
+                "eXIf YCbCrSubSampling 3,1",
+            ),
+            (
+                entry(0x0213, 3, 1, sh(3)),
+                &[][..],
+                "eXIf YCbCrPositioning 3",
+            ),
+        ] {
+            add(&one(e, extra), false, label);
+        }
+        // Strip/JPEG pair rejects.
+        add(
+            &one(entry(0x0111, 4, 1, lg(56)), &[]),
+            false,
+            "eXIf StripOffsets without counts",
+        );
+        add(
+            &one(entry(0x0117, 4, 1, lg(4)), &[]),
+            false,
+            "eXIf StripByteCounts without offsets",
+        );
+        // Two strip offsets (external at 50: IFD0 2
+        // entries ends at 38, offset array there is
+        // wrong; build explicitly below instead).
+        add(
+            &main(
+                &[entry(0x0111, 4, 2, lg(38)), entry(0x0117, 4, 1, lg(4))],
+                &[56u32.to_le_bytes(), 60u32.to_le_bytes()].concat(),
+            ),
+            false,
+            "eXIf strip pair count mismatch",
+        );
+        add(
+            &main(
+                &[entry(0x0111, 4, 1, lg(56)), entry(0x0117, 4, 1, lg(0))],
+                &[],
+            ),
+            false,
+            "eXIf strip byte count zero",
+        );
+        add(
+            &thumb(
+                ifd(&[entry(0x0201, 4, 1, lg(44))], 0),
+                &[0xFF, 0xD8, 0xFF, 0xD9],
+            ),
+            false,
+            "eXIf JPEG offset without length",
+        );
+        add(
+            &thumb(ifd(&[entry(0x0202, 4, 1, lg(4))], 0), &[]),
+            false,
+            "eXIf JPEG length without offset",
+        );
+        add(
+            &main(
+                &[
+                    entry(0x0103, 3, 1, sh(6)),
+                    entry(0x0201, 4, 1, lg(50)),
+                    entry(0x0202, 4, 1, lg(4)),
+                ],
+                &[0xFF, 0xD8, 0xFF, 0xD9],
+            ),
+            false,
+            "eXIf JPEG pair in IFD0",
+        );
+        add(
+            &thumb(
+                ifd(
+                    &[
+                        entry(0x0103, 3, 1, sh(6)),
+                        entry(0x0201, 4, 1, lg(68)),
+                        entry(0x0202, 4, 1, lg(99)),
+                    ],
+                    0,
+                ),
+                &[0xFF, 0xD8, 0xFF, 0xD9],
+            ),
+            false,
+            "eXIf JPEG pair past profile end",
+        );
+        add(
+            &thumb(
+                ifd(
+                    &[
+                        entry(0x0103, 3, 1, sh(6)),
+                        entry(0x0201, 4, 1, lg(68)),
+                        entry(0x0202, 4, 1, lg(4)),
+                    ],
+                    0,
+                ),
+                &[0xFF, 0xD8, 0x00, 0x00],
+            ),
+            false,
+            "eXIf thumbnail not JPEG SOI..EOI",
+        );
+        add(
+            &thumb(
+                ifd(
+                    &[
+                        entry(0x0103, 3, 1, sh(1)),
+                        entry(0x0201, 4, 1, lg(68)),
+                        entry(0x0202, 4, 1, lg(4)),
+                    ],
+                    0,
+                ),
+                &[0xFF, 0xD8, 0xFF, 0xD9],
+            ),
+            false,
+            "eXIf JPEG pair Compression 1",
+        );
+        // IFD1 with both pairs: 5 entries ends at 92.
+        add(
+            &thumb(
+                ifd(
+                    &[
+                        entry(0x0103, 3, 1, sh(6)),
+                        entry(0x0111, 4, 1, lg(96)),
+                        entry(0x0117, 4, 1, lg(4)),
+                        entry(0x0201, 4, 1, lg(92)),
+                        entry(0x0202, 4, 1, lg(4)),
+                    ],
+                    0,
+                ),
+                &[0xFF, 0xD8, 0xFF, 0xD9, 1, 2, 3, 4],
+            ),
+            false,
+            "eXIf thumbnail both strip and JPEG pairs",
+        );
+        // Third main IFD: IFD0 ends 26, IFD1 empty at
+        // 26 ends 32, IFD2 empty at 32.
+        let third = [ifd(&[], 32), ifd(&[], 0)].concat();
+        add(
+            &rgb(exif(ifd(&[entry(0x010F, 2, 3, *b"AB\0\0")], 26), &third)),
+            false,
+            "eXIf third main IFD",
+        );
+        // Exif pointer in IFD1: IFD1 at 26 points to 44.
+        let ptr_in_ifd1 = [
+            ifd(&[entry(0x8769, 4, 1, lg(44))], 0),
+            ifd(&[entry(0x9000, 7, 4, *b"0232")], 0),
+        ]
+        .concat();
+        add(
+            &rgb(exif(
+                ifd(&[entry(0x010F, 2, 3, *b"AB\0\0")], 26),
+                &ptr_in_ifd1,
+            )),
+            false,
+            "eXIf Exif pointer in IFD1",
+        );
+        // Exif-tag form and placement rejects. Sub-IFD
+        // extra data: 1 entry ends at 44.
+        for (e, extra, label) in [
+            (
+                entry(0x9000, 2, 5, lg(44)),
+                &b"0232\0"[..],
+                "eXIf ExifVersion ASCII",
+            ),
+            (
+                entry(0x9000, 7, 4, *b"abcd"),
+                &[][..],
+                "eXIf ExifVersion non-digits",
+            ),
+            (
+                entry(0x9000, 7, 3, *b"023\0"),
+                &[][..],
+                "eXIf ExifVersion count 3",
+            ),
+            (
+                entry(0x9101, 7, 4, [1, 2, 3, 7]),
+                &[][..],
+                "eXIf ComponentsConfiguration 7",
+            ),
+            (entry(0xA001, 3, 1, sh(3)), &[][..], "eXIf ColorSpace 3"),
+            (
+                entry(0xA002, 4, 1, lg(0)),
+                &[][..],
+                "eXIf PixelXDimension zero",
+            ),
+            (
+                entry(0x8822, 3, 1, sh(9)),
+                &[][..],
+                "eXIf ExposureProgram 9",
+            ),
+            (entry(0x8827, 3, 1, sh(0)), &[][..], "eXIf ISOSpeed zero"),
+            (entry(0x9207, 3, 1, sh(7)), &[][..], "eXIf MeteringMode 7"),
+            (
+                entry(0x920A, 5, 1, lg(44)),
+                &rats(&[(0, 1)])[..],
+                "eXIf FocalLength zero",
+            ),
+            (
+                entry(0x9286, 7, 10, lg(44)),
+                &b"XXXX\0\0\0\0hi"[..],
+                "eXIf UserComment charset",
+            ),
+            (entry(0xA217, 3, 1, sh(9)), &[][..], "eXIf SensingMethod 9"),
+            (
+                entry(0xA300, 7, 1, [2, 0, 0, 0]),
+                &[][..],
+                "eXIf FileSource 2",
+            ),
+            (
+                entry(0xA301, 7, 1, [2, 0, 0, 0]),
+                &[][..],
+                "eXIf SceneType 2",
+            ),
+            (
+                entry(0x0100, 4, 1, lg(640)),
+                &[][..],
+                "eXIf ImageWidth in Exif IFD",
+            ),
+        ] {
+            add(&sub(0x8769, &[e], extra), false, label);
+        }
+        add(
+            &one(entry(0x9000, 7, 4, *b"0232"), &[]),
+            false,
+            "eXIf ExifVersion in IFD0",
+        );
+        // GPS form/pair rejects.
+        add(
+            &sub(0x8825, &[entry(0x0000, 3, 2, [2, 0, 3, 0])], &[]),
+            false,
+            "eXIf GPSVersionID SHORT",
+        );
+        add(
+            &sub(0x8825, &[entry(0x0001, 2, 2, *b"X\0\0\0")], &[]),
+            false,
+            "eXIf GPSLatitudeRef X",
+        );
+        add(
+            &sub(0x8825, &[entry(0x0001, 2, 2, *b"N\0\0\0")], &[]),
+            false,
+            "eXIf GPSLatitudeRef without latitude",
+        );
+        // Latitude alone: sub-IFD 1 entry, extra at 44.
+        add(
+            &sub(
+                0x8825,
+                &[entry(0x0002, 5, 3, lg(44))],
+                &rats(&[(37, 1), (0, 1), (0, 1)]),
+            ),
+            false,
+            "eXIf GPSLatitude without ref",
+        );
+        add(
+            &sub(
+                0x8825,
+                &[
+                    entry(0x0001, 2, 2, *b"N\0\0\0"),
+                    entry(0x0002, 5, 3, lg(56)),
+                ],
+                &rats(&[(91, 1), (0, 1), (0, 1)]),
+            ),
+            false,
+            "eXIf GPSLatitude degrees 91",
+        );
+        add(
+            &sub(
+                0x8825,
+                &[
+                    entry(0x0001, 2, 2, *b"N\0\0\0"),
+                    entry(0x0002, 5, 3, lg(56)),
+                ],
+                &rats(&[(37, 1), (60, 1), (0, 1)]),
+            ),
+            false,
+            "eXIf GPSLatitude minutes 60",
+        );
+        add(
+            &sub(
+                0x8825,
+                &[
+                    entry(0x0003, 2, 2, *b"W\0\0\0"),
+                    entry(0x0004, 5, 3, lg(56)),
+                ],
+                &rats(&[(181, 1), (0, 1), (0, 1)]),
+            ),
+            false,
+            "eXIf GPSLongitude degrees 181",
+        );
+        add(
+            &sub(0x8825, &[entry(0x0005, 1, 1, [2, 0, 0, 0])], &[]),
+            false,
+            "eXIf GPSAltitudeRef 2",
+        );
+        add(
+            &sub(0x8825, &[entry(0x001D, 2, 11, lg(44))], b"2026-12-23\0"),
+            false,
+            "eXIf GPSDateStamp dashes",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf tag-form cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof240_heif_icc_desc_codes_mluc_case() {
+        // A desc tail's codes are Macintosh codes: a
+        // Unicode language code in 0..=151 and a
+        // ScriptCode code in 0..=32 (or 0x7E, the
+        // Unicode script). An mluc record states its
+        // ISO 639 language and ISO 3166 country codes
+        // in canonical case: language lowercase,
+        // country uppercase.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let with_tag = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let desc = |language: u32, script_code: u16| {
+            let mut e = b"desc".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&5u32.to_be_bytes());
+            e.extend_from_slice(b"test\0");
+            e.extend_from_slice(&language.to_be_bytes());
+            e.extend_from_slice(&2u32.to_be_bytes());
+            e.extend_from_slice(&[0, b'a', 0, 0]);
+            e.extend_from_slice(&script_code.to_be_bytes());
+            e.push(3);
+            let mut field = b"ab\0".to_vec();
+            field.resize(67, 0);
+            e.extend_from_slice(&field);
+            e
+        };
+        add(&with_tag(b"desc", desc(0, 0)), true, "pin: desc codes zero");
+        add(
+            &with_tag(b"desc", desc(151, 32)),
+            true,
+            "pin: desc language 151 script 32",
+        );
+        add(
+            &with_tag(b"desc", desc(11, 0x7E)),
+            true,
+            "pin: desc script Unicode 0x7E",
+        );
+        add(
+            &with_tag(b"desc", desc(152, 0)),
+            false,
+            "desc language code 152",
+        );
+        add(
+            &with_tag(b"desc", desc(u32::MAX, 0)),
+            false,
+            "desc language code max",
+        );
+        add(
+            &with_tag(b"desc", desc(0, 33)),
+            false,
+            "desc ScriptCode code 33",
+        );
+        add(
+            &with_tag(b"desc", desc(0, 0x7F)),
+            false,
+            "desc ScriptCode code 0x7F",
+        );
+        add(
+            &with_tag(b"desc", desc(0, u16::MAX)),
+            false,
+            "desc ScriptCode code max",
+        );
+        let mluc = |language: &[u8; 2], country: &[u8; 2]| {
+            let mut e = b"mluc".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&1u32.to_be_bytes());
+            e.extend_from_slice(&12u32.to_be_bytes());
+            e.extend_from_slice(language);
+            e.extend_from_slice(country);
+            e.extend_from_slice(&4u32.to_be_bytes());
+            e.extend_from_slice(&28u32.to_be_bytes());
+            e.extend_from_slice(&[0, b'a', 0, b'b']);
+            e
+        };
+        add(
+            &with_tag(b"desc", mluc(b"en", b"US")),
+            true,
+            "pin: mluc en/US canonical",
+        );
+        add(
+            &with_tag(b"desc", mluc(b"fr", b"FR")),
+            true,
+            "pin: mluc fr/FR canonical",
+        );
+        for (language, country, label) in [
+            (
+                b"EN" as &[u8; 2],
+                b"US" as &[u8; 2],
+                "mluc language uppercase",
+            ),
+            (b"en", b"us", "mluc country lowercase"),
+            (b"En", b"Us", "mluc mixed case"),
+            (b"eN", b"uS", "mluc mixed case reversed"),
+        ] {
+            add(&with_tag(b"desc", mluc(language, country)), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC desc-code/mluc-case cases wrong: {bad:?}"
+        );
     }
 }
