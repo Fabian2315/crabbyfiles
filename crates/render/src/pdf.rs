@@ -11392,8 +11392,15 @@ struct SplitTarget {
 /// `permuted_segment_predefined_name`): letter/digit
 /// count prefilters first, then the memoised pattern
 /// search, whose node budget fails closed.
-fn evaluate_split_run(
-    run: &[&str],
+fn evaluate_split_run<'a>(
+    // The run's segments, materialised only when a
+    // candidate passes the count prefilters and a
+    // pattern search actually needs them (proof223
+    // perf: a hostile window's remaining run was
+    // built and allocated at every branch-and-bound
+    // leaf, although almost every leaf's candidates
+    // all fail the prefilters on counts alone).
+    run: &dyn Fn() -> Vec<&'a str>,
     run_counts: &[u32; 36],
     run_letters: u32,
     run_digits: u32,
@@ -11460,6 +11467,7 @@ fn evaluate_split_run(
     // The sorted run key, built once however many
     // candidate patterns pass the count prefilters.
     let mut run_key: Option<std::rc::Rc<str>> = None;
+    let mut run_owned: Option<Vec<&'a str>> = None;
     // Targets/families are sorted by letter count
     // (proof198 many-distinct-segment perf bound):
     // only the slice whose letter count can match
@@ -11483,7 +11491,7 @@ fn evaluate_split_run(
         let key = (
             index,
             run_key
-                .get_or_insert_with(|| sorted_run_key(run).into())
+                .get_or_insert_with(|| sorted_run_key(run_owned.get_or_insert_with(run)).into())
                 .clone(),
         );
         if dead_runs.contains(&key) {
@@ -11504,7 +11512,13 @@ fn evaluate_split_run(
         let (transitions, accept, initial, base_len) = candidate.pattern.get_or_insert_with(|| {
             edit_one_pattern_transitions(&candidate.squashed, PatternTail::Suffix)
         });
-        if segments_form_pattern(run, transitions, *accept, *initial, *base_len) {
+        if segments_form_pattern(
+            run_owned.get_or_insert_with(run),
+            transitions,
+            *accept,
+            *initial,
+            *base_len,
+        ) {
             return true;
         }
         dead_runs.insert(key);
@@ -11539,7 +11553,7 @@ fn evaluate_split_run(
         let key = (
             family_offset + index,
             run_key
-                .get_or_insert_with(|| sorted_run_key(run).into())
+                .get_or_insert_with(|| sorted_run_key(run_owned.get_or_insert_with(run)).into())
                 .clone(),
         );
         if dead_runs.contains(&key) {
@@ -11558,7 +11572,13 @@ fn evaluate_split_run(
         let (transitions, accept, initial, base_len) = candidate
             .pattern
             .get_or_insert_with(|| edit_one_pattern_transitions(&candidate.squashed, tail));
-        if segments_form_pattern(run, transitions, *accept, *initial, *base_len) {
+        if segments_form_pattern(
+            run_owned.get_or_insert_with(run),
+            transitions,
+            *accept,
+            *initial,
+            *base_len,
+        ) {
             return true;
         }
         dead_runs.insert(key);
@@ -12036,11 +12056,18 @@ fn permuted_segment_predefined_name(
         // hashed there, so no dead verdict is carried
         // to a different window; the stored window is
         // its segment-id range and edges.
-        let mut dead_windows: std::collections::HashMap<
-            u64,
-            Vec<(u32, u32, u32, [u32; 6])>,
-            std::hash::BuildHasherDefault<FastHasher>,
-        > = std::collections::HashMap::default();
+        // Direct-mapped four ways per set, as the
+        // dead-sequence and dead-profile caches
+        // (proof223 perf: a hash-map entry, with a
+        // fresh vector per distinct hash, at over a
+        // million key-possible windows cost more
+        // than the enumeration it skipped; an
+        // evicted window simply re-enumerates, and a
+        // hit still compares the exact sorted body
+        // and trailing segment ids and the edges, so
+        // no dead verdict is carried to a different
+        // window).
+        let mut dead_windows: Vec<Option<(u64, u32, u32, u32, [u32; 6])>> = Vec::new();
         let mut dead_compare_a: Vec<u32> = Vec::new();
         let mut dead_compare_b: Vec<u32> = Vec::new();
         // Dead windows by exact segment-id sequence
@@ -12706,7 +12733,7 @@ fn permuted_segment_predefined_name(
                         budget -= 1;
                         let run = &segments[start_seg..=end_seg];
                         if evaluate_split_run(
-                            run,
+                            &|| run.to_vec(),
                             eval_counts,
                             run_letters,
                             eval_digits,
@@ -12779,10 +12806,27 @@ fn permuted_segment_predefined_name(
                 } else {
                     0
                 };
+                let dead_window_slot = (((window_dead_hash ^ (window_dead_hash >> 33)) as usize)
+                    & (sequence_slots / 4 - 1))
+                    * 4;
                 let already_dead = if window_key_possible {
-                    let dead = dead_windows.get(&window_dead_hash).is_some_and(|windows| {
-                        windows.iter().any(
-                            |&(known_start, known_end, known_letter_end, known_edges)| {
+                    let dead = !dead_windows.is_empty()
+                        && dead_windows[dead_window_slot..dead_window_slot + 4]
+                            .iter()
+                            .any(|entry| {
+                                let Some((
+                                    known_hash,
+                                    known_start,
+                                    known_end,
+                                    known_letter_end,
+                                    known_edges,
+                                )) = *entry
+                                else {
+                                    return false;
+                                };
+                                if known_hash != window_dead_hash {
+                                    return false;
+                                }
                                 if known_edges != window_edges
                                     || known_letter_end as usize - known_start as usize
                                         != letter_positions[lj] - start_seg
@@ -12816,9 +12860,7 @@ fn permuted_segment_predefined_name(
                                 );
                                 dead_compare_b.sort_unstable();
                                 dead_compare_a == dead_compare_b
-                            },
-                        )
-                    });
+                            });
                     if dead {
                         if dead_sequences.is_empty() {
                             dead_sequences.resize_with(sequence_slots, || None);
@@ -12929,24 +12971,41 @@ fn permuted_segment_predefined_name(
                     }) {
                         bb_order.clear();
                         bb_order.extend(0..span);
-                        bb_order.sort_by_key(|&offset| {
-                            std::cmp::Reverse(
-                                segment_facts[letter_positions[skip_start + offset]].letters,
-                            )
-                        });
-                        bb_ordered_pairs.clear();
-                        bb_ordered_pairs.extend(bb_order.iter().map(|&offset| {
-                            &distinct_count_pairs
-                                [segment_ids[letter_positions[skip_start + offset]] as usize][..]
-                        }));
+                        // Letter counts by offset first,
+                        // then the order by count with
+                        // the offset itself breaking
+                        // ties: exactly the stable
+                        // largest-first order, settled
+                        // without re-deriving each
+                        // position's letter count
+                        // through two indexed lookups at
+                        // every sort comparison, and the
+                        // ordered facts in one pass over
+                        // the order (proof223 perf: a
+                        // million window setups paid
+                        // three iterator passes and the
+                        // comparison lookups).
                         bb_ordered_letters.clear();
-                        bb_ordered_letters.extend(bb_order.iter().map(|&offset| {
+                        bb_ordered_letters.extend((0..span).map(|offset| {
                             segment_facts[letter_positions[skip_start + offset]].letters
                         }));
+                        bb_order.sort_unstable_by(|&a, &b| {
+                            bb_ordered_letters[b]
+                                .cmp(&bb_ordered_letters[a])
+                                .then(a.cmp(&b))
+                        });
+                        bb_ordered_pairs.clear();
                         bb_ordered_digits.clear();
-                        bb_ordered_digits.extend(bb_order.iter().map(|&offset| {
-                            segment_facts[letter_positions[skip_start + offset]].digits
-                        }));
+                        for &offset in &bb_order {
+                            let position = letter_positions[skip_start + offset];
+                            bb_ordered_pairs
+                                .push(&distinct_count_pairs[segment_ids[position] as usize][..]);
+                            bb_ordered_digits.push(segment_facts[position].digits);
+                        }
+                        // The ordered letter counts are
+                        // the same counts sorted largest
+                        // first, settled in place.
+                        bb_ordered_letters.sort_unstable_by(|a, b| b.cmp(a));
                         bb_letter_prefix.clear();
                         bb_letter_prefix.resize(span + 1, 0);
                         for index in 0..span {
@@ -13012,14 +13071,16 @@ fn permuted_segment_predefined_name(
                         // histogram falls back to the sorted
                         // counts for that letter).
                         let mut spelling = [0u32; 36];
-                        let mut count_hist = [[0u32; 16]; 36];
+                        let mut count_hist = [[0u16; 16]; 36];
                         if present != 0 {
                             for pairs in ordered_pairs {
                                 for (count_index, count) in *pairs {
                                     if *count_index >= 10 {
                                         spelling[*count_index] += 1;
                                         if *count < 16 {
-                                            count_hist[*count_index][*count as usize] += 1;
+                                            count_hist[*count_index][*count as usize] =
+                                                count_hist[*count_index][*count as usize]
+                                                    .saturating_add(1);
                                         }
                                     }
                                 }
@@ -13036,8 +13097,8 @@ fn permuted_segment_predefined_name(
                             let take = if allowance < 16 {
                                 let (mut remaining, mut take) = (allowance, 0usize);
                                 for value in 1..=allowance {
-                                    let taken =
-                                        count_hist[index][value as usize].min(remaining / value);
+                                    let taken = u32::from(count_hist[index][value as usize])
+                                        .min(remaining / value);
                                     take += taken as usize;
                                     remaining -= taken * value;
                                 }
@@ -13068,6 +13129,18 @@ fn permuted_segment_predefined_name(
                                 break;
                             }
                         }
+                        // The window's possible mask,
+                        // settled once however many skip
+                        // counts run (proof223 perf: it
+                        // was rescanned from the counts
+                        // at every skip count of every
+                        // window).
+                        let mut eval_mask = 0u64;
+                        for index in 0..36 {
+                            if eval_counts[index] > 0 {
+                                eval_mask |= 1u64 << index;
+                            }
+                        }
                         for skips in 1..=28usize {
                             if !skip_gates[skips]
                                 || window_segments < skips + 2
@@ -13079,12 +13152,7 @@ fn permuted_segment_predefined_name(
                             let need_keep_total = span - skips;
                             let mut kept_counts = [0u32; 36];
                             let mut possible_counts = *eval_counts;
-                            let mut possible_mask = 0u64;
-                            for index in 0..36 {
-                                if possible_counts[index] > 0 {
-                                    possible_mask |= 1u64 << index;
-                                }
-                            }
+                            let mut possible_mask = eval_mask;
                             bb_skipped.clear();
                             let skipped_offsets = &mut bb_skipped;
                             // (position, stage, kept, skipped,
@@ -13219,20 +13287,25 @@ fn permuted_segment_predefined_name(
                                                 return true;
                                             }
                                             budget -= 1;
-                                            let skipped: Vec<usize> = skipped_offsets
-                                                .iter()
-                                                .map(|offset| letter_positions[skip_start + offset])
-                                                .collect();
-                                            let run: Vec<&str> = segments[start_seg..=end_seg]
-                                                .iter()
-                                                .enumerate()
-                                                .filter(|(offset, _)| {
-                                                    !skipped.contains(&(start_seg + offset))
-                                                })
-                                                .map(|(_, segment)| *segment)
-                                                .collect();
+                                            let skipped_offsets = &*skipped_offsets;
                                             if evaluate_split_run(
-                                                &run,
+                                                &|| {
+                                                    let mut skipped = [usize::MAX; 28];
+                                                    for (slot, offset) in
+                                                        skipped_offsets.iter().enumerate()
+                                                    {
+                                                        skipped[slot] =
+                                                            letter_positions[skip_start + offset];
+                                                    }
+                                                    segments[start_seg..=end_seg]
+                                                        .iter()
+                                                        .enumerate()
+                                                        .filter(|(offset, _)| {
+                                                            !skipped.contains(&(start_seg + offset))
+                                                        })
+                                                        .map(|(_, segment)| *segment)
+                                                        .collect()
+                                                },
                                                 &remaining_counts,
                                                 remaining_letters,
                                                 remaining_digits,
@@ -13279,7 +13352,15 @@ fn permuted_segment_predefined_name(
                         }
                     }
                     if window_key_possible {
-                        dead_windows.entry(window_dead_hash).or_default().push((
+                        if dead_windows.is_empty() {
+                            dead_windows.resize_with(sequence_slots, || None);
+                        }
+                        let way = dead_windows[dead_window_slot..dead_window_slot + 4]
+                            .iter()
+                            .position(Option::is_none)
+                            .unwrap_or(((window_dead_hash >> 40) & 3) as usize);
+                        dead_windows[dead_window_slot + way] = Some((
+                            window_dead_hash,
                             start_seg as u32,
                             end_seg as u32,
                             letter_positions[lj] as u32,
