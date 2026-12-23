@@ -1794,15 +1794,35 @@ mod tests {
         canvas_of(c.width, c.height, pixels)
     }
 
+    /// Proof14 alpha-0 canonicalisation: QOI/TGA round trips
+    /// return alpha-0 pixels as 0, never surfacing hidden RGB.
+    fn alpha0_canonical(c: &Canvas) -> Canvas {
+        let pixels = c
+            .pixels
+            .iter()
+            .map(|&px| if px >> 24 == 0 { 0 } else { px })
+            .collect();
+        canvas_of(c.width, c.height, pixels)
+    }
+
     #[test]
     fn edge_canvases_round_trip_pixel_exact() {
         for (name, c) in edge_canvases() {
+            let want = alpha0_canonical(&c);
             let qoi = encode_qoi(&c).unwrap();
-            assert_eq!(decode_qoi(&qoi).unwrap(), c, "QOI {name}");
-            assert_eq!(decode_interchange(&qoi).unwrap(), c, "QOI sniffed {name}");
+            assert_eq!(decode_qoi(&qoi).unwrap(), want, "QOI {name}");
+            assert_eq!(
+                decode_interchange(&qoi).unwrap(),
+                want,
+                "QOI sniffed {name}"
+            );
             let tga = encode_tga(&c).unwrap();
-            assert_eq!(decode_tga(&tga).unwrap(), c, "TGA {name}");
-            assert_eq!(decode_interchange(&tga).unwrap(), c, "TGA sniffed {name}");
+            assert_eq!(decode_tga(&tga).unwrap(), want, "TGA {name}");
+            assert_eq!(
+                decode_interchange(&tga).unwrap(),
+                want,
+                "TGA sniffed {name}"
+            );
             // PPM has no alpha channel: opaque canvases round
             // trip exactly, others come back composited over
             // white (transparent -> white), always opaque.
@@ -1856,7 +1876,7 @@ mod tests {
         let bottom = argb(0x80, 3, 2, 1);
         let want = vec![
             bottom,
-            argb(0, 7, 8, 9),
+            0, // alpha-0 canonicalised (proof14), hidden RGB dropped
             argb(255, 4, 5, 6),
             bottom,
             bottom,
