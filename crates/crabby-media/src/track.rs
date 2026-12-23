@@ -767,7 +767,20 @@ fn clap_fits_canvas(
 /// output canvas, and a `clap`'s signed centre offsets
 /// keeping its crop inside its own item's canvas (the
 /// largest `ispe` when no association ties it to an
-/// item). A malformed box
+/// item). Every `iloc` entry names a declared item and
+/// locates its payload inside this file (or `idat`):
+/// external data references and item-offset construction
+/// are unverifiable here, and only a payload-less
+/// derivation (`iden`/`tmap`/`sato`) may state no
+/// extents. A `pitm` primary item, when present, is
+/// exact and displayable: one box, a declared item that
+/// is neither hidden (the `infe` flag bit tiles and
+/// metadata carry), metadata, auxiliary, nor thumbnail,
+/// with a located payload for a coded item and, when
+/// `ipma` associations exist, an associated `ispe` of
+/// its own rather than another item's geometry. Its
+/// absence is not refused: the minimal covers this walk
+/// accepts have never carried one. A malformed box
 /// anywhere on the walk fails closed.
 fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     isobmff_image_mime(bytes)?;
@@ -777,7 +790,9 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut props: Vec<([u8; 4], IpcoProp)> = Vec::new();
     let mut associations: Vec<(u32, usize, bool)> = Vec::new();
     let mut references: Vec<([u8; 4], u32, Vec<u32>)> = Vec::new();
-    let mut items: Vec<(u32, [u8; 4])> = Vec::new();
+    // Declared items: ID, item type, hidden flag.
+    let mut items: Vec<(u32, [u8; 4], bool)> = Vec::new();
+    let mut primary: Option<u32> = None;
     let mut saw_iprp = false;
     let mut saw_ipco = false;
     let mut saw_iref = false;
@@ -972,6 +987,20 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                             let (kind, payload, entry_end) = isobmff_box(bytes, entry, child_end)?;
                             if kind == b"infe" {
                                 let body = &bytes[payload..entry_end];
+                                // Full-box flags: only bit 0
+                                // (hidden item — grid tiles
+                                // and metadata carry it) is
+                                // defined; reserved bits set
+                                // is a form no two readers
+                                // agree on.
+                                if body.len() < 4
+                                    || body[1] != 0
+                                    || body[2] != 0
+                                    || body[3] & !1 != 0
+                                {
+                                    return None;
+                                }
+                                let hidden = body[3] & 1 != 0;
                                 // v2: item_ID u16, protection
                                 // u16, item_type; v3: item_ID
                                 // u32. Older versions carry an
@@ -994,12 +1023,13 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                                     ),
                                     _ => return None,
                                 };
-                                if items.iter().any(|(id, _)| *id == item_id) || items.len() >= 4096
+                                if items.iter().any(|(id, ..)| *id == item_id)
+                                    || items.len() >= 4096
                                 {
                                     return None; // duplicate item_ID
                                 }
                                 let item_type: [u8; 4] = item_type.try_into().unwrap_or([0; 4]);
-                                items.push((item_id, item_type));
+                                items.push((item_id, item_type, hidden));
                                 if &item_type == b"grid" || &item_type == b"iovl" {
                                     derived.push((item_id, item_type));
                                 }
@@ -1027,6 +1057,19 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                         }
                         saw_iloc = true;
                         iloc_items = parse_iloc(bytes, payload, child_end)?;
+                    }
+                    b"pitm" => {
+                        if primary.is_some() {
+                            return None; // one primary item
+                        }
+                        // Full box, flags zero: version 0
+                        // names a u16 item_ID, version 1 a
+                        // u32, and nothing trails either.
+                        primary = Some(match &bytes[payload..child_end] {
+                            [0, 0, 0, 0, hi, lo] => u16::from_be_bytes([*hi, *lo]) as u32,
+                            [1, 0, 0, 0, a, b, c, d] => u32::from_be_bytes([*a, *b, *c, *d]),
+                            _ => return None,
+                        });
                     }
                     b"idat" => {
                         if idat.is_some() {
@@ -1071,7 +1114,7 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut item_positions: Vec<(u32, usize)> = items
         .iter()
         .enumerate()
-        .map(|(at, (id, _))| (*id, at))
+        .map(|(at, (id, ..))| (*id, at))
         .collect();
     item_positions.sort_unstable();
     let item_at = |item_id: u32| -> Option<usize> {
@@ -1273,7 +1316,7 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     // iden arity is checked above, grid tile count
     // above — tmap/sato input counts are not pinned,
     // as nothing in this repo evidences them.)
-    for (item_id, item_type) in &items {
+    for (item_id, item_type, _) in &items {
         if is_derived(item_type)
             && !references
                 .iter()
@@ -1338,6 +1381,80 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                         return None;
                     }
                 }
+            }
+        }
+    }
+    // Every iloc entry names a declared item and locates
+    // its payload inside this file: file-offset extents
+    // within the bytes (offset 0 is the ftyp, not item
+    // data), idat extents within a present idat. An
+    // external data reference or item-offset construction
+    // points at payload this walk cannot see, and an
+    // entry stating no extents locates nothing — except
+    // a payload-less derivation (iden/tmap/sato), whose
+    // data is its dimg input. (A single zero-length
+    // extent's semantics are not pinned; only a primary
+    // item's total payload must be non-empty, below.)
+    for (item_id, construction, data_reference, extents) in &iloc_items {
+        let item_type = &items[item_at(*item_id)?].1;
+        if *data_reference != 0 {
+            return None;
+        }
+        if extents.is_empty() && !matches!(item_type, b"iden" | b"tmap" | b"sato") {
+            return None;
+        }
+        for &(offset, length) in extents {
+            let limit = match construction {
+                0 => {
+                    if offset == 0 && length > 0 {
+                        return None;
+                    }
+                    bytes.len() as u64
+                }
+                1 => {
+                    let (idat_start, idat_end) = idat?;
+                    (idat_end - idat_start) as u64
+                }
+                _ => return None,
+            };
+            if offset.checked_add(length).is_none_or(|end| end > limit) {
+                return None;
+            }
+        }
+    }
+    // The pitm primary item, when present, is the item a
+    // decoder displays: declared in iinf, not hidden,
+    // not a metadata/auxiliary/thumbnail item. A coded
+    // (or typeless legacy) primary must have a located,
+    // non-empty payload — a grid/overlay primary's
+    // payload is already read above, and an iden/tmap/
+    // sato primary derives from its dimg input with no
+    // payload of its own. When ipma associations exist,
+    // a non-derived primary must carry its own associated
+    // ispe: geometry stated only for another item does
+    // not bound the item being displayed.
+    if let Some(primary_id) = primary {
+        let at = item_at(primary_id)?;
+        let (_, item_type, hidden) = &items[at];
+        if *hidden
+            || is_metadata(item_type)
+            || auxiliary_items.contains(&primary_id)
+            || thumbnail_items.contains(&primary_id)
+        {
+            return None;
+        }
+        if !is_derived(item_type) {
+            let located = iloc_items
+                .iter()
+                .find(|(id, ..)| *id == primary_id)
+                .is_some_and(|(_, _, _, extents)| {
+                    extents.iter().map(|(_, length)| *length).sum::<u64>() > 0
+                });
+            if !located {
+                return None;
+            }
+            if !associations.is_empty() && item_canvas[at].is_none() {
+                return None;
             }
         }
     }
@@ -6600,5 +6717,542 @@ mod proof223b_tests {
             cover_from("image/heic", &build(&orphan_base)).is_none(),
             "iden over orphan tmap"
         );
+    }
+
+    // ---- proof225 seeded helpers ----
+    fn p_pitm(version: u8, flags: u8, item_id: u32) -> Vec<u8> {
+        let mut body = vec![version, 0, 0, flags];
+        if version == 0 {
+            body.extend_from_slice(&(item_id as u16).to_be_bytes());
+        } else {
+            body.extend_from_slice(&item_id.to_be_bytes());
+        }
+        bx(b"pitm", &body)
+    }
+    /// HEIC with a primary-item box and an `iloc` table.
+    /// Items are (id, type, infe flags); an empty item list
+    /// omits `iinf` entirely. `pitm`/`extra` are raw meta
+    /// children. Iloc entries are (item, construction,
+    /// data_reference, extents); an extent offset of
+    /// `u32::MAX` means the start of the `mdat` payload.
+    #[allow(clippy::too_many_arguments)]
+    fn p_heic(
+        items: &[(u16, &[u8; 4], u8)],
+        pitm: Option<&[u8]>,
+        iref: Option<&[u8]>,
+        extra: &[u8],
+        props: &[u8],
+        ipma: &[u8],
+        iloc: Option<&[(u16, u16, u16, &[(u32, u32)])]>,
+        mdat: &[u8],
+    ) -> Vec<u8> {
+        let make = |mdat_at: u32| -> Vec<u8> {
+            let mut meta = Vec::new();
+            if !items.is_empty() {
+                let mut iinf_body = vec![0u8, 0, 0, 0];
+                iinf_body.extend_from_slice(&(items.len() as u16).to_be_bytes());
+                for (id, ty, flags) in items {
+                    let mut infe = vec![2u8, 0, 0, *flags];
+                    infe.extend_from_slice(&id.to_be_bytes());
+                    infe.extend_from_slice(&0u16.to_be_bytes());
+                    infe.extend_from_slice(*ty);
+                    infe.push(0);
+                    iinf_body.extend_from_slice(&bx(b"infe", &infe));
+                }
+                meta.extend_from_slice(&bx(b"iinf", &iinf_body));
+            }
+            if let Some(pitm) = pitm {
+                meta.extend_from_slice(pitm);
+            }
+            if let Some(entries) = iloc {
+                let mut body = vec![1u8, 0, 0, 0]; // iloc v1
+                body.push(0x44); // offset_size=4, length_size=4
+                body.push(0x00); // base_offset_size=0, index_size=0
+                body.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+                for (id, construction, data_ref, extents) in entries {
+                    body.extend_from_slice(&id.to_be_bytes());
+                    body.extend_from_slice(&construction.to_be_bytes());
+                    body.extend_from_slice(&data_ref.to_be_bytes());
+                    body.extend_from_slice(&(extents.len() as u16).to_be_bytes());
+                    for (offset, length) in *extents {
+                        let offset = if *offset == u32::MAX {
+                            mdat_at
+                        } else {
+                            *offset
+                        };
+                        body.extend_from_slice(&offset.to_be_bytes());
+                        body.extend_from_slice(&length.to_be_bytes());
+                    }
+                }
+                meta.extend_from_slice(&bx(b"iloc", &body));
+            }
+            if let Some(iref) = iref {
+                meta.extend_from_slice(iref);
+            }
+            meta.extend_from_slice(extra);
+            meta.extend_from_slice(&e_iprp(props, ipma));
+            let mut out = bx(b"ftyp", b"heic\0\0\0\0heicmif1");
+            let mut meta_payload = vec![0u8, 0, 0, 0];
+            meta_payload.extend_from_slice(&meta);
+            out.extend_from_slice(&bx(b"meta", &meta_payload));
+            out
+        };
+        let mdat_at = (make(0).len() + 8) as u32; // mdat header
+        let mut out = make(mdat_at);
+        out.extend_from_slice(&bx(b"mdat", mdat));
+        out
+    }
+
+    #[test]
+    fn proof225_heif_primary_item_exact() {
+        // 1 coded master, 2 coded second image, 3 Exif,
+        // 4 mime. The valid cover: pitm names item 1, its
+        // ispe is associated to it, and iloc locates its
+        // payload in mdat.
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+            (4, b"mime", 1),
+        ];
+        let props = ispe(640, 480);
+        let ipma1 = e_ipma(0, 0, &[(1, &[(true, 1)])]);
+        let iloc1: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let build = |pitm: Option<&[u8]>,
+                     iref: Option<&[u8]>,
+                     ipma: &[u8],
+                     iloc: Option<&[(u16, u16, u16, &[(u32, u32)])]>| {
+            p_heic(&items, pitm, iref, &[], &props, ipma, iloc, b"hevc-data")
+        };
+        let pitm1 = p_pitm(0, 0, 1);
+        assert!(
+            cover_from(
+                "image/heic",
+                &build(Some(&pitm1), None, &ipma1, Some(iloc1))
+            )
+            .is_some(),
+            "valid pitm v0"
+        );
+        // pitm version 1 carries a u32 item_ID.
+        let pitm1_v1 = p_pitm(1, 0, 1);
+        assert!(
+            cover_from(
+                "image/heic",
+                &build(Some(&pitm1_v1), None, &ipma1, Some(iloc1))
+            )
+            .is_some(),
+            "valid pitm v1"
+        );
+        // No ipma at all: the unassociated ispe is the
+        // geometry, as in the minimal covers of earlier
+        // proofs. No pitm either is likewise still accepted
+        // (those minimal covers carry none); a pitm that is
+        // present, however, must be exact — see below.
+        assert!(
+            cover_from("image/heic", &build(Some(&pitm1), None, &[], Some(iloc1))).is_some(),
+            "pitm without ipma"
+        );
+        assert!(
+            cover_from("image/heic", &build(None, None, &ipma1, Some(iloc1))).is_some(),
+            "no pitm (earlier minimal covers)"
+        );
+        // A hidden non-primary item (grid tiles and metadata
+        // are hidden in real files) is fine.
+        let hidden_tile = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 1),
+            (3, b"Exif", 1),
+            (4, b"mime", 1),
+        ];
+        assert!(
+            cover_from(
+                "image/heic",
+                &p_heic(
+                    &hidden_tile,
+                    Some(&pitm1),
+                    None,
+                    &[],
+                    &props,
+                    &ipma1,
+                    Some(iloc1),
+                    b"hevc-data",
+                )
+            )
+            .is_some(),
+            "hidden non-primary item"
+        );
+        // Primary item is a derived grid (the canonical
+        // HEIC shape) or an identity derivation over a
+        // coded item: both displayable primaries. The iden
+        // item itself carries no payload extent.
+        let grid_items = [
+            (1u16, b"grid" as &[u8; 4], 0u8),
+            (2, b"hvc1", 1),
+            (3, b"hvc1", 1),
+        ];
+        let grid_payload = grid_payload(1, 1, 2, 1024, 512);
+        let grid_iref = e_iref(0, &[(b"dimg", 1, &[2, 3])]);
+        let grid_iloc: &[(u16, u16, u16, &[(u32, u32)])] =
+            &[(1, 0, 0, &[(u32::MAX, grid_payload.len() as u32)])];
+        assert!(
+            cover_from(
+                "image/heic",
+                &p_heic(
+                    &grid_items,
+                    Some(&pitm1),
+                    Some(&grid_iref),
+                    &[],
+                    &ispe(512, 512),
+                    &[],
+                    Some(grid_iloc),
+                    &grid_payload,
+                )
+            )
+            .is_some(),
+            "grid primary item"
+        );
+        let iden_items = [(1u16, b"hvc1" as &[u8; 4], 0u8), (2, b"iden", 0)];
+        let iden_iref = e_iref(0, &[(b"dimg", 2, &[1])]);
+        let pitm2 = p_pitm(0, 0, 2);
+        assert!(
+            cover_from(
+                "image/heic",
+                &p_heic(
+                    &iden_items,
+                    Some(&pitm2),
+                    Some(&iden_iref),
+                    &[],
+                    &props,
+                    &[],
+                    Some(iloc1),
+                    b"hevc-data",
+                )
+            )
+            .is_some(),
+            "iden primary item with no own extent"
+        );
+        // Malformed or ambiguous pitm: duplicate (agreeing
+        // or not), bad version, reserved flags, truncated
+        // or trailing item_ID, empty box.
+        let mut dup_same = pitm1.clone();
+        dup_same.extend_from_slice(&pitm1);
+        let mut dup_conflict = pitm1.clone();
+        dup_conflict.extend_from_slice(&pitm2);
+        let mut trailing = pitm1.clone();
+        let n = trailing.len();
+        trailing[3] += 1;
+        trailing.push(0);
+        assert_eq!(trailing.len(), n + 1);
+        for bad_pitm in [
+            dup_same,
+            dup_conflict,
+            p_pitm(2, 0, 1),
+            p_pitm(0, 1, 1),
+            bx(b"pitm", &[0, 0, 0, 0, 0]),    // v0, one ID byte
+            bx(b"pitm", &[1, 0, 0, 0, 0, 1]), // v1, two ID bytes
+            bx(b"pitm", &[]),
+            bx(b"pitm", &[0, 0, 0, 0]), // no item_ID at all
+            trailing,
+        ] {
+            assert!(
+                cover_from(
+                    "image/heic",
+                    &build(Some(&bad_pitm), None, &ipma1, Some(iloc1))
+                )
+                .is_none(),
+                "bad pitm {bad_pitm:?}"
+            );
+        }
+        // pitm naming an item iinf never declares (or item
+        // 0), and pitm with no iinf to declare anything.
+        for bad_id in [0u32, 99] {
+            let bad = p_pitm(0, 0, bad_id);
+            assert!(
+                cover_from("image/heic", &build(Some(&bad), None, &ipma1, Some(iloc1))).is_none(),
+                "pitm undeclared item {bad_id}"
+            );
+        }
+        assert!(
+            cover_from(
+                "image/heic",
+                &p_heic(
+                    &[],
+                    Some(&pitm1),
+                    None,
+                    &[],
+                    &props,
+                    &[],
+                    Some(iloc1),
+                    b"hevc-data",
+                )
+            )
+            .is_none(),
+            "pitm without iinf"
+        );
+        // The primary item is what a decoder displays: not
+        // a metadata item, not an auxiliary or thumbnail
+        // image (each naming item 1 as its master), and not
+        // a hidden item. The ispe is associated to the
+        // named item too, so only the role refuses it.
+        let ipma_both = e_ipma(0, 0, &[(1, &[(true, 1)]), (2, &[(true, 1)])]);
+        let iloc2: &[(u16, u16, u16, &[(u32, u32)])] = &[(2, 0, 0, &[(u32::MAX, 9)])];
+        for (iref, pitm, iloc, ipma, label) in [
+            (None, p_pitm(0, 0, 3), iloc1, &ipma1, "Exif primary"),
+            (None, p_pitm(0, 0, 4), iloc1, &ipma1, "mime primary"),
+            (
+                Some(e_iref(0, &[(b"auxl", 2, &[1])])),
+                pitm2.clone(),
+                iloc2,
+                &ipma_both,
+                "auxiliary primary",
+            ),
+            (
+                Some(e_iref(0, &[(b"thmb", 2, &[1])])),
+                pitm2.clone(),
+                iloc2,
+                &ipma_both,
+                "thumbnail primary",
+            ),
+        ] {
+            assert!(
+                cover_from(
+                    "image/heic",
+                    &build(Some(&pitm), iref.as_deref(), ipma, Some(iloc))
+                )
+                .is_none(),
+                "{label}"
+            );
+        }
+        let hidden_primary = [
+            (1u16, b"hvc1" as &[u8; 4], 1u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+            (4, b"mime", 1),
+        ];
+        assert!(
+            cover_from(
+                "image/heic",
+                &p_heic(
+                    &hidden_primary,
+                    Some(&pitm1),
+                    None,
+                    &[],
+                    &props,
+                    &ipma1,
+                    Some(iloc1),
+                    b"hevc-data",
+                )
+            )
+            .is_none(),
+            "hidden primary item"
+        );
+        // A coded primary item with no located payload: no
+        // iloc box, an iloc naming only another item, an
+        // entry with no extents, extents totalling zero
+        // bytes, an extent past EOF or at offset 0 (the
+        // ftyp), an external data reference, item-offset
+        // construction, or idat construction with no idat.
+        let iloc_only2: &[(u16, u16, u16, &[(u32, u32)])] = &[(2, 0, 0, &[(u32::MAX, 9)])];
+        for (iloc, label) in [
+            (None, "no iloc"),
+            (Some(iloc_only2), "iloc only for other item"),
+            (
+                Some(&[(1u16, 0u16, 0u16, &[][..])][..]),
+                "primary extent_count 0",
+            ),
+            (
+                Some(&[(1u16, 0u16, 0u16, &[(u32::MAX, 0)][..])][..]),
+                "primary zero-length extent",
+            ),
+            (
+                Some(&[(1u16, 0u16, 0u16, &[(99999, 9)][..])][..]),
+                "primary extent past EOF",
+            ),
+            (
+                Some(&[(1u16, 0u16, 0u16, &[(u32::MAX, 9999)][..])][..]),
+                "primary extent overruns EOF",
+            ),
+            (
+                Some(&[(1u16, 0u16, 0u16, &[(0, 9)][..])][..]),
+                "primary extent at offset 0",
+            ),
+            (
+                Some(&[(1u16, 0u16, 1u16, &[(u32::MAX, 9)][..])][..]),
+                "primary external data reference",
+            ),
+            (
+                Some(&[(1u16, 2u16, 0u16, &[(0, 9)][..])][..]),
+                "primary item-offset construction",
+            ),
+            (
+                Some(&[(1u16, 1u16, 0u16, &[(0, 4)][..])][..]),
+                "primary idat construction, no idat",
+            ),
+        ] {
+            assert!(
+                cover_from("image/heic", &build(Some(&pitm1), None, &ipma1, iloc)).is_none(),
+                "{label}"
+            );
+        }
+        // ipma present but the only ispe is associated to
+        // item 2: the primary item's canvas is unverifiable,
+        // and the reported geometry would be item 2's.
+        let ipma2 = e_ipma(0, 0, &[(2, &[(true, 1)])]);
+        assert!(
+            cover_from(
+                "image/heic",
+                &build(Some(&pitm1), None, &ipma2, Some(iloc1))
+            )
+            .is_none(),
+            "primary without associated ispe"
+        );
+    }
+
+    #[test]
+    fn proof225_heif_iloc_items_declared_and_bounded() {
+        // Adjacent completeness: an iloc entry is a claim
+        // about an item's payload wherever it sits, not
+        // only for derived/primary items. 1 coded master,
+        // 2 coded, 3 Exif, 4 identity-derived.
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+            (4, b"iden", 0),
+        ];
+        let props = ispe(640, 480);
+        let iref = e_iref(0, &[(b"dimg", 4, &[1]), (b"cdsc", 3, &[1])]);
+        let build = |extra: &[u8], iloc: Option<&[(u16, u16, u16, &[(u32, u32)])]>| {
+            p_heic(
+                &items,
+                None,
+                Some(&iref),
+                extra,
+                &props,
+                &[],
+                iloc,
+                b"hevc-data",
+            )
+        };
+        // Valid: coded and Exif extents in mdat, and an
+        // iden entry with no extents (a derivation with no
+        // payload of its own).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[
+            (1, 0, 0, &[(u32::MAX, 9)]),
+            (3, 0, 0, &[(u32::MAX, 4)]),
+            (4, 0, 0, &[]),
+        ];
+        assert!(
+            cover_from("image/heic", &build(&[], Some(ok))).is_some(),
+            "valid iloc table"
+        );
+        // idat construction inside a present idat passes.
+        let idat = bx(b"idat", b"exif");
+        let ok_idat: &[(u16, u16, u16, &[(u32, u32)])] =
+            &[(1, 0, 0, &[(u32::MAX, 9)]), (3, 1, 0, &[(0, 4)])];
+        assert!(
+            cover_from("image/heic", &build(&idat, Some(ok_idat))).is_some(),
+            "iloc idat extent inside idat"
+        );
+        for (extra, iloc, label) in [
+            (
+                &[][..],
+                &[(99u16, 0u16, 0u16, &[(u32::MAX, 9)][..])][..],
+                "iloc for undeclared item",
+            ),
+            (
+                &[][..],
+                &[(2u16, 0u16, 0u16, &[(99999, 9)][..])][..],
+                "non-primary extent past EOF",
+            ),
+            (
+                &[][..],
+                &[(2u16, 0u16, 0u16, &[(u32::MAX, 9999)][..])][..],
+                "non-primary extent overruns EOF",
+            ),
+            (
+                &[][..],
+                &[(2u16, 0u16, 0u16, &[(0, 9)][..])][..],
+                "non-primary extent at offset 0",
+            ),
+            (
+                &[][..],
+                &[(2u16, 0u16, 1u16, &[(u32::MAX, 9)][..])][..],
+                "non-primary external data reference",
+            ),
+            (
+                &[][..],
+                &[(2u16, 2u16, 0u16, &[(0, 9)][..])][..],
+                "non-primary item-offset construction",
+            ),
+            (
+                &[][..],
+                &[(2u16, 3u16, 0u16, &[(0, 9)][..])][..],
+                "reserved construction method",
+            ),
+            (
+                &[][..],
+                &[(3u16, 1u16, 0u16, &[(0, 4)][..])][..],
+                "idat construction, no idat",
+            ),
+            (
+                &idat[..],
+                &[(3u16, 1u16, 0u16, &[(0, 9)][..])][..],
+                "idat extent overruns idat",
+            ),
+            (
+                &[][..],
+                &[(2u16, 0u16, 0u16, &[][..])][..],
+                "coded item extent_count 0",
+            ),
+            (
+                &[][..],
+                &[(3u16, 0u16, 0u16, &[][..])][..],
+                "Exif item extent_count 0",
+            ),
+        ] {
+            assert!(
+                cover_from("image/heic", &build(extra, Some(iloc))).is_none(),
+                "{label}"
+            );
+        }
+        // iloc with no iinf: no entry's item is declared,
+        // like ipma/iref without iinf.
+        let iloc1: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        assert!(
+            cover_from(
+                "image/heic",
+                &p_heic(&[], None, None, &[], &props, &[], Some(iloc1), b"hevc-data")
+            )
+            .is_none(),
+            "iloc without iinf"
+        );
+        // Reserved infe flag bits (only bit 0, hidden, is
+        // defined) fail closed wherever they sit.
+        for flags in [2u8, 0x80] {
+            let bad_items = [
+                (1u16, b"hvc1" as &[u8; 4], 0u8),
+                (2, b"hvc1", flags),
+                (3, b"Exif", 1),
+                (4, b"iden", 0),
+            ];
+            assert!(
+                cover_from(
+                    "image/heic",
+                    &p_heic(
+                        &bad_items,
+                        None,
+                        Some(&iref),
+                        &[],
+                        &props,
+                        &[],
+                        Some(ok),
+                        b"hevc-data",
+                    )
+                )
+                .is_none(),
+                "reserved infe flags {flags:#x}"
+            );
+        }
     }
 }
