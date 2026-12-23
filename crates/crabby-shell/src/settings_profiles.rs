@@ -31,7 +31,12 @@ pub const MAX_DISPLAY_SETS: usize = 32;
 
 fn clean_name(name: &str) -> Option<String> {
     let name = name.trim();
-    let ok = (1..=48).contains(&name.chars().count()) && !name.chars().any(|c| c.is_control());
+    // Bidi/zero-width format chars are name-spoofing kit, not
+    // profile-name text (proof21).
+    let ok = (1..=48).contains(&name.chars().count())
+        && !name
+            .chars()
+            .any(|c| c.is_control() || settings_bundle::is_bidi_or_zero_width(c));
     ok.then(|| name.to_string())
 }
 
@@ -250,7 +255,12 @@ impl ProfileStore {
         for (key, value) in snapshot {
             match validate_entry(key, value) {
                 Ok(()) => {
-                    if values.len() < MAX_KEYS_PER_PROFILE {
+                    // Canonical-key first wins (proof21): a
+                    // whitespace-aliased duplicate must not
+                    // overwrite the value already captured.
+                    if values.contains_key(key.trim()) {
+                        refused.push(format!("duplicate profile key {} ignored", key.trim()));
+                    } else if values.len() < MAX_KEYS_PER_PROFILE {
                         values.insert(key.trim().to_string(), value.clone());
                     } else {
                         refused.push(format!("{key} (profile key limit)"));
@@ -417,7 +427,9 @@ impl ProfileStore {
             }
             // First wins: an appended duplicate line must
             // not flip a value the file already stated.
-            let (key, value) = (unesc(k), unesc(v));
+            // Canonicalise the key first (proof21): capture
+            // trims keys, so a padded spelling is the same key.
+            let (key, value) = (unesc(k).trim().to_string(), unesc(v));
             if values.contains_key(&key) {
                 duplicate_refusals.push(format!("duplicate profile key {key} ignored"));
             } else {
@@ -665,10 +677,21 @@ impl DisplayRecallStore {
         if fingerprint.is_empty() {
             return Err("no monitors to remember".into());
         }
+        // One override per monitor, first wins (proof21):
+        // contradictory duplicates (incl. padded-id aliases)
+        // must not both reach apply/serialize.
+        let mut seen_monitors: Vec<String> = Vec::new();
         let overrides: Vec<MonitorOverride> = overrides
             .into_iter()
             .filter_map(|o| o.validated())
             .filter(|o| fingerprint.contains(&o.monitor_id))
+            .filter(|o| {
+                let first = !seen_monitors.contains(&o.monitor_id);
+                if first {
+                    seen_monitors.push(o.monitor_id.clone());
+                }
+                first
+            })
             .collect();
         // At most one primary; first marked wins.
         let mut seen_primary = false;
@@ -1082,5 +1105,68 @@ mod proof16_tests {
             "comma id split into two monitors"
         );
         assert_eq!(back.sets()[0].overrides.len(), 1, "override dropped");
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_import_padded_duplicate_key_cannot_flip_value() {
+        let mut store = ProfileStore::new();
+        let text = "# Crabby Settings profile v1\nname\tWork\n personalization.theme \tdark\npersonalization.theme\tlight\n";
+        store.import_profile(text, 1).unwrap();
+        assert_eq!(
+            store
+                .get("work")
+                .unwrap()
+                .values
+                .get("personalization.theme")
+                .map(String::as_str),
+            Some("dark"),
+            "whitespace-aliased duplicate flipped the imported value"
+        );
+    }
+    #[test]
+    fn proof21_display_recall_duplicate_monitor_override_first_wins() {
+        let mut store = DisplayRecallStore::new();
+        store
+            .remember(
+                &["DP-1"],
+                None,
+                vec![
+                    MonitorOverride {
+                        monitor_id: "DP-1".into(),
+                        scale_pct: Some(100),
+                        brightness_pct: None,
+                        night_light: None,
+                        primary: true,
+                    },
+                    MonitorOverride {
+                        monitor_id: " DP-1 ".into(),
+                        scale_pct: Some(200),
+                        brightness_pct: None,
+                        night_light: None,
+                        primary: true,
+                    },
+                ],
+            )
+            .unwrap();
+        let recall = store.resolve(&["DP-1"]).unwrap();
+        assert_eq!(
+            recall.overrides.len(),
+            1,
+            "contradictory duplicate overrides kept: {:?}",
+            recall.overrides
+        );
+        assert_eq!(recall.overrides[0].scale_pct, Some(100));
+    }
+    #[test]
+    fn proof21_profile_name_bidi_spoof_refused() {
+        let mut store = ProfileStore::new();
+        assert!(store
+            .capture("Work\u{202e}evil", &BTreeMap::new(), 1)
+            .is_err());
+        assert!(store.is_empty());
     }
 }

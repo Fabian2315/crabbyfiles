@@ -496,9 +496,20 @@ pub fn diagnose(
             "Selected user index is out of range".into(),
         ));
     }
-    let mut seen: Vec<&str> = Vec::new();
-    for user in controller.users.iter().take(MAX_TREE_USERS) {
-        if seen.contains(&user.id.as_str()) {
+    // Duplicate/label checks scan the whole list (proof21,
+    // mirroring login proof19): stopping at the tree cap
+    // diagnosed a duplicate/hostile label past it as clean.
+    // HashSet keeps it linear; the tree builder stays capped.
+    if controller.users.len() > MAX_TREE_USERS {
+        out.push(diag(
+            DiagnosticSeverity::Warning,
+            "too-many-users",
+            "Account list exceeds the lock-screen tree cap".into(),
+        ));
+    }
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for user in controller.users.iter() {
+        if !seen.insert(user.id.as_str()) {
             out.push(diag(
                 DiagnosticSeverity::Warning,
                 "duplicate-user-id",
@@ -506,12 +517,10 @@ pub fn diagnose(
             ));
             break;
         }
-        seen.push(&user.id);
     }
     if controller
         .users
         .iter()
-        .take(MAX_TREE_USERS)
         .any(|u| !is_clean_label(&u.display_name, MAX_LABEL_CHARS))
     {
         out.push(diag(
@@ -895,5 +904,38 @@ mod proof20_tests {
     fn proof20_braille_blank_not_clean_label() {
         assert_eq!(sanitize_display_text("a\u{2800}b", 80), "ab");
         assert!(!is_clean_label("a\u{2800}b", 80));
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    use crate::model::{CredentialKind, UserAccount};
+    #[test]
+    fn proof21_diagnose_duplicate_user_past_tree_cap_flagged() {
+        let mut users: Vec<UserAccount> = (0..600)
+            .map(|i| UserAccount::new(format!("u{i}"), format!("User {i}"), "", false))
+            .collect();
+        users[599].id = users[0].id.clone();
+        let c = LockController::new(users, CredentialKind::Pin);
+        let diags = diagnose(
+            &c,
+            None,
+            &BatteryStatus::new(82, BatteryState::Discharging, Some(215)),
+            &NetworkStatus {
+                kind: NetworkKind::Offline,
+                ssid: None,
+                signal_bars: 0,
+                vpn_active: false,
+            },
+            &AutoLockPolicy::default(),
+            1_000,
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "duplicate-user-id" || d.code == "too-many-users"),
+            "duplicate past the 512 cap diagnosed healthy: {diags:?}"
+        );
     }
 }

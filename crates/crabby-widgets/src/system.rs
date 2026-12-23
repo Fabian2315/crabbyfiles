@@ -75,7 +75,9 @@ fn canonical_decimal(v: &str) -> Option<f64> {
 /// Parse the aggregate `cpu` line (not `cpu0`, `cpu1`, ...).
 pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
     let mut found: Option<CpuTimes> = None;
-    for line in stat.lines() {
+    // Bounded scan like the sibling parsers (proof21): a junk
+    // prefix must not make this walk an unbounded string.
+    for line in stat.lines().take(65_536) {
         let mut parts = line.split_whitespace();
         if parts.next() != Some("cpu") {
             continue;
@@ -258,7 +260,10 @@ pub fn parse_uptime(text: &str) -> Option<f64> {
     let v: f64 = canonical_decimal(parts[0])?;
     if let Some(idle) = parts.get(1) {
         let idle: f64 = canonical_decimal(idle)?;
-        if !idle.is_finite() || idle < 0.0 {
+        // Idle is bounded by uptime x cpu cap (proof21): it
+        // can exceed uptime on multicore, but not by centuries
+        // over a 100-second uptime.
+        if !idle.is_finite() || idle < 0.0 || idle > v * 1024.0 + 1.0 {
             return None;
         }
     }
@@ -864,5 +869,24 @@ mod proof19_tests {
             "control name kept: {ifaces:?}"
         );
         assert!(ifaces.iter().any(|i| i.name == "wlan0"), "{ifaces:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_cpu_times_junk_prefix_bounded() {
+        let mut text = "junk line\n".repeat(100_000);
+        text.push_str("cpu 1 2 3 4 5 6 7 8\n");
+        assert_eq!(
+            parse_cpu_times(&text),
+            None,
+            "unbounded junk prefix scanned to find cpu line"
+        );
+    }
+    #[test]
+    fn proof21_uptime_idle_absurd_refused() {
+        assert_eq!(parse_uptime("100.00 9999999999.00\n"), None);
     }
 }

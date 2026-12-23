@@ -244,6 +244,14 @@ impl ShortcutRegistry {
     /// existing binding is named in the error).
     pub fn register(&mut self, chord: Chord, action: WmAction) -> Result<(), String> {
         let chord = chord.canonical();
+        // A workspace index at/past the model cap can never
+        // exist; installing it reports a live binding that can
+        // never fire (proof21).
+        if let WmAction::SwitchWorkspace(i) | WmAction::MoveWindowToWorkspace(i) = action {
+            if i >= crate::model::MAX_WORKSPACES {
+                return Err(format!("workspace index {i} is uncreatable"));
+            }
+        }
         if !chord.is_valid() {
             return Err(format!("invalid chord {:?}", chord.format()));
         }
@@ -264,6 +272,11 @@ impl ShortcutRegistry {
     /// back door that installs un-fireable bindings.
     pub fn rebind(&mut self, chord: Chord, action: WmAction) {
         let chord = chord.canonical();
+        if let WmAction::SwitchWorkspace(i) | WmAction::MoveWindowToWorkspace(i) = action {
+            if i >= crate::model::MAX_WORKSPACES {
+                return;
+            }
+        }
         if !chord.is_valid() {
             return;
         }
@@ -508,5 +521,29 @@ mod proof20_tests {
         assert!(r.register(Chord::new("+"), WmAction::Minimize).is_err());
         r.rebind(Chord::new("F99"), WmAction::Minimize);
         assert!(r.entries().is_empty(), "invalid chords installed");
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_registry_refuses_uncreatable_workspace_actions() {
+        let mut r = ShortcutRegistry::new();
+        assert!(r
+            .register(Chord::sup("0"), WmAction::SwitchWorkspace(12))
+            .is_err());
+        assert!(r
+            .register(Chord::sup("9"), WmAction::MoveWindowToWorkspace(usize::MAX))
+            .is_err());
+        r.rebind(Chord::sup("8"), WmAction::SwitchWorkspace(usize::MAX));
+        assert!(
+            r.entries().is_empty(),
+            "unfireable bindings installed: {:?}",
+            r.entries()
+        );
+        assert!(r
+            .register(Chord::sup("1"), WmAction::SwitchWorkspace(11))
+            .is_ok());
     }
 }

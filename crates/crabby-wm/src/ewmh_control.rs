@@ -283,6 +283,13 @@ pub fn plan(
         if window == 0 {
             return Err("window id 0 is not a window".into());
         }
+        // Xids are u32: a wider id truncates onto a different
+        // window on the wire (proof21, mirroring parse_window_id).
+        if window > u64::from(u32::MAX) {
+            return Err(format!(
+                "window 0x{window:x} exceeds the Xid range; refusing"
+            ));
+        }
     }
     // Desktop bound holds even without a snapshot: an
     // extreme index overflowed `d + 1` in descriptions and
@@ -1019,5 +1026,21 @@ mod proof13_tests {
                 "{bad:?} granted a capability"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_plan_refuses_window_id_that_truncates_on_wire() {
+        let gate = ControlGate::parse("focus").unwrap();
+        let req = ControlRequest::Activate {
+            window: 0x1_0000_0001,
+        };
+        assert!(
+            plan(&req, &gate, false, None).is_err(),
+            "wide window id planned; wire cast truncates to 0x1"
+        );
     }
 }

@@ -871,6 +871,24 @@ impl Wm {
             }
         }
         self.retile_all();
+        // Focus must not strand on a window the migration just
+        // hid (its workspace is not shown on the target monitor):
+        // repair to the most-recent visible MRU window or none,
+        // like move_window_to_workspace (proof21).
+        if self
+            .focused
+            .is_some_and(|f| !self.window(f).is_some_and(|w| self.is_visible(w)))
+        {
+            self.focused = None;
+            if let Some(next) = self
+                .mru
+                .iter()
+                .copied()
+                .find(|x| self.window(*x).is_some_and(|w| self.is_visible(w)))
+            {
+                self.focus(next);
+            }
+        }
         Ok(())
     }
 
@@ -2324,5 +2342,27 @@ mod proof20_tests {
                 assert!(inside(r), "{kind:?} tile {r:?} escaped");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_remove_monitor_repairs_hidden_focus() {
+        let mut wm = demo_wm();
+        let browser = wm
+            .windows
+            .iter()
+            .find(|w| w.app == "Crabby Browser")
+            .unwrap()
+            .id;
+        let second = wm.window(browser).unwrap().monitor;
+        assert!(wm.focus(browser));
+        wm.remove_monitor(second).unwrap();
+        assert_ne!(wm.focused, Some(browser), "focus stranded on hidden window");
+        assert!(wm
+            .focused
+            .is_none_or(|f| wm.window(f).is_some_and(|w| wm.is_visible(w))));
     }
 }

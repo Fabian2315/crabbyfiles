@@ -403,7 +403,13 @@ impl SettingsJournal {
     pub fn from_text(text: &str) -> SettingsJournal {
         let mut j = SettingsJournal::new();
         let mut cursor = None;
-        for line in text.lines().take(MAX_JOURNAL + 64) {
+        // Header is mandatory (proof21): a foreign/headerless
+        // file is not our journal, however entry-shaped.
+        let mut lines = text.lines();
+        if lines.next() != Some("crabby-settings-journal\t1") {
+            return j;
+        }
+        for line in lines.take(MAX_JOURNAL + 64) {
             // The cursor line is written last; anything after
             // it is appended forgery. A second cursor must not
             // flip applied/undone state, and an entry after
@@ -768,7 +774,7 @@ mod tests {
         assert!(back.can_redo());
         // Corrupt lines skipped; a sensitive key smuggled with a
         // value in the file is re-redacted on load.
-        let corrupt = "entry\t1\t5\taccount.pin\t1234\t5678\tuser\t0\ngarbage\ncursor\t99\n";
+        let corrupt = "crabby-settings-journal\t1\nentry\t1\t5\taccount.pin\t1234\t5678\tuser\t0\ngarbage\ncursor\t99\n";
         let loaded = SettingsJournal::from_text(corrupt);
         assert_eq!(loaded.len(), 1);
         assert!(loaded.entries()[0].redacted);
@@ -900,7 +906,7 @@ cursor\t2\n";
     #[test]
     fn proof4_seq_exhaustion_never_panics_or_duplicates() {
         let text = format!(
-            "entry\t{}\t5\ttheme\tlight\tdark\tuser\t0\ncursor\t1\n",
+            "crabby-settings-journal\t1\nentry\t{}\t5\ttheme\tlight\tdark\tuser\t0\ncursor\t1\n",
             u64::MAX - 1
         );
         let mut j = SettingsJournal::from_text(&text);
@@ -976,7 +982,7 @@ cursor\t2\n";
         // A planted journal line carrying credentials is
         // re-redacted on load.
         let planted =
-            "entry\t1\t5\tnetwork.proxy\thttp://user:pass@host\tdirect\tuser\t0\ncursor\t1\n";
+            "crabby-settings-journal\t1\nentry\t1\t5\tnetwork.proxy\thttp://user:pass@host\tdirect\tuser\t0\ncursor\t1\n";
         let loaded = SettingsJournal::from_text(planted);
         assert!(loaded.entries()[0].redacted);
         assert_eq!(loaded.entries()[0].old_value, None);
@@ -988,5 +994,22 @@ cursor\t2\n";
         assert!(!export_redacted(&snap).contains("pass@host"));
         let diff = diff_snapshots(&BTreeMap::new(), &snap);
         assert_eq!(diff[0].current.as_deref(), Some(REDACTED));
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_journal_without_header_is_not_a_journal() {
+        let j = SettingsJournal::from_text("entry\t1\t100\ta.b\told\tnew\tuser\t0\ncursor\t1\n");
+        assert!(
+            j.is_empty() && !j.can_undo(),
+            "headerless text loaded as journal"
+        );
+        let j2 = SettingsJournal::from_text(
+            "foreign\t9\nentry\t1\t100\ta.b\told\tnew\tuser\t0\ncursor\t1\n",
+        );
+        assert!(j2.is_empty(), "foreign-header text loaded as journal");
     }
 }

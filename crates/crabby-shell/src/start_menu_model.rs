@@ -412,12 +412,18 @@ impl StartPins {
     pub fn from_text(text: &str) -> StartPins {
         let mut s = StartPins::new();
         let mut order: Vec<String> = Vec::new();
+        // Singleton lines first-win (proof21): appended
+        // layout/order duplicates must not flip the store.
+        let (mut seen_layout, mut seen_order) = (false, false);
         for line in text.lines().take(4096) {
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.as_slice() {
                 ["layout", v] => {
-                    if let Some(l) = StartLayout::parse(v) {
-                        s.layout = l;
+                    if !seen_layout {
+                        seen_layout = true;
+                        if let Some(l) = StartLayout::parse(v) {
+                            s.layout = l;
+                        }
                     }
                 }
                 ["pin", id, label] => {
@@ -428,10 +434,21 @@ impl StartPins {
                         if let (Some(id), Some(name)) =
                             (clean_id(&unesc(id)), clean_label(&unesc(name), 48))
                         {
+                            // Dedup within the folder line too
+                            // (proof21): "a,a,b" kept a twice and
+                            // ungroup duplicated its grid cell.
+                            let mut seen_apps: Vec<String> = Vec::new();
                             let app_ids: Vec<String> = apps
                                 .split(',')
                                 .filter_map(|a| clean_id(&unesc(a)))
                                 .filter(|a| s.is_pinned(a) && s.folder_of(a).is_none())
+                                .filter(|a| {
+                                    let first = !seen_apps.contains(a);
+                                    if first {
+                                        seen_apps.push(a.clone());
+                                    }
+                                    first
+                                })
                                 .take(MAX_FOLDER_APPS)
                                 .collect();
                             if app_ids.len() >= 2 && !s.folders.iter().any(|f| f.id == id) {
@@ -446,7 +463,10 @@ impl StartPins {
                     }
                 }
                 ["order", v] if !v.is_empty() => {
-                    order = v.split(',').map(unesc).collect();
+                    if !seen_order {
+                        seen_order = true;
+                        order = v.split(',').map(unesc).collect();
+                    }
                 }
                 _ => {}
             }
@@ -718,12 +738,18 @@ impl Recommended {
     }
     pub fn from_text(text: &str) -> Recommended {
         let mut r = Recommended::new();
+        let mut seen_show = false;
         for line in text.lines().take(8192) {
             let p: Vec<&str> = line.split('\t').collect();
             match p.as_slice() {
                 ["show", a, d] => {
-                    r.show_recent_apps = *a == "1";
-                    r.show_recent_documents = *d == "1";
+                    // First wins (proof21): an appended show
+                    // line must not re-enable recents.
+                    if !seen_show {
+                        seen_show = true;
+                        r.show_recent_apps = *a == "1";
+                        r.show_recent_documents = *d == "1";
+                    }
                 }
                 ["item", id, label, kind, last, opens] => {
                     if let (Some(id), Some(label), Some(kind), Ok(last), Ok(opens)) = (
@@ -1152,5 +1178,45 @@ mod proof16_tests {
             }
             other => panic!("expected folder cell, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_folder_duplicate_app_ids_do_not_duplicate_grid() {
+        let text = "crabby-start-pins\t1\nlayout\tbalanced\npin\ta\tA\npin\tb\tB\nfolder\tf1\tF\ta,a,b\norder\tfolder:f1\n";
+        let mut s = StartPins::from_text(text);
+        assert_eq!(s.folders().len(), 1);
+        assert_eq!(
+            s.folders()[0].app_ids,
+            vec!["a".to_string(), "b".to_string()],
+            "duplicate folder member kept"
+        );
+        s.ungroup("f1").unwrap();
+        let grid = s.grid();
+        assert_eq!(grid.len(), 2, "ungroup duplicated a grid cell: {grid:?}");
+    }
+    #[test]
+    fn proof21_duplicate_singleton_lines_first_wins() {
+        let pins = StartPins::from_text(
+            "crabby-start-pins\t1\nlayout\tmore-pins\npin\ta\tA\npin\tb\tB\norder\tb,a\nlayout\tmore-recommendations\norder\ta,b\n",
+        );
+        assert_eq!(
+            pins.layout,
+            StartLayout::MorePins,
+            "appended layout flipped the store"
+        );
+        let grid = pins.grid();
+        assert!(
+            matches!(&grid[0], GridCell::App(p) if p.app_id == "b"),
+            "appended order flipped the grid: {grid:?}"
+        );
+        let rec = Recommended::from_text("crabby-start-recommended\t1\nshow\t0\t0\nshow\t1\t1\n");
+        assert!(
+            !rec.show_recent_apps && !rec.show_recent_documents,
+            "appended show line re-enabled recents"
+        );
     }
 }

@@ -720,6 +720,11 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                 if let Some(free) = ws_ids.iter().find(|id| !shown.contains(id)) {
                     m.workspace = *free;
                     report.dropped_refs += 1;
+                } else {
+                    // No free workspace: duplicate-shown stays,
+                    // but it is damage, never a clean restore
+                    // (proof21).
+                    report.dropped_refs += 1;
                 }
             }
             shown.push(m.workspace);
@@ -779,7 +784,12 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     };
     if let Some(id) = wm.focused {
         if let Some(w) = wm.window_mut(id) {
-            w.urgent = false;
+            if w.urgent {
+                // Focused+urgent is incoherent; clearing it is a
+                // repair and must be counted (proof21).
+                w.urgent = false;
+                report.clamped_values += 1;
+            }
         }
     }
     let max_id = wm
@@ -1477,5 +1487,33 @@ mod proof19_tests {
         let crlf = text.replace('\n', "\r\n");
         let (_wm, report) = deserialize_wm(&crlf);
         assert!(!report.is_clean(), "CRLF restored clean");
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_focused_urgent_repair_is_not_clean() {
+        let text = format!(
+            "{WM_SESSION_HEADER}\npolicy\tclick\nlayout\t10\t10\t550\t1\nworkspace\t10\tCode\tGrid\nmonitor\t20\tMain\t0\t0\t1920\t1080\t0\t0\t1920\t1040\t1000\t1\t10\nwindow\t30\tTerm\txterm\t10\t20\tnormal\tnormal\tfloating\t0\t0\t800\t600\t0\t0\t800\t600\t0\t0\t0\t0\t1\nfocused\t30\nmru\t30\nz\t30\n"
+        );
+        let (wm, report) = deserialize_wm(&text);
+        assert!(
+            !report.is_clean(),
+            "silent urgent-clear reported clean: {report:?}"
+        );
+        assert!(!wm.window(30).unwrap().urgent);
+    }
+    #[test]
+    fn proof21_duplicate_shown_no_free_workspace_is_not_clean() {
+        let text = format!(
+            "{WM_SESSION_HEADER}\npolicy\tclick\nlayout\t10\t10\t550\t1\nworkspace\t10\tCode\tGrid\nmonitor\t20\tMain\t0\t0\t1920\t1080\t0\t0\t1920\t1040\t1000\t1\t10\nmonitor\t21\tSide\t1920\t0\t1920\t1080\t1920\t0\t1920\t1040\t1000\t0\t10\nmru\t\nz\t\n"
+        );
+        let (_wm, report) = deserialize_wm(&text);
+        assert!(
+            !report.is_clean(),
+            "unrepairable duplicate-shown reported clean: {report:?}"
+        );
     }
 }

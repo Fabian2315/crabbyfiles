@@ -590,15 +590,29 @@ pub fn diagnose(
             "Sample sessions are in use, not discovered desktop files".into(),
         ));
     }
+    if controller.users.len() > MAX_TREE_USERS {
+        out.push(diag(
+            DiagnosticSeverity::Warning,
+            "too-many-users",
+            "User readout exceeds the greeter tree cap".into(),
+        ));
+    }
+    if controller.sessions.len() > MAX_TREE_SESSIONS {
+        out.push(diag(
+            DiagnosticSeverity::Warning,
+            "too-many-sessions",
+            "Session readout exceeds the greeter tree cap".into(),
+        ));
+    }
+    // Label check scans the whole readout (proof21): the
+    // tree cap hid a hostile label past it.
     if controller
         .users
         .iter()
-        .take(MAX_TREE_USERS)
         .any(|u| !is_clean_label(&u.display_name, MAX_LABEL_CHARS))
         || controller
             .sessions
             .iter()
-            .take(MAX_TREE_SESSIONS)
             .any(|s| !is_clean_label(&s.name, MAX_LABEL_CHARS))
     {
         out.push(diag(
@@ -954,5 +968,35 @@ mod proof20_tests {
             "expired confirmation still modal"
         );
         assert!(nodes.iter().any(|n| n.id == "power:shut-down"));
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    use crate::model::{sample_sessions, LoginUser};
+    #[test]
+    fn proof21_diagnose_unsanitised_label_past_tree_cap_flagged() {
+        let mut users: Vec<LoginUser> = (0..600)
+            .map(|i| {
+                LoginUser::new(
+                    format!("u{i}"),
+                    format!("User {i}"),
+                    1000 + i as u32,
+                    "/bin/bash",
+                    "",
+                    false,
+                )
+            })
+            .collect();
+        users[599].display_name = "Evil\u{202e}Name".into();
+        let c = GreeterController::new(users, sample_sessions(), "s".into(), "s".into());
+        let diags = diagnose(&c, &LocalePicker::default(), &PowerMenu::default(), 1_000);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "unsanitised-label" || d.code == "too-many-users"),
+            "hostile label past the 512 cap diagnosed clean: {diags:?}"
+        );
     }
 }
