@@ -1827,7 +1827,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         }
                         && (value[4] - b'0') * 10 + (value[5] - b'0') <= 59
                 }
-                0x9102 => ty == 5 && n == 1,
+                0x9102 => ty == 5 && n == 1 && rats(value)[0].0 > 0,
                 0x9214 => {
                     // SubjectArea: location (2), circle
                     // diameter (3), or rectangle width and
@@ -1889,7 +1889,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
                 0xA001 => ty == 3 && n == 1 && matches!(short1(value), 1 | 2 | 0xFFFF),
                 0xA002 | 0xA003 => dim(ty, n, value),
-                0xA20B | 0xA20E | 0xA20F | 0xA215 | 0xA404 => ty == 5 && n == 1,
+                // FocalPlane resolutions and
+                // ExposureIndex are positive, as
+                // XResolution is; FlashEnergy and
+                // DigitalZoomRatio may state zero.
+                0xA20E | 0xA20F | 0xA215 => ty == 5 && n == 1 && rats(value)[0].0 > 0,
+                0xA20B | 0xA404 => ty == 5 && n == 1,
                 0x8828 | 0xA20C => {
                     // OECF / SpatialFrequencyResponse
                     // table: columns and rows SHORTs,
@@ -2124,12 +2129,31 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     ty == 5 && coord(value, 180)
                 }
                 0x001B | 0x001C => {
+                    // As UserComment: the payload is
+                    // stated in the prefix's code --
+                    // ASCII printable text with one
+                    // optional trailing NUL terminator,
+                    // UNICODE whole UTF-16 units;
+                    // JIS/unstated opaque.
                     ty == 7
                         && n >= 8
-                        && (matches!(
-                            &value[..8],
-                            b"ASCII\0\0\0" | b"JIS\0\0\0\0\0" | b"UNICODE\0"
-                        ) || value[..8] == [0; 8])
+                        && match &value[..8] {
+                            b"ASCII\0\0\0" => {
+                                let payload = &value[8..];
+                                let end = if payload.last() == Some(&0) {
+                                    payload.len() - 1
+                                } else {
+                                    payload.len()
+                                };
+                                payload[..end]
+                                    .iter()
+                                    .all(|b| (0x20..=0x7E).contains(b) || *b == b'\n')
+                            }
+                            b"UNICODE\0" => (value.len() - 8) % 2 == 0,
+                            b"JIS\0\0\0\0\0" => true,
+                            b"\0\0\0\0\0\0\0\0" => true,
+                            _ => false,
+                        }
                 }
                 0x001D => {
                     ty == 2
@@ -3642,7 +3666,9 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// descriptions) and `ncl2` named colours (vendor
 /// flag, prefix/suffix, 32-byte names, PCS and device
 /// coordinates for the profile's `channels`) are
-/// exact and consumed whole. `rig0` is a `sig`
+/// exact and consumed whole. `calt` is a `dtim`
+/// element stating a real calibration date/time.
+/// `rig0` is a `sig`
 /// element stating `prmg`, `vued`/`scrd` are `mluc`/
 /// `desc` descriptions, and `resp`/`devs`/`scrn`/
 /// `bfd ` state their own element types (`resp` an
@@ -3651,8 +3677,8 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// `resp` measurement signatures, are not
 /// confirmable here and stay unpinned). Tags without
 /// a fixed form here (private tags) are opaque and
-/// need only a printable element type signature; no
-/// form is claimed for them.
+/// need only a trailing-space-padded element type
+/// signature; no form is claimed for them.
 fn icc_tag_element_exact(
     sig: &[u8; 4],
     element: &[u8],
@@ -4304,8 +4330,14 @@ fn icc_tag_element_exact(
             if kind != b"pseq" || element.len() < 12 {
                 return false;
             }
+            // Manufacturer/model signatures: zero when
+            // unstated, else trailing-space padded,
+            // as in the header.
             let sig_ok = |field: &[u8]| {
-                field == [0, 0, 0, 0] || field.iter().all(|b| (0x20..=0x7E).contains(b))
+                field == [0, 0, 0, 0]
+                    || (field[0] != b' '
+                        && field.iter().all(|b| (0x20..=0x7E).contains(b))
+                        && !field.iter().skip_while(|b| **b != b' ').any(|b| *b != b' '))
             };
             // An embedded mluc description: its records
             // state where its strings end, which is where
@@ -4442,6 +4474,30 @@ fn icc_tag_element_exact(
                 _ => false,
             }
         }
+        b"calt" => {
+            // calibrationDateTimeTag: a dtim element
+            // stating a real calendar date and time of
+            // day, as the header creation date does.
+            if kind != b"dtim" || element.len() != 20 {
+                return false;
+            }
+            let field =
+                |i: usize| u16::from_be_bytes(element[8 + 2 * i..10 + 2 * i].try_into().unwrap());
+            let (year, month, day) = (field(0), field(1), field(2));
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let days = match month {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 if leap => 29,
+                2 => 28,
+                _ => 0,
+            };
+            year >= 1900
+                && (1..=days).contains(&day)
+                && field(3) < 24
+                && field(4) < 60
+                && field(5) < 60
+        }
         b"rig0" => {
             // perceptualRenderingIntentGamutTag: a sig
             // element stating prmg, the perceptual
@@ -4471,9 +4527,14 @@ fn icc_tag_element_exact(
             kind == sig
         }
         // Any other tag (private tags included) is
-        // opaque beyond a printable element type
-        // signature; no fixed form is claimed for it.
-        _ => kind.iter().all(|b| (0x20..=0x7E).contains(b)),
+        // opaque beyond a trailing-space-padded
+        // element type signature; no fixed form is
+        // claimed for it.
+        _ => {
+            kind[0] != b' '
+                && kind.iter().all(|b| (0x20..=0x7E).contains(b))
+                && !kind.iter().skip_while(|b| **b != b' ').any(|b| *b != b' ')
+        }
     }
 }
 
@@ -4639,7 +4700,11 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         let sig: [u8; 4] = profile[at..at + 4].try_into().ok()?;
         let offset = u32_at(at + 4) as usize;
         let size = u32_at(at + 8) as usize;
-        if sig.iter().any(|b| !(0x20..=0x7E).contains(b))
+        // A tag signature is text padded with
+        // trailing spaces only, as in the header.
+        if sig[0] == b' '
+            || sig.iter().any(|b| !(0x20..=0x7E).contains(b))
+            || sig.iter().skip_while(|b| **b != b' ').any(|b| *b != b' ')
             || tags.iter().any(|(s, ..)| *s == sig)
             || offset < data_start
             || offset % 4 != 0
@@ -24810,6 +24875,333 @@ mod proof223b_tests {
         assert!(
             bad.is_empty(),
             "ICC resp/rig0/known-tag cases wrong: {bad:?}"
+        );
+    }
+    #[test]
+    fn proof247_heif_icc_calt_signature_forms() {
+        // calt is a dtim element stating a real
+        // calibration date/time, not an opaque tag.
+        // Tag signatures, opaque element type
+        // signatures, and pseq manufacturer/model
+        // signatures are signatures like the header
+        // fields of proof246: zero where unstated
+        // (pseq only), else text padded with trailing
+        // spaces only.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let elem = |kind: &[u8; 4], payload: &[u8]| {
+            let mut e = kind.to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(payload);
+            e
+        };
+        let dtim = |fields: [u16; 6]| {
+            let mut payload = Vec::new();
+            for v in fields {
+                payload.extend_from_slice(&v.to_be_bytes());
+            }
+            elem(b"dtim", &payload)
+        };
+        add(
+            &extra(b"calt", dtim([2024, 2, 29, 23, 59, 59])),
+            true,
+            "pin: calt dtim leap date",
+        );
+        add(
+            &extra(b"calt", dtim([1900, 1, 1, 0, 0, 0])),
+            true,
+            "pin: calt dtim 1900",
+        );
+        for (element, label) in [
+            (dtim([2023, 2, 29, 0, 0, 0]), "calt Feb 29 non-leap"),
+            (dtim([2024, 13, 1, 0, 0, 0]), "calt month 13"),
+            (dtim([2024, 1, 0, 0, 0, 0]), "calt day zero"),
+            (dtim([2024, 4, 31, 0, 0, 0]), "calt April 31"),
+            (dtim([2024, 1, 1, 24, 0, 0]), "calt hour 24"),
+            (dtim([2024, 1, 1, 0, 60, 0]), "calt minute 60"),
+            (dtim([2024, 1, 1, 0, 0, 60]), "calt second 60"),
+            (dtim([1899, 12, 31, 0, 0, 0]), "calt year 1899"),
+            (dtim([0, 0, 0, 0, 0, 0]), "calt zero date"),
+            (elem(b"text", &[0; 12]), "calt text element"),
+            (elem(b"zzzz", &[0; 12]), "calt unknown element type"),
+            (
+                elem(b"dtim", &[0x07, 0xE8, 0, 1, 0, 1, 0, 0]),
+                "calt dtim truncated",
+            ),
+            (
+                {
+                    let mut e = dtim([2024, 1, 1, 0, 0, 0]);
+                    e.extend_from_slice(&[0; 4]);
+                    e
+                },
+                "calt dtim trailing bytes",
+            ),
+        ] {
+            add(&extra(b"calt", element), false, label);
+        }
+        // Tag and element type signatures.
+        for (sig, label) in [
+            (b"ab  " as &'static [u8; 4], "pin: private tag padded sig"),
+            (b"a   ", "pin: private tag one-letter sig"),
+            (b"zzzz", "pin: private tag sig"),
+        ] {
+            add(&extra(sig, elem(b"zzzz", &[1, 2, 3, 4])), true, label);
+        }
+        for (sig, label) in [
+            (b" ab " as &'static [u8; 4], "tag sig leading space"),
+            (b"a b ", "tag sig internal space"),
+            (b"    ", "tag sig four spaces"),
+            (b" abc", "tag sig leading space full"),
+        ] {
+            add(&extra(sig, elem(b"zzzz", &[1, 2, 3, 4])), false, label);
+        }
+        add(
+            &extra(b"zzzz", elem(b"abc ", &[1, 2, 3, 4])),
+            true,
+            "pin: private element padded type sig",
+        );
+        for (kind, label) in [
+            (b" abc" as &[u8; 4], "element type leading space"),
+            (b"a bc", "element type internal space"),
+            (b"    ", "element type four spaces"),
+        ] {
+            add(&extra(b"zzzz", elem(kind, &[1, 2, 3, 4])), false, label);
+        }
+        // pseq manufacturer/model signatures.
+        let pseq = |manuf: &[u8; 4], model: &[u8; 4]| {
+            let mut e = b"pseq".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&1u32.to_be_bytes());
+            e.extend_from_slice(manuf);
+            e.extend_from_slice(model);
+            e.extend_from_slice(&[0; 8]);
+            e.extend_from_slice(b"CRT ");
+            e.extend_from_slice(&p234_mluc());
+            e.extend_from_slice(&p234_mluc());
+            e
+        };
+        let link = |manuf: &[u8; 4], model: &[u8; 4]| {
+            p236_profile(
+                b"link",
+                b"RGB ",
+                &[
+                    (b"desc", p234_mluc()),
+                    (b"cprt", p234_mluc()),
+                    (b"A2B0", p236_mft2(3, 3)),
+                    (b"pseq", pseq(manuf, model)),
+                ],
+            )
+        };
+        for (manuf, model, label) in [
+            (
+                b"HP  " as &[u8; 4],
+                b"P1  " as &[u8; 4],
+                "pin: pseq padded signatures",
+            ),
+            (b"\0\0\0\0", b"\0\0\0\0", "pin: pseq unstated signatures"),
+        ] {
+            add(&link(manuf, model), true, label);
+        }
+        for (manuf, model, label) in [
+            (
+                b" HP " as &[u8; 4],
+                b"modl" as &[u8; 4],
+                "pseq manuf leading",
+            ),
+            (b"H P ", b"modl", "pseq manuf internal"),
+            (b"    ", b"modl", "pseq manuf four spaces"),
+            (b"mnfr", b" mod", "pseq model leading"),
+            (b"mnfr", b"m dl", "pseq model internal"),
+            (b"mnfr", b"    ", "pseq model four spaces"),
+        ] {
+            add(&link(manuf, model), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC calt/signature cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof247_png_exif_gps_payload_resolutions() {
+        // GPSProcessingMethod/GPSAreaInformation state
+        // their payload in the character code their
+        // prefix names, as UserComment does: ASCII
+        // printable text (one trailing NUL terminator
+        // allowed, as in "GPS\0"), UNICODE whole
+        // UTF-16 units; JIS/unstated stay opaque.
+        // FocalPlane X/Y resolution, ExposureIndex,
+        // and CompressedBitsPerPixel state positive
+        // rationals, as XResolution/Gamma do;
+        // DigitalZoomRatio zero (zoom not used) stays
+        // stated.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let unit = |ty: u16| match ty {
+            3 => 2,
+            4 => 4,
+            5 | 10 => 8,
+            _ => 1,
+        };
+        let sub_entries = |pointer: u16, entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 26 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in entries {
+                let count = value.len() as u32 / unit(*ty);
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, lg(at as u32)));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            let mut d = ifd(&built, 0);
+            d.extend_from_slice(&extra);
+            rgb(exif(ifd(&[entry(pointer, 4, 1, lg(26))], 0), &d))
+        };
+        let gps = |tag: u16, value: &[u8]| sub_entries(0x8825, &[(tag, 7, value.to_vec())]);
+        let one =
+            |tag: u16, ty: u16, value: &[u8]| sub_entries(0x8769, &[(tag, ty, value.to_vec())]);
+        let rat = |num: u32, den: u32| {
+            let mut v = num.to_le_bytes().to_vec();
+            v.extend_from_slice(&den.to_le_bytes());
+            v
+        };
+        for (tag, value, label) in [
+            (
+                0x001Bu16,
+                b"ASCII\0\0\0GPS\0" as &[u8],
+                "pin: GPS method ASCII NUL",
+            ),
+            (0x001B, b"ASCII\0\0\0CELLID", "pin: GPS method ASCII bare"),
+            (0x001C, b"ASCII\0\0\0area\0", "pin: GPS area ASCII NUL"),
+            (0x001B, b"UNICODE\0G\0P\0", "pin: GPS method UNICODE even"),
+            (0x001C, b"JIS\0\0\0\0\0\x82\xa0", "pin: GPS area JIS opaque"),
+            (
+                0x001B,
+                b"\0\0\0\0\0\0\0\0\x01\x02",
+                "pin: GPS method unstated opaque",
+            ),
+        ] {
+            add(&gps(tag, value), true, label);
+        }
+        for (tag, value, label) in [
+            (
+                0x001Bu16,
+                b"ASCII\0\0\0GP\x01S" as &[u8],
+                "GPS method ASCII control",
+            ),
+            (0x001B, b"ASCII\0\0\0GP\0S", "GPS method ASCII interior NUL"),
+            (0x001B, b"ASCII\0\0\0GPS\0\0", "GPS method ASCII double NUL"),
+            (0x001B, b"ASCII\0\0\0GP\x7fS", "GPS method ASCII DEL"),
+            (0x001C, b"ASCII\0\0\0ar\x01ea", "GPS area ASCII control"),
+            (0x001C, b"ASCII\0\0\0ar\0ea", "GPS area ASCII interior NUL"),
+            (0x001B, b"UNICODE\0G\0P", "GPS method UNICODE odd"),
+            (0x001C, b"UNICODE\0a", "GPS area UNICODE odd"),
+        ] {
+            add(&gps(tag, value), false, label);
+        }
+        for (tag, value, label) in [
+            (0xA20Eu16, rat(72, 1), "pin: FocalPlaneXResolution positive"),
+            (0xA20F, rat(72, 1), "pin: FocalPlaneYResolution positive"),
+            (0xA215, rat(100, 1), "pin: ExposureIndex positive"),
+            (0x9102, rat(2, 1), "pin: CompressedBitsPerPixel positive"),
+            (0xA404, rat(0, 1), "pin: DigitalZoomRatio zero not used"),
+        ] {
+            add(&one(tag, 5, &value), true, label);
+        }
+        for (tag, label) in [
+            (0xA20Eu16, "FocalPlaneXResolution zero"),
+            (0xA20F, "FocalPlaneYResolution zero"),
+            (0xA215, "ExposureIndex zero"),
+            (0x9102, "CompressedBitsPerPixel zero"),
+        ] {
+            add(&one(tag, 5, &rat(0, 1)), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf GPS payload/resolution cases wrong: {bad:?}"
         );
     }
 }
