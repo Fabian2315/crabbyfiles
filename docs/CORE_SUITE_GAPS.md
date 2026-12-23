@@ -227,6 +227,34 @@ nothing here claims real-Windows/Mac proof.
   `window=WxH` / `list-scroll=N`, debounced geometry saves,
   scroll resolved against the live list, `--window` override).
   Window position remains open: no platform position API.
+## Files/ID3v2.2 + unsync/extended-header/footer (2026-12-23, chief lane 1)
+
+- Closed: ID3v2.2 tags and tags using unsynchronisation,
+  extended headers, or footers were refused in Properties
+  (documented honest gap in `docs/EXPLORER_PROPERTIES.md`),
+  and the preview parser returned nothing for them. Core
+  `properties` now reads/edits/strips all three versions
+  through the existing `read_tags`/`edit_tags`/
+  `batch_edit_tags`/`strip_metadata` dispatch (Properties
+  dialog and agent `files.properties`, no catalog change),
+  and `preview::parse_id3v2` shares the same frame walk in
+  lenient form. v2.2 three-char frame ids map to their v2.3
+  equivalents on write (PIC->APIC with MIME conversion,
+  LNK->LINK target-id conversion, other bodies byte-exact);
+  unsynchronisation is decoded whole-tag (v2.2/v2.3) and
+  per-frame (v2.4 header or frame bit); extended headers are
+  skipped (v2.3 plain-size and v2.4 synchsafe forms); the
+  v2.4 footer is accounted so strip/edit preserve audio
+  byte-exact; frame flags are preserved on rewrite so
+  compressed/encrypted/grouped frames are not corrupted;
+  a truncated declared tag size refuses strict operations
+  instead of silently losing audio. VM tests only.
+- Still open: v2.2 whole-tag compression and frames with no
+  v2.3 equivalent (CRM, unknown/custom) refuse rewrites by
+  name (reads and whole-tag strip work); no real-world
+  v2.2/unsynchronised corpus, Windows Explorer/Finder, or
+  live-UI proof yet (TESTING_BACKLOG).
+
 ## Files/JPEG EXIF Details editing (2026-12-22, chief lane 1)
 
 - Closed: JPEG fields beyond Comment were read-only in

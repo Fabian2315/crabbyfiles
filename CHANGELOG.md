@@ -69,6 +69,21 @@ version (currently 0.2.0, pre-release; packaging prep on
   720x480/1024x768/1152x800/1280x820 plus headless
   Light/Dark/Glass renders at 1024x768 inspected; real-host
   resize-drag proof still owed (TESTING_BACKLOG).
+### Files: ID3v2.2 + unsynchronisation/extended-header/footer (2026-12-23)
+- **ID3v2.2, unsynchronised, extended-header, and footer
+  tags are readable/writable in Properties** (AI-assisted,
+  Roshan-directed; chief lane 1), closing the documented
+  refusal gap. Core `properties` maps v2.2 frames to v2.3
+  on write (PIC->APIC, LNK->LINK), decodes
+  unsynchronisation (whole-tag v2.2/v2.3, per-frame v2.4),
+  skips extended headers, accounts for the v2.4 footer so
+  audio is preserved byte-exact, preserves frame flags,
+  and refuses truncated tags instead of losing audio;
+  `preview::parse_id3v2` shares the frame walk. Honest
+  limits: v2.2 whole-tag compression and frames with no
+  v2.3 equivalent (CRM) refuse rewrites by name; synthetic
+  fixtures + seeded mutations only, no real-world corpus
+  or Windows/Finder proof yet.
 
 ### Clock: NOAA solar-time verification (2026-12-23)
 

@@ -18,8 +18,11 @@
 //!   edit does not clear read-only fails per-item, honestly.
 //! - [`read_tags`] / [`edit_tags`] / [`batch_edit_tags`] /
 //!   [`strip_metadata`]: embedded tag editing written from spec —
-//!   ID3v2.3/v2.4 text + comment frames (unknown frames preserved
-//!   byte-exact, tag created for bare MP3 frame streams), FLAC
+//!   ID3v2.2/v2.3/v2.4 text + comment frames (unknown frames
+//!   preserved byte-exact, v2.2 frames mapped to their v2.3 ids on
+//!   write, unsynchronisation decoded, extended headers skipped,
+//!   v2.4 footers accounted for, tag created for bare MP3 frame
+//!   streams), FLAC
 //!   Vorbis comments (unknown keys and every other metadata block
 //!   preserved, audio frames untouched), PNG `tEXt`/`iTXt`/`zTXt`
 //!   text chunks (CRC-validated walk, writes as uncompressed
@@ -34,8 +37,8 @@
 //!   unknown info keys preserved, encrypted/signed PDFs refused).
 //!   Rewrites are atomic (temp file in the same folder + rename),
 //!   preserve permissions, and can preserve the modification time.
-//!   Unsupported shapes (ID3v2.2, ID3 extended
-//!   header/footer/unsynchronisation, corrupt PNG CRCs,
+//!   Unsupported shapes (ID3v2.2 whole-tag compression or frames
+//!   with no v2.3 equivalent, corrupt PNG CRCs,
 //!   BigTIFF/MakerNote/duplicate-EXIF JPEGs) are
 //!   refused with a typed error, never guessed.
 //!
@@ -1253,62 +1256,372 @@ fn encode_id3_text(major: u8, value: &str) -> Vec<u8> {
     }
 }
 
+struct Id3Frame {
+    id: [u8; 4],
+    /// Frame flags, preserved on rewrite so compressed/encrypted/
+    /// grouped frames are never silently reinterpreted as plain.
+    /// (The v2.4 unsynchronisation bit is cleared once the body
+    /// has been de-unsynchronised.)
+    flags: [u8; 2],
+    body: Vec<u8>,
+}
+
 struct Id3Tag {
+    /// Major version as read (2, 3, or 4).
     major: u8,
-    /// (frame id, raw body) in original order, padding dropped.
-    frames: Vec<([u8; 4], Vec<u8>)>,
-    /// Offset where audio data begins.
+    /// Frames normalized to four-character ids (v2.2 three-char
+    /// ids mapped to their v2.3 equivalents, PIC/LNK bodies
+    /// converted), in original order, padding dropped.
+    frames: Vec<Id3Frame>,
+    /// v2.2 frame ids with no v2.3 equivalent. Reads ignore them;
+    /// a rewrite refuses by name rather than dropping them.
+    unmappable: Vec<[u8; 3]>,
+    /// Offset where audio data begins (past any v2.4 footer).
     audio_start: usize,
 }
 
+impl Id3Tag {
+    /// Version written back: v2.2 upgrades to v2.3 (the first
+    /// version with four-character frame ids), v2.3/v2.4 stay.
+    fn write_major(&self) -> u8 {
+        if self.major == 2 {
+            3
+        } else {
+            self.major
+        }
+    }
+    fn frame_count(&self) -> usize {
+        self.frames.len() + self.unmappable.len()
+    }
+}
+
+/// Remove ID3 unsynchronisation stuffing: every `FF 00` pair
+/// written to keep an MPEG frame sync out of the tag becomes
+/// `FF` again.
+fn deunsynchronise(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        out.push(bytes[i]);
+        if bytes[i] == 0xFF && bytes.get(i + 1) == Some(&0) {
+            i += 1; // skip the stuffed zero
+        }
+        i += 1;
+    }
+    out
+}
+
+/// ID3v2.2 three-character frame id -> its ID3v2.3 four-character
+/// equivalent, per the v2.2/v2.3 frame tables. `CRM` (encrypted
+/// meta frame) and unknown/custom ids have no equivalent and
+/// return `None`.
+fn id3v22_frame_id(id: &[u8; 3]) -> Option<&'static [u8; 4]> {
+    Some(match id {
+        b"BUF" => b"RBUF",
+        b"CNT" => b"PCNT",
+        b"COM" => b"COMM",
+        b"CRA" => b"AENC",
+        b"ETC" => b"ETCO",
+        b"EQU" => b"EQUA",
+        b"GEO" => b"GEOB",
+        b"IPL" => b"IPLS",
+        b"LNK" => b"LINK",
+        b"MCI" => b"MCDI",
+        b"MLL" => b"MLLT",
+        b"PIC" => b"APIC",
+        b"POP" => b"POPM",
+        b"REV" => b"RVRB",
+        b"RVA" => b"RVAD",
+        b"SLT" => b"SYLT",
+        b"STC" => b"SYTC",
+        b"TAL" => b"TALB",
+        b"TBP" => b"TBPM",
+        b"TCM" => b"TCOM",
+        b"TCO" => b"TCON",
+        b"TCR" => b"TCOP",
+        b"TDA" => b"TDAT",
+        b"TDY" => b"TDLY",
+        b"TEN" => b"TENC",
+        b"TFT" => b"TFLT",
+        b"TIM" => b"TIME",
+        b"TKE" => b"TKEY",
+        b"TLA" => b"TLAN",
+        b"TLE" => b"TLEN",
+        b"TMT" => b"TMED",
+        b"TOA" => b"TOPE",
+        b"TOF" => b"TOFN",
+        b"TOL" => b"TOLY",
+        b"TOR" => b"TORY",
+        b"TOT" => b"TOAL",
+        b"TP1" => b"TPE1",
+        b"TP2" => b"TPE2",
+        b"TP3" => b"TPE3",
+        b"TP4" => b"TPE4",
+        b"TPA" => b"TPOS",
+        b"TPB" => b"TPUB",
+        b"TRC" => b"TSRC",
+        b"TRD" => b"TRDA",
+        b"TRK" => b"TRCK",
+        b"TSI" => b"TSIZ",
+        b"TSS" => b"TSSE",
+        b"TT1" => b"TIT1",
+        b"TT2" => b"TIT2",
+        b"TT3" => b"TIT3",
+        b"TXT" => b"TEXT",
+        b"TXX" => b"TXXX",
+        b"TYE" => b"TYER",
+        b"UFI" => b"UFID",
+        b"ULT" => b"USLT",
+        b"WAF" => b"WOAF",
+        b"WAR" => b"WOAR",
+        b"WAS" => b"WOAS",
+        b"WCM" => b"WCOM",
+        b"WCP" => b"WCOP",
+        b"WPB" => b"WPUB",
+        b"WXX" => b"WXXX",
+        _ => return None,
+    })
+}
+
+/// Convert a v2.2 frame body whose layout changed in v2.3.
+/// `PIC` carries a three-letter image format where `APIC`
+/// carries a MIME type; `LNK` embeds a three-character frame
+/// id where `LINK` embeds four. Every other mapped frame keeps
+/// its body byte-exact. `None` means the body is malformed or
+/// unconvertible, so the frame is treated as unmappable.
+fn convert_id3v22_body(id: &[u8; 3], body: &[u8]) -> Option<Vec<u8>> {
+    match id {
+        b"PIC" => {
+            // encoding(1) + format(3) + picture type(1) +
+            // description (terminated) + image data.
+            if body.len() < 5 {
+                return None;
+            }
+            let mime: &[u8] = match &body[1..4] {
+                b"JPG" => b"image/jpeg",
+                b"PNG" => b"image/png",
+                b"GIF" => b"image/gif",
+                b"BMP" => b"image/bmp",
+                b"-->" => b"-->",
+                _ => return None,
+            };
+            let mut out = vec![body[0]];
+            out.extend_from_slice(mime);
+            out.push(0);
+            out.extend_from_slice(&body[4..]);
+            Some(out)
+        }
+        b"LNK" => {
+            if body.len() < 3 {
+                return None;
+            }
+            let target: [u8; 3] = body[..3].try_into().ok()?;
+            let mut out = id3v22_frame_id(&target)?.to_vec();
+            out.extend_from_slice(&body[3..]);
+            Some(out)
+        }
+        _ => Some(body.to_vec()),
+    }
+}
+
 fn parse_id3(data: &[u8]) -> PropertiesResult<Id3Tag> {
+    parse_id3_inner(data, false)
+}
+
+/// Lenient variant for the preview pane, which reads only the
+/// leading bytes of a file: a tag running past the buffer is
+/// clamped instead of refused, and unsupported shapes yield
+/// `None`. Returns normalized (id, body) frames.
+pub(crate) fn id3_frames_lenient(data: &[u8]) -> Option<Vec<([u8; 4], Vec<u8>)>> {
+    let tag = parse_id3_inner(data, true).ok()?;
+    Some(tag.frames.into_iter().map(|f| (f.id, f.body)).collect())
+}
+
+fn parse_id3_inner(data: &[u8], lenient: bool) -> PropertiesResult<Id3Tag> {
     if !data.starts_with(b"ID3") || data.len() < 10 {
         return Err(PropertiesError::Invalid("not an ID3v2 tag".to_string()));
     }
     let major = data[3];
-    if major != 3 && major != 4 {
+    if !(2..=4).contains(&major) {
         return Err(PropertiesError::Unsupported(format!(
-            "ID3v2.{major} editing (only v2.3/v2.4 are written)"
+            "ID3v2.{major} (only v2.2/v2.3/v2.4 are read)"
         )));
     }
     let flags = data[5];
-    if flags & 0x80 != 0 || flags & 0x40 != 0 || flags & 0x10 != 0 {
+    // Header flag bits per version: 0x80 unsynchronisation in
+    // all three; 0x40 is whole-tag compression in v2.2 but the
+    // extended header in v2.3/v2.4; 0x20 experimental (v2.3+);
+    // 0x10 footer (v2.4 only). Anything else is refused by name
+    // rather than dropped silently on rewrite.
+    if major == 2 && flags & 0x40 != 0 {
         return Err(PropertiesError::Unsupported(
-            "ID3 tag uses unsynchronisation/extended header/footer; refusing to rewrite"
-                .to_string(),
+            "ID3v2.2 whole-tag compression".to_string(),
         ));
     }
+    let known_flags = match major {
+        2 => 0x80,
+        3 => 0xE0,
+        _ => 0xF0,
+    };
+    if flags & !known_flags != 0 {
+        return Err(PropertiesError::Unsupported(format!(
+            "ID3v2.{major} header flags {flags:#04x}"
+        )));
+    }
+    let unsync = flags & 0x80 != 0;
     let tag_size = read_synchsafe(&data[6..10]);
-    let end = (10 + tag_size).min(data.len());
-    let mut frames = Vec::new();
-    let mut pos = 10usize;
-    while pos + 10 <= end {
-        let id: [u8; 4] = data[pos..pos + 4].try_into().unwrap();
-        if id[0] == 0 {
-            break; // padding
+    let body_end = 10usize.saturating_add(tag_size);
+    if body_end > data.len() && !lenient {
+        return Err(PropertiesError::Invalid(format!(
+            "truncated ID3v2.{major} tag (declares {tag_size} bytes, file has {})",
+            data.len() - 10
+        )));
+    }
+    let mut audio_start = body_end.min(data.len());
+    if major == 4 && flags & 0x10 != 0 {
+        // Ten-byte "3DI" footer after the tag body; audio starts
+        // past it, so strip/edit never eat or keep footer bytes
+        // as if they were audio.
+        let footer = data.get(body_end..body_end.saturating_add(10));
+        match footer {
+            Some(f) if f.starts_with(b"3DI") => {
+                audio_start = body_end + 10;
+            }
+            _ if lenient => {}
+            _ => {
+                return Err(PropertiesError::Invalid(
+                    "ID3v2.4 footer flag set but no 3DI footer follows the tag".to_string(),
+                ));
+            }
         }
-        if !id
-            .iter()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        {
-            break; // corrupt tail: treat rest as padding
-        }
-        let size = if major == 4 {
-            read_synchsafe(&data[pos + 4..pos + 8])
+    }
+    let raw_body = &data[10..body_end.min(data.len())];
+    // v2.2/v2.3 unsynchronisation covers the whole tag body
+    // (frame sizes count the de-unsynchronised bytes); v2.4
+    // applies it per frame, handled in the frame loop.
+    let body_owned;
+    let body: &[u8] = if unsync && major != 4 {
+        body_owned = deunsynchronise(raw_body);
+        &body_owned
+    } else {
+        raw_body
+    };
+    let mut pos = 0usize;
+    if flags & 0x40 != 0 && major >= 3 {
+        // Extended header before the first frame. v2.3: a plain
+        // size counting the bytes after the size field itself
+        // (6, or 10 with CRC). v2.4: a synchsafe size counting
+        // the whole extended header including the size field.
+        let skip = if major == 3 {
+            let size = body
+                .get(pos..pos + 4)
+                .map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize);
+            match size {
+                Some(size) if size >= 6 => 4 + size,
+                _ => {
+                    return Err(PropertiesError::Invalid(
+                        "malformed ID3v2.3 extended header".to_string(),
+                    ));
+                }
+            }
         } else {
-            u32::from_be_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize
+            let size = body.get(pos..pos + 4).map(read_synchsafe);
+            match size {
+                Some(size) if size >= 6 => size,
+                _ => {
+                    return Err(PropertiesError::Invalid(
+                        "malformed ID3v2.4 extended header".to_string(),
+                    ));
+                }
+            }
         };
-        let body = match data.get(pos + 10..pos + 10 + size) {
-            Some(b) if pos + 10 + size <= end => b.to_vec(),
-            _ => break,
-        };
-        frames.push((id, body));
-        pos += 10 + size;
+        if pos + skip > body.len() {
+            return Err(PropertiesError::Invalid(
+                "ID3 extended header runs past the tag".to_string(),
+            ));
+        }
+        pos += skip;
+    }
+    let mut frames = Vec::new();
+    let mut unmappable = Vec::new();
+    if major == 2 {
+        // Six-byte frame headers: three-char id, three-byte size,
+        // no frame flags.
+        while pos + 6 <= body.len() {
+            let id: [u8; 3] = body[pos..pos + 3].try_into().unwrap();
+            if id[0] == 0 {
+                break; // padding
+            }
+            if !id
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                break; // corrupt tail: treat rest as padding
+            }
+            let size = ((body[pos + 3] as usize) << 16)
+                | ((body[pos + 4] as usize) << 8)
+                | body[pos + 5] as usize;
+            let frame_body = match body.get(pos + 6..pos + 6 + size) {
+                Some(b) => b,
+                None => break,
+            };
+            match id3v22_frame_id(&id).and_then(|mapped| {
+                convert_id3v22_body(&id, frame_body).map(|converted| (*mapped, converted))
+            }) {
+                Some((mapped, converted)) => frames.push(Id3Frame {
+                    id: mapped,
+                    flags: [0, 0],
+                    body: converted,
+                }),
+                None => unmappable.push(id),
+            }
+            pos += 6 + size;
+        }
+    } else {
+        while pos + 10 <= body.len() {
+            let id: [u8; 4] = body[pos..pos + 4].try_into().unwrap();
+            if id[0] == 0 {
+                break; // padding
+            }
+            if !id
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                break; // corrupt tail: treat rest as padding
+            }
+            let size = if major == 4 {
+                read_synchsafe(&body[pos + 4..pos + 8])
+            } else {
+                u32::from_be_bytes(body[pos + 4..pos + 8].try_into().unwrap()) as usize
+            };
+            let frame_body = match body.get(pos + 10..pos + 10 + size) {
+                Some(b) => b,
+                None => break,
+            };
+            let mut frame_flags: [u8; 2] = body[pos + 8..pos + 10].try_into().unwrap();
+            // v2.4: the header flag means every frame is
+            // unsynchronised; a frame may also carry its own
+            // unsynchronisation bit (second flag byte, 0x02).
+            // Frame sizes count the stored (stuffed) bytes.
+            let frame_body = if major == 4 && (unsync || frame_flags[1] & 0x02 != 0) {
+                frame_flags[1] &= !0x02;
+                deunsynchronise(frame_body)
+            } else {
+                frame_body.to_vec()
+            };
+            frames.push(Id3Frame {
+                id,
+                flags: frame_flags,
+                body: frame_body,
+            });
+            pos += 10 + size;
+        }
     }
     Ok(Id3Tag {
         major,
         frames,
-        audio_start: 10 + tag_size,
+        unmappable,
+        audio_start,
     })
 }
 
@@ -1365,38 +1678,53 @@ fn encode_comm(major: u8, value: &str) -> Vec<u8> {
 }
 
 fn edit_id3(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
-    let (major, mut frames, audio): (u8, Vec<([u8; 4], Vec<u8>)>, &[u8]) =
-        if data.starts_with(b"ID3") {
-            let tag = parse_id3(data)?;
-            let audio = data.get(tag.audio_start..).unwrap_or(&[]);
-            (tag.major, tag.frames, audio)
-        } else {
-            (4, Vec::new(), data)
-        };
+    let (major, mut frames, audio): (u8, Vec<Id3Frame>, &[u8]) = if data.starts_with(b"ID3") {
+        let tag = parse_id3(data)?;
+        if !tag.unmappable.is_empty() {
+            let names: Vec<String> = tag
+                .unmappable
+                .iter()
+                .map(|id| String::from_utf8_lossy(id).into_owned())
+                .collect();
+            return Err(PropertiesError::Unsupported(format!(
+                "ID3v2.2 frame(s) {} have no ID3v2.3 equivalent; \
+                     refusing to rewrite and drop them",
+                names.join(", ")
+            )));
+        }
+        let audio = data.get(tag.audio_start..).unwrap_or(&[]);
+        (tag.write_major(), tag.frames, audio)
+    } else {
+        (4, Vec::new(), data)
+    };
     for edit in edits {
         let frame_id = *edit.field.id3_frame(major);
         // Drop every existing frame for the field (incl. the other
         // year's spelling) so no stale duplicate survives.
-        frames.retain(|(id, _)| id3_field_of(id) != Some(edit.field));
+        frames.retain(|frame| id3_field_of(&frame.id) != Some(edit.field));
         if let Some(value) = &edit.value {
             let body = if edit.field == TagField::Comment {
                 encode_comm(major, value)
             } else {
                 encode_id3_text(major, value)
             };
-            frames.push((frame_id, body));
+            frames.push(Id3Frame {
+                id: frame_id,
+                flags: [0, 0],
+                body,
+            });
         }
     }
     let mut body = Vec::new();
-    for (id, frame_body) in &frames {
-        body.extend_from_slice(id);
+    for frame in &frames {
+        body.extend_from_slice(&frame.id);
         if major == 4 {
-            body.extend_from_slice(&synchsafe(frame_body.len()));
+            body.extend_from_slice(&synchsafe(frame.body.len()));
         } else {
-            body.extend_from_slice(&(frame_body.len() as u32).to_be_bytes());
+            body.extend_from_slice(&(frame.body.len() as u32).to_be_bytes());
         }
-        body.extend_from_slice(&[0, 0]); // frame flags
-        body.extend_from_slice(frame_body);
+        body.extend_from_slice(&frame.flags);
+        body.extend_from_slice(&frame.body);
     }
     body.resize(body.len() + 1024, 0); // padding for future edits
     let mut out = Vec::with_capacity(10 + body.len() + audio.len());
@@ -1417,15 +1745,15 @@ fn read_id3_tags(data: &[u8]) -> PropertiesResult<TagSet> {
     }
     let tag = parse_id3(data)?;
     let mut fields: Vec<(TagField, String)> = Vec::new();
-    for (id, body) in &tag.frames {
-        if let Some(field) = id3_field_of(id) {
+    for frame in &tag.frames {
+        if let Some(field) = id3_field_of(&frame.id) {
             if fields.iter().any(|(f, _)| *f == field) {
                 continue;
             }
             let value = if field == TagField::Comment {
-                decode_comm(body)
+                decode_comm(&frame.body)
             } else {
-                decode_id3_text(body)
+                decode_id3_text(&frame.body)
             };
             if !value.is_empty() {
                 fields.push((field, value));
@@ -5304,13 +5632,13 @@ pub fn strip_metadata(
                 removed.push(format!(
                     "ID3v2.{} tag ({} frames)",
                     tag.major,
-                    tag.frames.len()
+                    tag.frame_count()
                 ));
                 data[tag.audio_start..].to_vec()
             } else if options.comments {
-                let before = tag.frames.len();
+                let before = tag.frame_count();
                 let out = edit_id3(&data, &[TagEdit::remove(TagField::Comment)])?;
-                if before != parse_id3(&out).map(|t| t.frames.len()).unwrap_or(before) {
+                if before != parse_id3(&out).map(|t| t.frame_count()).unwrap_or(before) {
                     removed.push("ID3 comment frame".to_string());
                 }
                 out
@@ -5746,6 +6074,361 @@ mod tests {
         .unwrap();
         assert_eq!(strip.removed.len(), 1);
         assert_eq!(fs::read(&v23).unwrap(), bare_mp3());
+    }
+
+    /// ID3 unsynchronisation encoder for fixtures: stuff a zero
+    /// after every 0xFF that precedes a byte which could look
+    /// like an MPEG sync (or a literal zero, to stay reversible).
+    fn unsynchronise(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, &b) in bytes.iter().enumerate() {
+            out.push(b);
+            if b == 0xFF {
+                if let Some(&next) = bytes.get(i + 1) {
+                    if next == 0 || next & 0xE0 == 0xE0 {
+                        out.push(0);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn id3_header(major: u8, flags: u8, body_len: usize) -> Vec<u8> {
+        let mut out = b"ID3".to_vec();
+        out.extend_from_slice(&[major, 0, flags]);
+        out.extend_from_slice(&synchsafe(body_len));
+        out
+    }
+
+    fn id3_v22_fixture() -> Vec<u8> {
+        // TT2/TP1/COM text, PIC cover, LNK link, CNT play count.
+        let frame = |id: &[u8; 3], body: &[u8]| {
+            let mut f = id.to_vec();
+            f.extend_from_slice(&[
+                (body.len() >> 16) as u8,
+                (body.len() >> 8) as u8,
+                body.len() as u8,
+            ]);
+            f.extend_from_slice(body);
+            f
+        };
+        let mut body = Vec::new();
+        body.extend(frame(b"TT2", b"\0Old Song"));
+        body.extend(frame(b"TP1", b"\0The Band"));
+        body.extend(frame(b"COM", b"\0eng\0a v22 note"));
+        body.extend(frame(b"PIC", b"\0JPG\x03cover\0\xFF\xD8\xFF\xE0jpegdata"));
+        body.extend(frame(b"LNK", b"TT2https://example.invalid\0mirror"));
+        body.extend(frame(b"CNT", &[0, 0, 0, 7]));
+        let mut out = id3_header(2, 0, body.len());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&bare_mp3());
+        out
+    }
+
+    #[test]
+    fn id3v22_read_edit_upgrade_pic_lnk_and_strip() {
+        let dir = TempDir::new("props-id3v22");
+        let path = dir.write("old.mp3", &id3_v22_fixture());
+        let tags = read_tags(&path).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Old Song"));
+        assert_eq!(tags.get(TagField::Artist), Some("The Band"));
+        assert_eq!(tags.get(TagField::Comment), Some("a v22 note"));
+        let meta = crate::preview::parse_id3v2(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(meta.get("Title"), Some("Old Song"));
+        assert_eq!(meta.get("Artist"), Some("The Band"));
+
+        edit_tags(
+            &path,
+            &[TagEdit::set(TagField::Title, "New Song")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data[3], 3, "v2.2 upgrades to v2.3 on write");
+        assert!(data.ends_with(&bare_mp3()), "audio preserved");
+        let tag = parse_id3(&data).unwrap();
+        let frame = |id: &[u8; 4]| {
+            tag.frames
+                .iter()
+                .find(|f| &f.id == id)
+                .unwrap_or_else(|| panic!("frame {} present", String::from_utf8_lossy(id)))
+        };
+        // PIC became APIC with a MIME type, image bytes intact.
+        assert_eq!(
+            frame(b"APIC").body,
+            b"\0image/jpeg\0\x03cover\0\xFF\xD8\xFF\xE0jpegdata"
+        );
+        // LNK became LINK with a four-character target id.
+        assert_eq!(frame(b"LINK").body, b"TIT2https://example.invalid\0mirror");
+        assert_eq!(frame(b"PCNT").body, [0, 0, 0, 7]);
+        assert_eq!(
+            read_tags(&path).unwrap().get(TagField::Title),
+            Some("New Song")
+        );
+
+        // Comments-only strip on a fresh v2.2 file removes COM
+        // (as COMM after upgrade) and keeps the rest.
+        let path2 = dir.write("old2.mp3", &id3_v22_fixture());
+        let strip = strip_metadata(
+            &path2,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(strip.removed, ["ID3 comment frame"]);
+        let tags = read_tags(&path2).unwrap();
+        assert_eq!(tags.get(TagField::Comment), None);
+        assert_eq!(tags.get(TagField::Title), Some("Old Song"));
+    }
+
+    #[test]
+    fn id3v22_unmappable_and_compression_refused_by_name() {
+        let dir = TempDir::new("props-id3v22-refuse");
+        // CRM (encrypted meta frame) has no v2.3 equivalent.
+        let mut body = Vec::new();
+        body.extend_from_slice(b"TT2\0\0\x09\0Old Song");
+        body.extend_from_slice(b"CRM\0\0\x04secret");
+        let mut data = id3_header(2, 0, body.len());
+        data.extend_from_slice(&body);
+        data.extend_from_slice(&bare_mp3());
+        let path = dir.write("crm.mp3", &data);
+        // Reading still works; rewriting refuses and names CRM,
+        // leaving the file untouched.
+        assert_eq!(
+            read_tags(&path).unwrap().get(TagField::Title),
+            Some("Old Song")
+        );
+        let err = edit_tags(
+            &path,
+            &[TagEdit::set(TagField::Title, "X")],
+            TagEditOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("CRM"), "refusal names the frame: {err}");
+        assert_eq!(fs::read(&path).unwrap(), data);
+        // Stripping the whole tag needs no frame mapping.
+        strip_metadata(
+            &path,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bare_mp3());
+
+        // Whole-tag compression and unknown header flags refuse.
+        for (flags, needle) in [(0x40u8, "compression"), (0x20, "header flags")] {
+            let mut data = id3_header(2, flags, body.len());
+            data.extend_from_slice(&body);
+            data.extend_from_slice(&bare_mp3());
+            let path = dir.write("flagged.mp3", &data);
+            let err = read_tags(&path).unwrap_err().to_string();
+            assert!(err.contains(needle), "flags {flags:#x}: {err}");
+        }
+    }
+
+    #[test]
+    fn id3_unsync_extended_header_and_footer() {
+        let dir = TempDir::new("props-id3-unsync");
+        let priv_body: &[u8] = b"\xFF\xFB\xFF\x00\xFF\xE0owner";
+
+        // v2.3: extended header + whole-tag unsynchronisation.
+        let mut plain = Vec::new();
+        plain.extend_from_slice(&6u32.to_be_bytes()); // ext size
+        plain.extend_from_slice(&[0, 0]); // ext flags
+        plain.extend_from_slice(&0u32.to_be_bytes()); // padding size
+        let title = encode_id3_text(3, "Sync Song");
+        plain.extend_from_slice(b"TIT2");
+        plain.extend_from_slice(&(title.len() as u32).to_be_bytes());
+        plain.extend_from_slice(&[0, 0]);
+        plain.extend_from_slice(&title);
+        plain.extend_from_slice(b"PRIV");
+        plain.extend_from_slice(&(priv_body.len() as u32).to_be_bytes());
+        plain.extend_from_slice(&[0, 0]);
+        plain.extend_from_slice(priv_body);
+        let stuffed = unsynchronise(&plain);
+        assert!(stuffed.len() > plain.len(), "fixture really stuffed");
+        let mut data = id3_header(3, 0x80 | 0x40, stuffed.len());
+        data.extend_from_slice(&stuffed);
+        data.extend_from_slice(&bare_mp3());
+        let path = dir.write("v23sync.mp3", &data);
+        assert_eq!(
+            read_tags(&path).unwrap().get(TagField::Title),
+            Some("Sync Song")
+        );
+        edit_tags(
+            &path,
+            &[TagEdit::set(TagField::Genre, "Jazz")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let out = fs::read(&path).unwrap();
+        assert_eq!(out[5], 0, "written clean: no unsync/ext flags");
+        assert!(out.ends_with(&bare_mp3()));
+        let tag = parse_id3(&out).unwrap();
+        let priv_frame = tag.frames.iter().find(|f| &f.id == b"PRIV").unwrap();
+        assert_eq!(priv_frame.body, priv_body, "de-unsynchronised exactly");
+
+        // v2.4: extended header + footer + per-frame unsync.
+        let mut body = Vec::new();
+        body.extend_from_slice(&synchsafe(6)); // ext header size
+        body.extend_from_slice(&[1, 0]); // one flag byte, no flags
+        let title = encode_id3_text(4, "Footer Song");
+        body.extend_from_slice(b"TIT2");
+        body.extend_from_slice(&synchsafe(title.len()));
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(&title);
+        let stuffed_priv = unsynchronise(priv_body);
+        body.extend_from_slice(b"PRIV");
+        body.extend_from_slice(&synchsafe(stuffed_priv.len()));
+        body.extend_from_slice(&[0, 0x02]); // frame unsync bit
+        body.extend_from_slice(&stuffed_priv);
+        let mut data = id3_header(4, 0x40 | 0x10, body.len());
+        data.extend_from_slice(&body);
+        data.extend_from_slice(b"3DI");
+        data.extend_from_slice(&[4, 0, 0x40 | 0x10]);
+        data.extend_from_slice(&synchsafe(body.len()));
+        data.extend_from_slice(&bare_mp3());
+        let path = dir.write("v24footer.mp3", &data);
+        assert_eq!(
+            read_tags(&path).unwrap().get(TagField::Title),
+            Some("Footer Song")
+        );
+        // Strip-all must return exactly the audio, footer gone.
+        let strip_path = dir.write("v24strip.mp3", &data);
+        strip_metadata(
+            &strip_path,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&strip_path).unwrap(), bare_mp3());
+        // Edit keeps audio exact and the PRIV body de-stuffed.
+        edit_tags(
+            &path,
+            &[TagEdit::set(TagField::Artist, "Band")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let out = fs::read(&path).unwrap();
+        assert!(out.ends_with(&bare_mp3()));
+        let tag = parse_id3(&out).unwrap();
+        let priv_frame = tag.frames.iter().find(|f| &f.id == b"PRIV").unwrap();
+        assert_eq!(priv_frame.body, priv_body);
+        assert_eq!(priv_frame.flags, [0, 0], "unsync bit cleared");
+
+        // v2.4 header unsync flag: every frame stuffed, no
+        // per-frame bits.
+        let mut body = Vec::new();
+        body.extend_from_slice(b"PRIV");
+        body.extend_from_slice(&synchsafe(stuffed_priv.len()));
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(&stuffed_priv);
+        let mut data = id3_header(4, 0x80, body.len());
+        data.extend_from_slice(&body);
+        data.extend_from_slice(&bare_mp3());
+        let tag = parse_id3(&data).unwrap();
+        assert_eq!(tag.frames[0].body, priv_body);
+
+        // Footer flag without a footer refuses instead of
+        // eating ten audio bytes.
+        let mut data = id3_header(4, 0x10, body.len());
+        data.extend_from_slice(&body);
+        data.extend_from_slice(&bare_mp3());
+        let path = dir.write("nofooter.mp3", &data);
+        let err = read_tags(&path).unwrap_err().to_string();
+        assert!(err.contains("footer"), "{err}");
+    }
+
+    #[test]
+    fn id3_frame_flags_preserved_on_rewrite() {
+        // A v2.3 frame marked compressed must keep its flags and
+        // body byte-exact when an unrelated field is edited.
+        let dir = TempDir::new("props-id3-flags");
+        let mut body = Vec::new();
+        body.extend_from_slice(b"PRIV");
+        body.extend_from_slice(&5u32.to_be_bytes());
+        body.extend_from_slice(&[0, 0x80]); // compression bit
+        body.extend_from_slice(b"owner");
+        let mut data = id3_header(3, 0, body.len());
+        data.extend_from_slice(&body);
+        data.extend_from_slice(&bare_mp3());
+        let path = dir.write("flagged.mp3", &data);
+        edit_tags(
+            &path,
+            &[TagEdit::set(TagField::Title, "T")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let tag = parse_id3(&fs::read(&path).unwrap()).unwrap();
+        let priv_frame = tag.frames.iter().find(|f| &f.id == b"PRIV").unwrap();
+        assert_eq!(priv_frame.flags, [0, 0x80]);
+        assert_eq!(priv_frame.body, b"owner");
+    }
+
+    #[test]
+    fn id3_truncated_refused_and_mutations_never_panic() {
+        let dir = TempDir::new("props-id3-hostile");
+        // Declared tag size runs past the file: strict read/strip
+        // refuse (no panic, no silent audio loss); the lenient
+        // preview parser still shows the complete first frame.
+        let mut data = id3_v22_fixture();
+        let declared = data.len() + 500;
+        data[6..10].copy_from_slice(&synchsafe(declared));
+        let path = dir.write("truncated.mp3", &data);
+        assert!(read_tags(&path).is_err());
+        assert!(strip_metadata(
+            &path,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .is_err());
+        let meta = crate::preview::parse_id3v2(&data).unwrap();
+        assert_eq!(meta.get("Title"), Some("Old Song"));
+
+        // Seeded mutations + every truncation of v2.2/v2.3
+        // fixtures: parsers and the editor never panic.
+        let fixtures = [id3_v22_fixture(), id3_v23_fixture()];
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for fixture in &fixtures {
+            for len in 0..fixture.len() {
+                let cut = &fixture[..len];
+                let _ = parse_id3(cut);
+                let _ = id3_frames_lenient(cut);
+                let _ = crate::preview::parse_id3v2(cut);
+            }
+            for _ in 0..2000 {
+                let mut mutated = fixture.clone();
+                for _ in 0..1 + (next() % 8) {
+                    let at = (next() as usize) % mutated.len();
+                    mutated[at] = next() as u8;
+                }
+                let _ = parse_id3(&mutated);
+                let _ = read_id3_tags(&mutated);
+                let _ = edit_id3(&mutated, &[TagEdit::set(TagField::Title, "X")]);
+                let _ = id3_frames_lenient(&mutated);
+                let _ = crate::preview::parse_id3v2(&mutated);
+            }
+        }
     }
 
     #[test]

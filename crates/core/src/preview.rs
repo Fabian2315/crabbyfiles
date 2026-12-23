@@ -1,7 +1,7 @@
 //! Preview + metadata extraction (std only, parsers written from spec).
 //!
 //! - EXIF in JPEG APP1/TIFF: make, model, datetime, GPS coordinates.
-//! - ID3v2 (2.3/2.4) and FLAC/Vorbis-comment audio tags.
+//! - ID3v2 (2.2/2.3/2.4) and FLAC/Vorbis-comment audio tags.
 //! - PDF info dictionary basics (title/author/producer/dates, page count).
 //! - Text preview with UTF-8 / UTF-16 encoding detection.
 //! - Hex preview.
@@ -380,40 +380,15 @@ fn decode_utf16(bytes: &[u8], le: bool) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// Parse ID3v2.3 / ID3v2.4 tags.
+/// Parse ID3v2.2 / ID3v2.3 / ID3v2.4 tags. Frame walking
+/// (v2.2 id mapping, unsynchronisation, extended headers,
+/// footers) is shared with the writable parser in
+/// [`crate::properties`], in its lenient form because the
+/// preview pane reads only the leading bytes of a file.
 pub fn parse_id3v2(data: &[u8]) -> Option<Metadata> {
-    if !data.starts_with(b"ID3") || data.len() < 10 {
-        return None;
-    }
-    let major = data[3];
-    if major != 3 && major != 4 {
-        return None;
-    }
-    let tag_size = ((data[6] as usize & 0x7F) << 21)
-        | ((data[7] as usize & 0x7F) << 14)
-        | ((data[8] as usize & 0x7F) << 7)
-        | (data[9] as usize & 0x7F);
-    let end = (10 + tag_size).min(data.len());
+    let frames = crate::properties::id3_frames_lenient(data)?;
     let mut meta = Metadata::new("Audio");
-    let mut pos = 10usize;
-    while pos + 10 <= end {
-        let id = &data[pos..pos + 4];
-        if id[0] == 0 {
-            break; // padding
-        }
-        let size = if major == 4 {
-            ((data[pos + 4] as usize & 0x7F) << 21)
-                | ((data[pos + 5] as usize & 0x7F) << 14)
-                | ((data[pos + 6] as usize & 0x7F) << 7)
-                | (data[pos + 7] as usize & 0x7F)
-        } else {
-            u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
-                as usize
-        };
-        let body = match data.get(pos + 10..pos + 10 + size) {
-            Some(b) => b,
-            None => break,
-        };
+    for (id, body) in &frames {
         let label = match id {
             b"TIT2" => Some("Title"),
             b"TPE1" => Some("Artist"),
@@ -427,7 +402,6 @@ pub fn parse_id3v2(data: &[u8]) -> Option<Metadata> {
         if let Some(label) = label {
             meta.push(label, decode_id3_text(body));
         }
-        pos += 10 + size;
     }
     Some(meta)
 }

@@ -30,6 +30,19 @@ app, the testing still owed before the app can be called done.
 
 
 
+## Files/ID3v2.2 + unsync/extended-header/footer owed (2026-12-23, chief lane 1)
+- [ ] Real-world corpus: v2.2-tagged MP3s and unsynchronised /
+      extended-header / footer v2.3/v2.4 files from real
+      taggers (iTunes, foobar2000, MusicBrainz Picard, old
+      Winamp-era files); edit Title/Comment in Properties and
+      verify round-trip in Windows Explorer Details, macOS
+      Finder, and a third-party tagger, audio byte-identical
+      past the tag/footer. Offline synthetic fixtures + seeded
+      mutations cover the parser/editor/preview paths only.
+- [ ] Live Properties dialog proof (Light/Dark/Glass) editing
+      a v2.2 file's Details fields, on Linux VM and real
+      Windows/macOS hardware.
+
 ## Explorer JPEG EXIF editing owed (2026-12-22, chief lane 1)
 - [ ] Real camera-file corpus (Canon/Nikon/Sony/Apple/Google
       JPEGs incl. MakerNote files, which currently refuse):

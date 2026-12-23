@@ -40,7 +40,7 @@ dispatched by magic bytes:
 
 | Format | Native keys | Preservation |
 | --- | --- | --- |
-| ID3v2.3 / v2.4 (+ bare MP3) | TIT2/TPE1/TALB/TYER+TDRC/TRCK/TCON/TCOM/COMM | Unknown frames byte-exact; v2.3 stays v2.3 (UTF-16 text), v2.4 UTF-8; tag created for bare frame streams |
+| ID3v2.2 / v2.3 / v2.4 (+ bare MP3) | TIT2/TPE1/TALB/TYER+TDRC/TRCK/TCON/TCOM/COMM (v2.2 TT2/TP1/TAL/TYE/TRK/TCO/TCM/COM) | Unknown frames byte-exact with frame flags preserved; v2.2 upgrades to v2.3 on write (three-char ids mapped, PIC->APIC MIME conversion, LNK->LINK), v2.3 stays v2.3 (UTF-16 text), v2.4 UTF-8; unsynchronisation decoded (whole-tag v2.2/v2.3, per-frame v2.4), extended headers skipped, v2.4 footer accounted so audio is preserved exactly; tag created for bare frame streams |
 | FLAC | Vorbis TITLE/ARTIST/ALBUM/DATE/TRACKNUMBER/GENRE/COMPOSER/COMMENT | Unknown keys, vendor, all other blocks and audio frames preserved; padding rebuilt to keep file size stable when it fits |
 | PNG | iTXt Title/Author/Album/Creation Time/Track/Genre/Composer/Comment (reads tEXt/zTXt too) | CRC-validated chunk walk; IDAT untouched; bad CRC refuses the rewrite |
 | JPEG | COM comment only | Scan data verbatim; other fields refused honestly |
@@ -130,8 +130,16 @@ for operations, sort, search, and rename.
   endian fixtures with GPS/thumbnail/XMP preservation and a
   seeded unmanaged-entry model; no real camera-file corpus or
   Windows Explorer / macOS Finder proof yet.
-- ID3v2.2 and tags using unsynchronisation/extended
-  header/footer are refused rather than rewritten.
+- ID3: v2.2 whole-tag compression and v2.2 frames with no
+  v2.3 equivalent (e.g. CRM) refuse rewrites by name rather
+  than being dropped (reads and whole-tag strip still work);
+  unknown header flag bits and a footer flag without a 3DI
+  footer refuse; a declared tag size running past the file
+  refuses strict reads/edits instead of silently losing
+  audio. Written tags are clean (no unsynchronisation,
+  extended header, or footer). No real-world v2.2/unsync
+  corpus or Windows Explorer / macOS Finder proof yet
+  (TESTING_BACKLOG).
 - Properties dialog and agent `files.properties` call these APIs;
   real-Windows/Mac proof is still owed (VM tests only).
 - Folder customization: resource strings unresolved; custom
