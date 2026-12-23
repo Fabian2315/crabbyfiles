@@ -480,6 +480,12 @@ pub enum SkipReason {
     TooLarge { size: u64 },
     /// Could not be read (permission, vanished mid-walk, ...).
     Unreadable(String),
+    /// Root-level conventional checksum manifest left out of a
+    /// created manifest (see
+    /// [`ManifestOptions::exclude_root_manifests`]): hashing a
+    /// sibling manifest makes the pair circular -- regenerating
+    /// either one invalidates the other's entry for it.
+    ChecksumManifest,
 }
 
 impl SkipReason {
@@ -493,6 +499,7 @@ impl SkipReason {
             SkipReason::TooDeep => "too-deep",
             SkipReason::TooLarge { .. } => "too-large",
             SkipReason::Unreadable(_) => "unreadable",
+            SkipReason::ChecksumManifest => "checksum-manifest",
         }
     }
 
@@ -507,6 +514,7 @@ impl SkipReason {
             SkipReason::TooDeep => "folder nesting too deep".to_string(),
             SkipReason::TooLarge { size } => format!("file too large ({size} bytes)"),
             SkipReason::Unreadable(e) => format!("unreadable: {e}"),
+            SkipReason::ChecksumManifest => "checksum manifest".to_string(),
         }
     }
 }
@@ -534,6 +542,15 @@ pub struct ManifestOptions {
     /// caller explicitly asks for another (weak algorithms are
     /// never chosen implicitly).
     pub algorithm: ChecksumAlg,
+    /// Leave root-level conventional whole-folder manifests
+    /// (`SHA512SUMS`, `MD5SUMS`, `B2SUMS`, `checksums.sfv`,
+    /// alternate spellings, ...) out of the build, recorded as
+    /// [`SkipReason::ChecksumManifest`] skips. Only the root:
+    /// a nested folder's manifest and per-file sidecars
+    /// (`release.iso.sha256`) are content the manifest should
+    /// cover. [`create_manifest`] always sets this; a bare
+    /// [`build_manifest`] defaults to hashing everything.
+    pub exclude_root_manifests: bool,
 }
 
 impl Default for ManifestOptions {
@@ -545,6 +562,7 @@ impl Default for ManifestOptions {
             max_file_bytes: None,
             exclude: None,
             algorithm: ChecksumAlg::Sha256,
+            exclude_root_manifests: false,
         }
     }
 }
@@ -676,6 +694,16 @@ pub fn build_manifest(
                 });
                 continue;
             }
+            if options.exclude_root_manifests
+                && depth == 0
+                && name.as_deref().is_some_and(is_root_manifest_name)
+            {
+                build.skipped.push(SkippedEntry {
+                    path,
+                    reason: SkipReason::ChecksumManifest,
+                });
+                continue;
+            }
             if build.entries.len() >= options.max_files {
                 build.truncated = true;
                 continue;
@@ -767,6 +795,9 @@ pub struct ManifestCreate {
     pub skipped: usize,
     /// Sum of bytes actually hashed.
     pub total_bytes: u64,
+    /// Root-level sibling manifests left out by name (sorted),
+    /// also counted in `skipped`.
+    pub excluded_manifests: Vec<String>,
 }
 
 /// Why [`create_manifest`] wrote nothing.
@@ -812,9 +843,13 @@ impl std::error::Error for ManifestCreateError {}
 /// by this call's), then a `create_new` write that is synced
 /// before returning. Refuses, writing nothing, when the
 /// manifest name is taken, the build truncated, or nothing is
-/// eligible. Sibling manifests of other algorithms are hashed
-/// like any other file; only the manifest being written is
-/// excluded.
+/// eligible. Root-level sibling manifests (other algorithms
+/// and alternate spellings of this one) are left out and
+/// named in [`ManifestCreate::excluded_manifests`]: hashing
+/// them would make the pair circular, since regenerating
+/// either manifest invalidates the other's entry for it.
+/// Nested manifests and per-file sidecars are hashed as
+/// content.
 pub fn create_manifest(
     root: &Path,
     algorithm: ChecksumAlg,
@@ -830,6 +865,7 @@ pub fn create_manifest(
         &ManifestOptions {
             algorithm,
             exclude: Some(path.clone()),
+            exclude_root_manifests: true,
             ..options.clone()
         },
         cancel,
@@ -861,6 +897,16 @@ pub fn create_manifest(
             entries: build.entries.len(),
             skipped: build.skipped.len(),
             total_bytes: build.total_bytes,
+            excluded_manifests: {
+                let mut names: Vec<String> = build
+                    .skipped
+                    .iter()
+                    .filter(|s| s.reason == SkipReason::ChecksumManifest)
+                    .filter_map(|s| s.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .collect();
+                names.sort();
+                names
+            },
         }),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(ManifestCreateError::AlreadyExists { path })
@@ -1488,6 +1534,21 @@ fn verify_one(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => VerifyStatus::Missing,
         Err(e) => VerifyStatus::Unreadable(e.to_string()),
     }
+}
+
+/// True for a conventional whole-folder manifest name at a
+/// folder root (`SHA256SUMS`, `sha512sums.txt`, `B2SUMS`,
+/// `checksums.md5`, `checksums.sfv`, `CRC32SUMS`, ...), the
+/// set [`ManifestOptions::exclude_root_manifests`] leaves
+/// out. Per-file sidecars (`release.iso.sha256`) and bare
+/// `*.sfv` files are not whole-folder names and return false.
+pub fn is_root_manifest_name(name: &str) -> bool {
+    MANIFEST_CANDIDATES
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(name))
+        || ChecksumAlg::ALL
+            .iter()
+            .any(|alg| alg.manifest_name().eq_ignore_ascii_case(name))
 }
 
 /// True for names conventionally holding a checksum manifest
@@ -2594,6 +2655,123 @@ mod tests {
                 &no_cancel(),
             );
             assert!(report.is_clean(), "round {round} {alg:?}");
+        }
+    }
+
+    #[test]
+    fn chief1811_create_excludes_root_sibling_manifests() {
+        let dir = TempDir::new("create-siblings");
+        dir.write("a.txt", b"abc");
+        dir.write("SHA512SUMS", b"stale");
+        dir.write("md5sums.txt", b"stale");
+        dir.write("checksums.sfv", b"stale");
+        dir.write("B2SUMS.txt", b"stale");
+        // Alternate spelling of the algorithm being created.
+        dir.write("sha256sums.txt", b"stale");
+        // Content, not whole-folder manifests: a per-file
+        // sidecar, a bare SFV, a lookalike, and a nested
+        // folder's manifest are all hashed.
+        dir.write("a.txt.sha256", b"sidecar");
+        dir.write("release.sfv", b"sfv");
+        dir.write("SHA256SUMS.bak", b"backup");
+        dir.write("sub/SHA512SUMS", b"nested");
+        let created = create_manifest(
+            dir.path(),
+            ChecksumAlg::Sha256,
+            &ManifestOptions::default(),
+            &no_cancel(),
+        )
+        .unwrap();
+        assert_eq!(created.entries, 5);
+        assert_eq!(
+            created.excluded_manifests,
+            [
+                "B2SUMS.txt",
+                "SHA512SUMS",
+                "checksums.sfv",
+                "md5sums.txt",
+                "sha256sums.txt"
+            ]
+        );
+        assert_eq!(created.skipped, 5, "excluded counted, not silent");
+        let text = std::fs::read_to_string(&created.path).unwrap();
+        for name in &created.excluded_manifests {
+            assert!(!text.contains(&format!(" *{name}\n")), "{name} in {text}");
+        }
+        for kept in [
+            "a.txt",
+            "a.txt.sha256",
+            "release.sfv",
+            "SHA256SUMS.bak",
+            "sub/SHA512SUMS",
+        ] {
+            assert!(
+                text.contains(&format!(" *{kept}\n")),
+                "{kept} missing from {text}"
+            );
+        }
+        // Regenerating a sibling no longer invalidates this
+        // manifest: it still verifies clean.
+        dir.write("SHA512SUMS", b"regenerated");
+        let parse = parse_manifest_named(&text, Some("SHA256SUMS"));
+        let report = verify_manifest(
+            dir.path(),
+            &parse.entries,
+            &VerifyOptions::default(),
+            &no_cancel(),
+        );
+        assert!(report.is_clean(), "{:?}", report.results);
+        // Bare build_manifest still hashes everything by
+        // default; the option opts in with the named skip.
+        let build = build_manifest(dir.path(), &ManifestOptions::default(), &no_cancel());
+        assert!(build.entries.iter().any(|e| e.path == "SHA512SUMS"));
+        let build = build_manifest(
+            dir.path(),
+            &ManifestOptions {
+                exclude_root_manifests: true,
+                ..ManifestOptions::default()
+            },
+            &no_cancel(),
+        );
+        assert!(!build.entries.iter().any(|e| e.path == "SHA512SUMS"));
+        assert_eq!(
+            build.skipped_by_tag(),
+            [("checksum-manifest", 6)],
+            "five siblings plus the created SHA256SUMS"
+        );
+        // A folder of only sibling manifests is Empty, with
+        // the exclusions counted.
+        let dir = TempDir::new("create-siblings-only");
+        dir.write("MD5SUMS", b"stale");
+        dir.write("B2SUMS", b"stale");
+        assert_eq!(
+            create_manifest(
+                dir.path(),
+                ChecksumAlg::Sha256,
+                &ManifestOptions::default(),
+                &no_cancel()
+            ),
+            Err(ManifestCreateError::Empty { skipped: 2 })
+        );
+        assert!(!dir.path().join("SHA256SUMS").exists());
+        // Name classification boundaries.
+        for name in [
+            "SHA256SUMS",
+            "sha512sums.txt",
+            "checksums.b2s",
+            "CRC32SUMS",
+            "checksums.sfv",
+        ] {
+            assert!(is_root_manifest_name(name), "{name}");
+        }
+        for name in [
+            "a.txt.sha256",
+            "release.sfv",
+            "SHA256SUMS.bak",
+            "notes.txt",
+            "sha256.txt",
+        ] {
+            assert!(!is_root_manifest_name(name), "{name}");
         }
     }
 }

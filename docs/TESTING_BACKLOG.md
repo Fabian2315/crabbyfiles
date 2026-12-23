@@ -168,6 +168,12 @@ app, the testing still owed before the app can be called done.
       Offline chief1111 tests cover create/verify round-trips
       for all nine algorithms, refusals, agent undo/redo
       algorithm preservation, and palette registry coverage on
+      Linux only. Sibling-manifest exclusion (2026-12-22,
+      chief lane 1): also confirm on a real download folder
+      shipping several manifests that creating one leaves the
+      siblings out (status skipped count) and both still
+      verify after either is regenerated; offline chief1811
+      tests cover exclusion/naming/keep-content boundaries on
       Linux only.
 ## Files folder customization owed (2026-12-22 05:11 EST, chief/0511-lane1b)
 - [ ] Real-Windows proof: desktop.ini written by Crabby
