@@ -11,6 +11,22 @@ pub enum Locale {
     Es,
 }
 
+/// Encoding/modifier suffix (`UTF-8`, `euro`): starts
+/// and ends alphanumeric, no consecutive separators;
+/// punctuation-only suffixes are junk.
+fn valid_locale_suffix(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && s.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+        && !s.contains("--")
+        && !s.contains("__")
+        && !s.contains("-_")
+        && !s.contains("_-")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
 impl Locale {
     pub fn parse(s: &str) -> Option<Self> {
         // POSIX names carry an `@modifier` suffix
@@ -23,11 +39,7 @@ impl Locale {
             None => (s, None),
         };
         if let Some(m) = modifier {
-            if m.is_empty()
-                || !m
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-            {
+            if !valid_locale_suffix(m) {
                 return None;
             }
         }
@@ -36,21 +48,55 @@ impl Locale {
             None => (base, None),
         };
         if let Some(e) = encoding {
-            if e.is_empty()
-                || !e
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-            {
+            if !valid_locale_suffix(e) {
                 return None;
             }
         }
         let mut tokens = base.split(['-', '_']);
         let lang = tokens.next().unwrap_or("").to_ascii_lowercase();
         let subtags: Vec<&str> = tokens.collect();
-        if subtags
-            .iter()
-            .any(|t| t.is_empty() || !t.chars().all(|c| c.is_ascii_alphanumeric()))
-        {
+        // Subtags have shapes (BCP 47 / POSIX): script is
+        // 4 letters, region 2 letters or 3 digits, variant
+        // 5-8 alphanumerics or digit+3; "fr-1", "fr-a",
+        // "fr-abcdefghij" and unbounded subtag chains are
+        // junk no locale writer produced. POSIX also
+        // allows a trailing POSIX variant (en_US_POSIX).
+        // Sequence: optional script, optional region,
+        // then variants; repeated regions/scripts
+        // (fr-FR-FR) are junk.
+        let mut stage = 0u8; // 0 script, 1 region, 2 variant
+        let mut seen_variants: Vec<String> = Vec::new();
+        let mut shape_ok = subtags.len() <= 4;
+        for t in &subtags {
+            let alpha = t.chars().all(|c| c.is_ascii_alphabetic());
+            let digit = t.chars().all(|c| c.is_ascii_digit());
+            let alnum = t.chars().all(|c| c.is_ascii_alphanumeric());
+            let kind = if t.len() == 4 && alpha && stage == 0 {
+                stage = 1;
+                0
+            } else if (t.len() == 2 && alpha || t.len() == 3 && digit) && stage <= 1 {
+                stage = 2;
+                1
+            } else if alnum
+                && ((5..=8).contains(&t.len()) && t.chars().any(|c| c.is_ascii_alphabetic())
+                    || t.len() == 4 && t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            {
+                stage = 2;
+                2
+            } else {
+                shape_ok = false;
+                break;
+            };
+            if kind == 2 {
+                let folded = t.to_ascii_lowercase();
+                if seen_variants.contains(&folded) {
+                    shape_ok = false;
+                    break;
+                }
+                seen_variants.push(folded);
+            }
+        }
+        if !shape_ok {
             return None;
         }
         // The language token itself is exact (2-3 letters,

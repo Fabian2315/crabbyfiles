@@ -411,9 +411,11 @@ mod tests {
             crate::Gallery::new(vec![PathBuf::from("/p/a.jpg")], 0),
             control_perms(),
         );
-        api.gallery
-            .paths
-            .resize(crate::agent::MAX_GALLERY + 1, PathBuf::from("/p/a.jpg"));
+        // Proof15: distinct paths (duplicates dedupe in
+        // the effective gallery).
+        api.gallery.paths = (0..=crate::agent::MAX_GALLERY)
+            .map(|i| PathBuf::from(format!("/p/{i}.jpg")))
+            .collect();
         let health = api.health().unwrap();
         assert_eq!(health.total, crate::agent::MAX_GALLERY);
         assert!(!health.consistent, "over-cap gallery is not consistent");
@@ -871,10 +873,10 @@ mod tests {
         jpeg.extend([1, 1]);
         jpeg.extend_from_slice(&profile);
         jpeg.extend([0xFF, 0xD9]);
-        assert_eq!(
-            crate::color_info(&jpeg).map(|c| c.conversion),
-            Some(crate::Conversion::NotConverted)
-        );
+        // Proof15: a forged tag offset makes the profile
+        // unaccounted as a whole; extraction refuses it
+        // rather than reporting it not-converted.
+        assert!(crate::color_info(&jpeg).is_none());
     }
 
     #[test]

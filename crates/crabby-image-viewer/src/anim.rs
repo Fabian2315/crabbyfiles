@@ -223,7 +223,16 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
                     }
                 }
                 if label == 0xF9 {
-                    if gce_pending || data.get(pos + 2) != Some(&4) {
+                    // Exactly one 4-byte block + terminator,
+                    // disposal 0..=3, no reserved bits:
+                    // disposal 7 played as "other".
+                    let packed_gce = data.get(pos + 3).copied().unwrap_or(0xFF);
+                    if gce_pending
+                        || data.get(pos + 2) != Some(&4)
+                        || data.get(pos + 7) != Some(&0)
+                        || (packed_gce >> 2) & 0x07 > 3
+                        || packed_gce & 0xE0 != 0
+                    {
                         return Some((MAX_ANIM_FRAMES + 1, w, h));
                     }
                     gce_pending = true;
@@ -367,7 +376,19 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
                         break;
                     }
                     match &sub[0..4] {
-                        b"VP8 " | b"VP8L" => images += 1,
+                        b"VP8 " | b"VP8L" => {
+                            images += 1;
+                            // The inner bitstream header, not
+                            // the ANMF rect, sizes the decode:
+                            // a 1x1 rect around a 10000x10000
+                            // VP8L bypassed the pixel budget.
+                            let kind: [u8; 4] = sub[0..4].try_into().unwrap();
+                            if crate::hostile::webp_image_dims(&kind, &sub[8..8 + sub_len])
+                                != Some((fw, fh))
+                            {
+                                invalid = true;
+                            }
+                        }
                         b"ALPH" => {
                             alphs += 1;
                             if images > 0 {

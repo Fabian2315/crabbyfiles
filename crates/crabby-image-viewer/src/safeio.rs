@@ -226,6 +226,22 @@ pub fn write_atomic_private(
                 ),
             ));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                // Rename would silently break the hardlink:
+                // the other name keeps stale contents while
+                // save reports success.
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{what}: refusing to replace hardlinked file {}",
+                        display_sanitized(path)
+                    ),
+                ));
+            }
+        }
         if meta.len() > max_existing {
             return Err(too_large(
                 &format!("{what}: existing file not clobbered; it"),

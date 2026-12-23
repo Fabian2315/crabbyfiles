@@ -783,7 +783,42 @@ impl DuplicateScan {
             {
                 continue;
             }
-            let threshold = group.max_distance.min(64);
+            // max_distance is the largest pairwise hash
+            // distance: past 64 it is impossible, not a
+            // threshold to clamp. Keeper must be the
+            // recommended one (most pixels, sharpest,
+            // largest, earliest); a forged keeper marked
+            // the best photo reclaimable.
+            if group.max_distance > 64 {
+                continue;
+            }
+            let recommended = members
+                .iter()
+                .max_by(|a, b| {
+                    a.pixels()
+                        .cmp(&b.pixels())
+                        .then_with(|| {
+                            a.sharpness
+                                .partial_cmp(&b.sharpness)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .then_with(|| a.bytes.cmp(&b.bytes))
+                        .then_with(|| b.index.cmp(&a.index))
+                })
+                .map(|f| f.index);
+            if recommended != Some(group.keeper) {
+                continue;
+            }
+            // Claimed distance must match the facts too.
+            let actual_max = members
+                .iter()
+                .flat_map(|a| members.iter().map(move |b| hamming(a.dhash, b.dhash)))
+                .max()
+                .unwrap_or(0);
+            if actual_max != group.max_distance {
+                continue;
+            }
+            let threshold = group.max_distance;
             let mut reached = vec![false; members.len()];
             reached[0] = true;
             let mut frontier = vec![0usize];

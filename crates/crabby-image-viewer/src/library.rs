@@ -291,14 +291,25 @@ impl PhotoLibrary {
         self.photos.iter_mut().find(|p| p.id == id)
     }
 
+    /// Internal mutators that cannot change path/id use
+    /// this so they do not dirty the path index (dirtying
+    /// made insert+set_favorite loops rebuild the index
+    /// per photo: quadratic with long paths).
+    fn entry_mut(&mut self, id: u64) -> Option<&mut PhotoEntry> {
+        self.photos.iter_mut().find(|p| p.id == id)
+    }
+
     fn refresh_index(&mut self) {
         if self.index_dirty {
-            self.path_index = self
-                .photos
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (normalized_path(&p.path), i))
-                .collect();
+            // First occurrence wins: get_mut can move a
+            // later entry onto an earlier path, and
+            // last-wins collect made insert() return the
+            // mutated duplicate's id for the original.
+            let mut index = std::collections::HashMap::with_capacity(self.photos.len());
+            for (i, p) in self.photos.iter().enumerate() {
+                index.entry(normalized_path(&p.path)).or_insert(i);
+            }
+            self.path_index = index;
             self.index_dirty = false;
         }
     }
@@ -370,7 +381,7 @@ impl PhotoLibrary {
     }
 
     pub fn set_favorite(&mut self, id: u64, favorite: bool) -> bool {
-        match self.get_mut(id) {
+        match self.entry_mut(id) {
             Some(p) => {
                 p.favorite = favorite;
                 true
@@ -380,7 +391,7 @@ impl PhotoLibrary {
     }
 
     pub fn set_rating(&mut self, id: u64, rating: u8) -> bool {
-        match self.get_mut(id) {
+        match self.entry_mut(id) {
             Some(p) => {
                 p.rating = rating.min(5);
                 true
@@ -400,7 +411,7 @@ impl PhotoLibrary {
         if tag.is_empty() || tag.chars().count() > 128 || has_forbidden_text(tag) {
             return false;
         }
-        match self.get_mut(id) {
+        match self.entry_mut(id) {
             Some(p) => {
                 if p.tags.len() >= MAX_PHOTO_TAGS
                     || p.tags
@@ -418,7 +429,7 @@ impl PhotoLibrary {
 
     /// Remove a tag (case-insensitive). False when absent.
     pub fn remove_tag(&mut self, id: u64, tag: &str) -> bool {
-        match self.get_mut(id) {
+        match self.entry_mut(id) {
             Some(p) => {
                 let before = p.tags.len();
                 p.tags

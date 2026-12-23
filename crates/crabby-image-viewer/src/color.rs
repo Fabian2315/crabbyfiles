@@ -627,6 +627,10 @@ fn curve_len(t: &[u8]) -> Option<usize> {
         b"para" => {
             let kind = u16::from_be_bytes(t.get(8..10)?.try_into().ok()?);
             let nparams = [1usize, 3, 4, 5, 7].get(kind as usize).copied()?;
+            if t.len() != 12 + 4 * nparams {
+                return None;
+            }
+            // (para bodies are already 4-aligned)
             12 + nparams * 4
         }
         _ => return None,
@@ -642,8 +646,9 @@ fn parse_curves(t: &[u8], offset: usize) -> Option<Option<[Trc; 3]>> {
     let mut at = offset;
     for _ in 0..3 {
         let slice = t.get(at..)?;
-        curves.push(parse_trc(slice)?);
-        at += curve_len(slice)?;
+        let len = curve_len(slice)?;
+        curves.push(parse_trc(slice.get(..len)?)?);
+        at += len;
     }
     Some(Some([curves.remove(0), curves.remove(0), curves.remove(0)]))
 }
@@ -872,7 +877,7 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         .unwrap_or_else(|| "ICC profile".into());
     let xyz = |sig: &[u8; 4]| -> Option<[f64; 3]> {
         let t = tag(sig)?;
-        if t.len() < 20 || t.get(..4) != Some(b"XYZ ".as_slice()) {
+        if t.len() != 20 || t.get(..4) != Some(b"XYZ ".as_slice()) {
             return None;
         }
         Some([s15(&t[8..])?, s15(&t[12..])?, s15(&t[16..])?])
@@ -1011,30 +1016,74 @@ fn parse_desc(t: &[u8]) -> Option<String> {
             // megabytes of "name" the UI would carry whole.
             let s = t.get(12..12 + (n - 1).min(2048))?;
             let s: String = sanitize_profile_name(&String::from_utf8_lossy(s));
-            (!s.is_empty()).then_some(s)
+            if s.is_empty() {
+                return None;
+            }
+            // Unicode field after the ASCII text, when
+            // present, must agree: ASCII "sRGB" beside
+            // Unicode "Display P3" claimed passthrough.
+            let tail = &t[12 + n..];
+            if tail.len() >= 8 {
+                let count = u32::from_be_bytes(tail[4..8].try_into().ok()?) as usize;
+                if count > 0 {
+                    let raw = tail.get(8..8usize.checked_add(count.checked_mul(2)?)?)?;
+                    let units: Vec<u16> = raw
+                        .chunks_exact(2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
+                    let unicode = sanitize_profile_name(&String::from_utf16_lossy(&units));
+                    if !unicode.is_empty() && unicode != s {
+                        return None;
+                    }
+                }
+            } else if !tail.is_empty() {
+                return None;
+            }
+            Some(s)
         }
         b"mluc" => {
-            // Record count + record size must describe the
-            // record being read: count 0 with plausible
-            // bytes after it is not a name.
             let records = u32::from_be_bytes(t.get(8..12)?.try_into().ok()?);
             let record_size = u32::from_be_bytes(t.get(12..16)?.try_into().ok()?);
-            if records == 0 || record_size != 12 {
+            if records == 0 || records > 256 || record_size != 12 {
                 return None;
             }
-            // First record: language/country, length, offset.
-            let len = u32::from_be_bytes(t.get(24..28)?.try_into().ok()?) as usize;
-            let off = u32::from_be_bytes(t.get(28..32)?.try_into().ok()?) as usize;
-            if off < 16 + 12 || len % 2 != 0 || off.checked_add(len)? > t.len() {
-                return None;
+            // Every record validates; an English record
+            // decides the name (first-record trust let
+            // xxYY "sRGB" hide enUS "Display P3").
+            let mut english: Vec<String> = Vec::new();
+            let mut first: Option<String> = None;
+            for i in 0..records as usize {
+                let at = 16 + i * 12;
+                let lang = t.get(at..at + 2)?;
+                let len = u32::from_be_bytes(t.get(at + 4..at + 8)?.try_into().ok()?) as usize;
+                let off = u32::from_be_bytes(t.get(at + 8..at + 12)?.try_into().ok()?) as usize;
+                if off < 16 + records as usize * 12
+                    || len % 2 != 0
+                    || off.checked_add(len)? > t.len()
+                {
+                    return None;
+                }
+                let raw = t.get(off..off + len.min(4096))?;
+                let units: Vec<u16> = raw
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                let name = sanitize_profile_name(&String::from_utf16_lossy(&units));
+                if name.is_empty() {
+                    return None;
+                }
+                if first.is_none() {
+                    first = Some(name.clone());
+                }
+                if lang == b"en" && !english.contains(&name) {
+                    english.push(name);
+                }
             }
-            let raw = t.get(off..off.checked_add(len.min(4096))?)?;
-            let units: Vec<u16> = raw
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                .collect();
-            let s: String = sanitize_profile_name(&String::from_utf16_lossy(&units));
-            (!s.is_empty()).then_some(s)
+            match english.len() {
+                1 => english.into_iter().next(),
+                0 => first,
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -1044,6 +1093,18 @@ fn parse_trc(t: &[u8]) -> Option<Trc> {
     match t.get(..4)? {
         b"curv" => {
             let n = u32::from_be_bytes(t.get(8..12)?.try_into().ok()?) as usize;
+            // Exact body: a tail past the curve is
+            // unaccounted payload, not tone data.
+            let want = match n {
+                0 => 12,
+                1 => 14,
+                _ => 12usize.checked_add(n.checked_mul(2)?)?,
+            };
+            // Exact, plus zero alignment padding to a
+            // 4-byte boundary (embedded mAB curves).
+            if t.len() < want || t.len() > (want + 3) & !3 || t[want..].iter().any(|&b| b != 0) {
+                return None;
+            }
             if n == 0 {
                 Some(Trc::Gamma(1.0))
             } else if n == 1 {
@@ -1286,8 +1347,13 @@ pub fn color_info(data: &[u8]) -> Option<ColorInfo> {
     } else if is_srgb(&profile) {
         Conversion::SrgbPassthrough
     } else if profile.space == *b"RGB "
-        && ((profile.pcs == *b"XYZ " && profile.primaries.is_some() && profile.trc.is_some())
-            || profile.lut.is_some())
+        && (profile.lut.is_some()
+            // An unparseable A2B0 is authoritative: matrix
+            // fallback claimed conversion past it.
+            || (!profile.has_a2b0
+                && profile.pcs == *b"XYZ "
+                && profile.primaries.is_some()
+                && profile.trc.is_some()))
     {
         Conversion::ConvertedToSrgb
     } else {

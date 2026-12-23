@@ -731,7 +731,7 @@ mod tests {
     #[test]
     fn tiff_repeated_segment_decoded_once() {
         // Guard: 2000 1x1 tiles sharing one PackBits segment
-        // of 600k no-op bytes (no byte counts). Without
+        // of 600k no-op bytes. Without
         // segment memoisation this rescans the no-ops per
         // tile (~1.2e9 iterations from a 600 KB file).
         let mut segment = vec![0x80u8; 600_000];
@@ -749,6 +749,8 @@ mod tests {
                     (322, 4, 1, tlongs(&[1])),
                     (323, 4, 1, tlongs(&[1])),
                     (324, 4, 2000, tlongs(&vec![seg_at as u32; 2000])),
+                    // Proof15: byte counts are required.
+                    (325, 4, 2000, tlongs(&vec![600_002u32; 2000])),
                 ]
             },
             &segment,
@@ -934,6 +936,24 @@ mod tests {
     fn jpeg7(extra: Vec<u8>) -> Vec<u8> {
         let mut out = vec![0xFF, 0xD8];
         out.extend(extra);
+        // Proof15: strip/embed require defined tables.
+        out.extend(jpeg_seg7(0xDB, &{
+            let mut b = vec![0u8];
+            b.extend([16u8; 64]);
+            b
+        }));
+        out.extend(jpeg_seg7(0xC4, &{
+            let mut b = vec![0u8, 1];
+            b.extend([0u8; 15]);
+            b.push(0);
+            b
+        }));
+        out.extend(jpeg_seg7(0xC4, &{
+            let mut b = vec![0x10u8, 1];
+            b.extend([0u8; 15]);
+            b.push(0);
+            b
+        }));
         out.extend(jpeg_seg7(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]));
         out.extend(jpeg_seg7(0xDA, &[1, 1, 0, 0, 63, 0]));
         out.extend_from_slice(&[0x11, 0x22, 0xFF, 0xD9]);

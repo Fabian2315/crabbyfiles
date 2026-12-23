@@ -144,6 +144,24 @@ mod tests {
         let mut out = vec![0xFF, 0xD8];
         out.extend(extra);
         // SOF0 1x1, one component; SOS; entropy; EOI.
+        // Proof15: strip/embed require defined tables.
+        out.extend(jpeg_segment(0xDB, &{
+            let mut b = vec![0u8];
+            b.extend([16u8; 64]);
+            b
+        }));
+        out.extend(jpeg_segment(0xC4, &{
+            let mut b = vec![0u8, 1];
+            b.extend([0u8; 15]);
+            b.push(0);
+            b
+        }));
+        out.extend(jpeg_segment(0xC4, &{
+            let mut b = vec![0x10u8, 1];
+            b.extend([0u8; 15]);
+            b.push(0);
+            b
+        }));
         out.extend(jpeg_segment(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]));
         out.extend(jpeg_segment(0xDA, &[1, 1, 0, 0, 63, 0]));
         out.extend_from_slice(&[0x11, 0x22, 0xFF, 0xD9]);

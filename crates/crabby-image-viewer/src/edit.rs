@@ -430,12 +430,11 @@ impl EditStack {
         }
     }
 
-    pub fn is_identity(&self) -> bool {
-        // Semantic, without rewriting the stored stack
-        // (the panel's flip toggles are user state): both
-        // flips compose to a half turn, so turns=2 +
-        // flip_h + flip_v renders identity; sub-threshold
-        // straighten is skipped by render.
+    /// Render-canonical form: both flips compose to a
+    /// half turn, sub-threshold straighten is skipped
+    /// by render. Stored stack is untouched (the
+    /// panel's flip toggles are user state).
+    pub(crate) fn canonical(self) -> Self {
         let mut c = self.clamped();
         if c.flip_h && c.flip_v {
             c.quarter_turns = (c.quarter_turns + 2) % 4;
@@ -445,7 +444,15 @@ impl EditStack {
         if c.straighten_deg.abs() <= 0.001 {
             c.straighten_deg = 0.0;
         }
-        c == EditStack::default()
+        c
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.canonical() == EditStack::default()
+    }
+
+    pub(crate) fn render_equivalent(a: Self, b: Self) -> bool {
+        a.canonical() == b.canonical()
     }
 
     /// Output dimensions for a source, after crop + quarter turns.
@@ -763,6 +770,17 @@ impl EditHistory {
         let next = next.clamped();
         let filter = filter.normalized();
         if next == self.current && filter == self.current_filter {
+            return false;
+        }
+        // Semantic identity (both flips + half turn,
+        // sub-threshold straighten) renders the current
+        // image: recording it flooded history with
+        // no-op undo steps. Panel state still updates.
+        if filter == self.current_filter
+            && ((next.is_identity() && self.current.is_identity())
+                || EditStack::render_equivalent(next, self.current))
+        {
+            self.current = next;
             return false;
         }
         self.past.push((
@@ -1112,9 +1130,18 @@ impl Histogram {
     pub fn luma_percentile(&self, p: f32) -> u8 {
         let bin_total: u64 = self.luma.iter().map(|&n| n as u64).sum();
         let total = bin_total;
-        if total == 0 || !p.is_finite() {
+        if total == 0 || p.is_nan() {
             return 0;
         }
+        // Infinities clamp like finite out-of-range
+        // values; reporting black for +inf was false.
+        let p = if p == f32::INFINITY {
+            1.0
+        } else if p == f32::NEG_INFINITY {
+            0.0
+        } else {
+            p
+        };
         let target = (total as f64 * p.clamp(0.0, 1.0) as f64) as u64;
         let mut acc = 0u64;
         for (i, &n) in self.luma.iter().enumerate() {

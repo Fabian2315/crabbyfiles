@@ -824,7 +824,16 @@ fn header(t: &Tiff, entries: &[Entry], ifd_at: usize) -> Result<Header, String> 
             } else {
                 1
             };
-            let (start, end) = (offset as usize, (offset + len) as usize);
+            // Checked: BigTIFF LONG8 offset+count at
+            // i64::MAX overflowed (panic in debug, wrap
+            // in release) before any bounds check.
+            let Some(end_u64) = offset.checked_add(len) else {
+                return Err("TIFF segment offset + byte count overflows".into());
+            };
+            if offset > t.data.len() as u64 || end_u64 > t.data.len() as u64 {
+                return Err("TIFF segment runs past the end of the file".into());
+            }
+            let (start, end) = (offset as usize, end_u64 as usize);
             if protected.iter().any(|&(ps, pe)| start < pe && ps < end) {
                 return Err("TIFF segment data overlaps the image directory or tag values".into());
             }
@@ -1653,7 +1662,11 @@ fn check_byte_counts(h: &Header, total_segments: usize) -> Result<(), String> {
         ));
     }
     if !h.byte_counts_present {
-        return Ok(());
+        // Absent counts read to EOF and silently
+        // truncated unaccounted tail payload; the tag
+        // is required, so refuse rather than guess the
+        // segment extent.
+        return Err("TIFF is missing Strip/TileByteCounts".into());
     }
     if h.byte_counts.len() > total_segments {
         return Err(format!(
@@ -1742,6 +1755,10 @@ fn decode_jpeg_segments(data: &[u8], h: &Header) -> Result<Image, String> {
     // copying from a 9 MiB file. Bound total declared bytes,
     // and validate every segment before the pixel allocation.
     let mut aggregate_declared: u64 = 0;
+    // Proof15: identical shared segments are decoded
+    // once (memoised), so the declared-byte budget
+    // counts unique extents, not repetitions.
+    let mut seen_extents = std::collections::HashSet::new();
     for seg in 0..grid.total {
         let y0 = (seg / grid.across) * grid.seg_h;
         let stored_rows = if h.tile.is_some() {
@@ -1766,7 +1783,9 @@ fn decode_jpeg_segments(data: &[u8], h: &Header) -> Result<Image, String> {
             ));
         }
         if h.byte_counts_present {
-            aggregate_declared = aggregate_declared.saturating_add(declared as u64);
+            if seen_extents.insert((offset, declared)) {
+                aggregate_declared = aggregate_declared.saturating_add(declared as u64);
+            }
             if aggregate_declared > 1024 * 1024 * 1024 {
                 return Err(
                     "TIFF aggregate declared segment bytes exceed the decode budget".into(),
@@ -2067,8 +2086,38 @@ fn jpeg_segment_stream(raw: &[u8], tables: &[u8], exact: bool) -> Result<Vec<u8>
         .strip_prefix(&[0xff, 0xd8])
         .and_then(|b| b.strip_suffix(&[0xff, 0xd9]))
         .ok_or("TIFF JPEGTables is not an abbreviated JPEG stream (SOI..EOI)")?;
-    if body.windows(2).any(|w| w == [0xff, 0xda]) {
-        return Err("TIFF JPEGTables contains a scan (SOS)".into());
+    // Only table segments may splice: APPn/SOF/SOS in
+    // JPEGTables injected metadata/frame headers into
+    // every segment stream. Walk markers exactly; a
+    // literal FFDA inside a table payload is data, not
+    // a scan, so substring search is wrong both ways.
+    {
+        let mut i = 0usize;
+        while i < body.len() {
+            if body.get(i) != Some(&0xff) {
+                return Err("TIFF JPEGTables is not whole table segments".into());
+            }
+            let mut marker_at = i + 1;
+            while body.get(marker_at) == Some(&0xff) {
+                marker_at += 1;
+            }
+            let Some(&marker) = body.get(marker_at) else {
+                return Err("TIFF JPEGTables is truncated".into());
+            };
+            if !matches!(marker, 0xdb | 0xc4 | 0xcc | 0xdd) {
+                return Err(format!(
+                    "TIFF JPEGTables carries a non-table segment FF{marker:02X}"
+                ));
+            }
+            let (Some(&hi), Some(&lo)) = (body.get(marker_at + 1), body.get(marker_at + 2)) else {
+                return Err("TIFF JPEGTables is truncated".into());
+            };
+            let len = u16::from_be_bytes([hi, lo]) as usize;
+            if len < 2 || marker_at + 1 + len > body.len() {
+                return Err("TIFF JPEGTables segment overruns the tag".into());
+            }
+            i = marker_at + 1 + len;
+        }
     }
     let mut stream = Vec::with_capacity(2 + body.len() + raw.len() - 2);
     stream.extend_from_slice(&[0xff, 0xd8]);
@@ -2336,6 +2385,7 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
     {
         let mut aggregate_expected: u64 = 0;
         let mut aggregate_declared: u64 = 0;
+        let mut seen_extents = std::collections::HashSet::new();
         for seg in 0..total_segments {
             let plane = seg / per_plane;
             let within = seg % per_plane;
@@ -2361,7 +2411,9 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
                 ));
             }
             if h.byte_counts_present {
-                aggregate_declared = aggregate_declared.saturating_add(declared as u64);
+                if seen_extents.insert((offset, declared)) {
+                    aggregate_declared = aggregate_declared.saturating_add(declared as u64);
+                }
                 if aggregate_declared > 1024 * 1024 * 1024 {
                     return Err(
                         "TIFF aggregate declared segment bytes exceed the decode budget".into(),
