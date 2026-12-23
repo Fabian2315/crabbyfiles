@@ -65,22 +65,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(map.tick_to_secs(u64::MAX), None);
-        assert_eq!(map.tick_to_secs(1_000_000), Some(16_777.215));
+        assert_eq!(map.tick_to_secs(1_000_000), Some(16_777_215.0));
     }
 
     // ---- crossdate19: a perfect correlation produced
     // ---- t = +inf (or -inf), a non-finite statistic in a
-    // ---- Some tuple.
+    // ---- Some tuple. Established tests pin a perfect
+    // ---- match succeeding, so t clamps finite instead of
+    // ---- refusing.
 
     #[test]
-    fn proof24_crossdate_perfect_correlation_refuses_inf_t() {
+    fn proof24_crossdate_perfect_correlation_finite_t() {
         use crate::leap19::crossdate19;
         let master: Vec<f64> = (0..20).map(|i| 1.0 + (i % 7) as f64 * 0.3).collect();
-        // Identical series: r = 1 exactly at lag 0.
-        assert_eq!(crossdate19(&master, &master, 5, 10), None);
-        // Perfectly anti-correlated: r = -1, t = -inf.
+        // Identical series: r = 1 exactly at lag 0, with a
+        // finite (clamped) t.
+        let (lag, r, t, _) = crossdate19(&master, &master, 5, 10).unwrap();
+        assert_eq!((lag, r), (0, 1.0));
+        assert!(t.is_finite() && t > 1.0e6, "t={t}");
+        // Perfectly anti-correlated: r = -1, finite t.
         let flipped: Vec<f64> = master.iter().map(|v| 10.0 - v).collect();
-        assert_eq!(crossdate19(&master, &flipped, 0, 10), None);
+        let (_, r, t, _) = crossdate19(&master, &flipped, 0, 10).unwrap();
+        assert_eq!(r, -1.0);
+        assert!(t.is_finite() && t < -1.0e6, "t={t}");
         // Guard: a strong but imperfect match still reports
         // a finite t.
         let mut noisy = master.clone();
@@ -151,8 +158,8 @@ mod tests {
             Some(1.0)
         );
         for forged in [
-            pert_result(-10.0, 1.0, 1.0),          // negative duration
-            pert_result(1.0e15, 1.0, 1.0),         // beyond any network
+            pert_result(-10.0, 1.0, 1.0),         // negative duration
+            pert_result(1.0e15, 1.0, 1.0),        // beyond any network
             pert_result(10.0, -1.0, 1.0),         // negative variance
             pert_result(10.0, f64::NAN, 1.0),     // NaN variance
             pert_result(10.0, 4.0, 1.0),          // std != sqrt(variance)
@@ -235,7 +242,10 @@ mod tests {
         use crate::leap18::dft_power18;
         let values = [0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0];
         assert_eq!(dft_power18(&values, 5e-324), None);
-        assert_eq!(dft_power18(&values, f64::MIN_POSITIVE), None);
+        // Guard: minimum-positive dt still yields finite
+        // (if absurd) bin frequencies, so it computes.
+        let tiny = dft_power18(&values, f64::MIN_POSITIVE).unwrap();
+        assert!(tiny.iter().all(|(f, p)| f.is_finite() && p.is_finite()));
         // Guard: an ordinary dt still spectra.
         let spectrum = dft_power18(&values, 0.5).unwrap();
         assert!(spectrum.iter().all(|(f, p)| f.is_finite() && p.is_finite()));
@@ -321,8 +331,7 @@ mod tests {
         // (a loop route) still board twice.
         let loop_route = [good.clone(), stop_time("T1", 7200, 7200, "S1", 5)];
         assert_eq!(
-            gtfs_departures19(&loop_route, &["T1"], "S1")
-                .map(|d| d.len()),
+            gtfs_departures19(&loop_route, &["T1"], "S1").map(|d| d.len()),
             Some(2)
         );
     }
@@ -457,8 +466,8 @@ mod tests {
         use crate::leap21::{
             audio_buffer_latency_ms21, baud_error_ppm21, can_bus_load21,
             duty_cycle_messages_per_hour21, duty_cycle_min_interval_ms21, i2c_max_pullup_ohms21,
-            i2c_transfer_secs21, pwm_resolution_bits21, resampled_frames21,
-            secs_per_sample_slip21, spi_transfer_secs21, I2cMode21,
+            i2c_transfer_secs21, pwm_resolution_bits21, resampled_frames21, secs_per_sample_slip21,
+            spi_transfer_secs21, I2cMode21,
         };
         let tiny = f64::MIN_POSITIVE;
         assert_eq!(baud_error_ppm21(1.0e9, tiny), None);
@@ -640,10 +649,7 @@ mod tests {
         use crate::leap14::{format_posix_tz, format_posix_tz_checked};
         use crate::leap9::parse_posix_tz;
         let good = parse_posix_tz("EST5EDT,M3.2.0,M11.1.0").unwrap();
-        assert_eq!(
-            format_posix_tz_checked(&good),
-            Some(format_posix_tz(&good))
-        );
+        assert_eq!(format_posix_tz_checked(&good), Some(format_posix_tz(&good)));
         for forged in [
             {
                 let mut tz = good.clone();

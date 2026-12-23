@@ -262,19 +262,45 @@ pub fn compare_bmca(a: &BmcaDataset, b: &BmcaDataset) -> Ordering {
         .then_with(|| a.sender_port.cmp(&b.sender_port))
 }
 
+/// Whether a dataset carries only assigned 1588 values:
+/// a clockClass from the assigned set (the ranges
+/// [`ptp_clock_class_label`] names), a clockAccuracy of
+/// 0x20..=0x30 or 0xFE (unknown), and a sender port of at
+/// least 1. Reserved values sort *better* than real ones
+/// (class 0, accuracy 0x00), so a forged/reserved dataset
+/// must refuse rather than win an election (proof 24).
+fn bmca_dataset_valid15(dataset: &BmcaDataset) -> bool {
+    let class_ok = matches!(
+        dataset.clock_class,
+        6 | 7 | 13 | 14 | 52 | 58 | 68 | 70 | 80..=110 | 124 | 150..=180 | 187 | 193 | 248 | 255
+    );
+    let accuracy_ok =
+        (0x20..=0x30).contains(&dataset.clock_accuracy) || dataset.clock_accuracy == 0xFE;
+    class_ok && accuracy_ok && dataset.sender_port != 0
+}
+
 /// Index of the best master dataset, or `None` for an empty
-/// or oversized candidate list. Ties keep the earliest.
+/// or oversized candidate list, a list carrying a reserved
+/// dataset, or a list whose only candidates are class 255
+/// ("must not be master" clocks are ineligible, not
+/// electable). Ties keep the earliest.
 pub fn bmca_best(candidates: &[BmcaDataset]) -> Option<usize> {
-    if candidates.is_empty() || candidates.len() > MAX_PTP_PEERS {
+    if candidates.is_empty()
+        || candidates.len() > MAX_PTP_PEERS
+        || candidates.iter().any(|c| !bmca_dataset_valid15(c))
+    {
         return None;
     }
-    let mut best = 0usize;
-    for (i, cand) in candidates.iter().enumerate().skip(1) {
-        if compare_bmca(cand, &candidates[best]) == Ordering::Less {
-            best = i;
+    let mut best: Option<usize> = None;
+    for (i, cand) in candidates.iter().enumerate() {
+        if cand.clock_class == 255 {
+            continue;
+        }
+        if best.is_none_or(|b| compare_bmca(cand, &candidates[b]) == Ordering::Less) {
+            best = Some(i);
         }
     }
-    Some(best)
+    best
 }
 
 /// Human label for a 1588 clockClass value.
@@ -370,7 +396,21 @@ pub fn ptp_state_recommendation(
     {
         return None;
     }
+    if !bmca_dataset_valid15(own) {
+        return None;
+    }
+    // A stale remote is absent whatever it carried; a
+    // fresh reserved dataset is corrupt announce data and
+    // refuses, and a fresh class-255 clock must not be
+    // master so it cannot make this clock a slave
+    // (proof 24).
     let remote = best_remote.filter(|_| announce_age_secs <= timeout_secs);
+    if let Some(remote) = remote {
+        if !bmca_dataset_valid15(remote) {
+            return None;
+        }
+    }
+    let remote = remote.filter(|r| r.clock_class != 255);
     let slave_only = own.clock_class >= 248;
     Some(match remote {
         None => {
@@ -1031,6 +1071,14 @@ pub fn timing_mask_check15(mtie: &[MtiePoint15], mask: &[MaskPoint15]) -> Option
             worst_margin = margin;
             worst_tau = point.tau_secs;
         }
+    }
+    // An all-zero (or subnormal-against-huge-mask) series
+    // has an infinite margin ratio; refuse the non-finite
+    // statistic instead of reporting Some(.., inf, ..)
+    // (proof 24). A zero point beside a measured point
+    // keeps the honest finite worst margin.
+    if !worst_margin.is_finite() {
+        return None;
     }
     Some(MaskCheck15 {
         pass: violations == 0,

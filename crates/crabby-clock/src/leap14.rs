@@ -364,9 +364,36 @@ pub fn write_tzif(zone: &TzWriteZone, version: u8) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Checked form of [`tz_write_zone_from_parsed`]: `None`
+/// for a forged zone (oversized, unsorted, bad type index
+/// or abbreviation, unparseable footer), decided from the
+/// caps in `TzifZone::is_valid` before any clone, so a
+/// hostile zone cannot force an unbounded allocation
+/// (proof 24).
+pub fn tz_write_zone_from_parsed_checked(zone: &TzifZone) -> Option<TzWriteZone> {
+    if !zone.is_valid() {
+        return None;
+    }
+    let write_zone = tz_write_zone_from_parsed(zone);
+    validate_tz_write_zone(&write_zone).ok()?;
+    Some(write_zone)
+}
+
 /// Convenience: build a write-zone from a parsed zone
-/// (e.g. to re-emit at a newer version).
+/// (e.g. to re-emit at a newer version). A forged zone
+/// yields an empty, unwritable zone rather than an
+/// unbounded clone of its fields (proof 24); use
+/// [`tz_write_zone_from_parsed_checked`] to refuse
+/// explicitly.
 pub fn tz_write_zone_from_parsed(zone: &TzifZone) -> TzWriteZone {
+    if !zone.is_valid() {
+        return TzWriteZone {
+            transitions: Vec::new(),
+            types: Vec::new(),
+            leap_seconds: Vec::new(),
+            footer: None,
+        };
+    }
     TzWriteZone {
         transitions: zone
             .transitions
@@ -475,12 +502,19 @@ pub fn format_posix_tz(tz: &PosixTz) -> String {
     );
     if let Some(dst) = &tz.dst {
         out.push_str(&format_posix_name(&dst.name));
-        if dst.offset_secs.clamp(-86_400, 86_400)
-            != tz
-                .std_offset_secs
-                .clamp(-86_400, 86_400)
-                .saturating_add(3600)
-        {
+        let std_clamped = tz.std_offset_secs.clamp(-86_400, 86_400);
+        let dst_clamped = dst.offset_secs.clamp(-86_400, 86_400);
+        if dst_clamped == std_clamped && std_clamped + 3600 > 86_400 {
+            // A forged DST offset equal to standard at the
+            // +24h cap has no parseable "+1h" form; sanitise
+            // to std-1h explicitly so the output still
+            // parses back (proof 24).
+            out.push_str(&format_posix_offset(std_clamped - 3600));
+        } else if dst_clamped != std_clamped.saturating_add(3600) && dst_clamped != std_clamped {
+            // dst == std (forged) also omits the offset:
+            // the parser's std+1h default is the sanitised
+            // reading, where printing the equal offset
+            // produced text the parser refuses.
             out.push_str(&format_posix_offset(dst.offset_secs));
         }
         out.push(',');
@@ -489,6 +523,18 @@ pub fn format_posix_tz(tz: &PosixTz) -> String {
         out.push_str(&format_posix_rule(&dst.end));
     }
     out
+}
+
+/// Checked form of [`format_posix_tz`]: `None` for a
+/// forged struct instead of the legacy sanitising
+/// rewrite into a different, parseable zone (whose
+/// parse-back contract proof2 pins). Refuse-never-repair
+/// callers use this form (proof 24).
+pub fn format_posix_tz_checked(tz: &PosixTz) -> Option<String> {
+    if !tz.is_valid() {
+        return None;
+    }
+    Some(format_posix_tz(tz))
 }
 
 /// The next offset transition of a POSIX zone strictly

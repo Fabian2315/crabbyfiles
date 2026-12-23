@@ -2570,7 +2570,24 @@ impl TempoMap17 {
         Some(Self { ppq, events })
     }
     pub fn valid(&self) -> bool {
-        TempoMap17::new(self.ppq, self.events.clone()).as_ref() == Some(self)
+        // Check the cap before touching the events: the
+        // previous form cloned the whole vec into `new`
+        // first, so a forged oversized map paid an
+        // unbounded clone to be told it was invalid
+        // (proof 24).
+        self.ppq != 0
+            && self.ppq & 0x8000 == 0
+            && !self.events.is_empty()
+            && self.events.len() <= MAX_TEMPO_EVENTS17
+            && self.events[0].tick == 0
+            && self
+                .events
+                .windows(2)
+                .all(|pair| pair[1].tick > pair[0].tick)
+            && self
+                .events
+                .iter()
+                .all(|e| e.us_per_quarter != 0 && e.us_per_quarter <= 16_777_215)
     }
     /// Seconds at a tick: sum over segments, each segment
     /// `ticks * us_per_quarter / ppq` microseconds. Segment
@@ -2596,7 +2613,10 @@ impl TempoMap17 {
             }
         }
         let secs = micros / 1_000_000.0;
-        if secs.is_finite() {
+        // Bounded to the secs_to_tick domain: an unbounded
+        // tick otherwise read as a finite-but-absurd 1e26 s
+        // that cannot round-trip (proof 24).
+        if finite_in17(secs, 0.0, 1e12) {
             Some(secs)
         } else {
             None
@@ -2667,7 +2687,12 @@ impl TempoMap17 {
 /// the value takes 2/3. Exact integer results only —
 /// `None` when the PPQ cannot represent it exactly.
 pub fn midi_note_ticks17(ppq: u16, denominator: u32, dots: u32, triplet: bool) -> Option<u64> {
-    if ppq == 0 || !denominator.is_power_of_two() || denominator > 128 || dots > 3 {
+    if ppq == 0
+        || ppq & 0x8000 != 0
+        || !denominator.is_power_of_two()
+        || denominator > 128
+        || dots > 3
+    {
         return None;
     }
     // Whole note = 4*ppq ticks; value = whole / denominator.
