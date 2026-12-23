@@ -404,8 +404,8 @@ type IlocItem = (u32, u16, u16, Vec<(u64, u64)>);
 /// real payload hides.
 fn parse_iloc(bytes: &[u8], payload: usize, end: usize) -> Option<Vec<IlocItem>> {
     let version = *bytes.get(payload)?;
-    if version > 2 || end - payload < 6 {
-        return None;
+    if version > 2 || end - payload < 6 || bytes[payload + 1..payload + 4] != [0, 0, 0] {
+        return None; // reserved flags are zero in every version
     }
     let mut at = payload + 4; // version/flags
     let read = |bytes: &[u8], at: &mut usize, n: usize| -> Option<u64> {
@@ -462,6 +462,12 @@ fn parse_iloc(bytes: &[u8], payload: usize, end: usize) -> Option<Vec<IlocItem>>
         } else {
             read(bytes, &mut at, 2)? as u16
         };
+        if construction > 2 {
+            // Two defined bits (0 file, 1 idat, 2 item);
+            // reserved values name no construction a
+            // decoder can agree on, extents or none.
+            return None;
+        }
         let data_reference = read(bytes, &mut at, 2)? as u16;
         let base_offset = read(bytes, &mut at, base_offset_size)?;
         let extent_count = read(bytes, &mut at, 2)?;
@@ -768,10 +774,18 @@ fn clap_fits_canvas(
 /// keeping its crop inside its own item's canvas (the
 /// largest `ispe` when no association ties it to an
 /// item). Every `iloc` entry names a declared item and
-/// locates its payload inside this file (or `idat`),
-/// outside container structure (`ftyp`/`meta`, box
-/// headers), with no zero-length or within-item
-/// overlapping extents: external data references and
+/// locates its payload inside an `mdat` payload (or
+/// `idat`): an extent into any other box — container
+/// structure (`ftyp`/`meta` and its nested children, box
+/// headers) or a non-payload box's contents (`free`,
+/// `moov`, `uuid`, `styp`, ...) — claims bytes no
+/// decoder reads as that item's data. One `meta`, one
+/// `iinf`, and one `hdlr` (the `pict` handler, exactly
+/// formed) describe the image; duplicates, a `meta`
+/// nested in `meta`, and reserved full-box flags in
+/// `meta`/`iinf`/`iloc` fail closed rather than merge
+/// partial descriptions. Extents have no zero-length or
+/// within-item overlapping forms: external data references and
 /// item-offset construction are unverifiable here, and
 /// only a payload-less derivation (`iden`/`tmap`/`sato`)
 /// may state no extents. A `pitm` primary item, when present, is
@@ -800,25 +814,31 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut saw_iref = false;
     let mut iloc_items: Vec<IlocItem> = Vec::new();
     let mut saw_iloc = false;
+    let mut saw_meta = false;
+    let mut saw_iinf = false;
+    let mut saw_hdlr = false;
     let mut idat: Option<(usize, usize)> = None;
-    // Byte ranges that are container structure, not item
-    // payload: the whole ftyp/meta boxes, and every other
-    // top-level box's header. A file-offset iloc extent
-    // intersecting one claims structure bytes as coded
-    // data (the idat payload inside meta excepted: it is
-    // real item data however addressed).
-    let mut structure: Vec<(usize, usize)> = Vec::new();
+    // Byte ranges that are item payload: each top-level
+    // mdat box's payload (the idat payload inside meta is
+    // the other one, however addressed). A file-offset
+    // iloc extent outside every one of them claims
+    // container structure or a non-payload box's contents
+    // as coded data.
+    let mut payload_ranges: Vec<(usize, usize)> = Vec::new();
     let mut at = 0usize;
     while at < bytes.len() {
         let (kind, payload, box_end) = isobmff_box(bytes, at, bytes.len())?;
-        if kind == b"ftyp" || kind == b"meta" {
-            structure.push((at, box_end));
-        } else {
-            structure.push((at, payload));
+        if kind == b"mdat" {
+            payload_ranges.push((payload, box_end));
         }
         if kind == b"meta" {
-            // Full box: version/flags precede the children.
-            if bytes.get(payload) != Some(&0) {
+            if saw_meta {
+                return None; // one meta describes the image
+            }
+            saw_meta = true;
+            // Full box: version/flags precede the children,
+            // both reserved-zero.
+            if bytes.get(payload..payload + 4) != Some(&[0, 0, 0, 0][..]) {
                 return None;
             }
             let mut child = payload + 4;
@@ -978,7 +998,14 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                         }
                     }
                     b"iinf" => {
+                        if saw_iinf {
+                            return None; // one item list per meta
+                        }
+                        saw_iinf = true;
                         let version = *bytes.get(payload)?;
+                        if bytes.get(payload + 1..payload + 4) != Some(&[0, 0, 0][..]) {
+                            return None; // reserved flags
+                        }
                         let (count, mut entry) = match version {
                             0 => (
                                 u16::from_be_bytes(
@@ -1090,6 +1117,30 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                             return None;
                         }
                         idat = Some((payload, child_end));
+                    }
+                    b"hdlr" => {
+                        if saw_hdlr {
+                            return None; // one handler per meta
+                        }
+                        saw_hdlr = true;
+                        // Full box, flags zero, pre_defined
+                        // zero, the picture handler, reserved
+                        // words zero, then a NUL-terminated
+                        // name. A handler naming another
+                        // medium (or a truncated form) is a
+                        // meta no picture decoder agrees on.
+                        let body = &bytes[payload..child_end];
+                        if body.len() < 25
+                            || body[..8] != [0; 8]
+                            || &body[8..12] != b"pict"
+                            || body[12..24] != [0; 12]
+                            || body[body.len() - 1] != 0
+                        {
+                            return None;
+                        }
+                    }
+                    b"meta" => {
+                        return None; // meta does not nest in meta
                     }
                     _ => {}
                 }
@@ -1399,12 +1450,12 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         }
     }
     // Every iloc entry names a declared item and locates
-    // its payload inside this file: file-offset extents
-    // within the bytes and outside container structure
-    // (ftyp/meta, top-level box headers — structure bytes
-    // claimed as coded data are where a decoder and this
-    // walk disagree; the idat payload is real item data
-    // however addressed), idat extents within a present
+    // its payload inside an mdat payload (the idat
+    // payload inside meta is real item data however
+    // addressed): an extent into container structure or
+    // a non-payload box's contents claimed as coded data
+    // is where a decoder and this walk disagree, and
+    // idat extents lie within a present
     // idat. An external data reference or item-offset
     // construction points at payload this walk cannot
     // see, and an entry stating no extents locates
@@ -1441,14 +1492,12 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                 return None;
             }
             if *construction == 0 {
-                let in_idat = idat.is_some_and(|(start, idat_end)| {
+                let in_payload = idat.is_some_and(|(start, idat_end)| {
                     offset >= start as u64 && end <= idat_end as u64
-                });
-                if !in_idat
-                    && structure
-                        .iter()
-                        .any(|&(start, stop)| offset < stop as u64 && (start as u64) < end)
-                {
+                }) || payload_ranges
+                    .iter()
+                    .any(|&(start, stop)| offset >= start as u64 && end <= stop as u64);
+                if !in_payload {
                     return None;
                 }
             }
@@ -7503,5 +7552,328 @@ mod proof223b_tests {
                 "{label}"
             );
         }
+    }
+    // ---- proof227 seeded helpers ----
+    fn p227_hdlr(handler: &[u8; 4]) -> Vec<u8> {
+        let mut body = vec![0u8, 0, 0, 0]; // version/flags
+        body.extend_from_slice(&0u32.to_be_bytes()); // pre_defined
+        body.extend_from_slice(handler);
+        body.extend_from_slice(&[0u8; 12]); // reserved
+        body.push(0); // empty name
+        bx(b"hdlr", &body)
+    }
+    /// Raw iloc, offset/length sizes 4, one entry for
+    /// item 1 with the given version/flags/construction/
+    /// extents.
+    fn p227_iloc_raw(version: u8, flags: u8, construction: u16, extents: &[(u32, u32)]) -> Vec<u8> {
+        let mut body = vec![version, 0, 0, flags];
+        body.push(0x44);
+        body.push(0x00);
+        if version == 2 {
+            body.extend_from_slice(&1u32.to_be_bytes());
+            body.extend_from_slice(&1u32.to_be_bytes());
+        } else {
+            body.extend_from_slice(&1u16.to_be_bytes());
+            body.extend_from_slice(&1u16.to_be_bytes());
+        }
+        if version != 0 {
+            body.extend_from_slice(&construction.to_be_bytes());
+        }
+        body.extend_from_slice(&0u16.to_be_bytes()); // data_reference
+        body.extend_from_slice(&(extents.len() as u16).to_be_bytes());
+        for (offset, length) in extents {
+            body.extend_from_slice(&offset.to_be_bytes());
+            body.extend_from_slice(&length.to_be_bytes());
+        }
+        bx(b"iloc", &body)
+    }
+    /// p226 shape but the iloc is a raw meta child (extra)
+    /// instead of the table p_heic builds.
+    fn p227_heic_raw_iloc(iloc: &[u8]) -> Vec<u8> {
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        p_heic(
+            &items,
+            None,
+            None,
+            iloc,
+            &ispe(640, 480),
+            &[],
+            None,
+            b"hevc-data",
+        )
+    }
+
+    #[test]
+    fn proof227_heif_extents_only_in_payload_boxes() {
+        // proof226 refused extents into ftyp/meta and
+        // top-level headers, but a file-offset extent into
+        // the payload of any other top-level box (free,
+        // moov with nested structure, uuid, styp, skip)
+        // still claimed non-payload bytes as coded data.
+        // Item payload lives in mdat (or idat); an extent
+        // wholly inside one of those is the only located
+        // payload this walk can agree on with a decoder.
+        let probe_iloc: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(0, 9)])];
+        let probe = p226_heic(&[], probe_iloc);
+        let mdat_hdr = (p226_find(&probe, b"mdat") - 4) as usize;
+        for (kind, payload, label) in [
+            (
+                b"free" as &[u8; 4],
+                b"planted-data".to_vec(),
+                "extent into free payload",
+            ),
+            (
+                b"skip",
+                b"planted-data".to_vec(),
+                "extent into skip payload",
+            ),
+            (
+                b"uuid",
+                b"planted-data".to_vec(),
+                "extent into uuid payload",
+            ),
+            (
+                b"styp",
+                b"heic\0\0\0\0heic".to_vec(),
+                "extent into styp payload",
+            ),
+            (
+                b"moov",
+                bx(b"trak", b"planted-data"),
+                "extent into moov>trak nested structure",
+            ),
+            (
+                b"free",
+                bx(b"meta", &[0, 0, 0, 0, 9, 9, 9, 9]),
+                "extent into meta nested in free",
+            ),
+        ] {
+            let inserted = bx(kind, &payload);
+            // Rebuild with the extent aimed at the inserted
+            // box's payload (same prefix length: the iloc
+            // entry is fixed-width), then splice it in
+            // before mdat.
+            let at = (mdat_hdr + 8) as u32;
+            let iloc: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(at, 9)])];
+            let mut file = p226_heic(&[], iloc);
+            let tail = file.split_off(mdat_hdr);
+            file.extend_from_slice(&inserted);
+            file.extend_from_slice(&tail);
+            assert!(cover_from("image/heic", &file).is_none(), "{label}");
+            // Control: the same inserted box present, extent
+            // in the (shifted) mdat payload, stays accepted.
+            let at = (mdat_hdr + inserted.len() + 8) as u32;
+            let iloc: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(at, 9)])];
+            let mut file = p226_heic(&[], iloc);
+            let tail = file.split_off(mdat_hdr);
+            file.extend_from_slice(&inserted);
+            file.extend_from_slice(&tail);
+            assert!(
+                cover_from("image/heic", &file).is_some(),
+                "control with {label} box present"
+            );
+        }
+        // Already refused on base (proof226 whole-meta
+        // structure), pinned here by name: extents into
+        // nested meta children.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let hdlr = p227_hdlr(b"pict");
+        let valid = p226_heic(&hdlr, ok);
+        assert!(
+            cover_from("image/heic", &valid).is_some(),
+            "valid with hdlr"
+        );
+        for needle in [b"iinf" as &[u8], b"iloc", b"hdlr", b"iprp"] {
+            let at = p226_find(&valid, needle) + 4;
+            let iloc: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(at, 9)])];
+            assert!(
+                cover_from("image/heic", &p226_heic(&hdlr, iloc)).is_none(),
+                "extent into nested {} structure",
+                String::from_utf8_lossy(needle)
+            );
+        }
+    }
+
+    #[test]
+    fn proof227_heif_single_meta_iinf_hdlr() {
+        // One meta, one iinf, one hdlr: a second meta (or
+        // iinf) whose children complement the first was
+        // merged by the walk, so two partial descriptions
+        // neither decoder nor walk reads alone combined
+        // into an accepted cover. A nested meta inside
+        // meta was silently ignored, and hdlr was not
+        // read at all (duplicate, or a handler that is
+        // not the picture handler).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        assert!(
+            cover_from("image/heic", &p226_heic(&p227_hdlr(b"pict"), ok)).is_some(),
+            "single pict hdlr"
+        );
+        // Duplicate iinf with a disjoint item, nested meta,
+        // duplicate hdlr, wrong handler: raw meta children.
+        let mut iinf_body = vec![0u8, 0, 0, 0];
+        iinf_body.extend_from_slice(&1u16.to_be_bytes());
+        let mut infe = vec![2u8, 0, 0, 0];
+        infe.extend_from_slice(&9u16.to_be_bytes());
+        infe.extend_from_slice(&0u16.to_be_bytes());
+        infe.extend_from_slice(b"hvc1");
+        infe.push(0);
+        iinf_body.extend_from_slice(&bx(b"infe", &infe));
+        let dup_iinf = bx(b"iinf", &iinf_body);
+        let mut nested_meta_payload = vec![0u8, 0, 0, 0];
+        nested_meta_payload.extend_from_slice(&dup_iinf);
+        let nested_meta = bx(b"meta", &nested_meta_payload);
+        let mut dup_hdlr = p227_hdlr(b"pict");
+        dup_hdlr.extend_from_slice(&p227_hdlr(b"pict"));
+        for (extra, label) in [
+            (dup_iinf, "duplicate iinf, disjoint item"),
+            (nested_meta, "meta nested inside meta"),
+            (dup_hdlr, "duplicate hdlr"),
+            (p227_hdlr(b"vide"), "hdlr handler is not pict"),
+            (bx(b"hdlr", &[0, 0, 0, 0, 0, 0]), "truncated hdlr"),
+        ] {
+            assert!(
+                cover_from("image/heic", &p226_heic(&extra, ok)).is_none(),
+                "{label}"
+            );
+        }
+        // Split meta: iinf in the first meta, iloc+iprp in
+        // the second. Neither meta alone describes the
+        // cover; merged, the walk accepted it.
+        let make = |mdat_at: u32| -> Vec<u8> {
+            let mut iinf_body = vec![0u8, 0, 0, 0];
+            iinf_body.extend_from_slice(&1u16.to_be_bytes());
+            let mut infe = vec![2u8, 0, 0, 0];
+            infe.extend_from_slice(&1u16.to_be_bytes());
+            infe.extend_from_slice(&0u16.to_be_bytes());
+            infe.extend_from_slice(b"hvc1");
+            infe.push(0);
+            iinf_body.extend_from_slice(&bx(b"infe", &infe));
+            let mut meta1 = vec![0u8, 0, 0, 0];
+            meta1.extend_from_slice(&bx(b"iinf", &iinf_body));
+            let mut meta2 = vec![0u8, 0, 0, 0];
+            meta2.extend_from_slice(&p227_iloc_raw(1, 0, 0, &[(mdat_at, 9)]));
+            meta2.extend_from_slice(&e_iprp(&ispe(640, 480), &[]));
+            let mut out = bx(b"ftyp", b"heic\0\0\0\0heicmif1");
+            out.extend_from_slice(&bx(b"meta", &meta1));
+            out.extend_from_slice(&bx(b"meta", &meta2));
+            out
+        };
+        let mdat_at = (make(0).len() + 8) as u32;
+        let mut split = make(mdat_at);
+        split.extend_from_slice(&bx(b"mdat", b"hevc-data"));
+        assert!(
+            cover_from("image/heic", &split).is_none(),
+            "split duplicate meta boxes"
+        );
+        // Meta/iinf full-box flags are reserved-zero; only
+        // the version byte was checked. Mutate a valid file.
+        let valid = p226_heic(&[], ok);
+        for needle in [b"meta" as &[u8], b"iinf", b"iloc"] {
+            let mut bad = valid.clone();
+            let flags_at = (p226_find(&bad, needle) + 4 + 3) as usize;
+            bad[flags_at] = 1;
+            assert!(
+                cover_from("image/heic", &bad).is_none(),
+                "reserved flags set in {}",
+                String::from_utf8_lossy(needle)
+            );
+        }
+    }
+
+    #[test]
+    fn proof227_heif_iloc_construction_and_versions() {
+        // Construction method is two defined bits (0 file,
+        // 1 idat, 2 item); reserved values were refused
+        // only when extents existed to check them against,
+        // so a payload-less derivation carrying a reserved
+        // construction passed. Iloc versions 0 and 2 are
+        // defined layouts and stay accepted.
+        let items = [(1u16, b"hvc1" as &[u8; 4], 0u8), (4, b"iden", 0)];
+        let iref = e_iref(0, &[(b"dimg", 4, &[1])]);
+        for (construction, label) in [
+            (3u16, "reserved construction 3, no extents"),
+            (0x4000, "reserved construction bits, no extents"),
+            (0xFFFF, "reserved construction 0xffff, no extents"),
+        ] {
+            let iloc: &[(u16, u16, u16, &[(u32, u32)])] =
+                &[(1, 0, 0, &[(u32::MAX, 9)]), (4, construction, 0, &[])];
+            assert!(
+                cover_from(
+                    "image/heic",
+                    &p_heic(
+                        &items,
+                        None,
+                        Some(&iref),
+                        &[],
+                        &ispe(640, 480),
+                        &[],
+                        Some(iloc),
+                        b"hevc-data",
+                    )
+                )
+                .is_none(),
+                "{label}"
+            );
+        }
+        // Defined constructions with no extents on a
+        // derivation stay accepted (no payload to locate).
+        for construction in [0u16, 1, 2] {
+            let iloc: &[(u16, u16, u16, &[(u32, u32)])] =
+                &[(1, 0, 0, &[(u32::MAX, 9)]), (4, construction, 0, &[])];
+            assert!(
+                cover_from(
+                    "image/heic",
+                    &p_heic(
+                        &items,
+                        None,
+                        Some(&iref),
+                        &[],
+                        &ispe(640, 480),
+                        &[],
+                        Some(iloc),
+                        b"hevc-data",
+                    )
+                )
+                .is_some(),
+                "defined construction {construction}, no extents"
+            );
+        }
+        // Version 0 (no construction field) and version 2
+        // (u32 counts/IDs) raw iloc aimed at mdat: probe
+        // the mdat offset with a same-size table first.
+        for version in [0u8, 2] {
+            let probe = p227_heic_raw_iloc(&p227_iloc_raw(version, 0, 0, &[(0, 9)]));
+            let mdat_at = p226_find(&probe, b"mdat") + 4;
+            let file = p227_heic_raw_iloc(&p227_iloc_raw(version, 0, 0, &[(mdat_at, 9)]));
+            assert!(
+                cover_from("image/heic", &file).is_some(),
+                "iloc version {version} valid"
+            );
+            let bad = p227_heic_raw_iloc(&p227_iloc_raw(version, 1, 0, &[(mdat_at, 9)]));
+            assert!(
+                cover_from("image/heic", &bad).is_none(),
+                "iloc version {version} reserved flags"
+            );
+        }
+        // Already refused on base, pinned: duplicate idat,
+        // idat construction with a nonzero data reference.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut dup_idat = bx(b"idat", b"exif");
+        dup_idat.extend_from_slice(&bx(b"idat", b"exif"));
+        assert!(
+            cover_from("image/heic", &p226_heic(&dup_idat, ok)).is_none(),
+            "duplicate idat"
+        );
+        let idat = bx(b"idat", b"exif-data");
+        let bad_ref: &[(u16, u16, u16, &[(u32, u32)])] = &[(3, 1, 1, &[(0, 4)])];
+        assert!(
+            cover_from("image/heic", &p226_heic(&idat, bad_ref)).is_none(),
+            "idat construction, external data reference"
+        );
     }
 }
