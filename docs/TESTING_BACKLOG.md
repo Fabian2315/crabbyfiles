@@ -30,6 +30,19 @@ app, the testing still owed before the app can be called done.
 
 
 
+## Explorer JPEG EXIF editing owed (2026-12-22, chief lane 1)
+- [ ] Real camera-file corpus (Canon/Nikon/Sony/Apple/Google
+      JPEGs incl. MakerNote files, which currently refuse):
+      edit Title/Artist/Year/Comment, verify in Windows
+      Explorer Details, macOS Finder/Preview, exiftool and
+      Lightroom that values round-trip and GPS/thumbnail/
+      MakerNote handling is as documented; confirm
+      MakerNote refusal is acceptable or add offset-safe
+      MakerNote preservation.
+- [ ] Live Properties dialog proof (Light/Dark/Glass) editing
+      a JPEG's Details fields and comments-only strip, on
+      Linux VM and real Windows/macOS hardware.
+
 ## Notifications per-app sound owed (2026-12-22, chief lane 5)
 - [ ] Real sound engine / OS bridge honouring the recorded
       `SoundDecision` (theme sound-name lookup, volume,

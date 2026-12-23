@@ -173,6 +173,30 @@ nothing here claims real-Windows/Mac proof.
   `window=WxH` / `list-scroll=N`, debounced geometry saves,
   scroll resolved against the live list, `--window` override).
   Window position remains open: no platform position API.
+## Files/JPEG EXIF Details editing (2026-12-22, chief lane 1)
+
+- Closed: JPEG fields beyond Comment were read-only in
+  Properties (documented honest gap in
+  `docs/EXPLORER_PROPERTIES.md`). Core `properties` now reads
+  and edits Title/Artist/Year/Comment in EXIF (XPTitle/
+  XPAuthor/XPComment with legacy ImageDescription/Artist
+  synced or dropped when non-ASCII, DateTimeOriginal with
+  CreateDate fallback, UserComment read fallback, COM kept in
+  sync; EXIF segment created when absent) through the existing
+  `read_tags`/`edit_tags`/`batch_edit_tags` dispatch, so the
+  Properties dialog and agent `files.properties` gain it with
+  no catalog change. The TIFF graph (IFD chain, Exif/GPS/
+  Interop/SubIFDs, thumbnail/strip/tile blobs) is rebuilt
+  with recomputed offsets and unmanaged values byte-exact;
+  XMP and scan data verbatim. Comments-only strip also
+  removes XPComment/UserComment. VM tests only.
+- Still open: Album/Track/Genre/Composer have no EXIF
+  equivalent and refuse (Genre not mapped to XPKeywords);
+  MakerNote/BigTIFF/unknown TIFF types/duplicate EXIF refuse
+  rather than risk corruption; no real camera-file corpus,
+  Windows Explorer/Finder, or live-UI proof yet
+  (TESTING_BACKLOG).
+
 ## Files/PDF info dictionary (2026-12-22, chief lane 1)
 
 - Closed: PDF metadata was read-only in Properties (documented

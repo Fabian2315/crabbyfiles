@@ -4975,6 +4975,51 @@ mod tests {
     }
 
     #[test]
+    fn chief2311_jpeg_exif_title_edit_round_trip() {
+        // Explorer Details tab over JPEG EXIF: seed a title via
+        // core (creates the EXIF segment), see it in the dialog,
+        // edit it there, and read it back from disk.
+        let dir = std::env::temp_dir().join(format!("crabby-exif-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("a.jpg");
+        let mut jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 0x3F, 0, 0x42,
+        ];
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        std::fs::write(&photo, &jpeg).unwrap();
+        crabby_core::edit_tags(
+            &photo,
+            &[crabby_core::TagEdit::set(
+                crabby_core::TagField::Title,
+                "Harbour",
+            )],
+            crabby_core::TagEditOptions::default(),
+        )
+        .unwrap();
+        let mut app = App::new();
+        app.open_properties(vec![photo.clone()], 4);
+        {
+            let dlg = app.properties.as_ref().unwrap();
+            assert_eq!(dlg.tab, 4);
+            assert_eq!(dlg.tag_fields[0].text(), "Harbour");
+            assert!(!dlg.tag_format.is_empty());
+        }
+        if let Some(dlg) = &mut app.properties {
+            dlg.tag_fields[0].set_text("Harbour at dusk");
+            dlg.tag_edited[0] = true;
+        }
+        app.apply_properties();
+        let tags = crabby_core::read_tags(&photo).unwrap();
+        assert_eq!(
+            tags.get(crabby_core::TagField::Title),
+            Some("Harbour at dusk")
+        );
+        assert!(!app.properties.as_ref().unwrap().tag_dirty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn chief1241_customize_only_edited_fields_apply() {
         let mut dlg = dlg_with_mode(None);
         dlg.is_dir = true;

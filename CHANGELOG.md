@@ -16,6 +16,26 @@ version (currently 0.2.0, pre-release; packaging prep on
   NOAA-derived reference within two minutes, including four
   polar cases with solar noon and no sunrise or sunset.
   [#850](https://github.com/crabbyfiles/crabbyfiles/issues/850)
+### Files: JPEG EXIF Details editing (2026-12-22)
+- **JPEG Title/Artist/Year/Comment are writable in Properties**
+  (AI-assisted, Roshan-directed; chief lane 1), closing the
+  documented "JPEG fields beyond Comment are read-only" gap.
+  Core `properties` reads/edits EXIF XP tags with legacy
+  `ImageDescription`/`Artist` sync, `DateTimeOriginal` Year
+  (month/day/time preserved on year-only edits, calendar
+  validated), `UserComment` read fallback and COM sync,
+  creating the EXIF segment when absent, through the existing
+  tag dispatch (Properties dialog + agent `files.properties`,
+  no catalog change). The TIFF graph is rebuilt with
+  recomputed offsets: unmanaged entries, Exif/GPS/Interop/
+  SubIFDs, IFD1 thumbnail and strip/tile blobs preserved
+  byte-exact, XMP/scan verbatim; comments-only strip removes
+  COM + XPComment + UserComment. Honest limits:
+  Album/Track/Genre/Composer refuse (no EXIF equivalent),
+  MakerNote/BigTIFF/unknown TIFF types/duplicate EXIF refuse
+  before writing, corrupt EXIF still allows Comment-via-COM;
+  synthetic fixtures only, no camera corpus or
+  Windows/Finder proof yet.
 
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
