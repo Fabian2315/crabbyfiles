@@ -430,11 +430,12 @@ pub use mailbox::{
 };
 pub mod imap_esearch;
 pub use imap_esearch::{
-    capabilities_offer_search, parse_esearch_all, parse_esearch_line, parse_sort_line,
-    parse_thread_line, sort_keys_wire, validate_saved_ref, validate_search_charset, EsearchResult,
-    EsearchReturn, SortCriterion, SortKey, ThreadAlgorithm, ThreadTreeNode, MAX_CHARSET_BYTES,
-    MAX_ESEARCH_RANGES, MAX_IMAP_NUMBER, MAX_IMAP_THREAD_DEPTH, MAX_SORT_KEYS, MAX_SORT_RESULTS,
-    MAX_THREAD_NODES,
+    capabilities_offer_search, parse_esearch_all, parse_esearch_line, parse_partial_range,
+    parse_sort_line, parse_thread_line, sort_keys_wire, validate_saved_ref,
+    validate_search_charset, EsearchResult, EsearchReturn, PartialRange, PartialResult,
+    SortCriterion, SortKey, ThreadAlgorithm, ThreadTreeNode, MAX_CHARSET_BYTES, MAX_ESEARCH_RANGES,
+    MAX_IMAP_NUMBER, MAX_IMAP_THREAD_DEPTH, MAX_PARTIAL_PAGE, MAX_RELEVANCY_SCORES, MAX_SORT_KEYS,
+    MAX_SORT_RESULTS, MAX_THREAD_NODES,
 };
 pub mod search_index;
 pub mod threading;

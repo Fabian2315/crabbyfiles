@@ -1,6 +1,8 @@
 //! IMAP server-side search/sort/thread extensions: ESEARCH
 //! (RFC 4731), ESORT (RFC 5267), SEARCHRES (RFC 5182), SORT and
-//! THREAD (RFC 5256, DISPLAYFROM/DISPLAYTO RFC 5957).
+//! THREAD (RFC 5256, DISPLAYFROM/DISPLAYTO RFC 5957), PARTIAL
+//! paged SEARCH/FETCH (RFC 9394), and FUZZY search with
+//! RELEVANCY scores (RFC 6203).
 //!
 //! Until now every search was plain `UID SEARCH`, which
 //! transfers the full UID list even when the caller only needs
@@ -10,15 +12,18 @@
 //! This module is the model/parser half; the wire commands
 //! live on `ImapClient` in [`crate::protocol`]
 //! (`esearch`, `sort_search`, `esort_search`, `thread_search`,
-//! `fetch_saved_headers`, `store_saved_flags`, `copy_saved`,
-//! `move_saved`), each capability-gated by name so an
+//! `fetch_headers_partial`, `fetch_saved_headers`,
+//! `store_saved_flags`, `copy_saved`, `move_saved`), each
+//! capability-gated by name so an
 //! unadvertised extension is refused locally and nothing is
 //! sent.
 //!
 //! Honest limits: protocol layer only — sync and the GUI still
-//! use plain `UID SEARCH` plus local sort/thread; no PARTIAL
-//! (RFC 9394) or FUZZY (RFC 6203) return/search options; no
-//! real-server proof yet. Parsers are bounded and total:
+//! use plain `UID SEARCH` plus local sort/thread (no paged or
+//! fuzzy search surface in the GUI yet); no real-server proof
+//! yet. Fuzzy matching itself is server-defined (RFC 6203):
+//! this client only sends the FUZZY key and reads back the
+//! RELEVANCY scores, it never approximates matches locally. Parsers are bounded and total:
 //! hostile replies are refused by name, never panicked on and
 //! never silently clamped.
 
@@ -32,6 +37,12 @@ pub const MAX_SORT_RESULTS: usize = 100_000;
 pub const MAX_THREAD_NODES: usize = 100_000;
 pub const MAX_IMAP_THREAD_DEPTH: usize = 64;
 pub const MAX_SORT_KEYS: usize = 16;
+/// Largest PARTIAL page (RFC 9394) this client will request:
+/// a page is a window, not a mailbox dump, and the reply line
+/// cap would refuse a bigger one anyway.
+pub const MAX_PARTIAL_PAGE: u64 = 100_000;
+/// Most RELEVANCY scores (RFC 6203) accepted in one reply.
+pub const MAX_RELEVANCY_SCORES: usize = 100_000;
 pub const MAX_CHARSET_BYTES: usize = 64;
 /// IMAP nz-number is a 32-bit value (RFC 3501 section 9).
 pub const MAX_IMAP_NUMBER: u64 = 4_294_967_295;
@@ -41,6 +52,172 @@ fn invalid<T>(msg: impl Into<String>) -> MailResult<T> {
 }
 fn proto<T>(msg: impl Into<String>) -> MailResult<T> {
     Err(MailError::Protocol(msg.into()))
+}
+
+/// A PARTIAL range (RFC 9394 section 3.1): positions in the
+/// result list, counted either from the oldest result
+/// (`1:500` is the first page) or from the newest (`-1:-100`
+/// is the 100 most recent). Both endpoints are non-zero and
+/// share a sign; `500:400` and `400:500` are the same range
+/// and normalise to one value here, as do `-500:-400` and
+/// `-400:-500`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartialRange {
+    /// True when counted back from the newest result.
+    from_end: bool,
+    /// Nearer endpoint magnitude (`1` is the first/last
+    /// result); always `<= far`.
+    near: u64,
+    /// Farther endpoint magnitude.
+    far: u64,
+}
+
+impl PartialRange {
+    /// Page counted from the oldest result, e.g. `1:500`.
+    /// Endpoint order does not matter.
+    pub fn from_start(a: u64, b: u64) -> MailResult<Self> {
+        Self::new(false, a, b)
+    }
+    /// Page counted back from the newest result, given as
+    /// magnitudes: `from_end(1, 100)` is the wire `-1:-100`.
+    pub fn from_end(a: u64, b: u64) -> MailResult<Self> {
+        Self::new(true, a, b)
+    }
+    fn new(from_end: bool, a: u64, b: u64) -> MailResult<Self> {
+        if a == 0 || b == 0 || a > MAX_IMAP_NUMBER || b > MAX_IMAP_NUMBER {
+            return invalid(format!(
+                "PARTIAL range endpoints must be 1..={MAX_IMAP_NUMBER}, got {a}:{b}"
+            ));
+        }
+        let range = Self {
+            from_end,
+            near: a.min(b),
+            far: a.max(b),
+        };
+        if range.extent() > MAX_PARTIAL_PAGE {
+            return invalid(format!(
+                "PARTIAL page of {} exceeds the {MAX_PARTIAL_PAGE} request bound",
+                range.extent()
+            ));
+        }
+        Ok(range)
+    }
+    /// First page of `size` results from the oldest match.
+    pub fn first_page(size: u64) -> MailResult<Self> {
+        Self::from_start(1, size)
+    }
+    /// Newest `size` results (`-1:-size`).
+    pub fn last_page(size: u64) -> MailResult<Self> {
+        Self::from_end(1, size)
+    }
+    pub fn is_from_end(&self) -> bool {
+        self.from_end
+    }
+    /// Endpoint magnitudes `(near, far)`; `near` is the end
+    /// closest to the first (or, from-end, the last) result.
+    pub fn endpoints(&self) -> (u64, u64) {
+        (self.near, self.far)
+    }
+    /// How many result positions the range spans.
+    pub fn extent(&self) -> u64 {
+        self.far - self.near + 1
+    }
+    /// Wire form: `1:500` or `-1:-100`.
+    pub fn wire(&self) -> String {
+        if self.from_end {
+            format!("-{}:-{}", self.near, self.far)
+        } else {
+            format!("{}:{}", self.near, self.far)
+        }
+    }
+    /// The following page of the same size: older results for
+    /// a from-start range, older still for a from-end range
+    /// (magnitudes grow). `None` past the IMAP number bound.
+    pub fn next_page(&self) -> Option<Self> {
+        let extent = self.extent();
+        let near = self.near.checked_add(extent)?;
+        let far = self.far.checked_add(extent)?;
+        Self::new(self.from_end, near, far).ok()
+    }
+    /// The preceding page of the same size (toward the first
+    /// result, or toward the newest for a from-end range).
+    /// `None` when this page already starts at position 1:
+    /// pages never wrap or shrink silently.
+    pub fn prev_page(&self) -> Option<Self> {
+        let extent = self.extent();
+        if self.near <= extent {
+            return None;
+        }
+        Self::new(self.from_end, self.near - extent, self.far - extent).ok()
+    }
+}
+
+/// Parse a wire PARTIAL range (`1:500`, `-1:-100`). Mixed
+/// signs, zero, `*`, leading zeros, and pages past
+/// [`MAX_PARTIAL_PAGE`] are refused by name.
+pub fn parse_partial_range(text: &str) -> MailResult<PartialRange> {
+    let (a, b) = text
+        .split_once(':')
+        .ok_or_else(|| MailError::Protocol(format!("bad PARTIAL range {text:?}")))?;
+    let endpoint = |token: &str| -> MailResult<(bool, u64)> {
+        let (negative, digits) = match token.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, token),
+        };
+        Ok((negative, parse_number(digits, "PARTIAL range", false)?))
+    };
+    let (neg_a, a) = endpoint(a)?;
+    let (neg_b, b) = endpoint(b)?;
+    if neg_a != neg_b {
+        return proto(format!(
+            "PARTIAL range {text:?} mixes from-start and from-end endpoints"
+        ));
+    }
+    PartialRange::new(neg_a, a, b).map_err(|e| match e {
+        MailError::InvalidInput(msg) => MailError::Protocol(msg),
+        other => other,
+    })
+}
+
+/// One `PARTIAL (range results)` return data item
+/// (RFC 9394): the echoed range plus the sequence-set of
+/// that page, or `nil` when the whole range falls outside
+/// the result list (the server's `NIL`, kept distinct from
+/// a page that merely came back short at the end).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartialResult {
+    pub range: PartialRange,
+    /// Page members as wire-order inclusive ranges (sort
+    /// order for ESORT, mailbox order for SEARCH).
+    pub results: Vec<(u64, u64)>,
+    /// True when the server answered `NIL` (no results in
+    /// the requested range at all).
+    pub nil: bool,
+}
+
+impl PartialResult {
+    /// Messages in this page, from the ranges unexpanded.
+    pub fn count(&self) -> u64 {
+        self.results.iter().map(|(lo, hi)| hi - lo + 1).sum()
+    }
+    /// Expand the page in wire order, refusing (`None`)
+    /// rather than truncating past `cap`.
+    pub fn expand(&self, cap: usize) -> Option<Vec<u64>> {
+        if self.count() > cap as u64 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.count() as usize);
+        for (lo, hi) in &self.results {
+            out.extend(*lo..=*hi);
+        }
+        Some(out)
+    }
+    /// True when the page filled the whole requested range,
+    /// so a following page may exist. A short or NIL page
+    /// is the honest end-of-results signal.
+    pub fn is_full(&self) -> bool {
+        !self.nil && self.count() == self.range.extent()
+    }
 }
 
 /// `RETURN (...)` options for ESEARCH/ESORT (RFC 4731
@@ -55,6 +232,14 @@ pub struct EsearchReturn {
     pub count: bool,
     /// SEARCHRES: save the result as `$` server-side.
     pub save: bool,
+    /// PARTIAL (RFC 9394): one page of the results instead
+    /// of ALL. Mutually exclusive with `all` (a command must
+    /// not carry both), refused locally in `wire`.
+    pub partial: Option<PartialRange>,
+    /// RELEVANCY (RFC 6203): per-result scores 1..=100.
+    /// Only legal with a FUZZY search key; the client
+    /// methods enforce that pairing before sending.
+    pub relevancy: bool,
 }
 
 impl EsearchReturn {
@@ -71,28 +256,54 @@ impl EsearchReturn {
         }
     }
     pub fn is_empty(&self) -> bool {
-        !self.min && !self.max && !self.all && !self.count && !self.save
+        !self.min
+            && !self.max
+            && !self.all
+            && !self.count
+            && !self.save
+            && self.partial.is_none()
+            && !self.relevancy
+    }
+    /// One PARTIAL page and nothing else.
+    pub fn partial_only(range: PartialRange) -> Self {
+        Self {
+            partial: Some(range),
+            ..Self::default()
+        }
     }
     /// Wire form, e.g. `RETURN (MIN MAX COUNT)`.
     pub fn wire(&self) -> MailResult<String> {
         if self.is_empty() {
-            return invalid("ESEARCH RETURN needs at least one of MIN/MAX/ALL/COUNT/SAVE");
+            return invalid(
+                "ESEARCH RETURN needs at least one of MIN/MAX/ALL/COUNT/SAVE/PARTIAL/RELEVANCY",
+            );
         }
-        let mut parts = Vec::new();
+        if self.all && self.partial.is_some() {
+            // RFC 9394 section 3.1: at most one of PARTIAL
+            // and ALL in a single command.
+            return invalid("ESEARCH RETURN must not combine ALL with PARTIAL");
+        }
+        let mut parts: Vec<String> = Vec::new();
         if self.min {
-            parts.push("MIN");
+            parts.push("MIN".into());
         }
         if self.max {
-            parts.push("MAX");
+            parts.push("MAX".into());
         }
         if self.all {
-            parts.push("ALL");
+            parts.push("ALL".into());
         }
         if self.count {
-            parts.push("COUNT");
+            parts.push("COUNT".into());
         }
         if self.save {
-            parts.push("SAVE");
+            parts.push("SAVE".into());
+        }
+        if let Some(range) = self.partial {
+            parts.push(format!("PARTIAL {}", range.wire()));
+        }
+        if self.relevancy {
+            parts.push("RELEVANCY".into());
         }
         Ok(format!("RETURN ({})", parts.join(" ")))
     }
@@ -112,6 +323,12 @@ pub struct EsearchResult {
     pub max: Option<u64>,
     pub count: Option<u64>,
     pub all: Vec<(u64, u64)>,
+    /// PARTIAL page (RFC 9394), when requested and returned.
+    pub partial: Option<PartialResult>,
+    /// RELEVANCY scores (RFC 6203), one per returned result
+    /// in the same order; `Some(vec![])` is the server's
+    /// empty score list, distinct from not requested.
+    pub relevancy: Option<Vec<u8>>,
     /// Return data this client does not model (name + value
     /// token), preserved verbatim instead of dropped.
     pub unknown: Vec<(String, String)>,
@@ -338,6 +555,18 @@ pub fn parse_esearch_line(line: &str) -> MailResult<Option<EsearchResult>> {
                 }
                 result.all = parse_esearch_all(value)?;
             }
+            "PARTIAL" => {
+                if result.partial.is_some() {
+                    return proto("duplicate PARTIAL in ESEARCH reply");
+                }
+                result.partial = Some(parse_partial_data(value)?);
+            }
+            "RELEVANCY" => {
+                if result.relevancy.is_some() {
+                    return proto("duplicate RELEVANCY in ESEARCH reply");
+                }
+                result.relevancy = Some(parse_relevancy_scores(value)?);
+            }
             _ => {
                 if result.unknown.len() >= 32 {
                     return proto("too many unknown ESEARCH return data items");
@@ -393,7 +622,97 @@ pub fn parse_esearch_line(line: &str) -> MailResult<Option<EsearchResult>> {
             }
         }
     }
+    if let Some(partial) = &result.partial {
+        if partial.count() > partial.range.extent() {
+            result.warnings.push(format!(
+                "ESEARCH PARTIAL page holds {} results for a {}-position range {}",
+                partial.count(),
+                partial.range.extent(),
+                partial.range.wire()
+            ));
+        }
+        if let Some(count) = result.count {
+            if partial.count() > count {
+                result.warnings.push(format!(
+                    "ESEARCH PARTIAL page holds {} results but COUNT is {count}",
+                    partial.count()
+                ));
+            }
+        }
+    }
+    if let Some(scores) = &result.relevancy {
+        // Scores pair with whichever result list came back:
+        // ALL when present, else the PARTIAL page.
+        let paired = result
+            .all_count()
+            .or_else(|| result.partial.as_ref().map(|p| p.count()));
+        if let Some(paired) = paired {
+            if scores.len() as u64 != paired {
+                result.warnings.push(format!(
+                    "ESEARCH RELEVANCY holds {} scores for {paired} results",
+                    scores.len()
+                ));
+            }
+        }
+    }
     Ok(Some(result))
+}
+
+/// Parse the parenthesised PARTIAL return data:
+/// `(1:500 2,4,6)` or `(24000:24500 NIL)` (RFC 9394).
+fn parse_partial_data(value: &str) -> MailResult<PartialResult> {
+    let inner = value
+        .strip_prefix('(')
+        .and_then(|v| v.strip_suffix(')'))
+        .ok_or_else(|| {
+            MailError::Protocol(format!(
+                "PARTIAL return data is not parenthesised: {value:?}"
+            ))
+        })?;
+    let mut fields = inner.split_whitespace();
+    let (Some(range), Some(results), None) = (fields.next(), fields.next(), fields.next()) else {
+        return proto(format!(
+            "PARTIAL return data needs exactly a range and a result set: {value:?}"
+        ));
+    };
+    let range = parse_partial_range(range)?;
+    if results.eq_ignore_ascii_case("NIL") {
+        return Ok(PartialResult {
+            range,
+            results: Vec::new(),
+            nil: true,
+        });
+    }
+    Ok(PartialResult {
+        range,
+        results: parse_esearch_all(results)?,
+        nil: false,
+    })
+}
+
+/// Parse the RELEVANCY score list `(4 99 42)` (RFC 6203
+/// section 7): scores are 1..=100, the list may be empty.
+fn parse_relevancy_scores(value: &str) -> MailResult<Vec<u8>> {
+    let inner = value
+        .strip_prefix('(')
+        .and_then(|v| v.strip_suffix(')'))
+        .ok_or_else(|| {
+            MailError::Protocol(format!(
+                "RELEVANCY return data is not a score list: {value:?}"
+            ))
+        })?;
+    let mut out = Vec::new();
+    for token in inner.split_whitespace() {
+        if out.len() >= MAX_RELEVANCY_SCORES {
+            return proto("too many RELEVANCY scores in ESEARCH reply");
+        }
+        let score = parse_number(token, "RELEVANCY score", false)?;
+        if score > 100 {
+            return proto(format!("RELEVANCY score {score} outside 1..=100"));
+        }
+        out.push(score as u8);
+    }
+    Ok(out)
 }
 
 fn set_once(slot: &mut Option<u64>, value: u64, name: &str) -> MailResult<()> {
@@ -416,6 +735,9 @@ pub enum SortKey {
     To,
     DisplayFrom,
     DisplayTo,
+    /// RFC 6203: highest fuzzy relevancy first. Only legal
+    /// with a FUZZY search key; client methods enforce it.
+    Relevancy,
 }
 
 impl SortKey {
@@ -430,6 +752,7 @@ impl SortKey {
             SortKey::To => "TO",
             SortKey::DisplayFrom => "DISPLAYFROM",
             SortKey::DisplayTo => "DISPLAYTO",
+            SortKey::Relevancy => "RELEVANCY",
         }
     }
     pub fn parse(name: &str) -> Option<Self> {
@@ -443,6 +766,7 @@ impl SortKey {
             "TO" => SortKey::To,
             "DISPLAYFROM" => SortKey::DisplayFrom,
             "DISPLAYTO" => SortKey::DisplayTo,
+            "RELEVANCY" => SortKey::Relevancy,
             _ => return None,
         })
     }
@@ -908,9 +1232,163 @@ mod tests {
     }
 
     #[test]
+    fn partial_range_model_and_pages() {
+        let first = PartialRange::first_page(500).unwrap();
+        assert_eq!(first.wire(), "1:500");
+        assert_eq!(first.extent(), 500);
+        assert!(!first.is_from_end());
+        assert_eq!(first.next_page().unwrap().wire(), "501:1000");
+        assert_eq!(first.prev_page(), None, "no page before the first");
+        let second = first.next_page().unwrap();
+        assert_eq!(second.prev_page(), Some(first));
+
+        // Endpoint order normalises, both directions (RFC 9394).
+        assert_eq!(
+            PartialRange::from_start(500, 400).unwrap(),
+            PartialRange::from_start(400, 500).unwrap()
+        );
+        let last = PartialRange::last_page(100).unwrap();
+        assert_eq!(last.wire(), "-1:-100");
+        assert!(last.is_from_end());
+        assert_eq!(last.endpoints(), (1, 100));
+        // Next page from the end walks to older results.
+        assert_eq!(last.next_page().unwrap().wire(), "-101:-200");
+        assert_eq!(last.prev_page(), None);
+        assert_eq!(last.next_page().unwrap().prev_page(), Some(last));
+
+        assert_eq!(parse_partial_range("1:500").unwrap(), first);
+        assert_eq!(parse_partial_range("-100:-1").unwrap(), last);
+        assert_eq!(
+            parse_partial_range("4294967295:4294967295")
+                .unwrap()
+                .extent(),
+            1
+        );
+        for bad in [
+            "0:5",
+            "1:0",
+            "-0:-5",
+            "1:-5",
+            "-1:5",
+            "1:*",
+            "01:5",
+            "1:4294967296",
+            "1",
+            "1:2:3",
+            ":5",
+            "1:",
+            "-:5",
+            "1:100001",
+            " 1:5",
+            "1:5 ",
+            "+1:5",
+        ] {
+            assert!(parse_partial_range(bad).is_err(), "must refuse {bad:?}");
+        }
+        assert!(PartialRange::first_page(0).is_err());
+        assert!(PartialRange::last_page(MAX_PARTIAL_PAGE + 1).is_err());
+        // Page arithmetic stops at the IMAP number bound.
+        let edge = PartialRange::from_start(MAX_IMAP_NUMBER - 9, MAX_IMAP_NUMBER).unwrap();
+        assert_eq!(edge.next_page(), None);
+    }
+
+    #[test]
+    fn partial_and_relevancy_return_wire_and_parse() {
+        let opts = EsearchReturn {
+            count: true,
+            partial: Some(PartialRange::last_page(100).unwrap()),
+            relevancy: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            opts.wire().unwrap(),
+            "RETURN (COUNT PARTIAL -1:-100 RELEVANCY)"
+        );
+        assert!(!opts.is_empty());
+        let both = EsearchReturn {
+            all: true,
+            partial: Some(PartialRange::first_page(10).unwrap()),
+            ..Default::default()
+        };
+        assert!(both.wire().is_err(), "ALL + PARTIAL refused (RFC 9394)");
+
+        // RFC 9394 shapes: full page, short page, NIL page.
+        let r = parse_esearch_line("* ESEARCH (TAG \"a01\") UID PARTIAL (-1:-100 900:999)")
+            .unwrap()
+            .unwrap();
+        let page = r.partial.as_ref().unwrap();
+        assert_eq!(page.range, PartialRange::last_page(100).unwrap());
+        assert_eq!(page.count(), 100);
+        assert!(page.is_full());
+        assert!(!page.nil);
+        assert_eq!(page.expand(100).unwrap()[0], 900);
+        assert!(page.expand(99).is_none(), "cap refuses, never truncates");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+
+        let r = parse_esearch_line("* ESEARCH UID COUNT 23764 PARTIAL (23500:24000 1,2,3)")
+            .unwrap()
+            .unwrap();
+        assert!(!r.partial.as_ref().unwrap().is_full(), "short page = end");
+
+        let r = parse_esearch_line("* ESEARCH UID PARTIAL (24000:24500 NIL)")
+            .unwrap()
+            .unwrap();
+        let page = r.partial.as_ref().unwrap();
+        assert!(page.nil && page.count() == 0 && !page.is_full());
+
+        // RFC 6203 example: scores pair with ALL in order.
+        let r = parse_esearch_line("* ESEARCH (TAG \"B1\") ALL 1,5,10 RELEVANCY (4 99 42)")
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.relevancy, Some(vec![4, 99, 42]));
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        // ESORT partial + relevancy pairing.
+        let r = parse_esearch_line("* ESEARCH PARTIAL (1:3 42,9,34) RELEVANCY (99 42 4)")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            r.partial.as_ref().unwrap().expand(3).unwrap(),
+            vec![42, 9, 34]
+        );
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        // Empty score list is Some(empty), not absent.
+        let r = parse_esearch_line("* ESEARCH UID COUNT 0 RELEVANCY ()")
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.relevancy, Some(vec![]));
+
+        // Inconsistent but well-formed: warnings, not refusal.
+        let r = parse_esearch_line("* ESEARCH UID COUNT 2 PARTIAL (1:2 5,6,7) RELEVANCY (10)")
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.warnings.len(), 3, "{:?}", r.warnings);
+
+        for line in [
+            "* ESEARCH UID PARTIAL 1:5",
+            "* ESEARCH UID PARTIAL (1:5)",
+            "* ESEARCH UID PARTIAL (1:5 NIL NIL)",
+            "* ESEARCH UID PARTIAL (0:5 1,2)",
+            "* ESEARCH UID PARTIAL (1:-5 1,2)",
+            "* ESEARCH UID PARTIAL (1:5 2,*)",
+            "* ESEARCH UID PARTIAL (1:5 1) PARTIAL (6:9 2)",
+            "* ESEARCH UID RELEVANCY 99",
+            "* ESEARCH UID RELEVANCY (0)",
+            "* ESEARCH UID RELEVANCY (101)",
+            "* ESEARCH UID RELEVANCY (099)",
+            "* ESEARCH UID RELEVANCY (99 x)",
+            "* ESEARCH UID RELEVANCY (99) RELEVANCY (42)",
+        ] {
+            assert!(parse_esearch_line(line).is_err(), "must refuse {line:?}");
+        }
+        assert_eq!(SortKey::parse("relevancy"), Some(SortKey::Relevancy));
+        assert_eq!(SortKey::Relevancy.wire(), "RELEVANCY");
+    }
+
+    #[test]
     fn parsers_never_panic_on_prefixes_and_mutations() {
         let samples = [
             "* ESEARCH (TAG \"a142\") UID MIN 2 MAX 84 COUNT 3 ALL 2,84,882",
+            "* ESEARCH UID PARTIAL (-1:-100 900:999) RELEVANCY (4 99 42)",
             "* SORT 5 3 9 12",
             "* THREAD (2)(3 6 (4 23)(44 7 96))",
         ];

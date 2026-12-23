@@ -162,8 +162,8 @@ use foundation::tls_client::{RootStore, TlsConnectConfig, TlsStream};
 
 use crate::imap_esearch::{
     capabilities_offer_search, parse_esearch_line, parse_sort_line, parse_thread_line,
-    sort_keys_wire, validate_search_charset, EsearchResult, EsearchReturn, SortCriterion,
-    ThreadAlgorithm, ThreadTreeNode,
+    sort_keys_wire, validate_search_charset, EsearchResult, EsearchReturn, PartialRange,
+    SortCriterion, SortKey, ThreadAlgorithm, ThreadTreeNode,
 };
 use crate::quota::{
     capabilities_offer_quota, parse_quota_responses, quota_resources_from_capabilities,
@@ -1025,6 +1025,13 @@ pub struct ImapSearch {
     /// UID set/range criteria, e.g. `101:*` for incremental
     /// sync (validated as a UID set, no injection).
     pub uid_range: Option<String>,
+    /// RFC 6203 FUZZY: wrap the criteria above in one
+    /// `FUZZY (...)` search key and let the server match
+    /// inexactly (implementation-defined; results may vary
+    /// between searches). Needs at least one explicit
+    /// criterion and the `SEARCH=FUZZY` capability, both
+    /// enforced before anything is sent.
+    pub fuzzy: bool,
 }
 
 impl ImapSearch {
@@ -1088,9 +1095,16 @@ impl ImapSearch {
             parts.push(format!("UID {v}"));
         }
         if parts.is_empty() {
+            if self.fuzzy {
+                return invalid("FUZZY search needs at least one explicit criterion, not bare ALL");
+            }
             parts.push("ALL".into());
         }
-        Ok(parts.join(" "))
+        if self.fuzzy {
+            Ok(format!("FUZZY ({})", parts.join(" ")))
+        } else {
+            Ok(parts.join(" "))
+        }
     }
 }
 
@@ -1935,9 +1949,15 @@ impl<T: Transport> ImapClient<T> {
         Ok((info, lines))
     }
 
-    /// UID SEARCH in the selected folder.
+    /// UID SEARCH in the selected folder. A `fuzzy` criteria
+    /// set (RFC 6203) is refused locally unless the server
+    /// advertises `SEARCH=FUZZY`.
     pub fn search(&mut self, criteria: &ImapSearch) -> MailResult<Vec<u64>> {
-        let lines = self.command(&format!("UID SEARCH {}", criteria.to_criteria()?), None)?;
+        let wire = criteria.to_criteria()?;
+        if criteria.fuzzy {
+            self.require_search_cap("SEARCH=FUZZY")?;
+        }
+        let lines = self.command(&format!("UID SEARCH {wire}"), None)?;
         let mut out = Vec::new();
         for line in &lines {
             let upper = line.text.to_ascii_uppercase();
@@ -1974,6 +1994,17 @@ impl<T: Transport> ImapClient<T> {
     pub fn supports_searchres(&self) -> bool {
         capabilities_offer_search(&self.capabilities, "SEARCHRES")
     }
+    /// RFC 9394 PARTIAL (paged SEARCH/FETCH). The older
+    /// RFC 5267 `CONTEXT=SEARCH`/`CONTEXT=SORT` spellings
+    /// also accept the PARTIAL return option and are
+    /// honoured by the gates below.
+    pub fn supports_partial(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "PARTIAL")
+    }
+    /// RFC 6203 FUZZY search (`SEARCH=FUZZY`).
+    pub fn supports_fuzzy(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "SEARCH=FUZZY")
+    }
 
     fn require_search_cap(&mut self, capability: &str) -> MailResult<()> {
         if self.capabilities.is_empty() {
@@ -1985,6 +2016,53 @@ impl<T: Transport> ImapClient<T> {
             return Err(MailError::Unsupported(format!(
                 "server does not advertise IMAP {capability}"
             )));
+        }
+        Ok(())
+    }
+
+    /// Like `require_search_cap`, but any one of the named
+    /// capabilities satisfies the gate (PARTIAL vs the
+    /// RFC 5267 CONTEXT spellings).
+    fn require_any_search_cap(&mut self, capabilities: &[&str], what: &str) -> MailResult<()> {
+        if self.capabilities.is_empty() {
+            let _ = self.capability();
+        }
+        if !self.capabilities.is_empty()
+            && !capabilities
+                .iter()
+                .any(|cap| capabilities_offer_search(&self.capabilities, cap))
+        {
+            return Err(MailError::Unsupported(format!(
+                "server does not advertise IMAP {} (needed for {what})",
+                capabilities.join(" or ")
+            )));
+        }
+        Ok(())
+    }
+
+    /// Gates shared by ESEARCH/ESORT: SAVE needs SEARCHRES,
+    /// PARTIAL needs PARTIAL (or the RFC 5267 CONTEXT
+    /// spelling for this command), FUZZY criteria and the
+    /// RELEVANCY return option need SEARCH=FUZZY, and
+    /// RELEVANCY without a FUZZY key is refused locally
+    /// (RFC 6203 section 4) rather than sent for a BAD.
+    fn require_return_option_caps(
+        &mut self,
+        criteria: &ImapSearch,
+        options: EsearchReturn,
+        context_capability: &str,
+    ) -> MailResult<()> {
+        if options.save {
+            self.require_search_cap("SEARCHRES")?;
+        }
+        if options.partial.is_some() {
+            self.require_any_search_cap(&["PARTIAL", context_capability], "PARTIAL return option")?;
+        }
+        if options.relevancy && !criteria.fuzzy {
+            return invalid("RELEVANCY return option needs a FUZZY search key (RFC 6203)");
+        }
+        if criteria.fuzzy {
+            self.require_search_cap("SEARCH=FUZZY")?;
         }
         Ok(())
     }
@@ -2009,9 +2087,7 @@ impl<T: Transport> ImapClient<T> {
         self.require_selected("UID SEARCH RETURN")?;
         let wire = options.wire()?;
         self.require_search_cap("ESEARCH")?;
-        if options.save {
-            self.require_search_cap("SEARCHRES")?;
-        }
+        self.require_return_option_caps(criteria, options, "CONTEXT=SEARCH")?;
         let lines = self.command(
             &format!("UID SEARCH {wire} {}", criteria.to_criteria()?),
             None,
@@ -2038,8 +2114,15 @@ impl<T: Transport> ImapClient<T> {
     ) -> MailResult<Vec<u64>> {
         self.require_selected("UID SORT")?;
         validate_search_charset(charset)?;
+        let relevancy_sort = keys.iter().any(|k| k.key == SortKey::Relevancy);
+        if relevancy_sort && !criteria.fuzzy {
+            return invalid("RELEVANCY sort key needs a FUZZY search key (RFC 6203)");
+        }
         let keys = sort_keys_wire(keys)?;
         self.require_search_cap("SORT")?;
+        if criteria.fuzzy {
+            self.require_search_cap("SEARCH=FUZZY")?;
+        }
         let lines = self.command(
             &format!("UID SORT {keys} {charset} {}", criteria.to_criteria()?),
             None,
@@ -2065,12 +2148,13 @@ impl<T: Transport> ImapClient<T> {
     ) -> MailResult<EsearchResult> {
         self.require_selected("UID SORT RETURN")?;
         validate_search_charset(charset)?;
+        if keys.iter().any(|k| k.key == SortKey::Relevancy) && !criteria.fuzzy {
+            return invalid("RELEVANCY sort key needs a FUZZY search key (RFC 6203)");
+        }
         let keys = sort_keys_wire(keys)?;
         let wire = options.wire()?;
         self.require_search_cap("ESORT")?;
-        if options.save {
-            self.require_search_cap("SEARCHRES")?;
-        }
+        self.require_return_option_caps(criteria, options, "CONTEXT=SORT")?;
         let lines = self.command(
             &format!(
                 "UID SORT {wire} {keys} {charset} {}",
@@ -2101,6 +2185,9 @@ impl<T: Transport> ImapClient<T> {
         self.require_selected("UID THREAD")?;
         validate_search_charset(charset)?;
         self.require_search_cap(algorithm.capability())?;
+        if criteria.fuzzy {
+            self.require_search_cap("SEARCH=FUZZY")?;
+        }
         let lines = self.command(
             &format!(
                 "UID THREAD {} {charset} {}",
@@ -2223,14 +2310,14 @@ impl<T: Transport> ImapClient<T> {
         Ok(out)
     }
 
-    /// Headers + flags + size for a UID set (`1:*`, `4,9`, `12`).
-    /// BODY.PEEK so fetching never marks mail read server-side.
-    pub fn fetch_headers(&mut self, uid_set: &str) -> MailResult<Vec<RemoteMessage>> {
-        // MODSEQ is only a legal FETCH item with CONDSTORE
-        // active; asking otherwise earns a BAD on strict
-        // servers, so it rides along only then. List headers
-        // ride along always so unsubscribe survives sync.
-        let items = if self.condstore_active {
+    /// Header FETCH items shared by `fetch_headers` and
+    /// `fetch_headers_partial`. MODSEQ is only a legal FETCH
+    /// item with CONDSTORE active; asking otherwise earns a
+    /// BAD on strict servers, so it rides along only then.
+    /// List headers ride along always so unsubscribe
+    /// survives sync.
+    fn header_items(&self) -> &'static str {
+        if self.condstore_active {
             "UID FLAGS MODSEQ INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS \
              (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES \
               LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID)]"
@@ -2238,8 +2325,69 @@ impl<T: Transport> ImapClient<T> {
             "UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS \
              (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES \
               LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID)]"
+        }
+    }
+
+    /// Headers + flags + size for a UID set (`1:*`, `4,9`, `12`).
+    /// BODY.PEEK so fetching never marks mail read server-side.
+    pub fn fetch_headers(&mut self, uid_set: &str) -> MailResult<Vec<RemoteMessage>> {
+        self.fetch(uid_set, self.header_items())
+    }
+
+    /// `UID FETCH <set> (headers) (PARTIAL range)` (RFC 9394
+    /// section 3.3): only the requested page of a UID set
+    /// whose size the caller does not know (e.g. `1:*` with
+    /// `-1:-30` for the newest 30) crosses the wire. With
+    /// `changed_since`, the RFC 7162 CHANGEDSINCE modifier
+    /// rides in the same modifier list — the server selects
+    /// the page first, then reports flag changes inside it —
+    /// and CONDSTORE must be active, exactly as for
+    /// [`ImapClient::fetch_changed_since`]. Refused locally,
+    /// nothing sent, when PARTIAL is not advertised.
+    pub fn fetch_headers_partial(
+        &mut self,
+        uid_set: &str,
+        range: PartialRange,
+        changed_since: Option<u64>,
+    ) -> MailResult<Vec<RemoteMessage>> {
+        self.require_selected("UID FETCH (PARTIAL)")?;
+        validate_uid_set(uid_set)?;
+        if changed_since == Some(0) {
+            return invalid("CHANGEDSINCE needs a non-zero modseq");
+        }
+        self.require_search_cap("PARTIAL")?;
+        let modifiers = match changed_since {
+            Some(modseq) => {
+                if self.selected_nomodseq {
+                    return Err(MailError::Unsupported(
+                        "folder has no permanent modseqs ([NOMODSEQ]); CHANGEDSINCE is unavailable"
+                            .into(),
+                    ));
+                }
+                if !self.condstore_active {
+                    return Err(MailError::Unsupported(
+                        "CONDSTORE is not active for the selected folder; enable it or SELECT (CONDSTORE) first"
+                            .into(),
+                    ));
+                }
+                format!("PARTIAL {} CHANGEDSINCE {modseq}", range.wire())
+            }
+            None => format!("PARTIAL {}", range.wire()),
         };
-        self.fetch(uid_set, items)
+        let lines = self.command(
+            &format!(
+                "UID FETCH {uid_set} ({}) ({modifiers})",
+                self.header_items()
+            ),
+            None,
+        )?;
+        let mut out = Vec::new();
+        for line in lines {
+            if let Some(msg) = parse_fetch_line(line) {
+                out.push(msg);
+            }
+        }
+        Ok(out)
     }
 
     /// Full RFC 5322 message for one UID, parsed via the existing
@@ -15937,6 +16085,217 @@ mod tests {
         assert!(sent.contains("UID STORE $ +FLAGS (\\Flagged)"), "{sent}");
         assert!(sent.contains("UID COPY $ \"Archive\""), "{sent}");
         assert!(sent.contains("UID MOVE $ \"Archive\""), "{sent}");
+        let _ = client.logout();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn partial_and_fuzzy_over_mock_server() {
+        use crate::imap_esearch::{EsearchReturn, PartialRange, SortCriterion, SortKey};
+        let caps = "IMAP4rev1 ESEARCH ESORT SORT PARTIAL SEARCH=FUZZY";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 5 EXISTS\r\n");
+                    send(w, "* OK [UIDVALIDITY 777] validity\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains("UID SORT RETURN") {
+                    send(w, "* ESEARCH UID PARTIAL (1:2 9,4) RELEVANCY (99 42)\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID SEARCH RETURN") {
+                    send(
+                        w,
+                        "* ESEARCH UID COUNT 5 PARTIAL (-1:-2 4,9) RELEVANCY (42 99)\r\n",
+                    );
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID SEARCH") {
+                    send(w, "* SEARCH 9 4\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID FETCH") {
+                    send(w, "* 4 FETCH (UID 4 FLAGS (\\Seen))\r\n");
+                    send(w, "* 5 FETCH (UID 9 FLAGS ())\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(client.supports_partial() && client.supports_fuzzy());
+        client
+            .login("alice@example.com", &Secret::new("fake-password"))
+            .unwrap();
+        client.select("INBOX").unwrap();
+        let fuzzy = ImapSearch {
+            subject_contains: Some("helo".into()),
+            fuzzy: true,
+            ..Default::default()
+        };
+        // Paged fuzzy ESEARCH: newest page plus scores.
+        let page = client
+            .esearch(
+                &fuzzy,
+                EsearchReturn {
+                    count: true,
+                    partial: Some(PartialRange::last_page(2).unwrap()),
+                    relevancy: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(page.count, Some(5));
+        assert_eq!(
+            page.partial.as_ref().unwrap().expand(2).unwrap(),
+            vec![4, 9]
+        );
+        assert_eq!(page.relevancy, Some(vec![42, 99]));
+        assert!(page.warnings.is_empty(), "{:?}", page.warnings);
+        // Top-2 by relevancy via ESORT PARTIAL (RFC 6203 ex. C3).
+        let top = client
+            .esort_search(
+                &fuzzy,
+                &[SortCriterion::new(SortKey::Relevancy)],
+                "UTF-8",
+                EsearchReturn {
+                    partial: Some(PartialRange::first_page(2).unwrap()),
+                    relevancy: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            top.partial.as_ref().unwrap().expand(2).unwrap(),
+            vec![9, 4],
+            "relevancy order kept"
+        );
+        assert_eq!(client.search(&fuzzy).unwrap(), vec![9, 4]);
+        // Paged FETCH of an unknown-size set.
+        let headers = client
+            .fetch_headers_partial("1:*", PartialRange::last_page(2).unwrap(), None)
+            .unwrap();
+        assert_eq!(
+            headers.iter().map(|m| m.uid).collect::<Vec<_>>(),
+            vec![Some(4), Some(9)]
+        );
+        // Local refusals send nothing: RELEVANCY return/sort
+        // without FUZZY, bare FUZZY, CHANGEDSINCE without
+        // CONDSTORE active.
+        let plain = ImapSearch {
+            unseen_only: true,
+            ..Default::default()
+        };
+        let before = transcript.lock().unwrap().len();
+        assert!(client
+            .esearch(
+                &plain,
+                EsearchReturn {
+                    relevancy: true,
+                    ..Default::default()
+                }
+            )
+            .is_err());
+        assert!(client
+            .sort_search(&plain, &[SortCriterion::new(SortKey::Relevancy)], "UTF-8")
+            .is_err());
+        assert!(client
+            .search(&ImapSearch {
+                fuzzy: true,
+                ..Default::default()
+            })
+            .is_err());
+        assert!(client
+            .fetch_headers_partial("1:*", PartialRange::last_page(2).unwrap(), Some(10))
+            .is_err());
+        assert_eq!(transcript.lock().unwrap().len(), before);
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(
+            sent.contains(
+                "UID SEARCH RETURN (COUNT PARTIAL -1:-2 RELEVANCY) FUZZY (SUBJECT \"helo\")"
+            ),
+            "{sent}"
+        );
+        assert!(
+            sent.contains(
+                "UID SORT RETURN (PARTIAL 1:2 RELEVANCY) (RELEVANCY) UTF-8 FUZZY (SUBJECT \"helo\")"
+            ),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("UID SEARCH FUZZY (SUBJECT \"helo\")"),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("UID FETCH 1:* (UID FLAGS INTERNALDATE")
+                && sent.contains(") (PARTIAL -1:-2)"),
+            "{sent}"
+        );
+        let _ = client.logout();
+        server.join().unwrap();
+
+        // Unadvertised: PARTIAL/FUZZY refused locally, no wire.
+        let caps = "IMAP4rev1 ESEARCH SORT";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 1 EXISTS\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(!client.supports_partial() && !client.supports_fuzzy());
+        client
+            .login("alice@example.com", &Secret::new("fake-password"))
+            .unwrap();
+        client.select("INBOX").unwrap();
+        let before = transcript.lock().unwrap().len();
+        assert!(client.search(&fuzzy).is_err());
+        assert!(client
+            .esearch(
+                &plain,
+                EsearchReturn::partial_only(PartialRange::first_page(10).unwrap())
+            )
+            .is_err());
+        assert!(client
+            .fetch_headers_partial("1:*", PartialRange::first_page(10).unwrap(), None)
+            .is_err());
+        assert_eq!(transcript.lock().unwrap().len(), before);
         let _ = client.logout();
         server.join().unwrap();
     }

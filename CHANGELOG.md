@@ -60,6 +60,30 @@ version (currently 0.2.0, pre-release; packaging prep on
   sync transport, `javascript:` bookmarklets refuse
   (library click-to-run rule), and no extension code
   executes yet.
+### Mail: IMAP PARTIAL paged search/fetch + FUZZY relevancy search (2026-12-22)
+- **RFC 9394 PARTIAL and RFC 6203 FUZZY protocol surface**
+  (AI-assisted, Roshan-directed; chief lane 3), closing
+  the pair named as still-owed in the ESEARCH notes.
+  `crates/crabby-mail/src/imap_esearch.rs` gains
+  `PartialRange` (from-start `1:500` and from-end
+  `-1:-100` pages, endpoint-order normalisation,
+  next/prev page arithmetic, 100k page bound),
+  `PARTIAL`/`RELEVANCY` in `EsearchReturn`/`EsearchResult`
+  (NIL pages kept distinct from short pages, scores
+  1..=100 paired with ALL or the page, cross-field
+  disagreements as warnings, ALL+PARTIAL refused
+  locally), and the RELEVANCY sort key. `ImapSearch`
+  gains `fuzzy` (one `FUZZY (...)` key; bare-ALL fuzzy
+  refused) and `ImapClient` gates every path by name
+  (`PARTIAL` or RFC 5267 `CONTEXT=SEARCH`/`CONTEXT=SORT`,
+  `SEARCH=FUZZY`; RELEVANCY return/sort without FUZZY
+  refused locally, nothing sent), plus
+  `fetch_headers_partial` (`UID FETCH ... (PARTIAL ...)`,
+  optional CHANGEDSINCE in the same modifier list).
+  Honest limits: protocol layer only — sync/GUI still
+  plain `UID SEARCH` + local sort/thread, fuzzy matching
+  is server-defined and never approximated locally, no
+  real-server proof; mock-server tests only.
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —

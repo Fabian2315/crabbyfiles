@@ -586,6 +586,24 @@ app, the testing still owed before the app can be called done.
 
 ### Mail (chief)
 
+- [ ] Mail IMAP PARTIAL/FUZZY owed proof (2026-12-22,
+      chief lane 3): offline mock-server tests cover
+      RFC 9394 PARTIAL SEARCH/ESORT pages (from-start and
+      from-end ranges, NIL/short/full pages, ALL+PARTIAL
+      local refusal, CONTEXT=SEARCH/SORT gate spellings),
+      `UID FETCH (PARTIAL ...)` header pages (CHANGEDSINCE
+      combination refused without CONDSTORE), and RFC 6203
+      FUZZY criteria wrapping with RELEVANCY return scores
+      and sort key (RELEVANCY without FUZZY refused
+      locally, unadvertised PARTIAL/SEARCH=FUZZY sending
+      nothing), plus a hostile prefix/mutation sweep.
+      Still owed real-server proof (Cyrus/Dovecot/Gmail
+      PARTIAL advertisement and page stability under
+      concurrent expunge, FUZZY matching/relevancy
+      behaviour per server), sync/GUI wiring for paged
+      and fuzzy search with Light/Dark/Glass screenshots,
+      and the Mail real-Windows launch retest.
+
 - [ ] Mail IMAP access extensions owed proof (2026-12-22,
       chief lane 3): offline mock-server tests cover BINARY
       (RFC 3516), CATENATE (RFC 4469), MULTIAPPEND (RFC 3502),

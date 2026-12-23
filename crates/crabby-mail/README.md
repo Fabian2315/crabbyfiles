@@ -152,7 +152,7 @@ client (implicit TLS and STARTTLS; no downgrade path):
   logged or persisted. All command/header interpolation is
   injection-checked; response sizes are capped.
 
-## IMAP search extensions: ESEARCH/ESORT/SEARCHRES/SORT/THREAD (2026-12-22)
+## IMAP search extensions: ESEARCH/ESORT/SEARCHRES/SORT/THREAD/PARTIAL/FUZZY (2026-12-22)
 
 `src/imap_esearch.rs` + `ImapClient` methods in
 `src/protocol.rs`: ESEARCH `RETURN (MIN MAX ALL COUNT)`
@@ -165,12 +165,25 @@ DISPLAYFROM/DISPLAYTO from RFC 5957, REVERSE per key),
 THREAD REFERENCES/ORDEREDSUBJECT (RFC 5256; bounded
 nested-tree parsing, dummy roots for missing parents),
 and SEARCHRES (RFC 5182) `SAVE` with `UID FETCH/STORE/
-COPY/MOVE $` on the saved result. Every command is
-capability-gated by name — an unadvertised extension is
-refused locally, nothing sent. Honest limits: protocol
-layer only, sync/GUI still use plain `UID SEARCH` and
-local sort/thread; no PARTIAL (RFC 9394) / FUZZY
-(RFC 6203); no real-server proof yet.
+COPY/MOVE $` on the saved result. PARTIAL (RFC 9394)
+pages SEARCH/ESORT results (`RETURN (PARTIAL 1:500)` /
+`PARTIAL -1:-100` for the newest page, NIL for a range
+past the end, ALL+PARTIAL refused locally, page
+next/prev arithmetic) and UID FETCH
+(`fetch_headers_partial`, optional CHANGEDSINCE in the
+same modifier list); the RFC 5267 `CONTEXT=SEARCH` /
+`CONTEXT=SORT` spellings also satisfy the PARTIAL gate.
+FUZZY (RFC 6203) wraps criteria in one `FUZZY (...)`
+search key (`ImapSearch.fuzzy`) with RELEVANCY return
+scores (1..=100, paired with ALL or the PARTIAL page)
+and the RELEVANCY sort key; RELEVANCY without FUZZY is
+refused locally, and matching itself stays
+server-defined — never approximated locally. Every
+command is capability-gated by name — an unadvertised
+extension is refused locally, nothing sent. Honest
+limits: protocol layer only, sync/GUI still use plain
+`UID SEARCH` and local sort/thread (no paged/fuzzy GUI
+surface yet); no real-server proof yet.
 
 ## Live wiring (account setup -> sync -> outbox)
 

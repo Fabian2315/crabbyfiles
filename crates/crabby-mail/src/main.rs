@@ -4986,7 +4986,7 @@ fn accounts_footer_rects(app: &App, card: Rect) -> [Rect; 4] {
 fn vacation_card(w: f32, h: f32, local: bool) -> Rect {
     let cw = 640.0f32.min(w - 64.0);
     // Local form carries the repeat-window/addresses row.
-    let ch = (if local { 640.0 } else { 560.0 }).min(h - 80.0);
+    let ch = (if local { 640.0f32 } else { 560.0f32 }).min(h - 80.0);
     Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
 }
 

@@ -254,12 +254,20 @@ ESORT (RFC 5267), SEARCHRES (RFC 5182), SORT/THREAD
 (RFC 5256, DISPLAYFROM/DISPLAYTO RFC 5957) are implemented at
 the protocol layer in `src/imap_esearch.rs` + `ImapClient`
 methods (capability-gated by name, bounded parsers,
-mock-server tests). Still owed/honest: sync/GUI wiring (plain
-`UID SEARCH` + local sort/thread remain the live path),
-PARTIAL (RFC 9394) and FUZZY (RFC 6203), and real-server
-(Cyrus/Dovecot/Gmail) proof of advertisement spellings,
-ESORT ALL ordering, and saved-result lifetime across
-SELECT/EXPUNGE.
+mock-server tests). PARTIAL (RFC 9394) and FUZZY (RFC 6203)
+landed 2026-12-22 in the same module: paged SEARCH/ESORT
+return option (from-start and from-end ranges, NIL pages,
+ALL+PARTIAL refused locally, CONTEXT=SEARCH/SORT spellings
+honoured at the gate), `UID FETCH (PARTIAL ...)` header
+pages with optional CHANGEDSINCE, `FUZZY (...)` criteria
+wrapping, RELEVANCY scores and sort key (RELEVANCY without
+FUZZY refused locally; matching stays server-defined).
+Still owed/honest: sync/GUI wiring (plain `UID SEARCH` +
+local sort/thread remain the live path; no paged/fuzzy GUI
+surface), and real-server (Cyrus/Dovecot/Gmail) proof of
+advertisement spellings, ESORT ALL ordering, saved-result
+lifetime across SELECT/EXPUNGE, PARTIAL page stability
+while the mailbox changes, and FUZZY relevancy behaviour.
 IMAP access-extension notes (2026-12-22): BINARY (RFC 3516),
 CATENATE (RFC 4469), MULTIAPPEND (RFC 3502), APPENDLIMIT
 (RFC 7889), UNSELECT (RFC 3691), SAVEDATE (RFC 8514),
