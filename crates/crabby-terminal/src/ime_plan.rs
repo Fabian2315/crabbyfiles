@@ -527,6 +527,18 @@ pub fn plan_surrounding(line: &str, cursor_chars: usize, no_echo: bool) -> Surro
             anchor: 0,
         };
     }
+    // Examined input is bounded (proof22): a cursor at
+    // the end of a huge line decoded the whole prefix to
+    // return 256 chars. Past the examined cap the honest
+    // answer is no surrounding text, not a long scan.
+    // Chief-call: fail empty rather than window from end.
+    if line.chars().take(8193).count() > 8192 {
+        return SurroundingText {
+            text: String::new(),
+            cursor: 0,
+            anchor: 0,
+        };
+    }
     // Window without collecting the whole line: a hostile
     // 50MB line allocated a 4x Vec<char> before windowing
     // to 256 chars (proof 17). Only chars near the cursor

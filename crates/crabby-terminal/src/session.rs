@@ -1073,12 +1073,14 @@ impl TabSession {
     /// round 8; the other senders learned this in rounds
     /// 5/6, this one and `send_text` were missed).
     pub fn send_wheel_keys(&mut self, down: bool, count: usize) -> bool {
-        if count == 0 || !self.can_send() {
+        // Over-cap counts are refused whole, not truncated
+        // to 64 while reporting success (proof22).
+        if count == 0 || count > 64 || !self.can_send() {
             return false;
         }
         let key = if down { Key::Down } else { Key::Up };
         let mut all_queued = true;
-        for _ in 0..count.min(64) {
+        for _ in 0..count {
             if let Some(bytes) = encode_key(key, Modifiers::default(), &self.input_modes) {
                 if self.queue_write(&bytes) != bytes.len() {
                     all_queued = false;

@@ -114,6 +114,16 @@ impl Snippet {
         }) {
             return Err("snippet body contains control characters".to_string());
         }
+        // A CR at end of body or before LF cannot survive
+        // the text format: from_text's lines() strips it, so
+        // a submit body would reload as unsubmitted text
+        // with no error (proof22; proof21 fixed trailing
+        // LF). Refuse it at construction; a bare interior
+        // CR round-trips exactly and stays allowed.
+        // Chief-call: refuse rather than escape-encode.
+        if body.ends_with('\r') || body.contains("\r\n") {
+            return Err("snippet body CR at line end would not round-trip".to_string());
+        }
         // Validate placeholders eagerly so a broken snippet
         // fails at save time, not at 2 a.m. during an incident.
         parse_placeholders(body)?;

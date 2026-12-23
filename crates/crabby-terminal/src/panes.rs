@@ -140,6 +140,13 @@ impl SplitLayout {
             || !area.height().is_finite()
             || area.width() < 0.0
             || area.height() < 0.0
+            // Finite-but-huge areas overflowed to infinite
+            // rects (proof22). Logical-pixel geometry past
+            // this bound is invalid, like NaN. Chief-call.
+            || area.x().abs() > 10_000_000.0
+            || area.y().abs() > 10_000_000.0
+            || area.width() > 10_000_000.0
+            || area.height() > 10_000_000.0
         {
             let empty = Rect::new(0.0, 0.0, 0.0, 0.0);
             return (empty, empty, empty);

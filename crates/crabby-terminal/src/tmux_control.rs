@@ -314,8 +314,15 @@ pub fn unescape_output(payload: &str) -> (Vec<u8>, bool) {
             let value = (u32::from(bytes[i + 1] - b'0') << 6)
                 | (u32::from(bytes[i + 2] - b'0') << 3)
                 | u32::from(bytes[i + 3] - b'0');
-            i += 4;
-            (value & 0xFF) as u8
+            if value > 0xFF {
+                // Out-of-range octal is literal text, not a
+                // wrapped control byte (proof22).
+                i += 1;
+                b'\\'
+            } else {
+                i += 4;
+                value as u8
+            }
         } else {
             let b = bytes[i];
             i += 1;
@@ -563,6 +570,15 @@ pub fn parse_line(line: &str) -> Result<Notification, String> {
             if layout.chars().take(4097).count() > 4096 {
                 return Err("%layout-change: layout field too long".to_string());
             }
+            // Layouts are checksums/geometry punctuation
+            // only (proof22): raw ESC/bidi was retained.
+            if layout.is_empty()
+                || !layout
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '{' | '}' | '[' | ']'))
+            {
+                return Err("%layout-change: malformed layout".to_string());
+            }
             Notification::LayoutChange {
                 window,
                 layout: layout.to_string(),
@@ -698,7 +714,7 @@ impl ControlState {
     /// Feed one line. Returns a completed [`CommandBlock`] when
     /// an `%end`/`%error` closes one.
     pub fn feed_line(&mut self, line: &str) -> Result<Option<CommandBlock>, String> {
-        if let Some((open_number, ..)) = self.open_block {
+        if let Some((open_number, open_from_client, ..)) = self.open_block {
             // Inside a command block every line is command
             // output except the matching %end/%error: output
             // that merely looks like a notification (%exit,
@@ -717,9 +733,18 @@ impl ControlState {
                 }
             };
             return Ok(match notification {
-                Notification::End { number, .. } | Notification::Error { number, .. }
-                    if number == open_number =>
-                {
+                // The from_client flag is part of the
+                // terminator identity (proof22).
+                Notification::End {
+                    number,
+                    from_client,
+                    ..
+                }
+                | Notification::Error {
+                    number,
+                    from_client,
+                    ..
+                } if number == open_number && from_client == open_from_client => {
                     self.apply(notification)
                 }
                 Notification::End { .. } | Notification::Error { .. } => {
@@ -771,10 +796,19 @@ impl ControlState {
                 self.open_block = Some((number, from_client, Vec::new(), 0, 0));
                 None
             }
-            Notification::End { number, .. } | Notification::Error { number, .. } => {
+            Notification::End {
+                number,
+                from_client,
+                ..
+            }
+            | Notification::Error {
+                number,
+                from_client,
+                ..
+            } => {
                 let ok = matches!(notification, Notification::End { .. });
-                if let Some((open_number, ..)) = self.open_block {
-                    if open_number != number {
+                if let Some((open_number, open_from_client, ..)) = self.open_block {
+                    if open_number != number || open_from_client != from_client {
                         // Mismatched terminator never completes
                         // (and never reports ok); block stays.
                         self.violations = self.violations.saturating_add(1);

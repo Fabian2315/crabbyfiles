@@ -143,6 +143,11 @@ impl ScrollOp {
             || region.y > MAX_GRID_CELLS
             || region.w > MAX_GRID_CELLS
             || region.h > MAX_GRID_CELLS
+            // x/w (and y/h) each in range is not enough:
+            // the region must fit a possible grid whole
+            // (proof22).
+            || region.x.saturating_add(region.w) > MAX_GRID_CELLS
+            || region.y.saturating_add(region.h) > MAX_GRID_CELLS
             || self.dy == 0
             || self.dy.unsigned_abs() as usize >= region.h
         {

@@ -576,7 +576,7 @@ fn apply_manipulation(op: WindowOp, geometry: &WindowGeometry, policy: &WindowPo
 }
 
 /// Exact reply bytes for a geometry report.
-pub fn report_reply(op: WindowOp, g: &WindowGeometry) -> Vec<u8> {
+pub(crate) fn report_reply(op: WindowOp, g: &WindowGeometry) -> Vec<u8> {
     match op {
         WindowOp::ReportState => {
             if g.iconified {
@@ -607,7 +607,7 @@ pub fn report_reply(op: WindowOp, g: &WindowGeometry) -> Vec<u8> {
 /// allows it). Titles are sanitised first: even an opted-in
 /// user must not have control characters injected into the
 /// input stream.
-pub fn title_reply(op: WindowOp, g: &WindowGeometry) -> Vec<u8> {
+pub(crate) fn title_reply(op: WindowOp, g: &WindowGeometry) -> Vec<u8> {
     match op {
         WindowOp::ReportIconLabel => {
             format!("\x1b]L{}\x1b\\", sanitize_title(&g.icon_label)).into_bytes()

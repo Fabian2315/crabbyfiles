@@ -175,14 +175,17 @@ pub fn classify_cluster(cluster: &str) -> ClusterShape {
     if has(&|cp| cp == 0x20E3) {
         return ClusterShape::Keycap;
     }
+    // U+FE0E is an explicit text-presentation request: it
+    // wins over skin tone and over an earlier U+FE0F
+    // (proof22, chief-call on precedence).
+    if has(&|cp| cp == 0xFE0E) {
+        return ClusterShape::TextPresentation;
+    }
     if has(&|cp| (0x1F3FB..=0x1F3FF).contains(&cp)) {
         return ClusterShape::SkinTone;
     }
     if has(&|cp| cp == 0xFE0F) {
         return ClusterShape::EmojiPresentation;
-    }
-    if has(&|cp| cp == 0xFE0E) {
-        return ClusterShape::TextPresentation;
     }
     if has(&|cp| (0xFE00..=0xFE0D).contains(&cp) || (0xE0100..=0xE01EF).contains(&cp)) {
         return ClusterShape::VariationSelector;
@@ -209,7 +212,12 @@ impl FontFace {
         colour_emoji: bool,
         double_width: bool,
     ) -> Self {
-        coverage.truncate(MAX_RANGES);
+        // Normalise before truncating (proof22): taking
+        // the first MAX_RANGES raw ranges dropped a low
+        // range sitting after 512 high ones unseen.
+        // Examined input stays bounded; after sorting,
+        // the lowest ranges survive the cap. Chief-call.
+        coverage.truncate(MAX_RANGES * 16);
         for range in &mut coverage {
             if range.0 > range.1 {
                 std::mem::swap(&mut range.0, &mut range.1);
@@ -229,6 +237,7 @@ impl FontFace {
                 _ => merged.push((lo, hi)),
             }
         }
+        merged.truncate(MAX_RANGES);
         Self {
             name: name.into().chars().take(128).collect(),
             coverage: merged,
@@ -263,7 +272,16 @@ impl FontFace {
         }
         let mut any = false;
         for c in cluster.chars() {
-            if matches!(c, '\u{200d}' | '\u{fe0e}' | '\u{fe0f}' | '\u{20e3}') {
+            // Tag sequences (subdivision flags) and
+            // variation selectors are glue like ZWJ/FE0E:
+            // the base glyph is what a face must cover
+            // (proof22).
+            let cp = c as u32;
+            if matches!(c, '\u{200d}' | '\u{20e3}')
+                || (0xFE00..=0xFE0F).contains(&cp)
+                || (0xE0100..=0xE01EF).contains(&cp)
+                || (0xE0020..=0xE007F).contains(&cp)
+            {
                 continue;
             }
             any = true;

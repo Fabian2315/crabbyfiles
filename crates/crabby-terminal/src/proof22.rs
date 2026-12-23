@@ -513,12 +513,12 @@ mod tests {
 
     #[test]
     fn proof22_tmux_layout_terminator_octal() {
-        use crate::tmux_control::{parse_line, unescape_output, ControlParser};
+        use crate::tmux_control::{parse_line, unescape_output, ControlState};
         // Layout retained raw ESC/bidi.
         assert!(parse_line("%layout-change @1 \x1b[31m\u{202e}evil").is_err());
         assert!(parse_line("%layout-change @1 abcd,80x24,0,0{40x24,0,0,1,39x24,41,0,2}").is_ok());
         // Terminator from_client flag not matched.
-        let mut parser = ControlParser::new();
+        let mut parser = ControlState::new();
         parser.feed_line("%begin 1 7 1").unwrap();
         parser.feed_line("hello").unwrap();
         assert!(parser.feed_line("%end 1 7 0").unwrap().is_none());

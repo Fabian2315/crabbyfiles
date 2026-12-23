@@ -99,8 +99,44 @@ impl Grid {
         let rows = lines.len().clamp(1, MAX_DIM).min(MAX_CELLS / cols);
         let mut grid = Grid::blank(cols, rows);
         for (y, line) in lines.iter().take(rows).enumerate() {
-            for (x, ch) in line.chars().take(cols).enumerate() {
+            // Strip ANSI escape sequences whole (proof22):
+            // from_lines built grids the encoder refuses
+            // when a line carried CSI. Other controls stay
+            // as cells, so the encoder still refuses them
+            // honestly (pinned contract). Chief-call.
+            let mut x = 0usize;
+            let mut chars = line.chars().peekable();
+            while x < cols {
+                let Some(ch) = chars.next() else { break };
+                if ch == '\x1b' {
+                    match chars.peek() {
+                        Some('[') => {
+                            chars.next();
+                            for c in chars.by_ref() {
+                                if ('\x40'..='\x7e').contains(&c) {
+                                    break;
+                                }
+                            }
+                        }
+                        Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => {
+                            chars.next();
+                            let mut prev = '\0';
+                            for c in chars.by_ref() {
+                                if c == '\x07' || (prev == '\x1b' && c == '\\') {
+                                    break;
+                                }
+                                prev = c;
+                            }
+                        }
+                        Some(_) => {
+                            chars.next();
+                        }
+                        None => {}
+                    }
+                    continue;
+                }
                 grid.cells[y * cols + x] = Cell::new(ch, 0);
+                x += 1;
             }
         }
         grid
@@ -153,11 +189,20 @@ impl Grid {
                 hash = hash.wrapping_mul(0x0100_0193);
             }
         };
-        mix(self.cols as u32);
-        mix(self.rows as u32);
-        mix(self.cursor.0 as u32);
-        mix(self.cursor.1 as u32);
-        for cell in &self.cells {
+        // Mix full usize dimensions (proof22): truncating
+        // to u32 made cols differing by 2^32 collide, and
+        // a forged oversized cell vec was scanned whole.
+        // Chief-call: checksum values change.
+        let mut mix_usize = |v: usize| {
+            mix(v as u32);
+            mix((v >> 32) as u32);
+        };
+        mix_usize(self.cols);
+        mix_usize(self.rows);
+        mix_usize(self.cursor.0);
+        mix_usize(self.cursor.1);
+        mix_usize(self.cells.len());
+        for cell in self.cells.iter().take(MAX_CELLS) {
             mix(cell.ch as u32);
             mix(cell.style);
         }

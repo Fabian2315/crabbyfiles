@@ -585,6 +585,10 @@ pub enum Conflict {
     /// The chord is one shell programs expect to receive
     /// (see [`Chord::is_shell_reserved`]).
     ShellReserved { action: Action, chord: Chord },
+    /// More bindings than conflicts() examines: the tail
+    /// was not checked, so the table must not read clean
+    /// (proof22, chief-call: new variant).
+    TooManyBindings { count: usize, examined: usize },
 }
 
 impl Conflict {
@@ -608,6 +612,9 @@ impl Conflict {
                 action.name(),
                 chord.label()
             ),
+            Conflict::TooManyBindings { count, examined } => {
+                format!("{count} bindings exceed the {examined} examined for conflicts")
+            }
         }
     }
 }
@@ -615,15 +622,26 @@ impl Conflict {
 /// Every conflict in `bindings`, in table order. The default
 /// table has none (pinned by test).
 pub fn conflicts(bindings: &[Binding]) -> Vec<Conflict> {
-    // A forged slice must not mint unbounded conflicts:
-    // examine a bounded prefix (parsed tables are far
-    // smaller) and report one conflict per chord/action
-    // shape (proof 13).
-    let bindings = &bindings[..bindings.len().min(1024)];
+    // Examine a bounded prefix, but never report clean
+    // past it (proof22: a shell-reserved binding at
+    // index 1024 was ignored). Output is capped too; a
+    // non-empty result already refuses false-ready.
+    const EXAMINED: usize = 8192;
+    let total = bindings.len();
+    let bindings = &bindings[..total.min(EXAMINED)];
     let mut out = Vec::new();
+    if total > EXAMINED {
+        out.push(Conflict::TooManyBindings {
+            count: total,
+            examined: EXAMINED,
+        });
+    }
     let mut first_by_chord: std::collections::HashMap<Chord, Action> =
         std::collections::HashMap::new();
     for b in bindings {
+        if out.len() >= 1024 {
+            break;
+        }
         if b.chord.is_shell_reserved() {
             out.push(Conflict::ShellReserved {
                 action: b.action,

@@ -68,12 +68,16 @@ pub fn sanitize_tab_title(title: &str, fallback: &str) -> String {
         }
         out
     }
+    // Invisible-only titles (ZWJ/VS/combining marks are
+    // legitimate in real titles, so they survive clean)
+    // must not defeat the fallback (proof22).
+    let visible = |s: &str| crate::width::str_width(s, crate::width::Ambiguous::Narrow) > 0;
     let cleaned = clean(title);
-    if !cleaned.is_empty() {
+    if visible(&cleaned) {
         return cleaned;
     }
     let fb = clean(fallback);
-    if fb.is_empty() {
+    if !visible(&fb) {
         "Terminal".to_string()
     } else {
         fb

@@ -623,6 +623,32 @@ fn download_targets(cmds: &[String], toks: &[String]) -> Vec<String> {
             _ => {
                 if let Some(path) = tok.strip_prefix("--output=") {
                     push(path);
+                } else if let Some(path) = tok.strip_prefix("--output-document=") {
+                    push(path);
+                } else if tok.starts_with("-o") && !tok.starts_with("--") && tok.len() > 2 {
+                    // Attached form `-o/tmp/tool` (proof22).
+                    let path = tok[2..].strip_prefix('=').unwrap_or(&tok[2..]);
+                    if path.contains("://") {
+                        push(basename(path.trim_end_matches('/')));
+                    } else {
+                        push(path);
+                    }
+                } else if tok.starts_with('-')
+                    && !tok.starts_with("--")
+                    && tok.len() > 2
+                    && tok[1..].chars().all(|c| c.is_ascii_alphabetic())
+                    && tok.ends_with('o')
+                {
+                    // Combined flags ending in the output
+                    // flag: `-so /tmp/tool`, `-sO <url>`
+                    // (tokens lowercased) (proof22).
+                    if let Some(next) = toks.get(i + 1) {
+                        if next.contains("://") {
+                            push(basename(next.trim_end_matches('/')));
+                        } else {
+                            push(next);
+                        }
+                    }
                 } else if let Some(path) = tok.strip_prefix('>') {
                     if !path.is_empty() {
                         push(path);
@@ -634,9 +660,17 @@ fn download_targets(cmds: &[String], toks: &[String]) -> Vec<String> {
     // Bare remote-name forms: `curl -O <url>`, `wget <url>`
     // write the URL basename in the current directory.
     let remote_name = cmds.iter().any(|c| c == "wget")
-        && !toks
-            .iter()
-            .any(|t| matches!(t.as_str(), "-o" | "--output" | "--output-document"));
+        && !toks.iter().any(|t| {
+            matches!(t.as_str(), "-o" | "--output" | "--output-document")
+                || (t.starts_with("-o") && !t.starts_with("--"))
+                || t.starts_with("--output=")
+                || t.starts_with("--output-document=")
+                || (t.starts_with('-')
+                    && !t.starts_with("--")
+                    && t.len() > 2
+                    && t[1..].chars().all(|c| c.is_ascii_alphabetic())
+                    && t.ends_with('o'))
+        });
     if remote_name {
         for tok in toks {
             if tok.contains("://") {
@@ -799,26 +833,33 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
     // quotes, where command_words sees one argument. Analyse
     // quoted substrings of shell/eval lines as lines of
     // their own (one level, bounded by the analysis cap).
+    // Expand to a bounded depth (proof22): double-nested
+    // `bash -c "bash -c 'curl … | sh'"` hid the download
+    // one level past the old single expansion.
     let mut nested: Vec<(usize, String)> = Vec::new();
-    for (idx, line) in &joined {
-        let cmds: Vec<String> = command_words(line)
-            .iter()
-            .map(|w| normalize_cmd(&basename(w).to_ascii_lowercase()))
-            .collect();
-        if cmds
-            .iter()
-            .any(|c| SHELLS.contains(&c.as_str()) || matches!(c.as_str(), "eval" | "source" | "."))
-        {
-            for inner in quoted_substrings(line) {
-                // Every quoted shell/eval string is analysed,
-                // not only pipe/substitution shapes:
-                // `bash -c 'rm -rf /'` hid a recursive delete
-                // (proof 20). Bounded total.
-                if nested.len() < 256 {
-                    nested.push((*idx, inner));
+    let mut frontier: Vec<(usize, String)> = joined.clone();
+    for _depth in 0..3 {
+        let mut next_frontier: Vec<(usize, String)> = Vec::new();
+        for (idx, line) in &frontier {
+            let cmds: Vec<String> = command_words(line)
+                .iter()
+                .map(|w| normalize_cmd(&basename(w).to_ascii_lowercase()))
+                .collect();
+            if cmds.iter().any(|c| {
+                SHELLS.contains(&c.as_str()) || matches!(c.as_str(), "eval" | "source" | ".")
+            }) {
+                for inner in quoted_substrings(line) {
+                    if nested.len() < 256 {
+                        next_frontier.push((*idx, inner.clone()));
+                        nested.push((*idx, inner));
+                    }
                 }
             }
         }
+        if next_frontier.is_empty() {
+            break;
+        }
+        frontier = next_frontier;
     }
     joined.extend(nested);
     // Files a fetcher wrote earlier in this paste; executing
@@ -927,11 +968,19 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
             // against this line's own downloads when a command
             // separator follows the fetcher.
             if line.contains("&&") || line.contains(';') {
+                // Attached output flags (`-o/tmp/tool`)
+                // name the path inside the flag token, so
+                // that counts as the download occurrence
+                // (proof22).
+                let names_path = |t: &String, path: &String| {
+                    t == path
+                        || t.strip_prefix("./") == Some(path.as_str())
+                        || t.strip_prefix("-o") == Some(path.as_str())
+                        || t.strip_prefix("--output=") == Some(path.as_str())
+                        || t.strip_prefix("--output-document=") == Some(path.as_str())
+                };
                 let same_line = downloaded.iter().any(|path| {
-                    toks.iter()
-                        .filter(|t| *t == path || t.strip_prefix("./") == Some(path.as_str()))
-                        .count()
-                        >= 2
+                    toks.iter().filter(|t| names_path(t, path)).count() >= 2
                         || toks.iter().any(|t| *t == format!("./{}", basename(path)))
                 });
                 if same_line {
