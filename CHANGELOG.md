@@ -30,6 +30,26 @@ version (currently 0.2.0, pre-release; packaging prep on
   anonymous/no-expiry warnings; bus catalog wiring owed).
   Honest limits: protocol layer only, no GUI surface, no
   BURL submission use, no real-server proof yet.
+### Office: Math & Trig completion — SUBTOTAL/AGGREGATE/MUNIT + 16 scalar names (2026-12-23)
+
+- AI-assisted, Roshan-directed (chief lane 4). The last
+  absent Excel Math & Trig names now evaluate:
+  `ACOT`/`ACOTH`/`COT`/`COTH`/`CSC`/`CSCH`/`SEC`/`SECH`,
+  `BASE`/`DECIMAL`, `FLOOR.PRECISE`/`CEILING.PRECISE`/
+  `ISO.CEILING`, `ARABIC`, `COMBINA`/`PERMUTATIONA`
+  (new `crates/crabby-office/src/math_funcs.rs`, pure
+  Rust, elementwise broadcast), `MUNIT` as a spilling
+  identity matrix, and `SUBTOTAL` (1-11/101-111, ignores
+  filter-hidden rows and nested SUBTOTAL cells) /
+  `AGGREGATE` (functions 1-19, options 0-7 ignoring
+  nested/hidden/errors as selected). Post-2007 names
+  carry `_xlfn.` in .xlsx and `COM.MICROSOFT.` in .ods
+  and strip back on import; `SUBTOTAL` stays bare.
+  Honest limits: no manual row-hide state in the sheet
+  model (101-111 coincide with 1-11), cross-sheet/3-D
+  refs cannot exclude hidden/nested cells (values-only
+  snapshots), Excel/LibreOffice recalculation unverified,
+  no GUI function-picker entry.
 
 ### Clock: NOAA solar-time verification (2026-12-23)
 

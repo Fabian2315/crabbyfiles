@@ -794,6 +794,7 @@ pub fn is_spill_function(name: &str) -> bool {
             | "MMULT"
             | "MINVERSE"
             | "MDETERM"
+            | "MUNIT"
             // Leap-50 LAMBDA helper family (LET/REDUCE are
             // anchor-capable in sheet.rs instead: they may
             // legitimately return a scalar or a LAMBDA).

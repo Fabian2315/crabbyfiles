@@ -1313,3 +1313,27 @@ proof.
   extreme orders) unverified (testing backlog); no
   GUI function-picker entry; no real Windows/macOS
   proof.
+Math & Trig completion (chief lane 4, 2026-12-23):
+`ACOT`/`ACOTH`/`COT`/`COTH`/`CSC`/`CSCH`/`SEC`/`SECH`,
+`BASE`/`DECIMAL`, `FLOOR.PRECISE`/`CEILING.PRECISE`/
+`ISO.CEILING`, `ARABIC`, `COMBINA`/`PERMUTATIONA` as
+real evaluated functions (previously absent; with these
+every Excel Math & Trig name evaluates), plus `MUNIT`
+spilling identity matrix and `SUBTOTAL`/`AGGREGATE`.
+`src/math_funcs.rs`: stable hyperbolic reciprocals,
+BASE 2^53 limit / DECIMAL 255-char cap, precise rounding
+with significance sign ignored and zero `#DIV/0!`,
+subtractive-scan ARABIC, COMBINA empty-set corners.
+SUBTOTAL ignores filter-hidden rows and nested SUBTOTAL
+cells in same-sheet refs; AGGREGATE options 0-7 ignore
+nested SUBTOTAL/AGGREGATE, hidden rows and errors as
+selected, functions 14-19 take one array plus k. Still
+open: the sheet model has no manual row-hide state, so
+SUBTOTAL 101-111 coincide with 1-11 and AGGREGATE
+"hidden" means filter-hidden; cross-sheet/3-D refs are
+values-only snapshots, so hidden/nested exclusion does
+not apply there; direct scalar logical/text arguments
+follow house aggregate semantics (ignored, not coerced);
+Excel/LibreOffice recalculation of spellings and edge
+semantics unverified (testing backlog); no GUI
+function-picker entry; no real Windows/macOS proof.

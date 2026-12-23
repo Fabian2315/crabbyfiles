@@ -6769,6 +6769,22 @@ fn is_elementwise_function(name: &str) -> bool {
             | "BITXOR"
             | "BITLSHIFT"
             | "BITRSHIFT"
+            | "ACOT"
+            | "ACOTH"
+            | "COT"
+            | "COTH"
+            | "CSC"
+            | "CSCH"
+            | "SEC"
+            | "SECH"
+            | "BASE"
+            | "DECIMAL"
+            | "FLOOR.PRECISE"
+            | "CEILING.PRECISE"
+            | "ISO.CEILING"
+            | "ARABIC"
+            | "COMBINA"
+            | "PERMUTATIONA"
             | "DAYS360"
             | "YEARFRAC"
             | "COUPDAYBS"
@@ -7152,6 +7168,100 @@ impl Sheet {
             }
             None => Ok(vec![self.eval(e, visiting)?]),
         }
+    }
+
+    /// Values for `SUBTOTAL`/`AGGREGATE` (chief lane 4,
+    /// 2026-12-23): like `arg_values`, but same-sheet
+    /// reference cells on filter-hidden rows (when
+    /// `ignore_hidden`) and cells whose formula contains a
+    /// nested call named in `nested` are excluded, as in
+    /// Excel. Direct scalar/array arguments and
+    /// cross-sheet/3-D references (values-only snapshots,
+    /// no row/formula facts) contribute as `arg_values`.
+    fn aggregate_values(
+        &self,
+        args: &[Expr],
+        ignore_hidden: bool,
+        nested: &[&str],
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<Vec<CellValue>, String> {
+        fn contains_call(e: &Expr, names: &[&str]) -> bool {
+            match e {
+                Expr::Call(name, args) => {
+                    names.contains(&name.as_str()) || args.iter().any(|a| contains_call(a, names))
+                }
+                Expr::Neg(x) | Expr::Percent(x) | Expr::Implicit(x) => contains_call(x, names),
+                Expr::Bin(a, _, b) => contains_call(a, names) || contains_call(b, names),
+                Expr::Invoke(callee, args) => {
+                    contains_call(callee, names) || args.iter().any(|a| contains_call(a, names))
+                }
+                _ => false,
+            }
+        }
+        let mut out: Vec<CellValue> = Vec::new();
+        for arg in args {
+            // Same-sheet rectangle (range, defined name,
+            // spill ref) or single ref: row/formula facts
+            // are available per cell.
+            let rectangle = match arg {
+                Expr::Ref(sheet, addr)
+                    if sheet.is_none()
+                        || sheet
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&self.name)) =>
+                {
+                    Some((*addr, *addr))
+                }
+                Expr::Range(..) | Expr::Name(..) | Expr::SpillRef(..) => {
+                    match self.resolve_range(arg)? {
+                        Some((sheet, lo, hi))
+                            if sheet.is_none()
+                                || sheet
+                                    .as_deref()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(&self.name)) =>
+                        {
+                            Some((lo, hi))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            match rectangle {
+                Some((lo, hi)) => {
+                    for row in lo.row..=hi.row {
+                        if ignore_hidden && self.row_hidden(row) {
+                            continue;
+                        }
+                        for col in lo.col..=hi.col {
+                            let addr = CellAddr::new(col, row);
+                            if !nested.is_empty() {
+                                if let Some(cell) = self.cells.get(&addr) {
+                                    if let Some(body) = cell.input.strip_prefix('=') {
+                                        if let Ok(expr) = parse_formula(body) {
+                                            if contains_call(&expr, nested) {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            out.push(self.eval_cell(addr, visiting));
+                            if out.len() > 100_000 {
+                                return Err("#VALUE!".into());
+                            }
+                        }
+                    }
+                }
+                None => {
+                    out.extend(self.arg_values(arg, visiting)?);
+                    if out.len() > 100_000 {
+                        return Err("#VALUE!".into());
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// 3-D range expansion: the rectangle on every sheet from
@@ -8220,6 +8330,27 @@ impl Sheet {
                 arity(1, 1)?;
                 crate::regress::mdeterm(&self.array_arg(args, 0, visiting)?)
             }
+            "MUNIT" => {
+                // MUNIT(dimension): the dimension x dimension
+                // identity matrix, spilling like MMULT.
+                // Dimension truncates; below 1 or past the
+                // spill cap is #VALUE!, as in Excel.
+                arity(1, 1)?;
+                let dimension = self.eval(&args[0], visiting)?.as_number()?.trunc();
+                if dimension < 1.0 || dimension * dimension > spill::MAX_SPILL_CELLS as f64 {
+                    return Err("#VALUE!".into());
+                }
+                let dimension = dimension as usize;
+                ArrayGrid::new(
+                    (0..dimension)
+                        .map(|row| {
+                            (0..dimension)
+                                .map(|col| CellValue::Number(if row == col { 1.0 } else { 0.0 }))
+                                .collect()
+                        })
+                        .collect(),
+                )
+            }
             "RANDARRAY" => {
                 arity(0, 5)?;
                 let rows = self.scalar_num_arg(args, 0, 1.0, visiting)? as i64;
@@ -8840,6 +8971,92 @@ impl Sheet {
                     values.push(self.eval(arg, visiting)?);
                 }
                 return crate::convert_funcs::eval_convert_family(name, &values);
+            }
+            "ACOT" | "ACOTH" | "COT" | "COTH" | "CSC" | "CSCH" | "SEC" | "SECH" | "BASE"
+            | "DECIMAL" | "FLOOR.PRECISE" | "CEILING.PRECISE" | "ISO.CEILING" | "ARABIC"
+            | "COMBINA" | "PERMUTATIONA" => {
+                // Math & Trig remainder (chief lane 4,
+                // 2026-12-23): reciprocal/inverse trig,
+                // BASE/DECIMAL, precise rounding, ARABIC,
+                // COMBINA/PERMUTATIONA in `math_funcs`;
+                // every name broadcasts elementwise over
+                // array arguments. Missing (,,) arguments
+                // refuse instead of coercing to zero.
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    if matches!(arg, Expr::Missing) {
+                        return Err("#VALUE!".into());
+                    }
+                    values.push(self.eval(arg, visiting)?);
+                }
+                return crate::math_funcs::eval_math(name, &values);
+            }
+            "SUBTOTAL" | "AGGREGATE" => {
+                // SUBTOTAL(function_num, ref1, ...) and
+                // AGGREGATE(function_num, options, ref... /
+                // array, k) (chief lane 4, 2026-12-23).
+                // SUBTOTAL always ignores filter-hidden
+                // rows and nested SUBTOTAL cells in its
+                // refs (101-111 also ignore manually hidden
+                // rows in Excel; this sheet model has no
+                // manual row-hide state, so they coincide).
+                // AGGREGATE options 0-7 select ignoring
+                // nested SUBTOTAL/AGGREGATE cells, hidden
+                // rows and errors. Cross-sheet/3-D refs
+                // carry values only in the linked snapshot,
+                // so hidden/nested exclusion cannot apply
+                // there (documented in GAPS.md).
+                if name == "SUBTOTAL" {
+                    if args.len() < 2 || args.len() > 255 {
+                        return Err("#VALUE!".into());
+                    }
+                    let function = self.eval(&args[0], visiting)?.as_number()?.trunc();
+                    let function = if (1.0..=11.0).contains(&function) {
+                        function as u32
+                    } else if (101.0..=111.0).contains(&function) {
+                        function as u32 - 100
+                    } else {
+                        return Err("#VALUE!".into());
+                    };
+                    let values =
+                        self.aggregate_values(&args[1..], true, &["SUBTOTAL"], visiting)?;
+                    return crate::math_funcs::aggregate(function, &values, false, None);
+                }
+                if args.len() < 3 || args.len() > 255 {
+                    return Err("#VALUE!".into());
+                }
+                let function = self.eval(&args[0], visiting)?.as_number()?.trunc();
+                let options = self.eval(&args[1], visiting)?.as_number()?.trunc();
+                if !(1.0..=19.0).contains(&function) || !(0.0..=7.0).contains(&options) {
+                    return Err("#VALUE!".into());
+                }
+                let function = function as u32;
+                let options = options as u32;
+                // Options: 0 nested, 1 hidden+nested,
+                // 2 errors+nested, 3 hidden+errors+nested,
+                // 4 nothing, 5 hidden, 6 errors,
+                // 7 hidden+errors.
+                let ignore_nested = options <= 3;
+                let ignore_hidden = matches!(options, 1 | 3 | 5 | 7);
+                let ignore_errors = matches!(options, 2 | 3 | 6 | 7);
+                let nested: &[&str] = if ignore_nested {
+                    &["SUBTOTAL", "AGGREGATE"]
+                } else {
+                    &[]
+                };
+                if function >= 14 {
+                    // LARGE/SMALL/PERCENTILE/QUARTILE forms
+                    // take exactly one array plus k.
+                    if args.len() != 4 {
+                        return Err("#VALUE!".into());
+                    }
+                    let k = self.eval(&args[3], visiting)?.as_number()?;
+                    let values =
+                        self.aggregate_values(&args[2..3], ignore_hidden, nested, visiting)?;
+                    return crate::math_funcs::aggregate(function, &values, ignore_errors, Some(k));
+                }
+                let values = self.aggregate_values(&args[2..], ignore_hidden, nested, visiting)?;
+                return crate::math_funcs::aggregate(function, &values, ignore_errors, None);
             }
             "REGEXTEST" | "REGEXREPLACE" => {
                 // REGEXTEST(text, pattern, [case_sensitivity])
@@ -20184,5 +20401,84 @@ mod tests {
             "=LET(f,LAMBDA(n,IF(n<2,n,f(n-1)+f(n-2))),f(30))",
         );
         assert_eq!(s.display(addr("C7")), "#NUM!");
+    }
+
+    #[test]
+    fn math_trig_remainder_subtotal_aggregate_munit() {
+        // Chief lane 4, 2026-12-23: Math & Trig completion.
+        let mut s = Sheet::new("t");
+        let put = |s: &mut Sheet, addr_: &str, formula: &str| {
+            s.set(CellAddr::parse(addr_).unwrap(), formula);
+            s.display(CellAddr::parse(addr_).unwrap())
+        };
+        assert_eq!(put(&mut s, "A1", "=ACOT(2)"), "0.463647609");
+        assert_eq!(put(&mut s, "A2", "=BASE(255,16)"), "FF");
+        assert_eq!(put(&mut s, "A3", "=DECIMAL(\"FF\",16)+ARABIC(\"LVII\")"), "312");
+        assert_eq!(put(&mut s, "A4", "=COMBINA(4,3)+PERMUTATIONA(3,2)"), "29");
+        assert_eq!(put(&mut s, "A5", "=FLOOR.PRECISE(-3.7,2)+CEILING.PRECISE(-3.7,2)"), "-6");
+        assert_eq!(put(&mut s, "A6", "=COT(0)"), "#DIV/0!");
+        assert_eq!(put(&mut s, "A7", "=ACOTH(1)"), "#NUM!");
+        // Elementwise broadcast over a range.
+        s.set(CellAddr::parse("J1").unwrap(), "5");
+        s.set(CellAddr::parse("J2").unwrap(), "6");
+        assert_eq!(put(&mut s, "K1", "=BASE(J1:J2,2)"), "101");
+        assert_eq!(s.display(CellAddr::parse("K2").unwrap()), "110");
+        // MUNIT spills the identity matrix and composes.
+        assert_eq!(put(&mut s, "F1", "=MUNIT(3)"), "1");
+        assert_eq!(s.display(CellAddr::parse("G1").unwrap()), "0");
+        assert_eq!(s.display(CellAddr::parse("G2").unwrap()), "1");
+        assert_eq!(s.display(CellAddr::parse("H3").unwrap()), "1");
+        assert_eq!(put(&mut s, "F5", "=SUM(MUNIT(3))"), "3");
+        assert_eq!(put(&mut s, "F6", "=MUNIT(0)"), "#VALUE!");
+        // SUBTOTAL/AGGREGATE over a filtered table with a
+        // nested subtotal cell and an error cell.
+        let mut s = Sheet::new("Data");
+        for (addr_, v) in [
+            ("A1", "Region"),
+            ("B1", "Sales"),
+            ("A2", "North"),
+            ("B2", "10"),
+            ("A3", "South"),
+            ("B3", "20"),
+            ("A4", "North"),
+            ("B4", "30"),
+        ] {
+            s.set(CellAddr::parse(addr_).unwrap(), v);
+        }
+        assert!(s.set_filter(AutoFilter {
+            lo: CellAddr::parse("A1").unwrap(),
+            hi: CellAddr::parse("B4").unwrap(),
+            criteria: BTreeMap::new(),
+        }));
+        assert!(s.set_filter_criterion(0, vec!["NORTH".into()], false));
+        assert!(s.row_hidden(2), "South filtered out");
+        let put = |s: &mut Sheet, addr_: &str, formula: &str| {
+            s.set(CellAddr::parse(addr_).unwrap(), formula);
+            s.display(CellAddr::parse(addr_).unwrap())
+        };
+        assert_eq!(put(&mut s, "D1", "=SUM(B2:B4)"), "60");
+        assert_eq!(put(&mut s, "D2", "=SUBTOTAL(9,B2:B4)"), "40");
+        assert_eq!(put(&mut s, "D3", "=SUBTOTAL(109,B2:B4)"), "40");
+        assert_eq!(put(&mut s, "D4", "=SUBTOTAL(1,B2:B4)"), "20");
+        assert_eq!(put(&mut s, "C2", "=SUBTOTAL(9,B2:B3)"), "10");
+        // Nested SUBTOTAL cell is not double-counted.
+        assert_eq!(put(&mut s, "D5", "=SUBTOTAL(9,B2:B4,C2)"), "40");
+        // AGGREGATE options: 4 ignore nothing, 5 hidden,
+        // 0 nested only, 1 hidden+nested.
+        assert_eq!(put(&mut s, "D6", "=AGGREGATE(9,4,B2:B4,C2)"), "70");
+        assert_eq!(put(&mut s, "D7", "=AGGREGATE(9,5,B2:B4)"), "40");
+        assert_eq!(put(&mut s, "D8", "=AGGREGATE(9,0,B2:B4,C2)"), "60");
+        assert_eq!(put(&mut s, "D9", "=AGGREGATE(9,1,B2:B4,C2)"), "40");
+        assert_eq!(put(&mut s, "D10", "=AGGREGATE(14,6,B2:B4,2)"), "20");
+        assert_eq!(put(&mut s, "D11", "=AGGREGATE(14,6,B2:B4)"), "#VALUE!");
+        assert_eq!(put(&mut s, "D12", "=SUBTOTAL(12,B2:B4)"), "#VALUE!");
+        assert_eq!(put(&mut s, "D13", "=AGGREGATE(9,8,B2:B4)"), "#VALUE!");
+        // Error cell: propagates unless options ignore it;
+        // COUNT ignores it, COUNTA counts it.
+        assert_eq!(put(&mut s, "E2", "=1/0"), "#DIV/0!");
+        assert_eq!(put(&mut s, "D14", "=SUBTOTAL(9,B2:B4,E2)"), "#DIV/0!");
+        assert_eq!(put(&mut s, "D15", "=AGGREGATE(9,6,B2:B4,E2)"), "60");
+        assert_eq!(put(&mut s, "D16", "=SUBTOTAL(2,B2:B4,E2)"), "2");
+        assert_eq!(put(&mut s, "D17", "=SUBTOTAL(3,B2:B4,E2)"), "3");
     }
 }

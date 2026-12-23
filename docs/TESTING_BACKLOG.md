@@ -6658,3 +6658,17 @@ app, the testing still owed before the app can be called done.
       2,000,000-term bound (Crabby refuses `#NUM!`).
 - [ ] GUI function-picker entry + Light/Dark/Glass
       screenshots owed; no real Windows/macOS proof.
+
+## Office Math & Trig completion (2026-12-23, chief lane 4)
+- [ ] Excel/LibreOffice recalculation owed: `_xlfn.` /
+      `COM.MICROSOFT.` spellings for ACOT/ACOTH/COT/
+      COTH/CSC/CSCH/SEC/SECH, BASE/DECIMAL,
+      FLOOR.PRECISE/CEILING.PRECISE/ISO.CEILING,
+      ARABIC, COMBINA/PERMUTATIONA, AGGREGATE, MUNIT;
+      SUBTOTAL bare spelling; edge semantics (ARABIC
+      sign/non-canonical forms, BASE min-length cap,
+      COT/CSC/SEC exact poles, SUBTOTAL/AGGREGATE
+      direct-argument coercion and manually hidden
+      rows once the sheet model grows them).
+- [ ] GUI function-picker entries and Light/Dark/Glass
+      screenshots owed; real Windows/macOS proof owed.

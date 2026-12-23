@@ -24,7 +24,9 @@ and decks with layouts,
 REGEXTEST/REGEXEXTRACT/REGEXREPLACE and the
 COMPLEX/IM* complex-number family, and decks with layouts,
 REGEXTEST/REGEXEXTRACT/REGEXREPLACE and the engineering
-base-conversion + CONVERT family, and decks with layouts,
+base-conversion + CONVERT family, the complete Math & Trig
+category (SUBTOTAL/AGGREGATE/MUNIT, BASE/DECIMAL,
+precise rounding, reciprocal trig), and decks with layouts,
 shapes, speaker notes and presenter view.
 
 Formats: imports `.docx` / `.xlsx` / `.pptx` and `.odt` / `.ods` /

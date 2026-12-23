@@ -1660,6 +1660,24 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "BITXOR"
                         | "BITLSHIFT"
                         | "BITRSHIFT"
+                        | "ACOT"
+                        | "ACOTH"
+                        | "COT"
+                        | "COTH"
+                        | "CSC"
+                        | "CSCH"
+                        | "SEC"
+                        | "SECH"
+                        | "BASE"
+                        | "DECIMAL"
+                        | "FLOOR.PRECISE"
+                        | "CEILING.PRECISE"
+                        | "ISO.CEILING"
+                        | "ARABIC"
+                        | "COMBINA"
+                        | "PERMUTATIONA"
+                        | "AGGREGATE"
+                        | "MUNIT"
                 ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -2203,6 +2221,24 @@ fn crabby_formula_to_odf(body: &str) -> String {
                         "BITXOR" => "COM.MICROSOFT.BITXOR",
                         "BITLSHIFT" => "COM.MICROSOFT.BITLSHIFT",
                         "BITRSHIFT" => "COM.MICROSOFT.BITRSHIFT",
+                        "ACOT" => "COM.MICROSOFT.ACOT",
+                        "ACOTH" => "COM.MICROSOFT.ACOTH",
+                        "COT" => "COM.MICROSOFT.COT",
+                        "COTH" => "COM.MICROSOFT.COTH",
+                        "CSC" => "COM.MICROSOFT.CSC",
+                        "CSCH" => "COM.MICROSOFT.CSCH",
+                        "SEC" => "COM.MICROSOFT.SEC",
+                        "SECH" => "COM.MICROSOFT.SECH",
+                        "BASE" => "COM.MICROSOFT.BASE",
+                        "DECIMAL" => "COM.MICROSOFT.DECIMAL",
+                        "FLOOR.PRECISE" => "COM.MICROSOFT.FLOOR.PRECISE",
+                        "CEILING.PRECISE" => "COM.MICROSOFT.CEILING.PRECISE",
+                        "ISO.CEILING" => "COM.MICROSOFT.ISO.CEILING",
+                        "ARABIC" => "COM.MICROSOFT.ARABIC",
+                        "COMBINA" => "COM.MICROSOFT.COMBINA",
+                        "PERMUTATIONA" => "COM.MICROSOFT.PERMUTATIONA",
+                        "AGGREGATE" => "COM.MICROSOFT.AGGREGATE",
+                        "MUNIT" => "COM.MICROSOFT.MUNIT",
                         _ => &upper,
                     });
                     i = next;

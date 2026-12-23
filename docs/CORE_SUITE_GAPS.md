@@ -23,6 +23,25 @@ nothing here claims real-Windows/Mac proof.
 - Still open: Excel/LibreOffice recalculation of edge
   semantics unverified, no GUI function-picker entry,
   no real Windows/macOS proof.
+## Office/Sheets Math & Trig completion (2026-12-23, chief lane 4)
+
+- Closed: `ACOT`/`ACOTH`/`COT`/`COTH`/`CSC`/`CSCH`/
+  `SEC`/`SECH`, `BASE`/`DECIMAL`, `FLOOR.PRECISE`/
+  `CEILING.PRECISE`/`ISO.CEILING`, `ARABIC`, `COMBINA`/
+  `PERMUTATIONA`, `MUNIT`, `SUBTOTAL` and `AGGREGATE`
+  were absent (zero occurrences), so Math & Trig
+  workbooks imported them as dead names. Now real
+  evaluated functions (`math_funcs.rs` + sheet
+  collection): elementwise broadcast, MUNIT spill,
+  SUBTOTAL filter-hidden/nested exclusion, AGGREGATE
+  options 0-7 and functions 1-19, `_xlfn.`/
+  `COM.MICROSOFT.` spellings stripped back on import
+  (SUBTOTAL bare). VM tests only.
+- Still open: no manual row-hide state (SUBTOTAL
+  101-111 coincide with 1-11), cross-sheet/3-D
+  hidden/nested exclusion, Excel/LibreOffice
+  recalculation unverified, no GUI function-picker
+  entry, no real Windows/macOS proof.
 
 ## Office/Sheets securities/bond family (2026-12-22, chief lane 4)
 
