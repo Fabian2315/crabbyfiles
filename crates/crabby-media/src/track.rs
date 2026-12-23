@@ -350,44 +350,62 @@ fn isobmff_box(data: &[u8], at: usize, end: usize) -> Option<(&[u8], usize, usiz
     Some((kind, at + header, box_end))
 }
 
-/// Whether the first box is an AVIF `ftyp`: major brand
-/// `avif`/`avis`, or a HEIF image brand (`mif1`/`mif2`/
-/// `msf1`) carrying `avif`/`avis` as a compatible brand.
-/// A video brand (`isom`, ...) claiming AVIF compatibility
-/// is not an AVIF image. The brand list must be whole
+/// Image type of an ISOBMFF still-image `ftyp`, or
+/// `None`: AVIF (`avif`/`avis` major, or a HEIF image
+/// brand carrying them as compatible), HEIC (a HEVC
+/// image brand, or a generic HEIF brand carrying one as
+/// compatible), or generic HEIF (`mif1`/`mif2`/`msf1`
+/// with neither). The major brand decides first: a HEIC
+/// claiming AVIF compatibility is still HEIC. A video
+/// brand (`isom`, ...) claiming image compatibility is
+/// not a still image. The brand list must be whole
 /// 4-byte brands.
-fn avif_brand_ok(bytes: &[u8]) -> bool {
-    let Some((kind, payload, box_end)) = isobmff_box(bytes, 0, bytes.len()) else {
-        return false;
-    };
+fn isobmff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    let (kind, payload, box_end) = isobmff_box(bytes, 0, bytes.len())?;
     if kind != b"ftyp" || box_end - payload < 8 || (box_end - payload - 8) % 4 != 0 {
-        return false;
-    }
-    let major = &bytes[payload..payload + 4];
-    if major == b"avif" || major == b"avis" {
-        return true;
-    }
-    if !(major == b"mif1" || major == b"mif2" || major == b"msf1") {
-        return false;
-    }
-    bytes[payload + 8..box_end]
-        .chunks_exact(4)
-        .any(|brand| brand == b"avif" || brand == b"avis")
-}
-
-/// AVIF dimensions from the `meta` > `iprp` > `ipco` >
-/// `ispe` property path (the only place the format puts
-/// them; an `ispe` planted in a `free` box counts for
-/// nothing). Several `ispe` properties can exist
-/// (thumbnail + main, grid tiles): the largest geometry
-/// is returned, since that is what the pixel cap must
-/// bound. A malformed box anywhere on the walk, or an
-/// `ispe` that is not exactly the version-0 full box
-/// holding width and height, fails closed.
-fn avif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if !avif_brand_ok(bytes) {
         return None;
     }
+    let major = &bytes[payload..payload + 4];
+    let compat = &bytes[payload + 8..box_end];
+    let has = |brands: &[&[u8; 4]]| {
+        compat
+            .chunks_exact(4)
+            .any(|brand| brands.iter().any(|b| brand == *b))
+    };
+    const HEIC_BRANDS: &[&[u8; 4]] = &[
+        b"heic", b"heix", b"hevc", b"heim", b"heis", b"hevm", b"hevs",
+    ];
+    if major == b"avif" || major == b"avis" {
+        Some("image/avif")
+    } else if HEIC_BRANDS.iter().any(|b| major == *b) {
+        Some("image/heic")
+    } else if major == b"mif1" || major == b"mif2" || major == b"msf1" {
+        if has(&[b"avif", b"avis"]) {
+            Some("image/avif")
+        } else if has(HEIC_BRANDS) {
+            Some("image/heic")
+        } else {
+            Some("image/heif")
+        }
+    } else {
+        None
+    }
+}
+
+/// ISOBMFF image (AVIF/HEIC/HEIF) dimensions from the
+/// `meta` > `iprp` > `ipco` > `ispe` property path (the
+/// only place the format puts them; an `ispe` planted in
+/// a `free` box counts for nothing). Several `ispe`
+/// properties can exist (thumbnail + main, grid tiles):
+/// the largest geometry is returned, and EVERY `ispe`
+/// must fit the cover caps — a skinny over-cap or
+/// zero-dimension `ispe` must not hide behind a larger
+/// area one, since a decoder may allocate for any of
+/// them. A malformed box anywhere on the walk, or an
+/// `ispe` that is not exactly the version-0 full box
+/// holding width and height, fails closed.
+fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    isobmff_image_mime(bytes)?;
     let mut largest: Option<(u32, u32)> = None;
     let mut at = 0usize;
     while at < bytes.len() {
@@ -421,6 +439,14 @@ fn avif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                                     let h = u32::from_be_bytes(
                                         bytes[payload + 8..payload + 12].try_into().ok()?,
                                     );
+                                    if w == 0
+                                        || h == 0
+                                        || w > MAX_COVER_DIMENSION
+                                        || h > MAX_COVER_DIMENSION
+                                        || w as u64 * h as u64 > MAX_COVER_PIXELS
+                                    {
+                                        return None;
+                                    }
                                     let area = w as u64 * h as u64;
                                     if largest.is_none_or(|(lw, lh)| area > lw as u64 * lh as u64) {
                                         largest = Some((w, h));
@@ -440,8 +466,221 @@ fn avif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     largest
 }
 
+/// JPEG XL dimensions from the codestream SizeHeader
+/// (the only place the format puts them). Accepts a bare
+/// codestream (`FF 0A` signature) or the container form
+/// (signature box, then the first `jxlc` box, or a
+/// `jxlp` partial box with index 0 — later partials do
+/// not carry the header). A codestream planted in any
+/// other box counts for nothing, and a malformed box on
+/// the walk fails closed. Widths past `u32` (a maximal
+/// height at ratio 2:1) report as `u32::MAX` so the
+/// cover caps refuse them.
+fn jxl_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const SIGNATURE_BOX: [u8; 12] = [
+        0, 0, 0, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+    ];
+    let codestream: &[u8] = if bytes.starts_with(&[0xFF, 0x0A]) {
+        bytes
+    } else if bytes.starts_with(&SIGNATURE_BOX) {
+        let mut at = SIGNATURE_BOX.len();
+        loop {
+            let (kind, payload, box_end) = isobmff_box(bytes, at, bytes.len())?;
+            if kind == b"jxlc" {
+                break &bytes[payload..box_end];
+            }
+            if kind == b"jxlp" {
+                // 4-byte index; the top bit marks the last
+                // partial, so index 0 may carry it.
+                let index = u32::from_be_bytes(bytes.get(payload..payload + 4)?.try_into().ok()?);
+                if index & 0x7FFF_FFFF != 0 {
+                    return None;
+                }
+                break &bytes[payload + 4..box_end];
+            }
+            at = box_end;
+        }
+    } else {
+        return None;
+    };
+    if !codestream.starts_with(&[0xFF, 0x0A]) {
+        return None;
+    }
+    // LSB-first bit reader over the SizeHeader fields.
+    let mut bit_at = 16usize; // past the FF 0A signature
+    let mut read = |bits: u32| -> Option<u32> {
+        let mut value = 0u64;
+        for i in 0..bits {
+            let byte = *codestream.get((bit_at + i as usize) / 8)?;
+            value |= (((byte >> ((bit_at + i as usize) % 8)) & 1) as u64) << i;
+        }
+        bit_at += bits as usize;
+        Some(value as u32)
+    };
+    // Height/width minus one, in 9/13/18/30 bits by the
+    // 2-bit selector.
+    fn selected(read: &mut impl FnMut(u32) -> Option<u32>) -> Option<u32> {
+        let bits = [9, 13, 18, 30][read(2)? as usize];
+        Some(read(bits)? + 1)
+    }
+    let small = read(1)? == 1;
+    let height = if small {
+        (read(5)? + 1) * 8
+    } else {
+        selected(&mut read)?
+    };
+    let ratio = read(3)?;
+    let width: u64 = if ratio == 0 {
+        if small {
+            ((read(5)? + 1) * 8) as u64
+        } else {
+            selected(&mut read)? as u64
+        }
+    } else {
+        // Width = ceil(height * ratio); ratios 1..=7 are
+        // 1:1, 12:10, 4:3, 3:2, 16:9, 5:4, 2:1.
+        let (num, den) = [
+            (1u64, 1u64),
+            (12, 10),
+            (4, 3),
+            (3, 2),
+            (16, 9),
+            (5, 4),
+            (2, 1),
+        ][(ratio - 1) as usize];
+        (height as u64 * num).div_ceil(den)
+    };
+    Some((width.min(u32::MAX as u64) as u32, height))
+}
+
+/// TIFF dimensions from the IFD chain (classic TIFF and
+/// BigTIFF, both byte orders). Every IFD in the chain
+/// must state exactly one width (tag 256) and one height
+/// (tag 257), each a single BYTE/SHORT/LONG (LONG8 in
+/// BigTIFF) value fitting the cover caps — a bomb page
+/// behind a thumbnail page refuses the whole cover, and
+/// the largest page geometry is returned. Duplicate
+/// dimension tags, other types/counts, a cyclic or
+/// out-of-bounds or odd-aligned IFD offset, and a table
+/// that overruns the file all fail closed: another
+/// decoder reading any of those differently is exactly
+/// what the caps must bound.
+fn tiff_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let le = match bytes.get(0..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |at: usize| -> Option<u16> {
+        let b: [u8; 2] = bytes.get(at..at + 2)?.try_into().ok()?;
+        Some(if le {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        })
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let b: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+        Some(if le {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        })
+    };
+    let u64_at = |at: usize| -> Option<u64> {
+        let b: [u8; 8] = bytes.get(at..at + 8)?.try_into().ok()?;
+        Some(if le {
+            u64::from_le_bytes(b)
+        } else {
+            u64::from_be_bytes(b)
+        })
+    };
+    // (header length, first IFD offset, count field bytes,
+    // entry bytes, next-offset field bytes)
+    let (header, mut ifd, count_len, entry_len, next_len, big) = match u16_at(2)? {
+        42 => (8usize, u32_at(4)? as u64, 2usize, 12usize, 4usize, false),
+        43 => {
+            if u16_at(4)? != 8 || u16_at(6)? != 0 {
+                return None; // not the BigTIFF layout
+            }
+            (16usize, u64_at(8)?, 8usize, 20usize, 8usize, true)
+        }
+        _ => return None,
+    };
+    let mut largest: Option<(u32, u32)> = None;
+    let mut visited: Vec<u64> = Vec::new();
+    while ifd != 0 {
+        if visited.len() >= 64 || visited.contains(&ifd) || ifd % 2 != 0 {
+            return None;
+        }
+        visited.push(ifd);
+        let at = usize::try_from(ifd).ok()?;
+        if at < header {
+            return None;
+        }
+        let count = if big { u64_at(at)? } else { u16_at(at)? as u64 };
+        let entries_at = at.checked_add(count_len)?;
+        let table_len = usize::try_from(count).ok()?.checked_mul(entry_len)?;
+        let next_at = entries_at.checked_add(table_len)?;
+        if next_at.checked_add(next_len)? > bytes.len() {
+            return None;
+        }
+        let (mut width, mut height) = (None, None);
+        for i in 0..count as usize {
+            let entry = entries_at + i * entry_len;
+            let tag = u16_at(entry)?;
+            if tag != 256 && tag != 257 {
+                continue;
+            }
+            let slot = if tag == 256 { &mut width } else { &mut height };
+            if slot.is_some() {
+                return None; // duplicate dimension tag
+            }
+            let ty = u16_at(entry + 2)?;
+            let values = if big {
+                u64_at(entry + 4)?
+            } else {
+                u32_at(entry + 4)? as u64
+            };
+            if values != 1 {
+                return None;
+            }
+            // The value is inline, left-justified in the
+            // value field (4 bytes classic, 8 BigTIFF).
+            let field = entry + if big { 12 } else { 8 };
+            let value: u64 = match ty {
+                1 => *bytes.get(field)? as u64, // BYTE
+                3 => u16_at(field)? as u64,     // SHORT
+                4 => u32_at(field)? as u64,     // LONG
+                16 if big => u64_at(field)?,    // LONG8
+                _ => return None,
+            };
+            *slot = Some(u32::try_from(value).unwrap_or(u32::MAX));
+        }
+        let (w, h) = (width?, height?);
+        if w == 0
+            || h == 0
+            || w > MAX_COVER_DIMENSION
+            || h > MAX_COVER_DIMENSION
+            || w as u64 * h as u64 > MAX_COVER_PIXELS
+        {
+            return None;
+        }
+        if largest.is_none_or(|(lw, lh)| w as u64 * h as u64 > lw as u64 * lh as u64) {
+            largest = Some((w, h));
+        }
+        ifd = if big {
+            u64_at(next_at)?
+        } else {
+            u32_at(next_at)? as u64
+        };
+    }
+    largest
+}
+
 /// Image format from magic bytes (JPEG/PNG/GIF/WebP/BMP/
-/// AVIF), or `None` for anything else.
+/// AVIF/HEIC/HEIF/JPEG XL/TIFF), or `None` for anything
+/// else.
 fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some("image/jpeg")
@@ -453,8 +692,20 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
         Some("image/webp")
     } else if bytes.starts_with(b"BM") {
         Some("image/bmp")
-    } else if avif_brand_ok(bytes) {
-        Some("image/avif")
+    } else if bytes.starts_with(&[0xFF, 0x0A])
+        || bytes.starts_with(&[
+            0, 0, 0, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+        ])
+    {
+        Some("image/jxl")
+    } else if bytes.starts_with(b"II*\0")
+        || bytes.starts_with(b"MM\0*")
+        || bytes.starts_with(b"II+\0")
+        || bytes.starts_with(b"MM\0+")
+    {
+        Some("image/tiff")
+    } else if let Some(mime) = isobmff_image_mime(bytes) {
+        Some(mime)
     } else {
         None
     }
@@ -595,7 +846,9 @@ fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
                 at = at.checked_add(2 + len)?;
             }
         }
-        "image/avif" => avif_dimensions(bytes),
+        "image/avif" | "image/heic" | "image/heif" => isobmff_image_dimensions(bytes),
+        "image/jxl" => jxl_dimensions(bytes),
+        "image/tiff" => tiff_dimensions(bytes),
         _ => None,
     }
 }
@@ -617,7 +870,8 @@ fn cover_from(mime: &str, bytes: &[u8]) -> Option<CoverArt> {
     // ID3 sometimes stores "-->" (linked image) or a bare
     // format name; only real embedded image data counts.
     match mime.as_str() {
-        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "avif" => {}
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "avif" | "heic" | "heif" | "jxl"
+        | "tif" | "tiff" => {}
         m if m.starts_with("image/") => {}
         _ => return None,
     }
@@ -1317,25 +1571,36 @@ pub(crate) fn id3_frame_body_plain(version: u8, status_flags: u8, format_flags: 
     format_flags == 0 && status_flags & !allowed_status == 0
 }
 
+/// Whether the render crate can decode this cover format
+/// today. AVIF/HEIC/HEIF/JPEG XL/TIFF covers are accepted
+/// with bounded dimensions, but no decoder exists for
+/// them yet, so they must never shadow decodable art
+/// (the UI would show its generated tile instead of real
+/// art); alone, each is still the cover, for when
+/// decoding lands.
+fn cover_decodable(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/jpeg" | "image/png" | "image/gif" | "image/bmp" | "image/webp"
+    )
+}
+
 /// Fold one picture candidate into the running fallback,
 /// returning it immediately when it wins outright. Front
 /// cover (picture type 3) wins over other pictures, with
-/// one exception: AVIF is accepted with bounded dimensions
-/// but the render crate has no AV1 decoder yet, so an AVIF
-/// never shadows a decodable picture (the UI would show
-/// its generated tile instead of real art); AVIF alone is
-/// still the cover, for when decoding lands.
+/// one exception: a not-yet-decodable format (see
+/// [`cover_decodable`]) never shadows a decodable one.
 fn cover_candidate(
     fallback: &mut Option<CoverArt>,
     pic_type: u32,
     art: CoverArt,
 ) -> Option<CoverArt> {
-    if pic_type == 3 && art.mime != "image/avif" {
+    if pic_type == 3 && cover_decodable(&art.mime) {
         return Some(art);
     }
     match fallback {
         None => *fallback = Some(art),
-        Some(prev) if prev.mime == "image/avif" && art.mime != "image/avif" => {
+        Some(prev) if !cover_decodable(&prev.mime) && cover_decodable(&art.mime) => {
             *fallback = Some(art);
         }
         Some(_) => {}
@@ -1347,7 +1612,8 @@ fn cover_candidate(
 /// FLAC PICTURE metadata block, Ogg METADATA_BLOCK_PICTURE,
 /// or MP4/M4A `covr`.
 /// Front cover (picture type 3) wins over other pictures
-/// (see [`cover_candidate`] for the AVIF exception).
+/// (see [`cover_candidate`] for the undecodable-format
+/// exception).
 pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
     if head.starts_with(b"ID3") {
         let (version, tag) = id3_tag_frames(head)?;
@@ -1466,9 +1732,14 @@ fn folder_cover(path: &Path) -> Option<CoverArt> {
             ("webp", "image/webp"),
             ("gif", "image/gif"),
             ("bmp", "image/bmp"),
-            // Last: decodable formats win over AVIF (see
-            // cover_candidate).
+            // Last: decodable formats win over the
+            // not-yet-decodable ones (see cover_candidate).
             ("avif", "image/avif"),
+            ("heic", "image/heic"),
+            ("heif", "image/heif"),
+            ("jxl", "image/jxl"),
+            ("tif", "image/tiff"),
+            ("tiff", "image/tiff"),
         ] {
             for candidate in [
                 dir.join(format!("{stem}.{ext}")),
@@ -3800,5 +4071,400 @@ mod proof223b_tests {
                 .bytes,
             image
         );
+    }
+    // ---- proof223c seeded helpers ----
+    fn tiff(le: bool, pages: &[Vec<(u16, u16, u32, u32)>]) -> Vec<u8> {
+        // Classic TIFF: header, then IFDs laid out back to
+        // back, chained in order. Entry = (tag, type, count,
+        // value); SHORT values are stored left-justified in
+        // the 4-byte value field, as the format requires.
+        let u16b = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let u32b = |v: u32| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let mut out = Vec::new();
+        out.extend_from_slice(if le { b"II" } else { b"MM" });
+        out.extend_from_slice(&u16b(42));
+        out.extend_from_slice(&u32b(8));
+        let mut offset = 8usize;
+        for (i, page) in pages.iter().enumerate() {
+            let ifd_len = 2 + page.len() * 12 + 4;
+            out.extend_from_slice(&u16b(page.len() as u16));
+            for &(tag, ty, count, value) in page {
+                out.extend_from_slice(&u16b(tag));
+                out.extend_from_slice(&u16b(ty));
+                out.extend_from_slice(&u32b(count));
+                let field = if ty == 3 && !le { value << 16 } else { value };
+                out.extend_from_slice(&u32b(field));
+            }
+            let next = if i + 1 < pages.len() {
+                (offset + ifd_len) as u32
+            } else {
+                0
+            };
+            out.extend_from_slice(&u32b(next));
+            offset += ifd_len;
+        }
+        out
+    }
+    fn jxl_bits(fields: &[(u32, u32)]) -> Vec<u8> {
+        // LSB-first bit packing, as the JXL codestream uses.
+        let mut out = vec![0xFF, 0x0A];
+        let (mut acc, mut nbits) = (0u64, 0u32);
+        for &(value, bits) in fields {
+            acc |= (value as u64) << nbits;
+            nbits += bits;
+            while nbits >= 8 {
+                out.push(acc as u8);
+                acc >>= 8;
+                nbits -= 8;
+            }
+        }
+        if nbits > 0 {
+            out.push(acc as u8);
+        }
+        out
+    }
+    fn jxl_small(height_div8_minus1: u32, ratio: u32) -> Vec<u8> {
+        jxl_bits(&[(1, 1), (height_div8_minus1, 5), (ratio, 3)])
+    }
+    fn jxl_explicit(height: u32, width: u32) -> Vec<u8> {
+        let sel = |v: u32| {
+            if v - 1 < 512 {
+                (0, 9)
+            } else if v - 1 < 8192 {
+                (1, 13)
+            } else if v - 1 < 262144 {
+                (2, 18)
+            } else {
+                (3, 30)
+            }
+        };
+        let (hs, hb) = sel(height);
+        let (ws, wb) = sel(width);
+        jxl_bits(&[
+            (0, 1),
+            (hs, 2),
+            (height - 1, hb),
+            (0, 3),
+            (ws, 2),
+            (width - 1, wb),
+        ])
+    }
+
+    #[test]
+    fn proof223c_heic_heif_cover_dimensions() {
+        // HEIC brands, and a generic HEIF brand carrying a
+        // HEIC compatible brand, are image/heic; a bare
+        // generic HEIF brand is image/heif. Dimensions come
+        // from the same meta>iprp>ipco>ispe path as AVIF.
+        for (major, compat) in [
+            (b"heic" as &[u8; 4], &[b"heic" as &[u8; 4], b"mif1"][..]),
+            (b"heix", &[b"heix", b"mif1"][..]),
+            (b"heim", &[b"heim"][..]),
+            (b"mif1", &[b"mif1", b"heic"][..]),
+        ] {
+            let art = cover_from("image/heic", &avif(major, compat, &ispe(64, 48)))
+                .unwrap_or_else(|| panic!("{major:?} HEIC refused"));
+            assert_eq!(art.mime, "image/heic", "{major:?}");
+        }
+        for major in [b"mif1" as &[u8; 4], b"mif2", b"msf1"] {
+            let art = cover_from("image/heif", &avif(major, &[major], &ispe(64, 48)))
+                .unwrap_or_else(|| panic!("{major:?} HEIF refused"));
+            assert_eq!(art.mime, "image/heif", "{major:?}");
+        }
+        // The major brand decides: a HEIC claiming AVIF
+        // compatibility is still HEIC, and the sniffed type
+        // wins over a lying claimed mime.
+        let heic = avif(b"heic", &[b"heic", b"avif"], &ispe(8, 8));
+        assert_eq!(
+            cover_from("image/jpeg", &heic).expect("HEIC").mime,
+            "image/heic"
+        );
+        // Dimension bombs and a missing/planted ispe fail
+        // closed, exactly as for AVIF.
+        assert!(cover_from("image/heic", &avif(b"heic", &[b"heic"], &ispe(8193, 8))).is_none());
+        assert!(cover_from("image/heic", &avif(b"heic", &[b"heic"], &ispe(6000, 6000))).is_none());
+        assert!(cover_from("image/heic", &avif(b"heic", &[b"heic"], b"")).is_none());
+        let mut planted = bx(b"ftyp", b"heic\0\0\0\0heic");
+        planted.extend_from_slice(&bx(b"free", &ispe(8, 8)));
+        assert!(cover_from("image/heic", &planted).is_none());
+        // A video brand claiming HEIC compatibility is not
+        // a HEIC image.
+        assert!(cover_from(
+            "image/heic",
+            &avif(b"isom", &[b"isom", b"heic"], &ispe(8, 8))
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn proof223c_jxl_cover_dimensions() {
+        // Bare codestream, small size header: height
+        // (7+1)*8 = 64, ratio 4 (3:2) -> width 96.
+        let small = jxl_small(7, 4);
+        let art = cover_from("image/jxl", &small).expect("small JXL");
+        assert_eq!(art.mime, "image/jxl");
+        // Ratio width rounds up: 64 * 12/10 = 76.8 -> 77,
+        // still inside the caps; a ratio that pushes the
+        // width past the dimension cap is refused.
+        assert!(cover_from("image/jxl", &jxl_small(7, 2)).is_some());
+        // Explicit dimensions, both selector widths.
+        assert!(cover_from("image/jxl", &jxl_explicit(1000, 500)).is_some());
+        assert!(cover_from("image/jxl", &jxl_explicit(8192, 4096)).is_some());
+        // Dimension bombs: explicit, and via ratio on a
+        // tall explicit height (ratio 7 = 2:1).
+        assert!(cover_from("image/jxl", &jxl_explicit(100000, 100000)).is_none());
+        assert!(cover_from("image/jxl", &jxl_explicit(8193, 8)).is_none());
+        assert!(cover_from("image/jxl", &jxl_explicit(6000, 6000)).is_none());
+        let tall = jxl_bits(&[(0, 1), (1, 2), (4999, 13), (7, 3)]);
+        assert!(cover_from("image/jxl", &tall).is_none(), "5000x10000");
+        // Container form: signature box, then jxlc carrying
+        // the codestream; an ftyp box may intervene.
+        let sig = bx(b"JXL ", &[0x0D, 0x0A, 0x87, 0x0A]);
+        let mut container = sig.clone();
+        container.extend_from_slice(&bx(b"jxlc", &small));
+        assert_eq!(
+            cover_from("image/jxl", &container)
+                .expect("JXL container")
+                .mime,
+            "image/jxl"
+        );
+        let mut container = sig.clone();
+        container.extend_from_slice(&bx(b"ftyp", b"jxl \0\0\0\0jxl "));
+        container.extend_from_slice(&bx(b"jxlc", &small));
+        assert!(cover_from("image/jxl", &container).is_some());
+        // Partial codestream boxes: only index 0 carries
+        // the size header.
+        let mut jxlp = 0u32.to_be_bytes().to_vec();
+        jxlp.extend_from_slice(&small);
+        let mut container = sig.clone();
+        container.extend_from_slice(&bx(b"jxlp", &jxlp));
+        assert!(cover_from("image/jxl", &container).is_some());
+        let mut jxlp = 1u32.to_be_bytes().to_vec();
+        jxlp.extend_from_slice(&small);
+        let mut container = sig;
+        container.extend_from_slice(&bx(b"jxlp", &jxlp));
+        assert!(cover_from("image/jxl", &container).is_none());
+    }
+
+    #[test]
+    fn proof223c_tiff_cover_dimensions() {
+        // Classic TIFF, both byte orders, LONG and SHORT
+        // dimension tags.
+        let le = tiff(true, &[vec![(256, 4, 1, 640), (257, 4, 1, 480)]]);
+        let art = cover_from("image/tiff", &le).expect("LE TIFF");
+        assert_eq!(art.mime, "image/tiff");
+        let be = tiff(false, &[vec![(256, 3, 1, 640), (257, 3, 1, 480)]]);
+        assert!(cover_from("image/tiff", &be).is_some(), "BE SHORT TIFF");
+        let le_short = tiff(true, &[vec![(256, 3, 1, 32), (257, 3, 1, 32)]]);
+        assert!(cover_from("image/tiff", &le_short).is_some());
+        // Multi-page: thumbnail IFD first, main IFD second;
+        // every page is bounded, the largest is the cover.
+        let multi = tiff(
+            true,
+            &[
+                vec![(254, 4, 1, 1), (256, 4, 1, 160), (257, 4, 1, 120)],
+                vec![(256, 4, 1, 800), (257, 4, 1, 600)],
+            ],
+        );
+        assert!(cover_from("image/tiff", &multi).is_some());
+        // A bomb on any page refuses the whole cover.
+        let bomb_page = tiff(
+            true,
+            &[
+                vec![(256, 4, 1, 160), (257, 4, 1, 120)],
+                vec![(256, 4, 1, 100000), (257, 4, 1, 100000)],
+            ],
+        );
+        assert!(cover_from("image/tiff", &bomb_page).is_none());
+        assert!(cover_from(
+            "image/tiff",
+            &tiff(true, &[vec![(256, 4, 1, 8193), (257, 4, 1, 8)]])
+        )
+        .is_none());
+        assert!(cover_from(
+            "image/tiff",
+            &tiff(true, &[vec![(256, 4, 1, 0), (257, 4, 1, 8)]])
+        )
+        .is_none());
+        // BigTIFF (magic 43, 8-byte offsets, LONG8 tags).
+        let mut big = Vec::new();
+        big.extend_from_slice(b"II");
+        big.extend_from_slice(&43u16.to_le_bytes());
+        big.extend_from_slice(&8u16.to_le_bytes()); // offset size
+        big.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        big.extend_from_slice(&16u64.to_le_bytes()); // IFD0 at 16
+        big.extend_from_slice(&2u64.to_le_bytes()); // entry count
+        for (tag, value) in [(256u16, 320u64), (257, 240)] {
+            big.extend_from_slice(&tag.to_le_bytes());
+            big.extend_from_slice(&16u16.to_le_bytes()); // LONG8
+            big.extend_from_slice(&1u64.to_le_bytes());
+            big.extend_from_slice(&value.to_le_bytes());
+        }
+        big.extend_from_slice(&0u64.to_le_bytes()); // no next IFD
+        assert_eq!(
+            cover_from("image/tiff", &big).expect("BigTIFF").mime,
+            "image/tiff"
+        );
+    }
+
+    #[test]
+    fn proof223c_ispe_skinny_and_zero_not_hidden() {
+        // The largest-area ispe must not hide a skinny
+        // over-cap ispe (8193x1 has less area than 100x100
+        // but breaks the dimension cap) or a zero-dimension
+        // ispe: every ispe is bounded, not just the largest.
+        let mut children = ispe(100, 100);
+        children.extend_from_slice(&ispe(8193, 1));
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], &children)).is_none());
+        let mut children = ispe(8193, 1);
+        children.extend_from_slice(&ispe(100, 100));
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], &children)).is_none());
+        let mut children = ispe(8, 8);
+        children.extend_from_slice(&ispe(0, 8));
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], &children)).is_none());
+        // Same for HEIC, and a valid thumbnail+main pair
+        // still passes.
+        let mut children = ispe(100, 100);
+        children.extend_from_slice(&ispe(1, 8193));
+        assert!(cover_from("image/heic", &avif(b"heic", &[b"heic"], &children)).is_none());
+        let mut children = ispe(160, 120);
+        children.extend_from_slice(&ispe(800, 600));
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], &children)).is_some());
+    }
+
+    #[test]
+    fn proof223c_cover_hostile_formats_refused() {
+        // Honest pins: hostile/truncated variants of the new
+        // formats (and their neighbours) stay refused.
+        // TIFF: IFD cycle, duplicate conflicting width,
+        // count != 1, float-typed width, missing height,
+        // out-of-bounds / odd IFD offset, truncated table.
+        let mut cycle = tiff(true, &[vec![(256, 4, 1, 8), (257, 4, 1, 8)]]);
+        let n = cycle.len();
+        cycle[n - 4..].copy_from_slice(&8u32.to_le_bytes());
+        assert!(cover_from("image/tiff", &cycle).is_none(), "IFD cycle");
+        assert!(
+            cover_from(
+                "image/tiff",
+                &tiff(
+                    true,
+                    &[vec![(256, 4, 1, 8), (256, 4, 1, 99999), (257, 4, 1, 8)]]
+                )
+            )
+            .is_none(),
+            "duplicate width"
+        );
+        assert!(
+            cover_from(
+                "image/tiff",
+                &tiff(true, &[vec![(256, 4, 2, 8), (257, 4, 1, 8)]])
+            )
+            .is_none(),
+            "width count 2"
+        );
+        assert!(
+            cover_from(
+                "image/tiff",
+                &tiff(true, &[vec![(256, 11, 1, 8), (257, 4, 1, 8)]])
+            )
+            .is_none(),
+            "float width"
+        );
+        assert!(cover_from("image/tiff", &tiff(true, &[vec![(256, 4, 1, 8)]])).is_none());
+        let mut oob = tiff(true, &[vec![(256, 4, 1, 8), (257, 4, 1, 8)]]);
+        oob[4..8].copy_from_slice(&99999u32.to_le_bytes());
+        assert!(cover_from("image/tiff", &oob).is_none(), "IFD OOB");
+        let mut odd = tiff(true, &[vec![(256, 4, 1, 8), (257, 4, 1, 8)]]);
+        odd[4..8].copy_from_slice(&9u32.to_le_bytes());
+        assert!(cover_from("image/tiff", &odd).is_none(), "odd IFD offset");
+        let full = tiff(true, &[vec![(256, 4, 1, 8), (257, 4, 1, 8)]]);
+        for cut in 0..full.len() {
+            assert!(
+                cover_from("image/tiff", &full[..cut]).is_none(),
+                "TIFF truncated at {cut}"
+            );
+        }
+        // BigTIFF with a non-8 offset size is not BigTIFF.
+        let mut bad_big = b"II".to_vec();
+        bad_big.extend_from_slice(&43u16.to_le_bytes());
+        bad_big.extend_from_slice(&4u16.to_le_bytes());
+        bad_big.extend_from_slice(&0u16.to_le_bytes());
+        bad_big.extend_from_slice(&16u64.to_le_bytes());
+        assert!(cover_from("image/tiff", &bad_big).is_none());
+        // JXL: signature alone, planted codestream in a
+        // free box, container without jxlc, wrong signature
+        // box payload.
+        assert!(cover_from("image/jxl", &[0xFF, 0x0A]).is_none());
+        let sig = bx(b"JXL ", &[0x0D, 0x0A, 0x87, 0x0A]);
+        let mut planted = sig.clone();
+        planted.extend_from_slice(&bx(b"free", &jxl_small(7, 4)));
+        assert!(cover_from("image/jxl", &planted).is_none(), "planted JXL");
+        assert!(cover_from("image/jxl", &sig).is_none(), "no jxlc");
+        let mut wrong_sig = bx(b"JXL ", &[0, 0, 0, 0]);
+        wrong_sig.extend_from_slice(&bx(b"jxlc", &jxl_small(7, 4)));
+        assert!(cover_from("image/jxl", &wrong_sig).is_none());
+        // HEIC/HEIF neighbours that are not still images.
+        assert!(cover_from(
+            "image/heic",
+            &avif(b"mp42", &[b"mp42", b"heic"], &ispe(8, 8))
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn proof223c_undecodable_never_shadows_decodable() {
+        // HEIC/JXL/TIFF are accepted with bounded dimensions
+        // but render has no decoder for them yet (same as
+        // AVIF): alone each is the cover, but none shadows a
+        // decodable JPEG, whichever order APIC frames come.
+        let image = jpeg(8, 8);
+        for (mime, bytes) in [
+            ("image/heic", avif(b"heic", &[b"heic"], &ispe(64, 48))),
+            ("image/jxl", jxl_small(7, 4)),
+            (
+                "image/tiff",
+                tiff(true, &[vec![(256, 4, 1, 64), (257, 4, 1, 48)]]),
+            ),
+        ] {
+            let head = tag(
+                3,
+                0,
+                &frame(3, b"APIC", 0, &apic_mime(mime.as_bytes(), 3, &bytes)),
+            );
+            assert_eq!(
+                extract_cover_art(&head)
+                    .unwrap_or_else(|| panic!("{mime} alone refused"))
+                    .mime,
+                mime
+            );
+            let mut body = frame(3, b"APIC", 0, &apic_mime(mime.as_bytes(), 3, &bytes));
+            body.extend_from_slice(&frame(3, b"APIC", 0, &apic_mime(b"image/jpeg", 0, &image)));
+            assert_eq!(
+                extract_cover_art(&tag(3, 0, &body))
+                    .expect("JPEG preferred")
+                    .bytes,
+                image,
+                "{mime} front must not shadow JPEG"
+            );
+            let mut body = frame(3, b"APIC", 0, &apic_mime(b"image/jpeg", 0, &image));
+            body.extend_from_slice(&frame(
+                3,
+                b"APIC",
+                0,
+                &apic_mime(mime.as_bytes(), 3, &bytes),
+            ));
+            assert_eq!(
+                extract_cover_art(&tag(3, 0, &body))
+                    .expect("JPEG kept")
+                    .bytes,
+                image,
+                "{mime} must not replace JPEG"
+            );
+        }
+        // Bare format names (ID3 sometimes stores them) work
+        // for the new formats too.
+        assert!(cover_from("heic", &avif(b"heic", &[b"heic"], &ispe(8, 8))).is_some());
+        assert!(cover_from("jxl", &jxl_small(7, 4)).is_some());
+        assert!(cover_from("tif", &tiff(true, &[vec![(256, 4, 1, 8), (257, 4, 1, 8)]])).is_some());
     }
 }
