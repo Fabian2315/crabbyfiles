@@ -85,6 +85,13 @@ claim is made for current main.
   noon with no sunrise or sunset.
   [#850](https://github.com/crabbyfiles/crabbyfiles/issues/850)
 
+## Paint flood-fill geometry verification (2026-12-23)
+
+- Canvas tests verify four-way connectivity, inclusive per-channel
+  tolerance relative to the seed, and exact changed-pixel counts for
+  enclosed, boundary-seeded, edge-to-edge, and single-pixel fills.
+  [#916](https://github.com/crabbyfiles/crabbyfiles/issues/916)
+
 ## Pending / blocked (2026-12-15)
 - **fixed2 Windows retest** — CI now proves double-click open
   (WM_LBUTTONDBLCLK sequence), single-instance forwarding, GUI
