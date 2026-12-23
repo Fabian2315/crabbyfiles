@@ -93,16 +93,15 @@ fn argb(r: f32, g: f32, b: f32) -> u32 {
 }
 
 fn channels01(px: u32) -> [f32; 3] {
-    // Fully transparent pixels are canonical transparent
-    // black: stored RGB is invisible and must not drive
-    // dehazing or illuminant estimation (proof round 6).
-    if px >> 24 == 0 {
-        return [0.0; 3];
-    }
+    // Premultiply by alpha: stored RGB under alpha 0 is
+    // invisible (proof round 6), and alpha-1 white must
+    // not surface as a full-strength scene colour
+    // either (proof round 15).
+    let a = (px >> 24) as f32 / 255.0;
     [
-        ((px >> 16) & 0xFF) as f32 / 255.0,
-        ((px >> 8) & 0xFF) as f32 / 255.0,
-        (px & 0xFF) as f32 / 255.0,
+        ((px >> 16) & 0xFF) as f32 / 255.0 * a,
+        ((px >> 8) & 0xFF) as f32 / 255.0 * a,
+        (px & 0xFF) as f32 / 255.0 * a,
     ]
 }
 
@@ -734,7 +733,11 @@ fn qr_function_modules(version: u32, level: QrLevel, mask: u32) -> Option<Vec<Op
 /// A symbol is real only if geometry, mask range, and
 /// every function module match its claimed
 /// version/level/mask (proof round 12: geometry alone
-/// let an all-white "symbol" render and report).
+/// let an all-white "symbol" render and report) *and*
+/// the data modules decode to a canonical byte-mode
+/// payload whose Reed-Solomon blocks check out
+/// (proof round 15: flipping one data module still
+/// rendered/reported as a valid symbol).
 fn qr_symbol_ok(code: &QrCode) -> bool {
     if !(1..=MAX_QR_VERSION).contains(&code.version)
         || code.mask > 7
@@ -743,13 +746,87 @@ fn qr_symbol_ok(code: &QrCode) -> bool {
     {
         return false;
     }
-    match qr_function_modules(code.version, code.level, code.mask) {
-        Some(cells) => cells
-            .iter()
-            .zip(&code.modules)
-            .all(|(want, &got)| want.is_none_or(|dark| dark == got)),
-        None => false,
+    let Some(cells) = qr_function_modules(code.version, code.level, code.mask) else {
+        return false;
+    };
+    if !cells
+        .iter()
+        .zip(&code.modules)
+        .all(|(want, &got)| want.is_none_or(|dark| dark == got))
+    {
+        return false;
     }
+    // Extract data bits in placement order, unmasking.
+    let size = code.size as i32;
+    let mut bits: Vec<bool> = Vec::new();
+    let mut right = size - 1;
+    let mut upward = true;
+    while right >= 1 {
+        if right == 6 {
+            right = 5;
+        }
+        for vert in 0..size {
+            let y = if upward { size - 1 - vert } else { vert };
+            for x in [right, right - 1] {
+                let i = (y * size + x) as usize;
+                if cells[i].is_none() {
+                    let mut dark = code.modules[i];
+                    if mask_bit(code.mask, x as u32, y as u32) {
+                        dark = !dark;
+                    }
+                    bits.push(dark);
+                }
+            }
+        }
+        upward = !upward;
+        right -= 2;
+    }
+    let (total, ec, blocks) = QR_TABLE[(code.version - 1) as usize][code.level.index()];
+    let remainder = QR_REMAINDER[(code.version - 1) as usize];
+    if bits.len() != total * 8 + remainder || bits[total * 8..].iter().any(|&b| b) {
+        return false;
+    }
+    let mut codewords = vec![0u8; total];
+    for (i, &bit) in bits[..total * 8].iter().enumerate() {
+        if bit {
+            codewords[i / 8] |= 1 << (7 - i % 8);
+        }
+    }
+    // Deinterleave data and EC blocks.
+    let data_cw = total - ec * blocks;
+    let per_block = data_cw / blocks;
+    let mut data = vec![0u8; data_cw];
+    for i in 0..per_block {
+        for b in 0..blocks {
+            data[b * per_block + i] = codewords[i * blocks + b];
+        }
+    }
+    for b in 0..blocks {
+        let block_ec: Vec<u8> = (0..ec)
+            .map(|i| codewords[data_cw + i * blocks + b])
+            .collect();
+        match reed_solomon_ec(&data[b * per_block..(b + 1) * per_block], ec) {
+            Some(want) if want == block_ec => {}
+            _ => return false,
+        }
+    }
+    // Canonical byte-mode payload: mode, length, bytes,
+    // terminator and EC/11 padding exactly as the
+    // encoder writes them.
+    if data.len() < 2 || data[0] >> 4 != 0b0100 {
+        return false;
+    }
+    let len = (((data[0] & 0x0f) as usize) << 4) | (data[1] >> 4) as usize;
+    if len == 0 || 12 + len * 8 > data_cw * 8 {
+        return false;
+    }
+    let mut payload = Vec::with_capacity(len);
+    for i in 0..len {
+        let bit = 12 + i * 8;
+        let byte = ((data[bit / 8] as u16) << 8 | data[bit / 8 + 1] as u16) >> (8 - bit % 8);
+        payload.push((byte & 0xff) as u8);
+    }
+    qr_data_codewords(&payload, code.version, code.level).is_some_and(|want| want == data)
 }
 
 /// Render a symbol to a canvas: `scale` pixels per module
@@ -877,7 +954,7 @@ pub fn estimate_atmospheric_light(
         || !top_fraction.is_finite()
         || top_fraction <= 0.0
         || top_fraction > 0.5
-        || dark.iter().any(|v| !v.is_finite())
+        || dark.iter().any(|v| !(0.0..=1.0).contains(v))
     {
         return None;
     }
@@ -915,7 +992,7 @@ pub fn transmission_map(
         || !omega.is_finite()
         || omega <= 0.0
         || omega > 1.0
-        || airlight.iter().any(|v| !v.is_finite())
+        || airlight.iter().any(|v| !(0.0..=1.0).contains(v))
         || radius > MAX_DARK_RADIUS
     {
         return None;
@@ -971,27 +1048,40 @@ pub fn box_filter_field(field: &[f32], width: u32, height: u32, radius: u32) -> 
     {
         return None;
     }
-    // Integral image for O(1) window sums.
-    let mut integral = vec![0f64; (w + 1) * (h + 1)];
-    for y in 0..h {
-        let mut row_sum = 0f64;
-        for x in 0..w {
-            row_sum += field[y * w + x] as f64;
-            integral[(y + 1) * (w + 1) + x + 1] = integral[y * (w + 1) + x + 1] + row_sum;
-        }
+    // Direct separable window sums in f64 (proof round
+    // 15): the integral image summed the whole field
+    // first, so prefix differences for small values
+    // after large ones cancelled to garbage. Charge
+    // the separable work product instead.
+    let side = 2 * radius as usize + 1;
+    if field
+        .len()
+        .checked_mul(side)
+        .and_then(|v| v.checked_mul(2))
+        .is_none_or(|work| work > MAX_LEAP22_WORK)
+    {
+        return None;
     }
     let r = radius as i32;
-    let mut out = vec![0f32; w * h];
+    let mut row_sums = vec![0f64; w * h];
     for y in 0..h as i32 {
         for x in 0..w as i32 {
             let x0 = (x - r).max(0) as usize;
-            let y0 = (y - r).max(0) as usize;
             let x1 = ((x + r + 1).min(w as i32)) as usize;
-            let y1 = ((y + r + 1).min(h as i32)) as usize;
-            let sum = integral[y1 * (w + 1) + x1]
-                - integral[y0 * (w + 1) + x1]
-                - integral[y1 * (w + 1) + x0]
-                + integral[y0 * (w + 1) + x0];
+            row_sums[y as usize * w + x as usize] = field[y as usize * w + x0..y as usize * w + x1]
+                .iter()
+                .map(|&v| v as f64)
+                .sum();
+        }
+    }
+    let mut out = vec![0f32; w * h];
+    for y in 0..h as i32 {
+        let y0 = (y - r).max(0) as usize;
+        let y1 = ((y + r + 1).min(h as i32)) as usize;
+        for x in 0..w as i32 {
+            let x0 = (x - r).max(0) as usize;
+            let x1 = ((x + r + 1).min(w as i32)) as usize;
+            let sum: f64 = (y0..y1).map(|yy| row_sums[yy * w + x as usize]).sum();
             let count = ((x1 - x0) * (y1 - y0)) as f64;
             out[y as usize * w + x as usize] = (sum / count) as f32;
         }

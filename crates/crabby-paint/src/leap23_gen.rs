@@ -669,7 +669,11 @@ pub fn render_turtle_shaded(
     for seg in &d.segments {
         let (ax, ay) = fit.map(seg.x1, seg.y1);
         let (bx, by) = fit.map(seg.x2, seg.y2);
-        let radius = ((seg.width - 1.0) / 2.0).round().clamp(0.0, 32.0) as i32;
+        // Width up to the validated 128 stamps at its
+        // full radius; clamping to 32 drew half-width
+        // strokes (proof round 15). Stamp work is
+        // charged below against the render cap.
+        let radius = ((seg.width - 1.0) / 2.0).round().clamp(0.0, 64.0) as i32;
         let steps = (bx - ax).abs().max((by - ay).abs()).ceil() as usize;
         let stamp = (2 * radius as usize + 1).saturating_pow(2);
         work = work.checked_add(steps.saturating_add(1).saturating_mul(stamp))?;
@@ -967,6 +971,11 @@ pub fn box_counting_dimension(points: &[(f64, f64)], scales: &[u32]) -> Option<B
         _ => 1.0 - ss_res / ss_tot,
     };
     ensure(dimension.is_finite() && intercept.is_finite())?;
+    // A planar set's box-counting dimension lies in
+    // [0, 2]; a regression slope outside it is an
+    // artefact of the chosen scales, not a dimension
+    // (proof round 15).
+    ensure((-1.0e-6..=2.0 + 1.0e-6).contains(&dimension))?;
     Some(BoxCountReport {
         dimension,
         intercept,

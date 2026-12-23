@@ -335,16 +335,18 @@ mod tests {
         let dla = DlaResult {
             width: 3,
             height: 1,
-            age: vec![0, 1, -1],
+            age: vec![1, 0, -1],
             particle_count: 2,
-            seed_x: 0,
+            seed_x: 1,
             seed_y: 0,
             radius_of_gyration: (0.5f64).sqrt(),
             max_radius: 1.0,
             steps_used: 1,
         };
         let out = render_dla_shaded(&dla, 0x00ff_ffff, 0x00ff_ffff, 0xff00_0000).unwrap();
-        assert_eq!(out.pixels[0], 0);
+        // Seed pixel (centre, age 0) is canonical
+        // transparent black (proof15 centred-seed rule).
+        assert_eq!(out.pixels[1], 0);
         assert_eq!(out.pixels[2], 0);
 
         // Turtle render with transparent bg/colour.

@@ -234,52 +234,35 @@ impl Homography {
             }
         }
         m[8] = 1.0;
-        Some(Self { m })
+        let h = Self { m };
+        // Degenerate destination sets (three collinear /
+        // duplicate) solve to a singular matrix that
+        // does not map its own correspondences
+        // (proof round 15).
+        h.inverse()?;
+        for i in 0..4 {
+            let (u, v) = h.apply(src[i].0 as f64, src[i].1 as f64)?;
+            let tol = 1e-6 * (1.0 + dst[i].0.abs().max(dst[i].1.abs()) as f64);
+            if (u - dst[i].0 as f64).abs() > tol || (v - dst[i].1 as f64).abs() > tol {
+                return None;
+            }
+        }
+        Some(h)
     }
 
     /// Map a point; `None` on the horizon line (divide by ~0)
-    /// or for non-finite input.
+    /// or for non-finite input. Delegates to the leap14
+    /// matrix so both homography types share the
+    /// scale-relative horizon test (proof round 15).
     pub fn apply(&self, x: f64, y: f64) -> Option<(f64, f64)> {
-        if !x.is_finite() || !y.is_finite() {
-            return None;
-        }
-        let w = self.m[6] * x + self.m[7] * y + self.m[8];
-        if w.abs() < 1e-12 {
-            return None;
-        }
-        let u = (self.m[0] * x + self.m[1] * y + self.m[2]) / w;
-        let v = (self.m[3] * x + self.m[4] * y + self.m[5]) / w;
-        if u.is_finite() && v.is_finite() {
-            Some((u, v))
-        } else {
-            None
-        }
+        crate::leap14::HomographyMatrix { m: self.m }.apply(x, y)
     }
 
     /// The inverse transform, or `None` when singular.
     pub fn inverse(&self) -> Option<Self> {
-        let m = &self.m;
-        let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
-            + m[2] * (m[3] * m[7] - m[4] * m[6]);
-        if !det.is_finite() || det.abs() < 1e-18 {
-            return None;
-        }
-        let inv = [
-            (m[4] * m[8] - m[5] * m[7]) / det,
-            (m[2] * m[7] - m[1] * m[8]) / det,
-            (m[1] * m[5] - m[2] * m[4]) / det,
-            (m[5] * m[6] - m[3] * m[8]) / det,
-            (m[0] * m[8] - m[2] * m[6]) / det,
-            (m[2] * m[3] - m[0] * m[5]) / det,
-            (m[3] * m[7] - m[4] * m[6]) / det,
-            (m[1] * m[6] - m[0] * m[7]) / det,
-            (m[0] * m[4] - m[1] * m[3]) / det,
-        ];
-        if inv.iter().all(|v| v.is_finite()) {
-            Some(Self { m: inv })
-        } else {
-            None
-        }
+        crate::leap14::HomographyMatrix { m: self.m }
+            .inverse()
+            .map(|h| Self { m: h.m })
     }
 }
 
