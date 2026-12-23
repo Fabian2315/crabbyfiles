@@ -177,6 +177,33 @@ fn fold_for_sensitivity(text: &str) -> String {
                     char::from_u32('a' as u32 + idx - 26).unwrap_or(c)
                 }
             }
+            // Latin small capitals (proof13): they spell the
+            // keyword visually while folding to nothing above.
+            '\u{1d00}' => 'a',
+            '\u{299}' => 'b',
+            '\u{1d04}' => 'c',
+            '\u{1d05}' => 'd',
+            '\u{1d07}' => 'e',
+            '\u{a730}' => 'f',
+            '\u{262}' => 'g',
+            '\u{29c}' => 'h',
+            '\u{26a}' => 'i',
+            '\u{1d0a}' => 'j',
+            '\u{1d0b}' => 'k',
+            '\u{29f}' => 'l',
+            '\u{1d0d}' => 'm',
+            '\u{274}' => 'n',
+            '\u{1d0f}' => 'o',
+            '\u{1d18}' => 'p',
+            '\u{a7af}' => 'q',
+            '\u{280}' | '\u{1d1a}' => 'r',
+            '\u{a731}' => 's',
+            '\u{1d1b}' => 't',
+            '\u{1d1c}' => 'u',
+            '\u{1d20}' => 'v',
+            '\u{1d21}' => 'w',
+            '\u{28f}' => 'y',
+            '\u{1d22}' => 'z',
             // Circled / parenthesised letters.
             '\u{24b6}'..='\u{24cf}' => {
                 char::from_u32('A' as u32 + (c as u32 - 0x24b6)).unwrap_or(c)
@@ -528,6 +555,11 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         "verificationcode",
         "logincode",
         "authcode",
+        // Key material (proof13): no single covered keyword.
+        "privatekey",
+        "seedphrase",
+        "apikey",
+        "secretkey",
         // "log in" is the same phrase as the `login` word term.
         "login",
     ];
@@ -542,14 +574,9 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
     // with a keyword above already handled, so bare
     // years/prices do not hide ordinary notifications.
     let digits: Vec<char> = folded.chars().collect();
-    let mut run = 0usize;
-    let mut i = 0usize;
-    while i < digits.len() {
-        if digits[i].is_ascii_digit() {
-            run += 1;
-            i += 1;
-        } else if matches!(
-            digits[i],
+    let is_sep = |c: char| {
+        matches!(
+            c,
             ' ' | '-'
                 | '.'
                 | '/'
@@ -558,29 +585,27 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
                 | ':'
                 | '_'
                 | ','
+                | '\u{b7}'
+                | '\u{2022}'
+                | '\u{2013}'
+                | '\u{2014}'
                 | '\u{a0}'
                 | '\u{2009}'
                 | '\u{202f}'
-        ) && run > 0
+        )
+    };
+    let mut run = 0usize;
+    let mut i = 0usize;
+    while i < digits.len() {
+        if digits[i].is_ascii_digit() {
+            run += 1;
+            i += 1;
+        } else if is_sep(digits[i])
+            && run > 0
             && digits[i + 1..]
                 .iter()
                 .take(4)
-                .find(|c| {
-                    !matches!(
-                        c,
-                        ' ' | '-'
-                            | '.'
-                            | '/'
-                            | '('
-                            | ')'
-                            | '_'
-                            | ':'
-                            | ','
-                            | '\u{a0}'
-                            | '\u{2009}'
-                            | '\u{202f}'
-                    )
-                })
+                .find(|c| !is_sep(**c))
                 .is_some_and(|c| c.is_ascii_digit())
         {
             i += 1; // separator inside a digit run, e.g. "(123) 456"
@@ -3089,5 +3114,28 @@ mod proof12_tests {
         assert!(notification_is_sensitive("Chat", "Your codes", "1234", ""));
         assert!(notification_is_sensitive("Chat", "PINs: 1234", "", ""));
         assert!(notification_is_sensitive("Chat", "secrets", "hunter2", ""));
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_sensitivity_smallcaps_key_material_and_split_codes() {
+        let cases = [
+            // Small-capital letters spell PASSWORD visually.
+            "Your \u{1d18}\u{1d00}\u{a731}\u{a731}\u{1d21}\u{1d0f}\u{1d1a}\u{1d05}",
+            // Key material with no already-covered keyword.
+            "Your private key",
+            "Seed phrase backup",
+            // Bare code split by a middle-dot separator.
+            "123\u{b7}456",
+        ];
+        let missed: Vec<&str> = cases
+            .into_iter()
+            .filter(|t| !notification_is_sensitive("Chat", t, "hunter2", ""))
+            .collect();
+        assert!(missed.is_empty(), "not sensitive: {missed:?}");
     }
 }

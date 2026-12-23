@@ -132,6 +132,11 @@ fn is_login_shell(shell: &str) -> bool {
     if !shell.starts_with('/') || shell.len() > 256 {
         return false;
     }
+    // env/loader/privilege wrappers are not login shells
+    // (proof13), same denylist as session Exec programs.
+    if crate::live::is_wrapper_program(shell) {
+        return false;
+    }
     if shell.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
@@ -380,10 +385,54 @@ pub fn discover_users() -> (Vec<LoginUser>, String) {
     (Vec::new(), "no /etc/passwd on this platform".into())
 }
 
+/// `TryExec` names a program that must exist for the session
+/// to be startable (Desktop Entry spec). Absolute paths are
+/// checked directly; a bare name is looked up only in the
+/// fixed system bin dirs (never `$PATH`/cwd, mirroring
+/// `resolve_program`). Arguments, relative paths with
+/// separators, and control/spoof characters are refused.
+fn tryexec_present(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 512
+        || value
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || crabby_auth::is_format_spoof(c))
+    {
+        return false;
+    }
+    let executable = |path: &Path| {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+    if value.starts_with('/') {
+        executable(Path::new(value))
+    } else if value.contains('/') {
+        false
+    } else {
+        ["/usr/local/bin", "/usr/bin", "/bin"]
+            .iter()
+            .any(|dir| executable(&Path::new(dir).join(value)))
+    }
+}
+
 /// Parse one session `.desktop` file. Returns `None` for
 /// `NoDisplay=true` / `Hidden=true`, a missing `Name`, or a
 /// a missing/duplicated `Type` or a `Type` other than
-/// `Application`, or any `OnlyShowIn`/`NotShowIn` restriction.
+/// `Application`, any `OnlyShowIn`/`NotShowIn` restriction,
+/// or a `TryExec` program that is not present.
 /// Only the `[Desktop Entry]` group is
 /// read; localized `Name[xx]` keys are ignored for now.
 pub fn parse_desktop_session(
@@ -506,6 +555,10 @@ pub fn parse_desktop_session(
             // listing a session restricted to another
             // desktop is a false-ready sign-in target.
             "OnlyShowIn" | "NotShowIn" => return None,
+            // TryExec is honoured (proof13): every occurrence
+            // must name a present executable, or the session
+            // is not startable and must not be listed.
+            "TryExec" if !tryexec_present(value) => return None,
             // Fail safe: anything but the exact boolean `false`
             // hides the session (`true`, `FALSE`, `1`, garbage
             // alike; launcher parity).
@@ -1303,6 +1356,36 @@ mod proof11_tests {
         assert!(
             parse_desktop_session("plasma", not, SessionKind::Wayland, "test").is_none(),
             "NotShowIn ignored"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_session_tryexec_missing_not_listed() {
+        // TryExec naming a binary that does not exist: the session
+        // is not startable and must not be listed as ready.
+        let text = "[Desktop Entry]\nType=Application\nName=Ghost\nExec=ghost-session\nTryExec=/nonexistent/crabby-proof13-ghost\n";
+        assert!(
+            parse_desktop_session("ghost", text, SessionKind::Wayland, "/x").is_none(),
+            "session with missing TryExec listed as ready"
+        );
+    }
+
+    #[test]
+    fn proof13_passwd_env_and_loader_shells_not_login_users() {
+        // env / the dynamic loader as the login shell are wrapper
+        // injection, not shells (cf. session Exec refusal).
+        let content = "a:x:1000:1000:A:/home/a:/usr/bin/env\n\
+            b:x:1001:1001:B:/home/b:/lib64/ld-linux-x86-64.so.2\n\
+            c:x:1002:1002:C:/home/c:/usr/bin/sudo\n";
+        assert!(
+            parse_passwd(content).is_empty(),
+            "{:?}",
+            parse_passwd(content)
         );
     }
 }

@@ -1125,3 +1125,27 @@ mod proof11_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_control_gate_canonical_tokens_only() {
+        assert!(ControlGate::parse("focus,close").unwrap().close);
+        for bad in [
+            "CLOSE",
+            " close ",
+            "focus,,close",
+            "focus,close,",
+            "move_resize",
+            "desktop",
+            "\u{a0}close\u{a0}",
+            "focus,focus",
+        ] {
+            assert!(
+                ControlGate::parse(bad).is_err(),
+                "{bad:?} granted a capability"
+            );
+        }
+    }
+}

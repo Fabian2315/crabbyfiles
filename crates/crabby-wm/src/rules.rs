@@ -496,6 +496,37 @@ pub struct ResolvedPlacement {
     /// Human-readable per-field provenance, e.g.
     /// "workspace <- rule 'Chat to 3'".
     pub trace: Vec<String>,
+    /// Seal set only by [`RuleSet::resolve`] over the matched
+    /// indices/names (proof13): a hand-forged placement must
+    /// not consume once-rules via [`RuleSet::mark_fired`].
+    /// Private, so exhaustive literals outside this module no
+    /// longer compile; `..Default::default()` in-module and
+    /// field mutation still work, but tampering with the
+    /// matched set breaks the seal.
+    seal: u64,
+}
+
+/// FNV-1a over the matched indices and rule names; 0 is the
+/// unsealed (default/forged) value and never a valid seal for
+/// a non-empty match set.
+fn resolution_seal(indices: &[usize], names: &[String]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for (index, name) in indices.iter().zip(names) {
+        mix(&index.to_le_bytes());
+        mix(name.as_bytes());
+        mix(&[0xff]);
+    }
+    if indices.is_empty() {
+        0
+    } else {
+        hash.max(1)
+    }
 }
 
 impl ResolvedPlacement {
@@ -575,11 +606,18 @@ impl RuleSet {
             out.matched_indices.push(i);
             merge_rule(&mut out, rule);
         }
+        out.seal = resolution_seal(&out.matched_indices, &out.matched_rules);
         out
     }
 
     /// Record that the once-rules in a resolution have fired.
     pub fn mark_fired(&mut self, resolved: &ResolvedPlacement) {
+        // Only a placement `resolve` actually produced (seal
+        // intact over its matched set) may consume once-rules;
+        // a forged or tampered one is ignored (proof13).
+        if resolved.seal != resolution_seal(&resolved.matched_indices, &resolved.matched_rules) {
+            return;
+        }
         if !resolved.matched_indices.is_empty() {
             // Identity by index: distinct once-rules sharing a
             // name fire independently.
@@ -1150,6 +1188,28 @@ mod proof9_tests {
         let subj = "a".repeat(MAX_SUBJECT_CHARS + 1);
         assert!(!glob_match("*", &subj));
         assert!(glob_match("a*", "abc"));
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_forged_resolution_cannot_consume_once_rule() {
+        let rule = WindowRule::new("once")
+            .app(Pattern::exact("Firefox"))
+            .once(true);
+        let mut set = RuleSet::new(vec![rule]);
+        let forged = ResolvedPlacement {
+            matched_indices: vec![0],
+            ..Default::default()
+        };
+        set.mark_fired(&forged);
+        assert_eq!(
+            set.resolve("Firefox", "").matched_indices,
+            vec![0],
+            "forged resolution consumed the once-rule"
+        );
     }
 }
 

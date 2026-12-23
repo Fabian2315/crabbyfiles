@@ -256,6 +256,12 @@ pub fn cardinals(values: &[u64]) -> Vec<u32> {
 /// Floating: we did not tile these windows, the host WM did
 /// whatever it did, and the model must not claim otherwise.
 pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
+    // No EWMH WM answered: the snapshot establishes nothing,
+    // so it must not import windows or grow workspaces
+    // (proof13). The model stays exactly as it was.
+    if !snap.supported {
+        return;
+    }
     let want = snap.desktop_count.clamp(1, crate::model::MAX_WORKSPACES);
     while wm.workspaces.len() < want {
         let n = wm.workspaces.len() + 1;
@@ -1031,6 +1037,49 @@ mod proof12_tests {
         assert!(
             parse_workareas(&[0, 0, 0, 1040, 1920, 0, 1920, 1040]).is_empty(),
             "invalid quad shifted desktop 1 into slot 0"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_unsupported_snapshot_never_syncs() {
+        let mut wm = Wm::new();
+        let snap = EwmhSnapshot {
+            display: ":99".into(),
+            supported: false,
+            wm_name: None,
+            active_window: Some(0x200),
+            current_desktop: Some(3),
+            desktop_count: 4,
+            desktop_names: vec![],
+            workareas: vec![],
+            windows: vec![EwmhWindow {
+                id: 0x200,
+                title: "Forged".into(),
+                app: "Firefox".into(),
+                desktop: Some(99),
+                pid: None,
+                rect: None,
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                always_on_top: false,
+                urgent: false,
+                state_atoms: vec![],
+            }],
+        };
+        sync_into(&mut wm, &snap);
+        assert!(
+            wm.windows.is_empty(),
+            "unsupported snapshot imported windows"
+        );
+        assert_eq!(
+            wm.workspaces.len(),
+            1,
+            "unsupported snapshot grew workspaces"
         );
     }
 }

@@ -790,14 +790,22 @@ pub fn parse_registered_reply(values: &[Value]) -> Option<Vec<(String, String)>>
             _ => break,
         }
     }
-    let Value::Array { items, .. } = cur else {
+    let Value::Array { element, items } = cur else {
         return None;
     };
+    // The reply is `as`: any other element type is a
+    // malformed reply, whatever the items look like
+    // (proof13).
+    if element != "s" {
+        return None;
+    }
     let mut seen: Vec<(String, String)> = Vec::new();
     // Junk strings must not crowd valid items out of the raw
     // scan cap; the stored list stays capped below.
     for item in items.iter().take(MAX_REGISTERED * 16) {
-        if let Some(pair) = as_str(item).and_then(parse_registered) {
+        // A non-string item breaks the `as` shape outright.
+        let entry = as_str(item)?;
+        if let Some(pair) = parse_registered(entry) {
             if !seen.contains(&pair) {
                 seen.push(pair);
             }
@@ -807,6 +815,13 @@ pub fn parse_registered_reply(values: &[Value]) -> Option<Vec<(String, String)>>
         if seen.len() >= crate::tray::MAX_TRAY_ITEMS {
             break;
         }
+    }
+    // A non-empty reply with zero valid entries is malformed,
+    // not "the watcher lists nothing" (proof13): returning
+    // Some([]) would drop the whole registry on junk. (Mixed
+    // junk+valid still yields the valid subset, proof9.)
+    if !items.is_empty() && seen.is_empty() {
+        return None;
     }
     Some(seen)
 }
@@ -2527,6 +2542,37 @@ mod proof9_tests {
         assert!(parse_menu_layout(&[Value::String("1".into()), root.clone()]).is_empty());
         assert!(parse_menu_layout(&[Value::UInt32(1), root.clone(), Value::UInt32(2)]).is_empty());
         assert!(parse_menu_layout(&[Value::UInt32(1)]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_registered_reply_all_junk_is_malformed_not_empty() {
+        assert_eq!(
+            parse_registered_reply(&[Value::array("s", vec![])]),
+            Some(vec![])
+        );
+        let junk = Value::array(
+            "s",
+            vec![
+                Value::String("garbage".into()),
+                Value::String("/etc/passwd".into()),
+                Value::Int32(3),
+            ],
+        );
+        assert_eq!(
+            parse_registered_reply(&[junk]),
+            None,
+            "all-junk reply reported as watcher lists nothing"
+        );
+        let wrong_sig = Value::array("i", vec![Value::String("org.example.App".into())]);
+        assert_eq!(
+            parse_registered_reply(&[wrong_sig]),
+            None,
+            "wrong element type accepted"
+        );
     }
 }
 

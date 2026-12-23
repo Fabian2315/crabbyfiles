@@ -342,8 +342,12 @@ pub fn deserialize_with_tray_pins(
                     }
                 }
                 if parts.len() != 2 {
-                    repairs.push(format!(
-                        "line {}: extra fields after store header ignored",
+                    // Exact header (proof13): trailing junk
+                    // means this is not a store the writer
+                    // produced; refuse whole rather than
+                    // applying the records after it.
+                    return Err(format!(
+                        "malformed quick-settings store header on line {}",
                         lineno + 1
                     ));
                 }
@@ -1258,6 +1262,24 @@ mod proof12_tests {
         assert!(
             deserialize_bytes(b"crabby-quicksettings 1\ntoggle wifi on\xff\n").is_err(),
             "invalid UTF-8 lossy-repaired"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_store_header_and_separators_exact() {
+        assert!(
+            deserialize("crabby-quicksettings 1 junk\ntoggle bluetooth on\n").is_err(),
+            "header with trailing junk applied records"
+        );
+        let (state, _) =
+            deserialize("crabby-quicksettings 1\ntoggle\u{a0}bluetooth\u{a0}on\n").unwrap();
+        assert!(
+            !state.get(crate::model::Toggle::Bluetooth),
+            "NBSP-separated record applied"
         );
     }
 }
