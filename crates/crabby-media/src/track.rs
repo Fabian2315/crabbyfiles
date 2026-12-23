@@ -1222,6 +1222,57 @@ fn png_crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+/// A PNG keyword / palette / profile name: 1..=79
+/// Latin-1 printable bytes, no leading, trailing, or
+/// consecutive spaces.
+fn png_name_exact(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.len() <= 79
+        && name.first() != Some(&b' ')
+        && name.last() != Some(&b' ')
+        && !name.windows(2).any(|pair| pair == b"  ")
+        && name.iter().all(|b| (0x20..=0x7E).contains(b) || *b >= 0xA1)
+}
+
+/// PNG Latin-1 text: printable bytes and newlines,
+/// no NUL or other control bytes.
+fn png_latin1_text_exact(text: &[u8]) -> bool {
+    text.iter()
+        .all(|b| (0x20..=0x7E).contains(b) || *b >= 0xA1 || *b == b'\n')
+}
+
+/// PNG UTF-8 text (iTXt): valid UTF-8, no NUL or
+/// control characters other than newline.
+fn png_utf8_text_exact(text: &[u8]) -> bool {
+    std::str::from_utf8(text).is_ok_and(|t| t.chars().all(|c| !c.is_control() || c == '\n'))
+}
+
+/// A whole zlib stream inflating exactly (header
+/// check bits, DEFLATE method, no preset dictionary,
+/// Adler-32 matching, capped), returning the plain
+/// bytes.
+fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
+    if stream.len() < 7 {
+        return None;
+    }
+    let (cmf, flg) = (stream[0], stream[1]);
+    if (u16::from(cmf) << 8 | u16::from(flg)) % 31 != 0
+        || cmf & 0x0F != 8
+        || cmf >> 4 > 7
+        || flg & 0x20 != 0
+    {
+        return None;
+    }
+    let (plain, consumed) =
+        crabby_core::archive::inflate_consumed_capped(&stream[2..], 64 * 1024 * 1024).ok()?;
+    if stream.len() != 2 + consumed + 4
+        || adler32(&plain) != u32::from_be_bytes(stream[stream.len() - 4..].try_into().unwrap())
+    {
+        return None;
+    }
+    Some(plain)
+}
+
 /// Whether a PNG value is a whole image: signature,
 /// then whole chunks whose CRCs verify, one IHDR
 /// first stating a legal bit-depth/colour-type pair
@@ -1245,7 +1296,17 @@ fn png_crc32(data: &[u8]) -> u32 {
 /// value ranges, iCCP inflating to an exact ICC
 /// profile of the image's colour space; an unknown
 /// critical chunk is refused and an unknown
-/// ancillary chunk ignored.
+/// ancillary chunk ignored. hIST counts the PLTE
+/// entries; pHYs, tIME, eXIf, cICP, mDCV, and cLLI
+/// are singletons of their stated form (cICP with
+/// assigned H.273 code points, RGB matrix, replacing
+/// the legacy colour chunks); tEXt/zTXt/iTXt state a
+/// keyword once and exact text; sPLT entries are
+/// whole and frequency-sorted. APNG acTL/fcTL/fdAT
+/// sequence numbers run consecutively from zero,
+/// frame rectangles lie in the canvas, the pre-IDAT
+/// fcTL names the whole default image, and each later
+/// frame's fdAT data inflates to its exact scanlines.
 fn png_value_exact(value: &[u8]) -> bool {
     if !value.starts_with(b"\x89PNG\r\n\x1a\n") {
         return false;
@@ -1264,6 +1325,19 @@ fn png_value_exact(value: &[u8]) -> bool {
     let mut saw_idat = false;
     let mut idat_done = false;
     let mut idat: Vec<u8> = Vec::new();
+    // Singletons among the remaining named chunks.
+    let mut saw_singleton = [false; 6]; // hIST pHYs tIME eXIf mDCV cLLI
+    let mut saw_cicp = false;
+    let mut text_keywords: Vec<Vec<u8>> = Vec::new();
+    let mut itxt_keywords: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut splt_names: Vec<Vec<u8>> = Vec::new();
+    // APNG: stated frame count, next sequence number,
+    // fcTL count, and the current frame (width, height,
+    // fdAT data, is the default image, fdAT finished).
+    let mut apng_frames: Option<u32> = None;
+    let mut apng_seq = 0u32;
+    let mut apng_fctl = 0u32;
+    let mut apng_frame: Option<(u32, u32, Vec<u8>, bool, bool)> = None;
     while at + 12 <= value.len() {
         let len = u32::from_be_bytes(value[at..at + 4].try_into().unwrap());
         let kind: [u8; 4] = value[at + 4..at + 8].try_into().unwrap();
@@ -1363,8 +1437,10 @@ fn png_value_exact(value: &[u8]) -> bool {
                     b"iCCP" => 3,
                     _ => 4,
                 };
-                // Singletons before PLTE and IDAT.
-                if saw_colour_chunk[slot] || saw_plte || saw_idat {
+                // Singletons before PLTE and IDAT; cICP
+                // replaces gAMA/cHRM/sRGB/iCCP (sBIT is
+                // not a colour-space statement).
+                if saw_colour_chunk[slot] || saw_plte || saw_idat || (saw_cicp && slot != 4) {
                     return false;
                 }
                 saw_colour_chunk[slot] = true;
@@ -1488,6 +1564,357 @@ fn png_value_exact(value: &[u8]) -> bool {
                 }
                 saw_bkgd = true;
             }
+            b"hIST" | b"pHYs" | b"tIME" | b"eXIf" | b"mDCV" | b"cLLI" => {
+                let Some(_) = ihdr else {
+                    return false;
+                };
+                let slot = match &kind {
+                    b"hIST" => 0,
+                    b"pHYs" => 1,
+                    b"tIME" => 2,
+                    b"eXIf" => 3,
+                    b"mDCV" => 4,
+                    _ => 5,
+                };
+                if saw_singleton[slot] {
+                    return false;
+                }
+                saw_singleton[slot] = true;
+                let u16_at = |at: usize| u16::from_be_bytes(data[at..at + 2].try_into().unwrap());
+                let u32_at = |at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+                let ok = match &kind {
+                    // One frequency per PLTE entry, after
+                    // PLTE and before IDAT.
+                    b"hIST" => saw_plte && !saw_idat && len == 2 * plte_entries,
+                    // Pixels per unit on each axis (both
+                    // stated) and a unit of 0 (aspect
+                    // ratio) or 1 (metre), before IDAT.
+                    b"pHYs" => {
+                        !saw_idat && len == 9 && u32_at(0) > 0 && u32_at(4) > 0 && data[8] <= 1
+                    }
+                    // A real calendar date and time of
+                    // day, leap second allowed; tIME may
+                    // stand anywhere after IHDR.
+                    b"tIME" => {
+                        if len != 7 {
+                            false
+                        } else {
+                            let (year, month, day) = (u32::from(u16_at(0)), data[2], data[3]);
+                            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+                            let days = match month {
+                                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                                4 | 6 | 9 | 11 => 30,
+                                2 if leap => 29,
+                                2 => 28,
+                                _ => 0,
+                            };
+                            year >= 1
+                                && day >= 1
+                                && day <= days
+                                && data[4] < 24
+                                && data[5] < 60
+                                && data[6] <= 60
+                        }
+                    }
+                    // An Exif TIFF profile: byte order and
+                    // 42, a first IFD after the header
+                    // whose entries fit, tag-sorted, with
+                    // a next-IFD offset of zero or inside
+                    // the profile.
+                    b"eXIf" => {
+                        if len < 8 {
+                            false
+                        } else {
+                            let little = match &data[..4] {
+                                b"II*\0" => Some(true),
+                                b"MM\0*" => Some(false),
+                                _ => None,
+                            };
+                            match little {
+                                None => false,
+                                Some(little) => {
+                                    let u16_e = |at: usize| {
+                                        let b = [data[at], data[at + 1]];
+                                        if little {
+                                            u16::from_le_bytes(b)
+                                        } else {
+                                            u16::from_be_bytes(b)
+                                        }
+                                    };
+                                    let u32_e = |at: usize| {
+                                        let b: [u8; 4] = data[at..at + 4].try_into().unwrap();
+                                        if little {
+                                            u32::from_le_bytes(b)
+                                        } else {
+                                            u32::from_be_bytes(b)
+                                        }
+                                    };
+                                    let ifd = u32_e(4) as usize;
+                                    if ifd < 8 || ifd % 2 != 0 || ifd + 2 > data.len() {
+                                        false
+                                    } else {
+                                        let count = u16_e(ifd) as usize;
+                                        let end = ifd + 2 + 12 * count;
+                                        end + 4 <= data.len()
+                                            && (0..count).all(|i| {
+                                                i == 0
+                                                    || u16_e(ifd + 2 + 12 * i)
+                                                        > u16_e(ifd + 2 + 12 * (i - 1))
+                                            })
+                                            && {
+                                                let next = u32_e(end) as usize;
+                                                next == 0
+                                                    || (next >= 8
+                                                        && next % 2 == 0
+                                                        && next != ifd
+                                                        && next + 2 <= data.len())
+                                            }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Mastering display colour volume:
+                    // primaries and white point in the CIE
+                    // xy diagram (coordinates in 1/50000),
+                    // then max/min luminance, before PLTE
+                    // and IDAT.
+                    b"mDCV" => {
+                        !saw_plte
+                            && !saw_idat
+                            && len == 24
+                            && (0..4).all(|i| {
+                                let (x, y) =
+                                    (u32::from(u16_at(4 * i)), u32::from(u16_at(4 * i + 2)));
+                                x <= 50_000 && y <= 50_000 && x + y <= 50_000 && (x, y) != (0, 0)
+                            })
+                            && u32_at(16) > 0
+                            && u32_at(20) <= u32_at(16)
+                    }
+                    // Content light levels: frame-average
+                    // never past the content maximum (zero
+                    // states unknown), before PLTE/IDAT.
+                    _ => {
+                        !saw_plte
+                            && !saw_idat
+                            && len == 8
+                            && (u32_at(0) == 0 || u32_at(4) <= u32_at(0))
+                    }
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            b"cICP" => {
+                let Some(_) = ihdr else {
+                    return false;
+                };
+                // Assigned H.273 code points, RGB matrix
+                // coefficients (PNG is RGB/gray), a
+                // full-range flag; before PLTE and IDAT,
+                // replacing the legacy colour chunks.
+                if saw_cicp
+                    || saw_plte
+                    || saw_idat
+                    || len != 4
+                    || !matches!(data[0], 0 | 1 | 4..=12 | 22)
+                    || !matches!(data[1], 0 | 1 | 4..=18)
+                    || data[2] != 0
+                    || data[3] > 1
+                    || saw_colour_chunk[..4].iter().any(|seen| *seen)
+                {
+                    return false;
+                }
+                saw_cicp = true;
+            }
+            b"tEXt" | b"zTXt" | b"iTXt" => {
+                let Some(_) = ihdr else {
+                    return false;
+                };
+                let Some(nul) = data.iter().position(|b| *b == 0) else {
+                    return false;
+                };
+                let keyword = &data[..nul];
+                if !png_name_exact(keyword) {
+                    return false;
+                }
+                let ok = match &kind {
+                    b"tEXt" => {
+                        !text_keywords.iter().any(|k| k == keyword)
+                            && png_latin1_text_exact(&data[nul + 1..])
+                    }
+                    b"zTXt" => {
+                        data.get(nul + 1) == Some(&0)
+                            && !text_keywords.iter().any(|k| k == keyword)
+                            && png_zlib_exact(&data[nul + 2..])
+                                .is_some_and(|plain| png_latin1_text_exact(&plain))
+                    }
+                    _ => {
+                        // Compression flag/method, language
+                        // tag, translated keyword, then
+                        // UTF-8 text, compressed or not.
+                        let (flag, method) = (data.get(nul + 1), data.get(nul + 2));
+                        let rest = data.get(nul + 3..).unwrap_or(&[]);
+                        let lang_end = rest.iter().position(|b| *b == 0);
+                        match (flag, method, lang_end) {
+                            (Some(flag), Some(0), Some(lang_end)) if *flag <= 1 => {
+                                let language = &rest[..lang_end];
+                                let after = &rest[lang_end + 1..];
+                                let lang_ok = language.is_empty()
+                                    || (language.split(|b| *b == b'-').all(|part| {
+                                        !part.is_empty()
+                                            && part.len() <= 8
+                                            && part.iter().all(|b| b.is_ascii_alphanumeric())
+                                    }) && language[0].is_ascii_alphabetic());
+                                match after.iter().position(|b| *b == 0) {
+                                    Some(translated_end) => {
+                                        let translated = &after[..translated_end];
+                                        let text = &after[translated_end + 1..];
+                                        let plain = if *flag == 1 {
+                                            png_zlib_exact(text)
+                                        } else {
+                                            Some(text.to_vec())
+                                        };
+                                        lang_ok
+                                            && !itxt_keywords
+                                                .iter()
+                                                .any(|(k, l)| k == keyword && l == language)
+                                            && png_utf8_text_exact(translated)
+                                            && !translated.contains(&b'\n')
+                                            && plain.is_some_and(|p| png_utf8_text_exact(&p))
+                                    }
+                                    None => false,
+                                }
+                            }
+                            _ => false,
+                        }
+                    }
+                };
+                if !ok {
+                    return false;
+                }
+                if &kind == b"iTXt" {
+                    let rest = &data[nul + 3..];
+                    let lang_end = rest.iter().position(|b| *b == 0).unwrap();
+                    itxt_keywords.push((keyword.to_vec(), rest[..lang_end].to_vec()));
+                } else {
+                    text_keywords.push(keyword.to_vec());
+                }
+            }
+            b"sPLT" => {
+                let Some(_) = ihdr else {
+                    return false;
+                };
+                let Some(nul) = data.iter().position(|b| *b == 0) else {
+                    return false;
+                };
+                let name = &data[..nul];
+                let depth = data.get(nul + 1).copied().unwrap_or(0);
+                let entries = data.get(nul + 2..).unwrap_or(&[]);
+                let entry = match depth {
+                    8 => 6,
+                    16 => 10,
+                    _ => 0,
+                };
+                // Whole RGBA+frequency entries, sorted
+                // in decreasing frequency, one palette
+                // per name, before IDAT.
+                if saw_idat
+                    || !png_name_exact(name)
+                    || splt_names.iter().any(|n| n == name)
+                    || entry == 0
+                    || entries.is_empty()
+                    || entries.len() % entry != 0
+                    || entries
+                        .chunks_exact(entry)
+                        .map(|e| u16::from_be_bytes(e[entry - 2..].try_into().unwrap()))
+                        .collect::<Vec<_>>()
+                        .windows(2)
+                        .any(|pair| pair[1] > pair[0])
+                {
+                    return false;
+                }
+                splt_names.push(name.to_vec());
+            }
+            b"acTL" => {
+                let Some(_) = ihdr else {
+                    return false;
+                };
+                if apng_frames.is_some() || saw_idat || len != 8 {
+                    return false;
+                }
+                let frames = u32::from_be_bytes(data[..4].try_into().unwrap());
+                if frames == 0 {
+                    return false;
+                }
+                apng_frames = Some(frames);
+            }
+            b"fcTL" => {
+                let Some((w, h, depth, colour, interlace)) = ihdr else {
+                    return false;
+                };
+                let Some(frames) = apng_frames else {
+                    return false;
+                };
+                if len != 26 || apng_fctl >= frames {
+                    return false;
+                }
+                let u32_at = |at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+                let (seq, fw, fh, fx, fy) =
+                    (u32_at(0), u32_at(4), u32_at(8), u32_at(12), u32_at(16));
+                // The prior frame is complete before the
+                // next begins; a pre-IDAT fcTL is the
+                // first frame and names the whole default
+                // image. Delay denominator zero states
+                // 100; dispose 0..=2, blend 0..=1.
+                let prior_complete = match &apng_frame {
+                    None => true,
+                    Some((pw, ph, pdata, is_default, _)) => {
+                        *is_default
+                            || png_idat_exact(
+                                pdata,
+                                *pw,
+                                *ph,
+                                depth,
+                                colour,
+                                interlace,
+                                plte_entries,
+                            )
+                    }
+                };
+                if seq != apng_seq
+                    || fw == 0
+                    || fh == 0
+                    || fx.checked_add(fw).is_none_or(|end| end > w)
+                    || fy.checked_add(fh).is_none_or(|end| end > h)
+                    || data[24] > 2
+                    || data[25] > 1
+                    || !prior_complete
+                    || (!saw_idat && (apng_fctl != 0 || fw != w || fh != h || fx != 0 || fy != 0))
+                {
+                    return false;
+                }
+                apng_seq += 1;
+                apng_fctl += 1;
+                apng_frame = Some((fw, fh, Vec::new(), !saw_idat, false));
+            }
+            b"fdAT" => {
+                let Some(_) = ihdr else {
+                    return false;
+                };
+                if apng_frames.is_none() || len < 4 {
+                    return false;
+                }
+                let seq = u32::from_be_bytes(data[..4].try_into().unwrap());
+                let Some((_, _, frame_data, is_default, finished)) = &mut apng_frame else {
+                    return false;
+                };
+                if seq != apng_seq || *is_default || *finished {
+                    return false;
+                }
+                apng_seq += 1;
+                frame_data.extend_from_slice(&data[4..]);
+            }
             b"IDAT" => {
                 let Some((_, _, _, colour, _)) = ihdr else {
                     return false;
@@ -1502,9 +1929,31 @@ fn png_value_exact(value: &[u8]) -> bool {
                 let Some((w, h, depth, colour, interlace)) = ihdr else {
                     return false;
                 };
+                let apng_complete = match apng_frames {
+                    None => true,
+                    Some(frames) => {
+                        apng_fctl == frames
+                            && match &apng_frame {
+                                Some((fw, fh, frame_data, is_default, _)) => {
+                                    *is_default
+                                        || png_idat_exact(
+                                            frame_data,
+                                            *fw,
+                                            *fh,
+                                            depth,
+                                            colour,
+                                            interlace,
+                                            plte_entries,
+                                        )
+                                }
+                                None => false,
+                            }
+                    }
+                };
                 return len == 0
                     && saw_idat
                     && end == value.len()
+                    && apng_complete
                     && png_idat_exact(&idat, w, h, depth, colour, interlace, plte_entries);
             }
             // An unknown ancillary chunk is ignored; an
@@ -1519,6 +1968,13 @@ fn png_value_exact(value: &[u8]) -> bool {
         }
         if saw_idat && &kind != b"IDAT" {
             idat_done = true;
+        }
+        if &kind != b"fdAT" {
+            if let Some((_, _, frame_data, _, finished)) = &mut apng_frame {
+                if !frame_data.is_empty() {
+                    *finished = true;
+                }
+            }
         }
         at = end;
     }
@@ -2256,11 +2712,45 @@ fn icc_tag_element_exact(
                 || offset < 16 + 12 * count
                 || offset.checked_add(len).is_none_or(|end| end > e.len())
                 || e[offset..offset + len].chunks_exact(2).any(|c| c == [0, 0])
+                || {
+                    // UTF-16BE well-formed: surrogates in
+                    // high/low pairs only.
+                    let mut units = e[offset..offset + len]
+                        .chunks_exact(2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]));
+                    let mut bad = false;
+                    while let Some(unit) = units.next() {
+                        match unit {
+                            0xD800..=0xDBFF => {
+                                if !matches!(units.next(), Some(0xDC00..=0xDFFF)) {
+                                    bad = true;
+                                    break;
+                                }
+                            }
+                            0xDC00..=0xDFFF => {
+                                bad = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    bad
+                }
             {
                 return false;
             }
             seen.push((language, country));
             strings.push((offset, offset + len));
+        }
+        // Records may alias one string exactly; a
+        // partial overlap states two strings sharing
+        // bytes neither owns.
+        if strings.iter().enumerate().any(|(i, a)| {
+            strings[i + 1..]
+                .iter()
+                .any(|b| a != b && a.0 < b.1 && b.0 < a.1)
+        }) {
+            return false;
         }
         // Bytes outside the header, records, and strings
         // are zero padding, and trailing padding past
@@ -2276,20 +2766,52 @@ fn icc_tag_element_exact(
             })
     };
     let desc_exact = |e: &[u8]| {
-        // ASCII count including its NUL terminator,
-        // then that string; the optional Unicode and
-        // ScriptCode tails are not judged.
+        // ASCII count including its NUL terminator, then
+        // that non-empty string, then nothing or the
+        // whole tail: Unicode code and count, that many
+        // UTF-16 units, ScriptCode code, a count of at
+        // most 67 including its NUL, and the fixed
+        // 67-byte ScriptCode field, zero past its string.
         if e.len() < 12 {
             return false;
         }
         let count = u32::from_be_bytes(e[8..12].try_into().unwrap()) as usize;
-        count >= 1
-            && 12 + count <= e.len()
-            && e[11 + count] == 0
-            && e[12..11 + count].iter().all(|b| (0x20..=0x7E).contains(b))
+        if count < 2
+            || 12 + count > e.len()
+            || e[11 + count] != 0
+            || !e[12..11 + count].iter().all(|b| (0x20..=0x7E).contains(b))
+        {
+            return false;
+        }
+        let tail = &e[12 + count..];
+        if tail.is_empty() {
+            return true;
+        }
+        if tail.len() < 8 {
+            return false;
+        }
+        let unicode = u32::from_be_bytes(tail[4..8].try_into().unwrap()) as usize;
+        let Some(script_at) = unicode
+            .checked_mul(2)
+            .and_then(|bytes| 8usize.checked_add(bytes))
+        else {
+            return false;
+        };
+        if tail.len() != script_at + 2 + 1 + 67 {
+            return false;
+        }
+        let script_count = tail[script_at + 2] as usize;
+        let field = &tail[script_at + 3..];
+        script_count <= 67
+            && (script_count == 0
+                || (field[script_count - 1] == 0
+                    && field[..script_count - 1]
+                        .iter()
+                        .all(|b| (0x20..=0x7E).contains(b))))
+            && field[script_count..].iter().all(|b| *b == 0)
     };
     let text_exact = |e: &[u8]| {
-        e.len() >= 9
+        e.len() >= 10
             && e[e.len() - 1] == 0
             && e[8..e.len() - 1]
                 .iter()
@@ -2827,6 +3349,44 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
                 .flat_map(|v| v.to_be_bytes())
                 .collect();
             if profile[offset + 8..offset + 20] != d50[..] && !has(b"chad") {
+                return None;
+            }
+        }
+    }
+    // A stated chad maps the media white point onto
+    // the D50 PCS white (within s15Fixed16 rounding);
+    // a matrix taking it elsewhere states no such
+    // adaptation. Without a wtpt (device link) there
+    // is no white to check against.
+    if let (Some((_, wtpt_at, _)), Some((_, chad_at, _))) = (
+        tags.iter().find(|(s, ..)| s == b"wtpt"),
+        tags.iter().find(|(s, ..)| s == b"chad"),
+    ) {
+        let white: Vec<i128> = (0..3)
+            .map(|i| {
+                i32::from_be_bytes(
+                    profile[wtpt_at + 8 + 4 * i..wtpt_at + 12 + 4 * i]
+                        .try_into()
+                        .unwrap(),
+                ) as i128
+            })
+            .collect();
+        let d50 = [0x0000_F6D6i128, 0x0001_0000, 0x0000_D32D];
+        for row in 0..3 {
+            let mapped: i128 = (0..3)
+                .map(|col| {
+                    i32::from_be_bytes(
+                        profile
+                            [chad_at + 8 + 4 * (3 * row + col)..chad_at + 12 + 4 * (3 * row + col)]
+                            .try_into()
+                            .unwrap(),
+                    ) as i128
+                        * white[col]
+                })
+                .sum();
+            // Both sides at 2^32 scale; tolerance 1/256
+            // of a unit for matrix rounding.
+            if (mapped - d50[row] * 65_536).abs() > 256 * 65_536 {
                 return None;
             }
         }
@@ -16136,9 +16696,19 @@ mod proof223b_tests {
         };
         add(&d65_tags(&[]), false, "non-D50 wtpt without chad");
         add(
-            &d65_tags(&[(b"chad", p237_sf32_identity())]),
+            &d65_tags(&[(b"chad", {
+                // Diagonal XYZ scaling taking the D65
+                // white onto D50 (proof238 checks the
+                // agreement; identity would not).
+                let mut e = b"sf32".to_vec();
+                e.extend_from_slice(&[0; 4]);
+                for v in [66515i32, 0, 0, 0, 65536, 0, 0, 0, 49637] {
+                    e.extend_from_slice(&v.to_be_bytes());
+                }
+                e
+            })]),
             true,
-            "pin: non-D50 wtpt with identity chad",
+            "pin: non-D50 wtpt with chad mapping it to D50",
         );
         let zero_chad = {
             let mut e = b"sf32".to_vec();
@@ -16756,6 +17326,1468 @@ mod proof223b_tests {
         assert!(
             bad.is_empty(),
             "PNG non-palette unfilter cases wrong: {bad:?}"
+        );
+    }
+    #[test]
+    fn proof238_heif_ilst_png_text_time_phys_hist_splt_exif() {
+        // The remaining named ancillary chunks are exact,
+        // not opaque: hIST counts the PLTE entries after
+        // PLTE and before IDAT; pHYs/tIME are singletons
+        // of their stated length and value ranges (tIME a
+        // real date, leap second allowed, anywhere);
+        // tEXt/zTXt/iTXt carry a stated keyword (one per
+        // keyword, iTXt one per keyword+language) and
+        // Latin-1/UTF-8 text, compressed forms inflating
+        // exactly; sPLT entries are whole, frequency-
+        // sorted, one per palette name, before IDAT;
+        // eXIf is one TIFF-headed profile whose first
+        // IFD fits and is tag-sorted.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let png = |ihdr: Vec<u8>, rest: &[(&[u8; 4], Vec<u8>)]| {
+            let mut chunks: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"IHDR", ihdr)];
+            chunks.extend_from_slice(rest);
+            chunks.push((b"IEND", Vec::new()));
+            p234_png(&chunks)
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let pal_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1]));
+        let plte2 = (b"PLTE" as &[u8; 4], vec![0u8; 6]);
+        let rgb = |rest: &[(&[u8; 4], Vec<u8>)]| png(p234_ihdr(1, 1, 8, 2), rest);
+        let pal = |rest: &[(&[u8; 4], Vec<u8>)]| png(p234_ihdr(1, 1, 8, 3), rest);
+        let u32s = |values: &[u32]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_be_bytes());
+            }
+            d
+        };
+        // hIST
+        add(
+            &pal(&[plte2.clone(), (b"hIST", vec![0, 1, 0, 2]), pal_idat.clone()]),
+            true,
+            "pin: hIST counts PLTE",
+        );
+        add(
+            &rgb(&[plte2.clone(), (b"hIST", vec![0, 1, 0, 2]), rgb_idat.clone()]),
+            true,
+            "pin: hIST suggested PLTE",
+        );
+        add(
+            &pal(&[(b"hIST", vec![0, 1, 0, 2]), plte2.clone(), pal_idat.clone()]),
+            false,
+            "hIST before PLTE",
+        );
+        add(
+            &rgb(&[(b"hIST", vec![0, 1]), rgb_idat.clone()]),
+            false,
+            "hIST without PLTE",
+        );
+        add(
+            &pal(&[plte2.clone(), (b"hIST", vec![0, 1]), pal_idat.clone()]),
+            false,
+            "hIST short of PLTE",
+        );
+        add(
+            &pal(&[
+                plte2.clone(),
+                (b"hIST", vec![0, 1, 0, 2, 0, 3]),
+                pal_idat.clone(),
+            ]),
+            false,
+            "hIST past PLTE",
+        );
+        add(
+            &pal(&[plte2.clone(), pal_idat.clone(), (b"hIST", vec![0, 1, 0, 2])]),
+            false,
+            "hIST after IDAT",
+        );
+        add(
+            &pal(&[
+                plte2.clone(),
+                (b"hIST", vec![0, 1, 0, 2]),
+                (b"hIST", vec![0, 1, 0, 2]),
+                pal_idat.clone(),
+            ]),
+            false,
+            "hIST twice",
+        );
+        // pHYs
+        let phys = |x: u32, y: u32, unit: u8| {
+            let mut d = u32s(&[x, y]);
+            d.push(unit);
+            d
+        };
+        add(
+            &rgb(&[(b"pHYs", phys(2835, 2835, 1)), rgb_idat.clone()]),
+            true,
+            "pin: pHYs metre",
+        );
+        add(
+            &rgb(&[(b"pHYs", phys(4, 3, 0)), rgb_idat.clone()]),
+            true,
+            "pin: pHYs aspect",
+        );
+        add(
+            &rgb(&[(b"pHYs", phys(2835, 2835, 2)), rgb_idat.clone()]),
+            false,
+            "pHYs unit 2",
+        );
+        add(
+            &rgb(&[(b"pHYs", phys(0, 2835, 1)), rgb_idat.clone()]),
+            false,
+            "pHYs zero x",
+        );
+        add(
+            &rgb(&[(b"pHYs", phys(2835, 0, 0)), rgb_idat.clone()]),
+            false,
+            "pHYs zero y",
+        );
+        add(
+            &rgb(&[(b"pHYs", phys(1, 1, 1)[..8].to_vec()), rgb_idat.clone()]),
+            false,
+            "pHYs eight bytes",
+        );
+        add(
+            &rgb(&[
+                (b"pHYs", phys(1, 1, 1)),
+                (b"pHYs", phys(1, 1, 1)),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "pHYs twice",
+        );
+        add(
+            &rgb(&[rgb_idat.clone(), (b"pHYs", phys(1, 1, 1))]),
+            false,
+            "pHYs after IDAT",
+        );
+        // tIME
+        let time = |y: u16, mo: u8, d: u8, h: u8, mi: u8, s: u8| {
+            let mut v = y.to_be_bytes().to_vec();
+            v.extend_from_slice(&[mo, d, h, mi, s]);
+            v
+        };
+        add(
+            &rgb(&[(b"tIME", time(2024, 2, 29, 23, 59, 60)), rgb_idat.clone()]),
+            true,
+            "pin: tIME leap day and second",
+        );
+        add(
+            &rgb(&[rgb_idat.clone(), (b"tIME", time(2024, 1, 1, 0, 0, 0))]),
+            true,
+            "pin: tIME after IDAT",
+        );
+        add(
+            &rgb(&[(b"tIME", time(2023, 2, 29, 0, 0, 0)), rgb_idat.clone()]),
+            false,
+            "tIME Feb 29 non-leap",
+        );
+        add(
+            &rgb(&[(b"tIME", time(2024, 13, 1, 0, 0, 0)), rgb_idat.clone()]),
+            false,
+            "tIME month 13",
+        );
+        add(
+            &rgb(&[(b"tIME", time(2024, 1, 0, 0, 0, 0)), rgb_idat.clone()]),
+            false,
+            "tIME day zero",
+        );
+        add(
+            &rgb(&[(b"tIME", time(2024, 4, 31, 0, 0, 0)), rgb_idat.clone()]),
+            false,
+            "tIME April 31",
+        );
+        add(
+            &rgb(&[(b"tIME", time(2024, 1, 1, 24, 0, 0)), rgb_idat.clone()]),
+            false,
+            "tIME hour 24",
+        );
+        add(
+            &rgb(&[(b"tIME", time(2024, 1, 1, 0, 60, 0)), rgb_idat.clone()]),
+            false,
+            "tIME minute 60",
+        );
+        add(
+            &rgb(&[(b"tIME", time(2024, 1, 1, 0, 0, 61)), rgb_idat.clone()]),
+            false,
+            "tIME second 61",
+        );
+        add(
+            &rgb(&[(b"tIME", time(0, 1, 1, 0, 0, 0)), rgb_idat.clone()]),
+            false,
+            "tIME year zero",
+        );
+        add(
+            &rgb(&[
+                (b"tIME", time(2024, 1, 1, 0, 0, 0)[..6].to_vec()),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "tIME six bytes",
+        );
+        add(
+            &rgb(&[
+                (b"tIME", time(2024, 1, 1, 0, 0, 0)),
+                (b"tIME", time(2024, 1, 1, 0, 0, 0)),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "tIME twice",
+        );
+        // tEXt
+        add(
+            &rgb(&[(b"tEXt", b"Title\0Hello\nWorld".to_vec()), rgb_idat.clone()]),
+            true,
+            "pin: tEXt",
+        );
+        add(
+            &rgb(&[(b"tEXt", b"Title\0".to_vec()), rgb_idat.clone()]),
+            true,
+            "pin: tEXt empty value",
+        );
+        add(
+            &rgb(&[rgb_idat.clone(), (b"tEXt", b"Title\0x".to_vec())]),
+            true,
+            "pin: tEXt after IDAT",
+        );
+        add(
+            &rgb(&[
+                (b"tEXt", b"Title\0a".to_vec()),
+                (b"tEXt", b"Author\0b".to_vec()),
+                rgb_idat.clone(),
+            ]),
+            true,
+            "pin: tEXt two keywords",
+        );
+        add(
+            &rgb(&[(b"tEXt", b"\0value".to_vec()), rgb_idat.clone()]),
+            false,
+            "tEXt empty keyword",
+        );
+        add(
+            &rgb(&[
+                (b"tEXt", [vec![b'x'; 80], b"\0v".to_vec()].concat()),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "tEXt keyword 80",
+        );
+        add(
+            &rgb(&[(b"tEXt", b" Title\0v".to_vec()), rgb_idat.clone()]),
+            false,
+            "tEXt keyword leading space",
+        );
+        add(
+            &rgb(&[(b"tEXt", b"Title \0v".to_vec()), rgb_idat.clone()]),
+            false,
+            "tEXt keyword trailing space",
+        );
+        add(
+            &rgb(&[(b"tEXt", b"Ti  tle\0v".to_vec()), rgb_idat.clone()]),
+            false,
+            "tEXt keyword double space",
+        );
+        add(
+            &rgb(&[(b"tEXt", b"Title".to_vec()), rgb_idat.clone()]),
+            false,
+            "tEXt no NUL",
+        );
+        add(
+            &rgb(&[(b"tEXt", b"Title\0a\x01b".to_vec()), rgb_idat.clone()]),
+            false,
+            "tEXt control in value",
+        );
+        add(
+            &rgb(&[(b"tEXt", b"Title\0a\0b".to_vec()), rgb_idat.clone()]),
+            false,
+            "tEXt NUL in value",
+        );
+        add(
+            &rgb(&[
+                (b"tEXt", b"Title\0a".to_vec()),
+                (b"tEXt", b"Title\0b".to_vec()),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "tEXt keyword twice",
+        );
+        // zTXt
+        let ztxt = |keyword: &[u8], method: u8, plain: &[u8]| {
+            let mut d = keyword.to_vec();
+            d.push(0);
+            d.push(method);
+            d.extend_from_slice(&zlib(plain));
+            d
+        };
+        add(
+            &rgb(&[
+                (b"zTXt", ztxt(b"Title", 0, b"Hello\nWorld")),
+                rgb_idat.clone(),
+            ]),
+            true,
+            "pin: zTXt",
+        );
+        add(
+            &rgb(&[(b"zTXt", ztxt(b"Title", 1, b"Hello")), rgb_idat.clone()]),
+            false,
+            "zTXt method 1",
+        );
+        let mut ztxt_trunc = ztxt(b"Title", 0, b"Hello");
+        ztxt_trunc.truncate(ztxt_trunc.len() - 4);
+        add(
+            &rgb(&[(b"zTXt", ztxt_trunc), rgb_idat.clone()]),
+            false,
+            "zTXt zlib truncated",
+        );
+        let mut ztxt_adler = ztxt(b"Title", 0, b"Hello");
+        let n = ztxt_adler.len();
+        ztxt_adler[n - 1] ^= 1;
+        add(
+            &rgb(&[(b"zTXt", ztxt_adler), rgb_idat.clone()]),
+            false,
+            "zTXt adler mismatch",
+        );
+        add(
+            &rgb(&[(b"zTXt", ztxt(b"Title", 0, b"a\x01b")), rgb_idat.clone()]),
+            false,
+            "zTXt control in value",
+        );
+        add(
+            &rgb(&[
+                (b"tEXt", b"Title\0a".to_vec()),
+                (b"zTXt", ztxt(b"Title", 0, b"b")),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "tEXt and zTXt same keyword",
+        );
+        // iTXt
+        let itxt =
+            |keyword: &[u8], flag: u8, method: u8, lang: &[u8], translated: &[u8], text: &[u8]| {
+                let mut d = keyword.to_vec();
+                d.push(0);
+                d.push(flag);
+                d.push(method);
+                d.extend_from_slice(lang);
+                d.push(0);
+                d.extend_from_slice(translated);
+                d.push(0);
+                if flag == 1 {
+                    d.extend_from_slice(&zlib(text));
+                } else {
+                    d.extend_from_slice(text);
+                }
+                d
+            };
+        add(
+            &rgb(&[
+                (
+                    b"iTXt",
+                    itxt(b"Title", 0, 0, b"en", b"Title", "Hello".as_bytes()),
+                ),
+                rgb_idat.clone(),
+            ]),
+            true,
+            "pin: iTXt plain",
+        );
+        add(
+            &rgb(&[
+                (
+                    b"iTXt",
+                    itxt(b"Title", 1, 0, b"en-US", b"", "Hello".as_bytes()),
+                ),
+                rgb_idat.clone(),
+            ]),
+            true,
+            "pin: iTXt compressed",
+        );
+        add(
+            &rgb(&[
+                (b"iTXt", itxt(b"Title", 0, 0, b"en", b"T", b"a")),
+                (b"iTXt", itxt(b"Title", 0, 0, b"fr", b"T", b"b")),
+                rgb_idat.clone(),
+            ]),
+            true,
+            "pin: iTXt keyword two languages",
+        );
+        add(
+            &rgb(&[
+                (b"iTXt", itxt(b"Title", 2, 0, b"en", b"T", b"a")),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "iTXt flag 2",
+        );
+        add(
+            &rgb(&[
+                (b"iTXt", itxt(b"Title", 0, 1, b"en", b"T", b"a")),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "iTXt method 1",
+        );
+        add(
+            &rgb(&[
+                (b"iTXt", itxt(b"Title", 0, 0, b"en_US", b"T", b"a")),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "iTXt language underscore",
+        );
+        add(
+            &rgb(&[
+                (b"iTXt", itxt(b"Title", 0, 0, b"en-", b"T", b"a")),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "iTXt language trailing hyphen",
+        );
+        add(
+            &rgb(&[
+                (b"iTXt", itxt(b"Title", 0, 0, b"en", &[0xFF], b"a")),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "iTXt translated not UTF-8",
+        );
+        add(
+            &rgb(&[
+                (b"iTXt", itxt(b"Title", 0, 0, b"en", b"T", &[0xFF])),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "iTXt text not UTF-8",
+        );
+        add(
+            &rgb(&[
+                (b"iTXt", itxt(b"Title", 1, 0, b"en", b"T", &[0xFF])),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "iTXt compressed text not UTF-8",
+        );
+        add(
+            &rgb(&[
+                (b"iTXt", b"Title\0\0\0en\0NoSecondNul".to_vec()),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "iTXt missing translated NUL",
+        );
+        add(
+            &rgb(&[
+                (b"iTXt", itxt(b"Title", 0, 0, b"en", b"T", b"a")),
+                (b"iTXt", itxt(b"Title", 0, 0, b"en", b"T", b"b")),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "iTXt keyword+language twice",
+        );
+        // sPLT
+        let splt = |name: &[u8], depth: u8, entries: &[u8]| {
+            let mut d = name.to_vec();
+            d.push(0);
+            d.push(depth);
+            d.extend_from_slice(entries);
+            d
+        };
+        add(
+            &rgb(&[
+                (
+                    b"sPLT",
+                    splt(b"web", 8, &[255, 0, 0, 255, 0, 10, 0, 255, 0, 255, 0, 5]),
+                ),
+                rgb_idat.clone(),
+            ]),
+            true,
+            "pin: sPLT depth 8 sorted",
+        );
+        add(
+            &rgb(&[
+                (
+                    b"sPLT",
+                    splt(b"web", 16, &[0xFF, 0xFF, 0, 0, 0, 0, 0xFF, 0xFF, 0, 10]),
+                ),
+                rgb_idat.clone(),
+            ]),
+            true,
+            "pin: sPLT depth 16",
+        );
+        add(
+            &rgb(&[(b"sPLT", splt(b"web", 7, &[0; 6])), rgb_idat.clone()]),
+            false,
+            "sPLT depth 7",
+        );
+        add(
+            &rgb(&[(b"sPLT", splt(b"web", 8, &[0; 5])), rgb_idat.clone()]),
+            false,
+            "sPLT truncated entry",
+        );
+        add(
+            &rgb(&[(b"sPLT", splt(b"web", 8, &[])), rgb_idat.clone()]),
+            false,
+            "sPLT no entries",
+        );
+        add(
+            &rgb(&[
+                (
+                    b"sPLT",
+                    splt(b"web", 8, &[255, 0, 0, 255, 0, 5, 0, 255, 0, 255, 0, 10]),
+                ),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "sPLT frequency ascending",
+        );
+        add(
+            &rgb(&[
+                (b"sPLT", splt(b"web", 8, &[0, 0, 0, 255, 0, 1])),
+                (b"sPLT", splt(b"web", 8, &[0, 0, 0, 255, 0, 1])),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "sPLT name twice",
+        );
+        add(
+            &rgb(&[
+                rgb_idat.clone(),
+                (b"sPLT", splt(b"web", 8, &[0, 0, 0, 255, 0, 1])),
+            ]),
+            false,
+            "sPLT after IDAT",
+        );
+        add(
+            &rgb(&[
+                (b"sPLT", splt(b" web", 8, &[0, 0, 0, 255, 0, 1])),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "sPLT name leading space",
+        );
+        // eXIf
+        let exif = |tags: &[u16]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+            for tag in tags {
+                d.extend_from_slice(&tag.to_le_bytes());
+                d.extend_from_slice(&2u16.to_le_bytes());
+                d.extend_from_slice(&2u32.to_le_bytes());
+                d.extend_from_slice(b"AB\0\0");
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d
+        };
+        add(
+            &rgb(&[(b"eXIf", exif(&[0x010F])), rgb_idat.clone()]),
+            true,
+            "pin: eXIf little-endian IFD",
+        );
+        add(
+            &rgb(&[(b"eXIf", exif(&[0x010F, 0x0110])), rgb_idat.clone()]),
+            true,
+            "pin: eXIf sorted tags",
+        );
+        let mut exif_mm = b"MM\0*".to_vec();
+        exif_mm.extend_from_slice(&8u32.to_be_bytes());
+        exif_mm.extend_from_slice(&0u16.to_be_bytes());
+        exif_mm.extend_from_slice(&0u32.to_be_bytes());
+        add(
+            &rgb(&[(b"eXIf", exif_mm), rgb_idat.clone()]),
+            true,
+            "pin: eXIf big-endian empty IFD",
+        );
+        let mut exif_bad = exif(&[0x010F]);
+        exif_bad[2] = 43;
+        add(
+            &rgb(&[(b"eXIf", exif_bad), rgb_idat.clone()]),
+            false,
+            "eXIf TIFF magic 43",
+        );
+        add(
+            &rgb(&[
+                (b"eXIf", exif(&[0x010F])),
+                (b"eXIf", exif(&[0x010F])),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "eXIf twice",
+        );
+        let mut exif_off = exif(&[0x010F]);
+        exif_off[4..8].copy_from_slice(&4u32.to_le_bytes());
+        add(
+            &rgb(&[(b"eXIf", exif_off), rgb_idat.clone()]),
+            false,
+            "eXIf IFD offset into header",
+        );
+        let mut exif_trunc = exif(&[0x010F]);
+        exif_trunc[8..10].copy_from_slice(&2u16.to_le_bytes());
+        add(
+            &rgb(&[(b"eXIf", exif_trunc), rgb_idat.clone()]),
+            false,
+            "eXIf IFD entries truncated",
+        );
+        add(
+            &rgb(&[(b"eXIf", exif(&[0x0110, 0x010F])), rgb_idat.clone()]),
+            false,
+            "eXIf tags unsorted",
+        );
+        add(
+            &rgb(&[(b"eXIf", exif(&[0x010F, 0x010F])), rgb_idat.clone()]),
+            false,
+            "eXIf tag twice",
+        );
+        add(
+            &rgb(&[(b"eXIf", b"II*\0\x08\0\0".to_vec()), rgb_idat.clone()]),
+            false,
+            "eXIf seven bytes",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG text/time/phys/hist/splt/exif cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof238_heif_ilst_png_cicp_mdcv_clli_apng() {
+        // HDR chunks are exact: cICP states assigned
+        // H.273 code points with RGB matrix coefficients
+        // and a full-range flag, before PLTE/IDAT, and
+        // replaces (never accompanies) gAMA/cHRM/sRGB/
+        // iCCP; mDCV/cLLI are singletons before PLTE/IDAT
+        // with in-diagram coordinates and ordered
+        // luminances. APNG: one acTL before IDAT stating
+        // the frame count, fcTL/fdAT sequence numbers
+        // consecutive from zero, frame rectangles inside
+        // the canvas with stated dispose/blend ops, the
+        // pre-IDAT fcTL naming the whole default image,
+        // and every later frame's fdAT data inflating to
+        // exactly its scanlines.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let png = |ihdr: Vec<u8>, rest: &[(&[u8; 4], Vec<u8>)]| {
+            let mut chunks: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"IHDR", ihdr)];
+            chunks.extend_from_slice(rest);
+            chunks.push((b"IEND", Vec::new()));
+            p234_png(&chunks)
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let pal_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1]));
+        let plte2 = (b"PLTE" as &[u8; 4], vec![0u8; 6]);
+        let rgb = |rest: &[(&[u8; 4], Vec<u8>)]| png(p234_ihdr(1, 1, 8, 2), rest);
+        let pal = |rest: &[(&[u8; 4], Vec<u8>)]| png(p234_ihdr(1, 1, 8, 3), rest);
+        // cICP
+        add(
+            &rgb(&[(b"cICP", vec![9, 16, 0, 1]), rgb_idat.clone()]),
+            true,
+            "pin: cICP BT2020 PQ full",
+        );
+        add(
+            &rgb(&[(b"cICP", vec![1, 13, 0, 1]), rgb_idat.clone()]),
+            true,
+            "pin: cICP sRGB",
+        );
+        add(
+            &rgb(&[
+                (b"cICP", vec![9, 16, 0, 1]),
+                (b"sBIT", vec![8, 8, 8]),
+                rgb_idat.clone(),
+            ]),
+            true,
+            "pin: cICP with sBIT",
+        );
+        add(
+            &rgb(&[(b"cICP", vec![9, 16, 1, 1]), rgb_idat.clone()]),
+            false,
+            "cICP matrix coefficients 1",
+        );
+        add(
+            &rgb(&[(b"cICP", vec![9, 16, 0, 2]), rgb_idat.clone()]),
+            false,
+            "cICP full-range flag 2",
+        );
+        add(
+            &rgb(&[(b"cICP", vec![2, 16, 0, 1]), rgb_idat.clone()]),
+            false,
+            "cICP primaries unspecified",
+        );
+        add(
+            &rgb(&[(b"cICP", vec![3, 16, 0, 1]), rgb_idat.clone()]),
+            false,
+            "cICP primaries reserved",
+        );
+        add(
+            &rgb(&[(b"cICP", vec![23, 16, 0, 1]), rgb_idat.clone()]),
+            false,
+            "cICP primaries 23",
+        );
+        add(
+            &rgb(&[(b"cICP", vec![9, 2, 0, 1]), rgb_idat.clone()]),
+            false,
+            "cICP transfer unspecified",
+        );
+        add(
+            &rgb(&[(b"cICP", vec![9, 19, 0, 1]), rgb_idat.clone()]),
+            false,
+            "cICP transfer 19",
+        );
+        add(
+            &rgb(&[(b"cICP", vec![9, 16, 0]), rgb_idat.clone()]),
+            false,
+            "cICP three bytes",
+        );
+        add(
+            &rgb(&[
+                (b"cICP", vec![9, 16, 0, 1]),
+                (b"cICP", vec![9, 16, 0, 1]),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "cICP twice",
+        );
+        add(
+            &pal(&[
+                plte2.clone(),
+                (b"cICP", vec![9, 16, 0, 1]),
+                pal_idat.clone(),
+            ]),
+            false,
+            "cICP after PLTE",
+        );
+        add(
+            &rgb(&[rgb_idat.clone(), (b"cICP", vec![9, 16, 0, 1])]),
+            false,
+            "cICP after IDAT",
+        );
+        add(
+            &rgb(&[
+                (b"gAMA", 45455u32.to_be_bytes().to_vec()),
+                (b"cICP", vec![9, 16, 0, 1]),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "gAMA with cICP",
+        );
+        add(
+            &rgb(&[
+                (b"cICP", vec![9, 16, 0, 1]),
+                (b"sRGB", vec![0]),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "cICP with sRGB",
+        );
+        // mDCV
+        let mdcv = |coords: &[(u16, u16); 4], max: u32, min: u32| {
+            let mut d = Vec::new();
+            for (x, y) in coords {
+                d.extend_from_slice(&x.to_be_bytes());
+                d.extend_from_slice(&y.to_be_bytes());
+            }
+            d.extend_from_slice(&max.to_be_bytes());
+            d.extend_from_slice(&min.to_be_bytes());
+            d
+        };
+        let bt2020 = [(35400, 14600), (8500, 39850), (6550, 2300), (15635, 16450)];
+        add(
+            &rgb(&[
+                (b"cICP", vec![9, 16, 0, 1]),
+                (b"mDCV", mdcv(&bt2020, 10_000_000, 50)),
+                rgb_idat.clone(),
+            ]),
+            true,
+            "pin: mDCV BT2020",
+        );
+        let mut bad_coord = bt2020;
+        bad_coord[0].0 = 50001;
+        add(
+            &rgb(&[
+                (b"mDCV", mdcv(&bad_coord, 10_000_000, 50)),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "mDCV coordinate past 1.0",
+        );
+        let mut bad_sum = bt2020;
+        bad_sum[0] = (40000, 20000);
+        add(
+            &rgb(&[(b"mDCV", mdcv(&bad_sum, 10_000_000, 50)), rgb_idat.clone()]),
+            false,
+            "mDCV x+y past 1.0",
+        );
+        let mut zero_coord = bt2020;
+        zero_coord[3] = (0, 0);
+        add(
+            &rgb(&[
+                (b"mDCV", mdcv(&zero_coord, 10_000_000, 50)),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "mDCV white point zero",
+        );
+        add(
+            &rgb(&[(b"mDCV", mdcv(&bt2020, 0, 0)), rgb_idat.clone()]),
+            false,
+            "mDCV max luminance zero",
+        );
+        add(
+            &rgb(&[(b"mDCV", mdcv(&bt2020, 100, 200)), rgb_idat.clone()]),
+            false,
+            "mDCV min past max luminance",
+        );
+        add(
+            &rgb(&[
+                (b"mDCV", mdcv(&bt2020, 100, 50)[..23].to_vec()),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "mDCV 23 bytes",
+        );
+        add(
+            &rgb(&[
+                (b"mDCV", mdcv(&bt2020, 100, 50)),
+                (b"mDCV", mdcv(&bt2020, 100, 50)),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "mDCV twice",
+        );
+        add(
+            &pal(&[
+                plte2.clone(),
+                (b"mDCV", mdcv(&bt2020, 100, 50)),
+                pal_idat.clone(),
+            ]),
+            false,
+            "mDCV after PLTE",
+        );
+        add(
+            &rgb(&[rgb_idat.clone(), (b"mDCV", mdcv(&bt2020, 100, 50))]),
+            false,
+            "mDCV after IDAT",
+        );
+        // cLLI
+        let clli = |cll: u32, fall: u32| [cll.to_be_bytes(), fall.to_be_bytes()].concat();
+        add(
+            &rgb(&[(b"cLLI", clli(10_000_000, 4_000_000)), rgb_idat.clone()]),
+            true,
+            "pin: cLLI",
+        );
+        add(
+            &rgb(&[(b"cLLI", clli(0, 0)), rgb_idat.clone()]),
+            true,
+            "pin: cLLI unknown zeros",
+        );
+        add(
+            &rgb(&[(b"cLLI", clli(100, 200)), rgb_idat.clone()]),
+            false,
+            "cLLI FALL past CLL",
+        );
+        add(
+            &rgb(&[(b"cLLI", clli(100, 50)[..7].to_vec()), rgb_idat.clone()]),
+            false,
+            "cLLI seven bytes",
+        );
+        add(
+            &rgb(&[
+                (b"cLLI", clli(100, 50)),
+                (b"cLLI", clli(100, 50)),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "cLLI twice",
+        );
+        add(
+            &rgb(&[rgb_idat.clone(), (b"cLLI", clli(100, 50))]),
+            false,
+            "cLLI after IDAT",
+        );
+        // APNG on a 2x1 RGB8 canvas.
+        let canvas_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3, 4, 5, 6]));
+        let apng = |rest: &[(&[u8; 4], Vec<u8>)]| png(p234_ihdr(2, 1, 8, 2), rest);
+        let actl = |frames: u32, plays: u32| {
+            (
+                b"acTL" as &[u8; 4],
+                [frames.to_be_bytes(), plays.to_be_bytes()].concat(),
+            )
+        };
+        let fctl = |seq: u32, w: u32, h: u32, x: u32, y: u32, dispose: u8, blend: u8| {
+            let mut d = Vec::new();
+            for v in [seq, w, h, x, y] {
+                d.extend_from_slice(&v.to_be_bytes());
+            }
+            d.extend_from_slice(&1u16.to_be_bytes());
+            d.extend_from_slice(&30u16.to_be_bytes());
+            d.push(dispose);
+            d.push(blend);
+            (b"fcTL" as &[u8; 4], d)
+        };
+        let fdat = |seq: u32, plain: &[u8]| {
+            let mut d = seq.to_be_bytes().to_vec();
+            d.extend_from_slice(&zlib(plain));
+            (b"fdAT" as &[u8; 4], d)
+        };
+        add(
+            &apng(&[
+                actl(2, 0),
+                fctl(0, 2, 1, 0, 0, 0, 0),
+                canvas_idat.clone(),
+                fctl(1, 1, 1, 1, 0, 2, 1),
+                fdat(2, &[0, 9, 9, 9]),
+            ]),
+            true,
+            "pin: APNG default image first frame",
+        );
+        add(
+            &apng(&[
+                actl(1, 3),
+                canvas_idat.clone(),
+                fctl(0, 2, 1, 0, 0, 1, 0),
+                fdat(1, &[0, 9, 9, 9, 8, 8, 8]),
+            ]),
+            true,
+            "pin: APNG default image not a frame",
+        );
+        let frame_zlib = zlib(&[0, 9, 9, 9]);
+        let (half_a, half_b) = frame_zlib.split_at(frame_zlib.len() / 2);
+        let fdat_raw = |seq: u32, data: &[u8]| {
+            let mut d = seq.to_be_bytes().to_vec();
+            d.extend_from_slice(data);
+            (b"fdAT" as &[u8; 4], d)
+        };
+        add(
+            &apng(&[
+                actl(2, 0),
+                fctl(0, 2, 1, 0, 0, 0, 0),
+                canvas_idat.clone(),
+                fctl(1, 1, 1, 0, 0, 0, 0),
+                fdat_raw(2, half_a),
+                fdat_raw(3, half_b),
+            ]),
+            true,
+            "pin: APNG fdAT split",
+        );
+        add(
+            &apng(&[actl(0, 0), canvas_idat.clone()]),
+            false,
+            "acTL zero frames",
+        );
+        add(
+            &apng(&[(b"acTL", vec![0; 7]), canvas_idat.clone()]),
+            false,
+            "acTL seven bytes",
+        );
+        add(
+            &apng(&[canvas_idat.clone(), actl(1, 0)]),
+            false,
+            "acTL after IDAT",
+        );
+        add(
+            &apng(&[
+                actl(1, 0),
+                actl(1, 0),
+                canvas_idat.clone(),
+                fctl(0, 2, 1, 0, 0, 0, 0),
+                fdat(1, &[0, 1, 2, 3, 4, 5, 6]),
+            ]),
+            false,
+            "acTL twice",
+        );
+        add(
+            &apng(&[fctl(0, 2, 1, 0, 0, 0, 0), canvas_idat.clone()]),
+            false,
+            "fcTL without acTL",
+        );
+        add(
+            &apng(&[canvas_idat.clone(), fdat(0, &[0, 1, 2, 3, 4, 5, 6])]),
+            false,
+            "fdAT without acTL",
+        );
+        add(
+            &apng(&[actl(1, 0), fctl(1, 2, 1, 0, 0, 0, 0), canvas_idat.clone()]),
+            false,
+            "APNG sequence starts at 1",
+        );
+        add(
+            &apng(&[
+                actl(2, 0),
+                fctl(0, 2, 1, 0, 0, 0, 0),
+                canvas_idat.clone(),
+                fctl(1, 1, 1, 0, 0, 0, 0),
+                fdat(3, &[0, 9, 9, 9]),
+            ]),
+            false,
+            "APNG sequence skips",
+        );
+        add(
+            &apng(&[
+                actl(3, 0),
+                fctl(0, 2, 1, 0, 0, 0, 0),
+                canvas_idat.clone(),
+                fctl(1, 1, 1, 0, 0, 0, 0),
+                fdat(2, &[0, 9, 9, 9]),
+            ]),
+            false,
+            "acTL frames past fcTL count",
+        );
+        add(
+            &apng(&[
+                actl(1, 0),
+                fctl(0, 2, 1, 0, 0, 0, 0),
+                canvas_idat.clone(),
+                fctl(1, 1, 1, 0, 0, 0, 0),
+                fdat(2, &[0, 9, 9, 9]),
+            ]),
+            false,
+            "fcTL count past acTL frames",
+        );
+        add(
+            &apng(&[
+                actl(1, 0),
+                canvas_idat.clone(),
+                fctl(0, 0, 1, 0, 0, 0, 0),
+                fdat(1, &[0]),
+            ]),
+            false,
+            "fcTL width zero",
+        );
+        add(
+            &apng(&[
+                actl(1, 0),
+                canvas_idat.clone(),
+                fctl(0, 2, 1, 1, 0, 0, 0),
+                fdat(1, &[0, 1, 2, 3, 4, 5, 6]),
+            ]),
+            false,
+            "fcTL past canvas width",
+        );
+        add(
+            &apng(&[
+                actl(1, 0),
+                canvas_idat.clone(),
+                fctl(0, 1, 1, 0, 1, 0, 0),
+                fdat(1, &[0, 1, 2, 3]),
+            ]),
+            false,
+            "fcTL past canvas height",
+        );
+        add(
+            &apng(&[
+                actl(1, 0),
+                canvas_idat.clone(),
+                fctl(0, 2, 1, 0, 0, 3, 0),
+                fdat(1, &[0, 1, 2, 3, 4, 5, 6]),
+            ]),
+            false,
+            "fcTL dispose op 3",
+        );
+        add(
+            &apng(&[
+                actl(1, 0),
+                canvas_idat.clone(),
+                fctl(0, 2, 1, 0, 0, 0, 2),
+                fdat(1, &[0, 1, 2, 3, 4, 5, 6]),
+            ]),
+            false,
+            "fcTL blend op 2",
+        );
+        let mut fctl_short = fctl(0, 2, 1, 0, 0, 0, 0);
+        fctl_short.1.truncate(25);
+        add(
+            &apng(&[
+                actl(1, 0),
+                canvas_idat.clone(),
+                fctl_short,
+                fdat(1, &[0, 1, 2, 3, 4, 5, 6]),
+            ]),
+            false,
+            "fcTL 25 bytes",
+        );
+        add(
+            &apng(&[actl(1, 0), fctl(0, 1, 1, 0, 0, 0, 0), canvas_idat.clone()]),
+            false,
+            "pre-IDAT fcTL sub-rectangle",
+        );
+        add(
+            &apng(&[
+                actl(2, 0),
+                fctl(0, 2, 1, 0, 0, 0, 0),
+                canvas_idat.clone(),
+                fctl(1, 1, 1, 0, 0, 0, 0),
+                fdat(2, &[0, 1, 2, 3, 4, 5, 6]),
+            ]),
+            false,
+            "fdAT scanlines past frame",
+        );
+        let mut fdat_adler = fdat(2, &[0, 9, 9, 9]);
+        let n = fdat_adler.1.len();
+        fdat_adler.1[n - 1] ^= 1;
+        add(
+            &apng(&[
+                actl(2, 0),
+                fctl(0, 2, 1, 0, 0, 0, 0),
+                canvas_idat.clone(),
+                fctl(1, 1, 1, 0, 0, 0, 0),
+                fdat_adler,
+            ]),
+            false,
+            "fdAT adler mismatch",
+        );
+        add(
+            &apng(&[
+                actl(3, 0),
+                fctl(0, 2, 1, 0, 0, 0, 0),
+                canvas_idat.clone(),
+                fctl(1, 1, 1, 0, 0, 0, 0),
+                fctl(2, 1, 1, 0, 0, 0, 0),
+                fdat(3, &[0, 9, 9, 9]),
+            ]),
+            false,
+            "fcTL before prior frame fdAT",
+        );
+        add(
+            &apng(&[
+                actl(2, 0),
+                fctl(0, 2, 1, 0, 0, 0, 0),
+                canvas_idat.clone(),
+                fctl(1, 1, 1, 0, 0, 0, 0),
+            ]),
+            false,
+            "last frame without fdAT",
+        );
+        add(
+            &apng(&[
+                actl(1, 0),
+                canvas_idat.clone(),
+                fdat(0, &[0, 1, 2, 3, 4, 5, 6]),
+            ]),
+            false,
+            "fdAT before any fcTL",
+        );
+        add(
+            &apng(&[
+                actl(2, 0),
+                fctl(0, 2, 1, 0, 0, 0, 0),
+                canvas_idat.clone(),
+                fctl(0, 1, 1, 0, 0, 0, 0),
+                fdat(1, &[0, 9, 9, 9]),
+            ]),
+            false,
+            "APNG sequence repeats",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG cICP/mDCV/cLLI/APNG cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof238_heif_icc_desc_text_mluc_chad_wtpt() {
+        // desc/text elements end where their strings end:
+        // a desc ASCII string is non-empty and is followed
+        // by nothing or by the whole Unicode/ScriptCode
+        // tail of the stated sizes; a text string is
+        // non-empty. mluc records may alias one string
+        // exactly but never overlap partially, and their
+        // UTF-16 is well-formed. A chad matrix maps the
+        // media white point onto the D50 PCS white; an
+        // identity matrix beside a D65 white (or a D65
+        // adaptation beside a D50 white) states no such
+        // adaptation.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let with_tag = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        // desc elements.
+        let desc = |ascii: &[u8], tail: &[u8]| {
+            let mut e = b"desc".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&((ascii.len() + 1) as u32).to_be_bytes());
+            e.extend_from_slice(ascii);
+            e.push(0);
+            e.extend_from_slice(tail);
+            e
+        };
+        let desc_tail = |unicode: &[u16], script_count: u8, script: &[u8]| {
+            let mut t = 0u32.to_be_bytes().to_vec();
+            t.extend_from_slice(&(unicode.len() as u32).to_be_bytes());
+            for unit in unicode {
+                t.extend_from_slice(&unit.to_be_bytes());
+            }
+            t.extend_from_slice(&0u16.to_be_bytes());
+            t.push(script_count);
+            let mut field = script.to_vec();
+            field.resize(67, 0);
+            t.extend_from_slice(&field);
+            t
+        };
+        add(
+            &with_tag(b"desc", desc(b"test", &[])),
+            true,
+            "pin: desc ASCII only",
+        );
+        add(
+            &with_tag(
+                b"desc",
+                desc(
+                    b"test",
+                    &desc_tail(&[b'a' as u16, b'b' as u16, 0], 3, b"ab\0"),
+                ),
+            ),
+            true,
+            "pin: desc full tail",
+        );
+        add(
+            &with_tag(b"desc", desc(b"test", &desc_tail(&[], 0, &[]))),
+            true,
+            "pin: desc empty tail fields",
+        );
+        add(
+            &with_tag(b"desc", desc(b"", &[])),
+            false,
+            "desc ASCII empty",
+        );
+        add(
+            &with_tag(b"desc", desc(b"test", &[1, 2, 3, 4])),
+            false,
+            "desc trailing garbage",
+        );
+        add(
+            &with_tag(
+                b"desc",
+                desc(b"test", &desc_tail(&[b'a' as u16], 0, &[])[..10]),
+            ),
+            false,
+            "desc tail truncated",
+        );
+        let mut tail_over = desc_tail(&[], 0, &[]);
+        tail_over[4..8].copy_from_slice(&100u32.to_be_bytes());
+        add(
+            &with_tag(b"desc", desc(b"test", &tail_over)),
+            false,
+            "desc Unicode count past element",
+        );
+        add(
+            &with_tag(b"desc", desc(b"test", &desc_tail(&[], 68, b"ab\0"))),
+            false,
+            "desc ScriptCode count 68",
+        );
+        add(
+            &with_tag(b"desc", desc(b"test", &desc_tail(&[], 3, b"ab\0\x01"))),
+            false,
+            "desc ScriptCode nonzero padding",
+        );
+        add(
+            &with_tag(b"desc", desc(b"test", &desc_tail(&[], 3, b"abc"))),
+            false,
+            "desc ScriptCode not NUL-terminated",
+        );
+        // text elements (cprt).
+        let text = |s: &[u8]| {
+            let mut e = b"text".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(s);
+            e.push(0);
+            e
+        };
+        add(
+            &with_tag(b"cprt", text(b"Copyright")),
+            true,
+            "pin: cprt text",
+        );
+        add(&with_tag(b"cprt", text(b"")), false, "cprt text empty");
+        // mluc records: (language, country, offset, len)
+        // over a strings area starting after the records.
+        let mluc = |records: &[(&[u8; 2], &[u8; 2], u32, u32)], strings: &[u8]| {
+            let mut e = b"mluc".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&(records.len() as u32).to_be_bytes());
+            e.extend_from_slice(&12u32.to_be_bytes());
+            for (lang, country, offset, len) in records {
+                e.extend_from_slice(*lang);
+                e.extend_from_slice(*country);
+                e.extend_from_slice(&len.to_be_bytes());
+                e.extend_from_slice(&offset.to_be_bytes());
+            }
+            e.extend_from_slice(strings);
+            e
+        };
+        // Two records start strings at 40; one at 28.
+        add(
+            &with_tag(
+                b"desc",
+                mluc(
+                    &[(b"en", b"US", 40, 4), (b"fr", b"FR", 40, 4)],
+                    &[0, b'a', 0, b'b'],
+                ),
+            ),
+            true,
+            "pin: mluc exact alias",
+        );
+        add(
+            &with_tag(
+                b"desc",
+                mluc(
+                    &[(b"en", b"US", 40, 4), (b"fr", b"FR", 44, 4)],
+                    &[0, b'a', 0, b'b', 0, b'c', 0, b'd'],
+                ),
+            ),
+            true,
+            "pin: mluc disjoint strings",
+        );
+        add(
+            &with_tag(
+                b"desc",
+                mluc(&[(b"en", b"US", 28, 4)], &[0xD8, 0x3D, 0xDE, 0x00]),
+            ),
+            true,
+            "pin: mluc surrogate pair",
+        );
+        add(
+            &with_tag(
+                b"desc",
+                mluc(
+                    &[(b"en", b"US", 40, 4), (b"fr", b"FR", 42, 4)],
+                    &[0, b'a', 0, b'b', 0, b'c'],
+                ),
+            ),
+            false,
+            "mluc partial overlap",
+        );
+        add(
+            &with_tag(
+                b"desc",
+                mluc(
+                    &[(b"en", b"US", 40, 6), (b"fr", b"FR", 42, 2)],
+                    &[0, b'a', 0, b'b', 0, b'c'],
+                ),
+            ),
+            false,
+            "mluc contained string",
+        );
+        add(
+            &with_tag(b"desc", mluc(&[(b"en", b"US", 28, 2)], &[0xD8, 0x00])),
+            false,
+            "mluc lone high surrogate",
+        );
+        add(
+            &with_tag(b"desc", mluc(&[(b"en", b"US", 28, 2)], &[0xDC, 0x00])),
+            false,
+            "mluc lone low surrogate",
+        );
+        // chad against wtpt.
+        let sf32 = |values: [i32; 9]| {
+            let mut e = b"sf32".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            for v in values {
+                e.extend_from_slice(&v.to_be_bytes());
+            }
+            e
+        };
+        // Diagonal XYZ scaling taking D65 white onto D50.
+        let d65_to_d50 = sf32([66515, 0, 0, 0, 65536, 0, 0, 0, 49637]);
+        let d65 = p234_xyz(0xF351, 0x1_0000, 0x1_16CC);
+        let white_tags = |wtpt: Vec<u8>, chad: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != b"wtpt");
+            tags.push((b"wtpt", wtpt));
+            tags.push((b"chad", chad));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        add(
+            &white_tags(d65.clone(), d65_to_d50.clone()),
+            true,
+            "pin: chad maps D65 white to D50",
+        );
+        add(
+            &white_tags(p234_d50(), p237_sf32_identity()),
+            true,
+            "pin: chad identity at D50 white",
+        );
+        add(
+            &white_tags(d65.clone(), p237_sf32_identity()),
+            false,
+            "chad identity at D65 white",
+        );
+        add(
+            &white_tags(p234_d50(), d65_to_d50),
+            false,
+            "chad D65 adaptation at D50 white",
+        );
+        let link = p236_profile(
+            b"link",
+            b"RGB ",
+            &[
+                (b"desc", p234_mluc()),
+                (b"cprt", p234_mluc()),
+                (b"A2B0", p236_mft2(3, 3)),
+                (b"pseq", p236_pseq()),
+                (b"chad", p237_sf32_identity()),
+            ],
+        );
+        add(&link, true, "pin: link chad without wtpt");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC desc/text/mluc/chad cases wrong: {bad:?}"
         );
     }
 }
