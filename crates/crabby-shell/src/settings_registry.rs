@@ -512,7 +512,11 @@ pub fn format_stepper_value(spec: &StepperSpec, n: i64) -> String {
 pub fn stepper_write_value(row_id: &str, label: &str, delta: i32) -> Option<String> {
     let spec = stepper_spec(row_id, label)?;
     let cur = parse_stepper_number(label)?;
-    let next = (cur + delta as i64 * spec.step).clamp(spec.min, spec.max);
+    // Saturating: a forged label at i64::MAX must clamp to the
+    // spec range, not panic on add-overflow before the clamp.
+    let next = cur
+        .saturating_add((delta as i64).saturating_mul(spec.step))
+        .clamp(spec.min, spec.max);
     Some(format_stepper_value(&spec, next))
 }
 
@@ -4995,5 +4999,17 @@ mod tests {
             |id, action| steps.push((id.to_string(), action)),
         );
         assert_eq!(steps, vec![("snap.hover_delay_ms".into(), Action::Step(3))]);
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_stepper_write_forged_label_does_not_overflow() {
+        assert_eq!(
+            stepper_write_value("ext.test.level", "9223372036854775807%", 1).as_deref(),
+            Some("100%")
+        );
     }
 }

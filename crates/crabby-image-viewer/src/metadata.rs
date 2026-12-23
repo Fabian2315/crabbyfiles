@@ -48,7 +48,7 @@ fn field_row(value: &str) -> String {
         .chars()
         .filter(|c| {
             !c.is_control()
-                && !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                && !matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
         })
         .take(512)
         .collect::<String>()
@@ -152,8 +152,13 @@ pub fn extract_xmp(data: &[u8]) -> Option<String> {
     } else {
         return None;
     };
-    let capped = &packet[..packet.len().min(MAX_XMP_BYTES)];
-    Some(String::from_utf8_lossy(capped).into_owned())
+    // Over-cap packet: refuse whole rather than report
+    // the first MiB's fields as the whole story (the TIFF
+    // sibling already refuses over-cap tags).
+    if packet.len() > MAX_XMP_BYTES {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&packet).into_owned())
 }
 
 pub(crate) fn is_tiff_container(data: &[u8]) -> bool {
@@ -476,8 +481,14 @@ fn jpeg_xmp(data: &[u8]) -> Option<&[u8]> {
                     // resources and malformed IRB tails, which
                     // read as "absent" here while embed
                     // removes both packets. Anything but a
-                    // proven absence is a second carrier.
-                    if photoshop_irb_presence(irb, 0x0424) != IrbPresence::Absent {
+                    // proven absence is a second carrier. An
+                    // IRB that does not parse whole may also
+                    // carry an old packet past the junk: embed
+                    // drops it whole, so the APP1 packet alone
+                    // is not the whole story.
+                    if photoshop_irb_presence(irb, 0x0424) != IrbPresence::Absent
+                        || !photoshop_irb_well_formed(irb)
+                    {
                         ambiguous = true;
                     }
                 }
@@ -529,14 +540,22 @@ fn png_xmp(data: &[u8]) -> Option<Vec<u8>> {
                 return None;
             }
             let rest = &chunk[b"XML:com.adobe.xmp\0".len()..];
+            if rest.len() > MAX_XMP_BYTES {
+                return None;
+            }
             found = Some(if kind == b"tEXt" {
-                rest[..rest.len().min(MAX_XMP_BYTES)].to_vec()
+                rest.to_vec()
             } else {
                 // zTXt: compression byte (0 = zlib), then stream.
                 if rest.first() != Some(&0) {
                     return None;
                 }
-                render::image::inflate_zlib_limited(&rest[1..], MAX_XMP_BYTES).ok()?
+                let inflated =
+                    render::image::inflate_zlib_limited(&rest[1..], MAX_XMP_BYTES + 1).ok()?;
+                if inflated.len() > MAX_XMP_BYTES {
+                    return None;
+                }
+                inflated
             });
         }
         if kind == b"iTXt" && chunk.starts_with(b"XML:com.adobe.xmp\0") {
@@ -559,9 +578,16 @@ fn png_xmp(data: &[u8]) -> Option<Vec<u8>> {
             let translated_end = rest.iter().position(|&b| b == 0)?;
             let text = &rest[translated_end + 1..];
             found = Some(if compressed {
-                render::image::inflate_zlib_limited(text, MAX_XMP_BYTES).ok()?
+                let inflated = render::image::inflate_zlib_limited(text, MAX_XMP_BYTES + 1).ok()?;
+                if inflated.len() > MAX_XMP_BYTES {
+                    return None;
+                }
+                inflated
             } else {
-                text[..text.len().min(MAX_XMP_BYTES)].to_vec()
+                if text.len() > MAX_XMP_BYTES {
+                    return None;
+                }
+                text.to_vec()
             });
         }
         if kind == b"IEND" {
@@ -641,14 +667,13 @@ fn webp_xmp(data: &[u8]) -> Option<&[u8]> {
 /// form (`<xmp:Rating>4</xmp:Rating>`), and rdf:Alt/Bag/Seq
 /// `rdf:li` lists for dc:title/description/subject/creator.
 pub fn parse_xmp(xml: &str) -> XmpMetadata {
-    // Cap on a char boundary: slicing at exactly
-    // MAX_XMP_BYTES panics when a multibyte character
-    // straddles the cap (Leap-2 review).
-    let mut cap = xml.len().min(MAX_XMP_BYTES);
-    while cap > 0 && !xml.is_char_boundary(cap) {
-        cap -= 1;
+    // Over-cap packet refused whole: fields past the cap
+    // (a rating after 1 MiB of padding) made the prefix
+    // fields a partial-as-complete report.
+    if xml.len() > MAX_XMP_BYTES {
+        return XmpMetadata::default();
     }
-    let xml = normalize_xml(&xml[..cap]);
+    let xml = normalize_xml(xml);
     let xml = &xml;
     // A rebound prefix is not Dublin Core / XMP: markup in
     // xmlns:dc="urn:evil" fabricated a title.
@@ -705,32 +730,90 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
 /// than the well-known one (undeclared is the tolerant
 /// default real packets rely on).
 fn namespace_ok(xml: &str, prefix: &str, uri: &str) -> bool {
-    // Whitespace around `=` is valid XML
-    // (`xmlns:dc = "urn:evil"`); searching for the literal
-    // `xmlns:dc=` missed the rebinding and reported the
-    // rebound prefix's fields as the real namespace's.
+    // Only a declaration inside a tag, outside quoted
+    // values, rebinds the prefix: a quoted mention
+    // (`note='xmlns:dc="urn:evil"'`) or one in text
+    // content voided every dc field. Whitespace around
+    // `=` is valid XML and handled by the attribute scan.
     let decl = format!("xmlns:{prefix}");
+    // First use of the prefix (element or attribute): a
+    // correct declaration in a later sibling is not in
+    // scope for it and must not retroactively validate.
+    let first_use = [
+        xml.find(&format!("<{prefix}:")),
+        xml.find(&format!(" {prefix}:")),
+        xml.find(&format!("\t{prefix}:")),
+        xml.find(&format!("\n{prefix}:")),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    let mut decl_before_use = false;
+    let mut any_declaration = false;
     let mut rest = xml;
-    while let Some(at) = rest.find(&decl) {
-        let after = rest[at + decl.len()..].trim_start();
-        let Some(after) = after.strip_prefix('=') else {
-            // `xmlns:dcfoo=...` declares a different prefix.
-            rest = &rest[at + decl.len()..];
-            continue;
+    let mut offset = 0usize;
+    loop {
+        let Some(at) = rest.find('<') else {
+            break;
         };
-        let after = after.trim_start();
-        let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else {
-            return false;
+        let tail = &rest[at + 1..];
+        let Some(end) = tag_end(tail) else {
+            break;
         };
-        let Some(end) = after[1..].find(quote) else {
-            return false;
-        };
-        if &after[1..1 + end] != uri {
+        let tag = &tail[..end];
+        // A declaration-shaped attribute with an empty or
+        // malformed value is not the well-known namespace
+        // either: attr_values_in_tag only returns
+        // well-formed non-empty quoted values, so count
+        // declarations outside quotes and compare.
+        let values = attr_values_in_tag(tag, &decl);
+        let mut declarations = 0usize;
+        {
+            let mut quote: Option<char> = None;
+            let mut pos = 0usize;
+            while pos < tag.len() {
+                let c = tag[pos..].chars().next().unwrap();
+                match quote {
+                    Some(q) if c == q => quote = None,
+                    Some(_) => {}
+                    None if c == '"' || c == '\'' => quote = Some(c),
+                    None if tag[pos..].starts_with(&decl)
+                        && pos > 0
+                        && tag[..pos]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|p| p.is_whitespace())
+                        && tag[pos + decl.len()..].trim_start().starts_with('=') =>
+                    {
+                        declarations += 1;
+                    }
+                    None => {}
+                }
+                pos += c.len_utf8();
+            }
+        }
+        if declarations > values.len() {
             return false;
         }
-        rest = &after[1 + end..];
+        if declarations > 0 {
+            any_declaration = true;
+        }
+        for value in values {
+            if value != uri {
+                return false;
+            }
+            // Declaration tag starts at offset+at; a use
+            // inside the same tag is in scope.
+            if first_use.is_none_or(|use_at| offset + at <= use_at) {
+                decl_before_use = true;
+            }
+        }
+        offset += at + 1 + end + 1;
+        rest = &tail[end + 1..];
     }
-    true
+    // Undeclared stays tolerant; declared correctly only
+    // after the first use does not validate that use.
+    first_use.is_none() || decl_before_use || !any_declaration
 }
 
 /// An XMP date is an ISO-8601 calendar date, optionally with
@@ -831,12 +914,44 @@ fn field_value(xml: &str, tag: &str) -> Option<String> {
     }
     let mut values = Vec::new();
     for inner in inners {
+        // Nested same-name element: malformed/ambiguous,
+        // not concatenated fragments.
+        let Some(inner) = inner else {
+            return None;
+        };
         // Language alternatives are not keywords: the
         // 64-entry keyword cap hid an x-default (or a
         // disagreeing duplicate) past it and file order
         // won. Scan alternatives wider; the packet cap
         // bounds the work.
-        let entries = li_entries_limited(inner, 1024);
+        // Past the alternative cap a disagreeing x-default
+        // could hide: ambiguous, not first-wins.
+        let entries = li_entries_limited(inner, 1025);
+        if entries.len() > 1024 {
+            return None;
+        }
+        // Duplicate same-language alternatives that
+        // disagree are ambiguous, not first-wins (order
+        // flipped the reported title).
+        {
+            // Unless a unique x-default already decides.
+            let defaults: std::collections::HashSet<&str> = entries
+                .iter()
+                .filter(|(lang, _)| lang.as_deref() == Some("x-default"))
+                .map(|(_, text)| text.as_str())
+                .collect();
+            if defaults.len() != 1 {
+                let mut by_lang: std::collections::HashMap<Option<&str>, &str> = Default::default();
+                for (lang, text) in &entries {
+                    match by_lang.get(&lang.as_deref()) {
+                        Some(prev) if *prev != text.as_str() => return None,
+                        _ => {
+                            by_lang.insert(lang.as_deref(), text.as_str());
+                        }
+                    }
+                }
+            }
+        }
         // Duplicate x-default alternatives that disagree
         // are ambiguous, not first-wins.
         let defaults: Vec<String> = entries
@@ -962,7 +1077,7 @@ fn clean(raw: &str) -> Option<String> {
     let decoded: String = decoded
         .chars()
         .filter(|c| {
-            !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+            !matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
                 && (!c.is_control() || c.is_whitespace())
         })
         .collect();
@@ -1037,7 +1152,7 @@ fn decode_entities(s: &str) -> String {
 }
 
 /// Inner XML of every `<tag ...>...</tag>` occurrence.
-fn element_inners<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+fn element_inners<'a>(xml: &'a str, tag: &str) -> Vec<Option<&'a str>> {
     // Occurrence cap (+1 so callers can tell "too many"
     // from "exactly at cap"): a packet of 50k duplicate
     // title elements materialized 50k values to decide
@@ -1098,7 +1213,7 @@ fn tag_end(after: &str) -> Option<usize> {
     None
 }
 
-fn element_inner_from<'a>(xml: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
+fn element_inner_from<'a>(xml: &'a str, tag: &str) -> Option<(Option<&'a str>, &'a str)> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
     let mut rest = xml;
@@ -1126,17 +1241,42 @@ fn element_inner_from<'a>(xml: &'a str, tag: &str) -> Option<(&'a str, &'a str)>
         }
         let body = &after[gt + 1..];
         let end = body.find(&close)?;
-        return Some((&body[..end], &body[end + close.len()..]));
+        // A nested same-name open before the close makes
+        // first-close matching concatenate fragments and
+        // drop the tail: report the occurrence malformed.
+        let inner = &body[..end];
+        let nested = find_outside_quotes(inner, &open).is_some_and(|at| {
+            inner[at + open.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/')
+        });
+        return Some((
+            if nested { None } else { Some(inner) },
+            &body[end + close.len()..],
+        ));
     }
 }
 
 /// Text of every `<tag>text</tag>` occurrence, nested
 /// markup stripped.
 fn element_texts(xml: &str, tag: &str) -> Vec<String> {
-    element_inners(xml, tag)
-        .into_iter()
-        .filter_map(|inner| clean_markup(inner))
-        .collect()
+    let inners = element_inners(xml, tag);
+    let mut out: Vec<String> = inners
+        .iter()
+        .filter_map(|inner| inner.and_then(clean_markup))
+        .collect();
+    if inners.iter().any(|inner| inner.is_none()) {
+        // Nested/malformed occurrence: sentinel conflict.
+        out.push(String::new());
+    }
+    if inners.len() > 128 {
+        // Past the occurrence cap a disagreeing duplicate
+        // hides (129 agreeing ratings + a 130th): sentinel
+        // conflict, as attr_values already emits.
+        out.push(String::new());
+    }
+    out
 }
 
 fn strip_tags(s: &str) -> String {
@@ -1155,10 +1295,6 @@ fn strip_tags(s: &str) -> String {
 
 /// `(xml:lang, text)` for every `rdf:li` in one element
 /// body, in file order.
-fn li_entries(inner: &str) -> Vec<(Option<String>, String)> {
-    li_entries_limited(inner, MAX_KEYWORDS)
-}
-
 fn li_entries_limited(inner: &str, limit: usize) -> Vec<(Option<String>, String)> {
     let mut out = Vec::new();
     let mut rest = inner;
@@ -1204,7 +1340,13 @@ fn all_li(xml: &str, tag: &str) -> Vec<String> {
     // near-identical keywords quadratic in the cap.
     let mut seen = std::collections::HashSet::new();
     for inner in element_inners(xml, tag) {
-        for (_, text) in li_entries(inner) {
+        let Some(inner) = inner else {
+            return Vec::new();
+        };
+        // Dedupe before the keyword cap: 64 copies of one
+        // keyword crowded a distinct one out. Scan wider
+        // (bounded) and cap unique results.
+        for (_, text) in li_entries_limited(inner, 4096) {
             if out.len() >= MAX_KEYWORDS {
                 return out;
             }
@@ -1265,46 +1407,62 @@ fn attr_values(xml: &str, name: &str) -> Vec<String> {
 /// is text, not an attribute, and must not fabricate a
 /// rating/label/date.
 fn attr_values_in_tag(tag: &str, name: &str) -> Vec<String> {
+    // Single forward scan with incremental quote state:
+    // recomputing quote state over the tag prefix per
+    // occurrence was quadratic on a tag packed with
+    // attribute-name mentions.
     let mut out = Vec::new();
+    let bytes = tag.as_bytes();
+    let mut quote: Option<u8> = None;
     let mut pos = 0usize;
     while pos < tag.len() {
-        let Some(found) = tag[pos..].find(name).map(|i| pos + i) else {
-            break;
-        };
-        let boundary = found > 0
-            && tag[..found]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_whitespace());
-        // Inside a quoted value? Track quote state over
-        // the tag prefix (XML values cannot contain their
-        // own quote unescaped).
-        let mut quote: Option<char> = None;
-        for c in tag[..found].chars() {
-            match quote {
-                Some(q) if c == q => quote = None,
-                Some(_) => {}
-                None if c == '"' || c == '\'' => quote = Some(c),
-                None => {}
+        let b = bytes[pos];
+        match quote {
+            Some(q) if b == q => {
+                quote = None;
+                pos += 1;
+                continue;
             }
+            Some(_) => {
+                pos += 1;
+                continue;
+            }
+            None if b == b'"' || b == b'\'' => {
+                quote = Some(b);
+                pos += 1;
+                continue;
+            }
+            None => {}
         }
-        let after = &tag[found + name.len()..];
-        if boundary && quote.is_none() {
-            if let Some(v) = after.trim_start().strip_prefix('=') {
-                let v = v.trim_start();
-                if let Some(q) = v.chars().next().filter(|c| *c == '"' || *c == '\'') {
-                    let body = &v[q.len_utf8()..];
-                    if let Some(end) = body.find(q) {
-                        if let Some(value) = clean(&body[..end]) {
-                            out.push(value);
+        if tag[pos..].starts_with(name) {
+            let boundary = pos > 0
+                && tag[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_whitespace());
+            let after = &tag[pos + name.len()..];
+            if boundary {
+                if let Some(v) = after.trim_start().strip_prefix('=') {
+                    let v = v.trim_start();
+                    if let Some(q) = v.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                        let body = &v[q.len_utf8()..];
+                        if let Some(end) = body.find(q) {
+                            if let Some(value) = clean(&body[..end]) {
+                                out.push(value);
+                            }
+                            pos = tag.len() - body.len() + end + q.len_utf8();
+                            continue;
                         }
-                        pos = tag.len() - body.len() + end + q.len_utf8();
-                        continue;
                     }
                 }
             }
+            pos += name.len();
+            continue;
         }
-        pos = found + name.len();
+        // Advance by char: byte-wise stepping landed
+        // inside multibyte characters and panicked on
+        // the next slice.
+        pos += tag[pos..].chars().next().map_or(1, |c| c.len_utf8());
     }
     out
 }
@@ -1458,6 +1616,38 @@ fn photoshop_irb_iptc(data: &[u8]) -> Option<&[u8]> {
     photoshop_irb_resource(data, 0x0404)
 }
 
+/// Every IRB block parses exactly to the end.
+fn photoshop_irb_well_formed(mut data: &[u8]) -> bool {
+    while !data.is_empty() {
+        if data.len() < 7 || &data[0..4] != b"8BIM" {
+            return false;
+        }
+        let name_len = data[6] as usize;
+        let name_field = if name_len == 0 {
+            2
+        } else {
+            (1 + name_len + 1) & !1
+        };
+        let size_at = 6 + name_field;
+        if data.len() < size_at + 4 {
+            return false;
+        }
+        let size = u32::from_be_bytes(data[size_at..size_at + 4].try_into().unwrap()) as usize;
+        let advance = match (size_at + 4)
+            .checked_add(size)
+            .and_then(|v| v.checked_add(size & 1))
+        {
+            Some(v) => v,
+            None => return false,
+        };
+        match data.get(advance..) {
+            Some(rest) => data = rest,
+            None => return false,
+        }
+    }
+    true
+}
+
 /// Presence of one resource id in a Photoshop IRB stream.
 /// `Ambiguous` covers duplicates and any malformed or
 /// truncated block: absence cannot be proven past bytes
@@ -1544,10 +1734,22 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
     let mut seen_singletons = std::collections::HashSet::new();
     let mut ambiguous = std::collections::HashSet::new();
     let mut pos = 0usize;
-    let capped = &data[..data.len().min(MAX_XMP_BYTES)];
+    // A malformed/truncated tail voids the whole stream:
+    // partial fields reported as complete hid whatever
+    // followed the break (a second headline included).
+    if data.len() > MAX_XMP_BYTES {
+        return IptcMetadata::default();
+    }
+    let capped = data;
     while pos + 5 <= capped.len() {
-        if capped[pos] != 0x1C {
+        // TIFF LONG-count / IRB even padding: up to 3
+        // trailing zero bytes are container padding, not
+        // a truncated record.
+        if capped[pos..].iter().all(|&b| b == 0) && capped.len() - pos <= 3 {
             break;
+        }
+        if capped[pos] != 0x1C {
+            return IptcMetadata::default();
         }
         let record = capped[pos + 1];
         let dataset = capped[pos + 2];
@@ -1556,7 +1758,7 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
         let len = if raw_len & 0x8000 != 0 {
             let len_bytes = raw_len & 0x7fff;
             if len_bytes == 0 || len_bytes > 4 || pos + len_bytes > capped.len() {
-                break;
+                return IptcMetadata::default();
             }
             let mut value = 0usize;
             for &b in &capped[pos..pos + len_bytes] {
@@ -1568,7 +1770,7 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
             raw_len
         };
         let Some(value) = capped.get(pos..pos.saturating_add(len)) else {
-            break;
+            return IptcMetadata::default();
         };
         pos += len;
         if record != 2 {
@@ -1607,7 +1809,7 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
             .chars()
             .filter(|c| {
                 !c.is_control()
-                    && !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                    && !matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
             })
             .take(MAX_FIELD_CHARS)
             .collect::<String>();
@@ -1646,6 +1848,10 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
             }
             _ => {}
         }
+    }
+    let tail = &capped[pos..];
+    if !(tail.is_empty() || (tail.len() <= 3 && tail.iter().all(|&b| b == 0))) {
+        return IptcMetadata::default();
     }
     out
 }
@@ -1714,15 +1920,50 @@ fn validate_jpeg_coding_segment(marker: u8, seg: &[u8], what: &str) -> Result<()
     match marker {
         0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
             // SOF: precision, height, width, components, then
-            // 3 bytes per component.
+            // 3 bytes per component. Semantics too: zero
+            // precision/dimensions, duplicate ids, sampling
+            // outside 1..=4 and quant selectors past 3 are
+            // frames no decoder accepts, yet strip/embed
+            // certified them.
             if seg.len() < 6 || seg[5] == 0 || seg.len() != 6 + 3 * seg[5] as usize {
                 return bad("SOF");
+            }
+            let (height, width) = (
+                u16::from_be_bytes([seg[1], seg[2]]),
+                u16::from_be_bytes([seg[3], seg[4]]),
+            );
+            if !matches!(seg[0], 8 | 9 | 12) || height == 0 || width == 0 {
+                return Err(format!("{what}: malformed JPEG SOF geometry/precision"));
+            }
+            let mut ids = std::collections::HashSet::new();
+            for c in 0..seg[5] as usize {
+                let at = 6 + 3 * c;
+                let (hs, vs) = (seg[at + 1] >> 4, seg[at + 1] & 0x0F);
+                if !ids.insert(seg[at])
+                    || !(1..=4).contains(&hs)
+                    || !(1..=4).contains(&vs)
+                    || seg[at + 2] > 3
+                {
+                    return Err(format!("{what}: malformed JPEG SOF component"));
+                }
             }
         }
         0xDA => {
             // SOS: Ns, 2 bytes per component, Ss/Se/AhAl.
             if seg.is_empty() || seg[0] == 0 || seg.len() != 4 + 2 * seg[0] as usize {
                 return bad("SOS");
+            }
+            let mut ids = std::collections::HashSet::new();
+            for c in 0..seg[0] as usize {
+                let (id, selectors) = (seg[1 + 2 * c], seg[2 + 2 * c]);
+                if !ids.insert(id) || selectors >> 4 > 3 || selectors & 0x0F > 3 {
+                    return Err(format!("{what}: malformed JPEG SOS component"));
+                }
+            }
+            let n = seg[0] as usize;
+            let (ss, se, ah_al) = (seg[1 + 2 * n], seg[2 + 2 * n], seg[3 + 2 * n]);
+            if ss > se || se > 63 || ah_al >> 4 > 13 || ah_al & 0x0F > 13 {
+                return Err(format!("{what}: malformed JPEG SOS spectral selection"));
             }
         }
         0xDB => {
@@ -1736,10 +1977,20 @@ fn validate_jpeg_coding_segment(marker: u8, seg: &[u8], what: &str) -> Result<()
                 if precision > 1 || seg[at] & 0x0F > 3 {
                     return bad("DQT");
                 }
-                at += 1 + if precision == 0 { 64 } else { 128 };
-                if at > seg.len() {
+                let table = if precision == 0 { 64 } else { 128 };
+                if at + 1 + table > seg.len() {
                     return bad("DQT");
                 }
+                let values = &seg[at + 1..at + 1 + table];
+                let zero = if precision == 0 {
+                    values.iter().any(|&v| v == 0)
+                } else {
+                    values.chunks_exact(2).any(|pair| pair == [0, 0])
+                };
+                if zero {
+                    return Err(format!("{what}: JPEG DQT contains a zero quantizer"));
+                }
+                at += 1 + table;
             }
         }
         0xC4 => {
@@ -1754,6 +2005,17 @@ fn validate_jpeg_coding_segment(marker: u8, seg: &[u8], what: &str) -> Result<()
                     return bad("DHT");
                 }
                 let symbols: usize = seg[at + 1..at + 17].iter().map(|&c| c as usize).sum();
+                if symbols == 0 || symbols > 256 {
+                    return bad("DHT");
+                }
+                let kraft: f64 = seg[at + 1..at + 17]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &n)| n as f64 / (1u64 << (i + 1)) as f64)
+                    .sum();
+                if kraft > 1.0 {
+                    return Err(format!("{what}: JPEG DHT counts violate Kraft"));
+                }
                 at += 17 + symbols;
                 if at > seg.len() {
                     return bad("DHT");
@@ -1780,6 +2042,37 @@ fn validate_jpeg_coding_segment(marker: u8, seg: &[u8], what: &str) -> Result<()
     Ok(())
 }
 
+/// Cross-segment JPEG coding state for strip/embed: SOS
+/// components must be SOF components. (Table-definedness
+/// is audit's stricter check; strip/embed certify the
+/// frame/scan agreement decoders require.)
+#[derive(Default)]
+struct JpegCodingState {
+    sof_ids: Vec<u8>,
+}
+
+impl JpegCodingState {
+    fn observe(&mut self, marker: u8, seg: &[u8], what: &str) -> Result<(), String> {
+        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            if seg.len() >= 6 {
+                self.sof_ids = (0..seg[5] as usize)
+                    .filter_map(|c| seg.get(6 + 3 * c).copied())
+                    .collect();
+            }
+        }
+        if marker == 0xDA && !seg.is_empty() {
+            for c in 0..seg[0] as usize {
+                if let Some(id) = seg.get(1 + 2 * c) {
+                    if !self.sof_ids.contains(id) {
+                        return Err(format!("{what}: JPEG SOS component {id} is not in SOF"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Adler-32 for zlib stream accounting.
 fn adler32(data: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
@@ -1798,7 +2091,12 @@ fn adler32(data: &[u8]) -> u32 {
 /// raw scanline size the header declares and end with its
 /// Adler-32: bytes past the stream end are unaccounted
 /// payload the decoder ignores and a strip carried through.
-fn validate_png_zlib(stream: &[u8], expected: usize, what: &str) -> Result<(), String> {
+fn validate_png_zlib(
+    stream: &[u8],
+    expected: usize,
+    row_lens: &[usize],
+    what: &str,
+) -> Result<(), String> {
     if stream.len() < 6
         || stream[0] & 0x0F != 8
         || ((stream[0] as u16) << 8 | stream[1] as u16) % 31 != 0
@@ -1813,6 +2111,21 @@ fn validate_png_zlib(stream: &[u8], expected: usize, what: &str) -> Result<(), S
             "{what}: PNG image data inflates to {} bytes, header declares {expected}",
             out.len()
         ));
+    }
+    // Every row starts with a filter byte 0..=4: exact
+    // length/Adler accounting certified filter 5 rows no
+    // decoder can read.
+    {
+        let mut at = 0usize;
+        for &row_len in row_lens {
+            match out.get(at) {
+                Some(&filter) if filter <= 4 => {}
+                _ => {
+                    return Err(format!("{what}: PNG row filter byte is not 0..=4"));
+                }
+            }
+            at += row_len;
+        }
     }
     if zlib_exact_len(stream) != Some(stream.len()) {
         return Err(format!(
@@ -2023,6 +2336,17 @@ fn png_raw_size(w: u32, h: u32, bit_depth: u8, color_type: u8, interlace: u8) ->
     if w == 0 || h == 0 || !matches!(bit_depth, 1 | 2 | 4 | 8 | 16) {
         return None;
     }
+    // Legal depth/color combinations only: depth 1 RGB
+    // fabricated a row size strip/embed certified.
+    let combo_ok = match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => false,
+    };
+    if !combo_ok {
+        return None;
+    }
     let row = |width: u64| -> u64 { (width * channels * bit_depth as u64).div_ceil(8) + 1 };
     let total: u64 = if interlace == 1 {
         // Adam7 passes: (x0, y0, dx, dy).
@@ -2056,6 +2380,41 @@ fn png_raw_size(w: u32, h: u32, bit_depth: u8, color_type: u8, interlace: u8) ->
     usize::try_from(total).ok()
 }
 
+/// Row lengths (filter byte included) for filter-byte
+/// validation, in stream order including Adam7 passes.
+fn png_row_lens(w: u32, h: u32, bit_depth: u8, color_type: u8, interlace: u8) -> Vec<usize> {
+    let channels: u64 = match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return Vec::new(),
+    };
+    let row =
+        |width: u64| -> usize { ((width * channels * bit_depth as u64).div_ceil(8) + 1) as usize };
+    let mut rows = Vec::new();
+    if interlace == 1 {
+        for (x0, y0, dx, dy) in [
+            (0u64, 0u64, 8u64, 8u64),
+            (4, 0, 8, 8),
+            (0, 4, 4, 8),
+            (2, 0, 4, 4),
+            (0, 2, 2, 4),
+            (1, 0, 2, 2),
+            (0, 1, 1, 2),
+        ] {
+            let pw = (w as u64).saturating_sub(x0).div_ceil(dx);
+            let ph = (h as u64).saturating_sub(y0).div_ceil(dy);
+            if pw > 0 && ph > 0 {
+                rows.extend(std::iter::repeat_n(row(pw), ph as usize));
+            }
+        }
+    } else {
+        rows.extend(std::iter::repeat_n(row(w as u64), h as usize));
+    }
+    rows
+}
+
 /// Tracks PNG IDAT/fdAT zlib streams (ranges into the
 /// source) across chunk walks for strip/embed validation.
 #[derive(Default)]
@@ -2087,7 +2446,12 @@ impl PngStreamCheck {
         }
         self.ranges.clear();
         self.stream_is_fdat = None;
-        validate_png_zlib(&stream, expected, what)
+        validate_png_zlib(
+            &stream,
+            expected,
+            &png_row_lens(w, h, depth, color, interlace),
+            what,
+        )
     }
 }
 
@@ -2128,6 +2492,7 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             }
     };
     let mut out = vec![0xFF, 0xD8];
+    let mut coding = JpegCodingState::default();
     let mut removed = Vec::new();
     let mut pos = 2usize;
     let (mut seen_sof, mut seen_sos, mut seen_eoi) = (false, false, false);
@@ -2162,6 +2527,7 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
                 &data[len_at + 2..len_at + len],
                 "strip metadata",
             )?;
+            coding.observe(marker, &data[len_at + 2..len_at + len], "strip metadata")?;
             let entropy_at = len_at + len;
             out.extend_from_slice(&data[pos..entropy_at]);
             let mut i = entropy_at;
@@ -2232,6 +2598,7 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             seen_sof = true;
         }
         validate_jpeg_coding_segment(marker, seg, "strip metadata")?;
+        coding.observe(marker, seg, "strip metadata")?;
         let label = match marker {
             // JFIF APP0 is kept only without a thumbnail:
             // thumbnail width/height at bytes 12/13, and the
@@ -2948,7 +3315,7 @@ fn bounded_field(value: Option<&str>, name: &str) -> Result<Option<String>, Stri
         return Err(format!("XMP embed: {name} exceeds {MAX_FIELD_CHARS} chars"));
     }
     if v.chars().any(|c| {
-        matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{FFFE}' | '\u{FFFF}')
+        matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{FFFE}' | '\u{FFFF}')
             || (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
     }) {
         return Err(format!(
@@ -3060,17 +3427,19 @@ pub fn embed_xmp(data: &[u8], meta: &XmpMetadata) -> Result<(Vec<u8>, EmbedRepor
 }
 
 /// Photoshop IRB stream with the XMP resource (0x0424)
-/// removed. `None` = no XMP resource / unparseable (caller
-/// keeps the segment); `Some(None)` = nothing remains.
+/// removed. `None` = no XMP resource (caller keeps the
+/// segment); `Some(None)` = nothing remains (including
+/// unparseable IRB, dropped whole).
 fn filter_irb_xmp(mut data: &[u8]) -> Option<Option<Vec<u8>>> {
     let mut kept = Vec::new();
     let mut removed = false;
     while !data.is_empty() {
         if data.len() < 7 || &data[0..4] != b"8BIM" {
-            // Unparseable tail after an XMP resource was
-            // seen: dropping the whole IRB (Some(None))
-            // beats keeping the old packet verbatim.
-            return removed.then_some(None);
+            // Unparseable IRB (junk before the XMP resource
+            // included): dropping the whole segment beats
+            // keeping an old packet verbatim beside the
+            // new one. Strip drops APP13 whole likewise.
+            return Some(None);
         }
         let id = u16::from_be_bytes([data[4], data[5]]);
         let name_len = data[6] as usize;
@@ -3081,7 +3450,7 @@ fn filter_irb_xmp(mut data: &[u8]) -> Option<Option<Vec<u8>>> {
         };
         let size_at = 6 + name_field;
         if data.len() < size_at + 4 {
-            return removed.then_some(None);
+            return Some(None);
         }
         let size = u32::from_be_bytes(data[size_at..size_at + 4].try_into().ok()?) as usize;
         let advance = size_at
@@ -3089,7 +3458,7 @@ fn filter_irb_xmp(mut data: &[u8]) -> Option<Option<Vec<u8>>> {
             .checked_add(size)?
             .checked_add(size & 1)?;
         let Some(block) = data.get(..advance) else {
-            return removed.then_some(None);
+            return Some(None);
         };
         if id == 0x0424 {
             removed = true;
@@ -3123,6 +3492,7 @@ fn embed_jpeg(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
     let mut replaced = false;
     let mut inserted = false;
     let (mut seen_sof, mut seen_sos, mut seen_eoi) = (false, false, false);
+    let mut coding = JpegCodingState::default();
     let mut pos = 2usize;
     let mut first_segment = true;
     loop {
@@ -3211,6 +3581,7 @@ fn embed_jpeg(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
             return Err("embed XMP: JPEG scan before any frame".into());
         }
         validate_jpeg_coding_segment(marker, seg, "embed XMP")?;
+        coding.observe(marker, seg, "embed XMP")?;
         // Namespace-prefix APP1 without the terminating
         // NUL is the same old packet in noncanonical dress
         // (strip already removes it as XMP).
@@ -3332,6 +3703,10 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
     let mut seen_idat = false;
     let mut prev_was_idat = false;
     let mut stream_check = PngStreamCheck::default();
+    // IHDR facts the fixed-size ancillary shapes check
+    // against, mirroring strip_png.
+    let (mut bit_depth, mut color_type) = (8u8, 2u8);
+    let mut palette_entries: Option<usize> = None;
     loop {
         if pos + 8 > data.len() {
             return Err("embed XMP: truncated PNG".into());
@@ -3385,12 +3760,77 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
         if kind == b"IDAT" && len > 0 {
             seen_idat = true;
         }
+        // Kept-chunk shapes strip refuses/drops: embed
+        // certifying them produced output re-strip
+        // rejected (fat IEND/gAMA, iCCP+sRGB).
+        let channels = match color_type {
+            0 => 1,
+            2 => 3,
+            3 => 3,
+            4 => 2,
+            6 => 4,
+            _ => 0,
+        };
+        let malformed_kept = match kind {
+            b"IEND" => len != 0,
+            b"PLTE" => len == 0 || len % 3 != 0 || len > 768,
+            b"gAMA" => len != 4,
+            b"cHRM" => len != 32,
+            b"sRGB" => len != 1 || body[0] > 3,
+            b"pHYs" => len != 9,
+            b"acTL" => len != 8,
+            b"fcTL" => len != 26,
+            b"fdAT" => len < 4,
+            b"sBIT" => {
+                len != channels
+                    || body
+                        .iter()
+                        .any(|&v| v == 0 || v > if color_type == 3 { 8 } else { bit_depth })
+            }
+            b"bKGD" => {
+                len != match color_type {
+                    3 => 1,
+                    0 | 4 => 2,
+                    2 | 6 => 6,
+                    _ => usize::MAX,
+                }
+            }
+            b"tRNS" => match color_type {
+                3 => palette_entries.is_none_or(|n| len > n),
+                0 => len != 2,
+                2 => len != 6,
+                _ => true,
+            },
+            b"hIST" => palette_entries.is_none_or(|n| len != n * 2),
+            _ => false,
+        };
+        if malformed_kept {
+            return Err(format!(
+                "embed XMP: PNG {} chunk is malformed",
+                String::from_utf8_lossy(kind)
+            ));
+        }
+        if (kind == b"iCCP" && seen_singletons.contains(b"sRGB"))
+            || (kind == b"sRGB" && seen_singletons.contains(b"iCCP"))
+        {
+            return Err("embed XMP: PNG colour profile claim is ambiguous".into());
+        }
+        if kind == b"PLTE" {
+            palette_entries = Some(len / 3);
+        }
         match kind {
             b"IHDR" => {
                 if seen_ihdr || len != 13 {
                     return Err("embed XMP: PNG has duplicate/malformed IHDR".into());
                 }
+                if body[10] != 0 || body[11] != 0 || body[12] > 1 {
+                    return Err(
+                        "embed XMP: PNG IHDR compression/filter/interlace method is invalid".into(),
+                    );
+                }
                 seen_ihdr = true;
+                bit_depth = body[8];
+                color_type = body[9];
                 stream_check.ihdr = Some((
                     u32::from_be_bytes(body[0..4].try_into().unwrap()),
                     u32::from_be_bytes(body[4..8].try_into().unwrap()),
@@ -3432,7 +3872,10 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
         if is_old_xmp {
             replaced = true;
         } else {
-            if kind == b"IDAT" && len > 0 && !inserted {
+            // Before the first IDAT of any length: inserting
+            // before the first non-empty one split the IDAT
+            // run around an empty IDAT.
+            if kind == b"IDAT" && !inserted {
                 out.extend_from_slice(&itxt);
                 inserted = true;
             }
@@ -3447,7 +3890,7 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
             break;
         }
     }
-    if !inserted {
+    if !inserted || !seen_idat {
         return Err("embed XMP: PNG has no IDAT (not an image)".into());
     }
     let bytes_after = out.len();
@@ -3508,6 +3951,10 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
         if matches!(kind, b"VP8 " | b"VP8L") && len > 0 {
             seen_image = true;
         }
+        if kind == b"ANIM" && len != 6 {
+            // Strip refuses this; embed kept it verbatim.
+            return Err("embed XMP: WebP ANIM chunk is not 6 bytes".into());
+        }
         if kind == b"XMP " {
             replaced = true;
         } else if kind == b"VP8X" {
@@ -3529,6 +3976,7 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
             }
             let mut frame = data[pos + 8..pos + 8 + 16].to_vec();
             let mut frame_has_image = false;
+            let mut frame_alphs = 0usize;
             let mut sub = pos + 8 + 16;
             let stop = pos + 8 + len;
             while sub < stop {
@@ -3545,12 +3993,29 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
                     .ok_or("embed XMP: WebP ANMF subchunk is truncated")?;
                 if sub_kind == b"XMP " {
                     replaced = true;
-                } else {
-                    if matches!(sub_kind, b"VP8 " | b"VP8L") && sub_len > 0 {
-                        frame_has_image = true;
+                } else if matches!(sub_kind, b"VP8 " | b"VP8L" | b"ALPH") {
+                    if matches!(sub_kind, b"VP8 " | b"VP8L") {
+                        if frame_has_image {
+                            return Err(
+                                "embed XMP: WebP ANMF frame has duplicate image subchunks".into()
+                            );
+                        }
+                        if sub_len > 0 {
+                            frame_has_image = true;
+                        }
+                    } else {
+                        frame_alphs += 1;
+                        if frame_alphs > 1 || frame_has_image {
+                            return Err(
+                                "embed XMP: WebP ANMF frame alpha subchunk is misplaced".into()
+                            );
+                        }
                     }
                     frame.extend_from_slice(&data[sub..sub_end]);
                 }
+                // EXIF/unknown ANMF subchunks are dropped,
+                // as strip drops them: keeping nested EXIF
+                // leaked GPS through a tagged copy.
                 sub = sub_end;
             }
             if !frame_has_image {

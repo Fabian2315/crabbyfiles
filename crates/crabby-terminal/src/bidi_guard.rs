@@ -551,6 +551,15 @@ pub fn skeleton(text: &str) -> String {
 /// not byte-identical — the impersonation shape. Identical
 /// strings are trivially equal and not a finding.
 pub fn looks_like(a: &str, b: &str) -> bool {
+    // Skeletons are computed over a capped prefix: two
+    // strings past the cap whose tails differ completely
+    // must not compare alike on the shared prefix (proof
+    // 14). Fail closed: unjudged is not alike.
+    if a.chars().take(MAX_ANALYZE_CHARS + 1).count() > MAX_ANALYZE_CHARS
+        || b.chars().take(MAX_ANALYZE_CHARS + 1).count() > MAX_ANALYZE_CHARS
+    {
+        return false;
+    }
     a != b && skeleton(a) == skeleton(b)
 }
 

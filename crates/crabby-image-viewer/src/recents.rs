@@ -49,7 +49,7 @@ impl Recents {
 
     pub fn to_text(&self) -> String {
         let mut out = String::from("# Crabby Image Viewer recent photos\n");
-        let mut written: Vec<&PathBuf> = Vec::new();
+        let mut written: Vec<PathBuf> = Vec::new();
         for p in self.paths.iter() {
             if written.len() >= MAX_RECENTS {
                 break;
@@ -59,7 +59,10 @@ impl Recents {
             // matches the in-memory one, and stay inside the
             // bounded-load cap: one forged huge path used to
             // make the whole file unloadable.
-            if p.as_os_str().is_empty() || written.contains(&p) {
+            // Alias identity, like record/loader: exact
+            // dedupe let twelve spellings of one file crowd
+            // a unique recent out at the cap.
+            if p.as_os_str().is_empty() || written.contains(&crate::library::normalized_path(p)) {
                 continue;
             }
             let mark = out.len();
@@ -118,7 +121,7 @@ impl Recents {
                         // the exact path.
                         c if matches!(
                             c,
-                            '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                            '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
                         ) =>
                         {
                             let mut buf = [0u8; 4];
@@ -138,7 +141,7 @@ impl Recents {
                 out.truncate(mark);
                 continue;
             }
-            written.push(p);
+            written.push(crate::library::normalized_path(p));
         }
         out
     }
@@ -154,6 +157,15 @@ impl Recents {
             // '#' or carry leading/trailing spaces, and the old
             // trim/'#' skip silently dropped such recents.
             if line.is_empty() || line == "# Crabby Image Viewer recent photos" {
+                continue;
+            }
+            // The writer escapes control/bidi/invisible
+            // characters; a raw one is not a line it
+            // produced (terminal/log injection in the file).
+            if line.chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+            }) {
                 continue;
             }
             // Decode to bytes so \xNN escapes restore
@@ -173,10 +185,25 @@ impl Recents {
                             // the path instead of keeping it
                             // literal.
                             let mut probe = chars.clone();
-                            let hi = probe.next().and_then(|c| c.to_digit(16));
-                            let lo = probe.next().and_then(|c| c.to_digit(16));
+                            // Canonical escapes only, as the
+                            // writer emits: lowercase hex for
+                            // a byte outside printable ASCII
+                            // (control/bidi/non-UTF8). `\x61`
+                            // aliasing `a.jpg` and uppercase
+                            // `\x2F` stay literal.
+                            let digit = |c: Option<char>| {
+                                c.filter(|c| c.is_ascii_digit() || ('a'..='f').contains(c))
+                                    .and_then(|c| c.to_digit(16))
+                            };
+                            let hi = digit(probe.next());
+                            let lo = digit(probe.next());
                             match (hi, lo) {
-                                (Some(hi), Some(lo)) => {
+                                (Some(hi), Some(lo))
+                                    if !matches!(
+                                        (hi * 16 + lo) as u8,
+                                        0x20..=0x7e | b'\n' | b'\r'
+                                    ) =>
+                                {
                                     chars = probe;
                                     bytes.push((hi * 16 + lo) as u8);
                                 }
@@ -250,7 +277,10 @@ impl Recents {
 /// `$CRABBY_IMAGE_RECENTS` override (tests/QA), else
 /// `~/.config/crabby/image-viewer-recents.txt`.
 pub fn default_recents_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("CRABBY_IMAGE_RECENTS") {
+    // var_os: a non-UTF8 override is a valid Unix path,
+    // not "unset" (env::var fell through to the default
+    // file and loaded/saved the wrong one).
+    if let Some(p) = std::env::var_os("CRABBY_IMAGE_RECENTS") {
         if !p.is_empty() {
             return Some(PathBuf::from(p));
         }

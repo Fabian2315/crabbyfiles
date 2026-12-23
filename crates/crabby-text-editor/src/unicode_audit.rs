@@ -116,7 +116,9 @@ pub struct UnicodeAudit {
 
 impl UnicodeAudit {
     pub fn is_clean(&self) -> bool {
-        self.total_findings == 0
+        // A truncated audit never examined the tail, so it
+        // cannot claim the text is clean (proof14).
+        !self.truncated && self.total_findings == 0
     }
     /// Highest severity present, if any.
     pub fn worst(&self) -> Option<Severity> {
@@ -806,5 +808,18 @@ mod tests {
         assert_eq!(stripped, "xy");
         assert!(audit_unicode(&stripped).is_clean());
         assert!(are_confusable("admin", "admin\u{e0041}"));
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_unicode_is_clean_respects_truncation() {
+        let audit = UnicodeAudit {
+            truncated: true,
+            ..Default::default()
+        };
+        assert!(!audit.is_clean());
     }
 }

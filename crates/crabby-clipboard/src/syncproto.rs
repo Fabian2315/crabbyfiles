@@ -350,6 +350,16 @@ pub fn manifest_from_history(
     now_unix: i64,
 ) -> Result<Manifest, String> {
     validate_device_id(device)?;
+    // A history far past any legitimate size (count cap
+    // plus pins) is refused from its length alone rather
+    // than sensitivity-scanned whole.
+    const MAX_MANIFEST_EXAMINED: usize = 20_000;
+    if history.entries.len() > MAX_MANIFEST_EXAMINED {
+        return Err(format!(
+            "history holds {} entries, over the {MAX_MANIFEST_EXAMINED}-entry examination cap; refusing the manifest whole",
+            history.entries.len()
+        ));
+    }
     // Forged-history invariants first, from lengths and
     // ids alone: an entry past the model cap must be
     // refused whole rather than sensitivity-scanned and
@@ -375,15 +385,15 @@ pub fn manifest_from_history(
     // Refuse rather than truncate: a truncated manifest
     // makes the missing tail look deleted remotely, so
     // the delta planner would plan pull-deletes for
-    // entries that still exist.
-    let visible = history.entries.iter().filter(|e| !e.is_sensitive()).count();
-    if visible > MAX_MANIFEST_ENTRIES {
-        return Err(format!(
-            "history has {visible} syncable entries, manifest cap is {MAX_MANIFEST_ENTRIES}; refusing a truncated manifest"
-        ));
-    }
+    // entries that still exist. One pass: counting first
+    // sensitivity-scanned the whole history twice.
     let mut entries = Vec::new();
     for entry in history.entries.iter().filter(|e| !e.is_sensitive()) {
+        if entries.len() >= MAX_MANIFEST_ENTRIES {
+            return Err(format!(
+                "history has more than {MAX_MANIFEST_ENTRIES} syncable entries, manifest cap is {MAX_MANIFEST_ENTRIES}; refusing a truncated manifest"
+            ));
+        }
         let mut version = VectorClock::new();
         // tick in bulk: set the counter directly.
         version

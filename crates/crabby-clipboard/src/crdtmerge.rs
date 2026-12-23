@@ -103,32 +103,51 @@ impl ReplicaState {
         clock: VectorClock,
         tombstones: Vec<Tombstone>,
     ) -> ReplicaState {
+        // One bounded pass collects both the syncable
+        // entries and the sensitive keys. Filtering after
+        // `take(MAX_MERGE_ENTRIES)` let a sensitive prefix
+        // starve every syncable entry behind it, while the
+        // sensitive-key scan walked the whole forged
+        // history unbounded. Examination stops at twice
+        // the merge cap or a 16 MiB sensitivity-scan
+        // budget (flag-set entries are O(1) and uncharged);
+        // entries past that are simply not snapshotted.
+        const MAX_EXAMINED: usize = MAX_MERGE_ENTRIES * 2;
+        const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut sensitive_keys: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut charged = 0usize;
+        for entry in history.entries.iter().take(MAX_EXAMINED) {
+            if entry.text.len() > MAX_ENTRY_BYTES {
+                // Over the model cap: never scanned, hashed
+                // or snapshotted.
+                continue;
+            }
+            if !entry.sensitive {
+                if charged.saturating_add(entry.text.len()) > MAX_SCAN_BYTES {
+                    break;
+                }
+                charged = charged.saturating_add(entry.text.len());
+            }
+            if entry.is_sensitive() {
+                sensitive_keys.insert(content_key(&entry.text));
+            } else if entries.len() < MAX_MERGE_ENTRIES {
+                entries.push(entry.clone());
+            }
+        }
         ReplicaState {
             device: device.to_string(),
             clock,
-            entries: history
-                .entries
-                .iter()
-                .take(MAX_MERGE_ENTRIES)
-                .filter(|e| !e.is_sensitive())
-                .cloned()
-                .collect(),
+            entries,
             // A tombstone for a sensitive entry exports its
             // exact length plus an unsalted hash — a
             // guessing oracle for the deleted secret.
-            tombstones: {
-                let sensitive_keys: std::collections::HashSet<String> = history
-                    .entries
-                    .iter()
-                    .filter(|e| e.is_sensitive())
-                    .map(|e| content_key(&e.text))
-                    .collect();
-                tombstones
-                    .into_iter()
-                    .filter(|t| !t.is_inert() && !sensitive_keys.contains(&t.key))
-                    .take(MAX_TOMBSTONES)
-                    .collect()
-            },
+            tombstones: tombstones
+                .into_iter()
+                .filter(|t| !t.is_inert() && !sensitive_keys.contains(&t.key))
+                .take(MAX_TOMBSTONES)
+                .collect(),
         }
     }
 }
@@ -247,8 +266,20 @@ pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> Result<Merge
     // being sensitivity-scanned, hashed and cloned
     // unbounded. Only the entries the merge would
     // consider (per-side cap) are checked.
+    // A side past the entry/tombstone caps refuses whole:
+    // silently ignoring the tail made those entries look
+    // deleted (and their tombstones were still consulted
+    // by the sensitive-key scan below, which walked every
+    // entry however far past the cap).
     for state in [left, right] {
-        for entry in state.entries.iter().take(MAX_MERGE_ENTRIES) {
+        if state.entries.len() > MAX_MERGE_ENTRIES || state.tombstones.len() > MAX_TOMBSTONES {
+            return Err(format!(
+                "replica holds {} entries and {} tombstones, over the {MAX_MERGE_ENTRIES}/{MAX_TOMBSTONES} merge caps; refusing the merge whole",
+                state.entries.len(),
+                state.tombstones.len()
+            ));
+        }
+        for entry in state.entries.iter() {
             if entry.text.len() > MAX_ENTRY_BYTES {
                 return Err(format!(
                     "replica entry {} is {} bytes, over the {MAX_ENTRY_BYTES}-byte model cap; refusing the merge whole",
@@ -271,7 +302,7 @@ pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> Result<Merge
         .map(|e| content_key(&e.text))
         .collect();
     for (state, is_left) in [(left, true), (right, false)] {
-        for entry in state.entries.iter().take(MAX_MERGE_ENTRIES) {
+        for entry in state.entries.iter() {
             if entry.is_sensitive() {
                 continue;
             }
@@ -309,8 +340,7 @@ pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> Result<Merge
     for tomb in left
         .tombstones
         .iter()
-        .take(MAX_TOMBSTONES)
-        .chain(right.tombstones.iter().take(MAX_TOMBSTONES))
+        .chain(right.tombstones.iter())
         .filter(|t| !t.is_inert() && !sensitive_keys.contains(&t.key))
     {
         match tombs.get_mut(&tomb.key) {
@@ -416,51 +446,115 @@ pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> Result<Merge
 /// newest-first to avoid cross-device collisions.
 pub fn apply_merge(history: &mut History, outcome: MergeOutcome) -> MergeReport {
     let cap = history.cap.max(1);
+    let budget = history.byte_budget.max(MAX_ENTRY_BYTES);
+    let mut truncated_extra = 0usize;
     // Local sensitive entries never synced, so a merge
-    // must not delete them — they get first claim on the
-    // cap (newest first if they alone exceed it), and
-    // outcome entries fill only the remaining slots.
-    let mut sensitive: Vec<Entry> = history
-        .entries
-        .iter()
-        .filter(|e| e.is_sensitive())
-        .cloned()
-        .collect();
+    // must not delete them. They get first claim on the
+    // unpinned cap and byte budget (newest first); pinned
+    // entries are exempt from both, exactly as in the
+    // model, so pinned secrets no longer starve the
+    // unpinned slots. Examination of a forged history is
+    // bounded like from_history's.
+    const MAX_EXAMINED: usize = MAX_MERGE_ENTRIES * 2;
+    const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
+    let mut sensitive: Vec<Entry> = Vec::new();
+    let mut charged = 0usize;
+    for (index, entry) in history.entries.iter().enumerate() {
+        if index >= MAX_EXAMINED {
+            truncated_extra += history.entries.len() - index;
+            break;
+        }
+        if entry.text.len() > MAX_ENTRY_BYTES {
+            continue;
+        }
+        if !entry.sensitive {
+            if charged.saturating_add(entry.text.len()) > MAX_SCAN_BYTES {
+                truncated_extra += history.entries.len() - index;
+                break;
+            }
+            charged = charged.saturating_add(entry.text.len());
+        }
+        if entry.is_sensitive() {
+            sensitive.push(entry.clone());
+        }
+    }
     sensitive.sort_by_cached_key(|e| (std::cmp::Reverse(e.created_unix), content_key(&e.text)));
-    sensitive.truncate(cap);
-    let slots = cap - sensitive.len();
+    let mut kept_sensitive: Vec<Entry> = Vec::new();
+    let mut unpinned_count = 0usize;
+    let mut unpinned_bytes = 0usize;
+    for entry in sensitive {
+        if entry.pinned {
+            kept_sensitive.push(entry);
+        } else if unpinned_count < cap && unpinned_bytes.saturating_add(entry.text.len()) <= budget
+        {
+            unpinned_count += 1;
+            unpinned_bytes = unpinned_bytes.saturating_add(entry.text.len());
+            kept_sensitive.push(entry);
+        } else {
+            truncated_extra += 1;
+        }
+    }
     // Re-filter the outcome: `MergeOutcome` fields are
     // pub, so a hand-built outcome can carry sensitive
     // entries merge_replicas would never emit. They are
     // dropped and uncounted, like everywhere else.
+    // Over-cap entries are dropped from length alone,
+    // before any sensitivity scan or hashing, and counted.
     // Duplicates by content key keep the newest copy.
     // Bound a forged outcome before sorting/hashing:
     // merge_replicas never emits more than
     // MAX_MERGE_ENTRIES, so anything past that is
     // dropped and counted, not processed.
     let outcome_entries = outcome.entries.len();
-    let mut incoming: Vec<Entry> = outcome
-        .entries
-        .into_iter()
-        .take(MAX_MERGE_ENTRIES)
-        .filter(|e| !e.is_sensitive())
-        .collect();
+    let mut incoming: Vec<Entry> = Vec::new();
+    for entry in outcome.entries.into_iter().take(MAX_MERGE_ENTRIES) {
+        if entry.text.len() > MAX_ENTRY_BYTES {
+            truncated_extra += 1;
+            continue;
+        }
+        if !entry.is_sensitive() {
+            incoming.push(entry);
+        }
+    }
     let over_cap = outcome_entries.saturating_sub(MAX_MERGE_ENTRIES);
     incoming.sort_by_cached_key(|e| (std::cmp::Reverse(e.created_unix), content_key(&e.text)));
-    let mut seen = std::collections::HashSet::new();
+    // Seed the duplicate set with the preserved local
+    // secrets: a flag-set secret with innocuous text must
+    // not end up duplicated by an incoming copy.
+    let mut seen: std::collections::HashSet<String> = kept_sensitive
+        .iter()
+        .map(|e| content_key(&e.text))
+        .collect();
+    let before_dedupe = incoming.len();
     incoming.retain(|e| seen.insert(content_key(&e.text)));
-    let before_slots = incoming.len();
-    incoming.truncate(slots);
+    truncated_extra += before_dedupe - incoming.len();
+    // Select newest-first within the model's invariants:
+    // pinned incoming entries are exempt from the count
+    // cap and byte budget; unpinned ones fill what the
+    // preserved secrets left. Applying past the byte
+    // budget left a history the next save refused whole.
+    let mut kept_incoming: Vec<Entry> = Vec::new();
+    for entry in incoming {
+        if entry.pinned {
+            kept_incoming.push(entry);
+        } else if unpinned_count < cap && unpinned_bytes.saturating_add(entry.text.len()) <= budget
+        {
+            unpinned_count += 1;
+            unpinned_bytes = unpinned_bytes.saturating_add(entry.text.len());
+            kept_incoming.push(entry);
+        } else {
+            truncated_extra += 1;
+        }
+    }
     let mut report = outcome.report;
-    // Apply-time drops (over-cap outcome, local cap
-    // slots) are truncation too: never silent.
+    // Apply-time drops are truncation too: never silent.
     report.entries_truncated = report
         .entries_truncated
         .saturating_add(over_cap)
-        .saturating_add(before_slots - incoming.len());
-    report.entries_out = incoming.len();
-    let mut merged = incoming;
-    merged.extend(sensitive);
+        .saturating_add(truncated_extra);
+    report.entries_out = kept_incoming.len();
+    let mut merged = kept_incoming;
+    merged.extend(kept_sensitive);
     merged.sort_by_cached_key(|e| (std::cmp::Reverse(e.created_unix), content_key(&e.text)));
     for (i, entry) in merged.iter_mut().enumerate() {
         entry.id = (i + 1) as u64;

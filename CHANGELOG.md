@@ -97,6 +97,108 @@ version (currently 0.2.0, pre-release; packaging prep on
   crate owns it (count/bundle/backend census test-pinned);
   stored/sibling/locked pages are labelled as such, never
   upgraded.
+### Files: checksum create excludes sibling manifests (2026-12-22)
+- **Creating a checksum manifest no longer hashes sibling
+  manifests** (AI-assisted, Roshan-directed; chief lane 1):
+  root-level conventional whole-folder manifests of other
+  algorithms (and alternate spellings of the one being
+  created -- `SHA512SUMS`, `md5sums.txt`, `B2SUMS.txt`,
+  `checksums.sfv`, `sha256sums.txt`, ...) are left out and
+  named in the create report, instead of making the pair
+  circular (regenerating either manifest invalidated the
+  other's entry for it). Nested folders' manifests, per-file
+  sidecars (`release.iso.sha256`), bare `*.sfv` files, and
+  lookalikes (`SHA256SUMS.bak`) are still hashed as content.
+  Explorer counts them in the existing skipped status; agent
+  `files.checksum_create` reports them under
+  `skipped_by_tag` as `checksum-manifest`. VM tests only.
+### Browser: extension cookies backing model (2026-12-22)
+- **`chrome.cookies` now dispatches into a real backing
+  model** (AI-assisted, Roshan-directed; chief lane 2),
+  closing the documented "namespaces without a backing
+  model (cookies, ...)" gap for cookies in
+  `crates/crabby-browser` (`src/extension_cookies.rs` over
+  the real `netstate::CookieJar`, dispatch in
+  `src/extension_api.rs`). Normal + incognito stores the
+  shell adopts, host-access gating per granted match
+  pattern (a cookie is visible only when a grant covers its
+  own domain/path; unfiltered `getAll` scopes to granted
+  domains), `get` longest-path/earliest-created, `getAll`
+  url/name/domain/path/secure/session/store filters, CHIPS
+  `partitionKey` (`{}` = unpartitioned only), `sameSite`
+  unspecified/no_restriction/lax/strict, host-only vs
+  leading-dot domain cookies, session/expiration shaping,
+  `onChanged` change planning with explicit/overwrite/
+  expired_overwrite/expired/evicted causes gated per
+  listener extension, a tab-to-store registry behind
+  `getAllCookieStores`, and bounded persistence re-validated
+  on load with incognito and session cookies never written.
+  Honest limits: decision/model layer -- the API host owns
+  the store and exposes its jars for the shell to adopt;
+  live fetch/`document.cookie` sync, web `Set-Cookie`
+  onChanged firing, executing extension code, and
+  real-Windows Browser/TLS proof remain owed and are not
+  claimed.
+### Mail: Sieve extensions family (2026-12-22)
+- **Sieve `index`/relational/variables/subaddress/duplicate/
+  editheader/ihave/mailbox/special-use/mime/foreverypart/
+  spamtest/virustest/include implemented**
+  (AI-assisted, Roshan-directed; chief lane 3), closing the
+  documented "recognised but not implemented" gap: new
+  `crates/crabby-mail/src/sieve_ext.rs` pure semantics wired
+  into the Sieve parser/validator/local preview evaluator.
+  Relational `:count`/`:value` incl. `i;ascii-numeric`, index
+  selection, subaddress parts, variables with modifiers and
+  match captures, duplicate ledger, editheader planning
+  (protected headers/CRLF injection refused), ihave,
+  mailboxexists/special-use/fileinto-`:create` planning,
+  spam/virus percent scores, mime/foreverypart walking with
+  break, include cycle/depth refusal. Bounded hostile-input
+  handling throughout; server-only facts caller-supplied,
+  never guessed. Honest limits: local preview only, no real
+  ManageSieve server proof, server storage/execution and GUI
+  surface unchanged.
+### Backup: partial-snapshot + catalog-consistency surfaces (2026-12-22)
+- **Interrupted backups are now visible and discardable from
+  real surfaces** (AI-assisted, Roshan-directed; chief lane
+  4), closing the Leap-48 wiring gap: CLI `--partials
+  <job-dir>` (checkpoint/resumable state named),
+  `--catalog-check <job-dir>` (chain issues/warnings,
+  partials, unparseable dirs, non-directory entries all
+  named), and `--discard-partials <job-dir> [--min-age-secs
+  <n>]` (lock-held, symlinks/malformed names refuse by name,
+  chunks stay in the store), plus agent facade
+  `partial_snapshots` / `catalog_check` reads and
+  prune-gated `discard_partials`. Job directories are
+  validated (real dir, real `snapshots/`, plain id) before
+  anything is read or removed; report rows are bounded and
+  sanitized with exact totals; exit codes name partials /
+  unsound catalog / refused discards. Honest limits: GUI
+  dialog and bus registration still owed; no real
+  Windows/macOS proof.
+### Task Manager: Windows registry Run/RunOnce + StartupApproved (2026-12-22)
+- **The Startup tab now reads the Windows registry Run and
+  RunOnce keys** (AI-assisted, Roshan-directed; chief lane 5),
+  closing the documented gap where Run-key apps were invisible
+  and an app Windows suppressed could show enabled: HKCU, HKLM
+  and the 32-bit HKLM WOW6432Node view, merged with the Startup
+  folders in one deterministic list, with the `StartupApproved`
+  state Task Manager writes (`Run`/`Run32`/`StartupFolder`)
+  applied to registry and folder entries alike (disable date
+  shown when the value carries one; an unrecognised marker is
+  labelled unknown, never upgraded). Pure bounded decoding
+  (`REG_SZ`/`REG_EXPAND_SZ` UTF-16LE; other types counted and
+  skipped, never guessed) over raw values from a capped
+  `advapi32` FFI reader (RAII key close, missing key = empty,
+  errors in the scan note). Only HKCU Run toggles, by writing
+  `StartupApproved\\Run` exactly as Task Manager does with the
+  Run value untouched; HKLM and RunOnce entries are read-only
+  with the reason on the row. Agent `list_startup_apps` rows
+  carry the new "Windows registry Run" kind. Honest limits:
+  never run on real Windows — compile-checked for
+  `x86_64-pc-windows-gnu` with pure-model tests on Linux;
+  legacy `RunServices` keys and macOS Login Items still not
+  shown.
 
 ### Files: per-volume routing for app delete paths (2026-12-22)
 - **Deletes now land in the file's own volume trash**
@@ -531,6 +633,29 @@ version (currently 0.2.0, pre-release; packaging prep on
 ### Files: German translation review
 - Improve German wording, grammar, and terminology across the file manager
   and its dialogs (#856).
+### Files: PDF Album/Track/Composer via XMP Dynamic Media (2026-12-22)
+- **PDF Properties now reads/edits/strips Album, Track, and
+  Composer** (AI-assisted, Roshan-directed; chief lane 1),
+  closing the last refused Details fields for PDF: the trio has
+  no info-dictionary equivalent, so it lives in the XMP packet
+  as `xmpDM:album` / `xmpDM:trackNumber` / `xmpDM:composer`
+  (element and attribute forms, prefix-to-URI checked, composer
+  Bag/Seq joined, track number normalized and hostile shapes
+  read as absent), with `xmpDM:artist` / `xmpDM:genre` /
+  `xmpDM:releaseDate` as read fallbacks behind the info
+  dictionary and `dc:`/`pdf:`/`xmp:` (info wins where both
+  exist) and kept in sync on edit so no stale copy resurrects.
+  Edits create the packet when absent, preserve unknown RDF
+  (including unknown `xmpDM:` properties), honor removals, and
+  refuse on an unreadable metadata stream or a Track total
+  (`xmpDM:trackNumber` is a single integer); all-tags/EXIF
+  strip names the Dynamic Media fields it drops, comments-only
+  strip leaves them. Properties dialog and agent
+  `files.properties` gain it through the existing dispatch, no
+  catalog change. Honest limits: VM fixture tests only;
+  encrypted/signed PDFs still refused; earlier revisions
+  retain stripped values.
+
 ### Files: PDF XMP metadata sync (2026-12-22)
 - **PDF Properties now reads and syncs the XMP packet**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

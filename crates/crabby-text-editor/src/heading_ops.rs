@@ -231,6 +231,15 @@ pub fn slugify(title: &str) -> String {
 /// Parse an ATX heading line: up to 3 leading spaces, 1-6
 /// `#`, then space/end, title, optional closing hashes.
 fn parse_atx(line: &str) -> Option<(usize, String)> {
+    let (level, title) = parse_atx_full(line)?;
+    Some((level, title.chars().take(MAX_TITLE_CHARS).collect()))
+}
+
+/// ATX parse without the stored-title cap. Rewrite operations
+/// must rebuild lines from the full title: rebuilding from
+/// the capped `Heading::title` silently dropped characters
+/// past 512 (proof14).
+fn parse_atx_full(line: &str) -> Option<(usize, String)> {
     let bytes = line.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() && bytes[i] == b' ' && i < 4 {
@@ -258,7 +267,19 @@ fn parse_atx(line: &str) -> Option<(usize, String)> {
             title = trimmed.trim_end().to_string();
         }
     }
-    Some((level, title.chars().take(MAX_TITLE_CHARS).collect()))
+    Some((level, title))
+}
+
+/// Full (uncapped) title of heading `h` from its source line.
+fn full_title(lines: &[String], h: &Heading) -> String {
+    let Some(line) = lines.get(h.line) else {
+        return h.title.clone();
+    };
+    if h.setext {
+        line.trim().to_string()
+    } else {
+        parse_atx_full(line).map_or_else(|| h.title.clone(), |(_, t)| t)
+    }
 }
 
 /// Fence marker at line start: returns (fence char, run len).
@@ -729,10 +750,11 @@ pub fn shift_section_level(
     for h in in_section.iter().rev() {
         let new_level = (h.level as isize + delta) as usize;
         let hashes = "#".repeat(new_level);
-        if h.title.is_empty() {
+        let title = full_title(&lines, h);
+        if title.is_empty() {
             lines[h.line] = hashes;
         } else {
-            lines[h.line] = format!("{hashes} {}", h.title);
+            lines[h.line] = format!("{hashes} {title}");
         }
         if h.setext && h.line + 1 < lines.len() {
             lines.remove(h.line + 1);
@@ -823,7 +845,8 @@ pub fn renumber_headings(text: &str, max_level: usize) -> String {
             .map(|n| n.to_string())
             .collect::<Vec<_>>()
             .join(".");
-        let bare = strip_numbering(&h.title);
+        let title = full_title(&lines, h);
+        let bare = strip_numbering(&title);
         let hashes = "#".repeat(h.level);
         // Top level gets a trailing dot (`1. Title`), deeper
         // levels are already dotted (`1.1 Alpha`); both forms
@@ -854,8 +877,9 @@ pub fn strip_heading_numbering(text: &str) -> String {
     let headings = parse_headings(text);
     let (mut lines, trailing) = split_lines(text);
     for h in headings.iter().rev() {
-        let bare = strip_numbering(&h.title);
-        if bare == h.title.trim() {
+        let title = full_title(&lines, h);
+        let bare = strip_numbering(&title);
+        if bare == title.trim() {
             continue;
         }
         let hashes = "#".repeat(h.level);
@@ -1234,5 +1258,20 @@ mod tests {
                 .count(),
             2
         );
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_rewrites_keep_titles_over_cap() {
+        let title = "a".repeat(600);
+        let text = format!("# {title}\n");
+        assert!(renumber_headings(&text, 6).contains(&title));
+        let (shifted, _) = shift_section_level(&text, 0, 1).unwrap();
+        assert!(shifted.contains(&title), "shifted title truncated");
+        let numbered = format!("# 1. {title}\n");
+        assert!(strip_heading_numbering(&numbered).contains(&title));
     }
 }

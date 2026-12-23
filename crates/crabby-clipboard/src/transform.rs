@@ -287,6 +287,15 @@ fn is_decoder(transform: Transform) -> bool {
 /// Apply to an entry, refusing sensitive entries (see module
 /// docs). Errors name the problem; nothing is mutated.
 pub fn apply(entry: &Entry, transform: Transform) -> Result<String, String> {
+    // Length first: an over-cap forged entry is refused
+    // from its size alone, never sensitivity-scanned
+    // (the error must not be a sensitivity oracle).
+    if entry.text.len() > MAX_TRANSFORM_INPUT_BYTES {
+        return Err(format!(
+            "input exceeds {} KiB transform cap",
+            MAX_TRANSFORM_INPUT_BYTES / 1024
+        ));
+    }
     if entry.sensitive || looks_sensitive(&entry.text) {
         return Err("sensitive entries cannot be transformed".into());
     }
@@ -320,16 +329,18 @@ pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
     // Decoders/cleaners check only the output (their
     // carrier may itself look key-shaped), encoders only
     // the input (their output blob merely looks key-shaped).
-    if !is_decoder(transform) && looks_sensitive(text) {
-        return Err(format!(
-            "{} refused: sensitive text cannot be transformed",
-            transform.name()
-        ));
-    }
+    // Length first, as in `apply`: no sensitivity scan
+    // (or oracle) for text too large to transform at all.
     if text.len() > MAX_TRANSFORM_INPUT_BYTES {
         return Err(format!(
             "input exceeds {} KiB transform cap",
             MAX_TRANSFORM_INPUT_BYTES / 1024
+        ));
+    }
+    if !is_decoder(transform) && looks_sensitive(text) {
+        return Err(format!(
+            "{} refused: sensitive text cannot be transformed",
+            transform.name()
         ));
     }
     let out = match transform {
@@ -545,7 +556,24 @@ pub fn pipeline_spec(steps: &[Transform]) -> String {
 /// how big its output is, whether it changed anything, and a
 /// bounded one-line preview. Previews are only ever built
 /// from non-sensitive text (see `preview_pipeline`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PipelineStepPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipelineStepPreview")
+            .field("transform", &self.transform)
+            .field("label", &self.label)
+            .field("input_bytes", &self.input_bytes)
+            .field("output_bytes", &self.output_bytes)
+            .field("output_chars", &self.output_chars)
+            .field("output_lines", &self.output_lines)
+            .field("changed", &self.changed)
+            .field("preview_bytes", &self.preview.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PipelineStepPreview {
     pub transform: Transform,
     pub label: &'static str,
@@ -562,7 +590,18 @@ pub struct PipelineStepPreview {
 /// Result of a pipeline dry-run: per-step previews plus the
 /// final text. Nothing is mutated or stored; the caller
 /// decides whether to add `output` as a new entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PipelinePreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipelinePreview")
+            .field("steps", &self.steps)
+            .field("output_bytes", &self.output.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PipelinePreview {
     pub steps: Vec<PipelineStepPreview>,
     pub output: String,
@@ -646,6 +685,12 @@ pub fn preview_pipeline_text(text: &str, steps: &[Transform]) -> Result<Pipeline
     // itself looks key-shaped; its output is checked in
     // run_pipeline, so a decoded secret still refuses at
     // step 1.
+    if text.len() > MAX_TRANSFORM_INPUT_BYTES {
+        return Err(format!(
+            "input exceeds {} KiB transform cap",
+            MAX_TRANSFORM_INPUT_BYTES / 1024
+        ));
+    }
     if !steps.first().is_some_and(|step| is_decoder(*step)) && looks_sensitive(text) {
         return Err("sensitive text cannot be pipelined".into());
     }
@@ -656,6 +701,12 @@ pub fn preview_pipeline_text(text: &str, steps: &[Transform]) -> Result<Pipeline
 /// refused outright, exactly as in `apply` (re-detected from
 /// the text, never trusting the stored flag alone).
 pub fn preview_pipeline(entry: &Entry, steps: &[Transform]) -> Result<PipelinePreview, String> {
+    if entry.text.len() > MAX_TRANSFORM_INPUT_BYTES {
+        return Err(format!(
+            "input exceeds {} KiB transform cap",
+            MAX_TRANSFORM_INPUT_BYTES / 1024
+        ));
+    }
     if entry.sensitive || looks_sensitive(&entry.text) {
         return Err("sensitive entries cannot be transformed".into());
     }

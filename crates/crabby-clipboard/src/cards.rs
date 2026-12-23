@@ -138,7 +138,19 @@ pub fn unfold_lines(text: &str) -> Result<Vec<String>, String> {
 
 /// One parsed property: uppercased name, parameters
 /// (name=value pairs, values unquoted), raw value.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for CardProperty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CardProperty")
+            .field("name_bytes", &self.name.len())
+            .field("params", &self.params.len())
+            .field("value_bytes", &self.value.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct CardProperty {
     pub name: String,
     pub params: Vec<(String, String)>,
@@ -283,7 +295,24 @@ pub fn detect_card(text: &str) -> CardKind {
 }
 
 /// A parsed vCard (typed subset).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for VCard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VCard")
+            .field("version", &self.version)
+            .field("full_name_bytes", &self.full_name.len())
+            .field("emails", &self.emails.len())
+            .field("phones", &self.phones.len())
+            .field("urls", &self.urls.len())
+            .field("note_bytes", &self.note.len())
+            .field("other_properties", &self.other_properties)
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct VCard {
     pub version: String,
     pub full_name: String,
@@ -675,7 +704,11 @@ fn valid_byday_item(item: &str) -> bool {
     if item.len() < 2 {
         return false;
     }
-    let (ordinal, weekday) = item.split_at(item.len() - 2);
+    // Hostile multibyte items (`€a`) must not panic on
+    // the split: a non-boundary is simply malformed.
+    let Some((ordinal, weekday)) = item.split_at_checked(item.len() - 2) else {
+        return false;
+    };
     if !matches!(weekday, "MO" | "TU" | "WE" | "TH" | "FR" | "SA" | "SU") {
         return false;
     }
@@ -771,7 +804,23 @@ pub fn parse_rrule(value: &str) -> Result<Recurrence, String> {
 }
 
 /// A parsed VEVENT (typed subset).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for CalendarEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalendarEvent")
+            .field("uid_bytes", &self.uid.len())
+            .field("summary_bytes", &self.summary.len())
+            .field("location_bytes", &self.location.len())
+            .field("description_bytes", &self.description.len())
+            .field("status", &self.status)
+            .field("other_properties", &self.other_properties)
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CalendarEvent {
     pub uid: String,
     pub summary: String,

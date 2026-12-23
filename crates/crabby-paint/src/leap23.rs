@@ -1087,6 +1087,26 @@ pub fn invert_cmy(model: &NeugebauerModel, target_rgb: [f64; 3]) -> Option<([f64
     if target_rgb.iter().any(|r| !finite_in(*r, 0.0, 1.0)) {
         return None;
     }
+    // Flat model: every coverage predicts the same
+    // colour, so coverages are unidentifiable and any
+    // returned triple is fabricated (proof round 13,
+    // mirroring the Yule-Nielsen flat-objective refusal).
+    let corner = model.predict_with_n(&[0.0, 0.0, 0.0], model.n)?;
+    let mut identifiable = false;
+    for mask in 1..8usize {
+        let cov = [
+            if mask & 1 != 0 { 1.0 } else { 0.0 },
+            if mask & 2 != 0 { 1.0 } else { 0.0 },
+            if mask & 4 != 0 { 1.0 } else { 0.0 },
+        ];
+        let p = model.predict_with_n(&cov, model.n)?;
+        if (0..3).any(|i| (p[i] - corner[i]).abs() > 1e-12) {
+            identifiable = true;
+        }
+    }
+    if !identifiable {
+        return None;
+    }
     let objective = |cov: [f64; 3]| -> f64 {
         match model.predict_with_n(&cov, model.n) {
             Some(p) => (0..3).map(|i| (p[i] - target_rgb[i]).powi(2)).sum(),

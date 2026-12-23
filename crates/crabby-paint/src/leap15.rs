@@ -841,6 +841,18 @@ pub fn render_stipple(
         return None;
     }
     let radius = sane(radius, 0.1, 256.0, 1.0);
+    // Charge points x disc-window area: 8192 points at
+    // radius 32 on a 1x1 canvas scanned ~35M cells to
+    // paint one pixel (proof round 13).
+    let side = 2 * radius.ceil() as usize + 1;
+    if points
+        .len()
+        .checked_mul(side)
+        .and_then(|v| v.checked_mul(side))
+        .map_or(true, |work| work > 33_554_432)
+    {
+        return None;
+    }
     let mut pixels = vec![background; n];
     let r = radius.ceil() as i64;
     for p in points {
@@ -885,20 +897,26 @@ pub fn sample_report(
     height: f32,
     probe_radius: f32,
 ) -> Option<SampleReport> {
-    if points.is_empty() || points.len() > MAX_SAMPLE_POINTS {
+    // At least two finite points: a singleton has no
+    // neighbour distance, non-finite points must not be
+    // silently dropped, and the pairwise scan is charged
+    // (proof round 13).
+    if points.len() < 2
+        || points.len() > MAX_SAMPLE_POINTS
+        || points
+            .len()
+            .checked_mul(points.len())
+            .map_or(true, |work| work > 33_554_432)
+    {
         return None;
     }
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         return None;
     }
-    let clean: Vec<SamplePoint> = points
-        .iter()
-        .copied()
-        .filter(|p| p.x.is_finite() && p.y.is_finite())
-        .collect();
-    if clean.is_empty() {
+    if points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
         return None;
     }
+    let clean: Vec<SamplePoint> = points.to_vec();
     let mut min_n = f64::INFINITY;
     let mut sum_n = 0f64;
     for (i, p) in clean.iter().enumerate() {

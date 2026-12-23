@@ -554,10 +554,15 @@ pub fn quantize_dithered(color: Rgb, depth: ColorDepth, x: usize, y: usize) -> Q
     }
     let off = bayer_offset(x, y);
     let shift = |v: u8| -> u8 { (v as i32 + off).clamp(0, 255) as u8 };
-    quantize(
+    let mut q = quantize(
         Rgb::new(shift(color.r), shift(color.g), shift(color.b)),
         depth,
-    )
+    );
+    // exact/distance describe the requested colour, not the
+    // dither-shifted one (proof14 late audit).
+    q.distance = color_distance(color, q.shown);
+    q.exact = q.shown == color;
+    q
 }
 
 /// Mean/max distance over a batch, for a quality report.

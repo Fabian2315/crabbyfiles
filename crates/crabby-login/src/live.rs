@@ -50,16 +50,31 @@ fn clean_error(e: &dyn std::fmt::Display) -> String {
 
 // ---------- Desktop Entry Exec -> argv ----------
 
-/// Programs that are never a session themselves but run
-/// another binary under attacker-chosen options/environment:
-/// `env` and the dynamic loader (`ld-linux*.so*`, `ld.so*`,
-/// `ld-*.so*`). Naming one as the session program is
-/// injection around greetd's environment validation.
-fn is_loader_or_env_program(program: &str) -> bool {
+/// Programs that are never a session (or login shell)
+/// themselves but run another binary under attacker-chosen
+/// options/environment/privileges: `env`, the dynamic loader
+/// (`ld-linux*.so*`, `ld.so*`, `ld-*.so*`), and privilege /
+/// namespace wrappers (proof13). Naming one as the session
+/// program is injection around greetd's validation.
+pub(crate) fn is_wrapper_program(program: &str) -> bool {
     let base = program.rsplit('/').next().unwrap_or(program);
-    base == "env"
-        || base == "ld.so"
-        || base.starts_with("ld-linux")
+    matches!(
+        base,
+        "env"
+            | "sudo"
+            | "sudoedit"
+            | "doas"
+            | "pkexec"
+            | "su"
+            | "runuser"
+            | "systemd-run"
+            | "nsenter"
+            | "unshare"
+            | "chroot"
+            | "capsh"
+            | "bwrap"
+            | "ld.so"
+    ) || base.starts_with("ld-linux")
         || base.starts_with("ld.so.")
         || (base.starts_with("ld-") && base.contains(".so"))
 }
@@ -201,7 +216,7 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
         .unwrap_or(false)
         && !program.starts_with('-')
         && program.rsplit('/').next() != Some("env")
-        && !is_loader_or_env_program(program)
+        && !is_wrapper_program(program)
         && !program.contains('=')
         && program.split('/').enumerate().all(|(i, part)| {
             // Leading empty component = absolute path.
@@ -253,7 +268,6 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
     // greetd's env validation, `-evil`/`a=b` are not programs.
     let base = program.rsplit('/').next().unwrap_or("");
     let shape_ok = base != "env"
-        && !is_loader_or_env_program(program)
         && !program.contains('=')
         && base
             .chars()
@@ -266,7 +280,7 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
         && program
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/'));
-    if !shape_ok {
+    if !shape_ok || is_wrapper_program(program) || program.starts_with('-') {
         return Err("session program is not a plain program/path".into());
     }
     if program.starts_with('/') {
@@ -333,7 +347,7 @@ fn is_executable_file(path: &Path) -> bool {
         if canonical
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(is_loader_or_env_program)
+            .is_some_and(is_wrapper_program)
         {
             return false;
         }
@@ -1368,6 +1382,32 @@ mod proof12_tests {
             "symlink to env trusted as session"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_exec_privilege_and_namespace_wrappers_refused() {
+        // Like env/loader: wrappers that re-exec another program
+        // with elevated or reconfigured privileges/environment.
+        let mut accepted = Vec::new();
+        for exec in [
+            "sudo -n /usr/bin/crabby-shell",
+            "/usr/bin/doas crabby-shell",
+            "pkexec crabby-shell",
+            "systemd-run --user -p Environment=LD_PRELOAD=/tmp/x.so crabby-shell",
+            "nsenter -t 1 -m crabby-shell",
+            "unshare -rm crabby-shell",
+            "chroot /tmp/root crabby-shell",
+        ] {
+            if parse_exec_argv(exec).is_ok() {
+                accepted.push(exec);
+            }
+        }
+        assert!(accepted.is_empty(), "accepted wrappers: {accepted:?}");
     }
 }
 

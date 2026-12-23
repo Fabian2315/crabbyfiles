@@ -578,6 +578,82 @@ pub struct Bvh {
     order: Vec<usize>,
     /// Indices of unbounded primitives (planes).
     unbounded: Vec<usize>,
+    /// Fingerprint of the scene this BVH was built from:
+    /// casting against a different scene silently missed
+    /// primitives the hierarchy never indexed
+    /// (proof round 13).
+    scene_fingerprint: u64,
+}
+
+/// FNV-1a over primitive count, kinds, geometry and
+/// material bits. Lights/background do not affect hits.
+fn scene_fingerprint(scene: &RayScene) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        hash ^= v;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(scene.primitives.len() as u64);
+    for prim in &scene.primitives {
+        match prim {
+            RayPrimitive::Sphere {
+                center,
+                radius,
+                material,
+            } => {
+                mix(1);
+                for v in center {
+                    mix(v.to_bits());
+                }
+                mix(radius.to_bits());
+                mix_material(&mut mix, material);
+            }
+            RayPrimitive::Plane {
+                point,
+                normal,
+                material,
+            } => {
+                mix(2);
+                for v in point.iter().chain(normal.iter()) {
+                    mix(v.to_bits());
+                }
+                mix_material(&mut mix, material);
+            }
+            RayPrimitive::Triangle { a, b, c, material } => {
+                mix(3);
+                for v in a.iter().chain(b.iter()).chain(c.iter()) {
+                    mix(v.to_bits());
+                }
+                mix_material(&mut mix, material);
+            }
+        }
+    }
+    hash
+}
+
+fn mix_material(mix: &mut impl FnMut(u64), m: &RayMaterial) {
+    for v in m.color {
+        mix(v.to_bits());
+    }
+    for v in [
+        m.ambient,
+        m.diffuse,
+        m.specular,
+        m.shininess,
+        m.reflectivity,
+        m.checker_scale,
+    ] {
+        mix(v.to_bits());
+    }
+    match m.checker {
+        None => mix(0),
+        Some(c) => {
+            mix(1);
+            for v in c {
+                mix(v.to_bits());
+            }
+        }
+    }
 }
 
 const BVH_LEAF: usize = 4;
@@ -606,6 +682,7 @@ impl Bvh {
             nodes,
             order,
             unbounded,
+            scene_fingerprint: scene_fingerprint(scene),
         })
     }
 
@@ -622,7 +699,11 @@ impl Bvh {
             return None;
         }
         // The BVH indexes into the scene it was built from;
-        // refuse scenes it cannot describe.
+        // refuse any other scene, even a superset whose
+        // extra primitives would be silently missed.
+        if scene_fingerprint(scene) != self.scene_fingerprint {
+            return None;
+        }
         if self
             .order
             .iter()
@@ -1556,13 +1637,15 @@ impl HeightField {
         self.dims()?;
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
-        let mut sum = 0.0;
-        for &v in &self.heights {
+        // Incremental mean: summing [1e308, 1e308] overflowed
+        // to inf before the division (proof round 14).
+        let mut mean = 0.0;
+        for (i, &v) in self.heights.iter().enumerate() {
             lo = lo.min(v);
             hi = hi.max(v);
-            sum += v;
+            mean += (v - mean) / (i + 1) as f64;
         }
-        Some((lo, hi, sum / self.heights.len() as f64))
+        Some((lo, hi, mean))
     }
 
     /// Bilinear sample at fractional grid coordinates, clamped
@@ -1607,13 +1690,25 @@ pub struct TerrainStats {
 pub fn terrain_stats(field: &HeightField) -> Option<TerrainStats> {
     let (w, h, n) = field.dims()?;
     let (lo, hi, mean) = field.range()?;
-    let rms = (field
+    // Scaled RMS: squared deviations of extreme heights
+    // overflow f64 even when the RMS itself is finite.
+    let scale = field
         .heights
         .iter()
-        .map(|&v| (v - mean) * (v - mean))
-        .sum::<f64>()
-        / n as f64)
-        .sqrt();
+        .map(|&v| (v - mean).abs())
+        .fold(0.0f64, f64::max);
+    let rms = if scale == 0.0 {
+        0.0
+    } else {
+        scale
+            * (field
+                .heights
+                .iter()
+                .map(|&v| ((v - mean) / scale).powi(2))
+                .sum::<f64>()
+                / n as f64)
+                .sqrt()
+    };
     let mut slope_sum = 0.0;
     let mut slope_max = 0.0f64;
     let mut pits = 0usize;
@@ -1636,7 +1731,7 @@ pub fn terrain_stats(field: &HeightField) -> Option<TerrainStats> {
             }
         }
     }
-    Some(TerrainStats {
+    let stats = TerrainStats {
         min: lo,
         max: hi,
         mean,
@@ -1644,7 +1739,16 @@ pub fn terrain_stats(field: &HeightField) -> Option<TerrainStats> {
         mean_slope: slope_sum / n as f64,
         max_slope: slope_max,
         pit_fraction: pits as f64 / n as f64,
-    })
+    };
+    // Extreme opposing heights make slope differences
+    // overflow: refuse rather than report inf statistics.
+    if [stats.mean, stats.rms, stats.mean_slope, stats.max_slope]
+        .iter()
+        .any(|v| !v.is_finite())
+    {
+        return None;
+    }
+    Some(stats)
 }
 
 fn neighbours8(w: usize, h: usize, x: usize, y: usize) -> Vec<(usize, usize)> {
@@ -2774,6 +2878,12 @@ impl WeightedGraph {
             degree[a] += w;
             degree[b] += w;
             total += w;
+        }
+        // Degree/total overflow: the producer returned a
+        // graph its own consumers reject as invalid
+        // (proof round 14).
+        if !total.is_finite() || degree.iter().any(|d| !d.is_finite()) {
+            return None;
         }
         Some(WeightedGraph {
             nodes,

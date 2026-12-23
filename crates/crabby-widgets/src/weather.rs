@@ -752,7 +752,9 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
     let mut out: Vec<u8> = Vec::new();
     let mut pos = 0usize;
     loop {
-        // Chunk-size line, extensions after ';' ignored.
+        // Chunk-size line; extensions after ';' must be
+        // well-formed token[=token] pairs, never ignored
+        // wholesale (a control char hid there, proof13).
         let Some(nl) = bytes[pos..].iter().position(|b| *b == b'\n') else {
             if bytes.len() - pos > 1024 {
                 return Err("chunk-size line too long".into());
@@ -2502,5 +2504,33 @@ mod proof12_tests {
         ] {
             assert!(parse_http_response(raw).is_err(), "accepted: {:?}", String::from_utf8_lossy(raw));
         }
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_http_chunk_extensions_and_duplicate_te_refused() {
+        let mut accepted = Vec::new();
+        for raw in [
+            // Control char smuggled in an ignored chunk extension.
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5; x=\x01evil\r\nhello\r\n0\r\n\r\n"[..],
+            // Non-canonical leading-zero chunk size.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n005\r\nhello\r\n0\r\n\r\n",
+            // Duplicate/conflicting transfer codings.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n",
+            // Main superseded the single-coding rule: codings
+            // apply in order and chunked-final (identity,
+            // chunked) is valid framing; chunked-not-final
+            // and repeats stay refused.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n",
+        ] {
+            if parse_http_response(raw).is_ok() {
+                accepted.push(String::from_utf8_lossy(raw).into_owned());
+            }
+        }
+        assert!(accepted.is_empty(), "accepted: {accepted:?}");
     }
 }

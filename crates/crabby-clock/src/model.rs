@@ -1729,6 +1729,11 @@ pub struct FocusSession {
     pub state: TimerState,
     ends_at_ms: Option<i64>,
     remaining_when_paused_ms: i64,
+    /// Focused ms this phase will credit on completion:
+    /// elapsed-so-far plus remaining, tracked across a
+    /// mid-phase shrink so reconfiguring cannot erase (or
+    /// fabricate) focused time (proof round 13).
+    phase_credit_ms: i64,
 }
 
 impl Default for FocusSession {
@@ -1754,8 +1759,10 @@ impl FocusSession {
             state: TimerState::Idle,
             ends_at_ms: None,
             remaining_when_paused_ms: 0,
+            phase_credit_ms: 0,
         };
         s.remaining_when_paused_ms = s.phase_duration_ms();
+        s.phase_credit_ms = s.phase_duration_ms();
         s
     }
 
@@ -1798,7 +1805,10 @@ impl FocusSession {
         }
         let remaining = match self.state {
             TimerState::Paused => self.remaining_when_paused_ms,
-            _ => self.phase_duration_ms(),
+            _ => {
+                self.phase_credit_ms = self.phase_duration_ms();
+                self.phase_duration_ms()
+            }
         };
         self.ends_at_ms = Some(now_ms.saturating_add(remaining));
         self.state = TimerState::Running;
@@ -1866,10 +1876,13 @@ impl FocusSession {
         self.phase = match finished {
             FocusPhase::Focus => {
                 if count_focus {
-                    let focus_ms = self
-                        .focus_minutes
-                        .clamp(0, 7 * 24 * 60)
-                        .saturating_mul(60_000);
+                    let focus_ms = if self.phase_credit_ms > 0 {
+                        self.phase_credit_ms.min(7 * 24 * 60 * 60_000)
+                    } else {
+                        self.focus_minutes
+                            .clamp(0, 7 * 24 * 60)
+                            .saturating_mul(60_000)
+                    };
                     self.focused_ms_total = self.focused_ms_total.saturating_add(focus_ms);
                     self.focused_ms_today = self.focused_ms_today.saturating_add(focus_ms);
                     self.completed_today = self.completed_today.saturating_add(1);
@@ -1889,6 +1902,7 @@ impl FocusSession {
             FocusPhase::ShortBreak | FocusPhase::LongBreak => FocusPhase::Focus,
         };
         self.remaining_when_paused_ms = self.phase_duration_ms();
+        self.phase_credit_ms = self.phase_duration_ms();
     }
 
     /// Back to a fresh set; lifetime totals are kept.
@@ -1898,6 +1912,7 @@ impl FocusSession {
         self.state = TimerState::Idle;
         self.ends_at_ms = None;
         self.remaining_when_paused_ms = self.phase_duration_ms();
+        self.phase_credit_ms = self.phase_duration_ms();
     }
 
     /// Absolute end instant while running (for persistence).
@@ -1938,6 +1953,10 @@ impl FocusSession {
         now_ms: i64,
         finished_local_day: i64,
     ) -> Option<FocusPhase> {
+        // The restored phase credits its configured length
+        // (elapsed-before-save plus remaining), whatever
+        // state it comes back in.
+        self.phase_credit_ms = self.phase_duration_ms();
         match state {
             TimerState::Running => match ends_at_ms {
                 Some(end) if end > now_ms => {
@@ -1991,13 +2010,19 @@ impl FocusSession {
     /// paused) may shrink but never grow: enlarging it would
     /// credit the new length for the old phase's elapsed time
     /// on completion (a 25-minute focus reconfigured to 240
-    /// mid-phase credited 240 focused minutes). Other phases
-    /// take the new lengths immediately. A paused phase keeps
-    /// its remaining time, clamped to the (possibly shrunk)
-    /// length, instead of silently resetting to a full phase.
+    /// mid-phase credited 240 focused minutes). Shrinking a
+    /// paused phase clamps its remaining time, and the
+    /// completion credit is adjusted by exactly the clamped
+    /// amount, so elapsed time is neither erased (24 of 25
+    /// minutes ran, completion credited 1; proof round 13)
+    /// nor fabricated. Other phases take the new lengths
+    /// immediately. A paused phase keeps its remaining
+    /// time, clamped to the (possibly shrunk) length,
+    /// instead of silently resetting to a full phase.
     pub fn configure(&mut self, focus: i64, short: i64, long: i64, cycles: u32) {
         let (mut focus, mut short, mut long) =
             (focus.clamp(1, 240), short.clamp(1, 120), long.clamp(1, 180));
+        let paused_remaining_before = self.remaining_when_paused_ms;
         if matches!(self.state, TimerState::Running | TimerState::Paused) {
             match self.phase {
                 FocusPhase::Focus => focus = focus.min(self.focus_minutes.max(1)),
@@ -2022,10 +2047,18 @@ impl FocusSession {
                 self.remaining_when_paused_ms = self
                     .remaining_when_paused_ms
                     .clamp(0, self.phase_duration_ms());
+                // Credit tracks elapsed + remaining: only
+                // the clamped-away remainder leaves it.
+                self.phase_credit_ms = self
+                    .phase_credit_ms
+                    .saturating_sub(paused_remaining_before)
+                    .saturating_add(self.remaining_when_paused_ms)
+                    .max(0);
             }
             TimerState::Idle | TimerState::Finished => {
                 self.state = TimerState::Idle;
                 self.remaining_when_paused_ms = self.phase_duration_ms();
+                self.phase_credit_ms = self.phase_duration_ms();
             }
         }
     }
@@ -3784,7 +3817,13 @@ pub fn alarms_ics_tz(alarms: &[Alarm], now_unix: i64, city: &WorldCity) -> Strin
     let mut out = String::from(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//CrabbyFiles//Crabby Clock//EN\r\n",
     );
-    if ics_utc(now_unix).is_none() {
+    // A forged city (impossible offset for its DST rule, or
+    // an unbounded name echoed into the TZID) must not mint
+    // a VTIMEZONE with an impossible TZOFFSET (proof 13).
+    if ics_utc(now_unix).is_none()
+        || city.name.len() > 128
+        || !crate::dst::valid_std_offset(crate::dst::rule_for_city(city), city.offset_min)
+    {
         out.push_str("END:VCALENDAR\r\n");
         return ics_fold(&out);
     }

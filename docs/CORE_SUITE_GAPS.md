@@ -187,11 +187,10 @@ nothing here claims real-Windows/Mac proof.
   dispatch, so the Properties dialog and agent
   `files.properties` gain it with no catalog change. VM tests
   only.
-- Still open: encrypted/signed PDFs refused; Album/Track/
-  Composer have no info equivalent; earlier revisions retain
-  stripped values until a rewrite; one Ghostscript-produced PDF
-  verified via poppler `pdfinfo`, broader producer corpus still
-  owed.
+- Still open: encrypted/signed PDFs refused; earlier revisions
+  retain stripped values until a rewrite; one
+  Ghostscript-produced PDF verified via poppler `pdfinfo`,
+  broader producer corpus still owed.
 - Closed (2026-12-22, chief lane 1, same day): XMP packet
   contents. Core `properties` now reads the catalog `/Metadata`
   stream (plain or FlateDecode, capped; `dc:title`/`dc:creator`/
@@ -206,6 +205,21 @@ nothing here claims real-Windows/Mac proof.
   `xmp:MetadataDate` stamped, unreadable metadata stream refuses
   the edit rather than going stale). Comments-only strip also
   removes `dc:description`. No catalog change. VM tests only.
+- Closed (2026-12-22, chief lane 1, same day): Album/Track/
+  Composer, the last refused PDF Details fields. They have no
+  info equivalent and now read/edit/strip via XMP Dynamic Media
+  (`xmpDM:album` / `xmpDM:trackNumber` / `xmpDM:composer`,
+  element + attribute forms, prefix-to-URI checked, composer
+  Bag/Seq joined, track normalized with hostile shapes absent
+  and N/M totals refused), plus `xmpDM:artist` / `xmpDM:genre` /
+  `xmpDM:releaseDate` read fallbacks behind info and
+  `dc:`/`pdf:`/`xmp:` (info wins) kept in sync on edit so no
+  stale copy resurrects. Packet created when absent, unknown
+  RDF (incl. unknown `xmpDM:`) preserved, removals honored,
+  unreadable stream refuses trio edits, all-tags/EXIF strip
+  names the Dynamic Media fields dropped, comments-only strip
+  leaves them. No catalog change; agent `files.properties`
+  parity via existing dispatch. VM tests only.
 
 ## Files/Checksum manifests (2026-12-22, chief lane 1)
 
@@ -250,12 +264,22 @@ nothing here claims real-Windows/Mac proof.
   refused by name, weak labelled in plan/response, undo/redo
   preserve the algorithm; no new catalog verb). VM tests
   only.
+- Closed (2026-12-22, chief lane 1, same day): sibling
+  manifests on create. Root-level conventional whole-folder
+  manifests (other algorithms and alternate spellings) are
+  excluded from a created manifest and named in
+  `ManifestCreate::excluded_manifests` (counted in skipped;
+  agent `skipped_by_tag` tag `checksum-manifest`), so
+  regenerating either manifest no longer invalidates the
+  other. Nested manifests, per-file sidecars, bare `*.sfv`,
+  and lookalikes stay hashed as content; bare
+  `build_manifest` still hashes everything unless
+  `exclude_root_manifests` is set. VM tests only.
 - Still open: no verification against a real-download
   manifest corpus (Debian/Ubuntu release files, a GNU
-  `b2sum` producer file) yet; sibling manifests of other
-  algorithms are hashed like any other file when creating;
-  background menu grew by eight entries (scrolls when taller
-  than the window) with no live-UI proof yet.
+  `b2sum` producer file) yet; background menu grew by eight
+  entries (scrolls when taller than the window) with no
+  live-UI proof yet.
 ## Files/Folder customization (2026-12-22, chief lane 1)
 
 - Closed: `desktop.ini` / `.directory` folder customization

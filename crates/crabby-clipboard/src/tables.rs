@@ -25,7 +25,7 @@
 //! Hostile-input caps everywhere; no panics, all slicing
 //! on char boundaries found by scanning, never assumed.
 
-use crate::model::{looks_sensitive, secret_key_strength, Entry};
+use crate::model::{looks_sensitive, secret_key_strength, Entry, SecretKeyStrength};
 use crate::structured::formula_guard;
 
 /// Input byte cap for table/list conversion.
@@ -47,7 +47,21 @@ pub const MAX_SPAN: usize = 64;
 
 /// One extracted table: a rectangular grid (short rows
 /// padded with empty cells) plus provenance counts.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for ExtractedTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtractedTable")
+            .field("caption_bytes", &self.caption.as_ref().map(|c| c.len()))
+            .field("columns", &self.header.as_ref().map(|h| h.len()))
+            .field("rows", &self.rows.len())
+            .field("truncated_cells", &self.truncated_cells)
+            .field("truncated_rows", &self.truncated_rows)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct ExtractedTable {
     pub caption: Option<String>,
     pub header: Option<Vec<String>>,
@@ -248,15 +262,27 @@ fn guard_cells(table: &ExtractedTable) -> Result<(), String> {
         }
     }
     for row in &table.rows {
-        if row.len() >= 2 && secret_key_strength(row[0].trim()).is_some() {
-            let value = row[1].trim();
+        // Any adjacent key/value pair, not just the first
+        // two cells. A strong secret key (`password`,
+        // `api_key`) refuses with any plausible value: a
+        // plain alphabetic password is still a password.
+        // Weaker keys keep the credential-shape test so
+        // prose rows stay renderable.
+        for pair in row.windows(2) {
+            let Some(strength) = secret_key_strength(pair[0].trim()) else {
+                continue;
+            };
+            let value = pair[1].trim();
             let credential_shaped = value.len() >= 8
                 && (value.bytes().any(|b| b.is_ascii_digit())
                     || value.bytes().any(|b| !b.is_ascii_alphanumeric())
                     || (value.bytes().any(|b| b.is_ascii_lowercase())
                         && value.bytes().any(|b| b.is_ascii_uppercase()))
                     || value.len() >= 16);
-            if credential_shaped {
+            let strong_plain = strength == SecretKeyStrength::Strong
+                && value.len() >= 6
+                && !value.contains(char::is_whitespace);
+            if credential_shaped || strong_plain {
                 return Err("sensitive table content is refused".into());
             }
         }
@@ -776,7 +802,20 @@ fn push_row(
 }
 
 /// One extracted list item.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for ListItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListItem")
+            .field("depth", &self.depth)
+            .field("ordered", &self.ordered)
+            .field("number", &self.number)
+            .field("text_bytes", &self.text.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct ListItem {
     pub depth: usize,
     pub ordered: bool,

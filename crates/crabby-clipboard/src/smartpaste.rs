@@ -129,7 +129,20 @@ fn is_tracking_param(name: &str) -> bool {
         || TRACKING_PARAMS.iter().any(|p| p.eq_ignore_ascii_case(name))
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for CleanedUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CleanedUrl")
+            .field("url_bytes", &self.url.len())
+            .field("removed_params", &self.removed_params)
+            .field("stripped_userinfo", &self.stripped_userinfo)
+            .field("unwrapped_redirect", &self.unwrapped_redirect)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct CleanedUrl {
     pub url: String,
     pub removed_params: usize,
@@ -335,9 +348,13 @@ pub fn clean_urls_in_text(input: &str) -> Result<(String, usize), String> {
         // Wrapped URLs (`[x](https://…)`, `"https://…"`,
         // `<https://…>`) are cleaned too: peel the
         // wrapper prefix, clean, and re-wrap.
-        let prefix_len = token
+        // Scheme matching is case-insensitive: a wrapped
+        // `HTTPS://…` URL is cleaned like the lowercase
+        // form. ASCII lowercasing preserves byte offsets.
+        let lowered = token.to_ascii_lowercase();
+        let prefix_len = lowered
             .find("http://")
-            .or_else(|| token.find("https://"))
+            .or_else(|| lowered.find("https://"))
             .filter(|at| {
                 let prefix = &token[..*at];
                 prefix

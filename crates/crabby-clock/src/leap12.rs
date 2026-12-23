@@ -685,12 +685,10 @@ fn week_no_matches(date: CivilDate, list: &[i8]) -> bool {
     let Some((iso_year, week, _)) = iso_week_date(date.year, date.month, date.day) else {
         return false;
     };
-    if iso_year != date.year {
-        // A date whose ISO year differs belongs to the
-        // neighbouring year's week numbering; BYWEEKNO in a
-        // YEARLY rule for `date.year` does not claim it.
-        return false;
-    }
+    // No iso_year == date.year requirement: ISO week 1 of
+    // a year can start in late December of the previous
+    // calendar year (2026-W01 Monday is 2025-12-29), and a
+    // YEARLY BYWEEKNO=1 rule must claim it (proof 13).
     let total = weeks_in_iso_year(iso_year) as i64;
     list.iter().any(|&v| {
         let v = v as i64;
@@ -748,8 +746,28 @@ fn month_dates(rule: &Rrule2, year: i64, month: u32, default_day: u32) -> Vec<Ci
     }
     days.sort_unstable();
     days.dedup();
+    // BYDAY limits BYMONTHDAY when both are present (RFC
+    // 5545 Friday-the-13th), as in leap6; the union above
+    // is only the candidate pool (proof round 13). The
+    // YEARLY path already intersected via its retain
+    // filter; MONTHLY did not.
+    let both = !rule.by_month_day.is_empty() && !rule.by_day.is_empty();
     days.into_iter()
         .filter_map(|d| CivilDate::new(year, month, d))
+        .filter(|date| {
+            !both
+                || (month_day_matches2(*date, &rule.by_month_day)
+                    && rule.by_day.iter().any(|bd| {
+                        if date.weekday() != bd.weekday {
+                            return false;
+                        }
+                        match bd.ordinal {
+                            None => true,
+                            Some(o) if o > 0 => (date.day - 1) / 7 + 1 == o as u32,
+                            Some(o) => (dim - date.day) / 7 + 1 == (-(o as i32)) as u32,
+                        }
+                    }))
+        })
         .collect()
 }
 

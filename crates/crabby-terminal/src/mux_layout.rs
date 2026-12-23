@@ -366,7 +366,19 @@ pub fn parse_layout(text: &str) -> Result<Node, String> {
 /// Children must tile their container exactly: same cross
 /// size, 1-cell borders, no gaps, no overlaps, in order.
 pub fn validate_tiling(node: &Node) -> Result<(), String> {
-    validate_tiling_at(node, 0)
+    validate_tiling_at(node, 0)?;
+    // Parser invariants a forged tree bypasses: pane cap
+    // and unique ids (proof 14). Depth is already bounded
+    // by validate_tiling_at, so collecting ids is safe.
+    let mut ids = node.leaf_ids();
+    if ids.len() > MAX_PANES {
+        return Err(format!("more than {MAX_PANES} panes"));
+    }
+    ids.sort_unstable();
+    if ids.windows(2).any(|w| w[0] == w[1]) {
+        return Err("duplicate pane id in layout".into());
+    }
+    Ok(())
 }
 
 fn validate_tiling_at(node: &Node, depth: usize) -> Result<(), String> {
@@ -376,9 +388,25 @@ fn validate_tiling_at(node: &Node, depth: usize) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err("layout nested too deeply".into());
     }
+    // Every rect (leaf or container) is inside the
+    // parser's domain: non-zero, capped dimensions and
+    // origin (proof 14).
+    let rect = node.rect();
+    if rect.w == 0
+        || rect.h == 0
+        || rect.w > MAX_CELLS
+        || rect.h > MAX_CELLS
+        || rect.x > MAX_CELLS
+        || rect.y > MAX_CELLS
+    {
+        return Err("pane rect out of range".into());
+    }
     if let Node::Split { children, .. } = node {
         if children.len() < 2 {
             return Err("split must have at least two children".into());
+        }
+        if children.len() > MAX_PANES {
+            return Err(format!("more than {MAX_PANES} panes"));
         }
     }
     if let Node::Split {

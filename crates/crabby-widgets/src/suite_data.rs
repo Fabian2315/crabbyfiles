@@ -155,22 +155,31 @@ fn is_format_spoof_card(c: char) -> bool {
 
 pub fn sanitize_card_title(raw: &str, fallback: &str) -> String {
     let mut out = String::new();
+    let mut out_chars = 0usize;
     let mut last_space = true; // also trims leading space
     for c in raw.chars() {
         if (c.is_control() && !c.is_whitespace()) || is_format_spoof_card(c) {
             continue;
         }
+        if out_chars >= MAX_CARD_TITLE_CHARS {
+            break;
+        }
         if c.is_whitespace() {
             if !last_space {
                 out.push(' ');
+                out_chars += 1;
                 last_space = true;
             }
             continue;
         }
-        if out.chars().count() >= MAX_CARD_TITLE_CHARS {
-            break;
+        // Full spoof set (zero-width, bidi, variation
+        // selectors, tags, fillers), shared with media text:
+        // a narrower local list let those through (proof13).
+        if crate::media::is_format_spoof(c) {
+            continue;
         }
         out.push(c);
+        out_chars += 1;
         last_space = false;
     }
     let out = out.trim_end().to_string();
@@ -324,6 +333,17 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
         updated_at: i64,
         title: String,
     }
+    // Canonical decimal only: signed/leading-zero spellings
+    // are a second identity/timestamp, not the writer's form.
+    let canonical = |v: &str| -> Option<u64> {
+        if v.is_empty()
+            || !v.bytes().all(|b| b.is_ascii_digit())
+            || (v.len() > 1 && v.starts_with('0'))
+        {
+            return None;
+        }
+        v.parse().ok()
+    };
     let mut rows: Vec<Row> = Vec::new();
     let mut seen_ids: Vec<u64> = Vec::new();
     let mut seen_notebooks: Vec<u64> = Vec::new();
@@ -383,7 +403,7 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                     .ok_or_else(|| format!("notes store line {}: bad timestamp", n + 2))?;
                 let updated_at: i64 = canon_i64(f[6])
                     .ok_or_else(|| format!("notes store line {}: bad timestamp", n + 2))?;
-                if updated_at < created_at {
+                if created_at < 0 || updated_at < 0 || updated_at < created_at {
                     return Err(format!(
                         "notes store line {}: updated before created",
                         n + 2
@@ -577,6 +597,8 @@ pub fn parse_clock_alarms(
         if parts.next() != Some("alarm") {
             return Err(bad("record"));
         }
+        // Canonical id, unique per file; time is exactly the
+        // writer's HH:MM spelling (proof13).
         let id: u64 = parts
             .next()
             .and_then(|v| {
@@ -1509,5 +1531,38 @@ mod proof12_tests {
             -300
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_card_title_strips_full_spoof_set() {
+        // sanitize_card_title misses spoof chars other sanitisers
+        // strip: ZWSP, deprecated format, ALM, variation selector,
+        // tag chars, soft hyphen, Hangul filler.
+        let raw = "Re\u{200b}al\u{206a}\u{061c}\u{fe0f}\u{e0041}\u{00ad}\u{115f}Title";
+        assert_eq!(sanitize_card_title(raw, "x"), "RealTitle");
+    }
+
+    #[test]
+    fn proof13_notes_and_clock_duplicate_ids_and_noncanonical_refused() {
+        // Duplicate note id counted twice; signed/leading-zero
+        // timestamps and a junk created field accepted.
+        let notes = "crabby-notes-store\tv1\n\
+            note\t1\t0\t1\t0\t0\tjunk\t+001700000000\t\tReal\n\
+            note\t1\t0\t1\t0\t0\t1700000000\t1700000000\t\tForged twin\n";
+        // Duplicate alarm id and non-canonical 7:5 / +01 id accepted.
+        let clock =
+            "crabby-clock-alarms 1\nalarm +01 7:5 1111111 1 Wake\nalarm 1 07:05 1111111 1 Twin\n";
+        assert!(
+            parse_notes_store(notes).is_err()
+                && parse_clock_alarms(clock, 1_797_372_330, -300).is_err(),
+            "notes={:?} clock={:?}",
+            parse_notes_store(notes),
+            parse_clock_alarms(clock, 1_797_372_330, -300)
+        );
     }
 }

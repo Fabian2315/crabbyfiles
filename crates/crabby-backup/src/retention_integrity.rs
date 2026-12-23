@@ -390,6 +390,212 @@ pub fn catalog_consistency(job: &BackupJob) -> CatalogReport {
     }
 }
 
+/// Report bound for the CLI/agent partial + catalog surfaces:
+/// exact totals are always printed, detail rows stop here.
+pub const MAX_CATALOG_REPORT_ROWS: usize = 1_000;
+
+/// Build the minimal job shell the partial/catalog reports
+/// need from a job directory alone (the CLI names
+/// `<destination>/<job-id>`, not a jobs file). The directory
+/// must be a real directory (never a symlink) whose final
+/// component is a plausible job id, and `snapshots/` -- when
+/// present -- must be a real directory too: a symlinked
+/// snapshots tree would let a report (or worse, a discard)
+/// act on a tree the operator did not name. Sources,
+/// schedule and retention are inert defaults; nothing here
+/// runs a backup.
+pub fn job_shell_from_dir(job_dir: &std::path::Path) -> Result<BackupJob> {
+    let md = fs::symlink_metadata(job_dir).map_err(|e| {
+        crate::BackupError::NotFound(format!(
+            "job directory {} cannot be read: {e}",
+            job_dir.display()
+        ))
+    })?;
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return Err(crate::BackupError::Invalid(format!(
+            "job directory {} is not a real directory (symlink or file); refusing",
+            job_dir.display()
+        )));
+    }
+    let id = job_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if id.is_empty() || crate::slugify(&id) != id {
+        return Err(crate::BackupError::Invalid(format!(
+            "job directory name {id:?} is not a plain job id slug; refusing"
+        )));
+    }
+    let destination = job_dir.parent().ok_or_else(|| {
+        crate::BackupError::Invalid(format!(
+            "job directory {} has no parent destination; refusing",
+            job_dir.display()
+        ))
+    })?;
+    let snapshots = job_dir.join("snapshots");
+    if let Ok(md) = fs::symlink_metadata(&snapshots) {
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(crate::BackupError::Invalid(format!(
+                "snapshots path {} is not a real directory (symlink or file); refusing",
+                snapshots.display()
+            )));
+        }
+    }
+    // The shell carries one deliberately nonexistent source
+    // beside the destination so job validation (which the
+    // job lock runs) passes, while any attempt to actually
+    // back up with the shell fails on the missing source
+    // instead of scanning something real. It is disabled and
+    // has no excludes/signing custody.
+    let no_source = destination
+        .parent()
+        .map(|p| p.join(format!(".crabby-backup-shell-no-source-{id}")))
+        .unwrap_or_else(|| PathBuf::from(format!(".crabby-backup-shell-no-source-{id}")));
+    let mut job = BackupJob::new(id.clone(), vec![no_source], destination.to_path_buf());
+    job.id = id;
+    job.enabled = false;
+    job.excludes.clear();
+    Ok(job)
+}
+
+/// Escape a hostile on-disk name for one report line:
+/// control characters (including newlines that would forge
+/// extra report rows) and over-long names never reach the
+/// terminal or an agent verbatim.
+fn report_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if out.len() >= 200 {
+            out.push_str("...");
+            break;
+        }
+        if c.is_control() {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn bounded_rows<T>(
+    lines: &mut Vec<String>,
+    rows: &[T],
+    label: &str,
+    mut render: impl FnMut(&T) -> String,
+) {
+    for row in rows.iter().take(MAX_CATALOG_REPORT_ROWS) {
+        lines.push(render(row));
+    }
+    if rows.len() > MAX_CATALOG_REPORT_ROWS {
+        lines.push(format!(
+            "... and {} more {label} ({} total; bound {MAX_CATALOG_REPORT_ROWS})",
+            rows.len() - MAX_CATALOG_REPORT_ROWS,
+            rows.len()
+        ));
+    }
+}
+
+/// Bounded partial-snapshot report lines for a job (exact
+/// total first). Read-only.
+pub fn partial_report_lines(job: &BackupJob) -> Vec<String> {
+    let partials = list_partial_snapshots(job);
+    let mut lines = vec![format!(
+        "job {}: {} partial snapshot(s) under {}",
+        report_name(&job.id),
+        partials.len(),
+        job.snapshots_dir().display()
+    )];
+    if partials.is_empty() {
+        lines.push("no interrupted backup or bundle-import partials".into());
+        return lines;
+    }
+    bounded_rows(&mut lines, &partials, "partial(s)", |p| {
+        let mut line = format!("partial {}", report_name(&p.summary()));
+        if let Some(mtime) = p.modified_unix {
+            line += &format!("; modified unix {mtime}");
+        }
+        line
+    });
+    lines.push(
+        "a checkpointed backup partial is adopted and completed by the next run; \
+         --discard-partials removes partials explicitly (chunks stay in the store)"
+            .into(),
+    );
+    lines
+}
+
+/// Bounded catalog-consistency report lines for a job: chain
+/// issues/warnings named, partials, unparseable dirs and
+/// non-directory entries named, exact totals first.
+/// Read-only; deletes and repairs nothing.
+pub fn catalog_report_lines(job: &BackupJob) -> Vec<String> {
+    let report = catalog_consistency(job);
+    let mut lines = vec![format!(
+        "job {}: {}",
+        report_name(&job.id),
+        report.summary()
+    )];
+    bounded_rows(&mut lines, &report.chain.issues, "chain issue(s)", |i| {
+        format!(
+            "chain issue {}: {} ({})",
+            report_name(&i.snapshot_id),
+            i.kind.label(),
+            report_name(&i.detail)
+        )
+    });
+    bounded_rows(
+        &mut lines,
+        &report.chain.warnings,
+        "chain warning(s)",
+        |i| {
+            format!(
+                "chain warning {}: {} ({})",
+                report_name(&i.snapshot_id),
+                i.kind.label(),
+                report_name(&i.detail)
+            )
+        },
+    );
+    bounded_rows(&mut lines, &report.partials, "partial(s)", |n| {
+        format!("partial {}", report_name(n))
+    });
+    bounded_rows(&mut lines, &report.unparseable, "unparseable dir(s)", |n| {
+        format!(
+            "unparseable snapshot directory {} (manifest missing or unreadable; invisible to listing, never pruned or restored from)",
+            report_name(n)
+        )
+    });
+    bounded_rows(
+        &mut lines,
+        &report.not_directories,
+        "non-directory entr(ies)",
+        |n| {
+            format!(
+            "not a directory {} (symlink or file under snapshots/; never listed, pruned or restored from)",
+            report_name(n)
+        )
+        },
+    );
+    if report.is_sound() && !report.has_partials() {
+        lines.push("catalog sound; nothing to discard or repair".into());
+    }
+    lines
+}
+
+/// Discard report lines (bounded, sanitized) for a finished
+/// [`discard_partial_snapshots`] run.
+pub fn discard_report_lines(report: &DiscardPartialReport) -> Vec<String> {
+    let mut lines = vec![report.summary()];
+    bounded_rows(&mut lines, &report.discarded, "discarded partial(s)", |n| {
+        format!("discarded {}", report_name(n))
+    });
+    bounded_rows(&mut lines, &report.refused, "refused partial(s)", |n| {
+        format!("refused {}", report_name(n))
+    });
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -730,5 +936,108 @@ mod tests {
             "duplicate-id candidate must not be pruned: {removed:?}"
         );
         assert!(old.snapshot_dir.exists() && copy.exists());
+    }
+    #[test]
+    fn job_shell_and_report_lines_name_hostile_entries() {
+        let (_dir, job, _src) = fixture("shell");
+        run_backup(&job, 1_700_000_000).unwrap();
+        let shell = job_shell_from_dir(&job.job_dir()).unwrap();
+        assert_eq!(shell.id, job.id);
+        assert_eq!(shell.snapshots_dir(), job.snapshots_dir());
+        // Hostile entries: partial with a newline in its name,
+        // an unparseable snapshot dir, a stray file.
+        fs::create_dir_all(job.snapshots_dir().join(".partial-bad\nname")).unwrap();
+        fs::create_dir_all(job.snapshots_dir().join("20231115-000000")).unwrap();
+        fs::write(job.snapshots_dir().join("stray.txt"), "x").unwrap();
+        let partials = partial_report_lines(&shell);
+        assert!(
+            partials[0].contains("1 partial snapshot(s)"),
+            "{partials:?}"
+        );
+        assert!(
+            partials.iter().all(|l| !l.contains('\n')),
+            "report lines must not carry raw newlines: {partials:?}"
+        );
+        assert!(
+            partials.iter().any(|l| l.contains("\\u{a}")),
+            "{partials:?}"
+        );
+        let catalog = catalog_report_lines(&shell);
+        assert!(catalog[0].contains("UNSOUND"), "{catalog:?}");
+        assert!(
+            catalog
+                .iter()
+                .any(|l| l.contains("unparseable snapshot directory 20231115-000000")),
+            "{catalog:?}"
+        );
+        assert!(
+            catalog
+                .iter()
+                .any(|l| l.contains("not a directory stray.txt")),
+            "{catalog:?}"
+        );
+        // Discard refuses the malformed partial by name and
+        // removes nothing else.
+        let report = discard_partial_snapshots(&shell, 1_700_100_000, 0).unwrap();
+        assert!(report.discarded.is_empty());
+        assert_eq!(report.refused.len(), 1);
+        let lines = discard_report_lines(&report);
+        assert!(lines.iter().all(|l| !l.contains('\n')), "{lines:?}");
+        assert!(job.snapshots_dir().join("stray.txt").exists());
+    }
+
+    #[test]
+    fn job_shell_refuses_symlinks_and_bad_names() {
+        let (dir, job, _src) = fixture("shell-refuse");
+        run_backup(&job, 1_700_000_000).unwrap();
+        assert!(job_shell_from_dir(&dir.path().join("missing")).is_err());
+        assert!(job_shell_from_dir(&job.snapshots_dir().join("..").join("..")).is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("linked-job");
+            std::os::unix::fs::symlink(job.job_dir(), &link).unwrap();
+            assert!(
+                job_shell_from_dir(&link).is_err(),
+                "symlinked job dir refused"
+            );
+            // Symlinked snapshots/ inside a real job dir.
+            let fake = dir.path().join("fakejob");
+            fs::create_dir_all(&fake).unwrap();
+            std::os::unix::fs::symlink(job.snapshots_dir(), fake.join("snapshots")).unwrap();
+            assert!(
+                job_shell_from_dir(&fake).is_err(),
+                "symlinked snapshots refused"
+            );
+            // A job dir whose snapshots/ is a plain file.
+            let fake2 = dir.path().join("fakejob2");
+            fs::create_dir_all(&fake2).unwrap();
+            fs::write(fake2.join("snapshots"), "x").unwrap();
+            assert!(job_shell_from_dir(&fake2).is_err());
+        }
+        // No snapshots/ at all is a valid empty catalog.
+        let empty = dir.path().join("emptyjob");
+        fs::create_dir_all(&empty).unwrap();
+        let shell = job_shell_from_dir(&empty).unwrap();
+        assert!(partial_report_lines(&shell)[0].contains("0 partial"));
+        assert!(catalog_report_lines(&shell)
+            .iter()
+            .any(|l| l.contains("catalog sound")));
+    }
+
+    #[test]
+    fn report_rows_are_bounded_with_exact_totals() {
+        let (_dir, job, _src) = fixture("bounded");
+        run_backup(&job, 1_700_000_000).unwrap();
+        for n in 0..(MAX_CATALOG_REPORT_ROWS + 5) {
+            fs::create_dir_all(
+                job.snapshots_dir()
+                    .join(format!(".partial-20231114-{n:06}")),
+            )
+            .unwrap();
+        }
+        let lines = partial_report_lines(&job);
+        assert!(lines[0].contains(&format!("{} partial", MAX_CATALOG_REPORT_ROWS + 5)));
+        assert_eq!(lines.len(), MAX_CATALOG_REPORT_ROWS + 3);
+        assert!(lines.iter().any(|l| l.contains("and 5 more partial(s)")));
     }
 }

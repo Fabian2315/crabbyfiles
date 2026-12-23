@@ -341,7 +341,7 @@ mod tests {
             seed_y: 0,
             radius_of_gyration: (0.5f64).sqrt(),
             max_radius: 1.0,
-            steps_used: 0,
+            steps_used: 1,
         };
         let out = render_dla_shaded(&dla, 0x00ff_ffff, 0x00ff_ffff, 0xff00_0000).unwrap();
         assert_eq!(out.pixels[0], 0);

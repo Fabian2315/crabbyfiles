@@ -232,6 +232,14 @@ pub struct Sequence {
     pub final_byte: Option<u8>,
     /// For CSI: private-marker byte (`?`, `>`, `=`, `<`) if present.
     pub private_marker: Option<u8>,
+    /// Intermediate bytes (`0x20`–`0x2F`, at most 8) for CSI
+    /// and ESC sequences: `$` in `CSI … $ t`, ` ` in
+    /// `CSI Ps SP q`, `(` in `ESC ( B`. Recorded because
+    /// the final byte alone does not determine the kind
+    /// (proof 14): plain `CSI t` is a window op, `CSI $ t`
+    /// a benign rect op, and a record that cannot tell them
+    /// apart cannot be trusted at the benign risk.
+    pub intermediates: Vec<u8>,
     /// For OSC: the numeric command (`52` in `OSC 52;…`), if the
     /// payload starts with one.
     pub osc_command: Option<u32>,
@@ -248,13 +256,24 @@ impl Sequence {
     }
 
     pub fn risk(&self) -> Risk {
-        if self.truncated || self.kind == SequenceKind::Malformed || self.start > self.end {
+        if self.truncated || self.kind == SequenceKind::Malformed || self.start >= self.end {
             return Risk::Malformed;
         }
         // Fields are public: a forged record whose kind
-        // disagrees with its command/marker fields is
-        // malformed, never the benign kind it claims
-        // (proof 12).
+        // disagrees with its command/marker/intermediate
+        // fields is malformed, never the benign kind it
+        // claims (proofs 12-14).
+        if self.intermediates.len() > 8
+            || !self.intermediates.iter().all(|b| (0x20..=0x2F).contains(b))
+        {
+            return Risk::Malformed;
+        }
+        if self
+            .private_marker
+            .is_some_and(|m| !matches!(m, b'?' | b'>' | b'=' | b'<'))
+        {
+            return Risk::Malformed;
+        }
         let osc_ok = match self.kind {
             SequenceKind::Title => matches!(self.osc_command, Some(0..=2)),
             SequenceKind::WorkingDirectory => {
@@ -274,7 +293,8 @@ impl Sequence {
             SequenceKind::Notification => {
                 matches!(self.osc_command, Some(9 | 99 | 777))
             }
-            SequenceKind::HostCommand | SequenceKind::Query | SequenceKind::OscOther => true,
+            SequenceKind::HostCommand | SequenceKind::Query => true,
+            SequenceKind::OscOther => true,
             // OSC 66 text sizing rides as Sgr; OSC 9;4
             // progress rides as Mode.
             SequenceKind::Sgr => matches!(self.osc_command, None | Some(66)),
@@ -284,25 +304,148 @@ impl Sequence {
         if !osc_ok {
             return Risk::Malformed;
         }
-        if self.private_marker.is_some()
-            && !matches!(
-                self.kind,
-                SequenceKind::Sgr
-                    | SequenceKind::Cursor
-                    | SequenceKind::Edit
-                    | SequenceKind::Mode
-                    | SequenceKind::Query
-                    | SequenceKind::Window
-                    | SequenceKind::HostCommand
-                    | SequenceKind::EscapeOther
-            )
-        {
-            return Risk::Malformed;
-        }
-        if self.kind == SequenceKind::Sgr
-            && self.osc_command != Some(66)
-            && self.final_byte != Some(b'm')
-        {
+        let inter = self.intermediates.as_slice();
+        let fin = self.final_byte;
+        let plain = inter.is_empty() && self.private_marker.is_none();
+        // Kind/final/intermediate consistency: the inverse
+        // of classify_csi / classify_escape for the forms
+        // each kind can actually take. Ambiguous finals
+        // (rect $t vs window t, cursor-style SP q vs
+        // XTVERSION >q, DECTST y whose params are not
+        // recorded) resolve fail-closed.
+        let shape_ok = match self.kind {
+            SequenceKind::Text
+            | SequenceKind::InvalidBytes
+            | SequenceKind::Control
+            | SequenceKind::Title
+            | SequenceKind::WorkingDirectory
+            | SequenceKind::Hyperlink
+            | SequenceKind::Clipboard
+            | SequenceKind::ShellIntegration
+            | SequenceKind::Color
+            | SequenceKind::Notification
+            | SequenceKind::OscOther
+            | SequenceKind::Dcs
+            | SequenceKind::Apc
+            | SequenceKind::StringOther => fin.is_none() && plain,
+            SequenceKind::Sgr => {
+                if self.osc_command == Some(66) {
+                    fin.is_none() && plain
+                } else {
+                    fin == Some(b'm') && plain
+                }
+            }
+            SequenceKind::Cursor => {
+                (inter.is_empty()
+                    && matches!(
+                        fin,
+                        Some(
+                            b'A' | b'B'
+                                | b'C'
+                                | b'D'
+                                | b'E'
+                                | b'F'
+                                | b'G'
+                                | b'H'
+                                | b'f'
+                                | b'`'
+                                | b'a'
+                                | b'd'
+                                | b'e'
+                                | b'I'
+                                | b'Z'
+                        )
+                    ))
+                    || (inter == b" " && fin == Some(b'q') && self.private_marker.is_none())
+            }
+            SequenceKind::Edit => {
+                (inter.is_empty()
+                    && matches!(
+                        fin,
+                        Some(
+                            b'J' | b'K'
+                                | b'L'
+                                | b'M'
+                                | b'P'
+                                | b'X'
+                                | b'@'
+                                | b'S'
+                                | b'T'
+                                | b'b'
+                                | b'g'
+                        )
+                    ))
+                    || (inter.is_empty() && fin == Some(b'u') && self.private_marker.is_none())
+                    || (inter.is_empty()
+                        && matches!(fin, Some(b's' | b'r'))
+                        && self.private_marker != Some(b'?'))
+                    || (inter == b"$"
+                        && matches!(fin, Some(b'x' | b'v' | b'z' | b'{' | b't'))
+                        && self.private_marker.is_none())
+            }
+            SequenceKind::Mode => {
+                if self.osc_command == Some(9) {
+                    fin.is_none() && plain
+                } else {
+                    (inter.is_empty() && matches!(fin, Some(b'h' | b'l')))
+                        || (inter.is_empty() && fin == Some(b'm') && self.private_marker.is_some())
+                        || (inter.is_empty()
+                            && matches!(fin, Some(b's' | b'r'))
+                            && self.private_marker == Some(b'?'))
+                        || (inter.is_empty()
+                            && fin == Some(b'u')
+                            && matches!(self.private_marker, Some(b'>' | b'=' | b'<')))
+                        || (inter == b"#"
+                            && matches!(fin, Some(b'{' | b'}' | b'p' | b'q'))
+                            && self.private_marker.is_none())
+                        || (inter == b"\""
+                            && matches!(fin, Some(b'q' | b'p'))
+                            && self.private_marker.is_none())
+                        || (inter == b"*" && fin == Some(b'x') && self.private_marker.is_none())
+                }
+            }
+            SequenceKind::Charset => {
+                self.private_marker.is_none()
+                    && fin.is_some_and(|f| (0x30..=0x7E).contains(&f))
+                    && classify_escape(inter, fin.unwrap_or(0)) == SequenceKind::Charset
+            }
+            SequenceKind::EscapeOther => {
+                self.private_marker.is_none()
+                    && fin.is_some_and(|f| (0x30..=0x7E).contains(&f))
+                    && fin != Some(b'y')
+                    && (classify_escape(inter, fin.unwrap_or(0)) == SequenceKind::EscapeOther
+                        && classify_csi(self.private_marker, &[], inter, fin.unwrap_or(0))
+                            == SequenceKind::EscapeOther)
+            }
+            SequenceKind::Query => {
+                if self.osc_command.is_some() {
+                    fin.is_none() && plain
+                } else {
+                    (fin.is_none() && plain)
+                        || (inter.is_empty() && fin == Some(b'Z') && self.private_marker.is_none())
+                        || fin.is_some_and(|f| {
+                            classify_csi(self.private_marker, &[], inter, f) == SequenceKind::Query
+                        })
+                }
+            }
+            SequenceKind::Window => {
+                self.osc_command.is_none() && inter.is_empty() && fin == Some(b't')
+            }
+            SequenceKind::HostCommand => {
+                if self.osc_command.is_some() {
+                    fin.is_none() && plain
+                } else {
+                    (inter.is_empty() && fin == Some(b'c') && self.private_marker.is_none())
+                        || (inter.is_empty() && fin == Some(b'y'))
+                        || fin.is_some_and(|f| {
+                            classify_csi(self.private_marker, &[], inter, f)
+                                == SequenceKind::HostCommand
+                        })
+                }
+            }
+            SequenceKind::Malformed => false,
+        };
+        if !shape_ok {
             return Risk::Malformed;
         }
         kind_risk(self.kind)
@@ -360,6 +503,12 @@ impl Sequence {
             return Vec::new();
         }
         let bytes = self.bytes(input);
+        // A forged span past the scanner's CSI caps gets no
+        // parameters: collecting them allocated one entry
+        // per field of an unbounded span (proof 13).
+        if bytes.len() > MAX_CSI_PARAM_BYTES + 64 {
+            return Vec::new();
+        }
         // Skip DEL padding after ESC (scanner agreement).
         let body: &[u8] = if bytes.first() == Some(&ESC) {
             let mut rest = &bytes[1..];
@@ -380,7 +529,9 @@ impl Sequence {
         let Some(&final_byte) = body.last() else {
             return Vec::new();
         };
-        if !(0x40..=0x7E).contains(&final_byte) || self.final_byte.is_some_and(|f| f != final_byte)
+        if self.truncated
+            || !(0x40..=0x7E).contains(&final_byte)
+            || self.final_byte != Some(final_byte)
         {
             return Vec::new();
         }
@@ -405,8 +556,20 @@ impl Sequence {
         while end < filtered.len() && (0x30..=0x3F).contains(&filtered[end]) {
             end += 1;
         }
-        // Anything after the params must be intermediates.
-        if !filtered[end..].iter().all(|b| (0x20..=0x2F).contains(b)) {
+        // Anything after the params must be intermediates,
+        // and they must agree with the record.
+        if !filtered[end..].iter().all(|b| (0x20..=0x2F).contains(b))
+            || filtered[end..] != self.intermediates[..]
+        {
+            return Vec::new();
+        }
+        // Parameter bytes are digits, ';' and ':' only: a
+        // second private marker (`CSI 1?2H`) is not an
+        // empty/default parameter (proof 14).
+        if !filtered[start..end]
+            .iter()
+            .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
+        {
             return Vec::new();
         }
         filtered[start..end].to_vec()
@@ -583,6 +746,7 @@ fn seq(kind: SequenceKind, start: usize, end: usize) -> Sequence {
         final_byte: None,
         private_marker: None,
         osc_command: None,
+        intermediates: Vec::new(),
         truncated: false,
     }
 }
@@ -674,7 +838,10 @@ fn scan_escape(input: &[u8], i: usize, limit: usize, limits: &ScanLimits) -> (Se
             let mut j = k;
             let mut intermediates: Vec<u8> = Vec::new();
             while j < limit && ((0x20..=0x2F).contains(&input[j]) || input[j] == 0x7F) {
-                if input[j] != 0x7F {
+                if input[j] != 0x7F && intermediates.len() <= 8 {
+                    // Cap the collect at cap+1: a megabyte of
+                    // intermediates must not allocate a megabyte
+                    // to learn it is oversized (proof 14).
                     intermediates.push(input[j]);
                 }
                 j += 1;
@@ -690,6 +857,7 @@ fn scan_escape(input: &[u8], i: usize, limit: usize, limits: &ScanLimits) -> (Se
                 let kind = classify_escape(&intermediates, input[j]);
                 let mut s = seq(kind, i, j + 1);
                 s.final_byte = Some(input[j]);
+                s.intermediates = intermediates;
                 (s, j + 1)
             } else {
                 let mut s = seq(SequenceKind::Malformed, i, j.min(limit));
@@ -735,6 +903,12 @@ fn scan_csi(
             if param_bytes > limits.max_csi_param_bytes {
                 oversized = true;
             }
+            // A private-marker byte after the first position
+            // is malformed however far into the run it sits
+            // (the params collect below is capped).
+            if matches!(input[j], b'?' | b'>' | b'=' | b'<') {
+                oversized = true;
+            }
         }
         j += 1;
     }
@@ -745,7 +919,9 @@ fn scan_csi(
     let mut intermediates: Vec<u8> = Vec::new();
     while j < limit && ((0x20..=0x2F).contains(&input[j]) || input[j] == 0x7F) {
         if input[j] != 0x7F {
-            intermediates.push(input[j]);
+            if intermediates.len() <= 8 {
+                intermediates.push(input[j]);
+            }
             if intermediates.len() > 8 {
                 oversized = true;
             }
@@ -754,16 +930,21 @@ fn scan_csi(
     }
     if j < limit && (0x40..=0x7E).contains(&input[j]) {
         let final_byte = input[j];
+        // Params are only consulted for the DECTST first
+        // field; cap the collect so a huge param run does
+        // not allocate proportionally (proof 14).
         let params: Vec<u8> = input
             [param_start + usize::from(private_marker.is_some())..intermediate_start]
             .iter()
             .copied()
             .filter(|&b| b != 0x7F)
+            .take(64)
             .collect();
         let kind = classify_csi(private_marker, &params, &intermediates, final_byte);
         let mut s = seq(kind, start, j + 1);
         s.final_byte = Some(final_byte);
         s.private_marker = private_marker;
+        s.intermediates = intermediates;
         s.truncated = oversized;
         if oversized {
             s.kind = SequenceKind::Malformed;
@@ -820,6 +1001,15 @@ pub(crate) fn classify_csi(
     intermediates: &[u8],
     final_byte: u8,
 ) -> SequenceKind {
+    // Parameter bytes are digits/';'/':' only (private
+    // marker already stripped): a second marker is
+    // malformed, not a default parameter (proof 14).
+    if !params
+        .iter()
+        .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
+    {
+        return SequenceKind::Malformed;
+    }
     // Queries first: several share finals with benign
     // operations and the distinction is exactly the
     // response-injection risk.
@@ -891,9 +1081,15 @@ pub(crate) fn classify_csi(
         b'm' => SequenceKind::Mode,
         b'A' | b'B' | b'C' | b'D' | b'E' | b'F' | b'G' | b'H' | b'f' | b'`' | b'a' | b'd'
         | b'e' | b'I' | b'Z' => SequenceKind::Cursor,
-        b'J' | b'K' | b'L' | b'M' | b'P' | b'X' | b'@' | b'S' | b'T' | b'b' | b'r' | b's'
-        | b'u' | b'g' => SequenceKind::Edit,
+        b'J' | b'K' | b'L' | b'M' | b'P' | b'X' | b'@' | b'S' | b'T' | b'b' | b'u' | b'g' => {
+            SequenceKind::Edit
+        }
         b'h' | b'l' => SequenceKind::Mode,
+        // DEC save/restore modes (CSI ? Pm s/r) are mode
+        // state, not the benign SCOSC/DECSTBM the ANSI
+        // finals are (proof 13).
+        b's' | b'r' if private == Some(b'?') => SequenceKind::Mode,
+        b's' | b'r' => SequenceKind::Edit,
         b't' => SequenceKind::Window,
         _ => SequenceKind::EscapeOther,
     }
@@ -1145,7 +1341,14 @@ pub enum ColorSpec {
 /// (`38:2::R:G:B`, `4:3`). An empty parameter list is a reset, per
 /// ECMA-48. Bounded: at most one attribute per parameter.
 pub fn parse_sgr(input: &[u8], sequence: &Sequence) -> Vec<SgrAttribute> {
-    if sequence.kind != SequenceKind::Sgr || sequence.private_marker.is_some() {
+    if sequence.kind != SequenceKind::Sgr
+        || sequence.private_marker.is_some()
+        || sequence.truncated
+        || sequence.osc_command.is_some()
+        || sequence.final_byte != Some(b'm')
+        || !sequence.intermediates.is_empty()
+        || sequence.end.saturating_sub(sequence.start) > MAX_CSI_PARAM_BYTES + 64
+    {
         return Vec::new();
     }
     // Verify the bytes really are a plain CSI ... m: a forged
@@ -1169,14 +1372,19 @@ pub fn parse_sgr(input: &[u8], sequence: &Sequence) -> Vec<SgrAttribute> {
     if body.last() != Some(&b'm')
         || !body[..body.len() - 1]
             .iter()
-            .all(|&b| (0x30..=0x3F).contains(&b) || b == 0x7F)
-        || matches!(body.first(), Some(b'?' | b'>' | b'=' | b'<'))
+            .all(|&b| b.is_ascii_digit() || matches!(b, b';' | b':') || b == 0x7F)
     {
         return Vec::new();
     }
     let params = sequence.csi_params(input);
     if params.is_empty() {
-        return vec![SgrAttribute::Reset];
+        // Only a genuinely empty parameter list (`CSI m`)
+        // is a reset; empty because the span was refused
+        // (oversized/forged) is not (proof 14).
+        if body.iter().all(|&b| b == 0x7F || b == b'm') {
+            return vec![SgrAttribute::Reset];
+        }
+        return Vec::new();
     }
     let mut out = Vec::with_capacity(params.len());
     let mut i = 0usize;

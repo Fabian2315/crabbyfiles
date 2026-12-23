@@ -168,6 +168,12 @@ app, the testing still owed before the app can be called done.
       Offline chief1111 tests cover create/verify round-trips
       for all nine algorithms, refusals, agent undo/redo
       algorithm preservation, and palette registry coverage on
+      Linux only. Sibling-manifest exclusion (2026-12-22,
+      chief lane 1): also confirm on a real download folder
+      shipping several manifests that creating one leaves the
+      siblings out (status skipped count) and both still
+      verify after either is regenerated; offline chief1811
+      tests cover exclusion/naming/keep-content boundaries on
       Linux only.
 ## Files folder customization owed (2026-12-22 05:11 EST, chief/0511-lane1b)
 - [ ] Real-Windows proof: desktop.ini written by Crabby
@@ -357,6 +363,10 @@ app, the testing still owed before the app can be called done.
       as unchecked boxes below
 
 ## Explorer PDF info dictionary + XMP sync (2026-12-22, chief lane 1)
+- [ ] XMP Dynamic Media (Album/Track/Composer) against real
+      media-tool packets (Adobe Bridge/Premiere/Audition,
+      ExifTool-written): read/edit/strip, re-opened in an
+      XMP-preferring reader; VM fixture tests only so far
 - [ ] XMP sync against real producers (Acrobat/Chrome/LibreOffice
       packets with extension schemas, linearized PDFs): managed
       properties rewritten, unknown RDF preserved, packet
@@ -1288,7 +1298,10 @@ app, the testing still owed before the app can be called done.
 - [ ] Real-Mac proof: libproc sampler, NET_RT_IFLIST2 + IOKit
       disk statistics — compile-checked only, never run on a Mac
 - [ ] Startup tab backends (XDG autostart, LaunchAgents, Windows
-      Run keys) on each real OS
+      Startup folders + registry Run/RunOnce + StartupApproved
+      read/write) on each real OS — Windows registry half landed
+      2026-12-22 compile-checked for x86_64-pc-windows-gnu with
+      pure-model Linux tests only, never run on real Windows
 - [ ] Tasks/export hardening on real Windows/macOS: startup
       scan caps, atomic toggle writes and canonical-parent
       refusal are Linux-tested with temp dirs/symlinks only;
@@ -6412,3 +6425,66 @@ app, the testing still owed before the app can be called done.
       shell spawn, and a drift check when Shell adds/renames
       a core page (hand mirror until a shared crate owns the
       catalog).
+## Browser extension cookies backing model (2026-12-22, chief/1641-1222-lane2b resumed 18:11)
+- [x] Offline targeted tests: `cargo test -p crabby-browser
+      --offline -j2 --lib -- extension_cookies extension_api`
+      -- 23 passed, 0 failed (11 new `extension_cookies`:
+      host-only/domain round trip, host-access gating,
+      getAll filters, overwrite/expired_overwrite/remove
+      causes, expiry purge + cap eviction causes, incognito
+      isolation + store listing, sameSite/prefix/public-
+      suffix rules, CHIPS partitionKey, hostile inputs,
+      persistence normal-only re-validated, 2,000-step seeded
+      hostile sweep; 1 new dispatch test: set/get/getAll/
+      remove/getAllCookieStores shaping, onChanged gated per
+      listener extension, strict detail validation, expiry
+      purge deliveries). Full `crabby-browser --lib`:
+      944 passed, 0 failed (932 base + 12 new); `rustfmt`
+      clean on touched modules, no new warnings (13
+      pre-existing crate warnings remain). Logs:
+      `~/workspace/chief-1811-1222-lane2-tests.log`,
+      `~/workspace/chief-1811-1222-lane2-full.log`.
+- [ ] Real-host proof still owed: shell adopting the API
+      host's jars into the live fetch/`document.cookie`
+      path, web `Set-Cookie` onChanged firing, extension
+      runtime executing code against the dispatch, and
+      Roshan's real-Windows Browser TLS ROOT-store retest
+      (not claimed here).
+
+## Mail Sieve extensions (2026-12-22, chief lane 3)
+- [x] Offline targeted tests `-j2`, isolated target dir,
+      `CARGO_INCREMENTAL=0`, debuginfo=0:
+      `cargo test --offline -p crabby-mail --lib sieve`
+      (result recorded in lane completion report; includes
+      bounded hostile-input tests: numeric overflow,
+      variable caps, glob star-bomb, duplicate/editheader/
+      include/foreverypart caps, CRLF injection refusal).
+- [ ] Real ManageSieve server proof owed: upload/checkscript
+      and server-side execution of the extension family
+      against a real server (Dovecot Pigeonhole or similar);
+      duplicate-ledger persistence, included-script storage,
+      and mailbox creation are host/server concerns not yet
+      exercised end to end.
+- [ ] GUI surface unchanged in this bundle; any future Sieve
+      extension editor UI owes Light/Dark/Glass screenshots.
+      Mail real-Windows launch retest still owed.
+## Backup partial/catalog surfaces (2026-12-22, chief lane 4, 18:11 cycle)
+- [x] Offline VM: `cargo test -p crabby-backup --offline -j2`
+      (isolated target, debuginfo=0) exit 0 -- 482 lib + 34
+      bin. New: job-shell hostile refusal (symlinked job /
+      snapshots dirs, bad slug, missing dir), sanitized
+      bounded report rows with exact totals (1,005 partials),
+      agent gating (discard needs can_prune), CLI arg
+      validation. CLI smoke on a fixture job dir: --partials
+      exit 1 with partial present / 0 clean, --catalog-check
+      exit 1 UNSOUND naming partial/unparseable/stray file,
+      --discard-partials min-age refusal exit 1 then discard
+      exit 0, missing job dir exit 2.
+- [ ] GUI partial/catalog dialog (Light/Dark/Glass
+      screenshots) and bus registration for
+      backup.partial_snapshots / catalog_check /
+      discard_partials still owed; facade + CLI only here.
+- [ ] Real Windows/macOS proof owed: discard a partial on a
+      real job directory (reparse-point snapshots refusal,
+      lock contention with a live backup), catalog check on
+      a pruned-prefix catalog. VM unit tests only so far.

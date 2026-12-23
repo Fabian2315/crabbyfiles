@@ -624,7 +624,14 @@ impl KittyCommand {
     /// known. `None` for PNG (size is whatever the file is).
     pub fn expected_raw_bytes(&self) -> Option<u64> {
         let bpp = self.format.bytes_per_pixel()?;
-        Some(self.width? as u64 * self.height? as u64 * bpp)
+        // Forged dimensions past the parser caps have no
+        // expected size; unchecked multiplication overflowed
+        // (panic in debug, wrap in release) at u32 extremes.
+        let (w, h) = (self.width?, self.height?);
+        if check_dim(w, h).is_err() {
+            return None;
+        }
+        Some(w as u64 * h as u64 * bpp)
     }
     pub fn is_transmission(&self) -> bool {
         matches!(
@@ -663,6 +670,26 @@ pub fn base64_decoded_len(text: &str) -> Result<usize, GraphicsError> {
             }
             _ => return Err(GraphicsError::Malformed("base64 alphabet violation")),
         }
+    }
+    // Canonical form: unused trailing bits in the final
+    // quantum must be zero, else the same bytes have a
+    // second spelling (`AB==` for 0x00) that lenient
+    // decoders accept and strict ones refuse (proof 14).
+    let val = |b: u8| -> u32 {
+        match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 0,
+        }
+    };
+    if padding == 2 && val(bytes[bytes.len() - 3]) & 0x0F != 0 {
+        return Err(GraphicsError::Malformed("base64 trailing bits set"));
+    }
+    if padding == 1 && val(bytes[bytes.len() - 2]) & 0x03 != 0 {
+        return Err(GraphicsError::Malformed("base64 trailing bits set"));
     }
     Ok(bytes.len() / 4 * 3 - padding)
 }
@@ -709,7 +736,10 @@ pub fn base64_decode_capped(text: &str, cap: usize) -> Result<Vec<u8>, GraphicsE
 /// Returns `None` for non-PNG / truncated input.
 pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     const SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
-    if bytes.len() < 24 || &bytes[..8] != SIG {
+    // Signature + complete IHDR chunk (length, type, 13
+    // data bytes, CRC): a 24-byte prefix is a truncated
+    // header, not a probe result (proof 14).
+    if bytes.len() < 33 || &bytes[..8] != SIG {
         return None;
     }
     // First chunk must be a 13-byte IHDR.
@@ -718,7 +748,8 @@ pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
     let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
     let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
-    if w == 0 || h == 0 {
+    // Dimensions past the image caps are not usable here.
+    if check_dim(w, h).is_err() {
         return None;
     }
     Some((w, h))
@@ -830,6 +861,15 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
                 'x' => cmd.x_offset = num(100_000)?, // delete-by-cell x
                 'y' => cmd.y_offset = num(100_000)?,
                 'z' => {
+                    // Canonical decimal: no `+5`, `05`, `-0`.
+                    let digits = value.strip_prefix('-').unwrap_or(value);
+                    if digits.is_empty()
+                        || !digits.bytes().all(|b| b.is_ascii_digit())
+                        || (digits.len() > 1 && digits.starts_with('0'))
+                        || value == "-0"
+                    {
+                        return Err(GraphicsError::Malformed("kitty z value"));
+                    }
                     cmd.z = value
                         .parse::<i32>()
                         .map_err(|_| GraphicsError::Malformed("kitty z value"))?;
@@ -1241,6 +1281,21 @@ impl ImageStore {
         source: &'static str,
     ) -> Result<StoreReport, GraphicsError> {
         check_dim(width, height)?;
+        // Placement/source/id are refused outside their
+        // domains, not clamped into a footprint or label
+        // the caller did not ask for (proof 14).
+        if cols == 0 || cols > MAX_PLACEMENT_CELLS || rows == 0 || rows > MAX_PLACEMENT_CELLS {
+            return Err(GraphicsError::Malformed("placement cells out of range"));
+        }
+        if !matches!(source, "sixel" | "kitty") {
+            return Err(GraphicsError::Malformed("unknown image source"));
+        }
+        if id == Some(0) {
+            return Err(GraphicsError::Malformed("image id 0 is reserved"));
+        }
+        if z.unsigned_abs() > 1_000_000 {
+            return Err(GraphicsError::Malformed("image z out of range"));
+        }
         let rgba = width as u64 * height as u64 * 4;
         if rgba > self.budget_bytes {
             return Err(GraphicsError::TooLarge {
@@ -1267,8 +1322,8 @@ impl ImageStore {
             width,
             height,
             rgba_bytes: rgba,
-            cols: cols.clamp(1, MAX_PLACEMENT_CELLS),
-            rows: rows.clamp(1, MAX_PLACEMENT_CELLS),
+            cols,
+            rows,
             z,
             source,
             last_used: self.clock,
@@ -1459,6 +1514,8 @@ mod tests {
         png.extend_from_slice(b"IHDR");
         png.extend_from_slice(&640u32.to_be_bytes());
         png.extend_from_slice(&480u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]); // rest of IHDR
+        png.extend_from_slice(&[0, 0, 0, 0]); // CRC
         assert_eq!(png_dimensions(&png), Some((640, 480)));
         assert_eq!(png_dimensions(b"not a png at all......"), None);
         assert_eq!(png_dimensions(&png[..10]), None);

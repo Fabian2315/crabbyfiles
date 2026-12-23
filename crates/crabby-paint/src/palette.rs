@@ -25,8 +25,8 @@
 //! rather than CIE Lab, and dithering is the classic
 //! left-to-right Floyd–Steinberg (no serpentine scan).
 
-use crate::canonical::is_invisible_name_char;
-use crate::canvas::{clamp_or, Canvas};
+use crate::canonical::{is_canonical_unsigned, is_invisible_name_char};
+use crate::canvas::{clamp_or, Canvas, MAX_CANVAS_DIM};
 
 /// Most colours a palette may hold (`.gpl` files in the wild
 /// stay well under this; the cap stops a hostile file from
@@ -174,8 +174,15 @@ impl Palette {
                     // Columns is a count other tools lay out
                     // by; a non-numeric/zero value is corrupt,
                     // not a header to wave through.
-                    match rest.trim().parse::<u32>() {
-                        Ok(n) if (1..=1024).contains(&n) => {}
+                    // Canonical spelling only: `+8`/`08` are
+                    // not counts any editor writes (proof 14).
+                    match rest
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|_| is_canonical_unsigned(rest.trim()))
+                    {
+                        Some(n) if (1..=1024).contains(&n) => {}
                         _ => {
                             return Err(format!(
                                 "line {line_no}: Columns is not a count in 1..=1024"
@@ -218,6 +225,12 @@ impl Palette {
                 let tok = parts
                     .next()
                     .ok_or_else(|| format!("line {line_no}: expected 'R G B'"))?;
+                // Canonical unsigned spelling: `+255` and
+                // `0255` are silently-repaired variants no
+                // editor emits (proof round 14).
+                if !is_canonical_unsigned(tok) {
+                    return Err(format!("line {line_no}: '{tok}' is not a channel value"));
+                }
                 let v: i64 = tok
                     .parse()
                     .map_err(|_| format!("line {line_no}: '{tok}' is not a channel value"))?;
@@ -232,17 +245,27 @@ impl Palette {
             // purely numeric token is a would-be fourth
             // channel, not a name (proof round 11).
             for tok in parts {
-                if tok.len() == 7
+                // Any hex-looking token is a second colour
+                // specification, not a name: only the exact
+                // agreeing #RRGGBB spelling is tolerated
+                // (proof round 13: #F00 / #FF0000FF posed as
+                // names while contradicting the triple).
+                if tok.len() > 1
                     && tok.starts_with('#')
                     && tok[1..].chars().all(|c| c.is_ascii_hexdigit())
                 {
-                    let hex = u32::from_str_radix(&tok[1..], 16).unwrap_or(0);
-                    if hex != (chan[0] << 16) | (chan[1] << 8) | chan[2] {
+                    let agrees = tok.len() == 7
+                        && u32::from_str_radix(&tok[1..], 16).unwrap_or(0)
+                            == (chan[0] << 16) | (chan[1] << 8) | chan[2];
+                    if !agrees {
                         return Err(format!(
                             "line {line_no}: hex {tok:?} contradicts the RGB triple"
                         ));
                     }
-                } else if tok.parse::<i64>().is_ok() {
+                } else if is_numeric_token(tok) {
+                    // Floats, exponents, signed and overflowing
+                    // integers are would-be fourth channels too,
+                    // not names (proof round 13).
                     return Err(format!(
                         "line {line_no}: unexpected numeric token {tok:?} after RGB triple"
                     ));
@@ -259,6 +282,20 @@ impl Palette {
         }
         Ok(Palette { name, colors })
     }
+}
+
+/// A token that reads as a number (integer, float,
+/// exponent, signed, or overflowing) rather than a name.
+fn is_numeric_token(tok: &str) -> bool {
+    let mut chars = tok.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_digit() || matches!(c, '+' | '-' | '.') => {}
+        _ => return false,
+    }
+    tok.chars().any(|c| c.is_ascii_digit())
+        && tok
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'))
 }
 
 /// Strip control characters/newlines and cap length, so a
@@ -398,10 +435,11 @@ pub fn hsl_to_argb(hue: f32, sat: f32, lightness: f32) -> u32 {
 /// A canvas with no such pixels yields an empty palette.
 pub fn extract_palette(canvas: &Canvas, max_colors: usize) -> Palette {
     let max_colors = max_colors.clamp(1, 256);
-    if !canvas.buffer_matches() {
-        // Declared geometry disagrees with the buffer:
-        // sampling the orphan pixels would invent a
-        // palette for a canvas that does not exist.
+    if !canvas.is_consistent() {
+        // Declared geometry disagrees with the buffer (or a
+        // side is past the canvas cap): sampling the orphan
+        // pixels would invent a palette for a canvas that
+        // does not exist (proof round 14).
         return Palette::new("Extracted", Vec::new());
     }
     let total = canvas.pixels.len();
@@ -479,6 +517,9 @@ impl Canvas {
     /// empty palette changes nothing.
     pub fn quantize_to_palette(&mut self, palette: &Palette, dither: bool) -> usize {
         if palette.colors.is_empty() || self.width == 0 || self.height == 0 {
+            return 0;
+        }
+        if self.width > MAX_CANVAS_DIM || self.height > MAX_CANVAS_DIM {
             return 0;
         }
         let (w, h) = (self.width as i32, self.height as i32);

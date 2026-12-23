@@ -316,6 +316,8 @@ pub mod project;
 pub mod proof10;
 pub mod proof11;
 pub mod proof12;
+pub mod proof13;
+pub mod proof14;
 pub mod proof2;
 pub mod proof3;
 pub mod proof4;
@@ -473,8 +475,8 @@ pub use svg::{
 pub use atlas::{
     manifest_text, next_power_of_two, pack_sprites, parse_manifest, plan_batch_exports,
     render_atlas, sanitize_sprite_name, standard_batch_variants, AtlasPlan, BatchExportItem,
-    PlacedSprite, SpriteSpec, MAX_ATLAS_DIM, MAX_BATCH_VARIANTS, MAX_MANIFEST_BYTES, MAX_SPRITES,
-    MAX_SPRITE_NAME_CHARS,
+    PlacedSprite, SpriteSpec, MAX_ATLAS_DIM, MAX_ATLAS_PIXELS, MAX_BATCH_VARIANTS,
+    MAX_MANIFEST_BYTES, MAX_SPRITES, MAX_SPRITE_NAME_CHARS,
 };
 pub use brush_engine::{
     apply_stamps, paint_textured_stroke, plan_stroke, sanitize_preset_name, BrushPreset, Stamp,
@@ -713,7 +715,8 @@ pub use leap20::{
     ReactionReport, ScalarField, SdfShape, Sinogram, StereoReport, StereoSpec, MAX_CA_STEPS,
     MAX_CENSUS_RADIUS, MAX_CLUSTER_POINTS, MAX_DISPARITY, MAX_EIGEN_DIM, MAX_FACTOR_RANK,
     MAX_HIERARCHICAL_POINTS, MAX_LEAP20_PIXELS, MAX_LEAP20_WORK, MAX_MATRIX_ENTRIES,
-    MAX_NMF_ITERATIONS, MAX_RADON_ANGLES, MAX_SDF_PRIMITIVES, MAX_VOLUME_VOXELS,
+    MAX_NMF_ITERATIONS, MAX_RADON_ANGLES, MAX_SDF_PRIMITIVES, MAX_SGM_VOLUME_ENTRIES,
+    MAX_VOLUME_VOXELS,
 };
 
 pub use leap21::{

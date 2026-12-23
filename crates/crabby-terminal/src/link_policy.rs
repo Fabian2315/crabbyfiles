@@ -342,7 +342,11 @@ fn parse_host_port(host_port: &str) -> Option<(String, Option<u16>)> {
         if after.is_empty() {
             return Some((host.to_string(), None));
         }
-        let port = after.strip_prefix(':')?.parse::<u16>().ok()?;
+        let port_raw = after.strip_prefix(':')?;
+        if port_raw.len() > 1 && port_raw.starts_with('0') {
+            return None;
+        }
+        let port = crate::proof2::parse_small_decimal(port_raw, 65_535)? as u16;
         return Some((host.to_string(), Some(port)));
     }
     match host_port.rsplit_once(':') {
@@ -351,7 +355,10 @@ fn parse_host_port(host_port: &str) -> Option<(String, Option<u16>)> {
             // the authority is malformed: folding
             // `example.com:abc` into the host string planned
             // an Open for a host no resolver would accept.
-            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            if port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || (port_str.len() > 1 && port_str.starts_with('0'))
+            {
                 return None;
             }
             let port = crate::proof2::parse_small_decimal(port_str, 65_535)?;

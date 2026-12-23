@@ -247,9 +247,11 @@ mod tests {
         let explained = explain_query(&format!("{secret} {secret} -{secret}"));
         let rendered = format!("{explained:?}");
         assert!(!rendered.contains("ghp_"), "{rendered}");
-        // Ordinary queries still explain verbatim.
+        // Ordinary queries still explain verbatim in the
+        // fields; Debug is counts-only (proof12).
         let plain = explain_query("release release -draft");
-        assert!(format!("{plain:?}").contains("release"));
+        assert!(plain.terms.iter().any(|t| t.value == "release"));
+        assert!(!format!("{plain:?}").contains("release"));
         // Term flood is capped with a warning, not quadratic.
         let flood = (0..5_000)
             .map(|i| format!("-term{i}"))

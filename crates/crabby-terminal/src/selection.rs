@@ -466,13 +466,23 @@ pub fn prepare_paste(text: &str, bracketed: bool) -> String {
 pub fn paste_submits(text: &str) -> bool {
     // A newline submits whatever non-blank text precedes it
     // on its line; text after the last newline is only typed.
-    let mut line_start = 0;
-    for (i, c) in text.char_indices() {
+    // Blank is defined the way the paste path + shell see
+    // it: sanitize_paste strips controls (except tab), and
+    // only ASCII space/tab are shell whitespace. NBSP-family
+    // chars survive paste and are not IFS whitespace, so a
+    // line containing only NBSP still submits a command
+    // (proof14 late audit).
+    let mut line_has_content = false;
+    for c in text.chars() {
         if c == '\r' || c == '\n' {
-            if !text[line_start..i].trim().is_empty() {
+            if line_has_content {
                 return true;
             }
-            line_start = i + c.len_utf8();
+            line_has_content = false;
+        } else if c == ' ' || c == '\t' || c.is_control() {
+            // Blank or stripped by sanitize_paste.
+        } else {
+            line_has_content = true;
         }
     }
     false

@@ -380,6 +380,8 @@ impl AgentApi {
 
     /// Soonest finishing running timer: (id, ends_at_unix).
     /// Paused/idle/finished timers have no finish instant.
+    /// The whole-second finish rounds up: a timer ending
+    /// at now+60.5s has not finished at now+60.
     pub fn next_timer(&self, now_unix: i64) -> Result<Option<(u64, i64)>, String> {
         self.read_gate()?;
         let _ = now_unix;
@@ -387,7 +389,14 @@ impl AgentApi {
             .timers
             .iter()
             .filter(|t| t.state == TimerState::Running)
-            .filter_map(|t| t.ends_at_ms().map(|end| (t.id, end.div_euclid(1000))))
+            .filter_map(|t| {
+                t.ends_at_ms().map(|end| {
+                    (
+                        t.id,
+                        end.div_euclid(1000) + i64::from(end.rem_euclid(1000) != 0),
+                    )
+                })
+            })
             .min_by_key(|(_, end)| *end))
     }
 
@@ -2698,14 +2707,25 @@ impl AgentApi {
                 "focus phase is running; pause or skip it before reconfiguring".into(),
             );
         }
-        // Reconfiguring a paused focus phase would credit
-        // the new configured length on completion, however
-        // little of it actually ran (or erase elapsed time
-        // when shrinking): refuse until it finishes/skips.
-        if self.focus.state == TimerState::Paused
-            && self.focus.phase == crate::model::FocusPhase::Focus
-            && focus_minutes != self.focus.focus_minutes
-        {
+        // Reconfiguring a paused phase's own length would
+        // credit the new configured length on completion,
+        // however little of it actually ran (or erase
+        // elapsed time when shrinking); the model defers
+        // such a change, so applying it here would also
+        // make the audit claim a change that never happened
+        // (proof round 13, paused break). Refuse until the
+        // phase finishes/skips.
+        let paused_phase_length_changed = self.focus.state == TimerState::Paused
+            && match self.focus.phase {
+                crate::model::FocusPhase::Focus => focus_minutes != self.focus.focus_minutes,
+                crate::model::FocusPhase::ShortBreak => {
+                    short_break_minutes != self.focus.short_break_minutes
+                }
+                crate::model::FocusPhase::LongBreak => {
+                    long_break_minutes != self.focus.long_break_minutes
+                }
+            };
+        if paused_phase_length_changed {
             return self.refuse(
                 now,
                 "configure_focus",

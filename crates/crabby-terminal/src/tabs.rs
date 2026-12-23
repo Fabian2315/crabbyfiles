@@ -33,7 +33,8 @@ pub fn sanitize_tab_title(title: &str, fallback: &str) -> String {
         let mut chars = 0usize;
         let mut pending_space = false;
         let mut truncated = false;
-        for ch in s.chars() {
+        // Bounded examined input (proof14 late audit).
+        for ch in s.chars().take(4096) {
             // Shared spoof-format set: the narrow copy kept
             // tag/deprecated format controls and stripped
             // legitimate ZWJ/ZWNJ from titles.

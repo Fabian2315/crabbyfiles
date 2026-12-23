@@ -231,17 +231,33 @@ impl Gallery {
         // keeping them made len/current/navigation revisit
         // the same file (or no file) as distinct stops.
         // The selected photo's identity survives filtering.
-        let selected = paths.get(index).cloned();
+        // An empty selected path has no identity: it
+        // normalises to "." and stole the selection from
+        // a real photo when "." was also present.
+        let selected = paths
+            .get(index)
+            .filter(|p| !p.as_os_str().is_empty())
+            .cloned();
+        // Lexical-alias identity, as in recents/library:
+        // /p/a.jpg, /p/./a.jpg and /p/x/../a.jpg are one
+        // stop, not three.
         let mut seen: std::collections::HashSet<PathBuf> = Default::default();
         let mut paths: Vec<PathBuf> = paths
             .into_iter()
-            .filter(|p| !p.as_os_str().is_empty() && seen.insert(p.clone()))
+            .filter(|p| {
+                !p.as_os_str().is_empty() && seen.insert(crate::library::normalized_path(p))
+            })
             .collect();
         if paths.is_empty() {
             return Self { paths, index: 0 };
         }
         let index = selected
-            .and_then(|sel| paths.iter().position(|p| *p == sel))
+            .and_then(|sel| {
+                let sel = crate::library::normalized_path(&sel);
+                paths
+                    .iter()
+                    .position(|p| crate::library::normalized_path(p) == sel)
+            })
             .unwrap_or_else(|| index.min(paths.len() - 1));
         // The gallery cap holds however the gallery was
         // constructed, not only on the scan/agent paths; an
@@ -261,45 +277,61 @@ impl Gallery {
         }
         Self { paths, index }
     }
+    /// Distinct non-empty photos, in order. `paths` is a
+    /// public field: a forged vec of empties/duplicates
+    /// must not navigate them as distinct stops, the
+    /// same filtering `new` applies.
+    fn effective(&self) -> Vec<&Path> {
+        let mut seen: std::collections::HashSet<PathBuf> = Default::default();
+        self.paths
+            .iter()
+            .filter(|p| {
+                !p.as_os_str().is_empty() && seen.insert(crate::library::normalized_path(p))
+            })
+            .map(|p| p.as_path())
+            .collect()
+    }
     pub fn len(&self) -> usize {
-        self.paths.len()
+        self.effective().len()
     }
     pub fn is_empty(&self) -> bool {
-        self.paths.is_empty()
+        self.effective().is_empty()
     }
     pub fn current(&self) -> Option<&Path> {
         // index is a public field: a forged value must
         // agree with navigation's normalised position,
         // not report no current photo while next/prev
         // step from somewhere.
-        if self.paths.is_empty() {
+        let paths = self.effective();
+        if paths.is_empty() {
             return None;
         }
-        self.paths
-            .get(self.index % self.paths.len())
-            .map(|p| p.as_path())
+        paths.get(self.index % paths.len()).copied()
     }
     /// Advance with wrap; returns whether the selection changed.
     pub fn next(&mut self) -> bool {
-        if self.paths.len() < 2 {
+        let len = self.effective().len();
+        if len < 2 {
             return false;
         }
         // index is a public field: usize::MAX + 1 panicked.
-        self.index = (self.index % self.paths.len() + 1) % self.paths.len();
+        self.index = (self.index % len + 1) % len;
         true
     }
     pub fn prev(&mut self) -> bool {
-        if self.paths.len() < 2 {
+        let len = self.effective().len();
+        if len < 2 {
             return false;
         }
-        self.index = (self.index % self.paths.len() + self.paths.len() - 1) % self.paths.len();
+        self.index = (self.index % len + len - 1) % len;
         true
     }
     pub fn select(&mut self, index: usize) -> bool {
-        if index >= self.paths.len() {
+        let len = self.effective().len();
+        if index >= len {
             return false;
         }
-        if !self.paths.is_empty() && index == self.index % self.paths.len() {
+        if len > 0 && index == self.index % len {
             self.index = index;
             return false;
         }

@@ -241,6 +241,7 @@ pub fn plan_handoff(
         // text or collect unbounded candidates. Stopping
         // early is reported as truncation.
         let mut charged = 0usize;
+        let mut seen_ids: HashSet<u64> = HashSet::new();
         let mut all: Vec<&Entry> = Vec::new();
         for entry in &history.entries {
             if entry.sensitive {
@@ -254,7 +255,10 @@ pub fn plan_handoff(
                 break;
             }
             charged = charged.saturating_add(entry.text.len());
-            if !entry.is_sensitive() {
+            // A duplicate-id history must not produce a
+            // plan its own frame builder rejects: first
+            // copy of an id wins, as history.get resolves.
+            if !entry.is_sensitive() && seen_ids.insert(entry.id) {
                 all.push(entry);
             }
         }
@@ -268,7 +272,10 @@ pub fn plan_handoff(
                 continue;
             }
             if let Some(entry) = history.get(*id) {
-                if !entry.is_sensitive() {
+                // Length first: an over-cap hand-built
+                // entry is silently absent like a sensitive
+                // one, never sensitivity-scanned whole.
+                if entry.text.len() <= crate::model::MAX_ENTRY_BYTES && !entry.is_sensitive() {
                     candidates.push(entry);
                 }
             }

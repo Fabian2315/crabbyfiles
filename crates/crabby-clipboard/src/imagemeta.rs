@@ -65,6 +65,9 @@ pub struct PngMeta {
     /// An IEND chunk was seen. Without it the stream is
     /// truncated however cleanly it ends.
     pub seen_iend: bool,
+    /// A non-empty IDAT chunk was seen. Without image
+    /// data the stream is a header, not an intact image.
+    pub seen_idat: bool,
     pub truncated: bool,
 }
 
@@ -179,10 +182,12 @@ pub fn png_metadata(bytes: &[u8]) -> Result<PngMeta, String> {
         has_transparency: false,
         animated: false,
         seen_iend: false,
+        seen_idat: false,
         truncated: false,
     };
     let mut pos = 8usize;
     let mut seen_ihdr = false;
+    let mut seen_plte = false;
     while pos < bytes.len() {
         if meta.chunks.len() >= MAX_PNG_CHUNKS {
             meta.truncated = true;
@@ -267,6 +272,8 @@ pub fn png_metadata(bytes: &[u8]) -> Result<PngMeta, String> {
             }
             "tRNS" => meta.has_transparency = true,
             "acTL" => meta.animated = true,
+            "PLTE" => seen_plte = true,
+            "IDAT" if len > 0 => meta.seen_idat = true,
             _ => {}
         }
         if meta.color_type == 4 || meta.color_type == 6 {
@@ -275,6 +282,11 @@ pub fn png_metadata(bytes: &[u8]) -> Result<PngMeta, String> {
         let is_iend = kind == "IEND";
         if is_iend {
             meta.seen_iend = true;
+            if len != 0 {
+                // IEND is defined empty; a payload-bearing
+                // IEND is corrupt, not intact.
+                meta.truncated = true;
+            }
         }
         meta.chunks.push(PngChunk { kind, len, crc_ok });
         pos = data_end + 4;
@@ -287,6 +299,10 @@ pub fn png_metadata(bytes: &[u8]) -> Result<PngMeta, String> {
     }
     if !meta.seen_iend {
         // Stream ended (cleanly or not) before IEND.
+        meta.truncated = true;
+    }
+    if meta.color_type == 3 && !seen_plte {
+        // Palette image with no palette cannot render.
         meta.truncated = true;
     }
     Ok(meta)
@@ -321,6 +337,9 @@ pub struct JpegMeta {
     pub seen_sos: bool,
     /// An end-of-image marker terminated the scan data.
     pub seen_eoi: bool,
+    /// Entropy bytes between the SOS header and EOI. Zero
+    /// means the scan carries no image data.
+    pub scan_bytes: usize,
     pub truncated: bool,
 }
 
@@ -547,6 +566,7 @@ pub fn jpeg_metadata(bytes: &[u8]) -> Result<JpegMeta, String> {
         has_jfif: false,
         seen_sos: false,
         seen_eoi: false,
+        scan_bytes: 0,
         truncated: false,
     };
     let mut pos = 2usize;
@@ -586,12 +606,14 @@ pub fn jpeg_metadata(bytes: &[u8]) -> Result<JpegMeta, String> {
                     break;
                 }
             };
+            let entropy_start = scan;
             while scan + 1 < bytes.len() {
                 if bytes[scan] == 0xFF {
                     match bytes[scan + 1] {
                         0x00 | 0xD0..=0xD7 => scan += 2, // stuffed / restart
                         0xD9 => {
                             meta.seen_eoi = true;
+                            meta.scan_bytes = scan - entropy_start;
                             break;
                         }
                         0xFF => scan += 1, // fill byte
@@ -826,7 +848,7 @@ pub fn image_meta_report(bytes: &[u8]) -> Result<ImageMetaReport, String> {
             detail: m.summary(),
             has_gps: false,
             text_chunks: m.text_chunks.len(),
-            intact: m.all_crc_ok() && m.seen_iend && !m.truncated,
+            intact: m.all_crc_ok() && m.seen_iend && m.seen_idat && !m.truncated,
         })
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
         let m = jpeg_metadata(bytes)?;
@@ -837,7 +859,7 @@ pub fn image_meta_report(bytes: &[u8]) -> Result<ImageMetaReport, String> {
             detail: m.summary(),
             has_gps: m.exif.as_ref().is_some_and(|e| e.has_gps),
             text_chunks: 0,
-            intact: m.seen_sos && m.seen_eoi && !m.truncated,
+            intact: m.seen_sos && m.seen_eoi && m.scan_bytes > 0 && !m.truncated,
         })
     } else {
         Err("unsupported image format for metadata".into())

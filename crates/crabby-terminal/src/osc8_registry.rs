@@ -112,8 +112,16 @@ pub fn parse_params(params: &str) -> Osc8Params {
     if params.is_empty() {
         return out;
     }
+    // Bounded work: an over-long parameter string is
+    // refused whole (no trusted id from its prefix, dropped
+    // count does not grow with the hostile tail).
+    if params.len() > 4096 {
+        out.dropped = 1;
+        return out;
+    }
     for pair in params.split(':') {
         if pair.is_empty() {
+            out.dropped += 1;
             continue;
         }
         let Some((key, value)) = pair.split_once('=') else {
@@ -127,7 +135,7 @@ pub fn parse_params(params: &str) -> Osc8Params {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             || value
                 .chars()
-                .any(|c| c.is_control() || crate::proof2::is_hidden_format(c))
+                .any(|c| c.is_control() || c.is_whitespace() || crate::proof2::is_hidden_format(c))
         {
             out.dropped += 1;
             continue;
@@ -140,6 +148,8 @@ pub fn parse_params(params: &str) -> Osc8Params {
             } else {
                 out.dropped += 1; // duplicate id: first wins
             }
+        } else if out.custom.iter().any(|(k, _)| k == key) {
+            out.dropped += 1; // duplicate custom key
         } else if out.custom.len() < MAX_PARAMS && value.len() <= MAX_ID_BYTES {
             out.custom.push((key.to_string(), value.to_string()));
         } else {
@@ -351,8 +361,13 @@ impl Osc8Registry {
                         explicit_id: a.explicit_id,
                     });
                 }
+                // A close a million rows later must not
+                // fill the registry with sentinel spans
+                // (proof 13): record at most a bounded
+                // run of intermediate rows.
                 let mut r = a.start_row.saturating_add(1);
-                while r < row && self.spans.len() < MAX_SPANS {
+                let row_cap = row.min(a.start_row.saturating_add(512));
+                while r < row_cap && self.spans.len() < MAX_SPANS {
                     self.spans.push(LinkSpan {
                         row: r,
                         col_start: 0,

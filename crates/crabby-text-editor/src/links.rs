@@ -202,10 +202,17 @@ impl LinkReport {
     /// Resolve a reference/footnote label to its definition
     /// target (first definition wins, as in Markdown).
     pub fn resolve(&self, label: &str) -> Option<&str> {
+        // Reference definitions win over footnote definitions
+        // sharing a label (proof13).
+        self.resolve_kind(label, false)
+            .or_else(|| self.resolve_kind(label, true))
+    }
+
+    fn resolve_kind(&self, label: &str, footnote: bool) -> Option<&str> {
         let want = normalize_label(label);
         self.definitions
             .iter()
-            .find(|d| d.label == want)
+            .find(|d| d.label == want && d.footnote == footnote)
             .map(|d| d.target.as_str())
     }
 
@@ -215,7 +222,12 @@ impl LinkReport {
         if let Some(t) = &link.target {
             return Some(t.as_str());
         }
-        link.label.as_deref().and_then(|l| self.resolve(l))
+        // A reference use must not resolve to a footnote
+        // definition (or vice versa): the scanner keys
+        // definitions by (label, footnote) (proof13).
+        link.label
+            .as_deref()
+            .and_then(|l| self.resolve_kind(l, link.kind == LinkKind::FootnoteUse))
     }
 
     pub fn diagnostics_of(&self, kind: LinkDiagKind) -> usize {
@@ -248,13 +260,74 @@ pub fn normalize_label(label: &str) -> String {
     out
 }
 
+/// Decode the forms CommonMark decodes in a link
+/// destination before it becomes an href: backslash escapes
+/// of ASCII punctuation and character references
+/// (`javascript&#58;`, `javascript\:`). Classifying the raw
+/// spelling reported both as clean relative paths (proof13).
+fn decode_destination(target: &str) -> String {
+    let mut out = String::with_capacity(target.len());
+    let mut chars = target.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.peek() {
+                Some(&next) if next.is_ascii_punctuation() => {
+                    out.push(next);
+                    chars.next();
+                }
+                _ => out.push('\\'),
+            },
+            '&' => {
+                let rest: String = chars.clone().take(12).collect();
+                let decoded = rest.find(';').and_then(|semi| {
+                    let body = &rest[..semi];
+                    let value = if let Some(hex) =
+                        body.strip_prefix("#x").or_else(|| body.strip_prefix("#X"))
+                    {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else if let Some(dec) = body.strip_prefix('#') {
+                        dec.parse::<u32>().ok()
+                    } else {
+                        match body {
+                            "colon" => Some(':' as u32),
+                            "Tab" => Some('\t' as u32),
+                            "NewLine" => Some('\n' as u32),
+                            "sol" => Some('/' as u32),
+                            "bsol" => Some('\\' as u32),
+                            "amp" => Some('&' as u32),
+                            "lt" => Some('<' as u32),
+                            "gt" => Some('>' as u32),
+                            "quot" => Some('"' as u32),
+                            "apos" => Some('\'' as u32),
+                            _ => None,
+                        }
+                    }?;
+                    char::from_u32(value).map(|ch| (ch, semi + 1))
+                });
+                match decoded {
+                    Some((ch, consumed)) => {
+                        out.push(ch);
+                        for _ in 0..consumed {
+                            chars.next();
+                        }
+                    }
+                    None => out.push('&'),
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Classify a link target.
 pub fn classify_target(target: &str) -> TargetKind {
     // Browsers strip leading C0/space and remove tab/LF/CR
     // anywhere in a URL before scheme parsing, so
     // `java\tscript:` and `\u{1}javascript:` execute as
     // javascript:. Classify the cleaned form, not the raw.
-    let cleaned: String = target
+    let decoded = decode_destination(target);
+    let cleaned: String = decoded
         .trim_start_matches(|c: char| (c as u32) <= 0x20)
         .chars()
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
@@ -1332,5 +1405,39 @@ mod tests {
             "took {:?}",
             start.elapsed()
         );
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_entity_and_escape_javascript_not_clean() {
+        for text in [
+            "[x](javascript&#58;alert)\n",
+            "[x](javascript\\:alert)\n",
+            "[x](javascript&#x3a;alert)\n",
+        ] {
+            let report = audit_links(text);
+            assert_eq!(report.stats.unsafe_targets, 1, "{text}");
+            assert!(!report.is_clean(), "{text}");
+        }
+    }
+    #[test]
+    fn proof13_reference_does_not_resolve_to_footnote() {
+        let report = audit_links("[^a]: note text\n[x][a]\n[a]: /url\n");
+        let link = report
+            .links
+            .iter()
+            .find(|l| l.kind == LinkKind::Reference)
+            .expect("reference link");
+        assert_eq!(report.effective_target(link), Some("/url"));
+        let report = audit_links("[^a]: note text\n[x][a]\n");
+        let link = report
+            .links
+            .iter()
+            .find(|l| l.kind == LinkKind::Reference)
+            .expect("reference link");
+        assert_eq!(report.effective_target(link), None);
     }
 }

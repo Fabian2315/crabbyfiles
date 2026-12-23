@@ -1944,6 +1944,31 @@ fn edtf_year_bounds17(year: i64) -> Option<(CivilDate, CivilDate)> {
     Some((CivilDate::new(year, 1, 1)?, CivilDate::new(year, 12, 31)?))
 }
 
+/// Strip one component qualifier (`?` uncertain, `~`
+/// approximate, `%` both) prefixing a date component, as
+/// in `1985-?04-12`. Stacked qualifiers are refused.
+fn strip_component_qualifier17<'a>(
+    part: &'a str,
+    uncertain: &mut bool,
+    approximate: &mut bool,
+) -> Option<&'a str> {
+    let mut chars = part.chars();
+    match chars.next() {
+        Some('?') => *uncertain = true,
+        Some('~') => *approximate = true,
+        Some('%') => {
+            *uncertain = true;
+            *approximate = true;
+        }
+        _ => return Some(part),
+    }
+    let rest = chars.as_str();
+    if rest.starts_with(['?', '~', '%']) {
+        return None;
+    }
+    Some(rest)
+}
+
 fn parse_digits17(text: &str) -> Option<i64> {
     if text.is_empty() || text.len() > 12 || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -1982,6 +2007,8 @@ pub fn edtf_parse17(text: &str) -> Option<EdtfDate17> {
     if body.ends_with(['?', '~', '%']) {
         return None; // stacked qualifiers
     }
+    // A qualifier before the year component (?1985-04-12).
+    body = strip_component_qualifier17(body, &mut uncertain, &mut approximate)?;
     // Extended year: Y-12345 / Y12345 (sign optional).
     if let Some(rest) = body.strip_prefix('Y') {
         let (sign, digits) = match rest.strip_prefix('-') {
@@ -2062,7 +2089,7 @@ pub fn edtf_parse17(text: &str) -> Option<EdtfDate17> {
             season: None,
         });
     }
-    let month_part = parts[1];
+    let month_part = strip_component_qualifier17(parts[1], &mut uncertain, &mut approximate)?;
     if month_part == "XX" {
         if parts.len() > 2 {
             return None;
@@ -2123,7 +2150,7 @@ pub fn edtf_parse17(text: &str) -> Option<EdtfDate17> {
             season: None,
         });
     }
-    let day_part = parts[2];
+    let day_part = strip_component_qualifier17(parts[2], &mut uncertain, &mut approximate)?;
     if day_part == "XX" {
         return Some(EdtfDate17 {
             precision: EdtfPrecision17::Day,

@@ -31,7 +31,7 @@ fn push(fields: &mut Fields, label: &str, value: String) {
         .chars()
         .filter(|c| {
             !c.is_control()
-                && !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                && !matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
         })
         .take(MAX_FIELD_CHARS)
         .collect();
@@ -243,17 +243,16 @@ pub(crate) fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
                 continue;
             }
             if marker == 0xD9 {
-                // Anything EXIF-shaped after EOI is appended
-                // data; if a header block also exists the two
-                // conflict, and alone it is not this image's
-                // metadata.
-                let tail = &data[marker_at + 1..];
-                if tail.windows(6).any(|w| w == b"Exif\0\0") {
+                // Any trailing bytes after EOI are appended
+                // data strip/embed refuse; reporting the
+                // header EXIF as the whole story disagreed.
+                if marker_at + 1 != data.len() {
                     return None;
                 }
                 return found;
             }
-            if marker == 0x00 {
+            if marker == 0x00 || marker == 0xD8 {
+                // Nested SOI is not a segment.
                 return None;
             }
             if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
@@ -279,8 +278,10 @@ pub(crate) fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
         }
     }
     if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
-        // PNG chunks: len(4) type(4) data crc(4).
+        // PNG chunks: len(4) type(4) data crc(4). IHDR
+        // first, as every other PNG reader requires.
         let mut pos = 8usize;
+        let mut first = true;
         loop {
             let len = u32::from_be_bytes([
                 *data.get(pos)?,
@@ -290,6 +291,10 @@ pub(crate) fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
             ]) as usize;
             let kind = data.get(pos + 4..pos + 8)?;
             let body = data.get(pos.checked_add(8)?..pos.checked_add(8)?.checked_add(len)?)?;
+            if first && kind != b"IHDR" {
+                return None;
+            }
+            first = false;
             if kind == b"eXIf" {
                 if found.is_some() || pos == 8 {
                     return None;
@@ -303,6 +308,9 @@ pub(crate) fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
                 found = Some(body);
             }
             if kind == b"IEND" {
+                if len != 0 {
+                    return None;
+                }
                 // Trailing bytes after IEND are appended
                 // data; the eXIf before them is not the
                 // whole story.

@@ -596,7 +596,10 @@ pub fn eviction_plan(
     max_entries: usize,
     max_bytes: usize,
 ) -> (Vec<String>, usize, usize) {
-    let entries = &entries[..entries.len().min(MAX_DISK_FACTS)];
+    // Every entry is accounted: silently ignoring entries
+    // past a cap reported the budget met while the caller
+    // still held them (proof14). The slice is already
+    // allocated by the caller, so work is input-bounded.
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_key(|&i| entries[i].last_used);
     let mut kept_entries = entries.len();
@@ -1076,5 +1079,25 @@ mod tests {
             RestoreAction::DeferLazy { tab: 1 },
             "{plan:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_eviction_plan_counts_entries_past_cap() {
+        let entries: Vec<RememberedEntry> = (0..5_000)
+            .map(|i| RememberedEntry {
+                path: format!("/tmp/{i}"),
+                bytes: 1,
+                last_used: i as i64,
+                pinned: false,
+            })
+            .collect();
+        let (evict, kept, kept_bytes) = eviction_plan(&entries, 4_096, usize::MAX);
+        assert_eq!(kept, 4_096);
+        assert_eq!(kept_bytes, 4_096);
+        assert_eq!(evict.len(), 904);
     }
 }

@@ -281,10 +281,25 @@ impl NotificationAssembler {
         let mut encoded = false;
         let mut seen: Vec<&str> = Vec::new();
         for pair in metadata.split(':') {
+            // Empty pairs and spaced keys are malformed, not
+            // unknown metadata to ignore: ` d=0` must not
+            // complete an assembly early (proof 14). A bare
+            // metadata string (no pairs at all) stays the
+            // one-shot form.
             if pair.is_empty() {
-                continue;
+                if metadata.is_empty() {
+                    continue;
+                }
+                return None;
             }
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return None;
+            }
             if matches!(key, "i" | "d" | "p" | "u" | "e") {
                 if seen.contains(&key) {
                     return None;
@@ -359,6 +374,12 @@ impl NotificationAssembler {
             payload.to_string()
         };
         if id.is_empty() {
+            if !done {
+                // `d=0` promises more chunks; without an id
+                // they can never join, so completing now
+                // would notify twice (proof 13).
+                return None;
+            }
             // No id: cannot chunk; treat as one-shot.
             let urgency = urgency.unwrap_or_default();
             return if kind == "body" {
@@ -637,10 +658,10 @@ impl Progress {
     pub fn label(self) -> String {
         match self.state {
             ProgressState::Remove => "progress cleared".to_string(),
-            ProgressState::Normal => format!("{}%", self.percent),
-            ProgressState::Error => format!("error at {}%", self.percent),
+            ProgressState::Normal => format!("{}%", self.percent.min(100)),
+            ProgressState::Error => format!("error at {}%", self.percent.min(100)),
             ProgressState::Indeterminate => "working\u{2026}".to_string(),
-            ProgressState::Paused => format!("paused at {}%", self.percent),
+            ProgressState::Paused => format!("paused at {}%", self.percent.min(100)),
         }
     }
 }

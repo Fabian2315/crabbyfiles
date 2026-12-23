@@ -182,14 +182,23 @@ impl StreamEvent {
     pub fn kind(&self) -> SequenceKind {
         match self {
             StreamEvent::Text(bytes) => {
-                if std::str::from_utf8(bytes).is_ok()
-                    && bytes
-                        .iter()
-                        .all(|&b| b >= 0x20 && b != 0x7F && !(0x80..=0x9F).contains(&b))
-                {
-                    SequenceKind::Text
-                } else {
-                    SequenceKind::Malformed
+                // Validate per decoded char, not per byte:
+                // UTF-8 continuation bytes live in 0x80..=0xBF,
+                // so a byte-range C1 check misclassifies
+                // ordinary non-ASCII text (é, €) as Malformed.
+                // char::is_control still refuses C0, DEL, and
+                // the decoded C1 controls U+0080..=U+009F.
+                // Empty or over-cap forged Text is also
+                // Malformed: the stream never emits either.
+                match std::str::from_utf8(bytes) {
+                    Ok(s)
+                        if !bytes.is_empty()
+                            && bytes.len() <= MAX_TEXT_PENDING + 4
+                            && s.chars().all(|c| !c.is_control()) =>
+                    {
+                        SequenceKind::Text
+                    }
+                    _ => SequenceKind::Malformed,
                 }
             }
             StreamEvent::Control(0x05) => SequenceKind::Query,
@@ -211,6 +220,8 @@ impl StreamEvent {
                     .copied()
                     .filter(|b| matches!(b, b'?' | b'>' | b'=' | b'<'));
                 if marker != *private_marker
+                    || params.len() > MAX_CSI_PENDING
+                    || intermediates.len() > MAX_ESC_INTERMEDIATES
                     || !params.iter().all(|b| (0x30..=0x3F).contains(b))
                     || !intermediates.iter().all(|b| (0x20..=0x2F).contains(b))
                     || !(0x40..=0x7E).contains(final_byte)
@@ -225,29 +236,35 @@ impl StreamEvent {
                 osc_command,
                 payload,
                 ..
-            } => match string_kind {
-                StringKind::Osc => {
-                    let (kind, parsed) = crate::vt::classify_osc_payload(payload);
-                    if parsed != *osc_command {
-                        SequenceKind::Malformed
-                    } else {
-                        kind
+            } => {
+                if payload.len() > MAX_STRING_PENDING {
+                    return SequenceKind::Malformed;
+                }
+                match string_kind {
+                    StringKind::Osc => {
+                        let (kind, parsed) = crate::vt::classify_osc_payload(payload);
+                        if parsed != *osc_command {
+                            SequenceKind::Malformed
+                        } else {
+                            kind
+                        }
+                    }
+                    other => {
+                        if osc_command.is_some() {
+                            SequenceKind::Malformed
+                        } else {
+                            other.sequence_kind()
+                        }
                     }
                 }
-                other => {
-                    if osc_command.is_some() {
-                        SequenceKind::Malformed
-                    } else {
-                        other.sequence_kind()
-                    }
-                }
-            },
+            }
             StreamEvent::Escape {
                 intermediates,
                 final_byte,
                 ..
             } => {
-                if !intermediates.iter().all(|b| (0x20..=0x2F).contains(b))
+                if intermediates.len() > MAX_ESC_INTERMEDIATES
+                    || !intermediates.iter().all(|b| (0x20..=0x2F).contains(b))
                     || !(0x30..=0x7E).contains(final_byte)
                 {
                     SequenceKind::Malformed
@@ -426,9 +443,12 @@ impl VtStream {
         self.stats
     }
 
-    /// True while a sequence (or split UTF-8 character) is open.
+    /// True while a sequence (or split UTF-8 character) is
+    /// open, or text is buffered for coalescing: buffered
+    /// text has not been reported yet, so the stream is not
+    /// idle (proof 13).
     pub fn is_pending(&self) -> bool {
-        self.state != State::Ground || !self.utf8_tail.is_empty()
+        self.state != State::Ground || !self.utf8_tail.is_empty() || !self.text.is_empty()
     }
 
     /// Bytes currently buffered for the open unit (bounded by the
@@ -1880,9 +1900,12 @@ mod tests {
                         "prefix={prefix:?}"
                     );
                 }
+                // Proof 13: buffered text also counts as pending.
                 assert_eq!(
                     whole.pending_before_finish,
-                    open_seq || !whole.tail_before_finish.is_empty()
+                    open_seq
+                        || !whole.tail_before_finish.is_empty()
+                        || !whole.text_before_finish.is_empty()
                 );
                 // Reusable after finish: a fresh unit parses.
                 let mut s = VtStream::new();

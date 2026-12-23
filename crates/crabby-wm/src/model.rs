@@ -725,18 +725,34 @@ impl Wm {
     }
 
     fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        // Saturating: a restored id at u64::MAX must not panic
-        // the allocator (diagnose() flags the resulting state).
-        self.next_id = self.next_id.saturating_add(1);
-        id
+        // Never reissue a live id (proof13): a restored id at
+        // u64::MAX used to saturate the counter and hand MAX
+        // out again. Wrap past the top (0 is never an id) and
+        // scan for the first unused id; the live set is
+        // finite, so this terminates.
+        let mut candidate = self.next_id;
+        loop {
+            if candidate != 0
+                && !self.windows.iter().any(|w| w.id == candidate)
+                && !self.workspaces.iter().any(|w| w.id == candidate)
+                && !self.monitors.iter().any(|m| m.id == candidate)
+            {
+                break;
+            }
+            candidate = candidate.wrapping_add(1);
+        }
+        self.next_id = candidate.wrapping_add(1);
+        candidate
     }
 
     /// After session restore: guarantee future allocations
     /// cannot collide with restored ids.
     pub fn ensure_next_id_above(&mut self, max_existing: u64) {
         if self.next_id <= max_existing {
-            self.next_id = max_existing.saturating_add(1);
+            // Wrapping: above u64::MAX there is no id, so the
+            // counter wraps and alloc_id scans for an unused
+            // one instead of saturating onto MAX itself.
+            self.next_id = max_existing.wrapping_add(1);
         }
     }
 
@@ -1085,7 +1101,7 @@ impl Wm {
     pub fn upsert_external_window(&mut self, ext: ExternalWindow) {
         // Keep model-allocated ids clear of external ids.
         if ext.id >= self.next_id {
-            self.next_id = ext.id.saturating_add(1);
+            self.next_id = ext.id.wrapping_add(1);
         }
         let state = if ext.minimized {
             WindowState::Minimized
@@ -2232,6 +2248,20 @@ mod proof9_tests {
         assert_eq!(w.state, WindowState::Fullscreen);
         let mon = wm.monitor(w.monitor).unwrap();
         assert_eq!(w.rect, mon.rect);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_allocator_never_reissues_max_id() {
+        let mut wm = Wm::new();
+        wm.ensure_next_id_above(u64::MAX);
+        let (ws, mon) = (wm.workspaces[0].id, wm.monitors[0].id);
+        let a = wm.add_window("A", "a", ws, mon).unwrap();
+        let b = wm.add_window("B", "b", ws, mon).unwrap();
+        assert_ne!(a, b, "allocator reissued id {a}");
     }
 }
 

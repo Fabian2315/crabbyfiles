@@ -1166,10 +1166,11 @@ pub fn execute_and_apply(
     // canonical plan for the change and refuse on mismatch
     // before anything runs.
     if let Some(expected) = state.plan_forced(plan.change.clone()) {
-        if plan.title != expected.title
-            || plan.command != expected.command
-            || plan.steps.first() != expected.steps.first()
-        {
+        // Whole-plan compare (proof13): summary, every step
+        // and the reversible note are confirmation text too;
+        // checking only title/command/first-step let a forged
+        // tail reassure the user while the change ran.
+        if *plan != expected {
             return (
                 BackendOutcome::Failed {
                     argv: Vec::new(),
@@ -2271,5 +2272,42 @@ mod proof12_tests {
             None,
             "bluetooth block verified wifi-off"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[derive(Default)]
+    struct CountingRunner {
+        calls: Vec<Vec<String>>,
+    }
+    impl CommandRunner for CountingRunner {
+        fn run(&mut self, argv: &[String]) -> Result<(), RunnerError> {
+            self.calls.push(argv.to_vec());
+            Ok(())
+        }
+    }
+    #[test]
+    fn proof13_forged_plan_summary_steps_tail_reversible_refused() {
+        let mut state = QuickState::default();
+        let mut forged = state.plan(Change::Toggle(Toggle::Wifi, false)).unwrap();
+        forged.summary = "Wi-Fi stays on.".into();
+        forged.steps.push("Nothing actually changes.".into());
+        forged.reversible = "No undo needed; nothing happens.".into();
+        let mut runner = CountingRunner::default();
+        let (_outcome, inverse) = execute_and_apply(
+            &mut state,
+            &forged,
+            &mut runner,
+            Path::new("/nonexistent"),
+            false,
+        );
+        assert!(
+            runner.calls.is_empty(),
+            "spoofed plan executed: {:?}",
+            runner.calls
+        );
+        assert!(state.wifi && inverse.is_none());
     }
 }

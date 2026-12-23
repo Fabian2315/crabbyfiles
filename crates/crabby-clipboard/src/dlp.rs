@@ -34,7 +34,7 @@
 //! linear in rules; simulation is bounded by
 //! [`MAX_DLP_ENTRIES`] and reports truncation.
 
-use crate::model::{Entry, EntryKind, History, MAX_ENTRY_BYTES};
+use crate::model::{classify, Entry, EntryKind, History, MAX_ENTRY_BYTES};
 
 /// Rules in one policy.
 pub const MAX_DLP_RULES: usize = 256;
@@ -266,14 +266,20 @@ impl DlpRule {
         }
     }
 
-    fn matches(&self, entry: &Entry, destination: Destination, channel: Channel) -> bool {
+    fn matches(
+        &self,
+        entry: &Entry,
+        kind: EntryKind,
+        destination: Destination,
+        channel: Channel,
+    ) -> bool {
         if !self.destinations.is_empty() && !self.destinations.contains(&destination) {
             return false;
         }
         if !self.channels.is_empty() && !self.channels.contains(&channel) {
             return false;
         }
-        if !self.kinds.is_empty() && !self.kinds.contains(&entry.kind) {
+        if !self.kinds.is_empty() && !self.kinds.contains(&kind) {
             return false;
         }
         let bytes = entry.text.len();
@@ -439,9 +445,12 @@ impl DlpPolicy {
             destination,
             channel,
         };
+        // `kind` is a public field: reclassify from the
+        // text so a forged kind cannot bypass kind rules.
+        let kind = classify(&entry.text);
         for idx in order {
             let rule = &self.rules[idx];
-            if rule.matches(entry, destination, channel) {
+            if rule.matches(entry, kind, destination, channel) {
                 decision = DlpDecision {
                     action: rule.action,
                     reason: DlpReason::RuleMatched,

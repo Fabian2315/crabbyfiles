@@ -630,7 +630,9 @@ pub enum ModeStatus {
 impl ModeStatus {
     pub fn support(self) -> Support {
         match self {
-            ModeStatus::NotRecognised => Support::No,
+            // Permanently reset can never be set: it is a
+            // proven No, not a confirmation (proof 14).
+            ModeStatus::NotRecognised | ModeStatus::PermanentlyReset => Support::No,
             ModeStatus::Other(_) => Support::Unknown,
             _ => Support::Confirmed,
         }
@@ -687,7 +689,14 @@ pub fn parse_decrqm(input: &[u8]) -> Option<(u32, ModeStatus)> {
 /// map. Unknown modes are ignored (not an error).
 pub fn apply_decrqm(caps: &mut Capabilities, mode: u32, status: ModeStatus) {
     if let Some(feature) = Feature::from_dec_mode(mode) {
-        caps.observe(feature, status.support());
+        // A query answer of not-recognised / permanently
+        // reset is authoritative: merging let a stale
+        // Confirmed beat it (proof 14).
+        if status.support() == Support::No {
+            caps.set(feature, Support::No);
+        } else {
+            caps.observe(feature, status.support());
+        }
     }
 }
 

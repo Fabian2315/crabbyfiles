@@ -406,12 +406,20 @@ impl AgentApi {
                 return Err(msg);
             }
         };
-        self.apply_change(
-            now,
-            "set_slider",
-            Change::Slider(s, s.clamp(value)),
-            confirmed,
-        )
+        // Out-of-range values refuse, never clamp-and-apply
+        // (proof13): the caller asked for 250% / -5%, and
+        // silently running 100% / the floor is a different
+        // change than the one confirmed.
+        if value < i32::from(s.floor()) || value > 100 {
+            let msg = format!(
+                "slider {} value {value} out of range {}..=100",
+                s.id(),
+                s.floor()
+            );
+            self.log(now, "set_slider", msg.clone(), false, "");
+            return Err(msg);
+        }
+        self.apply_change(now, "set_slider", Change::Slider(s, value as u8), confirmed)
     }
     pub fn set_muted(&mut self, now: i64, muted: bool, confirmed: bool) -> Result<String, String> {
         self.apply_change(now, "set_muted", Change::Muted(muted), confirmed)
@@ -861,6 +869,40 @@ mod proof7_tests {
         assert!(a.schedule_status(1440).is_err());
         assert!(a.schedule_status(u32::MAX).is_err());
         assert!(a.schedule_status(0).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    use crate::tray::demo_registry;
+    struct OkRunner;
+    impl CommandRunner for OkRunner {
+        fn run(&mut self, _argv: &[String]) -> Result<(), crate::backend::RunnerError> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn proof13_agent_slider_out_of_range_refused_not_clamped() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut a = AgentApi::new(QuickState::default(), demo_registry(), perms)
+            .with_runner(Box::new(OkRunner), PathBuf::from("/nonexistent-backlight"));
+        assert!(
+            a.set_slider(0, "volume", 250, true).is_err(),
+            "250 clamped and applied"
+        );
+        assert!(
+            a.set_slider(1, "brightness", -5, true).is_err(),
+            "-5 clamped and applied"
+        );
+        assert_eq!(
+            (a.state.volume, a.state.brightness, a.undo_depth()),
+            (45, 70, 0)
+        );
     }
 }
 

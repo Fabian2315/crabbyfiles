@@ -154,7 +154,9 @@ impl GrammarReport {
     }
 
     pub fn is_clean(&self) -> bool {
-        self.findings.is_empty()
+        // A truncated scan never examined the tail, so it
+        // cannot claim the document is clean (proof13).
+        !self.truncated && self.findings.is_empty()
     }
 }
 
@@ -482,6 +484,16 @@ fn is_participle(word: &str) -> bool {
         && (IRREGULAR_PARTICIPLES.contains(&word) || (word.len() > 3 && word.ends_with("ed")))
 }
 
+/// Two words are adjacent for pair rules when only
+/// whitespace (at most one line break) separates them.
+fn adjacent(scanned: &str, a: &Word, b: &Word) -> bool {
+    let gap = &scanned[a.end..b.start];
+    !gap.is_empty()
+        && gap.chars().all(|c| c.is_whitespace())
+        && gap.matches('\n').count() <= 1
+        && gap.chars().count() <= 4
+}
+
 /// Check `text` for the grammar patterns above.
 pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
     let max_findings = options.max_findings.clamp(1, MAX_GRAMMAR_FINDINGS);
@@ -575,10 +587,11 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
 
         let Some(next) = next else { continue };
         let n = next.lower.as_str();
-        // Pair rules only within a sentence-ish gap: the
-        // next word must be close (no paragraph break).
-        let gap = &scanned[word.end..next.start];
-        if gap.contains("\n\n") || gap.chars().count() > 4 {
+        // Pair rules only across a whitespace gap within a
+        // sentence: "a. Apple" / "could. Of" flagged across
+        // the full stop because the gap was merely short
+        // (proof14).
+        if !adjacent(scanned, word, next) {
             continue;
         }
 
@@ -648,7 +661,10 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
             }
             ("amount", "of") => words
                 .get(idx + 2)
-                .filter(|third| COUNTABLE_PLURALS.contains(&third.lower.as_str()))
+                .filter(|third| {
+                    COUNTABLE_PLURALS.contains(&third.lower.as_str())
+                        && adjacent(scanned, next, third)
+                })
                 .map(|_| {
                     (
                         "number",
@@ -693,7 +709,7 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
             } else if n.ends_with("ly") {
                 words
                     .get(idx + 2)
-                    .filter(|third| is_participle(&third.lower))
+                    .filter(|third| is_participle(&third.lower) && adjacent(scanned, next, third))
             } else {
                 None
             };
@@ -727,6 +743,9 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
                     .iter()
                     .zip(phrase.iter())
                     .all(|(word, want)| word.lower == *want)
+                    && window
+                        .windows(2)
+                        .all(|pair| adjacent(scanned, &pair[0], &pair[1]))
                 {
                     let first = &window[0];
                     let last = &window[window.len() - 1];
@@ -1061,5 +1080,44 @@ mod tests {
         assert!(report.findings.iter().all(|f| f.col <= 1));
         let report = check(&"!! ".repeat(100_000));
         assert!(report.truncated);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_truncated_report_not_clean() {
+        let text = format!("{}a apple.", "Clean. ".repeat(200_000));
+        let report = check_grammar(&text, &GrammarOptions::default());
+        assert!(report.truncated);
+        assert!(!report.is_clean(), "unscanned tail claimed clean");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_pair_rules_do_not_cross_boundaries() {
+        for text in [
+            "a. Apple fell.",
+            "could. Of course.",
+            "due to\n\nthe fact that x",
+        ] {
+            let report = check_grammar(text, &GrammarOptions::default());
+            assert!(
+                report.findings.iter().all(|f| !matches!(
+                    f.rule,
+                    GrammarRule::ArticleAgreement | GrammarRule::CouldOf | GrammarRule::Wordiness
+                )),
+                "{text:?}: {:?}",
+                report.findings
+            );
+        }
+        // Same-sentence forms still flag.
+        let report = check_grammar("a apple and could of", &GrammarOptions::default());
+        assert!(report.count(GrammarRule::ArticleAgreement) >= 1);
+        assert!(report.count(GrammarRule::CouldOf) >= 1);
     }
 }

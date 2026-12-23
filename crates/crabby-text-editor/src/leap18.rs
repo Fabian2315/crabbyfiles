@@ -1674,6 +1674,14 @@ pub fn emit_yaml(value: &JsonValue) -> Res<String> {
         return Err(err("emitted YAML exceeds cap"));
     }
     let mut out = String::new();
+    // Empty root containers are scalars ({} / []): the block
+    // emitter wrote nothing for them, which parses back as
+    // null (proof14).
+    if let Some(scalar) = yaml_scalar_text(value) {
+        out.push_str(&scalar);
+        out.push('\n');
+        return Ok(out);
+    }
     emit_yaml_block(value, 0, &mut out)?;
     if out.len() > MAX_LEAP18_BYTES {
         return Err(err("emitted YAML exceeds cap"));
@@ -4277,5 +4285,17 @@ mod tests {
         }
         let v = parse_yaml("a: 0xff\n").unwrap();
         assert_eq!(v.get("a").and_then(|v| v.as_f64()), Some(255.0));
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_yaml_empty_root_containers_roundtrip() {
+        for value in [JsonValue::Object(vec![]), JsonValue::Array(vec![])] {
+            let text = emit_yaml(&value).unwrap();
+            assert_eq!(parse_yaml(&text).unwrap(), value, "emitted {text:?}");
+        }
     }
 }

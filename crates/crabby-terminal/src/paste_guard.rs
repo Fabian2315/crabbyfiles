@@ -656,6 +656,40 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
         {
             push(PasteRisk::Danger, FindingKind::DownloadPipeShell, Some(idx));
         }
+        // Download-and-run without a pipe: a fetcher inside
+        // command/process substitution (or backticks) under
+        // eval/source/a shell executes what it downloads
+        // exactly like `curl | sh` (proof 14).
+        let substitution = line.contains("$(") || line.contains("<(") || line.contains('`');
+        // Tokens, not just command words: the fetcher hides
+        // inside quotes/substitution (`eval "$(curl …)"`).
+        let words: Vec<String> = toks
+            .iter()
+            .map(|t| {
+                let trimmed = t.trim_matches(|c| matches!(c, '$' | '(' | ')' | '"' | '\'' | '`'));
+                let lower = basename(trimmed).to_ascii_lowercase();
+                normalize_cmd(&lower)
+            })
+            .collect();
+        let runner = words
+            .iter()
+            .any(|c| SHELLS.contains(&c.as_str()) || matches!(c.as_str(), "eval" | "source" | "."));
+        if substitution
+            && runner
+            && words
+                .iter()
+                .any(|c| matches!(c.as_str(), "curl" | "wget" | "fetch" | "iwr" | "irm"))
+        {
+            push(PasteRisk::Danger, FindingKind::DownloadPipeShell, Some(idx));
+        }
+        if substitution
+            && runner
+            && (lower.contains("base64 -d")
+                || lower.contains("base64 --decode")
+                || lower.contains("xxd -r"))
+        {
+            push(PasteRisk::Danger, FindingKind::EncodedPipeShell, Some(idx));
+        }
         if piped_to_shell
             && (lower.contains("base64 -d")
                 || lower.contains("base64 --decode")

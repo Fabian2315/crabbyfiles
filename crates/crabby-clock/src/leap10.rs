@@ -1479,6 +1479,11 @@ pub fn evaluate_roster(shifts: &[ShiftSpan], rules: &FatigueRules) -> Option<Ros
     let longest_shift_min = sorted.iter().map(|s| s.length_min()).max().unwrap_or(0);
     let mut min_rest: Option<i64> = None;
     let mut quick_returns = 0usize;
+    // Rest/overlap is measured from the latest end so far:
+    // a shift nested inside an earlier long shift overlaps
+    // even when it starts after its immediate predecessor
+    // ends (proof round 13).
+    let mut latest_end: Option<i64> = None;
     for (i, s) in sorted.iter().enumerate() {
         if s.length_min() > rules.max_shift_min {
             violations.push(RosterViolation {
@@ -1488,8 +1493,8 @@ pub fn evaluate_roster(shifts: &[ShiftSpan], rules: &FatigueRules) -> Option<Ros
                 limit_min: rules.max_shift_min,
             });
         }
-        if i > 0 {
-            let rest = s.start_min.saturating_sub(sorted[i - 1].end_min);
+        if let Some(prev_end) = latest_end {
+            let rest = s.start_min.saturating_sub(prev_end);
             if rest < 0 {
                 violations.push(RosterViolation {
                     kind: ViolationKind::OverlappingShifts,
@@ -1517,6 +1522,7 @@ pub fn evaluate_roster(shifts: &[ShiftSpan], rules: &FatigueRules) -> Option<Ros
                 }
             }
         }
+        latest_end = Some(latest_end.map_or(s.end_min, |e: i64| e.max(s.end_min)));
     }
     // Consecutive calendar days touched by work.
     let mut days: Vec<i64> = Vec::new();
@@ -1578,7 +1584,7 @@ pub fn evaluate_roster(shifts: &[ShiftSpan], rules: &FatigueRules) -> Option<Ros
     // Rolling 7-day work: for each shift, sum work starting
     // in [start, start + 7d).
     let mut max_week = 0i64;
-    let mut week_violation: Option<usize> = None;
+    let mut max_week_index = 0usize;
     for (i, s) in sorted.iter().enumerate() {
         let window_end = s.start_min.saturating_add(7 * 1440);
         let sum: i64 = sorted[i..]
@@ -1588,12 +1594,13 @@ pub fn evaluate_roster(shifts: &[ShiftSpan], rules: &FatigueRules) -> Option<Ros
             .sum();
         if sum > max_week {
             max_week = sum;
-        }
-        if sum > rules.max_weekly_min && week_violation.is_none() {
-            week_violation = Some(i);
+            max_week_index = i;
         }
     }
-    if let Some(i) = week_violation {
+    // Attribute the measured worst window to the shift it
+    // starts at, not to the first over-cap window.
+    if max_week > rules.max_weekly_min {
+        let i = max_week_index;
         violations.push(RosterViolation {
             kind: ViolationKind::WeeklyHoursExceeded,
             shift_index: i,
@@ -2111,7 +2118,12 @@ pub fn lap_pace(laps_ms: &[i64], lap_distance_m: f64) -> Option<(f64, f64)> {
     if total_s <= 0.0 || total_km <= 0.0 {
         return None;
     }
-    Some((total_s / total_km, total_km / (total_s / 3600.0)))
+    let pace = total_s / total_km;
+    let speed = total_km / (total_s / 3600.0);
+    // Finite inputs can still overflow/underflow the
+    // outputs (1e308 m laps, 1e-308 m laps): refuse rather
+    // than report an infinite speed inside Some.
+    (pace.is_finite() && speed.is_finite()).then_some((pace, speed))
 }
 
 /// Even/negative/positive split classification from the

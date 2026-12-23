@@ -21,8 +21,9 @@
 //! `.desktop` files with user-shadows-system precedence and
 //! enables/disables by writing the user override, macOS
 //! LaunchAgents (XML and binary plists), and the Windows
-//! Startup folders (`.lnk` targets resolved for display by
-//! the `startup_binary` parsers). Kill uses
+//! Startup folders plus registry Run/RunOnce keys with
+//! `StartupApproved` state (`.lnk` targets resolved for
+//! display by the `startup_binary` parsers). Kill uses
 //! `taskkill` on Windows and `kill(1)` on Unix. Suspend/resume and
 //! set-priority work on both: SIGSTOP/SIGCONT + `renice` on Unix,
 //! `NtSuspendProcess`/`NtResumeProcess` + `SetPriorityClass` on
@@ -113,15 +114,21 @@ pub use report::{
 };
 
 pub use startup::{
-    autostart_dirs_from_env, dedupe_windows_run_records, filter_startup,
-    launch_agent_dirs_from_env, launch_daemon_dirs, parse_desktop_entry, parse_launch_agent,
+    autostart_dirs_from_env, build_windows_registry_entries, decode_registry_string,
+    decode_startup_approved, dedupe_windows_run_records, filetime_from_unix, filetime_to_unix,
+    filter_startup, launch_agent_dirs_from_env, launch_daemon_dirs,
+    merge_windows_registry_into_scan, parse_desktop_entry, parse_launch_agent,
     parse_launch_agent_bytes, parse_launch_daemon, parse_launch_daemon_bytes, parse_plist_dict,
     parse_windows_run_command, parse_windows_run_record, parse_xdg_exec_command, plist_get,
     scan_launch_agents_in, scan_launch_daemons_in, scan_macos_launchd_in, scan_startup,
-    scan_startup_in, scan_windows_startup_dirs, set_desktop_key, set_plist_disabled,
-    set_startup_enabled, windows_startup_dirs_from_env, ParsedDesktop, ParsedLaunchAgent,
-    ParsedStartupCommand, PlistValue, StartupCommandIssue, StartupEntry, StartupKind, StartupScan,
-    StartupSource, StartupStatus, WindowsRunRecord, WindowsRunScope, MAX_LNK_BYTES,
+    scan_startup_in, scan_windows_startup, scan_windows_startup_dirs, set_desktop_key,
+    set_plist_disabled, set_startup_enabled, windows_registry_scope_of,
+    windows_startup_dirs_from_env, ParsedDesktop, ParsedLaunchAgent, ParsedStartupCommand,
+    PlistValue, RegistryValueIssue, StartupApprovedState, StartupCommandIssue, StartupEntry,
+    StartupKind, StartupScan, StartupSource, StartupStatus, WindowsRegistryKeyData,
+    WindowsRegistryScanStats, WindowsRegistryValue, WindowsRunRecord, WindowsRunScope,
+    MAX_LNK_BYTES, MAX_REGISTRY_VALUES_PER_KEY, MAX_REGISTRY_VALUE_BYTES, REG_BINARY,
+    REG_EXPAND_SZ, REG_SZ,
 };
 
 pub use startup_binary::{

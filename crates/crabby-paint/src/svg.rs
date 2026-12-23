@@ -253,9 +253,18 @@ fn decode_entity(entity: &str) -> Option<Option<char>> {
         _ => entity
             .strip_prefix('#')
             .and_then(|n| {
-                if let Some(hex) = n.strip_prefix('x').or_else(|| n.strip_prefix('X')) {
+                if let Some(hex) = n.strip_prefix('x') {
+                    // XML allows only lowercase `&#x...;`:
+                    // `&#X72;` is not a character reference
+                    // (proof round 13).
+                    if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                        return None;
+                    }
                     u32::from_str_radix(hex, 16).ok()
                 } else {
+                    if n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()) {
+                        return None;
+                    }
                     n.parse::<u32>().ok()
                 }
             })
@@ -269,36 +278,36 @@ fn decode_entity(entity: &str) -> Option<Option<char>> {
 }
 
 /// Decode XML entities in an attribute value (`&#114;ed`
-/// is `red`). Unknown entities stay literal, so downstream
-/// parsers refuse/skip them honestly instead of guessing.
-fn unescape_attr(value: &str) -> String {
+/// is `red`). Proof round 13: a bare `&`, an unknown
+/// entity, an uppercase `&#X..;`, or a reference to a
+/// control/format character is a well-formedness error,
+/// not text to drop or leave literal while drawing the
+/// rest (`fill="r&#0;ed"` used to become red).
+fn unescape_attr(value: &str) -> Result<String, String> {
     if !value.contains('&') {
-        return value.to_string();
+        return Ok(value.to_string());
     }
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         let tail = &rest[at + 1..];
-        let decoded = tail
-            .find(';')
-            .filter(|&semi| semi <= 10)
-            .and_then(|semi| decode_entity(&tail[..semi]).map(|ch| (ch, semi)));
-        match decoded {
-            Some((ch, semi)) => {
-                if let Some(ch) = ch {
-                    out.push(ch);
-                }
-                rest = &tail[semi + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = tail;
+        let Some(semi) = tail.find(';').filter(|&semi| semi <= 12) else {
+            return Err("SVG attribute contains a bare '&'".into());
+        };
+        match decode_entity(&tail[..semi]) {
+            Some(Some(ch)) => out.push(ch),
+            _ => {
+                return Err(format!(
+                    "SVG attribute contains an invalid entity '&{};'",
+                    &tail[..semi]
+                ))
             }
         }
+        rest = &tail[semi + 1..];
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 /// Extract attributes from a tag body (`name="value"` /
@@ -309,30 +318,42 @@ fn unescape_attr(value: &str) -> String {
 /// path data into different art that still parsed `Ok`.
 /// Duplicate names are an XML error, not first-wins.
 fn parse_attributes(body: &str) -> Result<Vec<(String, String)>, String> {
+    // Strict XML attribute grammar (proof round 13):
+    // quoted values only, whitespace between attributes,
+    // no bare/junk attributes. The lenient reader drew
+    // `fill=red`, `width="10"height="10"`, and
+    // `fill"red"` as if they were well-formed art.
     let bytes = body.as_bytes();
     let mut out: Vec<(String, String)> = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+        let ws_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         if i >= bytes.len() {
             break;
+        }
+        if !out.is_empty() && i == ws_start {
+            return Err("SVG attributes must be whitespace-separated".into());
         }
         if out.len() >= 64 {
             return Err("SVG element exceeds the 64-attribute cap".into());
         }
         let name_start = i;
         while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
+            && (bytes[i].is_ascii_alphanumeric()
+                || matches!(bytes[i], b'_' | b'-' | b'.' | b':')
+                || bytes[i] >= 0x80)
         {
             i += 1;
         }
-        if name_start == i {
-            i += 1;
-            continue;
+        if name_start == i
+            || !(bytes[name_start].is_ascii_alphabetic()
+                || matches!(bytes[name_start], b'_' | b':')
+                || bytes[name_start] >= 0x80)
+        {
+            return Err("SVG attribute name is malformed".into());
         }
         // XML names are case-sensitive (proof round 10):
         // `FILL` is not `fill`, `viewbox` is not `viewBox`.
@@ -346,38 +367,33 @@ fn parse_attributes(body: &str) -> Result<Vec<(String, String)>, String> {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        let mut value = String::new();
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let quote = bytes[i];
-                i += 1;
-                let start = i;
-                while i < bytes.len() && bytes[i] != quote {
-                    i += 1;
-                }
-                if i >= bytes.len() {
-                    return Err("unterminated SVG attribute value".into());
-                }
-                if i - start > 262_144 {
-                    return Err("SVG attribute value exceeds the size cap".into());
-                }
-                value = unescape_attr(&body[start..i]);
-                i += 1;
-            } else {
-                let start = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if i - start > 262_144 {
-                    return Err("SVG attribute value exceeds the size cap".into());
-                }
-                value = unescape_attr(&body[start..i]);
-            }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            return Err(format!("SVG attribute {name:?} has no quoted value"));
         }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            return Err(format!("SVG attribute {name:?} value is not quoted"));
+        }
+        let quote = bytes[i];
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            if bytes[i] == b'<' {
+                return Err("SVG attribute value contains '<'".into());
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Err("unterminated SVG attribute value".into());
+        }
+        if i - start > 262_144 {
+            return Err("SVG attribute value exceeds the size cap".into());
+        }
+        let value = unescape_attr(&body[start..i])?;
+        i += 1;
         out.push((name, value));
     }
     Ok(out)
@@ -798,6 +814,9 @@ fn shape_from_element(
             if w < 0.0 || h < 0.0 {
                 return Err("SVG rect has a negative size".into());
             }
+            if w == 0.0 || h == 0.0 {
+                return Ok(None);
+            }
             let rx = num("rx", num("ry", 0.0)).clamp(0.0, w / 2.0);
             let ry = num("ry", num("rx", 0.0)).clamp(0.0, h / 2.0);
             if rx <= 0.0 || ry <= 0.0 {
@@ -826,8 +845,12 @@ fn shape_from_element(
         }
         "circle" => {
             let r = num("r", 0.0);
+            if r == 0.0 {
+                return Ok(None);
+            }
             one(ellipse_points(num("cx", 0.0), num("cy", 0.0), r, r)?, true)
         }
+        "ellipse" if num("rx", 0.0) == 0.0 || num("ry", 0.0) == 0.0 => Ok(None),
         "ellipse" => one(
             ellipse_points(
                 num("cx", 0.0),
@@ -845,7 +868,7 @@ fn shape_from_element(
         }
         "polyline" | "polygon" => {
             let Some(raw) = attr(attrs, "points") else {
-                return Ok(Some(Vec::new()));
+                return Ok(None);
             };
             if raw.len() > 256 * 1024 {
                 return Err("SVG points attribute exceeds the size cap".into());
@@ -869,7 +892,7 @@ fn shape_from_element(
         }
         "path" => {
             let Some(d) = attr(attrs, "d") else {
-                return Ok(Some(Vec::new()));
+                return Ok(None);
             };
             Ok(Some(parse_path_data(d, paint)?))
         }
@@ -941,7 +964,90 @@ const NON_RENDERED: &[&str] = &[
 /// than the rasteriser's even-odd, or a
 /// dash pattern — drawing those shapes unclipped/
 /// unmasked/undashed is wrong art, proof round 12)?
-fn presentation_suppresses(attrs: &[(String, String)]) -> bool {
+/// Decode CSS escapes (`\6e one` is `none`, `\:` is
+/// `:`) so escaped presentation cannot smuggle past the
+/// suppression checks (proof round 13).
+fn css_unescape(style: &str) -> String {
+    let mut out = String::with_capacity(style.len());
+    let mut chars = style.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let mut hex = String::new();
+        while hex.len() < 6 {
+            match chars.peek() {
+                Some(h) if h.is_ascii_hexdigit() => {
+                    hex.push(*h);
+                    chars.next();
+                }
+                _ => break,
+            }
+        }
+        if !hex.is_empty() {
+            // One whitespace after a hex escape is eaten.
+            if chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                chars.next();
+            }
+            if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                out.push(ch);
+            }
+        } else if let Some(escaped) = chars.next() {
+            out.push(escaped);
+        }
+    }
+    out
+}
+
+/// A style declaration value with CSS comments removed and
+/// a trailing `!important` (any case, whitespace/comments
+/// between `!` and `important`) stripped, so exact-match
+/// comparisons see the value the cascade applies:
+/// `display:none !important` hides exactly like
+/// `display:none` (Glint cross-review of #922).
+fn css_strip_comments(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut rest = v;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        match rest[start + 2..].find("*/") {
+            Some(end) => rest = &rest[start + 2 + end + 2..],
+            // Unterminated comment consumes the rest.
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn css_decl_value(v: &str) -> String {
+    let out = css_strip_comments(v);
+    let trimmed = out.trim();
+    if let Some(tail) = trimmed
+        .len()
+        .checked_sub("important".len())
+        .and_then(|at| trimmed.get(at..))
+        .filter(|tail| tail.eq_ignore_ascii_case("important"))
+    {
+        let head = trimmed[..trimmed.len() - tail.len()].trim_end();
+        if let Some(head) = head.strip_suffix('!') {
+            return head.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn presentation_suppresses(attrs: &[(String, String)], container: bool) -> bool {
+    // A class can be styled by a <style> sheet or an
+    // external sheet this subset does not evaluate:
+    // drawing the element unstyled is wrong art.
+    if attr(attrs, "class").is_some() {
+        return true;
+    }
     let active = |name: &str, noop: &str| {
         attr(attrs, name).is_some_and(|v| !v.trim().eq_ignore_ascii_case(noop))
     };
@@ -953,15 +1059,43 @@ fn presentation_suppresses(attrs: &[(String, String)]) -> bool {
     {
         return true;
     }
+    // Group/root opacity composites the whole subtree:
+    // opacity 0 is invisible, and partial group opacity
+    // is not per-shape opacity. Either way drawing the
+    // children at full strength is wrong art. A shape's
+    // own opacity is handled by shape_paint.
+    if container {
+        if let Some(v) = attr(attrs, "opacity") {
+            match parse_opacity(v) {
+                Some(o) if o == 1.0 => {}
+                _ => return true,
+            }
+        }
+    }
     if let Some(style) = attr(attrs, "style") {
+        let style = css_strip_comments(&css_unescape(style));
         for decl in style.split(';') {
             if let Some((k, v)) = decl.split_once(':') {
-                let v = v.trim();
+                let v = css_decl_value(v);
+                let v = v.as_str();
                 let suppresses = match k.trim().to_ascii_lowercase().as_str() {
                     "clip-path" | "mask" | "filter" | "stroke-dasharray" => {
                         !v.eq_ignore_ascii_case("none")
                     }
                     "fill-rule" => !v.eq_ignore_ascii_case("evenodd"),
+                    // CSS transforms and geometry properties
+                    // move/resize the element; this subset
+                    // implements neither.
+                    "transform" | "translate" | "rotate" | "scale" | "x" | "y" | "width"
+                    | "height" | "rx" | "ry" | "cx" | "cy" | "r" => true,
+                    "display" => v.eq_ignore_ascii_case("none"),
+                    "visibility" => {
+                        v.eq_ignore_ascii_case("hidden") || v.eq_ignore_ascii_case("collapse")
+                    }
+                    "opacity" if container => match parse_opacity(v) {
+                        Some(o) => o != 1.0,
+                        None => true,
+                    },
                     _ => false,
                 };
                 if suppresses {
@@ -972,17 +1106,9 @@ fn presentation_suppresses(attrs: &[(String, String)]) -> bool {
     }
     attr(attrs, "transform").is_some()
         || attr(attrs, "display").is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
-        || attr(attrs, "visibility").is_some_and(|v| v.trim().eq_ignore_ascii_case("hidden"))
-        || attr(attrs, "style").is_some_and(|st| {
-            // CSS whitespace is space/tab/newline/CR/FF:
-            // stripping only space/tab let
-            // "display:\nnone" draw hidden art.
-            let st: String = st
-                .chars()
-                .filter(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}'))
-                .collect::<String>()
-                .to_ascii_lowercase();
-            st.contains("display:none") || st.contains("visibility:hidden")
+        || attr(attrs, "visibility").is_some_and(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("hidden") || v.eq_ignore_ascii_case("collapse")
         })
 }
 
@@ -1017,15 +1143,21 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
     let mut width_attr: Option<f32> = None;
     let mut height_attr: Option<f32> = None;
     let mut seen_view_box = false;
-    // (name, suppressed) per open element; the root is
-    // pushed unsuppressed. `suppress_depth` counts frames
-    // that suppress their subtree (including via ancestry,
-    // tracked by only counting the outermost suppressor).
-    let mut stack: Vec<(String, bool)> = Vec::new();
+    // (name, suppressed, switch-child-seen) per open
+    // element. `suppress_depth` counts frames that
+    // suppress their subtree (only the outermost counts).
+    let mut stack: Vec<(String, bool, bool)> = Vec::new();
     let mut suppress_depth = 0usize;
-    let in_root = |stack: &Vec<(String, bool)>| stack.first().is_some_and(|(n, _)| n == "svg");
+    let in_root =
+        |stack: &Vec<(String, bool, bool)>| stack.first().is_some_and(|(n, _, _)| n == "svg");
     loop {
         let Some(open) = rest.find('<') else { break };
+        // Non-whitespace text outside the root is not
+        // well-formed XML (`</svg>junk` parsed Ok before,
+        // proof round 13).
+        if stack.is_empty() && !rest[..open].trim().is_empty() {
+            return Err("SVG has text outside the root element".into());
+        }
         rest = &rest[open..];
         if rest.starts_with("<!--") {
             let Some(end) = rest.find("-->") else {
@@ -1054,7 +1186,7 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
             // markup as different art.
             let name = name.trim_ascii();
             match stack.pop() {
-                Some((open, suppressed)) if open == name => {
+                Some((open, suppressed, _)) if open == name => {
                     if suppressed {
                         suppress_depth -= 1;
                     }
@@ -1068,15 +1200,45 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
             continue;
         }
         let self_closing = tag.ends_with('/');
-        let body = tag.trim_end_matches('/');
+        // Exactly one trailing slash: `<rect//>` is not
+        // a self-closing rect.
+        let body = if self_closing {
+            &tag[..tag.len() - 1]
+        } else {
+            tag
+        };
         let name_end = body
             .find(|c: char| c.is_ascii_whitespace())
             .unwrap_or(body.len());
         // Exact element name: `<RECT>` is an unknown
         // element in XML SVG, not a rect.
         let name = body[..name_end].to_string();
+        if name.is_empty()
+            || !name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | ':'))
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        {
+            return Err(format!("SVG element name {name:?} is malformed"));
+        }
         let attrs = parse_attributes(&body[name_end..])?;
-        let rendered = in_root(&stack) && suppress_depth == 0;
+        // <switch> renders only its first element child;
+        // later alternatives are skipped and counted
+        // (proof round 13: both alternatives were drawn).
+        let mut switch_suppress = false;
+        if let Some(parent) = stack.last_mut() {
+            if parent.0 == "switch" {
+                if parent.2 {
+                    switch_suppress = true;
+                } else {
+                    parent.2 = true;
+                }
+            }
+        }
+        let rendered = in_root(&stack) && suppress_depth == 0 && !switch_suppress;
         // Push a frame for a non-self-closing element.
         // `suppress` marks this element as a suppressor;
         // nested suppressors inside a suppressed subtree do
@@ -1091,7 +1253,7 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
                     if stack.len() >= 512 {
                         return Err("SVG element nesting exceeds the cap".into());
                     }
-                    stack.push((name.clone(), suppress));
+                    stack.push((name.clone(), suppress, false));
                 }
             };
         }
@@ -1101,8 +1263,31 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
                     return Err("SVG has more than one root element".into());
                 }
                 seen_svg = true;
-                width_attr = attr(&attrs, "width").and_then(parse_length);
-                height_attr = attr(&attrs, "height").and_then(parse_length);
+                // A present-but-invalid root size is an
+                // error, not a silent 100x100 canvas
+                // (proof round 13). A percentage size is
+                // legitimate but unresolved here, so it
+                // falls back to the viewBox/default.
+                let root_size = |key: &str| -> Result<Option<f32>, String> {
+                    match attr(&attrs, key) {
+                        None => Ok(None),
+                        Some(v) => {
+                            let v = v.trim();
+                            if let Some(pct) = v.strip_suffix('%') {
+                                return match parse_number(pct) {
+                                    Some(n) if n > 0.0 => Ok(None),
+                                    _ => Err(format!("SVG root {key} is invalid")),
+                                };
+                            }
+                            match parse_length(v) {
+                                Some(n) if n > 0.0 => Ok(Some(n)),
+                                _ => Err(format!("SVG root {key} is invalid")),
+                            }
+                        }
+                    }
+                };
+                width_attr = root_size("width")?;
+                height_attr = root_size("height")?;
                 if let Some(vb) = attr(&attrs, "viewBox") {
                     // Four numbers, not numbers fished out
                     // of command letters (`M0 0 10 10`,
@@ -1131,11 +1316,11 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
                 } else {
                     // A hidden/transformed root suppresses
                     // its whole subtree, like any container.
-                    let suppress = presentation_suppresses(&attrs);
+                    let suppress = presentation_suppresses(&attrs, true);
                     if suppress {
                         suppress_depth += 1;
                     }
-                    stack.push((name.clone(), suppress));
+                    stack.push((name.clone(), suppress, false));
                 }
                 rest = after;
             }
@@ -1177,7 +1362,7 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
                 }
             }
             "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "path" => {
-                if !rendered || presentation_suppresses(&attrs) {
+                if !rendered || presentation_suppresses(&attrs, false) {
                     doc.skipped_elements += 1;
                     push_frame!(true);
                     rest = after;
@@ -1185,6 +1370,7 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
                 }
                 match shape_from_element(&name, &attrs)? {
                     Some(shapes) => {
+                        let before = doc.shapes.len();
                         for shape in shapes {
                             total_points += shape.point_count();
                             if total_points > MAX_SVG_TOTAL_POINTS {
@@ -1196,6 +1382,12 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
                             if shape.point_count() >= 2 {
                                 doc.shapes.push(shape);
                             }
+                        }
+                        if doc.shapes.len() == before {
+                            // Degenerate geometry draws
+                            // nothing: count it, never
+                            // report it as rendered art.
+                            doc.skipped_elements += 1;
                         }
                     }
                     // Unparseable paint/geometry: skipped and
@@ -1218,7 +1410,8 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
                     doc.skipped_elements += 1;
                 }
                 let suppress = NON_RENDERED.contains(&name.as_str())
-                    || presentation_suppresses(&attrs)
+                    || presentation_suppresses(&attrs, true)
+                    || switch_suppress
                     || !in_root(&stack);
                 if suppress && container {
                     doc.skipped_elements += 1;
@@ -1230,6 +1423,9 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
     }
     if !stack.is_empty() {
         return Err("SVG markup is not well-formed (unclosed elements)".into());
+    }
+    if !rest.trim().is_empty() {
+        return Err("SVG has text outside the root element".into());
     }
     if !seen_svg {
         return Err("no <svg> element found".into());
@@ -1282,6 +1478,21 @@ pub fn rasterize_svg(
     }
     if !vx.is_finite() || !vy.is_finite() {
         return Err("SVG viewBox origin is not finite".into());
+    }
+    // Hand-built documents get the parser's coordinate cap
+    // too: past it the scale factors overflow and shapes
+    // paint through saturated casts (proof round 14).
+    if vx.abs() > MAX_SVG_COORD
+        || vy.abs() > MAX_SVG_COORD
+        || vw > MAX_SVG_COORD
+        || vh > MAX_SVG_COORD
+        || doc
+            .shapes
+            .iter()
+            .flat_map(|sh| sh.contours.iter().flatten())
+            .any(|&(x, y)| x.abs() > MAX_SVG_COORD || y.abs() > MAX_SVG_COORD)
+    {
+        return Err("SVG coordinates exceed the parser cap".into());
     }
     // Hand-built shapes: non-finite points would paint
     // through saturated casts; refuse them.
@@ -1497,11 +1708,14 @@ pub fn export_svg(doc: &SvgDocument) -> String {
     // parser (and every other) refuses. Sanitise to a
     // finite viewBox and skip non-finite shapes below.
     let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+    // Clamp into the parser's coordinate cap as well as
+    // finiteness: a 1e30 viewBox exported text parse_svg
+    // refuses, so the export did not round-trip (proof 14).
     let (vx, vy, vw, vh) = (
-        finite(doc.view_box.0, 0.0),
-        finite(doc.view_box.1, 0.0),
-        finite(doc.view_box.2, 100.0).max(1.0),
-        finite(doc.view_box.3, 100.0).max(1.0),
+        finite(doc.view_box.0, 0.0).clamp(-MAX_SVG_COORD, MAX_SVG_COORD),
+        finite(doc.view_box.1, 0.0).clamp(-MAX_SVG_COORD, MAX_SVG_COORD),
+        finite(doc.view_box.2, 100.0).clamp(1.0, MAX_SVG_COORD),
+        finite(doc.view_box.3, 100.0).clamp(1.0, MAX_SVG_COORD),
     );
     let mut out = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{vx} {vy} {vw} {vh}\" width=\"{vw}\" height=\"{vh}\">\n"
@@ -1509,16 +1723,21 @@ pub fn export_svg(doc: &SvgDocument) -> String {
     if let Some(title) = &doc.title {
         out.push_str(&format!("<title>{}</title>\n", escape_xml(title)));
     }
-    for shape in &doc.shapes {
+    let mut exported_points = 0usize;
+    for shape in doc.shapes.iter().take(MAX_SVG_SHAPES) {
         if shape.point_count() < 2
-            || shape
-                .contours
-                .iter()
-                .flatten()
-                .any(|p| !p.0.is_finite() || !p.1.is_finite())
+            || shape.point_count() > MAX_SVG_POINTS
+            || exported_points + shape.point_count() > MAX_SVG_TOTAL_POINTS
+            || shape.contours.iter().flatten().any(|p| {
+                !p.0.is_finite()
+                    || !p.1.is_finite()
+                    || p.0.abs() > MAX_SVG_COORD
+                    || p.1.abs() > MAX_SVG_COORD
+            })
         {
             continue;
         }
+        exported_points += shape.point_count();
         let mut d = String::new();
         for contour in &shape.contours {
             if contour.len() < 2 {

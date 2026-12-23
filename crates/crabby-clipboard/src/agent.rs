@@ -328,7 +328,21 @@ impl Default for AgentPermissions {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("at_unix", &self.at_unix)
+            .field("action_bytes", &self.action.len())
+            .field("detail_bytes", &self.detail.len())
+            .field("ok", &self.ok)
+            .field("undo_note_bytes", &self.undo_note.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct AuditEntry {
     pub at_unix: i64,
     pub action: String,
@@ -337,7 +351,20 @@ pub struct AuditEntry {
     pub undo_note: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for ActionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActionInfo")
+            .field("name", &self.name)
+            .field("allowed", &self.allowed)
+            .field("requires_confirmation", &self.requires_confirmation)
+            .field("reason_bytes", &self.reason.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct ActionInfo {
     pub name: &'static str,
     pub description: &'static str,
@@ -1117,6 +1144,22 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("permission denied: agent has read-only access".into());
+        }
+        // Length first: no sensitivity scan (or oracle)
+        // for text too large to store at all.
+        if text.len() > crate::model::MAX_ENTRY_BYTES {
+            self.log(
+                now,
+                "add",
+                "refused: entry too large".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "refused: entry is {} bytes; the limit is {}",
+                text.len(),
+                crate::model::MAX_ENTRY_BYTES
+            ));
         }
         if looks_sensitive(text) {
             self.log(
@@ -3225,15 +3268,26 @@ impl AgentApi {
         })
     }
 
+    /// The audit trail is read-gated like every other
+    /// read: a no-read caller must not learn reveal /
+    /// delete / clear timing and entry ids from it.
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
 
     /// How many oldest audit entries were dropped to keep
     /// the trail within `MAX_AUDIT_ENTRIES`. Non-zero means
     /// the exported trail is incomplete at its head.
     pub fn audit_dropped(&self) -> usize {
-        self.audit_dropped
+        if self.permissions.can_read {
+            self.audit_dropped
+        } else {
+            0
+        }
     }
 }
 
@@ -4086,7 +4140,10 @@ mod tests {
         let existing = api.get(sensitive_id, 100).unwrap_err();
         let missing = api.get(999_999, 101).unwrap_err();
         assert_eq!(existing, missing);
-        assert_eq!(api.audit().len(), 2);
+        // Proof12: the trail is recorded but read-gated;
+        // a no-read caller sees none of it.
+        assert_eq!(api.audit.len(), 2);
+        assert!(api.audit().is_empty());
         let get_action = api.actions().into_iter().find(|a| a.name == "get").unwrap();
         assert!(!get_action.allowed);
         assert!(

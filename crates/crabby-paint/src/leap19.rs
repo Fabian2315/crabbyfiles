@@ -903,9 +903,17 @@ pub fn apply_blue_noise_mask(canvas: &Canvas, mask: &BlueNoiseMask) -> Option<Ca
     for y in 0..h {
         for x in 0..w {
             let p = canvas.pixels[y * w + x];
+            if p >> 24 == 0 {
+                // Canonical transparent black, never
+                // alpha-0 white/black RGB (proof round 14).
+                pixels.push(0);
+                continue;
+            }
             let rank = mask.ranks[(y % size) * size + (x % size)] as f64;
             let threshold = (rank + 0.5) / n;
-            let ink = luma(p) / 255.0 < threshold;
+            // Composite over white: near-transparent pixels
+            // are near-white, not full ink.
+            let ink = (luma(p) + (255.0 - (p >> 24) as f64)) / 255.0 < threshold;
             let v = if ink { 0u32 } else { 0x00ff_ffff };
             pixels.push((p & 0xff00_0000) | v);
         }
@@ -917,7 +925,13 @@ pub fn apply_blue_noise_mask(canvas: &Canvas, mask: &BlueNoiseMask) -> Option<Ca
 /// luma below 128. `None` on an inconsistent canvas.
 pub fn ink_coverage19(canvas: &Canvas) -> Option<f64> {
     let (w, h) = valid_canvas(canvas)?;
-    let ink = canvas.pixels.iter().filter(|&&p| luma(p) < 128.0).count();
+    // Composite over white first: transparent pixels are
+    // no ink whatever RGB they store (proof round 14).
+    let ink = canvas
+        .pixels
+        .iter()
+        .filter(|&&p| luma(p) + (255.0 - (p >> 24) as f64) < 128.0)
+        .count();
     Some(ink as f64 / (w * h) as f64)
 }
 
@@ -2689,13 +2703,41 @@ pub fn quality_verdict(report: &QualityReport19) -> Option<QualityVerdict> {
             .any(|v| !(-1.0..=1.0).contains(v))
         || !(0.0..=1.0).contains(&report.ms_ssim)
         || report.ms_scales == 0
-        || report.ms_scales > 16
+        || report.ms_scales > 5
         || report.gmsd < 0.0
         || report.gmsd > 1.0
         || !(0.0..=1.0).contains(&report.mean_gms)
         || !(0.0..=1.0).contains(&report.changed_fraction)
         || report.max_abs > 255
         || (report.rmse == 0.0) != report.psnr_db.is_none()
+    {
+        return None;
+    }
+    // Perfect similarity markers cannot coexist with
+    // material error (proof round 13: SSIM/MS-SSIM/GMS
+    // all perfect with mae=rmse=max_abs=255 earned
+    // Excellent). Near-perfect honest reports have
+    // markers strictly below 1 or near-zero error.
+    let perfect_markers = report.ssim == 1.0
+        && report.channel_ssim.iter().all(|&v| v == 1.0)
+        && report.ms_ssim == 1.0
+        && report.gmsd == 0.0
+        && report.mean_gms == 1.0;
+    if perfect_markers && (report.mae > eps || report.rmse > eps || report.max_abs > 1) {
+        return None;
+    }
+    // Zero error with imperfect similarity markers is a
+    // forged mix, not an Excellent image (proof round 14:
+    // mean_gms=0 beside identical error fields).
+    if report.changed_fraction == 0.0
+        && report.max_abs == 0
+        && report.mae == 0.0
+        && report.rmse == 0.0
+        && !(report.ssim == 1.0
+            && report.channel_ssim.iter().all(|&v| v == 1.0)
+            && report.ms_ssim == 1.0
+            && report.gmsd == 0.0
+            && report.mean_gms == 1.0)
     {
         return None;
     }
@@ -2707,6 +2749,7 @@ pub fn quality_verdict(report: &QualityReport19) -> Option<QualityVerdict> {
         && report.channel_ssim.iter().all(|&v| v == 1.0)
         && report.ms_ssim == 1.0
         && report.gmsd == 0.0
+        && report.mean_gms == 1.0
     {
         // Identical means every error field agrees.
         return Some(QualityVerdict::Identical);

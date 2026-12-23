@@ -124,7 +124,19 @@ const TENS: &[&str] = &[
 /// a wrong scale word is worse than slow digits).
 pub fn spell_number(n: i64) -> String {
     if n < 0 {
-        return format!("minus {}", spell_number(n.saturating_neg()));
+        // unsigned_abs: saturating_neg turned i64::MIN into
+        // i64::MAX and spelled the wrong final digit (proof13).
+        let mag = n.unsigned_abs();
+        if mag >= 1_000_000_000 {
+            let digits = mag
+                .to_string()
+                .chars()
+                .map(|c| ONES[(c as u8 - b'0') as usize])
+                .collect::<Vec<_>>()
+                .join(" ");
+            return format!("minus {digits}");
+        }
+        return format!("minus {}", spell_number(mag as i64));
     }
     if n >= 1_000_000_000 {
         return n
@@ -500,6 +512,12 @@ fn speak_inline(line: &str) -> String {
 
 /// Build the reading order for a Markdown-ish document.
 pub fn reading_order(text: &str, options: &AnnounceOptions) -> Vec<ReadingBlock> {
+    reading_order_flagged(text, options).0
+}
+
+/// Reading order plus whether the block cap dropped blocks:
+/// the audit claimed a capped count as exact (proof13).
+fn reading_order_flagged(text: &str, options: &AnnounceOptions) -> (Vec<ReadingBlock>, bool) {
     let scan_len = text.len().min(MAX_A11Y_SCAN_BYTES);
     let mut scan_end = scan_len;
     while scan_end > 0 && !text.is_char_boundary(scan_end) {
@@ -512,6 +530,7 @@ pub fn reading_order(text: &str, options: &AnnounceOptions) -> Vec<ReadingBlock>
         .collect();
 
     let mut blocks: Vec<ReadingBlock> = Vec::new();
+    let dropped = std::cell::Cell::new(false);
     let push = |blocks: &mut Vec<ReadingBlock>, kind, start, end, spoken: String| {
         if blocks.len() < MAX_BLOCKS {
             blocks.push(ReadingBlock {
@@ -520,6 +539,8 @@ pub fn reading_order(text: &str, options: &AnnounceOptions) -> Vec<ReadingBlock>
                 line_end: end,
                 spoken: truncate_bytes(&spoken, MAX_SPOKEN_BYTES),
             });
+        } else {
+            dropped.set(true);
         }
     };
 
@@ -655,7 +676,7 @@ pub fn reading_order(text: &str, options: &AnnounceOptions) -> Vec<ReadingBlock>
         i += 1;
     }
     flush_paragraph!();
-    blocks
+    (blocks, dropped.get())
 }
 
 fn list_item_body(trimmed: &str) -> Option<&str> {
@@ -745,7 +766,9 @@ impl A11yReport {
         self.issues.iter().filter(|i| i.kind == kind).count()
     }
     pub fn is_clean(&self) -> bool {
-        self.total_issues == 0
+        // A truncated audit never examined the tail, so it
+        // cannot claim the document is clean (proof14).
+        !self.truncated && self.total_issues == 0
     }
 }
 
@@ -946,7 +969,11 @@ pub fn audit_accessibility(text: &str) -> A11yReport {
         }
     }
 
-    report.blocks = reading_order(text, &AnnounceOptions::default()).len();
+    let (blocks, blocks_dropped) = reading_order_flagged(text, &AnnounceOptions::default());
+    report.blocks = blocks.len();
+    if blocks_dropped {
+        report.truncated = true;
+    }
     report
         .issues
         .sort_by(|a, b| (a.line, a.kind.label()).cmp(&(b.line, b.kind.label())));
@@ -1317,5 +1344,36 @@ mod tests {
             "{}",
             blocks[0].spoken
         );
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_spell_number_i64_min_exact() {
+        // saturating_neg turned MIN into MAX: "...eight zero seven".
+        let s = spell_number(i64::MIN);
+        assert!(s.ends_with("eight"), "{s}");
+        assert!(!s.ends_with("seven"), "{s}");
+    }
+    #[test]
+    fn proof13_audit_block_cap_sets_truncated() {
+        let report = audit_accessibility(&"# x\n".repeat(3_000));
+        assert_eq!(report.headings, 3_000);
+        assert!(report.truncated, "blocks={} capped silently", report.blocks);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_a11y_is_clean_respects_truncation() {
+        let report = A11yReport {
+            truncated: true,
+            ..Default::default()
+        };
+        assert!(!report.is_clean());
     }
 }

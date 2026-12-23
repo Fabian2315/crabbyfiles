@@ -600,9 +600,17 @@ catalog-consistency reporting, prune executor duplicate-id/
 mismatch refusal, restore non-empty-target conflict naming,
 KeepBoth reserved-destination renames, and chunk/legacy
 hash-verified restore preflight (corrupt/missing refuses
-before any write). GUI/CLI/agent surfaces for the partial
-and catalog reports are not wired yet; real Windows/macOS
-proof remains owed.
+before any write). CLI/agent surfaces landed (chief lane 4,
+2026-12-22): `--partials <job-dir>` / `--catalog-check
+<job-dir>` / `--discard-partials <job-dir> [--min-age-secs
+<n>]` plus agent facade `partial_snapshots` /
+`catalog_check` (read) and `discard_partials` (control +
+confirmation + `can_prune`), over a validated job-directory
+shell (symlinked job/snapshots dirs and malformed ids
+refuse; bounded sanitized report rows with exact totals;
+nonzero exit when partials present, catalog unsound, or a
+discard is refused). GUI dialog and bus registration remain
+owed; real Windows/macOS proof remains owed.
 
 Interrupted-backup resume (chief lane 4, 2026-12-22):
 checkpoint journal (`checkpoint.txt`, 0600, batched fsync) in

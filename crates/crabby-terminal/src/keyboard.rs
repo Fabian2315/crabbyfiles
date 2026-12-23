@@ -77,6 +77,14 @@ impl KittyFlags {
     pub fn from_bits(bits: u32) -> KittyFlags {
         KittyFlags((bits & KittyFlags::ALL.0 as u32) as u8)
     }
+    /// Wire parsing: unknown flag bits are refused, never
+    /// masked into a different request (proof 13).
+    pub fn from_bits_checked(bits: u32) -> Option<KittyFlags> {
+        if bits & !(KittyFlags::ALL.0 as u32) != 0 {
+            return None;
+        }
+        Some(KittyFlags(bits as u8))
+    }
     pub fn bits(self) -> u32 {
         self.0 as u32
     }
@@ -215,9 +223,9 @@ pub fn parse_kitty_command(bytes: &[u8]) -> Option<KittyCommand> {
     let body = csi_body(bytes, b'u')?;
     let (prefix, params) = body.split_first()?;
     match prefix {
-        b'>' => Some(KittyCommand::Push(KittyFlags::from_bits(parse_param(
-            params,
-        )?))),
+        b'>' => Some(KittyCommand::Push(KittyFlags::from_bits_checked(
+            parse_param(params)?,
+        )?)),
         b'<' => {
             if params.is_empty() {
                 Some(KittyCommand::Pop(1))
@@ -230,7 +238,7 @@ pub fn parse_kitty_command(bytes: &[u8]) -> Option<KittyCommand> {
         }
         b'=' => {
             let mut parts = params.split(|b| *b == b';');
-            let flags = KittyFlags::from_bits(parse_param(parts.next()?)?);
+            let flags = KittyFlags::from_bits_checked(parse_param(parts.next()?)?)?;
             let mode = match parts.next() {
                 None => KittySetMode::Replace,
                 Some(raw) => match parse_param(raw)? {
@@ -742,6 +750,15 @@ pub fn encode_report(report: &KeyReport, flags: KittyFlags) -> Option<Vec<u8>> {
     if flags.is_empty() || !valid_codepoint(report.codepoint) {
         return None;
     }
+    // Invalid alternate codepoints refuse the report whole
+    // rather than being silently dropped (proof 14): the
+    // decoder refuses them, so the encoder must not emit a
+    // report that pretends they were never there.
+    if report.shifted.is_some_and(|c| !valid_codepoint(c))
+        || report.base_layout.is_some_and(|c| !valid_codepoint(c))
+    {
+        return None;
+    }
     if report.event != KeyEventType::Press && !flags.contains(KittyFlags::REPORT_EVENT_TYPES) {
         return None;
     }
@@ -774,6 +791,9 @@ pub fn encode_report(report: &KeyReport, flags: KittyFlags) -> Option<Vec<u8>> {
             .as_deref()
             .unwrap_or("")
             .chars()
+            // Bounded scan: stripping must not walk a
+            // hostile megabyte of controls (proof 14).
+            .take(4096)
             .filter(|c| {
                 (!c.is_control() && !crate::proof2::is_hidden_format(*c))
                     || *c == '\t'

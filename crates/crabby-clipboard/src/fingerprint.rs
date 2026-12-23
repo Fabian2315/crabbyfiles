@@ -295,7 +295,26 @@ impl DedupeIndex {
             withheld: 0,
             truncated: 0,
         };
-        for entry in &history.entries {
+        // Byte budget charged before the sensitivity
+        // scan / shingling: entry-count caps alone let a
+        // forged history hash megabytes. Flag-set
+        // sensitive entries are O(1) and charged nothing;
+        // over-cap entries truncate from length alone.
+        // Truncation is counted, never silent.
+        const MAX_INDEX_SCAN_BYTES: usize = 4 << 20;
+        let mut charged = 0usize;
+        for (position, entry) in history.entries.iter().enumerate() {
+            if entry.sensitive {
+                index.withheld += 1;
+                continue;
+            }
+            if entry.text.len() > crate::model::MAX_ENTRY_BYTES
+                || charged.saturating_add(entry.text.len()) > MAX_INDEX_SCAN_BYTES
+            {
+                index.truncated += history.entries.len() - position;
+                break;
+            }
+            charged = charged.saturating_add(entry.text.len());
             if entry.is_sensitive() {
                 index.withheld += 1;
                 continue;

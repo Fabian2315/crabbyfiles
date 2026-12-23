@@ -193,7 +193,9 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
                 // Trailing bytes after the trailer are
                 // appended data the decoder ignores; claim
                 // no animation from a broken container.
-                if pos + 1 != data.len() {
+                if pos + 1 != data.len() || gce_pending {
+                    // A dangling GCE before the trailer
+                    // controls no frame.
                     return Some((MAX_ANIM_FRAMES + 1, w, h));
                 }
                 trailer = true;
@@ -209,9 +211,19 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
                         return Some((MAX_ANIM_FRAMES + 1, w, h));
                     }
                     seen_netscape = true;
+                    // Loop sub-block is exactly 03 01 lo hi
+                    // 00 before the first frame; id 9
+                    // silently became a loop count of 1.
+                    if frames > 0
+                        || data.get(pos + 14) != Some(&3)
+                        || data.get(pos + 15) != Some(&1)
+                        || data.get(pos + 18) != Some(&0)
+                    {
+                        return Some((MAX_ANIM_FRAMES + 1, w, h));
+                    }
                 }
                 if label == 0xF9 {
-                    if gce_pending {
+                    if gce_pending || data.get(pos + 2) != Some(&4) {
                         return Some((MAX_ANIM_FRAMES + 1, w, h));
                     }
                     gce_pending = true;
@@ -286,6 +298,7 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
     // at the end (VP8X order is itself part of the check).
     let mut rects: Vec<(u64, u64, u64, u64)> = Vec::new();
     let mut invalid = false;
+    let mut seen_still = false;
     while pos + 8 <= end {
         let kind = &data[pos..pos + 4];
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
@@ -313,6 +326,9 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
                 canvas = Some((w, h));
             }
         }
+        if kind == b"VP8 " || kind == b"VP8L" || kind == b"ALPH" {
+            seen_still = true;
+        }
         if kind == b"ANIM" {
             if seen_anim || len != 6 || frames > 0 {
                 // ANIM after the first ANMF is out of order.
@@ -338,6 +354,33 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
                 let fh = (body[9] as u64 | (body[10] as u64) << 8 | (body[11] as u64) << 16) + 1;
                 rects.push((fx, fy, fw, fh));
                 rect_pixels = rect_pixels.saturating_add(fw.saturating_mul(fh));
+                // Exactly one image sub-chunk (optional
+                // ALPH first); duplicates/metadata nested
+                // in a frame played last-wins or leaked.
+                let mut sub = &body[16..];
+                let (mut images, mut alphs) = (0usize, 0usize);
+                while sub.len() >= 8 {
+                    let sub_len = u32::from_le_bytes(sub[4..8].try_into().unwrap()) as usize;
+                    let sub_end = 8 + sub_len + (sub_len & 1);
+                    if sub_end > sub.len() {
+                        invalid = true;
+                        break;
+                    }
+                    match &sub[0..4] {
+                        b"VP8 " | b"VP8L" => images += 1,
+                        b"ALPH" => {
+                            alphs += 1;
+                            if images > 0 {
+                                invalid = true;
+                            }
+                        }
+                        _ => invalid = true,
+                    }
+                    sub = &sub[sub_end..];
+                }
+                if images != 1 || alphs > 1 || !sub.is_empty() {
+                    invalid = true;
+                }
             } else {
                 invalid = true;
             }
@@ -364,6 +407,9 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
         invalid = true;
     }
     if flag_anim && !seen_anim {
+        invalid = true;
+    }
+    if seen_anim && seen_still {
         invalid = true;
     }
     if let Some((cw, ch)) = canvas {
@@ -514,6 +560,7 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
     let mut default_data: Vec<u8> = Vec::new();
     let mut seen_iend = false;
     let mut seen_plte = false;
+    let mut seen_header_singletons: Vec<[u8; 4]> = Vec::new();
     let mut prev_kind: [u8; 4] = [0; 4];
     let mut chunk_index = 0usize;
     // Header chunks are copied into every rebuilt frame PNG:
@@ -546,10 +593,18 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
         if kind == b"IDAT" && seen_idat && &prev_kind != b"IDAT" {
             return None;
         }
-        if kind == b"fdAT" && seen_fdat && &prev_kind != b"fdAT" && &prev_kind != b"fcTL" {
+        // fdAT immediately follows its fcTL (or another
+        // fdAT of the same frame) — including the first
+        // fdAT, which the seen_fdat gate exempted.
+        if kind == b"fdAT" && &prev_kind != b"fdAT" && &prev_kind != b"fcTL" {
             return None;
         }
         if kind[0].is_ascii_uppercase() && !matches!(kind, b"IHDR" | b"PLTE" | b"IDAT" | b"IEND") {
+            return None;
+        }
+        // Reserved-bit chunk types are not valid PNG and
+        // must not be copied into rebuilt frames.
+        if kind[2].is_ascii_lowercase() {
             return None;
         }
         prev_kind = kind.try_into().ok()?;
@@ -684,6 +739,38 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
                         return None;
                     }
                     seen_plte = true;
+                }
+                // Singleton header chunks are copied into
+                // every rebuilt frame: duplicates (two gAMA
+                // values) and the iCCP+sRGB conflict make
+                // colour facts ambiguous, as audit/strip
+                // already refuse.
+                if !seen_idat
+                    && matches!(
+                        kind,
+                        b"gAMA"
+                            | b"cHRM"
+                            | b"sRGB"
+                            | b"iCCP"
+                            | b"tRNS"
+                            | b"bKGD"
+                            | b"hIST"
+                            | b"sBIT"
+                            | b"pHYs"
+                            | b"eXIf"
+                            | b"cICP"
+                            | b"mDCv"
+                            | b"cLLI"
+                    )
+                {
+                    let key: [u8; 4] = kind.try_into().ok()?;
+                    if seen_header_singletons.contains(&key)
+                        || (kind == b"iCCP" && seen_header_singletons.contains(b"sRGB"))
+                        || (kind == b"sRGB" && seen_header_singletons.contains(b"iCCP"))
+                    {
+                        return None;
+                    }
+                    seen_header_singletons.push(key);
                 }
                 if !seen_idat {
                     header_bytes += end - pos;

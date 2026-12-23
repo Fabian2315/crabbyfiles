@@ -209,8 +209,11 @@ fn near_match(a: &PhotoFacts, b: &PhotoFacts, max_distance: u32) -> bool {
         return false;
     }
     // Flat-image guard: solid colours all hash to 0, so colour
-    // itself must agree before two flat frames group.
-    if a.is_flat() && b.is_flat() {
+    // itself must agree before a flat frame groups with
+    // anything. Either side flat: black (entropy 0) grouped
+    // with a white-mean entropy-1.0 frame when the guard
+    // required both.
+    if a.is_flat() || b.is_flat() {
         let dist = (0..3)
             .map(|i| (a.mean_rgb[i] - b.mean_rgb[i]).powi(2))
             .sum::<f32>()
@@ -518,7 +521,9 @@ impl DismissedGroups {
                     .chars()
                     .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
         };
-        if !self.signatures.iter().all(valid) {
+        // Over-cap state cannot save either: reporting
+        // this dismissal persisted would be false.
+        if self.signatures.len() > MAX_DISMISSED_GROUPS || !self.signatures.iter().all(valid) {
             return false;
         }
         if self.signatures.len() < MAX_DISMISSED_GROUPS {
@@ -655,8 +660,9 @@ pub fn filter_from_label(label: &str) -> Filter {
 /// file is never modified.
 pub fn load_for_export(path: &Path) -> Result<Image, String> {
     let data = safeio::read_bounded(path, safeio::MAX_IMAGE_BYTES, "image file")
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let img = crate::decode_still(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| format!("{}: {e}", safeio::display_sanitized(path)))?;
+    let img = crate::decode_still(&data)
+        .map_err(|e| format!("{}: {e}", safeio::display_sanitized(path)))?;
     let img = match parse_orientation(&data) {
         Some(o) if o != 1 => apply_orientation(img, o),
         _ => img,
@@ -679,7 +685,10 @@ pub fn load_for_export(path: &Path) -> Result<Image, String> {
             // photo by name: silently exporting the unedited
             // original would claim an edit that never applied.
             let stack = EditStack::from_sidecar(&text).ok_or_else(|| {
-                format!("{}: edit sidecar is corrupt/unsupported", path.display())
+                format!(
+                    "{}: edit sidecar is corrupt/unsupported",
+                    safeio::display_sanitized(path)
+                )
             })?;
             let filter = match crate::edit::sidecar_filter_label(&text) {
                 None => Filter::None,
@@ -690,7 +699,7 @@ pub fn load_for_export(path: &Path) -> Result<Image, String> {
                     {
                         return Err(format!(
                             "{}: edit sidecar names unknown filter {label:?}",
-                            path.display()
+                            safeio::display_sanitized(path)
                         ));
                     }
                     filter
@@ -700,15 +709,19 @@ pub fn load_for_export(path: &Path) -> Result<Image, String> {
             Ok(crate::filters::apply_filter(&edited, filter))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(img),
-        Err(e) => Err(format!("{}: edit sidecar unreadable: {e}", path.display())),
+        Err(e) => Err(format!(
+            "{}: edit sidecar unreadable: {e}",
+            safeio::display_sanitized(path)
+        )),
     }
 }
 
 /// Facts for one file (decode + hash of the raw bytes).
 pub fn facts_for_path(index: usize, path: &Path) -> Result<PhotoFacts, String> {
     let data = safeio::read_bounded(path, safeio::MAX_IMAGE_BYTES, "image file")
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let img = crate::decode_still(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| format!("{}: {e}", safeio::display_sanitized(path)))?;
+    let img = crate::decode_still(&data)
+        .map_err(|e| format!("{}: {e}", safeio::display_sanitized(path)))?;
     let img = match parse_orientation(&data) {
         Some(o) if o != 1 => apply_orientation(img, o),
         _ => img,
@@ -743,7 +756,8 @@ impl DuplicateScan {
     /// groups double-counted reclaimable bytes and named
     /// non-keepers no scan produced.
     fn valid_groups(&self) -> Vec<&DuplicateGroup> {
-        let backed: std::collections::HashSet<usize> = self.facts.iter().map(|f| f.index).collect();
+        let backed: std::collections::HashMap<usize, &PhotoFacts> =
+            self.facts.iter().map(|f| (f.index, f)).collect();
         let mut claimed: std::collections::HashSet<usize> = Default::default();
         let mut out = Vec::new();
         for group in &self.groups {
@@ -752,9 +766,39 @@ impl DuplicateScan {
             if distinct.len() < 2
                 || distinct.len() != group.members.len()
                 || !distinct.contains(&group.keeper)
-                || !distinct.iter().all(|m| backed.contains(m))
+                || !distinct.iter().all(|m| backed.contains_key(m))
                 || distinct.iter().any(|m| claimed.contains(m))
             {
+                continue;
+            }
+            // Fact-backed is not enough: a forged group of
+            // provably-unrelated photos (opposite hashes,
+            // different dims) still counted reclaimable
+            // bytes. The members must actually connect by
+            // exact/near matches at the claimed distance,
+            // and an Exact claim must be exact throughout.
+            let members: Vec<&PhotoFacts> = group.members.iter().map(|m| backed[m]).collect();
+            if group.kind == DuplicateKind::Exact
+                && !members[1..].iter().all(|f| exact_match(members[0], f))
+            {
+                continue;
+            }
+            let threshold = group.max_distance.min(64);
+            let mut reached = vec![false; members.len()];
+            reached[0] = true;
+            let mut frontier = vec![0usize];
+            while let Some(i) = frontier.pop() {
+                for j in 0..members.len() {
+                    if !reached[j]
+                        && (exact_match(members[i], members[j])
+                            || near_match(members[i], members[j], threshold))
+                    {
+                        reached[j] = true;
+                        frontier.push(j);
+                    }
+                }
+            }
+            if !reached.iter().all(|r| *r) {
                 continue;
             }
             claimed.extend(distinct);
@@ -764,10 +808,15 @@ impl DuplicateScan {
     }
 
     pub fn reclaimable_bytes(&self) -> u64 {
+        // Recompute from facts: a forged group total
+        // (u64::MAX) was reported as reclaimable space.
+        let bytes: std::collections::HashMap<usize, u64> =
+            self.facts.iter().map(|f| (f.index, f.bytes)).collect();
         self.valid_groups()
             .iter()
-            .map(|g| g.reclaimable_bytes)
-            .fold(0u64, u64::saturating_add)
+            .flat_map(|g| g.members.iter().filter(move |m| **m != g.keeper))
+            .filter_map(|m| bytes.get(m))
+            .fold(0u64, |acc, b| acc.saturating_add(*b))
     }
     /// Gallery indices that are non-keeper duplicate members.
     pub fn non_keepers(&self) -> BTreeSet<usize> {
@@ -801,7 +850,7 @@ pub fn scan_paths(paths: &[PathBuf], max_distance: u32) -> DuplicateScan {
                 if !seen_files.insert((meta.dev(), meta.ino())) {
                     scan.failures.push(format!(
                         "{}: same file as an earlier gallery entry (alias skipped)",
-                        path.display()
+                        safeio::display_sanitized(path)
                     ));
                     continue;
                 }
@@ -854,7 +903,7 @@ pub fn ensure_export_dir(base: &Path) -> std::io::Result<PathBuf> {
                 std::io::ErrorKind::InvalidData,
                 format!(
                     "refusing export folder {} (not a real directory)",
-                    dir.display()
+                    safeio::display_sanitized(dir)
                 ),
             ));
         }
@@ -874,6 +923,22 @@ pub fn ensure_export_dir(base: &Path) -> std::io::Result<PathBuf> {
         }
         Err(e) => Err(e),
     }
+}
+
+/// Failure-list name: filesystem-controlled, so no
+/// control/bidi injection into reports/logs.
+fn display_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                        | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                )
+        })
+        .take(256)
+        .collect()
 }
 
 fn sanitize_stem(name: &str) -> String {
@@ -960,13 +1025,15 @@ fn export_batch_budgeted(
             // Empty encode (mismatched/empty image) used to
             // write a 0-byte file counted as written.
             report.failures.push(format!(
-                "{name}: could not encode (empty or inconsistent image)"
+                "{}: could not encode (empty or inconsistent image)",
+                display_name(name)
             ));
             continue;
         }
         if written_total.saturating_add(bytes.len() as u64) > MAX_EXPORT_TOTAL_BYTES {
             report.failures.push(format!(
-                "{name}: export budget exceeded (aggregate {} GiB cap); remaining photos skipped",
+                "{}: export budget exceeded (aggregate {} GiB cap); remaining photos skipped",
+                display_name(name),
                 MAX_EXPORT_TOTAL_BYTES / (1024 * 1024 * 1024)
             ));
             budget_exceeded = true;
@@ -982,7 +1049,7 @@ fn export_batch_budgeted(
                 *written_total = written_total.saturating_add(bytes.len() as u64);
                 report.written.push(path);
             }
-            Err(e) => report.failures.push(format!("{name}: {e}")),
+            Err(e) => report.failures.push(format!("{}: {e}", display_name(name))),
         }
     }
     (report, budget_exceeded)

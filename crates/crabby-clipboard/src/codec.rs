@@ -957,7 +957,9 @@ const NAMED_ENTITIES: &[(&str, char)] = &[
 /// left alone.
 pub fn html_entities_encode(text: &str) -> Result<String, String> {
     check_input(text.as_bytes())?;
-    check_output(text.len() * 8)?;
+    // No worst-case pre-check: ASCII text expands 1x and
+    // was refused at an eighth of the output cap. The
+    // per-character check below bounds the real output.
     let mut out = String::new();
     for c in text.chars() {
         if c.is_ascii() && !matches!(c, '&' | '<' | '>' | '"' | '\'') {

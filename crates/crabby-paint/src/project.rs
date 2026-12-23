@@ -150,59 +150,123 @@ fn adjustment_to_tag(adjustment: Option<Adjustment>) -> (u8, f32, f32) {
 }
 
 fn adjustment_from_tag(tag: u8, p1: f32, p2: f32) -> Result<Option<Adjustment>, String> {
+    // Refuse, never repair (proof round 14): the encoder
+    // stores sanitized parameters with unused slots exactly
+    // 0.0, so a file carrying NaN/out-of-range/fractional
+    // counts or nonzero unused params was not written by
+    // this format — clamping it would silently load a
+    // different adjustment than the file claims.
+    let count = |v: f32, lo: u32, hi: u32| -> Result<u32, String> {
+        if v.is_finite() && v.fract() == 0.0 && v >= lo as f32 && v <= hi as f32 {
+            Ok(v as u32)
+        } else {
+            Err(format!(
+                "project adjustment kind {tag} count {v} is not an integer in {lo}..={hi}"
+            ))
+        }
+    };
+    let unused = |v: f32| -> Result<(), String> {
+        if v.to_bits() == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "project adjustment kind {tag} carries a nonzero unused parameter"
+            ))
+        }
+    };
     let adjustment = match tag {
-        0 => None,
-        1 => Some(Adjustment::Invert),
-        2 => Some(Adjustment::Grayscale),
-        3 => Some(Adjustment::Sepia),
+        0 => {
+            unused(p1)?;
+            unused(p2)?;
+            None
+        }
+        1 => {
+            unused(p1)?;
+            unused(p2)?;
+            Some(Adjustment::Invert)
+        }
+        2 => {
+            unused(p1)?;
+            unused(p2)?;
+            Some(Adjustment::Grayscale)
+        }
+        3 => {
+            unused(p1)?;
+            unused(p2)?;
+            Some(Adjustment::Sepia)
+        }
         4 => Some(Adjustment::BrightnessContrast {
             brightness: p1,
             contrast: p2,
         }),
-        5 => Some(Adjustment::Saturation { scale: p1 }),
-        6 => Some(Adjustment::HueShift { degrees: p1 }),
+        5 => {
+            unused(p2)?;
+            Some(Adjustment::Saturation { scale: p1 })
+        }
+        6 => {
+            unused(p2)?;
+            Some(Adjustment::HueShift { degrees: p1 })
+        }
         7 => Some(Adjustment::Levels {
             black: p1,
             white: p2,
         }),
-        8 => Some(Adjustment::Gamma { gamma: p1 }),
-        // Non-finite counts fall back via sanitized() clamps
-        // only after a finite cast; guard NaN/inf here so a
-        // crafted file cannot smuggle them into the cast.
-        9 => Some(Adjustment::Posterize {
-            levels: if p1.is_finite() {
-                p1.round().clamp(0.0, 1_000_000.0) as u32
-            } else {
-                2
-            },
-        }),
-        10 => Some(Adjustment::Threshold {
-            level: if p1.is_finite() {
-                p1.round().clamp(0.0, 1_000_000.0) as u32
-            } else {
-                128
-            },
-        }),
-        11 => Some(Adjustment::Blur),
-        12 => Some(Adjustment::Sharpen),
-        13 => Some(Adjustment::Emboss),
-        14 => Some(Adjustment::EdgeDetect),
-        15 => Some(Adjustment::Pixelate {
-            block: if p1.is_finite() {
-                p1.round().clamp(0.0, 1_000_000.0) as u32
-            } else {
-                8
-            },
-        }),
-        16 => Some(Adjustment::AutoLevels { clip_fraction: p1 }),
-        17 => Some(Adjustment::GaussianBlur { sigma: p1 }),
-        18 => Some(Adjustment::Median {
-            radius: if p1.is_finite() {
-                p1.round().clamp(0.0, 1_000_000.0) as u32
-            } else {
-                1
-            },
-        }),
+        8 => {
+            unused(p2)?;
+            Some(Adjustment::Gamma { gamma: p1 })
+        }
+        9 => {
+            unused(p2)?;
+            Some(Adjustment::Posterize {
+                levels: count(p1, 2, 255)?,
+            })
+        }
+        10 => {
+            unused(p2)?;
+            Some(Adjustment::Threshold {
+                level: count(p1, 0, 255)?,
+            })
+        }
+        11 => {
+            unused(p1)?;
+            unused(p2)?;
+            Some(Adjustment::Blur)
+        }
+        12 => {
+            unused(p1)?;
+            unused(p2)?;
+            Some(Adjustment::Sharpen)
+        }
+        13 => {
+            unused(p1)?;
+            unused(p2)?;
+            Some(Adjustment::Emboss)
+        }
+        14 => {
+            unused(p1)?;
+            unused(p2)?;
+            Some(Adjustment::EdgeDetect)
+        }
+        15 => {
+            unused(p2)?;
+            Some(Adjustment::Pixelate {
+                block: count(p1, 2, 256)?,
+            })
+        }
+        16 => {
+            unused(p2)?;
+            Some(Adjustment::AutoLevels { clip_fraction: p1 })
+        }
+        17 => {
+            unused(p2)?;
+            Some(Adjustment::GaussianBlur { sigma: p1 })
+        }
+        18 => {
+            unused(p2)?;
+            Some(Adjustment::Median {
+                radius: count(p1, 1, 3)?,
+            })
+        }
         19 => Some(Adjustment::Vignette {
             strength: p1,
             feather: p2,
@@ -213,9 +277,17 @@ fn adjustment_from_tag(tag: u8, p1: f32, p2: f32) -> Result<Option<Adjustment>, 
             ))
         }
     };
-    // Sanitized on load: out-of-range / non-finite parameters
-    // in a hand-crafted file clamp instead of poisoning flatten.
-    Ok(adjustment.map(|a| a.sanitized()))
+    // Float parameters must already be in sanitized form:
+    // anything sanitized() would move (NaN, out of range,
+    // hue past a full turn, levels black >= white) refuses.
+    if let Some(a) = adjustment {
+        if a.sanitized() != a {
+            return Err(format!(
+                "project adjustment kind {tag} parameters are not in canonical form"
+            ));
+        }
+    }
+    Ok(adjustment)
 }
 
 /// Checked encoder: refuse a document that [`decode_project`]
@@ -1051,13 +1123,10 @@ mod tests {
             let (tag, p1, p2) = adjustment_to_tag(Some(adjustment));
             assert_eq!(adjustment_from_tag(tag, p1, p2).unwrap(), Some(adjustment));
         }
-        // Unknown kinds and poisoned parameters are handled
-        // honestly: error for the kind, clamp for the params.
+        // Unknown kinds and poisoned parameters refuse
+        // (proof round 14: refuse, never repair).
         assert!(adjustment_from_tag(99, 0.0, 0.0).is_err());
-        assert_eq!(
-            adjustment_from_tag(5, f32::NAN, 0.0).unwrap(),
-            Some(Adjustment::Saturation { scale: 1.0 })
-        );
+        assert!(adjustment_from_tag(5, f32::NAN, 0.0).is_err());
     }
 
     #[test]
@@ -1360,7 +1429,7 @@ mod tests {
     }
 
     #[test]
-    fn proof_adjustment_tag_corpus_sanitizes_and_roundtrips() {
+    fn proof_adjustment_tag_corpus_refuses_or_roundtrips() {
         let params = [
             0.0f32,
             -0.0,
@@ -1397,7 +1466,9 @@ mod tests {
                             );
                         }
                         Ok(None) => assert_eq!(tag, 0),
-                        Err(_) => assert!(tag > 19, "tag {tag} refused"),
+                        // Non-canonical parameters refuse
+                        // (proof round 14).
+                        Err(_) => {}
                     }
                 }
             }

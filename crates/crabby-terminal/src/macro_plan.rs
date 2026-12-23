@@ -196,11 +196,13 @@ fn split_steps(body: &str) -> Result<Vec<String>, MacroError> {
     if in_quotes {
         return Err(err("unterminated quoted text in macro"));
     }
-    let tail = current.trim().to_string();
-    if !tail.is_empty() {
-        steps.push(tail);
+    steps.push(current.trim().to_string());
+    // Empty steps (`;;`, trailing `;`) are malformed, not
+    // silently dropped (proof 13).
+    if steps.iter().any(|s| s.is_empty()) {
+        return Err(err("macro has an empty step"));
     }
-    Ok(steps.into_iter().filter(|s| !s.is_empty()).collect())
+    Ok(steps)
 }
 
 /// Unquote a `text "..."` payload, resolving `\n`, `\t`,
@@ -244,10 +246,17 @@ fn parse_delay(raw: &str) -> Result<u64, MacroError> {
     } else {
         (raw, 1)
     };
-    let value: u64 = digits
-        .trim()
-        .parse()
-        .map_err(|_| err(format!("bad delay '{raw}' (use e.g. 250ms or 1s)")))?;
+    // Canonical decimal only: `+5`, `05`, `5 ms`, `5MS`
+    // and a zero delay are not spellings the grammar
+    // emits (proof 13).
+    let canonical = !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && !(digits.len() > 1 && digits.starts_with('0'));
+    let value: u64 = canonical
+        .then(|| digits.parse().ok())
+        .flatten()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| err(format!("bad delay '{raw}' (use e.g. 250ms or 1s)")))?;
     let ms = value.saturating_mul(multiplier);
     if ms > MAX_DELAY_MS {
         return Err(err(format!(
@@ -496,6 +505,13 @@ pub fn parse_definition(line: &str) -> Result<MacroPlan, MacroError> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MacroConflict {
     DuplicateName(String),
+    /// A forged/mutated plan that `parse_definition` would
+    /// never have produced (proof 13). Reason never echoes
+    /// macro text.
+    InvalidPlan {
+        name: String,
+        reason: &'static str,
+    },
     DuplicateTrigger {
         chord: Chord,
         first: String,
@@ -512,6 +528,9 @@ impl MacroConflict {
     pub fn describe(&self) -> String {
         match self {
             Self::DuplicateName(name) => format!("duplicate macro name '{name}'"),
+            Self::InvalidPlan { name, reason } => {
+                format!("macro '{name}' is not a valid plan: {reason}")
+            }
             Self::DuplicateTrigger {
                 chord,
                 first,
@@ -551,6 +570,96 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
     // builds (proof round 6). The cap conflict above
     // already says the set is unusable.
     let macros = &macros[..macros.len().min(MAX_MACROS)];
+    // Revalidate each plan: pub fields let a forged plan
+    // carry a secret, an over-cap delay, a shell-reserved
+    // trigger or a lying `submits_command` past the parser
+    // (proof 13).
+    for plan in macros {
+        let invalid = |reason: &'static str| MacroConflict::InvalidPlan {
+            name: plan.name.chars().take(48).collect(),
+            reason,
+        };
+        if validate_name(&plan.name).is_err() {
+            conflicts.push(invalid("invalid macro name"));
+            continue;
+        }
+        if plan.trigger.is_some_and(|chord| chord.is_shell_reserved()) {
+            conflicts.push(invalid("trigger is shell-reserved"));
+            continue;
+        }
+        if plan.steps.is_empty() || plan.steps.len() > MAX_STEPS {
+            conflicts.push(invalid("step count out of range"));
+            continue;
+        }
+        let mut text_bytes = 0usize;
+        let mut delay_ms = 0u64;
+        let mut submits = false;
+        let mut typed = String::new();
+        let mut bad: Option<&'static str> = None;
+        for step in &plan.steps {
+            match step {
+                MacroStep::Text(text) => {
+                    text_bytes = text_bytes.saturating_add(text.len());
+                    if text.contains('\n') || text.contains('\r') {
+                        submits = true;
+                    }
+                    if text.is_empty()
+                        || text
+                            .chars()
+                            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+                    {
+                        bad = Some("text step is empty or carries controls");
+                    }
+                    typed.push_str(text);
+                }
+                MacroStep::Key(chord) => {
+                    let ctrl_submit = chord.modifiers.ctrl
+                        && matches!(
+                            chord.key,
+                            crate::keybindings::Key::Char('m' | 'M' | 'j' | 'J')
+                        );
+                    if chord.key == crate::keybindings::Key::Enter || ctrl_submit {
+                        submits = true;
+                    }
+                    if !chord.modifiers.ctrl && !chord.modifiers.alt && !chord.modifiers.meta {
+                        match chord.key {
+                            crate::keybindings::Key::Char(c) => typed.push(c),
+                            crate::keybindings::Key::Space => typed.push(' '),
+                            crate::keybindings::Key::Tab => typed.push('\t'),
+                            crate::keybindings::Key::Enter => typed.push('\n'),
+                            _ => {}
+                        }
+                    }
+                }
+                MacroStep::DelayMs(ms) => {
+                    if *ms == 0 || *ms > MAX_DELAY_MS {
+                        bad = Some("delay step out of range");
+                    }
+                    delay_ms = delay_ms.saturating_add(*ms);
+                }
+                MacroStep::Action(action) => {
+                    if *action == Action::Paste {
+                        submits = true;
+                    }
+                }
+            }
+        }
+        if bad.is_none() && contains_secret_marker(&typed) {
+            bad = Some("macro text looks secret-bearing");
+        }
+        if bad.is_none()
+            && (text_bytes > MAX_TEXT_BYTES
+                || text_bytes != plan.total_text_bytes
+                || delay_ms > MAX_TOTAL_DELAY_MS
+                || delay_ms != plan.total_delay_ms
+                || submits != plan.submits_command)
+        {
+            bad = Some("plan totals/flags do not match its steps");
+        }
+        if let Some(reason) = bad {
+            conflicts.push(invalid(reason));
+        }
+    }
     // One conflict per duplicated name / shared trigger, not
     // one per pair: 128 same-name macros otherwise build
     // ~8k identical conflicts.

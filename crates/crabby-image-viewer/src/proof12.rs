@@ -369,7 +369,10 @@ mod tests {
             groups: vec![group.clone(), group.clone(), overlap],
             failures: vec![],
         };
-        assert_eq!(scan.reclaimable_bytes(), 50);
+        // Proof13: reclaimable recomputed from facts
+        // (one 100-byte non-keeper), not the forged
+        // group total of 50.
+        assert_eq!(scan.reclaimable_bytes(), 100);
         assert_eq!(scan.non_keepers(), [1].into_iter().collect());
         // A group with no backing facts and a keeper who is
         // not a member counts for nothing.
@@ -719,6 +722,17 @@ mod tests {
         assert!(crate::audit_image(&jpeg).has_errors());
         // Guard: matching component and selectors audit clean.
         let mut jpeg = vec![0xFF, 0xD8];
+        // Defined quant/Huffman tables (proof14 audit
+        // refuses undefined table references).
+        let mut dqt = vec![0u8];
+        dqt.extend([1u8; 64]);
+        jpeg.extend(jpeg_segment(0xDB, &dqt));
+        for class in [0x00u8, 0x10] {
+            let mut dht = vec![class, 0, 1];
+            dht.extend([0u8; 14]);
+            dht.push(0);
+            jpeg.extend(jpeg_segment(0xC4, &dht));
+        }
         jpeg.extend(jpeg_segment(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]));
         jpeg.extend(jpeg_segment(0xDA, &[1, 1, 0x00, 0, 63, 0]));
         jpeg.push(0x11);

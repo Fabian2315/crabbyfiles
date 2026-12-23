@@ -47,6 +47,10 @@ pub const MAX_LIBRARY_BYTES: usize = 1024 * 1024;
 pub const MAX_MACRO_DEPTH: usize = 8;
 /// Most steps one playback plan may expand to.
 pub const MAX_PLAYBACK_STEPS: usize = 100_000;
+/// Most payload bytes (insert/key/command text) one playback
+/// plan may clone into its steps. The step cap alone let
+/// 90k steps of a 256KiB insert clone ~23GiB (proof14).
+pub const MAX_PLAYBACK_BYTES: usize = 16 * 1024 * 1024;
 /// Largest repeat count for one playback/invocation.
 pub const MAX_REPEAT: usize = 1_000;
 /// Most text [`apply_events`] will produce.
@@ -367,6 +371,42 @@ pub struct MacroLibrary {
     macros: BTreeMap<String, Macro>,
 }
 
+/// Length of `escape(text)` without building it.
+fn escaped_len(text: &str) -> usize {
+    let mut len = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        len += match c {
+            '\\' | '\n' | '\r' | '\t' => 2,
+            ' ' if chars.peek().is_none_or(|&next| next == ' ') => 4,
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => 4,
+            c => c.len_utf8(),
+        };
+    }
+    len
+}
+
+/// Exact serialised size of one macro in `to_text` form.
+fn serialized_len(macro_: &Macro) -> usize {
+    let mut len = "macro ".len() + macro_.name.len() + 1 + "end\n".len();
+    for event in &macro_.events {
+        len += match event {
+            MacroEvent::Insert(t) => "insert ".len() + escaped_len(t) + 1,
+            MacroEvent::DeleteBackward(n) => "delete-backward ".len() + n.to_string().len() + 1,
+            MacroEvent::DeleteForward(n) => "delete-forward ".len() + n.to_string().len() + 1,
+            MacroEvent::Move { kind, count } => {
+                "move ".len() + kind.name().len() + 1 + count.to_string().len() + 1
+            }
+            MacroEvent::Command(name) => "command ".len() + escaped_len(name) + 1,
+            MacroEvent::Invoke { name, repeat } => {
+                "invoke ".len() + name.len() + 1 + repeat.to_string().len() + 1
+            }
+            MacroEvent::KeySequence(keys) => "keys ".len() + escaped_len(keys) + 1,
+        };
+    }
+    len
+}
+
 impl MacroLibrary {
     pub fn new() -> MacroLibrary {
         MacroLibrary::default()
@@ -410,6 +450,24 @@ impl MacroLibrary {
         }
         if !self.macros.contains_key(&macro_.name) && self.macros.len() >= MAX_MACROS {
             return Err(format!("macro library full (max {MAX_MACROS})"));
+        }
+        // The whole library must round-trip through from_text,
+        // which caps serialised size: KeySequence payloads
+        // were not charged anywhere, so a validated library
+        // could serialise past the cap it refuses to parse
+        // (proof14).
+        let total: usize = "crabby-macro 1\n".len()
+            + self
+                .macros
+                .values()
+                .filter(|m| m.name != macro_.name)
+                .map(serialized_len)
+                .sum::<usize>()
+            + serialized_len(&macro_);
+        if total > MAX_LIBRARY_BYTES {
+            return Err(format!(
+                "macro library exceeds serialised cap (max {MAX_LIBRARY_BYTES} bytes)"
+            ));
         }
         self.macros.insert(macro_.name.clone(), macro_);
         Ok(())
@@ -569,12 +627,20 @@ fn parse_count(text: &str) -> Result<usize, String> {
 
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            // A space at the end (or before another space)
+            // would be eaten by the parser's trim_end:
+            // escape it so Insert("foo ") round-trips
+            // (proof13). Interior single spaces stay literal.
+            ' ' if chars.peek().is_none_or(|&next| next == ' ') => {
+                out.push_str("\\x20");
+            }
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
                 out.push_str(&format!("\\x{:02x}", c as u32))
             }
@@ -673,8 +739,16 @@ pub fn expand_macro(
     // of an empty macro multiplied unchecked (1000^depth
     // expansions pushing zero steps, never erroring).
     let mut budget = MAX_PLAYBACK_STEPS;
+    let mut byte_budget = MAX_PLAYBACK_BYTES;
     for _ in 0..repeat {
-        expand_into(library, entry, &mut stack, &mut plan, &mut budget)?;
+        expand_into(
+            library,
+            entry,
+            &mut stack,
+            &mut plan,
+            &mut budget,
+            &mut byte_budget,
+        )?;
     }
     Ok(plan)
 }
@@ -685,6 +759,7 @@ fn expand_into(
     stack: &mut Vec<String>,
     plan: &mut PlaybackPlan,
     budget: &mut usize,
+    byte_budget: &mut usize,
 ) -> Result<(), String> {
     // Every macro entry costs budget, empty or not.
     if *budget == 0 {
@@ -723,7 +798,7 @@ fn expand_into(
                     return Err(format!("invoke repeat must be 1..={MAX_REPEAT}"));
                 }
                 for _ in 0..*repeat {
-                    expand_into(library, inner, stack, plan, budget)?;
+                    expand_into(library, inner, stack, plan, budget, byte_budget)?;
                 }
             }
             other => {
@@ -731,6 +806,19 @@ fn expand_into(
                     stack.pop();
                     return Err(format!("playback plan exceeds {MAX_PLAYBACK_STEPS} steps"));
                 }
+                // Charge cloned payload bytes, not just steps.
+                let payload = match other {
+                    MacroEvent::Insert(t) | MacroEvent::KeySequence(t) => t.len(),
+                    MacroEvent::Command(name) => name.len(),
+                    _ => 0,
+                };
+                if payload > *byte_budget {
+                    stack.pop();
+                    return Err(format!(
+                        "macro expansion exceeds {MAX_PLAYBACK_BYTES} payload bytes"
+                    ));
+                }
+                *byte_budget -= payload;
                 plan.steps.push(other.clone());
             }
         }
@@ -1666,5 +1754,58 @@ mod proof11_tests {
             events: vec![MacroEvent::Insert("hi".into())],
         };
         assert!(lib.insert(ok).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_macro_trailing_spaces_round_trip() {
+        let mut library = MacroLibrary::new();
+        let mut m = Macro::new("pad");
+        m.events.push(MacroEvent::Insert("foo ".into()));
+        m.events.push(MacroEvent::KeySequence("ctrl+k ".into()));
+        library.insert(m).unwrap();
+        let again = MacroLibrary::from_text(&library.to_text()).unwrap();
+        assert_eq!(again, library);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_library_insert_respects_serialized_cap() {
+        let mut m = Macro::new("a");
+        m.events = vec![MacroEvent::KeySequence("x".repeat(256 * 1024)); 5];
+        let mut lib = MacroLibrary::new();
+        // A library built through validated APIs must always
+        // round-trip through its own text format.
+        if lib.insert(m).is_ok() {
+            assert!(MacroLibrary::from_text(&lib.to_text()).is_ok());
+        }
+    }
+    #[test]
+    fn proof14_expand_macro_byte_budget() {
+        let mut lib = MacroLibrary::new();
+        let mut a = Macro::new("a");
+        a.events = vec![MacroEvent::Insert("x".repeat(64 * 1024))];
+        lib.insert(a).unwrap();
+        let mut b = Macro::new("b");
+        b.events = vec![MacroEvent::Invoke {
+            name: "a".into(),
+            repeat: 100,
+        }];
+        lib.insert(b).unwrap();
+        let mut c = Macro::new("c");
+        c.events = vec![MacroEvent::Invoke {
+            name: "b".into(),
+            repeat: 10,
+        }];
+        lib.insert(c).unwrap();
+        // 1,000 steps is under the step cap but clones
+        // 64 MiB of insert text into the plan.
+        assert!(expand_macro(&lib, "c", 1).is_err());
     }
 }

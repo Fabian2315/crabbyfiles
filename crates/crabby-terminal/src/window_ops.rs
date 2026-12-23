@@ -431,8 +431,27 @@ pub fn plan(op: WindowOp, geometry: &WindowGeometry, policy: &WindowPolicy) -> P
 }
 
 fn apply_manipulation(op: WindowOp, geometry: &WindowGeometry, policy: &WindowPolicy) -> Plan {
+    // A zero cap is a contradictory policy, not a request to
+    // manufacture 0x0 geometry (proof14 late audit).
+    if policy.max_cols == 0
+        || policy.max_rows == 0
+        || policy.max_width_px == 0
+        || policy.max_height_px == 0
+    {
+        return Plan::Denied("invalid window policy caps");
+    }
     let mut next = geometry.clone();
     let mut clamped = false;
+    let title = sanitize_title(&next.title);
+    if title != next.title {
+        clamped = true;
+        next.title = title;
+    }
+    let icon_label = sanitize_title(&next.icon_label);
+    if icon_label != next.icon_label {
+        clamped = true;
+        next.icon_label = icon_label;
+    }
     let mut clamp = |value: u32, lo: u32, hi: u32| -> u32 {
         // The cap wins over a contradictory minimum: a policy
         // with min > max must not apply geometry past its cap.
@@ -442,6 +461,21 @@ fn apply_manipulation(op: WindowOp, geometry: &WindowGeometry, policy: &WindowPo
         }
         out
     };
+    // Apply must never carry forged geometry past policy caps
+    // in fields the operation did not touch (proof14 late
+    // audit): validate the whole record up front.
+    next.cols = clamp(next.cols, policy.min_cols, policy.max_cols);
+    next.rows = clamp(next.rows, policy.min_rows, policy.max_rows);
+    next.width_px = clamp(next.width_px, 1, policy.max_width_px);
+    next.height_px = clamp(next.height_px, 1, policy.max_height_px);
+    next.x = clamp(next.x, 0, policy.max_width_px);
+    next.y = clamp(next.y, 0, policy.max_height_px);
+    next.cell_width_px = clamp(next.cell_width_px, 1, 4096);
+    next.cell_height_px = clamp(next.cell_height_px, 1, 4096);
+    next.screen_width_px = clamp(next.screen_width_px, 0, 1_000_000);
+    next.screen_height_px = clamp(next.screen_height_px, 0, 1_000_000);
+    next.screen_cols = clamp(next.screen_cols, 0, 10_000);
+    next.screen_rows = clamp(next.screen_rows, 0, 10_000);
     match op {
         // A zero-size resize applies nothing; claiming Apply
         // would tell the program a resize happened.
@@ -557,7 +591,9 @@ pub fn title_reply(op: WindowOp, g: &WindowGeometry) -> Vec<u8> {
 /// renders and can never smuggle an escape or a newline.
 pub fn sanitize_title(title: &str) -> String {
     let mut out = String::new();
-    for c in title.chars() {
+    // Bounded examined input: a megabyte of hidden chars
+    // before the first visible one is not scanned whole.
+    for c in title.chars().take(4096) {
         if out.chars().count() >= MAX_TITLE_CHARS {
             break;
         }

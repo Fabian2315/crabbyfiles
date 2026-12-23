@@ -44,6 +44,9 @@ pub const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_FRAMES: usize = 200_000;
 /// Max chapters (markers) retained.
 pub const MAX_CHAPTERS: usize = 1024;
+/// Largest single event payload planned; larger events
+/// are dropped and reported via `truncated` (proof 13).
+pub const MAX_EVENT_DATA_BYTES: usize = 1024 * 1024;
 /// Geometry bounds for resize events.
 pub const MAX_COLS: u32 = 1024;
 pub const MAX_ROWS: u32 = 1024;
@@ -169,9 +172,20 @@ pub struct PlaybackPlan {
 }
 
 fn parse_resize(data: &str) -> Option<(u32, u32)> {
+    // Canonical `COLSxROWS` only: `+80x24`, `080x24` and
+    // spaced spellings are not asciicast resize data
+    // (proof 13).
     let (c, r) = data.split_once('x')?;
-    let cols: u32 = c.trim().parse().ok()?;
-    let rows: u32 = r.trim().parse().ok()?;
+    let canonical = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && !(s.len() > 1 && s.starts_with('0'))
+    };
+    if !canonical(c) || !canonical(r) {
+        return None;
+    }
+    let cols: u32 = c.parse().ok()?;
+    let rows: u32 = r.parse().ok()?;
     if (1..=MAX_COLS).contains(&cols) && (1..=MAX_ROWS).contains(&rows) {
         Some((cols, rows))
     } else {
@@ -207,10 +221,16 @@ impl PlaybackPlan {
     pub fn build(events: &[CastEvent], policy: PlaybackPolicy) -> Self {
         let policy = policy.clamped();
         let mut audit = SafetyAudit::default();
-        let truncated = events.len() > MAX_EVENTS;
+        let mut truncated = events.len() > MAX_EVENTS;
         let mut kept: Vec<CastEvent> = Vec::with_capacity(events.len().min(MAX_EVENTS));
         let mut last_time = 0u64;
         for event in events.iter().take(MAX_EVENTS) {
+            if event.data.len() > MAX_EVENT_DATA_BYTES {
+                // Never clone/scan an unbounded payload into
+                // the plan; the drop is reported (proof 13).
+                truncated = true;
+                continue;
+            }
             if event.time_ms < last_time {
                 audit.out_of_order += 1;
             }

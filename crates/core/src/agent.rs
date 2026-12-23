@@ -4056,6 +4056,10 @@ impl Agent {
                 max_file_bytes: Some(self.policy.max_copy_bytes),
                 exclude: Some(manifest.to_path_buf()),
                 algorithm,
+                // Sibling root manifests excluded like the GUI
+                // create path; they surface in skipped_by_tag
+                // as `checksum-manifest`.
+                exclude_root_manifests: true,
                 ..crate::checksum::ManifestOptions::default()
             },
             &AtomicBool::new(false),

@@ -1010,7 +1010,21 @@ pub enum QueryTermKind {
 }
 
 /// One parsed query term.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for QueryTerm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryTerm")
+            .field("raw_bytes", &self.raw.len())
+            .field("kind", &self.kind)
+            .field("value_bytes", &self.value.len())
+            .field("negated", &self.negated)
+            .field("valid", &self.valid)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct QueryTerm {
     /// As written (lowercased, matching search semantics).
     pub raw: String,
@@ -1028,7 +1042,19 @@ pub struct QueryTerm {
 /// nothing and an unknown `foo:bar` is plain text — so this
 /// is how a UI or agent explains an empty result set instead
 /// of shrugging.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for QueryExplanation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryExplanation")
+            .field("terms", &self.terms.len())
+            .field("warnings", &self.warnings.len())
+            .field("matches_everything", &self.matches_everything)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct QueryExplanation {
     pub terms: Vec<QueryTerm>,
     /// Human-readable problems, worst first is not promised;
@@ -1280,7 +1306,21 @@ pub fn explain_query(query: &str) -> QueryExplanation {
 /// entry text — and sensitive entries are explained under
 /// the same rule search uses (text terms see only the kind
 /// label), so this cannot probe secret contents.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for MatchExplanation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MatchExplanation")
+            .field("entry_id", &self.entry_id)
+            .field("matches", &self.matches)
+            .field("sensitive", &self.sensitive)
+            .field("reasons", &self.reasons.len())
+            .field("failures", &self.failures.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct MatchExplanation {
     pub entry_id: u64,
     pub matches: bool,

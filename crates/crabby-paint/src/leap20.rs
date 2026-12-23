@@ -45,6 +45,11 @@ pub const MAX_LEAP20_PIXELS: usize = 4_194_304;
 /// Work budget: checked products of cost factors must stay
 /// under this bound.
 pub const MAX_LEAP20_WORK: usize = 536_870_912;
+/// Largest SGM disparity volume (pixels x disparities).
+/// Cost + aggregate + per-pass previous volumes are three
+/// live u32 volumes, so the work cap alone allowed
+/// ~1.3 GiB of allocation (proof round 13).
+pub const MAX_SGM_VOLUME_ENTRIES: usize = 33_554_432;
 /// Largest stereo disparity searched (pixels).
 pub const MAX_DISPARITY: u32 = 256;
 /// Largest census window radius (7x7 window, 48-bit signature).
@@ -59,6 +64,10 @@ pub const MAX_SDF_PRIMITIVES: usize = 256;
 pub const MAX_RADON_ANGLES: u32 = 720;
 /// Most points in a k-d tree / DBSCAN point set.
 pub const MAX_CLUSTER_POINTS: usize = 65_536;
+/// Most sorted-insert work (points x k) one k-nearest
+/// query may do: the best list insertion is O(n*k) element
+/// moves, uncharged before proof round 14.
+pub const MAX_KNN_WORK: usize = 16_777_216;
 /// Most points in agglomerative clustering (cubic algorithm).
 pub const MAX_HIERARCHICAL_POINTS: usize = 384;
 /// Largest symmetric matrix side for Jacobi eigendecomposition.
@@ -528,6 +537,12 @@ pub fn sgm_disparity(left: &Canvas, right: &Canvas, spec: &StereoSpec) -> Option
         return None;
     }
     let disparities = spec.max_disparity as usize + 1;
+    if w.checked_mul(h)
+        .and_then(|px| px.checked_mul(disparities))
+        .map_or(true, |e| e > MAX_SGM_VOLUME_ENTRIES)
+    {
+        return None;
+    }
     // pixels x disparities x (4 SGM paths + cost volume).
     if !work_ok(&[w * h, disparities, 5]) {
         return None;
@@ -554,6 +569,12 @@ pub fn stereo_consistency_check(
         return None;
     }
     let disparities = spec.max_disparity as usize + 1;
+    if w.checked_mul(h)
+        .and_then(|px| px.checked_mul(disparities))
+        .map_or(true, |e| e > MAX_SGM_VOLUME_ENTRIES)
+    {
+        return None;
+    }
     if !work_ok(&[w * h, disparities, 10]) {
         return None;
     }
@@ -646,19 +667,22 @@ pub fn depth_from_disparity(map: &DisparityMap, focal_px: f64, baseline: f64) ->
     {
         return None;
     }
-    Some(
-        map.disparity
-            .iter()
-            .zip(&map.valid)
-            .map(|(&d, &v)| {
-                if v && d > 0.0 {
-                    (focal_px * baseline / d as f64) as f32
-                } else {
-                    0.0
-                }
-            })
-            .collect(),
-    )
+    // Finite inputs must not yield infinite depth: a
+    // subnormal disparity at the focal/baseline caps
+    // overflowed f32 (proof round 14).
+    let mut out = Vec::with_capacity(map.disparity.len());
+    for (&d, &v) in map.disparity.iter().zip(&map.valid) {
+        if v && d > 0.0 {
+            let z = focal_px * baseline / d as f64;
+            if !z.is_finite() || z > f32::MAX as f64 {
+                return None;
+            }
+            out.push(z as f32);
+        } else {
+            out.push(0.0);
+        }
+    }
+    Some(out)
 }
 
 /// Render a disparity map as a grayscale canvas scaled by
@@ -1937,7 +1961,11 @@ pub fn marching_tetrahedra(field: &ScalarField, iso: f64) -> Option<IsoMesh> {
             }
         }
     }
-    Some(IsoMesh { vertices, faces })
+    let mesh = IsoMesh { vertices, faces };
+    // Extreme spacing interpolated vertices past f32::MAX
+    // to inf: never emit a mesh validate() rejects
+    // (proof round 14).
+    mesh.validate().then_some(mesh)
 }
 
 /// Orthographic shaded render of an iso mesh (view along -Z,
@@ -2071,14 +2099,25 @@ pub struct Sinogram {
 impl Sinogram {
     pub fn validate(&self) -> bool {
         let (a, b) = (self.angles as usize, self.bins as usize);
+        // Bins and value range are producer invariants: bins
+        // is ceil(diagonal)+1 for the source size, and a
+        // line integral of a [0,1] field lies in
+        // [0, diagonal+2]. A forged sinogram outside them
+        // back-projected to inf (proof round 14).
+        let diag =
+            ((self.source_width as f64).powi(2) + (self.source_height as f64).powi(2)).sqrt();
         a >= 1
             && a <= MAX_RADON_ANGLES as usize
             && b >= 1
             && self.source_width >= 1
             && self.source_height >= 1
+            && b == diag.ceil() as usize + 1
             && a.checked_mul(b)
                 .map_or(false, |n| n <= MAX_LEAP20_PIXELS && n == self.values.len())
-            && self.values.iter().all(|v| v.is_finite())
+            && self
+                .values
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0 && *v <= diag + 2.0)
     }
 
     fn bin_offset(&self) -> f64 {
@@ -2296,6 +2335,9 @@ pub fn filtered_back_projection(sinogram: &Sinogram, filter: RampFilter) -> Opti
             out[y * w + x] = sum * scale;
         }
     }
+    if out.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
     Some(out)
 }
 
@@ -2444,6 +2486,11 @@ impl<const D: usize> KdTree<D> {
         if query.iter().any(|v| !v.is_finite() || v.abs() > 1.0e9)
             || k == 0
             || k > self.points.len()
+            || self
+                .points
+                .len()
+                .checked_mul(k)
+                .map_or(true, |w| w > MAX_KNN_WORK)
         {
             return None;
         }
@@ -2578,6 +2625,11 @@ impl DbscanResult {
 
     /// Size of each cluster, in label order.
     pub fn cluster_sizes(&self) -> Vec<usize> {
+        // Forged cluster counts must not allocate/panic
+        // (proof round 13: clusters = usize::MAX).
+        if !self.validate() {
+            return Vec::new();
+        }
         let mut sizes = vec![0usize; self.clusters];
         for &label in &self.labels {
             if label >= 0 && (label as usize) < self.clusters {
@@ -3023,10 +3075,14 @@ pub fn davies_bouldin<const D: usize>(points: &[[f64; D]], labels: &[i32]) -> Op
                 continue;
             }
             let separation = dist2(ci, cj).sqrt();
+            // Coincident centroids with nonzero scatter have
+            // no finite index; returning inf was a
+            // false-ready score (proof round 14).
+            if separation == 0.0 && si + sj > 0.0 {
+                return None;
+            }
             let ratio = if separation > 0.0 {
                 (si + sj) / separation
-            } else if si + sj > 0.0 {
-                f64::INFINITY
             } else {
                 0.0
             };
@@ -3034,7 +3090,8 @@ pub fn davies_bouldin<const D: usize>(points: &[[f64; D]], labels: &[i32]) -> Op
         }
         total += worst;
     }
-    Some(total / centroids.len() as f64)
+    let index = total / centroids.len() as f64;
+    index.is_finite().then_some(index)
 }
 
 // ---------------------------------------------------------------------
@@ -3065,6 +3122,20 @@ impl EigenDecomp {
                     && (v.iter().map(|x| x * x).sum::<f64>() - 1.0).abs() <= 1.0e-6
             })
             && self.values.windows(2).all(|w| w[0] >= w[1])
+            // Unit vectors are not a basis unless pairwise
+            // orthogonal: duplicate vectors validated as an
+            // eigendecomposition (proof round 14).
+            && (0..n).all(|i| {
+                (i + 1..n).all(|j| {
+                    self.vectors[i]
+                        .iter()
+                        .zip(&self.vectors[j])
+                        .map(|(a, b)| a * b)
+                        .sum::<f64>()
+                        .abs()
+                        <= 1.0e-6
+                })
+            })
     }
 }
 

@@ -238,6 +238,30 @@ pub struct AgentApi {
 /// through, and the extension was not capped at all, so the
 /// copy failed ENAMETOOLONG after a successful strip/embed.
 fn copy_file_name(stem: &str, suffix: &str, ext: &str) -> String {
+    // A hostile stem must not create the bidi/control
+    // filename rename_image refuses: strip the same set.
+    let sanitize = |text: &str| -> String {
+        text.chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(
+                        c,
+                        '/' | '\\'
+                            | '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}'
+                            | '\u{200E}'
+                            | '\u{200F}'
+                            | '\u{2028}'
+                            | '\u{2029}'
+                            | '\u{202A}'..='\u{202E}'
+                            | '\u{2066}'..='\u{2069}'
+                            | '\u{FEFF}'
+                    )
+            })
+            .collect()
+    };
+    let stem = sanitize(stem);
+    let ext = sanitize(ext);
+    let (stem, ext) = (stem.as_str(), ext.as_str());
     let truncate_bytes = |text: &str, cap: usize| -> String {
         let mut out = String::new();
         for c in text.chars() {
@@ -259,8 +283,11 @@ fn copy_file_name(stem: &str, suffix: &str, ext: &str) -> String {
 
 /// Forged transform scale reported as a usable value.
 fn sane_scale(scale: f32) -> f32 {
+    // Fit of a huge image is legitimately below the
+    // interactive MIN_SCALE floor; reporting the floor
+    // disagreed with the transform actually applied.
     if scale.is_finite() && scale > 0.0 {
-        scale.clamp(MIN_SCALE, MAX_SCALE)
+        scale.clamp(f32::MIN_POSITIVE, MAX_SCALE)
     } else {
         1.0
     }
@@ -314,7 +341,24 @@ impl AgentApi {
     /// vec can grow past the cap after `new`, and verbs
     /// must not follow it there.
     fn capped_total(&self) -> usize {
-        self.gallery.len().min(MAX_GALLERY)
+        // Raw forged length, not distinct-effective: the
+        // cap and health consistency judge the vec the
+        // agent was handed.
+        self.gallery.paths.len().min(MAX_GALLERY)
+    }
+
+    /// The one current index every verb/report agrees on:
+    /// Gallery::current/navigation wrap modulo, so a
+    /// forged index normalises the same way here (health
+    /// clamped to last, list marked nothing current, and
+    /// sensitive verbs errored on a phantom index).
+    fn current_index(&self) -> usize {
+        let total = self.capped_total();
+        if total == 0 {
+            0
+        } else {
+            self.gallery.index % total
+        }
     }
 
     fn capped_paths(&self) -> &[std::path::PathBuf] {
@@ -339,7 +383,7 @@ impl AgentApi {
     fn summary(&self, index: usize, path: &Path) -> ImageSummary {
         ImageSummary {
             index,
-            current: index == self.gallery.index && !self.gallery.is_empty(),
+            current: index == self.current_index() && !self.gallery.is_empty(),
             name: path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -381,7 +425,7 @@ impl AgentApi {
         let total = self.capped_total();
         Ok(HealthReport {
             total,
-            index: self.gallery.index.min(total.saturating_sub(1)),
+            index: self.current_index(),
             has_current: self.gallery.current().is_some(),
             scale: sane_scale(self.transform.scale),
             rotation_degrees: match self.transform.rotation {
@@ -398,7 +442,7 @@ impl AgentApi {
             can_read_location: self.permissions.can_read_location,
             can_control: self.permissions.can_control,
             require_confirmation: self.permissions.require_confirmation,
-            consistent: self.gallery.len() <= MAX_GALLERY
+            consistent: self.gallery.paths.len() <= MAX_GALLERY
                 && (total == 0 || self.gallery.index < total),
         })
     }
@@ -444,7 +488,7 @@ impl AgentApi {
         index: Option<usize>,
         now: i64,
     ) -> Result<(usize, std::path::PathBuf, String), String> {
-        let index = index.unwrap_or(self.gallery.index);
+        let index = index.unwrap_or_else(|| self.current_index());
         // Grants nest: EXIF alone (no can_read) yielded
         // name/format/fields/analysis/audit.
         if !self.permissions.can_read || !self.permissions.can_read_exif {
@@ -492,7 +536,10 @@ impl AgentApi {
                     false,
                     "read-only",
                 );
-                return Err(format!("cannot read {}: {e}", path.display()));
+                return Err(format!(
+                    "cannot read {}: {e}",
+                    safeio::display_sanitized(&path)
+                ));
             }
         };
         let metadata = xmp_metadata(&prefix);
@@ -545,7 +592,10 @@ impl AgentApi {
                     false,
                     "read-only",
                 );
-                return Err(format!("cannot read {}: {e}", path.display()));
+                return Err(format!(
+                    "cannot read {}: {e}",
+                    safeio::display_sanitized(&path)
+                ));
             }
         };
         let format = format_name(&data);
@@ -594,7 +644,10 @@ impl AgentApi {
                     false,
                     "read-only",
                 );
-                return Err(format!("cannot read {}: {e}", path.display()));
+                return Err(format!(
+                    "cannot read {}: {e}",
+                    safeio::display_sanitized(&path)
+                ));
             }
         };
         let report = audit_image(&data);
@@ -615,14 +668,14 @@ impl AgentApi {
     pub fn view_state(&self) -> Result<ViewState, String> {
         self.read_gate()?;
         Ok(ViewState {
-            index: self
-                .gallery
-                .index
-                .min(self.capped_total().saturating_sub(1)),
+            index: self.current_index(),
             total: self.capped_total(),
+            // Name the capped index's photo: gallery.current()
+            // wraps over the uncapped forged vec and named
+            // a photo past the cap view_state disowns.
             current_name: self
-                .gallery
-                .current()
+                .capped_paths()
+                .get(self.current_index())
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
@@ -643,7 +696,7 @@ impl AgentApi {
     /// needs `can_read_location`. Audit detail carries the
     /// file name and field count, never values.
     pub fn read_exif(&mut self, index: Option<usize>, now: i64) -> Result<ExifReport, String> {
-        let index = index.unwrap_or(self.gallery.index);
+        let index = index.unwrap_or_else(|| self.current_index());
         if !self.permissions.can_read || !self.permissions.can_read_exif {
             self.log(
                 now,
@@ -679,7 +732,10 @@ impl AgentApi {
                     false,
                     "no state changed",
                 );
-                return Err(format!("cannot read {}: {e}", path.display()));
+                return Err(format!(
+                    "cannot read {}: {e}",
+                    safeio::display_sanitized(&path)
+                ));
             }
         };
         let mut fields = parse_exif_fields(&prefix);
@@ -723,7 +779,7 @@ impl AgentApi {
         index: Option<usize>,
         now: i64,
     ) -> Result<Option<ColorInfo>, String> {
-        let index = index.unwrap_or(self.gallery.index);
+        let index = index.unwrap_or_else(|| self.current_index());
         if let Err(e) = self.read_gate() {
             self.log(
                 now,
@@ -754,7 +810,10 @@ impl AgentApi {
                     false,
                     "read-only",
                 );
-                return Err(format!("cannot read {}: {e}", path.display()));
+                return Err(format!(
+                    "cannot read {}: {e}",
+                    safeio::display_sanitized(&path)
+                ));
             }
         };
         let info = color_info(&prefix);
@@ -1120,7 +1179,7 @@ impl AgentApi {
             return Err("permission denied: metadata verbs need the EXIF grant".into());
         }
         self.always_confirm_gate("strip_metadata_copy", confirmed, now)?;
-        let index = index.unwrap_or(self.gallery.index);
+        let index = index.unwrap_or_else(|| self.current_index());
         let Some(path) = self.gallery_path(index) else {
             self.log(
                 now,
@@ -1248,7 +1307,7 @@ impl AgentApi {
             return Err("permission denied: metadata verbs need the EXIF grant".into());
         }
         self.always_confirm_gate("write_metadata_copy", confirmed, now)?;
-        let index = index.unwrap_or(self.gallery.index);
+        let index = index.unwrap_or_else(|| self.current_index());
         let Some(path) = self.gallery_path(index) else {
             self.log(
                 now,
@@ -1350,7 +1409,12 @@ impl AgentApi {
         } else {
             "permission denied: agent may not read".to_string()
         };
-        let exif_reason = if p.can_read_exif {
+        let exif_reason = if !p.can_read {
+            // Grants nest: EXIF without read is not
+            // "allowed except GPS".
+            "permission denied: content metadata needs the read grant and the EXIF grant"
+                .to_string()
+        } else if p.can_read_exif {
             if p.can_read_location {
                 "allowed including GPS; every EXIF read is audited".to_string()
             } else {
@@ -1679,10 +1743,7 @@ impl AgentApi {
             self.reset_view();
         }
         let state = self.view_state().unwrap_or(ViewState {
-            index: self
-                .gallery
-                .index
-                .min(self.capped_total().saturating_sub(1)),
+            index: self.current_index(),
             total: self.capped_total(),
             current_name: String::new(),
             scale: self.transform.scale,
@@ -1851,7 +1912,10 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err(format!("no such photo or folder: {}", target.display()));
+            return Err(format!(
+                "no such photo or folder: {}",
+                safeio::display_sanitized(target)
+            ));
         }
         if target.is_file() && !is_image_path(target) {
             // The GUI honours an explicit open of an unusual
@@ -1865,7 +1929,10 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err(format!("not an image file: {}", target.display()));
+            return Err(format!(
+                "not an image file: {}",
+                safeio::display_sanitized(target)
+            ));
         }
         // An unreadable folder (or unreadable parent of a
         // file) scans as an empty/shrunk gallery; replacing
@@ -1893,7 +1960,10 @@ impl AgentApi {
                     false,
                     "no state changed",
                 );
-                return Err(format!("cannot scan folder {}: {e}", dir.display()));
+                return Err(format!(
+                    "cannot scan folder {}: {e}",
+                    safeio::display_sanitized(&dir)
+                ));
             }
         }
         if !target.is_dir() && !target.is_file() {
@@ -1907,7 +1977,10 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err(format!("not a photo or folder: {}", target.display()));
+            return Err(format!(
+                "not a photo or folder: {}",
+                safeio::display_sanitized(target)
+            ));
         }
         // Capped scan preserves the explicitly opened file
         // in the last slot; truncating the uncapped scan
@@ -2272,7 +2345,10 @@ impl AgentApi {
                     return Err(refuse(
                         self,
                         format!("edit of image {index} failed"),
-                        format!("remove sidecar {}: {e}", sidecar.display()),
+                        format!(
+                            "remove sidecar {}: {e}",
+                            safeio::display_sanitized(&sidecar)
+                        ),
                     ))
                 }
             }
@@ -2286,7 +2362,7 @@ impl AgentApi {
                 return Err(refuse(
                     self,
                     format!("edit of image {index} failed"),
-                    format!("write sidecar {}: {e}", sidecar.display()),
+                    format!("write sidecar {}: {e}", safeio::display_sanitized(&sidecar)),
                 ));
             }
             Some(text)
@@ -2440,12 +2516,19 @@ impl AgentApi {
             );
         }
         let restore_result = match previous {
-            Some(text) => safeio::write_edit_sidecar_atomic(&sidecar, text)
-                .map_err(|e| format!("restore sidecar {}: {e}", sidecar.display())),
+            Some(text) => safeio::write_edit_sidecar_atomic(&sidecar, text).map_err(|e| {
+                format!(
+                    "restore sidecar {}: {e}",
+                    safeio::display_sanitized(&sidecar)
+                )
+            }),
             None => match std::fs::remove_file(&sidecar) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(format!("remove sidecar {}: {e}", sidecar.display())),
+                Err(e) => Err(format!(
+                    "remove sidecar {}: {e}",
+                    safeio::display_sanitized(&sidecar)
+                )),
             },
         };
         if let Err(e) = restore_result {
@@ -2560,14 +2643,35 @@ fn rewrite_library_paths(text: &str, old: &Path, new: &Path) -> Option<String> {
         }
     }
     fn esc_path(path: &Path) -> Option<String> {
-        fn esc(s: &str) -> String {
-            s.replace('\\', "\\\\")
-                .replace('\t', "\\t")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-        }
+        // Mirror the library writer: control/bidi chars
+        // escape byte-wise, never ride raw into the
+        // sidecar (rename in a bidi folder wrote the raw
+        // form the loader now refuses).
         if let Some(text) = path.to_str() {
-            return Some(esc(text));
+            let mut out = String::new();
+            for c in text.chars() {
+                match c {
+                    '\\' => out.push_str("\\\\"),
+                    '\t' => out.push_str("\\t"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    c if c.is_control()
+                        || matches!(
+                            c,
+                            '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                                | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                                | '\u{FEFF}'
+                        ) =>
+                    {
+                        let mut buf = [0u8; 4];
+                        for &b in c.encode_utf8(&mut buf).as_bytes() {
+                            out.push_str(&format!("\\x{b:02x}"));
+                        }
+                    }
+                    c => out.push(c),
+                }
+            }
+            return Some(out);
         }
         #[cfg(unix)]
         {
@@ -2671,10 +2775,10 @@ fn valid_basename(name: &str) -> bool {
                         | '|'
                         // Bidi controls/marks spoof the
                         // extension in every listing.
-                        | '\u{61C}'
+                        | '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}'
                         | '\u{200E}'
                         | '\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}'
                         | '\u{2066}'..='\u{2069}'
                         | '\u{FEFF}'
                 )

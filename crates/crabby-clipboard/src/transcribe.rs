@@ -69,7 +69,21 @@ impl TranscribeMode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for Transcription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transcription")
+            .field("mode", &self.mode)
+            .field("output_bytes", &self.output.len())
+            .field("input_chars", &self.input_chars)
+            .field("output_chars", &self.output_chars)
+            .field("unsupported", &self.unsupported)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct Transcription {
     pub mode: TranscribeMode,
     pub output: String,

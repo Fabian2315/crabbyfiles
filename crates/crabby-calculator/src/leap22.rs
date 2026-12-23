@@ -188,6 +188,20 @@ impl Default for TreeParams {
     }
 }
 
+/// Split threshold between adjacent sorted values `v < next`.
+/// The midpoint can round onto `next` when the values are a
+/// few ulps apart (1+ulp and 1+2ulp), which put both rows on
+/// the `<=` side and discarded a perfect split; fall back to
+/// `v`, which partitions the training rows the same way.
+fn split_threshold(v: f64, next: f64) -> f64 {
+    let mid = v / 2.0 + next / 2.0;
+    if mid >= v && mid < next {
+        mid
+    } else {
+        v
+    }
+}
+
 fn check_tree_params(p: &TreeParams, features: usize) -> Option<()> {
     if p.min_samples_split < 2
         || p.min_samples_leaf < 1
@@ -358,7 +372,7 @@ impl ClsBuilder<'_> {
                     / total;
                 let gain = parent_impurity - child;
                 if gain > 1e-12 && best.is_none_or(|(g, _, _)| gain > g) {
-                    best = Some((gain, feature, v / 2.0 + next / 2.0));
+                    best = Some((gain, feature, split_threshold(v, next)));
                 }
             }
         }
@@ -635,7 +649,7 @@ impl RegBuilder<'_> {
                 // 1e-12 threshold refused a perfect split
                 // whose whole SSE was 5e-15.
                 if reduction > 1e-12 * sse && best.is_none_or(|(g, _, _)| reduction > g) {
-                    best = Some((reduction, feature, v / 2.0 + next / 2.0));
+                    best = Some((reduction, feature, split_threshold(v, next)));
                 }
             }
         }
@@ -818,7 +832,14 @@ impl RandomForestClassifier {
         let mut oob_votes = vec![vec![0usize; MAX_TREE_CLASSES]; rows];
         let mut oob_seen = vec![false; rows];
         let mut importances = vec![0.0; features];
-        let mut n_classes = 0usize;
+        // Class count comes from the full training labels,
+        // not the bootstrap trees: a class missing from
+        // every resample still exists in the model (it used
+        // to vanish, shrinking probability vectors).
+        let n_classes = y.iter().max().and_then(|m| m.checked_add(1)).unwrap_or(0);
+        if n_classes == 0 || n_classes > MAX_TREE_CLASSES {
+            return None;
+        }
         for _ in 0..n_trees {
             let sample: Vec<usize> = (0..rows).map(|_| rng_below(&mut rng, rows)).collect();
             let mut in_bag = vec![false; rows];
@@ -828,7 +849,6 @@ impl RandomForestClassifier {
             let bx: Vec<Vec<f64>> = sample.iter().map(|&i| x[i].clone()).collect();
             let by: Vec<usize> = sample.iter().map(|&i| y[i]).collect();
             let tree = DecisionTreeClassifier::fit(&bx, &by, params, rng.next_u64())?;
-            n_classes = n_classes.max(tree.n_classes());
             for (acc, v) in importances.iter_mut().zip(tree.feature_importances()) {
                 *acc += v / n_trees as f64;
             }
@@ -3616,6 +3636,11 @@ impl GrayImage {
 /// Normalised 2-D Gaussian kernel with radius `ceil(3 sigma)`.
 pub fn gaussian_kernel_2d(sigma: f64) -> Option<Vec<Vec<f64>>> {
     if !fin(sigma) || sigma <= 0.0 {
+        return None;
+    }
+    // Bound sigma before the cast: 2 * radius + 1 overflowed
+    // usize (panic in overflow-checked builds) at sigma ~ 4e18.
+    if sigma > MAX_KERNEL_DIM as f64 / 3.0 {
         return None;
     }
     let radius = (3.0 * sigma).ceil() as usize;

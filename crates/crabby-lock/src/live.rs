@@ -157,7 +157,26 @@ fn is_login_shell(shell: &str) -> bool {
                     | "git-shell"
                     | "scponly"
                     | "rssh"
+                    // env/loader/privilege wrappers (proof13,
+                    // mirroring crabby-login's denylist).
+                    | "env"
+                    | "sudo"
+                    | "sudoedit"
+                    | "doas"
+                    | "pkexec"
+                    | "su"
+                    | "runuser"
+                    | "systemd-run"
+                    | "nsenter"
+                    | "unshare"
+                    | "chroot"
+                    | "capsh"
+                    | "bwrap"
+                    | "ld.so"
             )
+            || component.starts_with("ld-linux")
+            || component.starts_with("ld.so.")
+            || (component.starts_with("ld-") && component.contains(".so"))
         {
             return false;
         }
@@ -1417,15 +1436,31 @@ fn dict_has_duplicate(items: &[Value], key: &str) -> bool {
         > 1
 }
 
+/// Capability boolean over every occurrence: a duplicate
+/// `CanControl=true` must not hide a later `false`, and a
+/// wrong-typed occurrence fails closed. `None` when absent.
+fn capability_value(items: &[Value], key: &str) -> Option<bool> {
+    let mut seen = false;
+    for item in items {
+        if let Value::DictEntry(k, v) = item {
+            if matches!(k.as_ref(), Value::String(name) if name == key) {
+                seen = true;
+                let value = match v.as_ref() {
+                    Value::Variant { value, .. } => value.as_ref(),
+                    other => other,
+                };
+                if !matches!(value, Value::Bool(true)) {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    seen.then_some(true)
+}
+
 fn as_str(v: Option<&Value>) -> Option<String> {
     match v {
         Some(Value::String(s)) => Some(sanitize_display_text(s, 160)),
-        _ => None,
-    }
-}
-fn as_bool(v: Option<&Value>) -> Option<bool> {
-    match v {
-        Some(Value::Bool(b)) => Some(*b),
         _ => None,
     }
 }
@@ -1510,16 +1545,8 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
     // Capabilities are granted only when advertised, and
     // CanControl=false (or a wrong-typed CanControl) disables
     // transport entirely; absent defaults true per MPRIS.
-    let can_control = if dict_has_duplicate(items, "CanControl") {
-        false
-    } else {
-        match dict_get(items, "CanControl") {
-            None => true,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => false,
-        }
-    };
-    let cap = |key: &str| can_control && as_bool(dict_get(items, key)).unwrap_or(false);
+    let can_control = capability_value(items, "CanControl") != Some(false);
+    let cap = |key: &str| can_control && capability_value(items, key) == Some(true);
     // PlayPause needs the transition away from the current
     // state: Playing needs CanPause, Paused/Stopped CanPlay.
     let can_play_pause = match state {
@@ -3450,5 +3477,80 @@ mod proof11_tests {
             assert_eq!(read_sys_i64(&dir, "capacity"), want, "{text:?}");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    fn dict(pairs: Vec<(&str, Value)>) -> Value {
+        Value::dict(
+            "s",
+            "v",
+            pairs
+                .into_iter()
+                .map(|(k, v)| (Value::String(k.into()), Value::variant(v).unwrap()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn proof13_mpris_duplicate_and_crowded_cancontrol_fails_closed() {
+        // Duplicate CanControl: first true must not hide later false.
+        let props = vec![dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("CanControl", Value::Bool(true)),
+            ("CanControl", Value::Bool(false)),
+            ("CanPlay", Value::Bool(true)),
+            ("CanGoNext", Value::Bool(true)),
+        ])];
+        let m = extract_mpris(&props, None).expect("session");
+        let dup_ok = !m.can_control && !m.can_play_pause && !m.can_next;
+        // Junk entries crowding CanControl=false past the raw cap:
+        // absent must not read as the MPRIS default true.
+        let mut pairs: Vec<(String, Value)> = vec![
+            ("PlaybackStatus".into(), Value::String("Playing".into())),
+            ("CanPlay".into(), Value::Bool(true)),
+        ];
+        for i in 0..160 {
+            pairs.push((format!("junk{i}"), Value::String("x".into())));
+        }
+        pairs.push(("CanControl".into(), Value::Bool(false)));
+        let props = vec![Value::dict(
+            "s",
+            "v",
+            pairs
+                .into_iter()
+                .map(|(k, v)| (Value::String(k), Value::variant(v).unwrap()))
+                .collect(),
+        )];
+        let m = extract_mpris(&props, None).expect("session");
+        assert!(dup_ok && !m.can_control, "dup_ok={dup_ok} crowded: {m:?}");
+    }
+
+    #[test]
+    fn proof13_network_conflicting_operstate_and_wireless_spelling() {
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
+            eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n";
+        // Conflicting duplicate operstate rows: first up must not
+        // claim online over a later down.
+        let status = network_status(
+            route,
+            "",
+            &[("eth0".into(), "up".into()), ("eth0".into(), "down".into())],
+        );
+        // Non-canonical wireless link spellings are not readings.
+        let accepted: Vec<&str> = [
+            "wlan0: 0 0070. -50. -256 0 0 0 0 0 0\n",
+            "wlan0: 0 70... -50. -256 0 0 0 0 0 0\n",
+        ]
+        .into_iter()
+        .filter(|t| !parse_wireless(t).is_empty())
+        .collect();
+        assert!(
+            status.kind == NetworkKind::Offline && accepted.is_empty(),
+            "{status:?} accepted wireless: {accepted:?}"
+        );
     }
 }

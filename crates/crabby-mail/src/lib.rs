@@ -144,6 +144,7 @@ pub use triage::{
 pub mod interop;
 pub mod regex;
 pub mod sieve;
+pub mod sieve_ext;
 pub use sieve::{
     date_part_value, evaluate_sieve, managesieve_authenticate_plain_command,
     managesieve_capability_command, managesieve_checkscript_command,

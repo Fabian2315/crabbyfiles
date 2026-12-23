@@ -97,8 +97,11 @@ impl CaptureConfig {
         if self.max_per_minute == 0 || self.max_per_minute > 10_000 {
             return Err("max_per_minute must be within 1..=10000".into());
         }
-        if self.max_bytes == 0 || self.max_bytes > 16 * 1024 * 1024 {
-            return Err("max_bytes must be within 1..=16MiB".into());
+        // Accepted payloads must be storable: a cap past
+        // the model entry cap reports Accepted for
+        // entries that can never land.
+        if self.max_bytes == 0 || self.max_bytes > MAX_ENTRY_BYTES {
+            return Err(format!("max_bytes must be within 1..={MAX_ENTRY_BYTES}"));
         }
         for rules in [&self.ignore_apps, &self.ignore_prefixes] {
             if rules.len() > MAX_CAPTURE_RULES {
@@ -252,7 +255,8 @@ pub struct CaptureReport {
 }
 
 fn sanitize_app(app: &str) -> String {
-    app.chars()
+    let cleaned: String = app
+        .chars()
         .map(|c| {
             if c.is_control()
                 || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{61c}' | '\u{feff}')
@@ -265,7 +269,16 @@ fn sanitize_app(app: &str) -> String {
         .take(MAX_APP_LABEL_CHARS)
         .collect::<String>()
         .trim()
-        .to_string()
+        .to_string();
+    // An app label is caller-supplied text headed for
+    // logs/UI; a sensitive-looking label is redacted
+    // whole (only the retained prefix is checked, so
+    // the scan is bounded by the label cap).
+    if looks_sensitive(&cleaned) {
+        "<redacted>".to_string()
+    } else {
+        cleaned
+    }
 }
 
 /// FNV-1a over trimmed text. Internal only; never

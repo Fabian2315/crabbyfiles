@@ -719,11 +719,15 @@ pub fn arnoldi(a: &[Vec<f64>], b: &[f64], steps: usize) -> Option<ArnoldiResult>
             return None;
         }
         done = j + 1;
-        if wn <= 1e-13 * norm(&mat_vec(a, &v[j])) && j + 1 < steps {
-            // Invariant subspace before the requested steps
-            // are done. A zero residual on the final step is
-            // completion, not breakdown.
-            breakdown = true;
+        if wn <= 1e-13 * norm(&mat_vec(a, &v[j])) {
+            // Invariant subspace. Breakdown even on the
+            // final requested step when the subspace is
+            // proper (done < n): no new basis vector
+            // exists, so reporting completion left h with
+            // more rows than the basis has vectors. When
+            // done == n the whole space is spanned and
+            // this is ordinary completion.
+            breakdown = done < n;
             break;
         }
         h[j + 1][j] = wn;
@@ -1007,7 +1011,7 @@ pub fn gmres(
             }
         }
         total += steps;
-        if arn.breakdown && steps < m {
+        if arn.breakdown {
             // Invariant subspace reached; one more residual check
             // at the top of the loop decides convergence, then
             // further restarts cannot help.
@@ -2573,7 +2577,19 @@ impl RegexParser {
                 && self.chars.get(self.pos + 1).is_some()
             {
                 self.bump(); // '-'
-                let hi = self.bump()?;
+                             // Decode the upper endpoint like the lower:
+                             // taken raw, [\n-\r] widened to
+                             // U+000A..=U+005C plus 'r'.
+                let hi = match self.bump()? {
+                    '\\' => match self.bump()? {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        'd' | 'w' | 's' => return None,
+                        other => other,
+                    },
+                    c => c,
+                };
                 if hi < lo || (hi as u32 - lo as u32) > 256 {
                     return None;
                 }

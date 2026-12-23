@@ -857,7 +857,11 @@ impl Archive {
                 return Err(CodecError::LengthMismatch);
             }
             if let Some(end) = prev_end {
-                if first_line < end {
+                // Internal gaps are not produced by ingest or
+                // eviction (only the first block may start
+                // above zero); accepting one lets lines()
+                // silently compact missing lines away.
+                if first_line != end {
                     return Err(CodecError::LengthMismatch);
                 }
             }

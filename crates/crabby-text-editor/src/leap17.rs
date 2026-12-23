@@ -1150,7 +1150,16 @@ fn compile_template(source: &str) -> Result<Vec<TNode>, TemplateError> {
             }
             rest = after_tag;
         }
-        let name = tag[1..].trim().to_string();
+        // Strip the sigil by char, not byte: tag[1..] panicked
+        // on empty tags and multibyte-leading names (proof14).
+        if tag.is_empty() {
+            return Err(terr("empty template tag"));
+        }
+        let name = if matches!(sigil, '#' | '^' | '/' | '!' | '>' | '=' | '&') {
+            tag[sigil.len_utf8()..].trim().to_string()
+        } else {
+            tag.to_string()
+        };
         match sigil {
             '!' => {}
             '#' | '^' => {
@@ -1197,7 +1206,7 @@ fn compile_template(source: &str) -> Result<Vec<TNode>, TemplateError> {
             }
             '=' => {
                 // {{=<% %>=}} — tag body ends with '='.
-                let body = tag[1..].trim();
+                let body = name.as_str();
                 let Some(body) = body.strip_suffix('=') else {
                     return Err(terr("malformed delimiter-change tag"));
                 };
@@ -1208,13 +1217,18 @@ fn compile_template(source: &str) -> Result<Vec<TNode>, TemplateError> {
                 open = parts[0].to_string();
                 close = parts[1].to_string();
             }
-            '&' => push_node(
-                &mut stack,
-                TNode::Var {
-                    name,
-                    escaped: false,
-                },
-            ),
+            '&' => {
+                if name.is_empty() {
+                    return Err(terr("variable with empty name"));
+                }
+                push_node(
+                    &mut stack,
+                    TNode::Var {
+                        name,
+                        escaped: false,
+                    },
+                )
+            }
             _ => push_node(
                 &mut stack,
                 TNode::Var {
@@ -4642,5 +4656,22 @@ mod tests {
         assert!(!a.json_eq(&b));
         assert!(!b.json_eq(&a));
         assert!(a.json_eq(&a.clone()));
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_mustache_empty_and_multibyte_tags_do_not_panic() {
+        assert!(render_template("{{}}", &JsonValue::Null, &[]).is_err());
+        assert!(render_template("{{&}}", &JsonValue::Null, &[]).is_err());
+        assert!(render_template("{{#}}x{{/}}", &JsonValue::Null, &[]).is_err());
+        // A multibyte-leading variable name is a lookup, not
+        // a byte-slice panic.
+        assert_eq!(
+            render_template("a{{é}}b", &JsonValue::Null, &[]).unwrap(),
+            "ab"
+        );
     }
 }

@@ -569,14 +569,37 @@ Real today:
   popup/enable state with click planning (popup suppresses
   `onClicked`, tab URL only with `tabs`/host access),
   `i18n` predefined messages + UI language, and
-  `tabs.sendMessage`/`connect`/`getCurrent`. Namespaces
-  without a backing model (cookies, history, bookmarks,
-  downloads, notifications, scripting, tabs inventory, ...)
-  are catalogued and refuse by name after gating, never fake
-  success. Alarms + global action state persist bounded and
-  re-validated; listeners/ports/pending/per-tab state are
-  session-only. Dispatch/planning only: no extension script
-  executes and no JS facade is injected yet (see GAPS.md).
+  `tabs.sendMessage`/`connect`/`getCurrent`, and
+  `cookies.get`/`getAll`/`set`/`remove`/
+  `getAllCookieStores` into the cookies backing model below
+  (with `cookies.onChanged` deliveries gated per listener
+  extension). Namespaces without a backing model (history,
+  bookmarks, downloads, notifications, scripting, tabs
+  inventory, ...) are catalogued and refuse by name after
+  gating, never fake success. Alarms + global action state
+  persist bounded and re-validated; listeners/ports/pending/
+  per-tab state are session-only. Dispatch/planning only: no
+  extension script executes and no JS facade is injected yet
+  (see GAPS.md).
+- **Extension cookies backing model**
+  (`src/extension_cookies.rs`): `chrome.cookies` over the
+  real cookie jar -- normal + incognito stores the shell
+  adopts, host-access gating per granted match pattern (a
+  cookie is visible only when a grant covers its own
+  domain/path; unfiltered `getAll` scopes to granted
+  domains), `get` longest-path/earliest-created,
+  `getAll` url/name/domain/path/secure/session/store
+  filters, CHIPS `partitionKey` (`{}` = unpartitioned only),
+  `sameSite` unspecified/no_restriction/lax/strict shaping,
+  host-only vs leading-dot domain cookies, session vs
+  expiration shaping, `onChanged` change planning with
+  explicit/overwrite/expired_overwrite/expired/evicted
+  causes, a tab-to-store registry behind
+  `getAllCookieStores`, and bounded persistence re-validated
+  on load with incognito and session cookies never written.
+  Decision/model layer: live fetch/`document.cookie` sync,
+  web `Set-Cookie` onChanged firing, and executing extension
+  code remain owed (see GAPS.md).
 - **Extension action/popup/options/side-panel UI model**
   (`src/extension_action.rs`): per-extension toolbar state
   over the manifest -- global vs per-tab overrides for

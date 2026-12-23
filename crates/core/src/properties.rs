@@ -2683,20 +2683,33 @@ fn read_pdf_tags(data: &[u8]) -> PropertiesResult<TagSet> {
     for field in [
         TagField::Title,
         TagField::Artist,
+        TagField::Album,
         TagField::Year,
+        TagField::Track,
         TagField::Genre,
+        TagField::Composer,
         TagField::Comment,
     ] {
-        let key = pdf_field_key(field).expect("mapped field");
+        // Album/Track/Composer have no info-dictionary equivalent:
+        // their only home is the XMP Dynamic Media properties.
+        // Artist/Genre/Year fall back info -> dc/pdf/xmp -> xmpDM
+        // (xmpDM:artist / xmpDM:genre / xmpDM:releaseDate), the
+        // order media tools write them in.
         let from_xmp = match field {
             TagField::Title => xmp.title.clone(),
-            TagField::Artist => xmp.creator.clone(),
+            TagField::Artist => xmp.creator.clone().or_else(|| xmp.dm_artist.clone()),
+            TagField::Album => xmp.album.clone(),
             TagField::Comment => xmp.description.clone(),
-            TagField::Genre => xmp.keywords.clone(),
-            TagField::Year => xmp.create_date.clone(),
-            _ => None,
+            TagField::Genre => xmp.keywords.clone().or_else(|| xmp.dm_genre.clone()),
+            TagField::Year => xmp
+                .create_date
+                .clone()
+                .or_else(|| xmp.dm_release_date.clone()),
+            TagField::Track => xmp.track_number.clone(),
+            TagField::Composer => xmp.composer.clone(),
         };
-        if let Some(value) = pdf_info_string(&info, key).or(from_xmp) {
+        let from_info = pdf_field_key(field).and_then(|key| pdf_info_string(&info, key));
+        if let Some(value) = from_info.or(from_xmp) {
             let value = if field == TagField::Year {
                 // D:YYYYMMDDHHmmSS... -> the year the Details tab shows.
                 let digits: String = value
@@ -2899,7 +2912,11 @@ fn pdf_info_target(
 //
 // The catalog /Metadata stream carries the same five fields as the
 // info dictionary in XMP form (dc:title / dc:creator /
-// dc:description / pdf:Keywords / xmp:CreateDate). Readers that
+// dc:description / pdf:Keywords / xmp:CreateDate), plus the three
+// Details fields with no info equivalent in XMP Dynamic Media form
+// (xmpDM:album / xmpDM:trackNumber / xmpDM:composer) and the
+// xmpDM:artist / xmpDM:genre / xmpDM:releaseDate fallbacks media
+// tools write. Readers that
 // prefer XMP would otherwise keep showing pre-edit values, and
 // XMP-only documents would read as untagged. Reading fills info
 // gaps from XMP; editing rewrites the managed properties to match
@@ -2915,6 +2932,7 @@ const XMP_NS_DC: &str = "http://purl.org/dc/elements/1.1/";
 const XMP_NS_PDF: &str = "http://ns.adobe.com/pdf/1.3/";
 const XMP_NS_XMP: &str = "http://ns.adobe.com/xap/1.0/";
 const XMP_NS_RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const XMP_NS_DM: &str = "http://ns.adobe.com/xmp/1.0/DynamicMedia/";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PdfXmpFields {
@@ -2924,6 +2942,15 @@ struct PdfXmpFields {
     keywords: Option<String>,
     /// ISO 8601 as written in the packet.
     create_date: Option<String>,
+    album: Option<String>,
+    /// Normalized decimal integer (xmpDM:trackNumber has no total,
+    /// unlike ID3 TRCK's N/M).
+    track_number: Option<String>,
+    composer: Option<String>,
+    dm_artist: Option<String>,
+    dm_genre: Option<String>,
+    /// ISO 8601 as written in the packet.
+    dm_release_date: Option<String>,
 }
 
 impl PdfXmpFields {
@@ -2933,6 +2960,12 @@ impl PdfXmpFields {
             || self.description.is_some()
             || self.keywords.is_some()
             || self.create_date.is_some()
+            || self.album.is_some()
+            || self.track_number.is_some()
+            || self.composer.is_some()
+            || self.dm_artist.is_some()
+            || self.dm_genre.is_some()
+            || self.dm_release_date.is_some()
     }
 }
 
@@ -3295,15 +3328,24 @@ fn xmp_qname_is(
 
 /// Managed properties: (conventional prefix, namespace, local name).
 /// ModifyDate/MetadataDate are removal-only (restamped on write).
-const XMP_MANAGED: [(&str, &str, &str); 7] = [
+const XMP_MANAGED: [(&str, &str, &str); 13] = [
     ("dc", XMP_NS_DC, "title"),
     ("dc", XMP_NS_DC, "creator"),
     ("dc", XMP_NS_DC, "description"),
     ("pdf", XMP_NS_PDF, "Keywords"),
     ("xmp", XMP_NS_XMP, "CreateDate"),
+    ("xmpDM", XMP_NS_DM, "album"),
+    ("xmpDM", XMP_NS_DM, "trackNumber"),
+    ("xmpDM", XMP_NS_DM, "composer"),
+    ("xmpDM", XMP_NS_DM, "artist"),
+    ("xmpDM", XMP_NS_DM, "genre"),
+    ("xmpDM", XMP_NS_DM, "releaseDate"),
     ("xmp", XMP_NS_XMP, "ModifyDate"),
     ("xmp", XMP_NS_XMP, "MetadataDate"),
 ];
+/// Value-bearing managed properties (all but the removal-only
+/// ModifyDate/MetadataDate stamps).
+const XMP_VALUE_FIELDS: usize = 11;
 
 fn xmp_is_managed(qname: &str, namespaces: &[(String, String)]) -> bool {
     XMP_MANAGED
@@ -3466,6 +3508,17 @@ fn xmp_element_value(inner: &str, join_items: bool) -> Option<String> {
     items.into_iter().next().map(|(_, value)| value)
 }
 
+/// xmpDM:trackNumber is a bare integer: normalize leading zeros,
+/// reject anything else (signs, N/M totals, overflow) as absent
+/// rather than guessing a track the packet does not state.
+fn xmp_clean_track(value: Option<String>) -> Option<String> {
+    let value = value?;
+    if value.is_empty() || value.len() > 10 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u32>().ok().map(|n| n.to_string())
+}
+
 fn xmp_parse_fields(text: &str) -> PdfXmpFields {
     let tags = xmp_scan_tags(text);
     let namespaces = xmp_namespaces(&tags);
@@ -3476,17 +3529,30 @@ fn xmp_parse_fields(text: &str) -> PdfXmpFields {
             "creator" => &mut fields.creator,
             "description" => &mut fields.description,
             "Keywords" => &mut fields.keywords,
+            "album" => &mut fields.album,
+            "trackNumber" => &mut fields.track_number,
+            "composer" => &mut fields.composer,
+            "artist" => &mut fields.dm_artist,
+            "genre" => &mut fields.dm_genre,
+            "releaseDate" => &mut fields.dm_release_date,
             _ => &mut fields.create_date,
+        }
+    }
+    fn clean(local: &str, value: Option<String>) -> Option<String> {
+        if local == "trackNumber" {
+            xmp_clean_track(value)
+        } else {
+            value
         }
     }
     for (idx, tag) in tags.iter().enumerate() {
         // Attribute forms on rdf:Description and friends.
         for (name, value, _, _) in &tag.attrs {
-            for (prefix, uri, local) in XMP_MANAGED[..5].iter() {
+            for (prefix, uri, local) in XMP_MANAGED[..XMP_VALUE_FIELDS].iter() {
                 if xmp_qname_is(name, &namespaces, prefix, uri, local) {
                     let target = slot(&mut fields, local);
                     if target.is_none() {
-                        *target = xmp_clean_value(xmp_decode_entities(value));
+                        *target = clean(local, xmp_clean_value(xmp_decode_entities(value)));
                     }
                 }
             }
@@ -3494,7 +3560,7 @@ fn xmp_parse_fields(text: &str) -> PdfXmpFields {
         if tag.closing || tag.self_closing {
             continue;
         }
-        for (prefix, uri, local) in XMP_MANAGED[..5].iter() {
+        for (prefix, uri, local) in XMP_MANAGED[..XMP_VALUE_FIELDS].iter() {
             if !xmp_qname_is(&tag.name, &namespaces, prefix, uri, local) {
                 continue;
             }
@@ -3515,7 +3581,13 @@ fn xmp_parse_fields(text: &str) -> PdfXmpFields {
             }
             let target = slot(&mut fields, local);
             if target.is_none() {
-                *target = xmp_element_value(&text[tag.end..close_start], *local == "creator");
+                *target = clean(
+                    local,
+                    xmp_element_value(
+                        &text[tag.end..close_start],
+                        matches!(*local, "creator" | "composer"),
+                    ),
+                );
             }
         }
     }
@@ -3593,7 +3665,8 @@ fn xmp_description(fields: &PdfXmpFields) -> String {
         "<rdf:Description rdf:about=\"\" \
          xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
          xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\" \
-         xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">",
+         xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" \
+         xmlns:xmpDM=\"http://ns.adobe.com/xmp/1.0/DynamicMedia/\">",
     );
     if let Some(title) = &fields.title {
         out.push_str(&format!(
@@ -3623,6 +3696,42 @@ fn xmp_description(fields: &PdfXmpFields) -> String {
         out.push_str(&format!(
             "<xmp:CreateDate>{}</xmp:CreateDate>",
             xmp_escape_text(create_date)
+        ));
+    }
+    if let Some(album) = &fields.album {
+        out.push_str(&format!(
+            "<xmpDM:album>{}</xmpDM:album>",
+            xmp_escape_text(album)
+        ));
+    }
+    if let Some(track) = &fields.track_number {
+        out.push_str(&format!(
+            "<xmpDM:trackNumber>{}</xmpDM:trackNumber>",
+            xmp_escape_text(track)
+        ));
+    }
+    if let Some(composer) = &fields.composer {
+        out.push_str(&format!(
+            "<xmpDM:composer>{}</xmpDM:composer>",
+            xmp_escape_text(composer)
+        ));
+    }
+    if let Some(artist) = &fields.dm_artist {
+        out.push_str(&format!(
+            "<xmpDM:artist>{}</xmpDM:artist>",
+            xmp_escape_text(artist)
+        ));
+    }
+    if let Some(genre) = &fields.dm_genre {
+        out.push_str(&format!(
+            "<xmpDM:genre>{}</xmpDM:genre>",
+            xmp_escape_text(genre)
+        ));
+    }
+    if let Some(release_date) = &fields.dm_release_date {
+        out.push_str(&format!(
+            "<xmpDM:releaseDate>{}</xmpDM:releaseDate>",
+            xmp_escape_text(release_date)
         ));
     }
     let now = xmp_now_iso();
@@ -3714,28 +3823,60 @@ fn xmp_rewrite_packet(text: &str, fields: &PdfXmpFields) -> String {
 fn pdf_xmp_desired(
     revised: &[(String, PdfValue)],
     existing: &PdfXmpFields,
-    edited: &[TagField],
+    edits: &[TagEdit],
 ) -> PdfXmpFields {
+    let edited = |field: TagField| edits.iter().any(|edit| edit.field == field);
     let pick = |field: TagField, key: &str, current: &Option<String>| -> Option<String> {
-        if edited.contains(&field) {
+        if edited(field) {
             pdf_info_string(revised, key)
         } else {
             pdf_info_string(revised, key).or_else(|| current.clone())
         }
     };
-    let create_date = if edited.contains(&TagField::Year) {
+    // Album/Track/Composer live only in XMP: an edit sets/removes
+    // them there, an unrelated edit preserves them verbatim.
+    let pick_dm = |field: TagField, current: &Option<String>| -> Option<String> {
+        match edits.iter().find(|edit| edit.field == field) {
+            Some(edit) => edit.value.clone(),
+            None => current.clone(),
+        }
+    };
+    // xmpDM artist/genre/releaseDate mirror their canonical field
+    // when the packet already carries them (so no stale copy
+    // resurrects) or when that field is the one being edited;
+    // otherwise they are not invented.
+    let mirror =
+        |field: TagField, current: &Option<String>, canonical: &Option<String>| -> Option<String> {
+            if edited(field) {
+                canonical.clone()
+            } else if current.is_some() {
+                canonical.clone().or_else(|| current.clone())
+            } else {
+                None
+            }
+        };
+    let create_date = if edited(TagField::Year) {
         pdf_info_string(revised, "CreationDate").and_then(|value| pdf_date_to_iso(&value))
     } else {
         pdf_info_string(revised, "CreationDate")
             .and_then(|value| pdf_date_to_iso(&value))
             .or_else(|| existing.create_date.clone())
     };
+    let creator = pick(TagField::Artist, "Author", &existing.creator);
+    let keywords = pick(TagField::Genre, "Keywords", &existing.keywords);
     PdfXmpFields {
         title: pick(TagField::Title, "Title", &existing.title),
-        creator: pick(TagField::Artist, "Author", &existing.creator),
+        dm_artist: mirror(TagField::Artist, &existing.dm_artist, &creator),
+        creator,
         description: pick(TagField::Comment, "Subject", &existing.description),
-        keywords: pick(TagField::Genre, "Keywords", &existing.keywords),
+        dm_genre: mirror(TagField::Genre, &existing.dm_genre, &keywords),
+        keywords,
+        dm_release_date: mirror(TagField::Year, &existing.dm_release_date, &create_date),
         create_date,
+        album: pick_dm(TagField::Album, &existing.album),
+        track_number: pick_dm(TagField::Track, &existing.track_number)
+            .and_then(|value| xmp_clean_track(Some(value))),
+        composer: pick_dm(TagField::Composer, &existing.composer),
     }
 }
 
@@ -3820,20 +3961,45 @@ fn pdf_xmp_sync_objects(
 }
 
 fn edit_pdf(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
-    for edit in edits {
-        if pdf_field_key(edit.field).is_none() {
-            return Err(PropertiesError::Unsupported(format!(
-                "PDF {} editing (no info-dictionary equivalent; Title/Author/Subject/Keywords/CreationDate only)",
-                edit.field.label()
-            )));
+    // Album/Track/Composer have no info-dictionary equivalent and
+    // are stored in XMP Dynamic Media; Track there is a bare
+    // integer, so an N/M total is refused rather than truncated.
+    let mut edits: Vec<TagEdit> = edits.to_vec();
+    for edit in &mut edits {
+        if edit.field == TagField::Track {
+            if let Some(value) = &edit.value {
+                if value.contains('/') {
+                    return Err(PropertiesError::Unsupported(format!(
+                        "PDF Track total in {value:?} (xmpDM:trackNumber is a single integer with no total)"
+                    )));
+                }
+                edit.value = Some(xmp_clean_track(Some(value.clone())).ok_or_else(|| {
+                    PropertiesError::Invalid(format!("Track must be a number, got {value:?}"))
+                })?);
+            }
         }
     }
+    let edits = &edits[..];
     pdf_refuse_signed(data)?;
     let trailer = pdf_parse_trailer(data)?;
+    // Setting an XMP-only field needs a catalog to hang /Metadata
+    // off; without one the edit would silently vanish.
+    if edits
+        .iter()
+        .any(|edit| pdf_field_key(edit.field).is_none() && edit.value.is_some())
+        && pdf_catalog(data, &trailer).is_none()
+    {
+        return Err(PropertiesError::Unsupported(
+            "PDF Album/Track/Composer editing (catalog is not a plain object, nowhere to store XMP)"
+                .to_string(),
+        ));
+    }
     let (info, existing_ref) = pdf_info_dict(data, &trailer)?;
     let mut revised: Vec<(String, PdfValue)> = info.clone();
     for edit in edits {
-        let key = pdf_field_key(edit.field).expect("mapped field");
+        let Some(key) = pdf_field_key(edit.field) else {
+            continue;
+        };
         let existing_value = pdf_info_string(&info, key);
         revised.retain(|(k, _)| k != key);
         if let Some(value) = &edit.value {
@@ -3855,19 +4021,27 @@ fn edit_pdf(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
     // keep showing pre-edit values, and a stale packet is repaired
     // even when the info edit itself is a no-op.
     let xmp_state = pdf_xmp_state(data, &trailer);
-    let edited_fields: Vec<TagField> = edits.iter().map(|edit| edit.field).collect();
     let existing_xmp = match &xmp_state {
         PdfXmpState::Packet(packet) => packet.fields.clone(),
         _ => PdfXmpFields::default(),
     };
-    let desired_xmp = pdf_xmp_desired(&revised, &existing_xmp, &edited_fields);
+    let desired_xmp = pdf_xmp_desired(&revised, &existing_xmp, edits);
+    // An XMP-only field being set is a change even when the info
+    // dictionary does not move; removing one from a packetless
+    // file is a no-op that appends nothing.
+    let xmp_only_set = edits
+        .iter()
+        .any(|edit| pdf_field_key(edit.field).is_none() && edit.value.is_some());
+    let xmp_only_edited = edits.iter().any(|edit| pdf_field_key(edit.field).is_none());
     let xmp_needed = match &xmp_state {
         PdfXmpState::Packet(packet) => packet.fields != desired_xmp,
         PdfXmpState::Absent => {
-            info_changed && desired_xmp.any() && pdf_catalog(data, &trailer).is_some()
+            (info_changed || xmp_only_set)
+                && desired_xmp.any()
+                && pdf_catalog(data, &trailer).is_some()
         }
         PdfXmpState::Unreadable(reason) => {
-            if info_changed {
+            if info_changed || xmp_only_edited {
                 return Err(PropertiesError::Unsupported(format!(
                     "PDF XMP metadata cannot be synced ({reason}); refusing to leave it stale"
                 )));
@@ -3902,11 +4076,16 @@ fn edit_pdf(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
     };
     let mut new_root = root;
     if xmp_needed {
-        if let Some((xmp_objects, synced_root)) =
-            pdf_xmp_sync_objects(data, &trailer, &xmp_state, &desired_xmp, &[info_ref.0])
-        {
-            objects.extend(xmp_objects);
-            new_root = synced_root;
+        match pdf_xmp_sync_objects(data, &trailer, &xmp_state, &desired_xmp, &[info_ref.0]) {
+            Some((xmp_objects, synced_root)) => {
+                objects.extend(xmp_objects);
+                new_root = synced_root;
+            }
+            None => {
+                return Err(PropertiesError::Unsupported(
+                    "PDF XMP metadata cannot be synced (catalog is not a plain object)".to_string(),
+                ));
+            }
         }
     }
     size = objects
@@ -3962,6 +4141,23 @@ fn strip_pdf(
                     objects.push(PdfAppendObject::dict(root_num, gen, cleaned));
                     new_root = PdfValue::Ref(root_num, gen);
                     removed.push("PDF XMP /Metadata stream reference".to_string());
+                    // Name the Dynamic Media fields that go with
+                    // it when the packet is readable; an
+                    // unreadable packet still strips by reference.
+                    if let PdfXmpState::Packet(packet) = pdf_xmp_state(data, &trailer) {
+                        for (present, name) in [
+                            (packet.fields.album.is_some(), "PDF XMP xmpDM:album"),
+                            (
+                                packet.fields.track_number.is_some(),
+                                "PDF XMP xmpDM:trackNumber",
+                            ),
+                            (packet.fields.composer.is_some(), "PDF XMP xmpDM:composer"),
+                        ] {
+                            if present {
+                                removed.push(name.to_string());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4982,13 +5178,15 @@ mod tests {
     #[test]
     fn pdf_refusals_are_typed_and_leave_bytes_alone() {
         let data = pdf_fixture(Some(PDF_INFO), false);
-        // Album/Track/Composer have no info equivalent.
-        for field in [TagField::Album, TagField::Track, TagField::Composer] {
-            assert!(matches!(
-                edit_pdf(&data, &[TagEdit::set(field, "x")]),
-                Err(PropertiesError::Unsupported(_))
-            ));
-        }
+        // Track with a total: xmpDM:trackNumber has no total slot.
+        assert!(matches!(
+            edit_pdf(&data, &[TagEdit::set(TagField::Track, "3/12")]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+        assert!(matches!(
+            edit_pdf(&data, &[TagEdit::set(TagField::Track, "three")]),
+            Err(PropertiesError::Invalid(_))
+        ));
         // Encrypted: trailer /Encrypt refuses read and edit.
         let mut encrypted = data.clone();
         let at = pdf_find_last(&encrypted, b" /Info 3 0 R").unwrap();
@@ -5386,8 +5584,10 @@ mod tests {
         assert_eq!(fields.create_date.as_deref(), Some("2024-03-05T11:22:33Z"));
         assert!(xmp_text_of(&edited).starts_with("<?xpacket"));
         // A no-op edit on a packetless file appends nothing.
-        let noop = edit_pdf(&data, &[TagEdit::remove(TagField::Album)]).unwrap_err();
-        assert!(matches!(noop, PropertiesError::Unsupported(_)));
+        assert_eq!(
+            edit_pdf(&data, &[TagEdit::remove(TagField::Album)]).unwrap(),
+            data
+        );
         let bare = pdf_fixture(None, false);
         assert_eq!(
             edit_pdf(&bare, &[TagEdit::remove(TagField::Title)]).unwrap(),
@@ -5510,5 +5710,232 @@ mod tests {
         )
         .unwrap();
         assert!(read_tags_from_bytes(&out).unwrap().fields.is_empty());
+    }
+
+    const XMP_DM_PACKET: &str = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+        <rdf:Description rdf:about=\"\" xmlns:xmpDM=\"http://ns.adobe.com/xmp/1.0/DynamicMedia/\" \
+        xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmpDM:genre=\"Attr Genre\">\
+        <xmpDM:album>Kind of &amp; Blue</xmpDM:album>\
+        <xmpDM:trackNumber>03</xmpDM:trackNumber>\
+        <xmpDM:composer><rdf:Bag><rdf:li>Miles</rdf:li><rdf:li>Bill</rdf:li></rdf:Bag></xmpDM:composer>\
+        <xmpDM:artist>DM Artist</xmpDM:artist>\
+        <xmpDM:releaseDate>1959-08-17</xmpDM:releaseDate>\
+        <xmpDM:discNumber>1</xmpDM:discNumber>\
+        </rdf:Description></rdf:RDF>";
+
+    #[test]
+    fn chief1641_pdf_xmpdm_read_album_track_composer() {
+        let data = pdf_fixture_xmp(None, XMP_DM_PACKET, false);
+        let tags = read_tags_from_bytes(&data).unwrap();
+        assert_eq!(tags.get(TagField::Album), Some("Kind of & Blue"));
+        // Leading zero normalized to the integer the packet states.
+        assert_eq!(tags.get(TagField::Track), Some("3"));
+        assert_eq!(tags.get(TagField::Composer), Some("Miles, Bill"));
+        // xmpDM fallbacks fill Artist/Genre/Year with no info/dc.
+        assert_eq!(tags.get(TagField::Artist), Some("DM Artist"));
+        assert_eq!(tags.get(TagField::Genre), Some("Attr Genre"));
+        assert_eq!(tags.get(TagField::Year), Some("1959"));
+        // Info and dc outrank xmpDM where both exist.
+        let data = pdf_fixture_xmp(Some("<< /Author (Info Author) >>"), XMP_DM_PACKET, false);
+        assert_eq!(
+            read_tags_from_bytes(&data).unwrap().get(TagField::Artist),
+            Some("Info Author")
+        );
+        // Renamed prefix bound to the Dynamic Media URI reads;
+        // the conventional prefix bound elsewhere does not.
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+            <rdf:Description rdf:about=\"\" xmlns:dm=\"http://ns.adobe.com/xmp/1.0/DynamicMedia/\">\
+            <dm:album>Renamed Album</dm:album></rdf:Description></rdf:RDF>";
+        let data = pdf_fixture_xmp(None, packet, false);
+        assert_eq!(
+            read_tags_from_bytes(&data).unwrap().get(TagField::Album),
+            Some("Renamed Album")
+        );
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+            <rdf:Description rdf:about=\"\" xmlns:xmpDM=\"http://example.invalid/not-dm/\">\
+            <xmpDM:album>Impostor</xmpDM:album></rdf:Description></rdf:RDF>";
+        let data = pdf_fixture_xmp(None, packet, false);
+        assert_eq!(
+            read_tags_from_bytes(&data).unwrap().get(TagField::Album),
+            None
+        );
+        // Hostile track shapes read as absent, never guessed.
+        for bad in ["3/12", "-1", "99999999999", "three", ""] {
+            let packet = format!(
+                "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+                 <rdf:Description rdf:about=\"\" xmlns:xmpDM=\"http://ns.adobe.com/xmp/1.0/DynamicMedia/\">\
+                 <xmpDM:trackNumber>{bad}</xmpDM:trackNumber></rdf:Description></rdf:RDF>"
+            );
+            let data = pdf_fixture_xmp(None, &packet, false);
+            assert_eq!(
+                read_tags_from_bytes(&data).unwrap().get(TagField::Track),
+                None,
+                "track {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chief1641_pdf_xmpdm_edit_create_remove_preserve() {
+        // Packetless file: setting the trio creates the packet,
+        // info fields ride along, read-back agrees, re-edit no-ops.
+        let data = pdf_fixture(Some(PDF_INFO), false);
+        let edited = edit_pdf(
+            &data,
+            &[
+                TagEdit::set(TagField::Album, "New <Album>"),
+                TagEdit::set(TagField::Track, "07"),
+                TagEdit::set(TagField::Composer, "Ada & Bo"),
+            ],
+        )
+        .unwrap();
+        assert!(edited.starts_with(&data));
+        let tags = read_tags_from_bytes(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Album), Some("New <Album>"));
+        assert_eq!(tags.get(TagField::Track), Some("7"));
+        assert_eq!(tags.get(TagField::Composer), Some("Ada & Bo"));
+        assert_eq!(tags.get(TagField::Title), Some("Old (Title)"));
+        let text = xmp_text_of(&edited);
+        assert!(text.contains("xmlns:xmpDM=\"http://ns.adobe.com/xmp/1.0/DynamicMedia/\""));
+        assert!(text.contains("<xmpDM:trackNumber>7</xmpDM:trackNumber>"));
+        let again = edit_pdf(
+            &edited,
+            &[
+                TagEdit::set(TagField::Album, "New <Album>"),
+                TagEdit::set(TagField::Track, "7"),
+                TagEdit::set(TagField::Composer, "Ada & Bo"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(again, edited);
+        // Removal drops only the named property.
+        let removed = edit_pdf(&edited, &[TagEdit::remove(TagField::Track)]).unwrap();
+        let tags = read_tags_from_bytes(&removed).unwrap();
+        assert_eq!(tags.get(TagField::Track), None);
+        assert_eq!(tags.get(TagField::Album), Some("New <Album>"));
+        // Unrelated info edit preserves the trio and unknown
+        // xmpDM properties verbatim.
+        let data = pdf_fixture_xmp(Some(PDF_INFO), XMP_DM_PACKET, false);
+        let edited = edit_pdf(&data, &[TagEdit::set(TagField::Title, "Retitled")]).unwrap();
+        let tags = read_tags_from_bytes(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Album), Some("Kind of & Blue"));
+        assert_eq!(tags.get(TagField::Track), Some("3"));
+        assert_eq!(tags.get(TagField::Composer), Some("Miles, Bill"));
+        assert!(xmp_text_of(&edited).contains("<xmpDM:discNumber>1</xmpDM:discNumber>"));
+        // Editing Artist syncs the existing xmpDM:artist copy so
+        // it cannot resurrect; removing Artist removes both.
+        let edited = edit_pdf(&data, &[TagEdit::set(TagField::Artist, "New Artist")]).unwrap();
+        assert_eq!(
+            xmp_fields_of(&edited).dm_artist.as_deref(),
+            Some("New Artist")
+        );
+        assert_eq!(
+            xmp_fields_of(&edited).creator.as_deref(),
+            Some("New Artist")
+        );
+        let edited = edit_pdf(&data, &[TagEdit::remove(TagField::Artist)]).unwrap();
+        assert_eq!(xmp_fields_of(&edited).dm_artist, None);
+        assert_eq!(
+            read_tags_from_bytes(&edited).unwrap().get(TagField::Artist),
+            None
+        );
+        // No info object at all: trio edit still lands.
+        let bare = pdf_fixture(None, false);
+        let edited = edit_pdf(&bare, &[TagEdit::set(TagField::Album, "Bare Album")]).unwrap();
+        assert_eq!(
+            read_tags_from_bytes(&edited).unwrap().get(TagField::Album),
+            Some("Bare Album")
+        );
+    }
+
+    #[test]
+    fn chief1641_pdf_xmpdm_strip_and_unreadable() {
+        let data = pdf_fixture_xmp(Some(PDF_INFO), XMP_DM_PACKET, false);
+        // Comments-only strip leaves the trio alone.
+        let mut removed = Vec::new();
+        let out = strip_pdf(
+            &data,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert_eq!(
+            read_tags_from_bytes(&out).unwrap().get(TagField::Album),
+            Some("Kind of & Blue")
+        );
+        // All-tags strip names the Dynamic Media fields it drops.
+        let mut removed = Vec::new();
+        let out = strip_pdf(
+            &data,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        for name in [
+            "PDF XMP xmpDM:album",
+            "PDF XMP xmpDM:trackNumber",
+            "PDF XMP xmpDM:composer",
+        ] {
+            assert!(removed.iter().any(|r| r == name), "{removed:?}");
+        }
+        assert!(read_tags_from_bytes(&out).unwrap().fields.is_empty());
+        // Unreadable packet: trio edit refuses, all-tags strip works.
+        let mut data = pdf_fixture_xmp(Some(PDF_INFO), XMP_DM_PACKET, true);
+        let at = data
+            .windows(b"FlateDecode".len())
+            .position(|w| w == b"FlateDecode")
+            .unwrap();
+        data[at..at + 11].copy_from_slice(b"JBIG2Decode");
+        assert!(matches!(
+            edit_pdf(&data, &[TagEdit::set(TagField::Album, "x")]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+        assert!(matches!(
+            edit_pdf(&data, &[TagEdit::remove(TagField::Composer)]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn chief1641_pdf_xmpdm_via_file_and_batch() {
+        let dir = TempDir::new("props-pdf-dm");
+        let pdf = dir.write("doc.pdf", &pdf_fixture(Some(PDF_INFO), false));
+        let report = edit_tags(
+            &pdf,
+            &[
+                TagEdit::set(TagField::Album, "File Album"),
+                TagEdit::set(TagField::Composer, "File Composer"),
+            ],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.format, TagFormat::Pdf);
+        assert_eq!(
+            read_tags(&pdf).unwrap().get(TagField::Album),
+            Some("File Album")
+        );
+        // Batch PDF + PNG with Album: both formats now accept it.
+        let png = dir.write("img.png", &png_fixture());
+        let batch = batch_edit_tags(
+            &[pdf.clone(), png.clone()],
+            &[TagEdit::set(TagField::Album, "Batch Album")],
+            TagEditOptions::default(),
+        );
+        assert_eq!(batch.succeeded(), 2);
+        assert_eq!(batch.failed(), 0);
+        assert_eq!(
+            read_tags(&pdf).unwrap().get(TagField::Album),
+            Some("Batch Album")
+        );
+        assert_eq!(
+            read_tags(&png).unwrap().get(TagField::Album),
+            Some("Batch Album")
+        );
     }
 }

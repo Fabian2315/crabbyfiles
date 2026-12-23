@@ -661,6 +661,12 @@ impl MultiCursor {
     /// selections onto one caret merges them.
     pub fn move_horizontal(&mut self, doc: &mut Document, delta: isize, extend: bool) {
         self.normalize(doc);
+        if delta == 0 {
+            // Zero is a no-op (as in move_vertical), not a
+            // step right / collapse to the selection end.
+            self.sync(doc);
+            return;
+        }
         for sel in &mut self.sels {
             if extend {
                 sel.head = step_boundary(&doc.text, sel.head, delta);
@@ -1772,5 +1778,23 @@ mod proof_tests {
         d2.cursor = 20_000;
         let mut mc2 = MultiCursor::from_doc(&d2);
         assert!(mc2.add_next_occurrence(&mut d2));
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    use std::path::PathBuf;
+    #[test]
+    fn proof14_move_horizontal_zero_is_noop() {
+        let mut doc = Document::from_path(PathBuf::from("t.txt"), "abc".into());
+        let mut mc = MultiCursor::single(1, 1);
+        mc.move_horizontal(&mut doc, 0, false);
+        assert_eq!(doc.cursor, 1);
+        let mut mc = MultiCursor::single(0, 3);
+        mc.move_horizontal(&mut doc, 0, false);
+        assert_eq!(mc.sels[0].range(), (0, 3));
+        mc.move_horizontal(&mut doc, 0, true);
+        assert_eq!(mc.sels[0].range(), (0, 3));
     }
 }

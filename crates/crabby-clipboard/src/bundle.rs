@@ -1413,36 +1413,59 @@ pub fn validate_recipes(recipes: &[Recipe]) -> Result<(Vec<RecipeReport>, Vec<St
             message,
         });
     };
+    // Name lookup by set/map, not a scan per dependency:
+    // depends_on was uncapped, so a forged recipe set
+    // made validation quadratic and emitted an issue per
+    // duplicate dependency.
+    let names: std::collections::HashSet<&str> = recipes.iter().map(|r| r.name.as_str()).collect();
     for i in 0..recipes.len() {
         for j in i + 1..recipes.len() {
             if recipes[i].name == recipes[j].name {
                 add_issue(j, format!("duplicate recipe name {:?}", recipes[j].name));
             }
         }
+        if recipes[i].depends_on.len() > MAX_RECIPES {
+            add_issue(
+                i,
+                format!(
+                    "{} dependencies; the limit is {MAX_RECIPES}",
+                    recipes[i].depends_on.len()
+                ),
+            );
+            continue;
+        }
+        let mut seen_deps: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for dep in &recipes[i].depends_on {
+            if !seen_deps.insert(dep.as_str()) {
+                continue;
+            }
             if dep == &recipes[i].name {
                 add_issue(i, "recipe depends on itself".into());
-            } else if !recipes.iter().any(|r| &r.name == dep) {
+            } else if !names.contains(dep.as_str()) {
                 add_issue(i, format!("unknown dependency {dep:?}"));
             }
         }
     }
     // Kahn topological sort; leftovers are in (or downstream
-    // of) a cycle.
+    // of) a cycle. Dependency positions resolve through a
+    // map, and over-cap dependency lists never resolve.
+    let position: std::collections::HashMap<&str, usize> = recipes
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| (r.name.as_str(), idx))
+        .collect();
     let mut order: Vec<String> = Vec::new();
     let mut done: Vec<bool> = vec![false; recipes.len()];
     loop {
         let mut progressed = false;
         for i in 0..recipes.len() {
-            if done[i] {
+            if done[i] || recipes[i].depends_on.len() > MAX_RECIPES {
                 continue;
             }
-            let ready = recipes[i].depends_on.iter().all(|dep| {
-                recipes
-                    .iter()
-                    .position(|r| &r.name == dep)
-                    .is_some_and(|pos| done[pos])
-            });
+            let ready = recipes[i]
+                .depends_on
+                .iter()
+                .all(|dep| position.get(dep.as_str()).is_some_and(|pos| done[*pos]));
             if ready {
                 done[i] = true;
                 order.push(recipes[i].name.clone());

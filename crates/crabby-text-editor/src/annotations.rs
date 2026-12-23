@@ -598,6 +598,27 @@ pub fn scan_annotations(text: &str, options: &AnnotationOptions) -> AnnotationRe
     report
 }
 
+/// Escape message/owner text for Markdown: a TODO message
+/// containing `[click](javascript:...)` rendered as a live
+/// link in the checklist (proof13). Display-hostile chars
+/// are dropped, as in outline/marks.
+fn escape_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if crate::unicode_audit::is_display_hostile(c) {
+            continue;
+        }
+        if matches!(
+            c,
+            '\\' | '`' | '*' | '_' | '[' | ']' | '(' | ')' | '<' | '>' | '#' | '|' | '~'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Render a triage list as Markdown (capped at `limit` rows).
 pub fn render_triage(report: &AnnotationReport, today: Date, limit: usize) -> String {
     let mut out = String::new();
@@ -609,7 +630,7 @@ pub fn render_triage(report: &AnnotationReport, today: Date, limit: usize) -> St
             a.line
         ));
         if let Some(owner) = &a.owner {
-            out.push_str(&format!(" @{owner}"));
+            out.push_str(&format!(" @{}", escape_markdown(owner)));
         }
         if let Some(due) = a.due {
             out.push_str(&format!(" due {}", due.to_string_iso()));
@@ -619,7 +640,7 @@ pub fn render_triage(report: &AnnotationReport, today: Date, limit: usize) -> St
             }
         }
         if !a.message.is_empty() {
-            out.push_str(&format!(": {}", a.message));
+            out.push_str(&format!(": {}", escape_markdown(&a.message)));
         }
         out.push('\n');
     }
@@ -828,5 +849,22 @@ mod tests {
             &AnnotationOptions::default(),
         );
         assert_eq!(report.stats.total, 3);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_triage_escapes_markdown_injection() {
+        let report = scan_annotations(
+            "// TODO: [click](javascript:alert)\n",
+            &AnnotationOptions::default(),
+        );
+        let rendered = render_triage(&report, Date::new(2026, 1, 1).unwrap(), 10);
+        assert!(
+            !rendered.contains("](javascript:"),
+            "live link injected: {rendered}"
+        );
     }
 }

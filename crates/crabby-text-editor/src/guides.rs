@@ -129,9 +129,19 @@ pub fn whitespace_marks(
     let mut marks = Vec::new();
     let mut truncated = false;
     let mut offset = 0usize;
-    for (line_no, line) in text.split('\n').enumerate() {
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    for (line_no, raw_line) in raw_lines.iter().enumerate() {
+        // A CR that is part of a CRLF terminator is not
+        // content: it hid trailing whitespace before it
+        // (proof14). A lone CR on the final unterminated
+        // line stays content.
+        let line = if line_no + 1 < raw_lines.len() {
+            raw_line.strip_suffix('\r').unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
         let line_start = offset;
-        offset += line.len() + 1;
+        offset += raw_line.len() + 1;
         if line_no < start_line {
             continue;
         }
@@ -192,7 +202,7 @@ pub fn whitespace_marks(
             col += width;
         }
         // Line-ending mark for all but the phantom final line.
-        if mode == WhitespaceMode::All && line_start + line.len() < text.len() {
+        if mode == WhitespaceMode::All && line_start + raw_line.len() < text.len() {
             if marks.len() >= MAX_MARKS {
                 truncated = true;
                 return (marks, truncated);
@@ -268,7 +278,20 @@ pub fn indent_guides(
     if count == 0 {
         return Vec::new();
     }
-    let indents: Vec<(usize, bool)> = text.split('\n').map(|l| indent_of(l, tab)).collect();
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    let indents: Vec<(usize, bool)> = raw_lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            // CRLF blank lines are blank (proof14).
+            let l = if i + 1 < raw_lines.len() {
+                l.strip_suffix('\r').unwrap_or(l)
+            } else {
+                l
+            };
+            indent_of(l, tab)
+        })
+        .collect();
     // Effective indent per line: blanks inherit min(above, below)
     // non-blank indent so guides pass through empty rows at the
     // shallower level instead of vanishing or overreaching.
@@ -669,5 +692,19 @@ mod proof11_tests {
             marks.iter().all(|m| m.partner.is_none()),
             "dangling partner past pair cap"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_crlf_lines_in_guides_and_marks() {
+        let (marks, _) = whitespace_marks("a \r\n", 0, 1, WhitespaceMode::Trailing, None, 4);
+        assert_eq!(marks.len(), 1, "marks {marks:?}");
+        assert!(marks[0].trailing);
+        let guides = indent_guides("    a\r\n\r\n    b\r\n", 0, 3, 4, 4, None);
+        assert!(guides[1].blank, "guides {guides:?}");
+        assert_eq!(guides[1].columns, guides[0].columns);
     }
 }

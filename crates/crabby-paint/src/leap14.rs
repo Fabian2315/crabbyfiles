@@ -204,10 +204,13 @@ fn checked(canvas: &Canvas, cap: usize) -> Option<(usize, usize, usize)> {
     Some((canvas.width as usize, canvas.height as usize, n as usize))
 }
 
-/// Bilinear sample of a canvas at fractional `(x, y)` in
-/// `0..=1` RGB; `None` outside the pixel-centre hull extended
+/// Bilinear sample of a canvas at fractional `(x, y)` as
+/// premultiplied RGBA in `0..=1` (rgb already scaled by
+/// alpha); `None` outside the pixel-centre hull extended
 /// by half a pixel (so edge pixels are reachable).
-fn sample_bilinear(canvas: &Canvas, x: f32, y: f32) -> Option<[f32; 3]> {
+/// Proof round 13: straight RGB with alpha discarded let
+/// an alpha-1 pixel warp to fully opaque.
+fn sample_bilinear(canvas: &Canvas, x: f32, y: f32) -> Option<[f32; 4]> {
     if !finite(x) || !finite(y) {
         return None;
     }
@@ -223,16 +226,32 @@ fn sample_bilinear(canvas: &Canvas, x: f32, y: f32) -> Option<[f32; 3]> {
     let y1 = (y0 + 1).min(canvas.height as usize - 1);
     let fx = x - x0 as f32;
     let fy = y - y0 as f32;
-    let at = |xx: usize, yy: usize| rgb(canvas.pixels[yy * canvas.width as usize + xx]);
+    let at = |xx: usize, yy: usize| {
+        let px = canvas.pixels[yy * canvas.width as usize + xx];
+        let a = (px >> 24) as f32 / 255.0;
+        let c = rgb(px);
+        [c[0] * a, c[1] * a, c[2] * a, a]
+    };
     let (a, b, c, d) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
-    let mut out = [0.0f32; 3];
-    for i in 0..3 {
+    let mut out = [0.0f32; 4];
+    for i in 0..4 {
         out[i] = a[i] * (1.0 - fx) * (1.0 - fy)
             + b[i] * fx * (1.0 - fy)
             + c[i] * (1.0 - fx) * fy
             + d[i] * fx * fy;
     }
     Some(out)
+}
+
+/// Pack premultiplied RGBA back to straight-alpha ARGB;
+/// fully transparent canonicalises to 0.
+fn pack_premultiplied(c: [f32; 4]) -> u32 {
+    let a = (c[3].clamp(0.0, 1.0) * 255.0).round() as u32;
+    if a == 0 {
+        return 0;
+    }
+    let inv = 1.0 / c[3].max(1e-9);
+    pack(a, [c[0] * inv, c[1] * inv, c[2] * inv])
 }
 
 // ---------------------------------------------------------------------
@@ -1325,7 +1344,14 @@ pub fn fit_gmm(
     if colours.is_empty() || colours.len() > MAX_GRABCUT_PIXELS {
         return None;
     }
-    if colours.iter().flatten().any(|v| !v.is_finite()) {
+    // Colour-domain magnitudes only: 1e308 samples
+    // overflowed the moment arithmetic into a fabricated
+    // mixture (proof round 13).
+    if colours
+        .iter()
+        .flatten()
+        .any(|v| !v.is_finite() || v.abs() > 1.0e6)
+    {
         return None;
     }
     let k = components.clamp(1, MAX_GMM_COMPONENTS).min(colours.len());
@@ -2710,7 +2736,7 @@ pub fn warp_homography(canvas: &Canvas, h: &HomographyMatrix) -> Option<Canvas> 
             );
             if let Some((sx, sy)) = inverse.apply(u as f64, v as f64) {
                 if let Some(c) = sample_bilinear(canvas, sx as f32, sy as f32) {
-                    pixels[y as usize * bounds.width as usize + x as usize] = pack(0xff, c);
+                    pixels[y as usize * bounds.width as usize + x as usize] = pack_premultiplied(c);
                 }
             }
         }
@@ -2794,7 +2820,7 @@ pub fn warp_projection(canvas: &Canvas, projection: Projection, focal_px: f32) -
                 }
             };
             if let Some(c) = sample_bilinear(canvas, sx as f32, sy as f32) {
-                pixels[y * w + x] = pack(0xff, c);
+                pixels[y * w + x] = pack_premultiplied(c);
             }
         }
     }
@@ -2856,14 +2882,14 @@ pub fn stitch_pair(
                     let wa = border_weight(rx as f64, ry as f64, reference.width, reference.height);
                     let wb = border_weight(sx, sy, moving.width, moving.height);
                     let total = wa + wb;
-                    let mut c = [0.0f32; 3];
-                    for ch in 0..3 {
+                    let mut c = [0.0f32; 4];
+                    for ch in 0..4 {
                         c[ch] = ((a[ch] as f64 * wa + b[ch] as f64 * wb) / total) as f32;
                     }
-                    pack(0xff, c)
+                    pack_premultiplied(c)
                 }
-                (Some(a), None) => pack(0xff, a),
-                (None, Some((b, _, _))) => pack(0xff, b),
+                (Some(a), None) => pack_premultiplied(a),
+                (None, Some((b, _, _))) => pack_premultiplied(b),
                 (None, None) => 0,
             };
         }
@@ -3374,6 +3400,11 @@ pub fn depth_from_defocus(
         // energy scales as 1/sigma and
         // E_blurred / E_sharp ~ sigma_scene /
         // sqrt(sigma_scene^2 + pair_sigma^2).
+        // A blurred frame with MORE gradient energy than
+        // the sharp frame contradicts the pair (swapped
+        // arguments): no-evidence, not maximum blur at
+        // high confidence (proof round 13).
+        let contradictory = e_sharp[i] > 1e-12 && e_blurred[i] > e_sharp[i] * 1.05;
         let ratio = if e_sharp[i] > 1e-12 {
             (e_blurred[i] / e_sharp[i]).clamp(0.0, 1.0)
         } else {
@@ -3391,7 +3422,7 @@ pub fn depth_from_defocus(
         // Textureless pixels carry no blur information:
         // report sigma 0 at zero confidence rather than a
         // spurious large value from a 0/0 ratio.
-        let s = if e_sharp[i] <= 1e-10 {
+        let s = if e_sharp[i] <= 1e-10 || contradictory {
             0.0
         } else {
             s2.sqrt().min(32.0)
@@ -3406,7 +3437,11 @@ pub fn depth_from_defocus(
         };
         depth[i] = d as f32;
         // Confidence from sharp-frame gradient energy.
-        confidence[i] = (e_sharp[i] / (e_sharp[i] + 1e-4)).clamp(0.0, 1.0) as f32;
+        confidence[i] = if contradictory {
+            0.0
+        } else {
+            (e_sharp[i] / (e_sharp[i] + 1e-4)).clamp(0.0, 1.0) as f32
+        };
     }
     Some(DefocusDepth {
         width: sharp.width,

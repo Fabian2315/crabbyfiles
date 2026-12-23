@@ -219,7 +219,10 @@ pub fn prev_grapheme(text: &str, offset: usize) -> usize {
     // Walk back over extenders and ZWJ-joined bases.
     loop {
         // Skip extenders belonging to the base before them.
-        while i > 0 && is_extend(chars[i - 1].1) {
+        // A trailing ZWJ joins the preceding base too
+        // (next_grapheme already treats "a\u{200d}" as one
+        // cluster; prev split it, proof14).
+        while i > 0 && (is_extend(chars[i - 1].1) || chars[i - 1].1 == ZWJ) {
             i -= 1;
         }
         if i == 0 {
@@ -379,5 +382,16 @@ mod proof11_tests {
         // Odd run after a base char, past the 512-char tail window.
         let text = format!("x{}", ri.repeat(513));
         assert_eq!(prev_grapheme(&text, text.len()), text.len() - ri.len());
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_prev_grapheme_trailing_zwj_joins_base() {
+        let text = "a\u{200d}";
+        assert_eq!(next_grapheme(text, 0), text.len());
+        assert_eq!(prev_grapheme(text, text.len()), 0);
     }
 }

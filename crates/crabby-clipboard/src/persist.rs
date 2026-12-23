@@ -93,6 +93,12 @@ fn is_format_spoof(c: char) -> bool {
 }
 
 fn escape(text: &str) -> String {
+    // Fast path: plain ASCII with nothing to escape is
+    // a copy, not a per-char rebuild (store-sized
+    // entries serialise through here).
+    if text.is_ascii() && !text.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7f) {
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -185,12 +191,49 @@ pub fn serialize_history(history: &History) -> (String, usize) {
     let mut out = String::from(HEADER);
     out.push('\n');
     let mut withheld = 0;
-    for e in &history.entries {
+    // Only entries the loader would read back whole are
+    // written: a forged history (duplicate/zero ids,
+    // duplicate texts, empty/oversize entries, more
+    // entries/bytes than a load considers) must not
+    // serialise into a store that silently drops lines
+    // on reload, nor scan/escape unbounded text.
+    // Everything not written counts as withheld.
+    let mut ids = std::collections::HashSet::new();
+    let mut texts = std::collections::HashSet::new();
+    let mut written = 0usize;
+    for (index, e) in history.entries.iter().enumerate() {
+        // Examination cap, as in validate_writable: the
+        // unexamined tail counts as withheld without
+        // being scanned.
+        if index >= 20_000 {
+            withheld += history.entries.len() - index;
+            break;
+        }
+        if written >= MAX_STORE_ENTRIES
+            || e.id == 0
+            || e.id == u64::MAX
+            || e.text.trim().is_empty()
+            || e.text.len() > MAX_ENTRY_BYTES
+            || ids.contains(&e.id)
+            || texts.contains(e.text.as_str())
+        {
+            withheld += 1;
+            continue;
+        }
+        // Length refusal before the sensitivity scan
+        // and escape: the escaped line is never shorter
+        // than the text, so an entry that cannot fit
+        // under the store cap is withheld from its
+        // length alone.
+        if (out.len() + e.text.len()) as u64 > MAX_STORE_BYTES {
+            withheld += 1;
+            continue;
+        }
         if e.sensitive || looks_sensitive(&e.text) {
             withheld += 1;
             continue;
         }
-        out.push_str(&format!(
+        let line = format!(
             "entry {} {} {} {} {} {}\n",
             e.id,
             e.created_unix,
@@ -198,7 +241,15 @@ pub fn serialize_history(history: &History) -> (String, usize) {
             e.copy_count,
             e.source.token(),
             escape(&e.text)
-        ));
+        );
+        if (out.len() + line.len()) as u64 > MAX_STORE_BYTES {
+            withheld += 1;
+            continue;
+        }
+        ids.insert(e.id);
+        texts.insert(e.text.as_str());
+        written += 1;
+        out.push_str(&line);
     }
     (out, withheld)
 }
@@ -454,6 +505,14 @@ fn validate_writable(history: &History) -> Result<(), String> {
     };
     let mut ids = std::collections::HashSet::new();
     let mut texts = std::collections::HashSet::new();
+    // A history far past any legitimate size (count cap
+    // plus pins) is refused from its length alone rather
+    // than sensitivity-scanned whole in validation and
+    // again in serialisation.
+    const MAX_SAVE_EXAMINED: usize = 20_000;
+    if history.entries.len() > MAX_SAVE_EXAMINED {
+        return refuse("more entries than a save will examine");
+    }
     let mut written = 0usize;
     let mut unpinned = 0usize;
     let mut unpinned_bytes = 0usize;
@@ -472,6 +531,9 @@ fn validate_writable(history: &History) -> Result<(), String> {
             return refuse("duplicate entry ids or texts would merge on reload");
         }
         written += 1;
+        if written > MAX_STORE_ENTRIES {
+            return refuse("more entries than a load will consider");
+        }
         if e.pinned {
             pinned_bytes = pinned_bytes.saturating_add(e.text.len());
             // Pinned entries bypass the history caps, so
@@ -485,17 +547,14 @@ fn validate_writable(history: &History) -> Result<(), String> {
             }
         } else {
             unpinned += 1;
+            if unpinned > DEFAULT_CAP {
+                return refuse("more unpinned entries than the history cap keeps on reload");
+            }
             unpinned_bytes = unpinned_bytes.saturating_add(e.text.len());
+            if unpinned_bytes > DEFAULT_BYTE_BUDGET {
+                return refuse("more unpinned text bytes than the byte budget keeps on reload");
+            }
         }
-    }
-    if written > MAX_STORE_ENTRIES {
-        return refuse("more entries than a load will consider");
-    }
-    if unpinned > DEFAULT_CAP {
-        return refuse("more unpinned entries than the history cap keeps on reload");
-    }
-    if unpinned_bytes > DEFAULT_BYTE_BUDGET {
-        return refuse("more unpinned text bytes than the byte budget keeps on reload");
     }
     Ok(())
 }
@@ -1452,8 +1511,13 @@ mod tests {
                 copy_count: 0,
             });
         }
-        let (text, _) = serialize_history(&h);
-        assert!(text.len() as u64 > MAX_STORE_BYTES);
+        // Proof12: serialize itself now stays inside the
+        // store cap (excess counted withheld); the save
+        // still refuses whole rather than writing a
+        // truncated store.
+        let (text, withheld) = serialize_history(&h);
+        assert!(text.len() as u64 <= MAX_STORE_BYTES);
+        assert!(withheld > 0);
         let err = save_history(&h, &path).unwrap_err();
         assert!(err.contains("nothing was written"), "{err}");
         assert_eq!(

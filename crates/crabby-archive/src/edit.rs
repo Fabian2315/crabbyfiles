@@ -55,7 +55,7 @@ use crate::{
 /// Indexes are entry indexes into [`ArchiveDoc::entries`]
 /// (the listing the user/agent saw), never names, so a
 /// duplicate-named archive edits the exact row chosen.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum EditOp {
     /// Rename one entry. Renaming a directory entry renames
     /// every entry under its prefix with it.
@@ -74,6 +74,32 @@ pub enum EditOp {
         data: Vec<u8>,
         modified_unix: Option<i64>,
     },
+}
+
+/// Manual Debug: replacement/addition data is payload,
+/// never log material.
+impl std::fmt::Debug for EditOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EditOp::Rename { index, new_name } => f
+                .debug_struct("Rename")
+                .field("index", index)
+                .field("new_name", new_name)
+                .finish(),
+            EditOp::Delete { index } => f.debug_struct("Delete").field("index", index).finish(),
+            EditOp::Add(item) => f.debug_tuple("Add").field(item).finish(),
+            EditOp::Replace {
+                index,
+                data,
+                modified_unix,
+            } => f
+                .debug_struct("Replace")
+                .field("index", index)
+                .field("data_len", &data.len())
+                .field("modified_unix", modified_unix)
+                .finish(),
+        }
+    }
 }
 
 impl EditOp {
@@ -224,7 +250,7 @@ impl EditPlan {
                 } else {
                     String::new()
                 }
-            )
+            ) + &crate::warnings_suffix(&self.warnings)
         } else {
             format!("Cannot edit: {}", bounded_problem_summary(&self.problems))
         }
@@ -258,7 +284,14 @@ impl EditReport {
             .kept
             .checked_add(self.added)
             .filter(|_| self.renamed <= self.kept && self.replaced <= self.kept);
-        let verified = if expected == Some(self.verified_entries) {
+        // A zero-byte output, or decryption past the kept
+        // count, cannot have been reopened and verified.
+        // (A delete-everything edit legitimately verifies
+        // zero entries in a non-empty archive.)
+        let plausible = self.bytes_out > 0
+            && self.encrypted_decrypted <= self.kept
+            && (expected != Some(0) || self.bytes_in == 0);
+        let verified = if plausible && expected == Some(self.verified_entries) {
             format!("{} entries verified by reopening", self.verified_entries)
         } else {
             format!(
@@ -276,7 +309,7 @@ impl EditReport {
             self.deleted,
             self.added,
             self.replaced,
-            if self.encrypted_decrypted > 0 {
+            if self.encrypted_decrypted > 0 && self.encrypted_decrypted <= self.kept {
                 format!(
                     " — {} entr{} decrypted; the new archive is NOT password-protected",
                     self.encrypted_decrypted,
@@ -749,7 +782,13 @@ impl ArchiveDoc {
                 archive_name: name.clone(),
                 data: Vec::new(),
                 is_dir: entry.is_dir,
-                modified_unix: entry.modified_unix,
+                // A replacement carries its own mtime into
+                // the writer; the plan must judge that one,
+                // not the replaced entry's.
+                modified_unix: match &replacement {
+                    Some((_, mtime)) => *mtime,
+                    None => entry.modified_unix,
+                },
             });
             resulting.push(Resulting::Kept {
                 index: entry_pos,

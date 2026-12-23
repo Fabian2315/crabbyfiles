@@ -84,6 +84,7 @@ pub fn normalize_identity(raw: &str) -> Option<String> {
         || raw.chars().any(|c| {
             c.is_control() || crate::rules::is_format_char(c) || (c.is_whitespace() && c != ' ')
         })
+        || !crate::shell::is_clean_label(raw, MAX_IDENTITY_BYTES)
     {
         return None;
     }
@@ -101,7 +102,14 @@ pub fn identity_from_snapshot(snap: &EwmhSnapshot) -> Option<String> {
         return None;
     }
     let active = snap.active_window.filter(|id| *id != 0)?;
-    let window = snap.windows.iter().find(|w| w.id == active)?;
+    // Duplicate client-list entries for the active id are
+    // ambiguous evidence: first-wins would let a planted twin
+    // claim the foreground identity (proof13).
+    let mut matches = snap.windows.iter().filter(|w| w.id == active);
+    let window = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
     if window.minimized {
         return None;
     }
@@ -621,6 +629,54 @@ mod tests {
         let err = publish(&linked_dir.join("foreground-app.txt"), None, 7, 1).unwrap_err();
         assert!(err.contains("symlink"), "{err}");
         assert!(!real_dir.join("foreground-app.txt").exists());
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    use crate::ewmh::EwmhWindow;
+
+    #[test]
+    fn proof13_foreground_identity_spoof_and_duplicate_active_refused() {
+        for bad in [
+            "Fire\u{202e}fox",
+            "Fire\u{200b}fox",
+            "none\u{200b}",
+            "Fire\u{fe0f}fox",
+        ] {
+            assert_eq!(normalize_identity(bad), None, "{bad:?}");
+        }
+        let win = |app: &str, minimized: bool| EwmhWindow {
+            id: 7,
+            title: "t".into(),
+            app: app.into(),
+            desktop: Some(0),
+            pid: None,
+            rect: None,
+            minimized,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
+            urgent: false,
+            state_atoms: vec![],
+        };
+        let snap = EwmhSnapshot {
+            display: ":99".into(),
+            supported: true,
+            wm_name: None,
+            active_window: Some(7),
+            current_desktop: Some(0),
+            desktop_count: 1,
+            desktop_names: vec![],
+            workareas: vec![],
+            windows: vec![win("Firefox", false), win("Reader", true)],
+        };
+        assert_eq!(
+            identity_from_snapshot(&snap),
+            None,
+            "duplicate active id first-won"
+        );
     }
 }
 

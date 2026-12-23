@@ -3433,7 +3433,12 @@ pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], length: usize) -> Optio
         message.push(counter);
         previous = hmac_sha256(&prk, &message)?.to_vec();
         okm.extend_from_slice(&previous);
-        counter = counter.checked_add(1)?;
+        // Counter 255 is a legal final block: incrementing
+        // past it overflowed and refused lengths
+        // 8129..=8160, the documented maximum included.
+        if okm.len() < length {
+            counter = counter.checked_add(1)?;
+        }
     }
     okm.truncate(length);
     Some(okm)
@@ -3564,19 +3569,27 @@ pub fn shamir_reconstruct(shares: &[ShamirShare], threshold: usize) -> Option<Ve
     // Consistency: re-derive the polynomial values at extra xs by
     // interpolating at those points and comparing.
     for extra in &shares[threshold..] {
+        // Weights depend only on the x-coordinates: hoist
+        // them out of the per-byte loop (recomputing them
+        // per byte was ~1e11 GF operations at the caps:
+        // 127 extras x 65536 bytes x 128^2).
+        let mut extra_weights = Vec::with_capacity(threshold);
+        for i in 0..threshold {
+            let mut weight = 1u8;
+            for j in 0..threshold {
+                if i != j {
+                    weight = gf256_mul(
+                        weight,
+                        gf256_div(extra.x ^ used[j].x, used[i].x ^ used[j].x)?,
+                    );
+                }
+            }
+            extra_weights.push(weight);
+        }
         for byte_idx in 0..secret_len {
             let mut acc = 0u8;
             for i in 0..threshold {
-                let mut weight = 1u8;
-                for j in 0..threshold {
-                    if i != j {
-                        weight = gf256_mul(
-                            weight,
-                            gf256_div(extra.x ^ used[j].x, used[i].x ^ used[j].x)?,
-                        );
-                    }
-                }
-                acc ^= gf256_mul(weight, used[i].y[byte_idx]);
+                acc ^= gf256_mul(extra_weights[i], used[i].y[byte_idx]);
             }
             if acc != extra.y[byte_idx] {
                 return None;

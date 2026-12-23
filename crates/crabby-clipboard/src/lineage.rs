@@ -558,6 +558,11 @@ impl Lineage {
     /// are refused and counted.
     pub fn merge(&mut self, other: &Lineage) -> MergeReport {
         let mut report = MergeReport::default();
+        // A sensitivity upgrade during the node merge
+        // drops pre-existing non-redacted edges; count
+        // them as refused so the report never reads
+        // clean for a graph that lost provenance.
+        let edges_before = self.edges.len();
         for node in &other.nodes {
             match self.node(node.id) {
                 None => {
@@ -578,6 +583,7 @@ impl Lineage {
                 }
             }
         }
+        report.edges_refused += edges_before.saturating_sub(self.edges.len());
         for edge in &other.edges {
             match self.add_edge(edge.parent, edge.child, edge.kind, edge.at_unix) {
                 Ok(()) => report.edges_added += 1,

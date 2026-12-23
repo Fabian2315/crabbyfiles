@@ -309,6 +309,90 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
             i += 1;
             continue;
         }
+        // JS/TS regex literals: classified as code, rename
+        // rewrote /count/ and a quote inside a regex opened a
+        // phantom string (proof13). A `/` starts a regex
+        // only in expression position: after an operator,
+        // opener, comma/semicolon, or a keyword like return;
+        // after an identifier/number/closer it is division.
+        if matches!(lang, Language::JavaScript | Language::TypeScript) && ch == '/' {
+            let before = text[..i].trim_end();
+            let prev_word: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let expression_position = before.is_empty()
+                || matches!(
+                    prev_word.as_str(),
+                    "return"
+                        | "typeof"
+                        | "case"
+                        | "in"
+                        | "of"
+                        | "new"
+                        | "delete"
+                        | "void"
+                        | "instanceof"
+                        | "yield"
+                        | "await"
+                        | "else"
+                        | "do"
+                )
+                || (prev_word.is_empty()
+                    && !before.ends_with("++")
+                    && !before.ends_with("--")
+                    && before
+                        .chars()
+                        .last()
+                        .is_some_and(|c| !matches!(c, ')' | ']' | '}')));
+            if expression_position {
+                // Scan to the closing unescaped `/` outside a
+                // character class; a newline ends it
+                // (unterminated regex is not a literal).
+                let mut j = i + 1;
+                let mut in_class = false;
+                let mut closed = false;
+                while j < text.len() {
+                    let c = text[j..].chars().next().unwrap();
+                    match c {
+                        '\\' => {
+                            j += 1 + text[j + 1..].chars().next().map_or(0, |c| c.len_utf8());
+                            continue;
+                        }
+                        '[' => in_class = true,
+                        ']' => in_class = false,
+                        '/' if !in_class => {
+                            j += 1;
+                            closed = true;
+                            break;
+                        }
+                        '\n' => break,
+                        _ => {}
+                    }
+                    j += c.len_utf8();
+                }
+                if closed {
+                    // Flags.
+                    while j < text.len()
+                        && text[j..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic())
+                    {
+                        j += 1;
+                    }
+                    mark(&mut regions, i, j.min(text.len()), Region::Str);
+                    i = j.min(text.len());
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
         // Ordinary strings.
         let quote = match ch {
             '"' => Some('"'),
@@ -895,5 +979,31 @@ mod tests {
         )
         .is_err());
         assert!(rename_preview("let count = 1; count;", "count", "total", Language::Rust).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_js_regex_literal_not_renamed() {
+        let preview = rename_preview(
+            "let r = /count/; count;",
+            "count",
+            "total",
+            Language::JavaScript,
+        )
+        .unwrap();
+        assert_eq!(preview.edits.len(), 1, "{preview:?}");
+        assert_eq!(preview.new_text, "let r = /count/; total;");
+        // Division is still code.
+        let preview = rename_preview(
+            "let q = total / count; count;",
+            "count",
+            "n",
+            Language::JavaScript,
+        )
+        .unwrap();
+        assert_eq!(preview.new_text, "let q = total / n; n;");
     }
 }
