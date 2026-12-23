@@ -650,4 +650,311 @@ mod tests {
             assert_eq!(forged.unix16(), None, "{forged:?}");
         }
     }
+
+    // ---- leap17-23 sweep (hunt batches 2-3).
+
+    #[test]
+    fn proof23_snowflake_layout_forged_widths_refuse() {
+        use crate::leap17::SnowflakeLayout17;
+        for forged in [
+            SnowflakeLayout17 {
+                epoch_ms: 0,
+                worker_bits: u32::MAX,
+                sequence_bits: 2,
+            },
+            SnowflakeLayout17 {
+                epoch_ms: 0,
+                worker_bits: 2,
+                sequence_bits: u32::MAX,
+            },
+            SnowflakeLayout17 {
+                epoch_ms: 0,
+                worker_bits: u32::MAX,
+                sequence_bits: u32::MAX,
+            },
+        ] {
+            assert!(!forged.valid(), "{forged:?}");
+            assert_eq!(forged.timestamp_bits(), None);
+            assert_eq!(forged.compose(0, 0, 0), None);
+            assert_eq!(forged.decompose(0), None);
+        }
+        assert!(SnowflakeLayout17::TWITTER.valid());
+    }
+
+    #[test]
+    fn proof23_version_vector_saturation_and_forged_get_refuse() {
+        use crate::leap17::VersionVector17;
+        let mut v = VersionVector17 {
+            entries: vec![(1, u64::MAX)],
+        };
+        assert_eq!(v.increment(1), None);
+        assert_eq!(v.entries, vec![(1, u64::MAX)]);
+        // Forged duplicate entries: get must not report the
+        // first duplicate as the node's version.
+        let forged = VersionVector17 {
+            entries: vec![(1, 1), (1, 2)],
+        };
+        assert_eq!(forged.get(1), 0);
+        let good = VersionVector17 {
+            entries: vec![(1, 2), (3, 5)],
+        };
+        assert_eq!(good.get(1), 2);
+        assert_eq!(good.get(2), 0);
+    }
+
+    #[test]
+    fn proof23_transit_snr_and_quadratic_fit_refuse_forged() {
+        use crate::leap18::{quadratic_period_at18, transit_snr18, QuadraticFit18};
+        assert_eq!(transit_snr18(4e6, f64::from_bits(1), 1_000_000_000), None);
+        assert!(transit_snr18(10_000.0, 1_000.0, 100).is_some());
+        for forged in [
+            QuadraticFit18 {
+                t0_unix: f64::NAN,
+                period_secs: -1e12,
+                quad_secs: 1e12,
+                chi2: -5.0,
+            },
+            QuadraticFit18 {
+                t0_unix: 1_700_000_000.0,
+                period_secs: -100.0,
+                quad_secs: 0.0,
+                chi2: 1.0,
+            },
+            QuadraticFit18 {
+                t0_unix: 1_700_000_000.0,
+                period_secs: 100.0,
+                quad_secs: 0.0,
+                chi2: f64::INFINITY,
+            },
+        ] {
+            assert_eq!(quadratic_period_at18(&forged, 1), None, "{forged:?}");
+        }
+        let good = QuadraticFit18 {
+            t0_unix: 1_700_000_000.0,
+            period_secs: 100.0,
+            quad_secs: 0.001,
+            chi2: 1.0,
+        };
+        assert!(quadratic_period_at18(&good, 10).is_some());
+    }
+
+    #[test]
+    fn proof23_cbor_epoch_float_never_rounds() {
+        use crate::leap19::decode_cbor_epoch19;
+        // Tag 1, float64 0.9999999996: rounded across the
+        // second boundary into an integral epoch.
+        let bytes = [0xc1, 0xfb, 0x3f, 0xef, 0xff, 0xff, 0xff, 0xc9, 0x06, 0x40];
+        assert_eq!(decode_cbor_epoch19(&bytes), None);
+        // 0.1234567895 quantised to a different instant.
+        let mut bytes = vec![0xc1, 0xfb];
+        bytes.extend_from_slice(&0.1234567895f64.to_be_bytes());
+        assert_eq!(decode_cbor_epoch19(&bytes), None);
+        // Exact halves still decode.
+        let mut bytes = vec![0xc1, 0xfb];
+        bytes.extend_from_slice(&1.5f64.to_be_bytes());
+        assert_eq!(decode_cbor_epoch19(&bytes), Some((1, 500_000_000)));
+    }
+
+    #[test]
+    fn proof23_opening_hours_empty_selector_refuses() {
+        use crate::leap19::{OpeningHours19, OpeningRule19};
+        for forged in [
+            OpeningHours19 {
+                rules: vec![OpeningRule19 {
+                    months: [false; 12],
+                    weekdays: [true; 7],
+                    ranges: vec![(540, 1020)],
+                    off: false,
+                }],
+            },
+            OpeningHours19 {
+                rules: vec![OpeningRule19 {
+                    months: [true; 12],
+                    weekdays: [false; 7],
+                    ranges: vec![(540, 1020)],
+                    off: false,
+                }],
+            },
+        ] {
+            assert_eq!(forged.describe19(), "", "{forged:?}");
+            assert_eq!(forged.is_open19(date(2026, 12, 23), 600), None);
+        }
+    }
+
+    #[test]
+    fn proof23_tz_source_bad_format_and_letter_refuse() {
+        use crate::leap19::{parse_tz_source19, tz_transitions19};
+        // %q is not a tzdata abbreviation escape; the
+        // transition carried an empty abbreviation.
+        if let Ok(src) = parse_tz_source19("Zone\tTest/City\t1:00\t-\t%q\n") {
+            assert_eq!(tz_transitions19(&src, "Test/City", 2024, 2024), None);
+        }
+        // A bidi format control in a rule letter was echoed
+        // into abbreviations.
+        let text = "Rule\tTest\t2024\tonly\t-\tMar\tlastSun\t2:00\t1:00\tS\u{202e}\n\
+                    Zone\tTest/City\t0:00\tTest\tX%sT\n";
+        if let Ok(src) = parse_tz_source19(text) {
+            assert_eq!(tz_transitions19(&src, "Test/City", 2024, 2024), None);
+        }
+    }
+
+    #[test]
+    fn proof23_gtfs_frequency_forged_trip_id_refuses() {
+        use crate::leap19::{gtfs_frequency_departures19, GtfsFrequency19};
+        for trip_id in ["", " T1", "T1\u{202e}", "T\t1"] {
+            let forged = GtfsFrequency19 {
+                trip_id: trip_id.to_string(),
+                start_secs: 0,
+                end_secs: 3600,
+                headway_secs: 600,
+                exact_times: false,
+            };
+            assert_eq!(gtfs_frequency_departures19(&forged), None, "{trip_id:?}");
+        }
+        let good = GtfsFrequency19 {
+            trip_id: "T1".to_string(),
+            start_secs: 0,
+            end_secs: 3600,
+            headway_secs: 600,
+            exact_times: false,
+        };
+        assert!(gtfs_frequency_departures19(&good).is_some());
+    }
+
+    #[test]
+    fn proof23_rocket_beta_never_reaches_c() {
+        use crate::leap20::{rocket_after_proper20, rocket_flip_and_burn20};
+        let flight = rocket_after_proper20(1.0, 100.0).unwrap();
+        assert!(flight.beta < 1.0, "{}", flight.beta);
+        assert!(flight.beta > 0.999_999);
+        let (_, _, peak_beta) = rocket_flip_and_burn20(1.0, 1e9).unwrap();
+        assert!(peak_beta < 1.0, "{peak_beta}");
+        assert!(peak_beta > 0.999_999);
+    }
+
+    #[test]
+    fn proof23_lora_and_nr_hostile_numerology_refuse() {
+        use crate::leap21::{nr_slot_duration_ms21, nr_subcarrier_spacing_khz21, LoraConfig21};
+        let bad = LoraConfig21 {
+            spreading_factor: 99,
+            bandwidth_hz: f64::NAN,
+            coding_rate_index: 99,
+            preamble_symbols: 0,
+            explicit_header: true,
+            crc: true,
+        };
+        assert_eq!(bad.symbol_ms21(), None);
+        assert!(!bad.low_data_rate_optimise21());
+        assert_eq!(nr_slot_duration_ms21(99), None);
+        assert_eq!(nr_subcarrier_spacing_khz21(99), None);
+        assert_eq!(nr_slot_duration_ms21(u32::MAX), None);
+        assert!(nr_slot_duration_ms21(0).is_some());
+    }
+
+    #[test]
+    fn proof23_queue_metrics_never_infinite() {
+        use crate::leap21::{allen_cunneen_mean_wait21, mm1_metrics21, mmc_metrics21};
+        let tiny = f64::MIN_POSITIVE;
+        assert!(mm1_metrics21(tiny, tiny + 5e-324).is_none());
+        assert!(mmc_metrics21(tiny, tiny + 5e-324, 1).is_none());
+        assert_eq!(
+            allen_cunneen_mean_wait21(tiny, tiny + 5e-324, 1, 0.0, 0.0),
+            None
+        );
+        assert!(mm1_metrics21(8.0, 10.0).is_some());
+        assert!(mmc_metrics21(8.0, 10.0, 2).is_some());
+    }
+
+    #[test]
+    fn proof23_renewal_expected_never_nan_clamped() {
+        use crate::leap21::renewal_expected21;
+        assert_eq!(renewal_expected21(1e15, f64::MIN_POSITIVE, 0.0), None);
+        assert_eq!(renewal_expected21(1e15, f64::MIN_POSITIVE, 1e30), None);
+        assert!(renewal_expected21(1000.0, 100.0, 10_000.0).is_some());
+    }
+
+    #[test]
+    fn proof23_frame_timing_never_infinite() {
+        use crate::leap21::{
+            effective_fps21, frame_duration_ms21, frame_intervals_spanned21, ms_until_vsync21,
+            shutter_exposure_ms21,
+        };
+        let tiny = f64::MIN_POSITIVE;
+        assert_eq!(frame_duration_ms21(tiny), None);
+        assert_eq!(shutter_exposure_ms21(0.0, tiny), None);
+        assert_eq!(ms_until_vsync21(tiny, 10.0), None);
+        assert_eq!(frame_intervals_spanned21(20.0, tiny), None);
+        assert_eq!(effective_fps21(20.0, tiny), None);
+        assert!(frame_duration_ms21(60.0).is_some());
+        assert_eq!(frame_intervals_spanned21(20.0, 60.0), Some(2));
+    }
+
+    #[test]
+    fn proof23_bathtub_and_replacement_rates_never_infinite() {
+        use crate::leap21::{
+            age_replacement_cost_rate21, optimal_replacement_age21, run_to_failure_cost_rate21,
+            Bathtub21, Weibull21,
+        };
+        let w = Weibull21 {
+            beta: 2.0,
+            eta: f64::MIN_POSITIVE,
+        };
+        let bat = Bathtub21 {
+            infant: w,
+            constant_rate: 0.0,
+            wear_out: w,
+        };
+        assert_eq!(bat.hazard21(f64::MIN_POSITIVE), None);
+        let life = Weibull21 {
+            beta: 1.0,
+            eta: f64::MIN_POSITIVE,
+        };
+        assert_eq!(run_to_failure_cost_rate21(life, 1e15), None);
+        assert_eq!(
+            age_replacement_cost_rate21(life, f64::MIN_POSITIVE, 1e15, 1e15),
+            None
+        );
+        assert_eq!(optimal_replacement_age21(life, 0.0, 1e15), None);
+        let good = Weibull21 {
+            beta: 2.0,
+            eta: 1000.0,
+        };
+        assert!(run_to_failure_cost_rate21(good, 100.0).is_some());
+        assert!(optimal_replacement_age21(good, 10.0, 100.0).is_some());
+    }
+
+    #[test]
+    fn proof23_traffic_queue_quotients_never_infinite() {
+        use crate::leap21::{
+            degree_of_saturation21, incremental_delay_secs21, littles_law_time21,
+            offered_load_erlangs21, SignalPhase21,
+        };
+        let tiny = f64::MIN_POSITIVE;
+        let phase = SignalPhase21 {
+            flow_veh_h: 1e6,
+            saturation_flow_veh_h: tiny,
+            min_green_secs: 0.0,
+        };
+        assert_eq!(phase.flow_ratio21(), None);
+        assert_eq!(degree_of_saturation21(1e6, tiny), None);
+        assert_eq!(incremental_delay_secs21(1.0, tiny, tiny, 0.5, 1.0), None);
+        assert_eq!(offered_load_erlangs21(1e12, tiny), None);
+        assert_eq!(littles_law_time21(1e12, tiny), None);
+        assert!(degree_of_saturation21(500.0, 1000.0).is_some());
+        assert!(offered_load_erlangs21(8.0, 10.0).is_some());
+    }
+
+    #[test]
+    fn proof23_mutation_selection_balance_is_a_frequency() {
+        use crate::leap23::{
+            mutation_selection_balance_dominant23, mutation_selection_balance_recessive23,
+        };
+        assert_eq!(mutation_selection_balance_recessive23(1.0, 0.01), None);
+        assert_eq!(mutation_selection_balance_dominant23(1.0, 0.01), None);
+        assert_eq!(
+            mutation_selection_balance_recessive23(1e-6, 0.01),
+            Some(0.01)
+        );
+        assert!(mutation_selection_balance_dominant23(1e-6, 0.01).is_some());
+    }
 }
