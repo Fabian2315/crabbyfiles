@@ -14,6 +14,12 @@ version (currently 0.2.0, pre-release; packaging prep on
   ancestor matching, anchoring, wildcards, character classes,
   dotfiles, Unicode, and malformed patterns
   ([#917](https://github.com/crabbyfiles/crabbyfiles/issues/917)).
+### Paint: flood-fill geometry verification (2026-12-23)
+
+- Add deterministic canvas tests for enclosed regions, boundary-colour
+  seeds, diagonal and orthogonal gaps, inclusive seed-relative tolerance,
+  edge-to-edge fills, and a 1×1 canvas. Check exact changed-pixel counts
+  and every resulting pixel. [#916](https://github.com/crabbyfiles/crabbyfiles/issues/916)
 
 ### Mail: IMAP URLAUTH authorized URLs (2026-12-23)
 - **RFC 4467 URLAUTH** (AI-assisted, Roshan-directed; chief
@@ -261,6 +267,14 @@ version (currently 0.2.0, pre-release; packaging prep on
   NOAA-derived reference within two minutes, including four
   polar cases with solar noon and no sunrise or sunset.
   [#850](https://github.com/crabbyfiles/crabbyfiles/issues/850)
+
+### Calendar: ICS line folding verification (#913)
+
+- Added offline round-trip coverage for the 75-octet export limit,
+  UTF-8 boundaries, escaped and empty text values, and CRLF continuations
+  with a space or tab. Tests also pin bare-LF import compatibility and
+  the error for orphan continuations, including truncated input.
+
 ### Files: JPEG EXIF Details editing (2026-12-22)
 - **JPEG Title/Artist/Year/Comment are writable in Properties**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

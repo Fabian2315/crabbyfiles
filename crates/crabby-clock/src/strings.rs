@@ -113,12 +113,11 @@ impl Locale {
     /// unsupported language is refused so the caller can exit
     /// 2 instead of silently starting in English.
     pub fn parse_strict(tag: &str) -> Option<Locale> {
-        // Same bounded-tag policy as `parse`: a hostile
-        // megabyte suffix is refused, not scanned.
-        if tag.len() > 64 {
+        // Strict means strict: surrounding whitespace is a
+        // malformed flag value, not decoration (proof 16).
+        if tag.len() > 64 || tag.trim() != tag {
             return None;
         }
-        let tag = tag.trim();
         let (primary, rest) = match tag.find(['-', '_', '.', '@']) {
             Some(i) => (&tag[..i], &tag[i..]),
             None => (tag, ""),

@@ -4042,9 +4042,12 @@ pub fn potential_temperature23(
     {
         return None;
     }
+    // Extreme exponent overflowed to inf and the power
+    // underflowed to exactly 0 K inside Some (proof 16).
     ok23(
         temperature_k * (reference_pressure_pa / pressure_pa).powf(gas_constant_j_kg_k / cp_j_kg_k),
     )
+    .filter(|theta| *theta > 0.0)
 }
 
 /// Atmospheric scale height `R_specific T / g`, metres.

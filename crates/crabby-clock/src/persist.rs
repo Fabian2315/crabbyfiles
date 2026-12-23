@@ -319,6 +319,12 @@ pub fn serialize_alarms(alarms: &[Alarm]) -> String {
             if a.enabled { 1 } else { 0 },
             clean_label(&a.label)
         ));
+        // Snooze rides in its own record (as in the v5
+        // store): dropping it here silently lost state the
+        // fallible save path refuses to drop (proof 16).
+        if let Some(until) = a.snooze_until_unix {
+            out.push_str(&format!("snooze {} {}\n", a.id, until));
+        }
     }
     out
 }
@@ -347,6 +353,29 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
         }
         let mut parts = line.splitn(6, ' ');
         let parse = |what: &str| format!("line {}: bad {what}", n + 2);
+        if line.starts_with("snooze ") {
+            let mut sp = line.split_whitespace();
+            sp.next();
+            let id: u64 = sp
+                .next()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| parse("snooze id"))?;
+            let until: i64 = sp
+                .next()
+                .and_then(|v| v.parse().ok())
+                .filter(|v| (1..=MAX_UNIX_SECS).contains(v))
+                .ok_or_else(|| parse("snooze time"))?;
+            if sp.next().is_some() {
+                return Err(parse("snooze record"));
+            }
+            match alarms.iter_mut().find(|a| a.id == id) {
+                Some(alarm) if alarm.snooze_until_unix.is_none() => {
+                    alarm.snooze_until_unix = Some(until)
+                }
+                _ => return Err(parse("snooze for unknown or duplicate alarm")),
+            }
+            continue;
+        }
         if parts.next() != Some("alarm") {
             return Err(parse("record"));
         }
@@ -696,7 +725,7 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
     // Alarm lines reuse the v1 record format; snooze rides in
     // its own record so v1 alarm exports stay unchanged.
     let v1 = serialize_alarms(&store.alarms);
-    for line in v1.lines().skip(1) {
+    for line in v1.lines().skip(1).filter(|l| !l.starts_with("snooze ")) {
         out.push_str(line);
         out.push('\n');
     }
@@ -805,8 +834,15 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
     let mut lines = text.lines();
     let header = lines.next().map(str::trim).unwrap_or("");
     if header == HEADER {
+        let alarms = deserialize_alarms(text)?;
+        if alarms.iter().any(|a| {
+            a.snooze_until_unix
+                .is_some_and(|u| u > now_ms / 1000 + 8 * 86_400)
+        }) {
+            return Err("alarm snooze beyond the 7-day cap".into());
+        }
         return Ok(Store {
-            alarms: deserialize_alarms(text)?,
+            alarms,
             ..Store::default()
         });
     }
@@ -1003,7 +1039,13 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             let until: i64 = parts
                 .next()
                 .and_then(|v| v.parse().ok())
-                .filter(|v| (1..=MAX_UNIX_SECS).contains(v))
+                .filter(|v| {
+                    // Model snooze caps at 7 days (+1 day
+                    // clock skew, as elsewhere): a snooze to
+                    // year 9999 suppresses the schedule for
+                    // millennia (proof 16).
+                    (1..=MAX_UNIX_SECS).contains(v) && *v <= now_ms / 1000 + 8 * 86_400
+                })
                 .ok_or_else(|| parse("snooze time"))?;
             if parts.next().is_some() || snoozed.contains(&id) {
                 return Err(parse("snooze record"));
@@ -1309,6 +1351,12 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
         return Err("custom minutes out of range; refusing to save".into());
     }
     validate_alarms(&store.alarms)?;
+    if store.alarms.iter().any(|a| {
+        a.snooze_until_unix
+            .is_some_and(|u| u > now_ms / 1000 + 8 * 86_400)
+    }) {
+        return Err("alarm snooze beyond the 7-day cap; refusing to save".into());
+    }
     if store.timers.len() > MAX_TIMERS {
         return Err(format!("too many timers to save (cap {MAX_TIMERS})"));
     }
@@ -1795,7 +1843,9 @@ mod store_tests {
     #[test]
     fn store_v3_prefs_pins_snooze_stopwatch_roundtrip() {
         let mut alarm = Alarm::new(1, "Wake up", 7, 30);
-        alarm.snooze_until_unix = Some(1_797_400_000);
+        // Within the 7-day snooze cap of the load instant
+        // below (proof 16).
+        alarm.snooze_until_unix = Some(2_010 + 3600);
         let mut sw = Stopwatch::new();
         sw.start(1_000_000);
         sw.lap(1_028_120);

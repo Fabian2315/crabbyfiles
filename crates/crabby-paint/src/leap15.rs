@@ -148,6 +148,11 @@ fn alpha(px: u32) -> u32 {
 }
 
 fn pack(a: u32, c: [f32; 3]) -> u32 {
+    // Alpha 0 is canonical transparent: stored RGB under
+    // it is invisible and must not be emitted (proof16).
+    if a & 0xff == 0 {
+        return 0;
+    }
     let q = |v: f32| -> u32 {
         if v.is_finite() {
             (v.clamp(0.0, 1.0) * 255.0).round() as u32
@@ -753,12 +758,23 @@ pub fn poisson_disk_variable<F: Fn(f32, f32) -> f32>(
 /// to `gamma`, so dark regions attract more stipples.
 pub fn stipple_density(canvas: &Canvas, gamma: f32) -> Option<Vec<f32>> {
     let (_, _, _) = checked(canvas, MAX_LEAP15_PIXELS)?;
-    let gamma = sane(gamma, 0.05, 8.0, 1.0);
+    // Refuse, never sanitise (proof16): a NaN/out-of-range
+    // gamma sampled a different density than requested.
+    if !gamma.is_finite() || !(0.05..=8.0).contains(&gamma) {
+        return None;
+    }
     Some(
         canvas
             .pixels
             .iter()
-            .map(|&px| (1.0 - luma(px)).clamp(0.0, 1.0).powf(gamma))
+            .map(|&px| {
+                // Composite over white: transparent pixels
+                // carry no ink density, alpha-1 black almost
+                // none (proof16).
+                let a = alpha(px) as f32 / 255.0;
+                let darkness = a * (1.0 - luma(px));
+                darkness.clamp(0.0, 1.0).powf(gamma)
+            })
             .collect(),
     )
 }
@@ -780,7 +796,9 @@ pub fn stipple_points(
     if count == 0 || count > MAX_SAMPLE_POINTS {
         return None;
     }
-    let iterations = iterations.min(MAX_LLOYD_ITERATIONS);
+    if iterations > MAX_LLOYD_ITERATIONS {
+        return None;
+    }
     // Exact assignment is O(pixels * points * iterations).
     let work = (n as u64)
         .checked_mul(count as u64)?
@@ -790,6 +808,11 @@ pub fn stipple_points(
     }
     let density = stipple_density(canvas, gamma)?;
     let total: f64 = density.iter().map(|v| *v as f64).sum();
+    // Zero density is no evidence: fabricating uniform
+    // points reports a stippling of nothing (proof16).
+    if !(total > 0.0) || !total.is_finite() {
+        return None;
+    }
     let mut rng = Rng::new(seed);
     let mut points: Vec<SamplePoint> = Vec::with_capacity(count);
     if total > 0.0 {
@@ -804,15 +827,8 @@ pub fn stipple_points(
             let target = rng.unit() * total;
             let idx = cdf.partition_point(|v| *v < target).min(n - 1);
             points.push(SamplePoint {
-                x: (idx % w) as f32 + rng.unit() as f32 - 0.5,
-                y: (idx / w) as f32 + rng.unit() as f32 - 0.5,
-            });
-        }
-    } else {
-        for _ in 0..count {
-            points.push(SamplePoint {
-                x: rng.unit() as f32 * w as f32,
-                y: rng.unit() as f32 * h as f32,
+                x: ((idx % w) as f32 + rng.unit() as f32 - 0.5).clamp(0.0, (w - 1) as f32),
+                y: ((idx / w) as f32 + rng.unit() as f32 - 0.5).clamp(0.0, (h - 1) as f32),
             });
         }
     }
@@ -2340,7 +2356,9 @@ pub fn bit_plane(canvas: &Canvas, bit: u32) -> Option<Canvas> {
                 0
             }
         };
-        pixels.push((alpha(px) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0));
+        // Opaque: carrying source alpha emitted stored
+        // RGB under alpha 0 (proof16).
+        pixels.push(0xff00_0000 | (ch(16) << 16) | (ch(8) << 8) | ch(0));
     }
     Canvas::from_pixels(w as u32, h as u32, pixels)
 }
@@ -2415,9 +2433,27 @@ pub fn poisson_disk_canvas(
     seed: u64,
 ) -> Option<Vec<SamplePoint>> {
     let (w, h, _) = checked(canvas, MAX_LEAP15_PIXELS)?;
-    let lo = sane(min_radius, 0.5, 512.0, 3.0);
-    let hi = sane(max_radius, lo, 1024.0, 12.0).max(lo);
-    let luma = luma_field(canvas);
+    // Refuse, never sanitise (proof16): substituted radii
+    // sample at a spacing the caller never asked for.
+    if !min_radius.is_finite()
+        || !max_radius.is_finite()
+        || !(0.5..=512.0).contains(&min_radius)
+        || !(0.5..=1024.0).contains(&max_radius)
+        || max_radius < min_radius
+    {
+        return None;
+    }
+    let (lo, hi) = (min_radius, max_radius);
+    // Composite over white so transparent guide pixels
+    // read bright (sparse), not dark (dense).
+    let luma: Vec<f32> = canvas
+        .pixels
+        .iter()
+        .map(|&px| {
+            let a = alpha(px) as f32 / 255.0;
+            a * luma(px) + (1.0 - a)
+        })
+        .collect();
     let radius_at = |x: f32, y: f32| -> f32 {
         let ix = clamp_idx(x.round() as i64, w);
         let iy = clamp_idx(y.round() as i64, h);
@@ -3171,7 +3207,8 @@ mod tests {
         let left = pts.iter().filter(|p| p.x < 16.0).count();
         let right = pts.iter().filter(|p| p.x >= 16.0).count();
         assert!(left > right, "left {left} right {right}");
-        assert!(poisson_disk_canvas(&guide, f32::NAN, f32::INFINITY, 7).is_some());
+        assert!(poisson_disk_canvas(&guide, f32::NAN, f32::INFINITY, 7).is_none());
+        // proof16: refuse, never sanitise
     }
 
     #[test]

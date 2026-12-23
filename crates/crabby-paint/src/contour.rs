@@ -430,18 +430,29 @@ pub fn polygon_offset(
     {
         return None;
     }
-    if distance == 0.0 {
-        return Some(polygon.to_vec());
-    }
     // Normalise to CCW (positive signed area, y-up) so the
     // outward normal of edge (dx, dy) is (dy, -dx).
+    // Validation runs before the distance-0 shortcut:
+    // degenerate polygons returned Some verbatim (proof16).
+    // Area in f64: f32 shoelace overflowed to inf/NaN at
+    // huge finite coordinates and passed the check.
     let mut pts: Vec<(f32, f32)> = polygon.to_vec();
-    let area = polygon_signed_area(&pts);
-    if area.abs() < 1e-9 {
+    let area: f64 = (0..pts.len())
+        .map(|i| {
+            let (x0, y0) = pts[i];
+            let (x1, y1) = pts[(i + 1) % pts.len()];
+            x0 as f64 * y1 as f64 - x1 as f64 * y0 as f64
+        })
+        .sum::<f64>()
+        * 0.5;
+    if !area.is_finite() || area.abs() < 1e-9 {
         return None;
     }
     if area < 0.0 {
         pts.reverse();
+    }
+    if distance == 0.0 {
+        return Some(pts);
     }
     let n = pts.len();
     // Edge directions and outward normals.
@@ -450,13 +461,16 @@ pub fn polygon_offset(
     for i in 0..n {
         let a = pts[i];
         let b = pts[(i + 1) % n];
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        // Edge diffs in f64: f32 subtraction overflowed at
+        // +-3e38 coordinates, yielding NaN directions and
+        // a Some(NaN polygon) (proof16).
+        let (dx, dy) = (b.0 as f64 - a.0 as f64, b.1 as f64 - a.1 as f64);
         let len = dx.hypot(dy);
-        if len < 1e-9 {
+        if !(len >= 1e-9) || !len.is_finite() {
             return None; // duplicate consecutive points
         }
-        dirs.push((dx / len, dy / len));
-        normals.push((dy / len, -dx / len));
+        dirs.push(((dx / len) as f32, (dy / len) as f32));
+        normals.push(((dy / len) as f32, (-dx / len) as f32));
     }
     let miter_limit = match join {
         JoinStyle::Miter(limit) => {
@@ -541,6 +555,9 @@ pub fn polygon_offset(
         if out.len() > MAX_OFFSET_POINTS * 8 {
             return None;
         }
+    }
+    if out.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
+        return None;
     }
     Some(out)
 }

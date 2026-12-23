@@ -250,6 +250,11 @@ pub fn pack_sprites(
             return Err("power-of-two sheet exceeds the bounds".into());
         }
     }
+    // An Ok plan must be renderable: sheets past the
+    // renderer's pixel cap were emitted (proof16).
+    if width as u64 * height as u64 > MAX_ATLAS_PIXELS {
+        return Err("atlas sheet exceeds the pixel cap".into());
+    }
     let placements = placed
         .into_iter()
         .collect::<Option<Vec<_>>>()
@@ -391,6 +396,9 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
     let (width, height, padding) = (parse_u32(w)?, parse_u32(h)?, parse_u32(padding_part)?);
     if width == 0 || height == 0 || width > MAX_ATLAS_DIM || height > MAX_ATLAS_DIM {
         return Err("manifest sheet size out of range".into());
+    }
+    if width as u64 * height as u64 > MAX_ATLAS_PIXELS {
+        return Err("manifest sheet exceeds the pixel cap".into());
     }
     if padding > 256 {
         return Err("manifest padding out of range".into());

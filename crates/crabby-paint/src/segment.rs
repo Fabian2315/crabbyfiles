@@ -596,19 +596,17 @@ pub fn trace_boundary(
 
 /// Convex hull (Andrew's monotone chain), counter-clockwise
 /// in mathematical orientation (y-up), no duplicate last
-/// point. Collinear interior points are dropped. Input is
-/// capped at [`MAX_BOUNDARY_POINTS`].
+/// point. Collinear interior points are dropped. Over-cap
+/// input or non-finite points refuse (empty vec): a hull of
+/// a stride-sampled subset is not the hull of the input
+/// (proof16).
 pub fn convex_hull(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
-    let finite: Vec<(f32, f32)> = points
-        .iter()
-        .copied()
-        .filter(|p| p.0.is_finite() && p.1.is_finite())
-        .collect();
-    // Over-cap input is stride-sampled across the whole
-    // set, not truncated to a prefix (whose hull can be a
-    // completely different shape).
-    let stride = finite.len().div_ceil(MAX_BOUNDARY_POINTS).max(1);
-    let mut pts: Vec<(f32, f32)> = finite.iter().step_by(stride).copied().collect();
+    if points.len() > MAX_BOUNDARY_POINTS
+        || points.iter().any(|p| !p.0.is_finite() || !p.1.is_finite())
+    {
+        return Vec::new();
+    }
+    let mut pts: Vec<(f32, f32)> = points.to_vec();
     pts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     pts.dedup();
     if pts.len() <= 1 {
@@ -652,10 +650,13 @@ pub fn polygon_area(points: &[(f32, f32)]) -> f32 {
         sum += x1 as f64 * y2 as f64 - x2 as f64 * y1 as f64;
     }
     let area = sum.abs() / 2.0;
-    if area.is_finite() {
-        area.min(f32::MAX as f64) as f32
+    // Past f32 range refuse (0, the invalid-input
+    // convention, as polygon_area22), not a saturated
+    // finite-looking f32::MAX (proof16).
+    if area.is_finite() && area <= f32::MAX as f64 {
+        area as f32
     } else {
-        f32::MAX
+        0.0
     }
 }
 
@@ -712,8 +713,24 @@ pub fn foreground_solidity(canvas: &Canvas, threshold: u8, dark_foreground: bool
             }
         }
     }
-    let hull_area = polygon_area(&convex_hull(&pts));
-    Some((area as f32 / (hull_area + 1.0)).clamp(0.0, 1.0))
+    // Hull of pixel corners, not centres: two isolated
+    // pixels have a degenerate centre hull (area 0) and
+    // reported solidity 1.0, a perfectly convex blob
+    // (proof16). Corner hull area of a solid block is its
+    // pixel count; of a sparse diagonal, ~the bounding
+    // square.
+    let mut corners: Vec<(f32, f32)> = Vec::with_capacity(pts.len() * 2);
+    for &(x, y) in &pts {
+        corners.push((x, y));
+        corners.push((x + 1.0, y));
+        corners.push((x, y + 1.0));
+        corners.push((x + 1.0, y + 1.0));
+    }
+    let hull_area = polygon_area(&convex_hull(&corners));
+    if hull_area <= 0.0 {
+        return None;
+    }
+    Some((area as f32 / hull_area).clamp(0.0, 1.0))
 }
 
 /// Exact Euclidean distance transform: for each foreground

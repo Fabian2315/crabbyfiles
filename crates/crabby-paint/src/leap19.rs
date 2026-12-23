@@ -130,6 +130,14 @@ fn luma(color: u32) -> f64 {
     (0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64) * a as f64 / 255.0
 }
 
+/// Luma composited over white: transparent pixels read
+/// white (no ink), alpha-1 white near-white. Ink/bar
+/// decisions must use this, not premultiplied luma, which
+/// reads transparent as black (proof16).
+fn luma_over_white(color: u32) -> f64 {
+    luma(color) + (255.0 - (color >> 24) as f64)
+}
+
 fn luma_field(canvas: &Canvas) -> Vec<f64> {
     canvas.pixels.iter().map(|&p| luma(p)).collect()
 }
@@ -1128,7 +1136,11 @@ pub fn direct_binary_search(
     if !work_ok(&[w, h, spec.passes as usize, footprint, moves_per_pixel]) {
         return None;
     }
-    let gray: Vec<f64> = source.pixels.iter().map(|&p| luma(p) / 255.0).collect();
+    let gray: Vec<f64> = source
+        .pixels
+        .iter()
+        .map(|&p| luma_over_white(p) / 255.0)
+        .collect();
     // Ink = 1.0 in the blurred field means "dark"; compare
     // against darkness (1 - gray) so both live in 0..=1.
     let darkness: Vec<f64> = gray.iter().map(|g| 1.0 - g).collect();
@@ -1136,7 +1148,7 @@ pub fn direct_binary_search(
         Some(init) => init
             .pixels
             .iter()
-            .map(|&p| if luma(p) < 128.0 { 1.0 } else { 0.0 })
+            .map(|&p| if luma_over_white(p) < 128.0 { 1.0 } else { 0.0 })
             .collect(),
         None => darkness
             .iter()
@@ -1213,6 +1225,9 @@ pub fn direct_binary_search(
         .iter()
         .zip(source.pixels.iter())
         .map(|(&v, &p)| {
+            if p >> 24 == 0 {
+                return 0;
+            }
             let rgb = if v > 0.5 { 0 } else { 0x00ff_ffff };
             (p & 0xff00_0000) | rgb
         })
@@ -1971,7 +1986,7 @@ pub fn barcode_scanline(canvas: &Canvas, y: u32) -> Option<Vec<bool>> {
     Some(
         canvas.pixels[y as usize * w..(y as usize + 1) * w]
             .iter()
-            .map(|&p| luma(p) < 128.0)
+            .map(|&p| luma_over_white(p) < 128.0)
             .collect(),
     )
 }
@@ -2802,7 +2817,7 @@ pub fn dot_gain_simulate(halftone: &Canvas, gain: f64) -> Option<DotGainReport> 
     let ink: Vec<f64> = halftone
         .pixels
         .iter()
-        .map(|&p| if luma(p) < 128.0 { 1.0 } else { 0.0 })
+        .map(|&p| if luma_over_white(p) < 128.0 { 1.0 } else { 0.0 })
         .collect();
     let coverage_before = ink.iter().sum::<f64>() / ink.len() as f64;
     let blurred = psf_blur(&ink, w, h, &kernel, radius);
@@ -2812,6 +2827,9 @@ pub fn dot_gain_simulate(halftone: &Canvas, gain: f64) -> Option<DotGainReport> 
         .iter()
         .zip(halftone.pixels.iter())
         .map(|(&b, &p)| {
+            if p >> 24 == 0 {
+                return 0;
+            }
             let is_ink = b >= threshold;
             if is_ink {
                 ink_after += 1;

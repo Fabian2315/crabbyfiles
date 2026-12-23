@@ -1319,13 +1319,21 @@ pub fn estimate_illuminant(canvas: &Canvas, method: ConstancyMethod) -> Option<[
 /// illuminant estimate (floored), preserving alpha. A grey
 /// illuminant is a no-op up to quantisation.
 pub fn correct_illuminant(canvas: &Canvas, illuminant: [f32; 3]) -> Option<Canvas> {
-    if !canvas_ok(canvas) || illuminant.iter().any(|v| !v.is_finite()) {
+    // Refuse impossible illuminants (proof16): channels
+    // were clamped into [0.05, 4.0], sign flips included,
+    // silently inventing gains. The producer returns
+    // non-negative values normalised to max 1.
+    if !canvas_ok(canvas)
+        || illuminant
+            .iter()
+            .any(|v| !v.is_finite() || !(0.05..=4.0).contains(v))
+    {
         return None;
     }
     let gain = [
-        1.0 / illuminant[0].clamp(0.05, 4.0),
-        1.0 / illuminant[1].clamp(0.05, 4.0),
-        1.0 / illuminant[2].clamp(0.05, 4.0),
+        1.0 / illuminant[0],
+        1.0 / illuminant[1],
+        1.0 / illuminant[2],
     ];
     let mut out = canvas.clone();
     for (i, &px) in canvas.pixels.iter().enumerate() {

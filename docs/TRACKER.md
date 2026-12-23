@@ -85,6 +85,13 @@ claim is made for current main.
   noon with no sunrise or sunset.
   [#850](https://github.com/crabbyfiles/crabbyfiles/issues/850)
 
+## Paint flood-fill geometry verification (2026-12-23)
+
+- Canvas tests verify four-way connectivity, inclusive per-channel
+  tolerance relative to the seed, and exact changed-pixel counts for
+  enclosed, boundary-seeded, edge-to-edge, and single-pixel fills.
+  [#916](https://github.com/crabbyfiles/crabbyfiles/issues/916)
+
 ## Pending / blocked (2026-12-15)
 - **fixed2 Windows retest** — CI now proves double-click open
   (WM_LBUTTONDBLCLK sequence), single-instance forwarding, GUI
@@ -132,6 +139,11 @@ claim is made for current main.
   independent definition checks and round trips across the unit catalog.
   Corrected pressure and rounding errors, enforced absolute zero in the
   input scale, and fixed intermediate overflow between fuel-economy units.
+- 2026-12-23: **Calendar ICS line folding verification (#913).** Added
+  deterministic tests for the 75-octet limit, emoji and CJK text, escaped
+  and empty text values, CRLF space/tab continuations, bare LF, and
+  truncated orphan continuations.
+  [#913](https://github.com/crabbyfiles/crabbyfiles/issues/913)
 - 2026-12-21: **Search reference tests (#822).** Added checks for
   length, mass, temperature, data, time and compound arithmetic.
   No changes to the overlay or providers.
