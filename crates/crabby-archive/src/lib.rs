@@ -2509,12 +2509,9 @@ pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
                             "7z next-header CRC32 does not match the next header".to_string(),
                         );
                     }
-                    if next_header.first() == Some(&0x17)
-                        && next_header.get(1) != Some(&0x04)
-                    {
-                        warnings.push(
-                            "7z encoded header does not open with streamsinfo".to_string(),
-                        );
+                    if next_header.first() == Some(&0x17) && next_header.get(1) != Some(&0x04) {
+                        warnings
+                            .push("7z encoded header does not open with streamsinfo".to_string());
                     }
                     if !matches!(next_header.first(), Some(0x01) | Some(0x17)) {
                         warnings.push(format!(
@@ -2597,8 +2594,7 @@ pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
                                                 ));
                                                 break;
                                             }
-                                            let Some(size) = read7z(next_header, &mut at)
-                                            else {
+                                            let Some(size) = read7z(next_header, &mut at) else {
                                                 break;
                                             };
                                             at = at.saturating_add(size as usize);
@@ -2795,9 +2791,7 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                     parsed
                 {
                     if file_flags & !0x0f != 0 {
-                        warnings.push(format!(
-                            "RAR file flags {file_flags:#x} set reserved bits"
-                        ));
+                        warnings.push(format!("RAR file flags {file_flags:#x} set reserved bits"));
                     }
                     let method = (compression >> 7) & 0x07;
                     if compression & 0x3f != 0 || method > 5 || compression >> 14 != 0 {
@@ -2810,17 +2804,11 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                             "RAR file header host operating system {host_os} is unassigned"
                         ));
                     }
-                    if name_at.saturating_add(name_len as usize) > fields_end
-                        || name_len > 4096
-                    {
-                        warnings.push(
-                            "RAR file name length runs past the header end".to_string(),
-                        );
+                    if name_at.saturating_add(name_len as usize) > fields_end || name_len > 4096 {
+                        warnings.push("RAR file name length runs past the header end".to_string());
                     }
                     if file_flags & 0x01 != 0 && data_size > 0 {
-                        warnings.push(
-                            "RAR directory header carries data bytes".to_string(),
-                        );
+                        warnings.push("RAR directory header carries data bytes".to_string());
                     }
                     if file_flags & 0x08 == 0 {
                         declared_unpacked = declared_unpacked.saturating_add(unpacked);
@@ -2950,8 +2938,7 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                 }
                 let name_at = f + 25 + if flags & 0x0100 != 0 { 8 } else { 0 };
                 if name_at.saturating_add(name_size) > at + size || name_size > 4096 {
-                    warnings
-                        .push("RAR file name size runs past the header end".to_string());
+                    warnings.push("RAR file name size runs past the header end".to_string());
                 }
             }
             if header_type == 0x7b && flags & 0x0001 != 0 {
@@ -3170,13 +3157,9 @@ pub(crate) fn rpm_shape_warnings(data: &[u8]) -> Vec<String> {
                 );
             }
             let name = &name_field[..end];
-            if name.contains(&b'/')
-                || name.first() == Some(&b' ')
-                || name.last() == Some(&b' ')
-            {
-                warnings.push(
-                    "RPM lead name is not a package name (slash or space edge)".to_string(),
-                );
+            if name.contains(&b'/') || name.first() == Some(&b' ') || name.last() == Some(&b' ') {
+                warnings
+                    .push("RPM lead name is not a package name (slash or space edge)".to_string());
             }
         }
     }
@@ -4593,9 +4576,10 @@ impl PreparedQuery {
             QueryToken::Ext(ext) => {
                 // Judge the ADS stem (`a.txt:stream` is a
                 // .txt destination) with Unicode-space/dot
-                // edges trimmed; multi-dot extensions
-                // (ext:tar.gz) match as a suffix whose stem
-                // is a real name, not a hidden file.
+                // edges trimmed; the stem before the
+                // extension must be a real name, not a
+                // hidden file. (Compound ext:tar.gz stays
+                // literal text per proof16.)
                 let folded = query_fold(entry.file_name());
                 let stem_name = folded.split(':').next().unwrap_or(&folded);
                 let stem_name = stem_name.trim_end_matches(|c: char| {
@@ -8086,9 +8070,9 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
         Some((head, tail))
             if !head.is_empty()
                 && ((tail.len() >= 3 && tail.bytes().all(|b| b.is_ascii_digit()))
-                    || tail
-                        .strip_prefix("part")
-                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))) =>
+                    || tail.strip_prefix("part").is_some_and(|n| {
+                        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                    })) =>
         {
             head
         }

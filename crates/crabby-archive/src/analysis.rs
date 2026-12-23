@@ -1211,7 +1211,6 @@ pub(crate) fn confusable_latin(c: char) -> Option<char> {
         '\u{039d}' => 'N',
         '\u{0396}' => 'Z',
         '\u{03a5}' | '\u{0423}' => 'Y',
-        '\u{03bd}' => 'v',
         '\u{0585}' | '\u{2c9f}' => 'o',
         '\u{057d}' => 'u',
         '\u{2c81}' => 'a',
@@ -1761,9 +1760,7 @@ pub(crate) fn subtree_suffix(dir_name: &str, name: &str) -> Option<String> {
         if n.is_ascii() {
             return n.split(['/', '\\']).any(|c| {
                 let c = c.trim_end_matches(' ');
-                c == ".."
-                    || (c.starts_with("..")
-                        && c[2..].bytes().all(|b| b == b'.' || b == b' '))
+                c == ".." || (c.starts_with("..") && c[2..].bytes().all(|b| b == b'.' || b == b' '))
             });
         }
         let normalized: String = n

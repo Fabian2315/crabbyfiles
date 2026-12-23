@@ -2025,20 +2025,15 @@ impl AgentApi {
                             // resulting name was quadratic on a
                             // subtree flood.
                             for other in &self.doc.entries {
-                                if let Some(suffix) = crate::analysis::subtree_suffix(
-                                    &entry.name,
-                                    &other.name,
-                                ) {
+                                if let Some(suffix) =
+                                    crate::analysis::subtree_suffix(&entry.name, &other.name)
+                                {
                                     if suffix.contains('/') {
                                         continue;
                                     }
-                                    let resulting = format!(
-                                        "{}/{}",
-                                        new_name.trim_end_matches('/'),
-                                        suffix
-                                    );
-                                    let rel =
-                                        PathBuf::from(resulting.replace('\\', "/"));
+                                    let resulting =
+                                        format!("{}/{}", new_name.trim_end_matches('/'), suffix);
+                                    let rel = PathBuf::from(resulting.replace('\\', "/"));
                                     if let Some(name) = sensitive_component(&rel) {
                                         self.log(now, "edit", format!("refused: rename would plant sensitive name {name:?}"), false, "no state changed");
                                         return Err(format!(

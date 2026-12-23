@@ -1022,4 +1022,3 @@ fn proof23_cab_block_count_coff_and_declared_ratio() {
         probe_archive("x.cab", &data).warnings
     );
 }
-
