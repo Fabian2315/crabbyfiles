@@ -1572,12 +1572,11 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
         Some(Value::Array { items, .. }) => items.as_slice(),
         _ => &[],
     };
-    if dup_known(
-        metadata,
-        &["xesam:title", "xesam:artist", "xesam:album", "mpris:length"],
-    ) {
-        return None;
-    }
+    // Duplicate metadata keys poison that field only
+    // (main, proof171): dict_get returns None for a
+    // duplicated title/artist/album/length, so the field
+    // reads as unknown rather than first-wins, while the
+    // session itself stands.
     // Identity is the player's name, never a track title:
     // a missing title is "Unknown title", not fabricated
     // from the app name. (Identity is still accepted for

@@ -1567,8 +1567,11 @@ mod proof156_tests {
                 separator: false,
                 depth: 0,
             }],
-            app_id: String::new(),
-            title: String::new(),
+            // Valid Id/Title (proof15: missing identity is
+            // refused, never invented); the bad menu path is
+            // what this test exercises.
+            app_id: "app".into(),
+            title: "App".into(),
             category: TrayCategory::ApplicationStatus,
             status: TrayStatus::Active,
             icon_name: String::new(),

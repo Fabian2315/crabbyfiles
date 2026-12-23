@@ -2423,8 +2423,16 @@ mod proof6_tests {
         // A differing duplicate past the cap still poisons
         // (proof176 union): true-then-false beyond junk is not
         // first-wins.
-        let mut entries: Vec<(&str, Value)> =
-            vec![("PlaybackStatus", Value::String("Playing".into()))];
+        // Metadata present (proof15: Playing without a title
+        // is not a session at all); CanControl poisoning is
+        // what this half exercises.
+        let mut entries: Vec<(&str, Value)> = vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            (
+                "Metadata",
+                dict(vec![("xesam:title", Value::String("Song".into()))]),
+            ),
+        ];
         for key in &junk {
             entries.push((key.as_str(), Value::Bool(true)));
         }
