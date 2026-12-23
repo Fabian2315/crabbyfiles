@@ -36,7 +36,29 @@ pub const MAX_CONTAINER_ITEMS: usize = 512;
 /// extracted and does not look sensitive; when the
 /// fragment looks sensitive it is withheld
 /// (`fragment_withheld`) and only its length is reported.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for CfHtml {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CfHtml")
+            .field("version", &self.version)
+            .field("start_html", &self.start_html)
+            .field("end_html", &self.end_html)
+            .field("start_fragment", &self.start_fragment)
+            .field("end_fragment", &self.end_fragment)
+            .field(
+                "source_url_bytes",
+                &self.source_url.as_ref().map(|u| u.len()),
+            )
+            .field("source_url_had_userinfo", &self.source_url_had_userinfo)
+            .field("fragment_bytes", &self.fragment_bytes)
+            .field("fragment_withheld", &self.fragment_withheld)
+            .field("diagnostics", &self.diagnostics.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct CfHtml {
     pub version: Option<String>,
     pub start_html: Option<usize>,
@@ -165,7 +187,16 @@ pub fn parse_cf_html(payload: &str) -> Result<CfHtml, String> {
     {
         Some(raw) => {
             let (clean, had) = strip_userinfo(&raw);
-            (Some(clean), had)
+            // Userinfo stripping is not enough: a token in
+            // the query/fragment is still a credential, so
+            // a sensitive-looking source URL is withheld
+            // whole, like a sensitive fragment.
+            if looks_sensitive(&clean) {
+                diagnostics.push("source URL withheld: looks sensitive".into());
+                (None, had)
+            } else {
+                (Some(clean), had)
+            }
         }
         None => (None, false),
     };
@@ -268,7 +299,19 @@ pub fn build_cf_html(fragment: &str, source_url: Option<&str>) -> Result<String,
     }
     let source_line = match source_url {
         Some(url) => {
+            // The URL is interpolated into the offset
+            // header, so it must not carry control
+            // characters (CRLF would inject duplicate
+            // offset headers), must be size-bounded, and
+            // must not package a credential (token query)
+            // verbatim. Userinfo is stripped as before.
+            if url.len() > 16 * 1024 || url.chars().any(|c| c.is_control()) {
+                return Err("source URL is oversized or contains control characters".into());
+            }
             let (clean, _) = strip_userinfo(url);
+            if looks_sensitive(&clean) {
+                return Err("refused: sensitive-looking source URL is never packaged".into());
+            }
             format!("SourceURL:{clean}\r\n")
         }
         None => String::new(),
@@ -433,21 +476,30 @@ fn parse_one_uri(raw: &str) -> ParsedUri {
         };
     }
     let local_path = if kind == UriKind::LocalFile {
-        let rest = clean
-            .strip_prefix("file://")
-            .or_else(|| clean.strip_prefix("file:"))
-            .unwrap_or(&clean);
-        // file://host/path — a non-empty, non-localhost host
-        // is a network path; keep it visible in the path.
-        let path = if let Some(stripped) = rest.strip_prefix("localhost") {
-            stripped
-        } else if !rest.starts_with('/') {
-            // host/path form
-            rest
+        // Parse the authority properly (scheme is
+        // case-insensitive): only an empty authority or
+        // exact `localhost` is a local path. A remote
+        // host (`file://evilhost/etc/passwd`,
+        // `file://localhost.evil.com/path`) is a network
+        // path and must not be reported as a local file.
+        let after_scheme = clean.split_once(':').map(|(_, r)| r).unwrap_or(&clean);
+        let path = if let Some(rest) = after_scheme.strip_prefix("//") {
+            if let Some(path) = rest.strip_prefix('/') {
+                // Empty authority: file:///path
+                Some(format!("/{path}"))
+            } else if let Some(path) = rest
+                .strip_prefix("localhost/")
+                .or_else(|| rest.strip_prefix("LOCALHOST/"))
+            {
+                Some(format!("/{path}"))
+            } else {
+                None
+            }
         } else {
-            rest
+            // file:/path or file:path forms.
+            Some(after_scheme.to_string())
         };
-        Some(percent_decode(path))
+        path.map(|p| percent_decode(&p))
     } else {
         None
     };
@@ -505,6 +557,16 @@ pub fn build_uri_list(items: &[&str]) -> Result<String, String> {
     }
     let mut out = String::new();
     for item in items {
+        // Length first: no sensitivity scan/oracle for
+        // an item too large to package, and the total
+        // output stays inside the interchange cap.
+        if item.len() > MAX_INTERCHANGE_BYTES
+            || out.len().saturating_add(item.len()) > MAX_INTERCHANGE_BYTES
+        {
+            return Err(format!(
+                "uri-list exceeds the {MAX_INTERCHANGE_BYTES}-byte limit"
+            ));
+        }
         if looks_sensitive(item) {
             return Err("refused: sensitive-looking item is never packaged as a uri-list".into());
         }
@@ -538,12 +600,20 @@ pub struct GnomeCopiedFiles {
 }
 
 pub fn parse_gnome_copied_files(payload: &str) -> Result<GnomeCopiedFiles, String> {
+    // Length first, and the error never echoes the
+    // header line (it may be a secret pasted whole).
+    if payload.len() > MAX_INTERCHANGE_BYTES {
+        return Err(format!(
+            "payload is {} bytes; the limit is {MAX_INTERCHANGE_BYTES}",
+            payload.len()
+        ));
+    }
     let mut lines = payload.lines();
     let first = lines.next().unwrap_or("").trim();
     let action = match first {
         "copy" => FileDropAction::Copy,
         "cut" => FileDropAction::Cut,
-        _ => return Err(format!("expected copy/cut header, found {first:?}")),
+        _ => return Err("expected copy/cut header".into()),
     };
     let rest: Vec<&str> = lines.collect();
     let uris = parse_uri_list(&rest.join("\n"))?;
@@ -553,6 +623,12 @@ pub fn parse_gnome_copied_files(payload: &str) -> Result<GnomeCopiedFiles, Strin
 /// Parse a uri-list held in one entry. Effective-sensitive
 /// entries are refused before parsing.
 pub fn uri_list_for_entry(entry: &Entry) -> Result<UriList, String> {
+    if entry.text.len() > MAX_INTERCHANGE_BYTES {
+        return Err(format!(
+            "payload is {} bytes; the limit is {MAX_INTERCHANGE_BYTES}",
+            entry.text.len()
+        ));
+    }
     if entry.is_sensitive() {
         return Err("refused: sensitive entries are not parsed as uri-lists".into());
     }

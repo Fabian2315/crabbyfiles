@@ -243,9 +243,12 @@ fn validate_mirrors(primary: &str, mirrors: &[String]) -> Result<Vec<String>> {
     }
     let mut out: Vec<String> = Vec::new();
     for mirror in mirrors {
-        let mirror = mirror.trim();
-        if mirror.is_empty() {
-            return invalid("manifest mirror URL must not be empty");
+        // Exact entries: a padded mirror is refused, not
+        // trim-repaired into a configured trust endpoint.
+        // (The env list grammar trims at its comma split.)
+        let mirror = mirror.as_str();
+        if mirror.is_empty() || mirror.trim() != mirror {
+            return invalid("manifest mirror URL must not be empty or padded");
         }
         require_secure_url(mirror)?;
         if mirror == primary || out.iter().any(|m| m == mirror) {
@@ -287,7 +290,10 @@ pub fn resolve_remote_config_with_mirrors(
         let mirrors = match env_mirrors.map(str::trim).filter(|m| !m.is_empty()) {
             Some(list) => validate_mirrors(
                 url,
-                &list.split(',').map(str::to_string).collect::<Vec<_>>(),
+                &list
+                    .split(',')
+                    .map(|m| m.trim().to_string())
+                    .collect::<Vec<_>>(),
             )?,
             None => Vec::new(),
         };
@@ -332,8 +338,13 @@ pub fn remote_config_from_env() -> Result<Option<RemoteConfig>> {
 }
 
 pub fn parse_pubkey_hex(hex: &str) -> Result<[u8; 32]> {
-    let bytes = hex_decode(hex.trim())
-        .ok_or_else(|| RemoteError::Invalid("public key is not hex".into()))?;
+    // Exact hex only: padded key material is refused, not
+    // trim-repaired (hex_decode itself trims, so guard here).
+    if hex.trim() != hex {
+        return invalid("public key is not hex");
+    }
+    let bytes =
+        hex_decode(hex).ok_or_else(|| RemoteError::Invalid("public key is not hex".into()))?;
     <[u8; 32]>::try_from(bytes.as_slice())
         .map_err(|_| RemoteError::Invalid("public key must be 32 bytes (64 hex chars)".into()))
 }
@@ -398,7 +409,12 @@ impl Validators {
     }
     fn sanitized(value: Option<&str>) -> Option<String> {
         let value = value?.trim();
-        if value.is_empty() || value.len() > 512 || value.chars().any(|c| c.is_control()) {
+        if value.is_empty()
+            || value.len() > 512
+            || value
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_char(c))
+        {
             return None;
         }
         Some(value.to_string())
@@ -428,7 +444,13 @@ pub enum FetchOutcome {
 /// HTTP-date form returns `None` rather than guessing a
 /// clock conversion here.
 pub fn parse_retry_after(value: Option<&str>) -> Option<u64> {
-    let secs: u64 = value?.trim().parse().ok()?;
+    // Delta-seconds grammar is 1*DIGIT: no sign, no padding
+    // repair (`+60` / ` 60` are not a Retry-After value).
+    let value = value?;
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs: u64 = value.parse().ok()?;
     (secs <= 86_400).then_some(secs)
 }
 
@@ -664,11 +686,16 @@ fn parse_marker(text: &str, header: &str) -> Result<(String, Version, String, u6
     // Same strictness as the library audit parser: exact header,
     // each field once, no unknown lines except source:, canonical
     // version/size/hash spellings, bounded size.
+    // Writer grammar only: LF endings, final LF present.
+    if !text.ends_with('\n') || text.contains('\r') {
+        return invalid("bad staged marker grammar");
+    }
     let mut lines = text.lines();
     if lines.next() != Some(header) {
         return invalid("bad staged marker header");
     }
-    let (mut app, mut version, mut sha, mut size) = (None, None, None, None);
+    let (mut app, mut version, mut sha, mut size, mut source_seen) =
+        (None, None, None, None, false);
     for line in lines {
         let slot = if let Some(v) = line.strip_prefix("app: ") {
             app.replace(v.to_string()).map(|_| ())
@@ -689,7 +716,16 @@ fn parse_marker(text: &str, header: &str) -> Result<(String, Version, String, u6
                 }
                 _ => return invalid("bad staged marker size"),
             }
-        } else if line.starts_with("source: ") {
+        } else if let Some(v) = line.strip_prefix("source: ") {
+            // Exactly one source line, control/format-free:
+            // a second source line is not writer grammar.
+            if source_seen
+                || v.chars()
+                    .any(|c| c.is_control() || crate::is_format_char(c))
+            {
+                return invalid("bad staged marker source");
+            }
+            source_seen = true;
             None
         } else {
             return invalid(format!("unknown staged marker line {line:?}"));
@@ -802,12 +838,19 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Refuse when any existing component of `<root>/<app>/<version>`
-/// below the root is a symlink: staging/installing/uninstalling
-/// must never write or delete through a planted link into another
-/// directory. The root itself is the caller's chosen home.
+/// Refuse when the root itself or any existing component of
+/// `<root>/<app>/<version>` is a symlink: staging/installing/
+/// uninstalling must never write or delete through a planted
+/// link into another directory. Callers pass `<home>/stage` or
+/// `<home>/install` as the root, so the root is an ancestor
+/// component inside the store home, not the chosen home itself
+/// (the library audit refuses a symlinked root the same way).
 fn ensure_no_symlink_components(root: &Path, app_id: &str, version: &Version) -> Result<()> {
-    for dir in [root.join(app_id), root.join(app_id).join(&version.raw)] {
+    for dir in [
+        root.to_path_buf(),
+        root.join(app_id),
+        root.join(app_id).join(&version.raw),
+    ] {
         if let Ok(meta) = fs::symlink_metadata(&dir) {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return invalid(format!(
@@ -907,6 +950,10 @@ pub fn pending_staged(
     app_id: &str,
     version: &Version,
 ) -> Result<Option<StagedInstall>> {
+    // Same symlink discipline as stage/install/discard: a
+    // symlinked stage dir must not redirect the read outside
+    // the stage root.
+    ensure_no_symlink_components(stage_root, app_id, version)?;
     let dir = stage_dir_for(stage_root, app_id, version)?;
     let marker_path = dir.join("staged.txt");
     if !marker_path.is_file() {
@@ -981,8 +1028,17 @@ pub fn install_staged(
             .saturating_add(existing_len(&dest)),
     )?;
     let bytes = fs::read(&staged.staged_path)?;
-    // Re-verify the exact bytes being installed (TOCTOU guard).
-    verify_file(&staged.staged_path, &staged.sha256_hex, staged.size_bytes)?;
+    // Verify the exact in-memory bytes being installed, not
+    // the path again: a swap between read and path-verify
+    // must not clobber the destination with unverified bytes.
+    if bytes.len() as u64 != staged.size_bytes
+        || hex_encode(&foundation::crypto::sha256(&bytes)) != staged.sha256_hex
+    {
+        return Err(RemoteError::HashMismatch {
+            expected: staged.sha256_hex.clone(),
+            actual: hex_encode(&foundation::crypto::sha256(&bytes)),
+        });
+    }
     write_atomic(&dest, &bytes)?;
     verify_file(&dest, &staged.sha256_hex, staged.size_bytes)?;
     write_atomic(
@@ -1298,6 +1354,29 @@ pub fn save_cached_validators(cache_dir: &Path, url: &str, validators: &Validato
             Err(e) => return Err(e.into()),
         }
     }
+    // Sidecar fields are single-line records: a newline in
+    // the URL or a validator would inject records bound to
+    // another URL. Refuse rather than write them.
+    let clean = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 2048
+            && value.trim() == value
+            && !value
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_char(c))
+    };
+    if !clean(url)
+        || validators
+            .etag
+            .as_deref()
+            .is_some_and(|v| Validators::sanitized(Some(v)).as_deref() != Some(v))
+        || validators
+            .last_modified
+            .as_deref()
+            .is_some_and(|v| Validators::sanitized(Some(v)).as_deref() != Some(v))
+    {
+        return invalid("validators carry control/format characters; refusing to persist");
+    }
     fs::create_dir_all(cache_dir)?;
     let mut text = format!("crabby-store-validators v1\nurl {url}\n");
     if let Some(etag) = &validators.etag {
@@ -1320,10 +1399,26 @@ pub fn save_cached_validators(cache_dir: &Path, url: &str, validators: &Validato
 /// unconditional fetch), never an error: validators are an
 /// optimisation, and the signature/gates decide trust.
 pub fn load_cached_validators(cache_dir: &Path, url: &str) -> Validators {
-    let Ok(text) = fs::read_to_string(cache_dir.join(VALIDATORS_FILE)) else {
+    let path = cache_dir.join(VALIDATORS_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Validators::default()
+        }
+        Ok(_) => {}
+        Err(_) => return Validators::default(),
+    }
+    let Ok(file) = fs::File::open(&path) else {
         return Validators::default();
     };
-    if text.len() > 16 * 1024 {
+    let mut buf = Vec::new();
+    if file.take(16 * 1024 + 1).read_to_end(&mut buf).is_err() || buf.len() > 16 * 1024 {
+        return Validators::default();
+    }
+    let Ok(text) = String::from_utf8(buf) else {
+        return Validators::default();
+    };
+    // Writer grammar only: LF endings, final LF present.
+    if !text.ends_with('\n') || text.contains('\r') {
         return Validators::default();
     }
     let mut lines = text.lines();
@@ -1332,14 +1427,31 @@ pub fn load_cached_validators(cache_dir: &Path, url: &str) -> Validators {
     }
     let mut stored_url: Option<String> = None;
     let mut validators = Validators::default();
+    let (mut seen_etag, mut seen_modified) = (false, false);
     for line in lines {
         let Some((key, value)) = line.split_once(' ') else {
             return Validators::default();
         };
+        // Duplicate keys refuse (empty), never last-wins — and
+        // a first invalid value does not leave the slot open
+        // for a duplicate. Values must already be in sanitized
+        // form; padded values are not trim-repaired.
         match key {
-            "url" => stored_url = Some(value.to_string()),
-            "etag" => validators.etag = Validators::sanitized(Some(value)),
-            "last-modified" => validators.last_modified = Validators::sanitized(Some(value)),
+            "url" if stored_url.is_none() => stored_url = Some(value.to_string()),
+            "etag" if !seen_etag => {
+                seen_etag = true;
+                match Validators::sanitized(Some(value)) {
+                    Some(clean) if clean == value => validators.etag = Some(clean),
+                    _ => return Validators::default(),
+                }
+            }
+            "last-modified" if !seen_modified => {
+                seen_modified = true;
+                match Validators::sanitized(Some(value)) {
+                    Some(clean) if clean == value => validators.last_modified = Some(clean),
+                    _ => return Validators::default(),
+                }
+            }
             _ => return Validators::default(),
         }
     }
@@ -2346,6 +2458,14 @@ mod tests {
         assert!(parse_marker(&dup, "crabby-store-staged v1").is_err());
         let unknown = format!("{good}evil: 1\n");
         assert!(parse_marker(&unknown, "crabby-store-staged v1").is_err());
+        // Proof152: writer grammar only — one source line, LF
+        // endings, final LF, no format-spoofed source.
+        let dup_source = format!("{good}source: other\n");
+        assert!(parse_marker(&dup_source, "crabby-store-staged v1").is_err());
+        assert!(parse_marker(&good.replace('\n', "\r\n"), "crabby-store-staged v1").is_err());
+        assert!(parse_marker(good.trim_end_matches('\n'), "crabby-store-staged v1").is_err());
+        let spoof = good.replace("source: test", "source: te\u{200b}st");
+        assert!(parse_marker(&spoof, "crabby-store-staged v1").is_err());
     }
 
     /// Header-aware loopback fixture (Leap-18): routes carry
@@ -2492,6 +2612,46 @@ mod tests {
         save_cached_validators(&dir, &url, &Validators::default()).unwrap();
         assert!(load_cached_validators(&dir, &url).is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof51_validators_injection_and_pending_staged_symlink_refuse() {
+        let dir = temp_dir("validators51");
+        let url = "https://example.invalid/manifest.txt";
+        // A newline in a validator must not inject sidecar
+        // records bound to another URL.
+        let evil = Validators {
+            etag: Some("x\nurl https://other.invalid/m\netag \"evil\"".into()),
+            last_modified: None,
+        };
+        assert!(save_cached_validators(&dir, url, &evil).is_err());
+        assert!(load_cached_validators(&dir, "https://other.invalid/m").is_empty());
+        // Duplicate keys in a hand-written sidecar refuse
+        // (empty validators), never last-wins.
+        fs::write(
+            dir.join(VALIDATORS_FILE),
+            format!("crabby-store-validators v1\nurl {url}\netag \"a\"\netag \"b\"\n"),
+        )
+        .unwrap();
+        assert!(load_cached_validators(&dir, url).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+
+        // pending_staged must not follow a symlinked stage dir.
+        #[cfg(unix)]
+        {
+            let root = temp_dir("pending51");
+            let stage = root.join("stage");
+            let entry = entry_for("artifacts/a.bin".into(), b"artifact");
+            let staged = stage_artifact_bytes(&entry, b"artifact", &stage, "test").unwrap();
+            assert!(pending_staged(&stage, &entry.app_id, &entry.version)
+                .unwrap()
+                .is_some());
+            let outside = root.join("outside");
+            fs::rename(&staged.stage_dir, &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &staged.stage_dir).unwrap();
+            assert!(pending_staged(&stage, &entry.app_id, &entry.version).is_err());
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 
     #[test]
@@ -2646,5 +2806,34 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.mirror_urls.len(), 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof56_ancestor_root_symlink_refused() {
+        // The stage/install root itself (home/stage, home/install)
+        // is an ancestor component inside the store home: a
+        // planted symlink there must not redirect writes,
+        // reads, discards, or uninstalls outside.
+        let root = temp_dir("ancestor56");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let stage_link = root.join("stage");
+        std::os::unix::fs::symlink(&outside, &stage_link).unwrap();
+        let entry = entry_for("artifacts/a.bin".into(), b"artifact");
+        assert!(stage_artifact_bytes(&entry, b"artifact", &stage_link, "test").is_err());
+        assert!(pending_staged(&stage_link, &entry.app_id, &entry.version).is_err());
+        assert!(discard_staged(&stage_link, &entry.app_id, &entry.version).is_err());
+        assert!(!outside.join(&entry.app_id).exists());
+
+        let victim = outside.join(&entry.app_id).join(&entry.version.raw);
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("artifact.bin"), "outside").unwrap();
+        fs::write(victim.join("installed.txt"), "marker").unwrap();
+        let install_link = root.join("install");
+        std::os::unix::fs::symlink(&outside, &install_link).unwrap();
+        assert!(uninstall_artifact(&install_link, &entry.app_id, &entry.version).is_err());
+        assert!(victim.join("artifact.bin").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -461,10 +461,30 @@ fn parse_exif(tiff_data: &[u8]) -> Option<ExifSummary> {
         if visited > 4 {
             break;
         }
-        let count = match tiff.u16_at(off) {
-            Some(c) => (c as usize).min(MAX_EXIF_ENTRIES),
+        let declared = match tiff.u16_at(off) {
+            Some(c) => c as usize,
             None => continue,
         };
+        let count = declared.min(MAX_EXIF_ENTRIES);
+        // Pointer tags past the harvesting cap still
+        // count: a GPS pointer at entry 129+ must not
+        // read as "no GPS" on a share-safety surface.
+        // The declared count is a u16 and reads are
+        // bounds-checked, so this scan is bounded.
+        if kind == 0 && declared > count {
+            for idx in count..declared {
+                let entry = off + 2 + idx * 12;
+                match tiff.u16_at(entry) {
+                    Some(0x8825) => summary.has_gps = true,
+                    Some(0x8769) => {
+                        if let Some(sub) = tiff.u32_at(entry + 8) {
+                            ifds.push((sub as usize, 1));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         for idx in 0..count {
             let entry = off + 2 + idx * 12;
             let (Some(tag), Some(ty), Some(n)) = (
@@ -608,7 +628,25 @@ pub fn jpeg_metadata(bytes: &[u8]) -> Result<JpegMeta, String> {
         match marker {
             0xE0 if data.starts_with(b"JFIF\0") => meta.has_jfif = true,
             0xE1 if data.starts_with(b"Exif\0\0") => {
-                meta.exif = parse_exif(&data[6..]);
+                // Merge, never overwrite: a second malformed
+                // or sparse EXIF segment must not erase
+                // facts (above all GPS presence) from an
+                // earlier one.
+                match (meta.exif.take(), parse_exif(&data[6..])) {
+                    (None, new) => meta.exif = new,
+                    (Some(old), None) => meta.exif = Some(old),
+                    (Some(mut old), Some(new)) => {
+                        old.make = old.make.or(new.make);
+                        old.model = old.model.or(new.model);
+                        old.orientation = old.orientation.or(new.orientation);
+                        old.datetime = old.datetime.or(new.datetime);
+                        old.pixel_width = old.pixel_width.or(new.pixel_width);
+                        old.pixel_height = old.pixel_height.or(new.pixel_height);
+                        old.has_gps = old.has_gps || new.has_gps;
+                        old.entries_read = old.entries_read.saturating_add(new.entries_read);
+                        meta.exif = Some(old);
+                    }
+                }
             }
             0xC0 | 0xC1 | 0xC2 if data.len() >= 6 => {
                 meta.height = u16::from_be_bytes([data[1], data[2]]) as u32;

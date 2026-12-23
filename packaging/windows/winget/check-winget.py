@@ -26,7 +26,19 @@ verified honestly without it, and fails on drift:
 - suite counts in the draft locale description and README
   match packaging/suite-apps.tsv (apps/tools/extra), and
   neither claims every program gets a Start Menu entry (the
-  headless nodisplay tools do not).
+  headless nodisplay tools do not);
+- identity is pinned, not just self-consistent: every file
+  names RoshanKumarSingh.CrabbyFiles, the locale names the
+  real publisher/package/license/URLs, and ReleaseNotesUrl
+  (when present) tags the set's own version -- a consistent
+  rename to another package/publisher used to pass;
+- per-installer overrides are checked too: a nested
+  InstallerType/Scope/InstallModes/UpgradeBehavior under an
+  Installers entry overrides the top-level pin in winget,
+  InstallerSwitches may carry only the pinned Inno silent
+  switches (a Custom /TYPE=compact default or a gutted
+  Silent switch changes what a silent install does), and
+  no stray .yml manifest may sit beside the .yaml set.
 
 Still owed before any winget submission: publish the release asset,
 fill the real URL/SHA256, and run `winget validate` on Windows.
@@ -81,7 +93,11 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 
 def field(text, name):
-    m = re.search(rf"^{name}:\s*(\S+)\s*$", text, re.M)
+    # Quoted keys/values and trailing comments are the same
+    # YAML field; requiring the bare form let a quoted or
+    # comment-suffixed duplicate hide from every count below.
+    m = re.search(rf"^[\"']?{name}[\"']?:\s*[\"']?(\S+?)[\"']?"
+                  rf"\s*(?:#.*)?$", text, re.M)
     return m.group(1) if m else None
 
 
@@ -124,12 +140,26 @@ def check_set(directory, problems):
         problems.append(f"{directory.name}: expected 3 yaml files, "
                         f"found {len(files)}")
         return None
+    # A .yml sibling is a fourth manifest winget tooling may
+    # pick up; the *.yaml glob alone never saw it.
+    for stray in sorted(directory.glob("*.yml")):
+        problems.append(f"{directory.name}/{stray.name}: stray "
+                        ".yml manifest beside the .yaml set")
     parsed = {}
     for f in files:
         text = read_text_bounded(f)
-        if "DO NOT SUBMIT" not in text:
+        # The quarantine header must lead the file: the string
+        # buried in a description is not a header.
+        head = "\n".join(text.splitlines()[:8])
+        if not head.startswith("#") or "DO NOT SUBMIT" not in head:
             problems.append(f"{directory.name}/{f.name}: missing "
                             "DO NOT SUBMIT quarantine header")
+        if field(text, "PackageIdentifier") != \
+                "RoshanKumarSingh.CrabbyFiles":
+            problems.append(
+                f"{directory.name}/{f.name}: PackageIdentifier "
+                f"{field(text, 'PackageIdentifier')!r} != "
+                "RoshanKumarSingh.CrabbyFiles")
         for key in duplicate_keys(text):
             problems.append(f"{directory.name}/{f.name}: duplicate "
                             f"YAML key {key}")
@@ -149,6 +179,35 @@ def check_set(directory, problems):
     if (field(parsed["version"][1], "DefaultLocale")
             != field(parsed["defaultLocale"][1], "PackageLocale")):
         problems.append(f"{directory.name}: DefaultLocale != PackageLocale")
+    # Locale identity pinned to the real publisher/package:
+    # self-consistency alone let a Proprietary license and an
+    # unrelated PublisherUrl ship in a quarantined draft that
+    # a later regeneration would have carried forward.
+    locale = parsed["defaultLocale"][1]
+
+    def locale_field(name):
+        m = re.search(rf"^{name}:[ ]+(.+?)[ ]*(?:#.*)?$",
+                      locale, re.M)
+        return m.group(1).strip("\"'") if m else None
+
+    for name, want in (
+            ("Publisher", "Roshan Kumar Singh"),
+            ("PackageName", "CrabbyFiles"),
+            ("PublisherUrl", "https://crabbyfiles.com"),
+            ("PackageUrl", "https://crabbyfiles.com"),
+            ("License", "MIT"),
+            ("LicenseUrl", "https://github.com/crabbyfiles/"
+             "crabbyfiles/blob/main/LICENSE"),
+            ("Moniker", "crabbyfiles")):
+        if locale_field(name) != want:
+            problems.append(f"{directory.name}: locale {name} "
+                            f"{locale_field(name)!r} != {want!r}")
+    notes_url = locale_field("ReleaseNotesUrl")
+    version = field(parsed["version"][1], "PackageVersion")
+    if notes_url is not None and not notes_url.endswith(
+            f"/releases/tag/v{version}"):
+        problems.append(f"{directory.name}: ReleaseNotesUrl "
+                        f"{notes_url!r} does not tag v{version}")
     installer = parsed["installer"][1]
     # Every installer entry, not just the first: a second
     # arm64 entry with a real URL/hash after the placeholder
@@ -156,34 +215,132 @@ def check_set(directory, problems):
     # "# InstallerUrl: REPLACE_WITH..." line in front of a
     # real URL (the search was unanchored). Anchored,
     # non-comment occurrences only, and all of them checked.
-    archs = re.findall(r"^\s*-?\s*Architecture:\s*(\S+)\s*$",
-                       installer, re.M)
+    def entry_values(key):
+        return re.findall(
+            rf"^\s*-?\s*[\"']?{key}[\"']?:\s*[\"']?(\S+?)[\"']?"
+            rf"\s*(?:#.*)?$", installer, re.M)
+
+    archs = entry_values("Architecture")
     if not archs or any(a != "x64" for a in archs):
         problems.append(f"{directory.name}: every installer "
                         f"entry must be Architecture: x64 "
                         f"(got {archs})")
-    urls = re.findall(r"^\s*-?\s*InstallerUrl:\s*(\S+)\s*$",
-                      installer, re.M)
-    shas = re.findall(r"^\s*-?\s*InstallerSha256:\s*(\S+)\s*$",
-                      installer, re.M)
+    urls = entry_values("InstallerUrl")
+    shas = entry_values("InstallerSha256")
     if len(urls) != len(archs) or len(shas) != len(archs):
         problems.append(f"{directory.name}: {len(archs)} "
                         f"installer entries but {len(urls)} "
                         f"InstallerUrl / {len(shas)} "
                         "InstallerSha256 values")
-    modes = re.search(r"^InstallModes:[ ]*(.*)$", installer, re.M)
-    modes_text = modes.group(1) if modes else ""
-    if not modes_text.strip():
-        block = re.search(r"^InstallModes:[ ]*\n((?:[ ]*-[ ]*\S+\n?)+)",
-                          installer, re.M)
-        modes_text = block.group(1) if block else ""
-    for mode in ("silent", "silentWithProgress"):
-        if not re.search(rf"\b{mode}\b", modes_text):
+    # Per-installer overrides: winget lets an Installers entry
+    # restate InstallerType/Scope/UpgradeBehavior, overriding
+    # the top-level values this checker used to pin alone. A
+    # nested exe/machine entry passed behind inno/user.
+    for key, want in (("InstallerType", "inno"),
+                      ("Scope", "user"),
+                      ("UpgradeBehavior", "install")):
+        for value in entry_values(key):
+            if value != want:
+                problems.append(f"{directory.name}: {key} "
+                                f"{value!r} != {want!r} "
+                                "(per-installer override?)")
+    # InstallerSwitches: only the pinned Inno silent switches.
+    # A Custom switch silently changes the default install
+    # type/tasks, and a gutted Silent value breaks the silent
+    # install winget promises; neither was checked at all.
+    switch_keys = []
+    in_switches = False
+    switch_indent = 0
+    for line in installer.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        body = line.strip()
+        if re.match(r"InstallerSwitches\s*:", body):
+            in_switches, switch_indent = True, indent
+            continue
+        if in_switches and indent <= switch_indent:
+            in_switches = False
+        if in_switches:
+            m = re.match(r"([A-Za-z]+):[ ]*(.*)$", body)
+            if m:
+                switch_keys.append((m.group(1), m.group(2)))
+    for key, value in switch_keys:
+        if key not in ("Silent", "SilentWithProgress"):
+            problems.append(f"{directory.name}: unchecked "
+                            f"InstallerSwitches.{key} {value!r}")
+        elif key == "Silent" and "/VERYSILENT" not in value.upper():
+            problems.append(f"{directory.name}: Silent switch "
+                            f"{value!r} lacks /VERYSILENT")
+        elif key == "SilentWithProgress" and (
+                "/SILENT" not in value.upper()
+                or "/VERYSILENT" in value.upper()):
+            problems.append(f"{directory.name}: "
+                            "SilentWithProgress switch "
+                            f"{value!r} is not /SILENT")
+    # Parse every InstallModes as YAML (flow or block list),
+    # not as text: a comment naming silent/silentWithProgress
+    # beside [interactive] used to satisfy the word search,
+    # and a nested per-installer InstallModes: [interactive]
+    # overrode the checked top-level list unseen.
+    mode_lists = []
+    for modes_match in re.finditer(
+            r"^([ ]*)-?[ ]*InstallModes:[ ]*(.*)$",
+            installer, re.M):
+        rest = modes_match.group(2).strip()
+        modes = None
+        if rest.startswith("["):
+            flow = re.fullmatch(r"\[([^\]]*)\][ ]*(#.*)?", rest)
+            if flow:
+                modes = [m.strip().strip("\"'")
+                         for m in flow.group(1).split(",")
+                         if m.strip()]
+        elif not rest or rest.startswith("#"):
+            modes = []
+            for line in installer[modes_match.end():].splitlines()[1:]:
+                item = re.fullmatch(r"[ ]*-[ ]*(\S+)[ ]*(#.*)?", line)
+                if item:
+                    modes.append(item.group(1))
+                elif line.strip():
+                    break
+        mode_lists.append(modes)
+    if not mode_lists:
+        problems.append(f"{directory.name}: no InstallModes")
+    for modes in mode_lists:
+        if modes is None or len(modes) != len(set(modes)) or \
+                any(m not in ("interactive", "silent",
+                              "silentWithProgress") for m in modes):
             problems.append(f"{directory.name}: InstallModes "
-                            f"missing {mode}")
-    if "folderassoc" in installer:
-        problems.append(f"{directory.name}: installer forces the "
-                        "opt-in folderassoc task")
+                            f"unparseable or unknown modes {modes}")
+            modes = modes or []
+        for mode in ("silent", "silentWithProgress"):
+            if mode not in modes:
+                problems.append(f"{directory.name}: InstallModes "
+                                f"missing {mode}")
+    # No unchecked opt-in task may be forced via
+    # InstallerSwitches.Custom (or anywhere else). YAML
+    # double-quoted escapes decode before winget sees them
+    # ("/TASKS=\x66olderassoc" is folderassoc), so decode
+    # \xNN/\uNNNN/\UNNNNNNNN before the substring search.
+    decoded = re.sub(
+        r"\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})"
+        r"|\\U([0-9a-fA-F]{8})",
+        lambda m: chr(int(next(g for g in m.groups() if g), 16)),
+        installer)
+    for task in ("folderassoc", "fileassoc", "desktopicon"):
+        if task in decoded.lower():
+            problems.append(f"{directory.name}: installer forces "
+                            f"the opt-in {task} task")
+    # Elevation/dependency fields contradict the pinned
+    # Scope: user, placeholder-quarantine shape.
+    for key in ("ElevationRequirement", "Dependencies",
+                "PackageDependencies", "WindowsFeatures",
+                "WindowsLibraries", "AppsAndFeaturesEntries",
+                "ProductCode"):
+        if re.search(rf"^\s*-?\s*[\"']?{key}[\"']?:",
+                     installer, re.M):
+            problems.append(f"{directory.name}: installer "
+                            f"declares unchecked {key}")
     return {
         "locale_text": parsed["defaultLocale"][1],
         "version": field(parsed["version"][1], "PackageVersion"),

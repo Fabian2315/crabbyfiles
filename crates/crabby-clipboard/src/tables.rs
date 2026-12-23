@@ -25,7 +25,8 @@
 //! Hostile-input caps everywhere; no panics, all slicing
 //! on char boundaries found by scanning, never assumed.
 
-use crate::model::{looks_sensitive, Entry};
+use crate::model::{looks_sensitive, secret_key_strength, Entry};
+use crate::structured::formula_guard;
 
 /// Input byte cap for table/list conversion.
 pub const MAX_TABLE_INPUT_BYTES: usize = 512 * 1024;
@@ -46,7 +47,21 @@ pub const MAX_SPAN: usize = 64;
 
 /// One extracted table: a rectangular grid (short rows
 /// padded with empty cells) plus provenance counts.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for ExtractedTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtractedTable")
+            .field("caption_bytes", &self.caption.as_ref().map(|c| c.len()))
+            .field("columns", &self.header.as_ref().map(|h| h.len()))
+            .field("rows", &self.rows.len())
+            .field("truncated_cells", &self.truncated_cells)
+            .field("truncated_rows", &self.truncated_rows)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct ExtractedTable {
     pub caption: Option<String>,
     pub header: Option<Vec<String>>,
@@ -158,7 +173,7 @@ impl ExtractedTable {
             let cells: Vec<String> = (0..cols)
                 .map(|i| {
                     row.get(i)
-                        .map(|c| c.replace(['\t', '\n', '\r'], " "))
+                        .map(|c| formula_guard(&c.replace(['\t', '\n', '\r'], " ")))
                         .unwrap_or_default()
                 })
                 .collect();
@@ -192,7 +207,11 @@ fn md_row(cells: &[String]) -> String {
 fn csv_row(cells: &[String], cols: usize) -> String {
     let parts: Vec<String> = (0..cols)
         .map(|i| {
-            let c = cells.get(i).map(|s| s.as_str()).unwrap_or("");
+            // Spreadsheet formula guard, as in structured
+            // CSV export: a cell starting `=`/`+`/`-`/`@`
+            // must not evaluate when the CSV is opened.
+            let guarded = formula_guard(cells.get(i).map(|s| s.as_str()).unwrap_or(""));
+            let c = guarded.as_str();
             if c.contains([',', '"', '\n', '\r']) {
                 format!("\"{}\"", c.replace('"', "\"\""))
             } else {
@@ -228,7 +247,61 @@ fn guard_cells(table: &ExtractedTable) -> Result<(), String> {
     {
         return Err("sensitive cell content is refused".into());
     }
+    // Whole-render shapes the per-cell check cannot see:
+    // a header naming a secret column over a filled row
+    // (`user,password` / `alice,hunter2`) is a credential
+    // dump, and a key/value row (`password | hunter2…`)
+    // is an assignment split across cells. Either refuses
+    // the whole conversion, per the module privacy rule.
+    if let Some(header) = &table.header {
+        let header_line = header.join(",");
+        for row in &table.rows {
+            if looks_sensitive(&format!("{header_line}\n{}", row.join(","))) {
+                return Err("sensitive table content is refused".into());
+            }
+        }
+    }
+    for row in &table.rows {
+        if row.len() >= 2 && secret_key_strength(row[0].trim()).is_some() {
+            let value = row[1].trim();
+            let credential_shaped = value.len() >= 8
+                && (value.bytes().any(|b| b.is_ascii_digit())
+                    || value.bytes().any(|b| !b.is_ascii_alphanumeric())
+                    || (value.bytes().any(|b| b.is_ascii_lowercase())
+                        && value.bytes().any(|b| b.is_ascii_uppercase()))
+                    || value.len() >= 16);
+            if credential_shaped {
+                return Err("sensitive table content is refused".into());
+            }
+        }
+    }
     Ok(())
+}
+
+/// Find a real close tag `</name` at or after `from`: the
+/// name must be followed by tag whitespace, `/` or `>`,
+/// so a fake `</scriptx>` inside a script body does not
+/// end the skip and leak the rest. Byte scan, linear in
+/// the remaining input (lowercasing the tail per script
+/// tag was quadratic).
+fn find_close_tag(input: &str, from: usize, name: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let name = name.as_bytes();
+    let mut i = from;
+    while i + 2 + name.len() <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + name.len()].eq_ignore_ascii_case(name)
+        {
+            let after = bytes.get(i + 2 + name.len());
+            if after.is_none_or(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'/' | b'>'))
+            {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Decode the small entity set clipboard HTML actually
@@ -531,6 +604,12 @@ fn parse_one_table(input: &str, mut pos: usize) -> (ExtractedTable, usize) {
                     cell.push(' ');
                 }
             }
+            // Script/style bodies are skipped at any
+            // depth: nesting a table must not turn raw
+            // script text into host-cell content.
+            ("script" | "style", false) => {
+                pos = find_close_tag(input, pos, &tag.name).unwrap_or(input.len());
+            }
             _ if depth > 1 => {
                 // Nested table internals: text already routed
                 // to the host cell; cell boundaries become
@@ -646,15 +725,6 @@ fn parse_one_table(input: &str, mut pos: usize) -> (ExtractedTable, usize) {
                     cell.push('\n');
                 }
             }
-            ("script" | "style", false) => {
-                // Skip raw content entirely.
-                let close = format!("</{}", tag.name);
-                if let Some(p) = input[pos..].to_ascii_lowercase().find(&close) {
-                    pos += p;
-                } else {
-                    pos = input.len();
-                }
-            }
             _ => {}
         }
     }
@@ -720,7 +790,20 @@ fn push_row(
 }
 
 /// One extracted list item.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for ListItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListItem")
+            .field("depth", &self.depth)
+            .field("ordered", &self.ordered)
+            .field("number", &self.number)
+            .field("text_bytes", &self.text.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct ListItem {
     pub depth: usize,
     pub ordered: bool,
@@ -807,12 +890,7 @@ pub fn extract_html_list(input: &str) -> Result<Vec<ListItem>, String> {
                 }
             }
             ("script" | "style", false) => {
-                let close = format!("</{}", tag.name);
-                if let Some(p) = input[pos..].to_ascii_lowercase().find(&close) {
-                    pos += p;
-                } else {
-                    pos = input.len();
-                }
+                pos = find_close_tag(input, pos, &tag.name).unwrap_or(input.len());
             }
             _ => {}
         }

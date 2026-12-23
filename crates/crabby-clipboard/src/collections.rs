@@ -25,6 +25,8 @@ pub const MAX_TAGS_PER_ENTRY: usize = 16;
 pub const MAX_TAG_BYTES: usize = 48;
 /// Cap on distinct collections.
 pub const MAX_COLLECTIONS: usize = 256;
+/// Cap on distinct tagged entry records.
+pub const MAX_TAGGED_ENTRIES: usize = 10_000;
 /// Cap on lines per side in a diff.
 pub const MAX_DIFF_LINES: usize = 2_000;
 /// Cap on ranked-search query bytes.
@@ -75,6 +77,9 @@ pub fn normalize_tag(raw: &str) -> Result<String, String> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Collections {
     tags: HashMap<u64, Vec<String>>,
+    /// Distinct tags, maintained incrementally (rebuilding
+    /// it per `tag` call was quadratic in record count).
+    distinct: std::collections::HashSet<String>,
 }
 
 impl Collections {
@@ -84,9 +89,11 @@ impl Collections {
 
     pub fn tag(&mut self, entry_id: u64, raw_tag: &str) -> Result<String, String> {
         let tag = normalize_tag(raw_tag)?;
-        let distinct: std::collections::HashSet<&String> = self.tags.values().flatten().collect();
-        if !distinct.contains(&tag) && distinct.len() >= MAX_COLLECTIONS {
+        if !self.distinct.contains(&tag) && self.distinct.len() >= MAX_COLLECTIONS {
             return Err(format!("collection cap of {MAX_COLLECTIONS} reached"));
+        }
+        if !self.tags.contains_key(&entry_id) && self.tags.len() >= MAX_TAGGED_ENTRIES {
+            return Err(format!("tagged-entry cap of {MAX_TAGGED_ENTRIES} reached"));
         }
         let entry_tags = self.tags.entry(entry_id).or_default();
         if entry_tags.contains(&tag) {
@@ -97,19 +104,29 @@ impl Collections {
         }
         entry_tags.push(tag.clone());
         entry_tags.sort();
+        self.distinct.insert(tag.clone());
         Ok(tag)
     }
 
     pub fn untag(&mut self, entry_id: u64, raw_tag: &str) -> Result<bool, String> {
         let tag = normalize_tag(raw_tag)?;
-        match self.tags.get_mut(&entry_id) {
+        let removed = match self.tags.get_mut(&entry_id) {
             Some(tags) => {
                 let before = tags.len();
                 tags.retain(|t| t != &tag);
-                Ok(tags.len() != before)
+                tags.len() != before
             }
-            None => Ok(false),
+            None => false,
+        };
+        if removed {
+            if self.tags.get(&entry_id).is_some_and(|tags| tags.is_empty()) {
+                self.tags.remove(&entry_id);
+            }
+            if !self.tags.values().any(|tags| tags.contains(&tag)) {
+                self.distinct.remove(&tag);
+            }
         }
+        Ok(removed)
     }
 
     pub fn tags_for(&self, entry_id: u64) -> Vec<String> {
@@ -149,6 +166,7 @@ impl Collections {
         let live: std::collections::HashSet<u64> = history.entries.iter().map(|e| e.id).collect();
         let before = self.tags.len();
         self.tags.retain(|id, _| live.contains(id));
+        self.distinct = self.tags.values().flatten().cloned().collect();
         before - self.tags.len()
     }
 
@@ -163,8 +181,14 @@ impl Collections {
         let ids = self.members(raw_tag)?;
         let mut out = String::new();
         let mut withheld = 0usize;
+        // First entry per id (as `find` did), indexed once
+        // instead of rescanning history per member.
+        let mut by_id: HashMap<u64, &Entry> = HashMap::new();
+        for entry in &history.entries {
+            by_id.entry(entry.id).or_insert(entry);
+        }
         for id in ids {
-            let Some(entry) = history.entries.iter().find(|e| e.id == id) else {
+            let Some(entry) = by_id.get(&id).copied() else {
                 continue;
             };
             if entry.is_sensitive() {
@@ -217,7 +241,7 @@ pub fn ranked_search(
     }
     let q = query.trim().to_lowercase();
     let mut hits: Vec<(RankedHit, i64)> = Vec::new();
-    for entry in history.entries.iter().take(MAX_PLAN_ENTRIES) {
+    for entry in &history.entries {
         if entry.is_sensitive() {
             continue;
         }
@@ -258,7 +282,7 @@ pub fn ranked_search(
             score += (entry.copy_count.min(20) as i64) * 5;
             reasons.push("frequent");
         }
-        let age_hours = (now_unix - entry.created_unix).max(0) / 3600;
+        let age_hours = (now_unix.saturating_sub(entry.created_unix)).max(0) / 3600;
         if age_hours < 24 {
             score += 24 - age_hours;
             reasons.push("recent");
@@ -459,12 +483,13 @@ pub fn plan_retention(
             });
         }
     }
-    // Age rules.
-    for entry in history.entries.iter().take(MAX_PLAN_ENTRIES) {
-        if entry.pinned && !entry.is_sensitive() {
+    // Age rules. Pinned entries are always exempt,
+    // sensitive ones included.
+    for entry in &history.entries {
+        if entry.pinned {
             continue;
         }
-        let age = now_unix - entry.created_unix;
+        let age = now_unix.saturating_sub(entry.created_unix);
         if entry.is_sensitive() {
             if let Some(limit) = rules.sensitive_max_age_secs {
                 if age > limit {
@@ -484,10 +509,12 @@ pub fn plan_retention(
     }
     // Count cap: oldest unpinned non-sensitive beyond cap.
     if let Some(cap) = rules.max_unpinned {
+        // Sensitive entries expire only under the
+        // sensitive-age rule, never by count/byte caps.
         let mut unpinned: Vec<&Entry> = history
             .entries
             .iter()
-            .filter(|e| !e.pinned && !planned.contains(&e.id))
+            .filter(|e| !e.pinned && !e.is_sensitive() && !planned.contains(&e.id))
             .collect();
         unpinned.sort_by_key(|e| e.created_unix);
         let excess = unpinned.len().saturating_sub(cap);
@@ -500,10 +527,12 @@ pub fn plan_retention(
         let mut unpinned: Vec<&Entry> = history
             .entries
             .iter()
-            .filter(|e| !e.pinned && !planned.contains(&e.id))
+            .filter(|e| !e.pinned && !e.is_sensitive() && !planned.contains(&e.id))
             .collect();
         unpinned.sort_by_key(|e| e.created_unix);
-        let mut total: usize = unpinned.iter().map(|e| e.text.len()).sum();
+        let mut total: usize = unpinned
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(e.text.len()));
         for entry in unpinned {
             if total <= budget {
                 break;
@@ -555,7 +584,7 @@ pub fn entry_fingerprint(entry: &Entry) -> u64 {
 pub fn sync_records(history: &History) -> (Vec<SyncRecord>, usize) {
     let mut withheld = 0;
     let mut records = Vec::new();
-    for entry in history.entries.iter().take(MAX_PLAN_ENTRIES) {
+    for entry in &history.entries {
         if entry.is_sensitive() {
             withheld += 1;
             continue;
@@ -591,8 +620,28 @@ pub enum SyncAction {
 /// is the host's job, and sensitive entries never appear
 /// because `sync_records` withholds them.
 pub fn plan_sync(local: &[SyncRecord], remote: &[SyncRecord]) -> Vec<SyncAction> {
-    let local_map: HashMap<u64, &SyncRecord> = local.iter().map(|r| (r.fingerprint, r)).collect();
-    let remote_map: HashMap<u64, &SyncRecord> = remote.iter().map(|r| (r.fingerprint, r)).collect();
+    // Duplicate fingerprints merge metadata instead of
+    // last-wins shadowing (a pinned copy must not be
+    // hidden by an unpinned duplicate).
+    fn merged_map(records: &[SyncRecord]) -> HashMap<u64, SyncRecord> {
+        let mut map: HashMap<u64, SyncRecord> = HashMap::new();
+        for r in records {
+            match map.get_mut(&r.fingerprint) {
+                Some(existing) => {
+                    existing.pinned |= r.pinned;
+                    existing.copy_count = existing.copy_count.max(r.copy_count);
+                    existing.created_unix = existing.created_unix.min(r.created_unix);
+                    existing.bytes = existing.bytes.max(r.bytes);
+                }
+                None => {
+                    map.insert(r.fingerprint, r.clone());
+                }
+            }
+        }
+        map
+    }
+    let local_map = merged_map(local);
+    let remote_map = merged_map(remote);
     let mut actions = Vec::new();
     let mut fingerprints: Vec<u64> = local_map
         .keys()
@@ -602,14 +651,20 @@ pub fn plan_sync(local: &[SyncRecord], remote: &[SyncRecord]) -> Vec<SyncAction>
         .into_iter()
         .collect();
     fingerprints.sort_unstable();
-    for fp in fingerprints.into_iter().take(MAX_PLAN_ENTRIES) {
+    for fp in fingerprints {
         match (local_map.get(&fp), remote_map.get(&fp)) {
+            // (merged maps own their records)
             (Some(_), None) => actions.push(SyncAction::Push(fp)),
             (None, Some(_)) => actions.push(SyncAction::Pull(fp)),
             (Some(l), Some(r)) => {
+                // Kind/bytes are part of the record: a
+                // forged/corrupt replica differing only
+                // there is divergent, never InSync.
                 if l.pinned == r.pinned
                     && l.copy_count == r.copy_count
                     && l.created_unix == r.created_unix
+                    && l.kind == r.kind
+                    && l.bytes == r.bytes
                 {
                     actions.push(SyncAction::InSync(fp));
                 } else {
@@ -619,7 +674,7 @@ pub fn plan_sync(local: &[SyncRecord], remote: &[SyncRecord]) -> Vec<SyncAction>
                         pinned: l.pinned || r.pinned,
                         copy_count: l.copy_count.max(r.copy_count),
                         kind: l.kind,
-                        bytes: l.bytes,
+                        bytes: l.bytes.max(r.bytes),
                     }));
                 }
             }
@@ -656,6 +711,22 @@ pub fn announce(op: ClipboardOp, entry: Option<&Entry>, count: usize) -> String 
     let describe = |entry: &Entry| -> String {
         if entry.is_sensitive() {
             "sensitive entry (masked)".to_string()
+        } else if entry.preview().split_whitespace().any(|token| {
+            // An email address is a normal non-sensitive
+            // entry but still personal data; announcements
+            // speak the kind only, never the address.
+            let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '@');
+            match token.split_once('@') {
+                Some((local, domain)) => {
+                    !local.is_empty()
+                        && domain.rsplit_once('.').is_some_and(|(_, tld)| {
+                            tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                        })
+                }
+                None => false,
+            }
+        }) {
+            format!("{} entry", entry.kind.label())
         } else {
             format!("{} entry: {}", entry.kind.label(), entry.preview())
         }

@@ -551,7 +551,7 @@ pub fn parse_datetime(text: &str) -> Result<i64, String> {
     // Bare integer: seconds, or milliseconds when too large
     // to be a plausible seconds value (past year 33658).
     if let Ok(value) = t.parse::<i64>() {
-        if value.abs() >= 100_000_000_000 {
+        if value.unsigned_abs() >= 100_000_000_000 {
             return Ok(value / 1000);
         }
         return Ok(value);
@@ -840,7 +840,7 @@ pub fn datetime_report(unix: i64, now_unix: i64) -> DatetimeReport {
     } else if delta > 0 {
         format!("in {}", format_duration(delta))
     } else {
-        format!("{} ago", format_duration(-delta))
+        format!("{} ago", format_duration(delta.saturating_neg()))
     };
     DatetimeReport {
         unix,
@@ -863,7 +863,25 @@ pub fn datetime_report_for_entry(entry: &Entry, now_unix: i64) -> Result<Datetim
 
 /// Dissected URL. Userinfo is reported as present/absent
 /// only; its value is never carried into a report.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for UrlParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UrlParts")
+            .field("scheme", &self.scheme)
+            .field("host_bytes", &self.host.len())
+            .field("port", &self.port)
+            .field("path_bytes", &self.path.len())
+            .field("query_pairs", &self.query.len())
+            .field("fragment_bytes", &self.fragment.as_ref().map(|f| f.len()))
+            .field("has_userinfo", &self.has_userinfo)
+            .field("is_ip_host", &self.is_ip_host)
+            .field("is_punycode_host", &self.is_punycode_host)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct UrlParts {
     pub scheme: String,
     pub host: String,
@@ -1051,7 +1069,20 @@ impl UrlParts {
 }
 
 /// URL facts and warnings for a detail pane.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for UrlReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UrlReport")
+            .field("parts", &self.parts)
+            .field("tracking_params", &self.tracking_params.len())
+            .field("cleaned_url_bytes", &self.cleaned_url.len())
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct UrlReport {
     pub parts: UrlParts,
     pub tracking_params: Vec<String>,
@@ -1284,7 +1315,23 @@ fn from_base(base: f64, unit: &str, dimension: Dimension) -> f64 {
 }
 
 /// Convert a quantity to another unit of the same dimension.
+/// A hand-built quantity is re-validated: non-finite
+/// values, unknown source units, and unit/dimension
+/// mismatches refuse instead of silently converting with
+/// a factor of 1.
 pub fn convert_quantity(quantity: Quantity, to_unit: &str) -> Result<Quantity, String> {
+    if !quantity.value.is_finite() {
+        return Err("quantity value is not finite".into());
+    }
+    let (_, source_dimension, _) =
+        lookup_unit(quantity.unit).ok_or_else(|| format!("unknown unit {:?}", quantity.unit))?;
+    if source_dimension != quantity.dimension {
+        return Err(format!(
+            "unit {:?} is not a {} unit",
+            quantity.unit,
+            quantity.dimension.label()
+        ));
+    }
     let (unit, dimension, _) =
         lookup_unit(to_unit).ok_or_else(|| format!("unknown unit {to_unit:?}"))?;
     if dimension != quantity.dimension {
@@ -1294,8 +1341,12 @@ pub fn convert_quantity(quantity: Quantity, to_unit: &str) -> Result<Quantity, S
             dimension.label()
         ));
     }
+    let value = from_base(to_base(quantity), unit, dimension);
+    if !value.is_finite() {
+        return Err("converted quantity is not finite".into());
+    }
     Ok(Quantity {
-        value: from_base(to_base(quantity), unit, dimension),
+        value,
         unit,
         dimension,
     })

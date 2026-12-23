@@ -337,6 +337,12 @@ pub struct Cam16 {
 impl Cam16 {
     /// Re-validate a (possibly forged) appearance value.
     pub fn validate(&self) -> bool {
+        // Cross-field consistency, not just ranges: hue
+        // quadrature is a function of h, M vanishes exactly
+        // when C does (M = C * FL^1/4, FL > 0), and black
+        // (J = 0) has no chroma/brightness/colourfulness.
+        // A forged value otherwise scores delta-E 0 against
+        // a genuinely different colour.
         finite_in(self.j, 0.0, 400.0)
             && finite_in(self.c, 0.0, 200.0)
             && finite_in(self.h, 0.0, 360.0)
@@ -344,6 +350,21 @@ impl Cam16 {
             && finite_in(self.m, 0.0, 1_000.0)
             && finite_in(self.s, 0.0, 1_000.0)
             && finite_in(self.hue_quadrature, 0.0, 400.0)
+            && hue_quadrature(self.h).is_some_and(|hq| (hq - self.hue_quadrature).abs() <= 1.0e-6)
+            && (self.c == 0.0) == (self.m == 0.0)
+            && (self.j != 0.0 || (self.c == 0.0 && self.q == 0.0 && self.s == 0.0))
+            // q/m/s are derived, not free (proof round
+            // 12): Q vanishes exactly when J does,
+            // s = 100*sqrt(M/Q), and M = C*FL^(1/4) with
+            // FL <= ~17.1 over the accepted adapting
+            // luminance range, so M/C <= ~2.04. Forged
+            // q/m/s otherwise scored delta-E 0 between
+            // different chromas (UCS reads only j/m/h).
+            && (self.j == 0.0) == (self.q == 0.0)
+            && (self.c == 0.0 || self.m / self.c <= 2.1)
+            && (self.q == 0.0
+                || (self.s - 100.0 * (self.m / self.q).sqrt()).abs()
+                    <= 1.0e-6 * self.s.max(1.0))
     }
 }
 
@@ -646,6 +667,18 @@ pub fn cam16_canvas_report(canvas: &Canvas, viewing: &Cam16Viewing) -> Option<Ca
     let mut chromatic = 0usize;
     let mut quadrants = [0usize; 4];
     for &px in &canvas.pixels {
+        // Premultiply by alpha: alpha-0 stored RGB is
+        // invisible and must not report as chromatic
+        // (proof round 7).
+        let a = (px >> 24) as f64 / 255.0;
+        let px = if a == 0.0 {
+            0
+        } else if a < 1.0 {
+            let ch = |shift: u32| (((px >> shift) & 0xff) as f64 * a).round() as u32;
+            (px & 0xff00_0000) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+        } else {
+            px
+        };
         let cam = forward_derived(argb_to_xyz(px), &der)?;
         sum_j += cam.j;
         sum_c += cam.c;
@@ -988,6 +1021,7 @@ pub fn fit_yule_nielsen_n(
     let step = 0.025;
     let mut best_n = MIN_YULE_NIELSEN_N;
     let mut best_err = rmse(best_n);
+    let mut worst_err = best_err;
     let mut n = MIN_YULE_NIELSEN_N + step;
     while n <= MAX_YULE_NIELSEN_N + 1e-12 {
         let err = rmse(n);
@@ -995,7 +1029,15 @@ pub fn fit_yule_nielsen_n(
             best_err = err;
             best_n = n;
         }
+        worst_err = worst_err.max(err);
         n += step;
+    }
+    // Flat objective: the samples identify nothing about n
+    // (e.g. zero coverage predicts the paper primary for
+    // every n). Returning an arbitrary n with ~0 RMSE is a
+    // false calibration.
+    if worst_err - best_err <= 1.0e-12 {
+        return None;
     }
     // Golden-section refinement on the bracketing interval.
     let mut lo = (best_n - step).max(MIN_YULE_NIELSEN_N);
