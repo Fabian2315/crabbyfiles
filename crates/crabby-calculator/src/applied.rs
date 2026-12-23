@@ -808,22 +808,48 @@ pub fn gamma_pdf(x: f64, shape: f64, scale: f64) -> Option<f64> {
         // cancelling terms combined (density at the mean is
         // ~1/(sqrt(2 pi shape) scale)). With z = x/(shape
         // scale): ln f = -ln scale - ln z - (1/2) ln(2 pi
-        // shape) + shape (ln z - z + 1) - 1/(12 shape).
-        let ln_z = x.ln() - shape.ln() - scale.ln();
+        // shape) + shape (ln z - z + 1) - 1/(12 shape)
+        // + 1/(360 shape^3).
+        // d = z - 1 formed as (x - mean)/mean in scaled
+        // arithmetic, not exp of a difference of logs:
+        // ln x - ln shape - ln scale cancels to a spurious
+        // z-1 ~1e-14 at shape 1e50, and shape times the
+        // bracket then zeroes the density at the mean.
+        let mean = ScaledFloat::from_f64(shape).mul(ScaledFloat::from_f64(scale));
+        let ln_z = ScaledFloat::from_f64(x).div(mean).ln_abs();
         if ln_z > 700.0 {
             return Some(0.0);
         }
-        let z = ln_z.exp();
-        // ln z - z + 1 bracket, series near z = 1.
-        let d = z - 1.0;
-        let bracket = if d.abs() < 0.01 {
-            -d * d * (0.5 - d / 3.0 + d * d / 4.0)
+        let mut d = ScaledFloat::from_f64(x)
+            .sub(mean)
+            .div(mean)
+            .to_f64()
+            .unwrap_or(f64::INFINITY);
+        // Chief-call: at shape > ~1e30 the relative sd
+        // 1/sqrt(shape) is below f64 input resolution, so
+        // an x within a few ulp of the represented mean is
+        // indistinguishable from the mean itself; snap d to
+        // 0 there instead of reporting exp(-shape*d^2/2) = 0
+        // for nominal-mean inputs like (3e50, 1e50, 3). The
+        // snap is inert at smaller shape, where
+        // shape*d^2/2 < 1e-18 for |d| <= 4 eps.
+        if d.abs() <= 4.0 * f64::EPSILON {
+            d = 0.0;
+        }
+        // ln z - z + 1 bracket, series near z = 1, where
+        // ln z = ln_1p(d) avoids log cancellation entirely.
+        let (ln_z, bracket) = if d.abs() < 0.01 {
+            (
+                d.ln_1p(),
+                -d * d * (0.5 - d / 3.0 + d * d / 4.0 - d * d * d / 5.0),
+            )
         } else {
-            ln_z - d
+            (ln_z, ln_z - d)
         };
         let ln = -scale.ln() - ln_z - 0.5 * ((2.0 * std::f64::consts::PI).ln() + shape.ln())
             + shape * bracket
-            - 1.0 / (12.0 * shape);
+            - 1.0 / (12.0 * shape)
+            + 1.0 / (360.0 * shape * shape * shape);
         return fin(ln.exp());
     }
     let ln = (shape - 1.0) * x.ln() - x / scale - lgamma(shape).ok()? - shape * scale.ln();
@@ -1964,9 +1990,19 @@ pub fn cagr(begin: f64, end: f64, years: f64) -> Option<f64> {
         return Some(-1.0);
     }
     // expm1/log form: (1 + 1e-12)^(1e-12) - 1 rounded to 0.
-    // ln(end/begin) as a difference of logs (ratio itself
-    // over/underflows at opposite extremes).
-    fin(((end.ln() - begin.ln()) / years).exp_m1())
+    // Near-unity ratios: ln_1p((end-begin)/begin), with
+    // end-begin exact by Sterbenz in [begin/2, 2*begin] --
+    // a difference of logs at ln ~345 has ulp 5.7e-14 and
+    // swamped a 1e-12 log-ratio at extreme scale. Far from
+    // unity the difference of logs is used (the ratio
+    // itself over/underflows at opposite extremes, and
+    // cancellation is not relative there).
+    let ln_ratio = if end >= 0.5 * begin && end <= 2.0 * begin {
+        ((end - begin) / begin).ln_1p()
+    } else {
+        end.ln() - begin.ln()
+    };
+    fin((ln_ratio / years).exp_m1())
 }
 
 /// Payback period in periods (fractional, linear interpolation

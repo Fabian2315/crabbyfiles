@@ -30,7 +30,7 @@
 //! eigendecomposition, which squares the condition number and
 //! is therefore a small-matrix tool, not a large-scale SVD.
 
-use crate::numeric::{Matrix, Rational};
+use crate::numeric::{Matrix, Rational, ScaledFloat};
 
 /// Largest degree of an exact rational polynomial.
 pub const MAX_RATPOLY_DEGREE: usize = 64;
@@ -2883,20 +2883,24 @@ impl Kalman1d {
         {
             return None;
         }
-        // Scale the variances by their max: predicted_var
-        // overflowed at 1e308 + 1e308 although gain,
-        // estimate and posterior variance are representable.
-        // Posterior factor m/(p+m) formed directly (no
-        // 1 - gain cancellation at gain near 1).
-        let scale = self
-            .variance
-            .max(self.process_var)
-            .max(self.measurement_var);
-        let p_scaled = self.variance / scale + self.process_var / scale;
-        let m_scaled = self.measurement_var / scale;
-        let gain = p_scaled / (p_scaled + m_scaled);
+        // ScaledFloat variances: predicted_var overflowed at
+        // 1e308 + 1e308 although gain, estimate and posterior
+        // variance are representable, and max-normalization
+        // underflowed the smaller variance to 0 at disparate
+        // scales (variance 1e308, measurement 1e-308 read
+        // posterior 0 instead of ~1e-308). Posterior formed
+        // as p*m/(p+m) directly (no 1 - gain cancellation at
+        // gain near 1).
+        let p = ScaledFloat::from_f64(self.variance).add(ScaledFloat::from_f64(self.process_var));
+        let m = ScaledFloat::from_f64(self.measurement_var);
+        let total = p.add(m);
+        let Some(gain) = p.div(total).to_f64() else {
+            return None;
+        };
         let estimate = self.estimate + gain * (measurement - self.estimate);
-        let variance = (m_scaled / (p_scaled + m_scaled)) * p_scaled * scale;
+        let Some(variance) = p.mul(m).div(total).to_f64() else {
+            return None;
+        };
         if !finite(estimate) || !finite(variance) || variance < 0.0 {
             return None;
         }
