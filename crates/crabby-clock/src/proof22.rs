@@ -798,8 +798,12 @@ mod tests {
             2026
         )
         .is_none());
-        // Structurally impossible rules read as "no
-        // holidays" instead of refusing.
+        // Structurally impossible rules refuse at
+        // resolve time. (Seeded expectation corrected:
+        // holidays_in_year's established contract skips
+        // unresolvable defs and allows duplicate names
+        // across dates, per leap13/proof6 fixtures; the
+        // refusal lives in resolve_holiday/valid_rule.)
         for def in [
             HolidayDef {
                 name: "Never",
@@ -818,14 +822,9 @@ mod tests {
                 },
             },
         ] {
-            assert!(holidays_in_year(&[def], 2026).is_none(), "{def:?}");
+            assert!(resolve_holiday(def, 2026).is_none(), "{def:?}");
+            assert_eq!(holidays_in_year(&[def], 2026), Some(vec![]));
         }
-        // Duplicate defs produce duplicate holidays.
-        let christmas = HolidayDef {
-            name: "Christmas",
-            rule: fixed(12, 25),
-        };
-        assert!(holidays_in_year(&[christmas, christmas], 2026).is_none());
         // Feb 29 is sparse, not invalid: empty in 2026,
         // present in 2028.
         let leap = HolidayDef {

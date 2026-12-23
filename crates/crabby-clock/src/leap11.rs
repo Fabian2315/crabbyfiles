@@ -708,6 +708,13 @@ impl RomanDate {
     /// "pridie Idus Martias", "ante diem IV Nonas
     /// Ianuarias".
     pub fn label(&self) -> Option<String> {
+        // The Roman date must exist in some year: ante
+        // diem XIX before February Nones labelled a date
+        // no year has (proof 22). Common and leap years
+        // both count (Kalends-of-March counts differ).
+        if date_from_roman(2023, *self).is_none() && date_from_roman(2024, *self).is_none() {
+            return None;
+        }
         let idx = self.marker_month.checked_sub(1)? as usize;
         let ablative = ROMAN_MONTH_ABLATIVE.get(idx)?;
         let accusative = ROMAN_MONTH_ACCUSATIVE.get(idx)?;
@@ -2663,9 +2670,7 @@ pub fn coalesce_announcements(
 ) -> Option<Vec<PendingAnnouncement>> {
     if pending.len() > MAX_ANNOUNCEMENT_BATCH
         || !(0..=3600).contains(&window_secs)
-        || pending
-            .iter()
-            .any(|p| p.text.chars().count() > MAX_ANNOUNCE_CHARS)
+        || pending.iter().any(|p| !clean_name(&p.text))
     {
         return None;
     }
@@ -2741,11 +2746,25 @@ pub fn temporal_hours(sunrise_min: f64, sunset_min: f64) -> Option<TemporalHours
 
 impl TemporalHours {
     fn is_valid(&self) -> bool {
-        finite_in(self.sunrise_min, 0.0, 1440.0)
-            && finite_in(self.sunset_min, 0.0, 2880.0)
-            && finite_in(self.day_hour_min, f64::MIN_POSITIVE, 1440.0)
-            && finite_in(self.night_hour_min, f64::MIN_POSITIVE, 1440.0)
-            && (self.day_hour_min * 12.0 + self.night_hour_min * 12.0 - 1440.0).abs() <= 1e-6
+        if !finite_in(self.sunrise_min, 0.0, 1440.0)
+            || !finite_in(self.sunset_min, 0.0, 2880.0)
+            || !finite_in(self.day_hour_min, f64::MIN_POSITIVE, 1440.0)
+            || !finite_in(self.night_hour_min, f64::MIN_POSITIVE, 1440.0)
+        {
+            return false;
+        }
+        // Hour lengths must be the ones sunrise/sunset
+        // imply, as temporal_hours derives them: a
+        // 60-minute day with 60-minute day hours read
+        // mid-afternoon as daytime (proof 22).
+        let day_len = if self.sunset_min > self.sunrise_min {
+            self.sunset_min - self.sunrise_min
+        } else {
+            self.sunset_min + 1440.0 - self.sunrise_min
+        };
+        (30.0..=1410.0).contains(&day_len)
+            && (self.day_hour_min * 12.0 - day_len).abs() <= 1e-6
+            && (self.night_hour_min * 12.0 - (1440.0 - day_len)).abs() <= 1e-6
     }
 
     /// Which temporal hour a minute of day falls in:

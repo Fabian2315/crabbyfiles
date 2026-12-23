@@ -1034,6 +1034,15 @@ pub fn simulate_alarms(
     {
         return None;
     }
+    // Duplicate ids make timeline entries
+    // indistinguishable (proof 22).
+    if alarms
+        .iter()
+        .enumerate()
+        .any(|(i, a)| alarms[..i].iter().any(|b| b.id == a.id))
+    {
+        return None;
+    }
     for a in alarms {
         if a.ring_secs <= 0
             || a.ring_secs > 86_400
@@ -3107,10 +3116,21 @@ pub struct Holiday {
     pub shifted: bool,
 }
 
+/// Longest day a month can have in some year (Feb 29
+/// allowed, Feb 30 / Apr 31 structurally impossible).
+fn max_month_day(month: u32) -> u32 {
+    match month {
+        2 => 29,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => 0,
+    }
+}
+
 fn valid_rule(rule: &HolidayRule) -> bool {
     match *rule {
         HolidayRule::Fixed { month, day, .. } => {
-            (1..=12).contains(&month) && (1..=31).contains(&day)
+            (1..=12).contains(&month) && day >= 1 && day <= max_month_day(month)
         }
         // Weekday must be validated here: an unchecked
         // `u32::MAX` weekday overflowed the delta
@@ -3124,7 +3144,7 @@ fn valid_rule(rule: &HolidayRule) -> bool {
             month,
             day,
             weekday,
-        } => (1..=12).contains(&month) && (1..=31).contains(&day) && weekday <= 6,
+        } => (1..=12).contains(&month) && day >= 1 && day <= max_month_day(month) && weekday <= 6,
         HolidayRule::NthWeekday { month, weekday, n } => {
             (1..=12).contains(&month) && weekday <= 6 && (1..=5).contains(&n)
         }
@@ -3159,8 +3179,18 @@ fn apply_observed(date: CivilDate, shift: ObservedShift) -> CivilDate {
 /// fall in the neighbouring year (1 January on a Saturday
 /// is observed 31 December); the holiday still belongs to
 /// the requested year's list.
+/// A holiday definition a calendar could carry: clean
+/// name plus a structurally possible rule (proof 22).
+fn valid_def(def: &HolidayDef) -> bool {
+    !def.name.is_empty()
+        && def.name.trim() == def.name
+        && def.name.chars().count() <= 256
+        && !def.name.chars().any(|c| c.is_control())
+        && valid_rule(&def.rule)
+}
+
 pub fn resolve_holiday(def: HolidayDef, year: i64) -> Option<Holiday> {
-    if !valid_rule(&def.rule) || !(-9999..=9999).contains(&year) {
+    if !valid_def(&def) || !(-9999..=9999).contains(&year) {
         return None;
     }
     let (actual, observed) = match def.rule {
