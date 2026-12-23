@@ -1278,8 +1278,10 @@ mod tests {
                 current: false,
             },
         ];
-        assert_eq!(spans_on_line(&unsorted, 0).len(), 1);
-        assert_eq!(spans_on_line(&unsorted, 0)[0].line, 0);
+        // Proof 19 supersedes the first-contiguous-run
+        // fallback: unsorted input refuses with empty
+        // rather than silently omitting later spans.
+        assert!(spans_on_line(&unsorted, 0).is_empty());
         let m = [
             SearchMatch {
                 line: 0,

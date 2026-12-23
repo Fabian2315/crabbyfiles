@@ -791,6 +791,28 @@ pub fn wire_cost(
     display_w_px: u32,
     display_h_px: u32,
 ) -> (u64, u64) {
+    // Domain honesty (proof 19): zero encoded bytes cost
+    // nothing (the planner reports (0, 0) + warning), and
+    // sizes/geometry plan_image would refuse saturate
+    // instead of returning a plausible finite estimate.
+    if matches!(protocol, ImageProtocol::None) {
+        return (0, 0);
+    }
+    if display_w_px > MAX_IMAGE_DIM || display_h_px > MAX_IMAGE_DIM {
+        return (u64::MAX, u64::MAX);
+    }
+    // Sixel cost is geometry-derived, so encoded_bytes is
+    // not its domain; base64 protocols with no encoded
+    // bytes cost nothing, and over-cap encoded sizes
+    // saturate.
+    if !matches!(protocol, ImageProtocol::Sixel) {
+        if encoded_bytes == 0 {
+            return (0, 0);
+        }
+        if encoded_bytes > MAX_IMAGE_BYTES {
+            return (u64::MAX, u64::MAX);
+        }
+    }
     // Saturating throughout: forged extremes must not
     // overflow-panic or wrap to a small estimate.
     let base64_chars = (encoded_bytes as u64).div_ceil(3).saturating_mul(4);

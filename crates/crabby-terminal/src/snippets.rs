@@ -321,7 +321,18 @@ pub fn expand(
     // refuse rather than pretend.
     if quote_dialect.is_some() {
         for ph in &placeholders {
-            if placeholder_is_quoted(&snippet.body, ph.span.0) {
+            // A backslash-escaped placeholder (\${x}) is
+            // not bare either: quoted expansion would emit
+            // \'value' in POSIX shell, a literal quote
+            // followed by the value as live shell (proof 19).
+            let escaped = snippet.body[..ph.span.0]
+                .chars()
+                .rev()
+                .take_while(|c| *c == '\\')
+                .count()
+                % 2
+                == 1;
+            if escaped || placeholder_is_quoted(&snippet.body, ph.span.0) {
                 return Err(format!(
                     "placeholder '{}' is inside template quotes;                      quoted expansion needs a bare placeholder",
                     ph.name

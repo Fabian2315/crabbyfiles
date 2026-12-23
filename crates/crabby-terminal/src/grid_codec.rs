@@ -494,7 +494,15 @@ pub fn encode_frame(base: Option<&Grid>, next: &Grid) -> Result<(Vec<u8>, FrameS
     match base {
         None => Ok(key),
         Some(b) => {
-            let diff = encode_diff(b, next)?;
+            // The base is only an optimisation hint: a
+            // stale/corrupt base falls back to the keyframe
+            // instead of hard-failing a frame that encoded
+            // fine (proof 19). Only an invalid `next`
+            // refuses (encode_keyframe above).
+            let diff = match encode_diff(b, next) {
+                Ok(diff) => diff,
+                Err(_) => return Ok(key),
+            };
             if diff.0.len() < key.0.len() {
                 Ok(diff)
             } else {

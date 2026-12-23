@@ -441,6 +441,12 @@ impl PendingWrap {
         if self.cols == 0 {
             return PrintOutcome::DoesNotFit;
         }
+        if self.pending && width > self.cols {
+            // DoesNotFit must leave state unchanged: a
+            // character wider than the whole line does not
+            // consume the pending wrap (proof 19).
+            return PrintOutcome::DoesNotFit;
+        }
         if self.pending {
             // The wrap fires before this character prints.
             self.pending = false;

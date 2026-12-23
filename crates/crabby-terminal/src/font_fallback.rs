@@ -247,14 +247,24 @@ impl FontFace {
             .take(MAX_RANGES)
             .any(|&(lo, hi)| lo <= cp && cp <= hi)
     }
-    /// A cluster is covered when its base scalar is covered;
-    /// combining marks / ZWJ / selectors are presentation glue a
-    /// face either handles or ignores, not separate glyphs.
+    /// A cluster is covered when every component scalar is
+    /// covered; ZWJ / variation selectors / the keycap
+    /// enclosing mark are presentation glue, but the second
+    /// half of a ZWJ sequence, flag, or skin-tone pair is a
+    /// real glyph that tofus when uncovered (proof 19:
+    /// base-only coverage claimed whole sequences).
     pub fn covers_cluster(&self, cluster: &str) -> bool {
-        match cluster.chars().next() {
-            Some(base) => self.covers(base),
-            None => false,
+        let mut any = false;
+        for c in cluster.chars() {
+            if matches!(c, '\u{200d}' | '\u{fe0e}' | '\u{fe0f}' | '\u{20e3}') {
+                continue;
+            }
+            any = true;
+            if !self.covers(c) {
+                return false;
+            }
         }
+        any
     }
 }
 

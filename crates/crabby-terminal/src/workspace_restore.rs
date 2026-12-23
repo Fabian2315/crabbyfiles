@@ -453,8 +453,11 @@ pub fn needs_confirmation(diff: &SessionDiff, plan: &RestorePlan) -> bool {
                 || matches!(t.action, TabAction::Defer { fallback: true, .. })
         })
         .count();
+    // tabs[*].action is a third spawn claim an executor
+    // may trust; count it too (proof 19).
+    let tab_spawns = plan.tabs.iter().filter(|t| t.action.spawns_now()).count();
     diff.tabs_removed > 0
-        || plan.spawn_now.max(spawn_steps) > 4
+        || plan.spawn_now.max(spawn_steps).max(tab_spawns) > 4
         || plan.skipped.max(skipped) > 0
         || plan.fallback_cwds.max(fallback) > 0
 }

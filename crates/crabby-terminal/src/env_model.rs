@@ -486,6 +486,28 @@ impl EnvSet {
                         report.changed.push(k.clone());
                     }
                     self.vars[i] = (k.clone(), v.clone());
+                    if case_insensitive
+                        && self
+                            .vars
+                            .iter()
+                            .enumerate()
+                            .any(|(j, (name, _))| j != i && name.eq_ignore_ascii_case(k))
+                    {
+                        if !report.changed.iter().any(|c| c == k) {
+                            report.changed.push(k.clone());
+                        }
+                        // Other CI duplicates are stale copies
+                        // of the same variable: exporting both
+                        // lets last-wins consumers see the old
+                        // value get_ci no longer reports
+                        // (proof 19).
+                        let mut idx = 0usize;
+                        self.vars.retain(|(name, _)| {
+                            let keep = idx == i || !name.eq_ignore_ascii_case(k);
+                            idx += 1;
+                            keep
+                        });
+                    }
                     true
                 }
                 None => {
@@ -1031,7 +1053,9 @@ mod tests {
         let mut other = EnvSet::new();
         other.set("pAtH", "c").unwrap();
         s.overlay(&other, true);
-        assert_eq!(s.len(), 2); // merged into first slot, not a third
+        // Proof 19: the stale CI duplicate is removed, not
+        // exported alongside the new value.
+        assert_eq!(s.len(), 1);
     }
 
     #[test]

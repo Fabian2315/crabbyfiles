@@ -312,6 +312,12 @@ impl SessionState {
         {
             return Err("refusing to save: font size out of range".to_string());
         }
+        // The writer emits font size at 2dp and ratio in
+        // milli-units: in-domain values it cannot represent
+        // exactly would reload different (proof 19).
+        if format_points(self.font_size).parse::<f32>() != Ok(self.font_size) {
+            return Err("refusing to save: font size not representable".to_string());
+        }
         let check_tab = |tab: &TabState| -> Result<(), String> {
             if tab.cwd.as_os_str().len() > MAX_CWD_BYTES
                 || (!tab.cwd.as_os_str().is_empty() && escape_cwd(&tab.cwd).is_empty())
@@ -320,6 +326,18 @@ impl SessionState {
             }
             if tab.custom_title && sanitize_title(&tab.title).trim().is_empty() {
                 return Err("refusing to save: custom title is empty".to_string());
+            }
+            // A title past the cap would truncate silently
+            // on save (proof 19). Counted bounded, after
+            // the same sanitising serialize applies.
+            let sanitised_len = tab
+                .title
+                .chars()
+                .filter(|c| !crate::proof3::is_spoof_format(*c))
+                .take(MAX_TITLE_CHARS + 1)
+                .count();
+            if sanitised_len > MAX_TITLE_CHARS {
+                return Err("refusing to save: title over the session cap".to_string());
             }
             Ok(())
         };
@@ -332,6 +350,9 @@ impl SessionState {
                     .contains(&split.layout.ratio)
             {
                 return Err("refusing to save: split ratio out of range".to_string());
+            }
+            if (split.layout.ratio * 1000.0).round() / 1000.0 != split.layout.ratio {
+                return Err("refusing to save: split ratio not representable".to_string());
             }
             check_tab(&split.secondary)?;
         }

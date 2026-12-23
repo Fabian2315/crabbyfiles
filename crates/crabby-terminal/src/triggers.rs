@@ -285,6 +285,12 @@ impl TriggerRule {
     /// (the `examine` cap), and a rule whose pub fields no
     /// longer match its compiled pattern does not fire.
     pub fn match_line(&self, line: &[char]) -> Option<(usize, usize)> {
+        self.match_line_budgeted(line).0
+    }
+
+    /// match_line plus whether the restart budget ran out
+    /// (examine surfaces that as work_truncated).
+    fn match_line_budgeted(&self, line: &[char]) -> (Option<(usize, usize)>, bool) {
         // Compare by reference: cloning the pattern on every
         // rule-line pair was half a million allocations per
         // hostile batch (proof 17). Length check first so a
@@ -294,9 +300,11 @@ impl TriggerRule {
                 if *insensitive == self.insensitive
                     && pattern.len() == self.pattern.len()
                     && pattern == &self.pattern => {}
-            _ => return None,
+            _ => return (None, false),
         }
-        let compiled = self.compiled.as_ref()?;
+        let Some(compiled) = self.compiled.as_ref() else {
+            return (None, false);
+        };
         let truncated = line.len() > MAX_LINE_CHARS;
         let line = &line[..line.len().min(MAX_LINE_CHARS)];
         // Search past empty matches (an empty-matching
@@ -305,23 +313,44 @@ impl TriggerRule {
         // where `$`/word-boundary anchors see a fake line
         // end (proof 18; search.rs fixed this in proof 16).
         let mut from = 0usize;
+        // Restart budget (proof 19): searching past an
+        // empty/boundary match rescans the line per
+        // restart, which was O(line^2) per rule and
+        // invisible to examine's cell budget. Charge each
+        // restart its remaining scan length; past a small
+        // multiple of the line, stop and say so.
+        let mut restart_charge = 0usize;
+        let restart_budget = line.len().saturating_mul(4).max(64);
         loop {
-            let (start, end) = compiled.search_from(line, from)?;
-            if start == end {
+            let Some((start, end)) = compiled.search_from(line, from) else {
+                return (None, false);
+            };
+            let restart_from = if start == end {
                 if end >= line.len() {
-                    return None;
+                    return (None, false);
                 }
-                from = end + 1;
-                continue;
-            }
-            if truncated && end >= line.len() {
+                Some(end + 1)
+            } else if truncated && end >= line.len() {
                 if start + 1 > line.len() {
-                    return None;
+                    return (None, false);
                 }
-                from = start + 1;
+                Some(start + 1)
+            } else {
+                None
+            };
+            if let Some(next_from) = restart_from {
+                // Charge the scan that produced this match:
+                // a boundary match rescans to the line end
+                // per restart, an empty match only to its
+                // position.
+                restart_charge = restart_charge.saturating_add(end.saturating_sub(from) + 1);
+                if restart_charge > restart_budget {
+                    return (None, true);
+                }
+                from = next_from;
                 continue;
             }
-            return Some((start, end));
+            return (Some((start, end)), false);
         }
     }
 }
@@ -459,8 +488,12 @@ impl TriggerSet {
     pub fn set_enabled(&mut self, name: &str, enabled: bool) -> bool {
         match self.rules.iter_mut().find(|r| r.name == name) {
             Some(rule) => {
+                // Only a disabled -> enabled transition
+                // re-arms: re-applying enabled=true must not
+                // bypass once/cooldown (proof 19).
+                let was_enabled = rule.enabled;
                 rule.enabled = enabled;
-                if enabled {
+                if enabled && !was_enabled {
                     rule.rearm();
                 }
                 true
@@ -521,7 +554,11 @@ impl TriggerSet {
                 if !rule.enabled {
                     continue;
                 }
-                let Some(span) = rule.match_line(&chars) else {
+                let (span, restart_exhausted) = rule.match_line_budgeted(&chars);
+                if restart_exhausted {
+                    report.work_truncated = true;
+                }
+                let Some(span) = span else {
                     continue;
                 };
                 let cooling = rule

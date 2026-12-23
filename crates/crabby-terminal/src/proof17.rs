@@ -610,6 +610,7 @@ mod tests {
             ok: true,
             lines: vec![MARKER.into()],
             dropped_lines: 0,
+            truncated_lines: 0,
         };
         assert!(!format!("{block:?}").contains(MARKER));
         let mut state = ControlState::new();

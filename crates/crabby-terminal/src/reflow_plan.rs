@@ -137,6 +137,9 @@ impl ReflowPlan {
 
 struct LogicalLine {
     text: String,
+    /// Byte offset where the last constituent row begins;
+    /// TrimLastRow may only trim at/after it (proof 19).
+    last_row_start: usize,
     first_old_row: usize,
     /// Cell offset where each constituent old row starts.
     row_offsets: Vec<(usize, usize)>, // (old_row, cell offset)
@@ -189,12 +192,14 @@ pub fn plan_reflow(
         cells = cells.saturating_add(taken);
         let line = current.get_or_insert_with(|| LogicalLine {
             text: String::new(),
+            last_row_start: 0,
             first_old_row: idx,
             row_offsets: Vec::new(),
             width: 0,
         });
         line.row_offsets.push((idx, line.width));
         line.width = line.width.saturating_add(str_width(&text, amb));
+        line.last_row_start = line.text.len();
         line.text.push_str(&text);
         if !row.soft_wrap {
             lines.push(current.take().expect("current set above"));
@@ -206,6 +211,7 @@ pub fn plan_reflow(
     if lines.is_empty() {
         lines.push(LogicalLine {
             text: String::new(),
+            last_row_start: 0,
             first_old_row: 0,
             row_offsets: vec![(0, 0)],
             width: 0,
@@ -215,7 +221,15 @@ pub fn plan_reflow(
     // interior padding is real content positions.
     if policy == TrailingPolicy::TrimLastRow {
         for line in &mut lines {
-            let trimmed = line.text.trim_end_matches(' ').len();
+            // Only the last constituent row's padding is
+            // trimmable; interior rows are exact, so an
+            // interior trailing space survives even when
+            // the last row is empty (proof 19).
+            let trimmed = line
+                .text
+                .trim_end_matches(' ')
+                .len()
+                .max(line.last_row_start);
             line.text.truncate(trimmed);
         }
     }

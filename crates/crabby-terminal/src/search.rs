@@ -428,10 +428,19 @@ pub fn step(matches: &[SearchMatch], current: Option<usize>, forward: bool) -> O
 /// the match nearest the live screen when find opens), wrapping
 /// to the first match when none is at/after it.
 pub fn first_at_or_after(matches: &[SearchMatch], line: usize) -> Option<usize> {
-    if matches.is_empty() {
+    // Examined cap like the siblings (proof 19): a forged
+    // slice was scanned whole. Legit find output is
+    // already capped at MAX_PLAIN_MATCHES; past the cap
+    // the answer is unknown, not a wrapped guess.
+    let examined = &matches[..matches.len().min(MAX_PLAIN_MATCHES)];
+    if examined.is_empty() {
         return None;
     }
-    Some(matches.iter().position(|m| m.line >= line).unwrap_or(0))
+    match examined.iter().position(|m| m.line >= line) {
+        Some(i) => Some(i),
+        None if matches.len() > MAX_PLAIN_MATCHES => None,
+        None => Some(0),
+    }
 }
 
 /// One painted highlight run on one line: cells `[start, end)`.
@@ -486,11 +495,16 @@ pub fn highlight_spans(matches: &[SearchMatch], current: Option<usize>) -> Vec<H
 /// needs, via binary search over [`highlight_spans`] output
 /// (which is sorted by line).
 pub fn spans_on_line(spans: &[HighlightSpan], line: usize) -> &[HighlightSpan] {
+    // Examined cap like the siblings (proof 19): legit
+    // highlight_spans output is already bounded, a forged
+    // slice was scanned and returned whole.
+    let spans = &spans[..spans.len().min(MAX_PLAIN_MATCHES)];
     // Sorted input (highlight_spans output) takes the
-    // binary-search path; unsorted forged input must not
-    // silently return the wrong rows, so fall back to the
-    // first contiguous run for the line (proof16
-    // supplement).
+    // binary-search path. Unsorted forged input cannot be
+    // represented by a slice return without silently
+    // omitting later spans on the line, so it refuses
+    // with empty (proof 19, superseding the proof16
+    // first-contiguous-run fallback).
     if spans.windows(2).all(|w| w[0].line <= w[1].line) {
         let lo = spans.partition_point(|s| s.line < line);
         let hi = spans.partition_point(|s| s.line <= line);
@@ -500,13 +514,7 @@ pub fn spans_on_line(spans: &[HighlightSpan], line: usize) -> &[HighlightSpan] {
             &spans[lo..hi]
         }
     } else {
-        match spans.iter().position(|s| s.line == line) {
-            Some(start) => {
-                let end = start + spans[start..].iter().take_while(|s| s.line == line).count();
-                &spans[start..end]
-            }
-            None => &[],
-        }
+        &[]
     }
 }
 

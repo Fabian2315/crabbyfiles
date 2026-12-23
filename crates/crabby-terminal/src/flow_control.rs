@@ -211,7 +211,10 @@ impl RateEstimator {
         let cutoff = now_ms.saturating_sub(window_ms);
         self.buckets
             .iter()
-            .filter(|(start, _)| *start >= cutoff)
+            // Future buckets (clock regression / forged
+            // timestamps) are not in a trailing window
+            // ending now (proof 19).
+            .filter(|(start, _)| *start >= cutoff && *start <= now_ms)
             .map(|(_, count)| *count)
             .sum()
     }

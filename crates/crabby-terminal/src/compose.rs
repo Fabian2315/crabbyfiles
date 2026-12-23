@@ -444,7 +444,13 @@ impl Composer {
         // Controls/spoof-format in a pending state cancel
         // (Escape cancels per module contract); they are
         // never composed, hinted, or emitted raw.
-        if self.is_pending() && (c.is_control() || crate::proof3::is_spoof_format(c)) {
+        // Typed whitespace keys flush a pending dead key
+        // (accent + key) instead of vanishing with it:
+        // nothing typed is ever swallowed (proof 19).
+        if self.is_pending()
+            && ((c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+                || crate::proof3::is_spoof_format(c))
+        {
             self.state = State::Idle;
             return ComposeOutcome::Cancelled;
         }

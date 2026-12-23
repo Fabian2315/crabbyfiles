@@ -210,6 +210,22 @@ const SECRET_MARKERS: &[&str] = &[
     "cookie",
     "session_id",
     "sessionid",
+    // Aligned with redact's keyword set (proof 19: these
+    // displayed verbatim through sanitize_command).
+    "passphrase",
+    "passcode",
+    "database_url",
+    "signing_key",
+    "access_key",
+    "auth_key",
+    "session_key",
+    "encryption_key",
+    "privatekey",
+    "accountkey",
+    "signature",
+    "basic ",
+    "x-auth",
+    "auth:",
 ];
 
 /// Command prefix examined by analytics extractors. Past
@@ -260,17 +276,23 @@ pub fn contains_secret_marker(command: &str) -> bool {
 /// supplement). Deliberately narrow: a bare `-u admin`
 /// or `ssh -p 22` is not a credential.
 fn credential_shape(command: &str) -> bool {
-    if let Some((_, rest)) = command.split_once("://") {
-        let authority = rest.split('/').next().unwrap_or(rest);
+    // Every URL in the command, not just the first
+    // (proof 19: a credentialed second URL leaked).
+    let mut rest = command;
+    while let Some((_, after)) = rest.split_once("://") {
+        let authority = after.split('/').next().unwrap_or(after);
         if let Some((userinfo, _)) = authority.rsplit_once('@') {
             if userinfo.contains(':') {
                 return true;
             }
         }
+        rest = after;
     }
     let tokens: Vec<&str> = command.split_whitespace().collect();
     for (i, token) in tokens.iter().enumerate() {
-        if *token == "sshpass"
+        // Basename, not exact token: /usr/bin/sshpass is
+        // the same credential shape (proof 19).
+        if token.rsplit(['/', '\\']).next() == Some("sshpass")
             && tokens[i + 1..]
                 .iter()
                 .any(|t| *t == "-p" || (t.starts_with("-p") && t.len() > 2))
@@ -594,7 +616,13 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
         } else {
             report.running_or_input += 1;
         }
-        match block.exit_code {
+        // A running block's forged exit code/duration is
+        // not a result (proof 19).
+        match if block.finished {
+            block.exit_code
+        } else {
+            None
+        } {
             Some(0) => {
                 report.succeeded += 1;
                 streak = 0;
@@ -612,7 +640,7 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
                 streak = 0;
             }
         }
-        if let Some(ms) = block.duration_ms {
+        if let Some(ms) = block.duration_ms.filter(|_| block.finished) {
             durations.push(ms);
             if ms >= slow_ms {
                 report.slow_blocks.push(index);

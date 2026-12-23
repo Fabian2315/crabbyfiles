@@ -1083,13 +1083,115 @@ pub fn kill_pane(root: &mut Node, target: u32) -> Result<(), String> {
     collapse(&mut next);
     relayout_inner(&mut next, area)?;
     validate_tiling(&next)?;
+    // Minimum-aware relayout (proof 19): distribute()
+    // floors at 1 cell, so a kill could certify a
+    // sub-minimum layout split/preset/resize would never
+    // mint. Redistribute once with minimums enforced by
+    // refusing if any leaf is still sub-minimum after a
+    // minimum-aware pass.
+    if !leaves_meet_minimum(&next) {
+        relayout_minimum(&mut next, area)?;
+        validate_tiling(&next)?;
+        if !leaves_meet_minimum(&next) {
+            return Err("kill would leave a sub-minimum pane".into());
+        }
+    }
     *root = next;
     Ok(())
+}
+
+fn leaves_meet_minimum(node: &Node) -> bool {
+    match node {
+        Node::Leaf { rect, .. } => rect.w >= MIN_PANE_CELLS && rect.h >= MIN_PANE_CELLS,
+        Node::Split { children, .. } => children.iter().all(leaves_meet_minimum),
+    }
+}
+
+/// Relayout distributing each axis with a MIN_PANE_CELLS
+/// floor per child (proportional above the floor).
+fn relayout_minimum(node: &mut Node, rect: Rect) -> Result<(), String> {
+    match node {
+        Node::Leaf { rect: r, .. } => {
+            *r = rect;
+            Ok(())
+        }
+        Node::Split {
+            dir,
+            rect: container,
+            children,
+        } => {
+            *container = rect;
+            let n = children.len() as u32;
+            let axis = match dir {
+                Dir::Horizontal => rect.w as u32,
+                Dir::Vertical => rect.h as u32,
+            };
+            let borders = n.saturating_sub(1);
+            let available = axis.checked_sub(borders).ok_or("area too small")?;
+            if available < n * MIN_PANE_CELLS as u32 {
+                return Err("area too small for minimum panes".into());
+            }
+            let weights: Vec<u32> = children
+                .iter()
+                .map(|c| match dir {
+                    Dir::Horizontal => c.rect().w as u32,
+                    Dir::Vertical => c.rect().h as u32,
+                })
+                .collect();
+            // Floor first, distribute the remainder by weight.
+            let extra = available - n * MIN_PANE_CELLS as u32;
+            let total: u32 = weights.iter().sum::<u32>().max(1);
+            let mut sizes: Vec<u32> = weights
+                .iter()
+                .map(|w| MIN_PANE_CELLS as u32 + extra * w / total)
+                .collect();
+            let mut drift = available as i64 - sizes.iter().sum::<u32>() as i64;
+            let mut idx = 0usize;
+            while drift != 0 {
+                let slot = idx % sizes.len();
+                if drift > 0 {
+                    sizes[slot] += 1;
+                    drift -= 1;
+                } else if sizes[slot] > MIN_PANE_CELLS as u32 {
+                    sizes[slot] -= 1;
+                    drift += 1;
+                }
+                idx += 1;
+                if idx > 100_000 {
+                    return Err("relayout did not converge".into());
+                }
+            }
+            let mut cursor = match dir {
+                Dir::Horizontal => rect.x as u32,
+                Dir::Vertical => rect.y as u32,
+            };
+            for (child, size) in children.iter_mut().zip(sizes) {
+                let child_rect = match dir {
+                    Dir::Horizontal => Rect::new(size as u16, rect.h, cursor as u16, rect.y),
+                    Dir::Vertical => Rect::new(rect.w, size as u16, rect.x, cursor as u16),
+                };
+                relayout_minimum(child, child_rect)?;
+                cursor += size + 1;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Swap two panes' positions (ids move, geometry stays).
 pub fn swap_panes(root: &mut Node, a: u32, b: u32) -> Result<(), String> {
     validate_tiling(root)?;
+    // Swapping into a sub-minimum slot certifies a layout
+    // the other ops refuse to mint (proof 19).
+    if let (Some(ra), Some(rb)) = (root.find(a), root.find(b)) {
+        if ra.w < MIN_PANE_CELLS
+            || ra.h < MIN_PANE_CELLS
+            || rb.w < MIN_PANE_CELLS
+            || rb.h < MIN_PANE_CELLS
+        {
+            return Err("swap involves a sub-minimum pane".into());
+        }
+    }
     if a == b {
         return Ok(());
     }
@@ -1353,8 +1455,10 @@ impl std::fmt::Debug for Session {
 }
 
 fn valid_area(area: Rect) -> Result<(), String> {
-    if area.w == 0
-        || area.h == 0
+    // A session/window area is one pane: floor it at the
+    // minimum pane size like preset_layout (proof 19).
+    if area.w < MIN_PANE_CELLS
+        || area.h < MIN_PANE_CELLS
         || area.w > MAX_CELLS
         || area.h > MAX_CELLS
         || area.x > MAX_CELLS
