@@ -1170,7 +1170,14 @@ fn parse_keys(bytes: &[u8], payload: usize, end: usize) -> Option<u32> {
             return None;
         }
         let entry = &bytes[at..at + size];
-        if entry[4..8] == [0, 0, 0, 0] || entry[8..].contains(&0) {
+        // Only the 'mdta' (reverse-DNS name) and 'udta'
+        // (fourcc name) namespaces are defined.
+        let namespace_ok = match &entry[4..8] {
+            b"mdta" => std::str::from_utf8(&entry[8..]).is_ok(),
+            b"udta" => entry.len() == 12,
+            _ => false,
+        };
+        if !namespace_ok || entry[8..].contains(&0) {
             return None; // namespace fourcc and a real name
         }
         // One entry per (namespace, name): a duplicate
@@ -1183,6 +1190,136 @@ fn parse_keys(bytes: &[u8], payload: usize, end: usize) -> Option<u32> {
         at += size;
     }
     (at == end).then_some(count)
+}
+
+/// Whether a packed ISO 639-2/T language code is well
+/// formed: three 5-bit fields, each naming a letter
+/// (1..=26), top bit zero.
+fn packed_language_valid(code: u16) -> bool {
+    code & 0x8000 == 0
+        && [10, 5, 0]
+            .iter()
+            .all(|shift| (1..=26).contains(&((code >> shift) & 0x1F)))
+}
+
+/// Whether an `ilst` `data` body is exactly a
+/// well-known-type value: type-set 0, a defined type
+/// code, a locale that is default, a `ctry`/`lang`
+/// list index (existence is the caller's check), an
+/// ISO 3166 country code, or a packed ISO 639-2/T
+/// language, and a value of the size and form its
+/// type states (valid UTF-8/UTF-16BE text, fixed-size
+/// integers/floats/points, image magic matching the
+/// claimed image type, finite floats). An undefined
+/// type code names a value no reader can agree on.
+fn ilst_data_exact(body: &[u8]) -> bool {
+    if body.len() < 8 || body[0] != 0 {
+        return false;
+    }
+    let type_code = u32::from_be_bytes([0, body[1], body[2], body[3]]);
+    let country = u16::from_be_bytes(body[4..6].try_into().unwrap());
+    let language = u16::from_be_bytes(body[6..8].try_into().unwrap());
+    let country_ok = country <= 255 || country.to_be_bytes().iter().all(|b| b.is_ascii_uppercase());
+    let language_ok = language <= 255 || packed_language_valid(language);
+    if !country_ok || !language_ok {
+        return false;
+    }
+    let value = &body[8..];
+    let utf16_ok = |v: &[u8]| {
+        if v.is_empty() || v.len() % 2 != 0 {
+            return false;
+        }
+        let mut units = v.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]]));
+        while let Some(unit) = units.next() {
+            match unit {
+                0xD800..=0xDBFF => {
+                    if !matches!(units.next(), Some(0xDC00..=0xDFFF)) {
+                        return false;
+                    }
+                }
+                0xDC00..=0xDFFF => return false,
+                _ => {}
+            }
+        }
+        true
+    };
+    let f32s_finite = |v: &[u8]| {
+        v.chunks_exact(4)
+            .all(|c| f32::from_be_bytes(c.try_into().unwrap()).is_finite())
+    };
+    match type_code {
+        0 => true, // reserved: no type needed
+        1 | 4 => !value.is_empty() && std::str::from_utf8(value).is_ok(),
+        2 | 5 => utf16_ok(value),
+        3 => !value.is_empty(),                        // S/JIS
+        13 => value.starts_with(&[0xFF, 0xD8, 0xFF]),  // JPEG
+        14 => value.starts_with(b"\x89PNG\r\n\x1a\n"), // PNG
+        21 | 22 => (1..=4).contains(&value.len()),
+        23 => value.len() == 4 && f32s_finite(value),
+        24 => value.len() == 8 && f64::from_be_bytes(value.try_into().unwrap()).is_finite(),
+        27 => value.len() >= 14 && value.starts_with(b"BM"), // BMP
+        28 => {
+            // A QuickTime metadata atom block: whole boxes.
+            let mut at = 0usize;
+            while at < value.len() {
+                let Some((_, _, end)) = isobmff_box(value, at, value.len()) else {
+                    return false;
+                };
+                at = end;
+            }
+            at > 0
+        }
+        65 | 75 => value.len() == 1,
+        66 | 76 => value.len() == 2,
+        67 | 77 => value.len() == 4,
+        70 | 71 => value.len() == 8 && f32s_finite(value),
+        72 => value.len() == 16 && f32s_finite(value),
+        74 | 78 => value.len() == 8,
+        79 => {
+            value.len() == 72
+                && value
+                    .chunks_exact(8)
+                    .all(|c| f64::from_be_bytes(c.try_into().unwrap()).is_finite())
+        }
+        _ => false,
+    }
+}
+
+/// Parse a `ctry`/`lang` locale-list box exactly: a
+/// version-0 full box, a list count, then each list a
+/// code count (1..=255) and that many codes — ISO
+/// 3166 two-letter codes for `ctry`, packed ISO
+/// 639-2/T for `lang` — consumed whole. Returns the
+/// number of lists (data locales index them 1-based).
+fn parse_locale_lists(bytes: &[u8], payload: usize, end: usize, country: bool) -> Option<usize> {
+    if end - payload < 8 || bytes[payload..payload + 4] != [0, 0, 0, 0] {
+        return None;
+    }
+    let lists = u32::from_be_bytes(bytes[payload + 4..payload + 8].try_into().ok()?);
+    if lists == 0 || lists > 255 {
+        return None;
+    }
+    let mut at = payload + 8;
+    for _ in 0..lists {
+        let count = u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
+        if count == 0 || count > 255 {
+            return None;
+        }
+        at += 2;
+        for _ in 0..count {
+            let code = u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
+            let ok = if country {
+                code.to_be_bytes().iter().all(|b| b.is_ascii_uppercase())
+            } else {
+                packed_language_valid(code)
+            };
+            if !ok {
+                return None;
+            }
+            at += 2;
+        }
+    }
+    (at == end).then_some(lists as usize)
 }
 
 /// Whether a `tmap` item body is exactly a version-0
@@ -1359,10 +1496,14 @@ fn sato_body_exact(body: &[u8], inputs: usize) -> bool {
 /// `ipro` protection table (empty or scheme-less
 /// `schi`, unknown `sinf` children), duplicate or
 /// malformed `xml `/`bxml`/`keys`/`ilst` meta boxes
-/// (ilst indices naming keys, duplicate keys refused),
-/// malformed or duplicate-per-item `colr`/`pixi`, a
-/// `pymd` layer extension that is not one
-/// falling-binning record per layer, `brst`/`eqiv`/
+/// (ilst indices naming keys, duplicate keys refused,
+/// data values exact by well-known type and locale,
+/// locale indices naming `ctry`/`lang` lists),
+/// malformed or duplicate-per-item `colr`/`pixi`
+/// (assigned H.273 code points, real ICC profiles), a
+/// `pymd` whose flag-gated layer fields (binning,
+/// tile rows/columns) do not match its flags exactly,
+/// extension bytes on other defined groups, `brst`/`eqiv`/
 /// `stem` groups contradicting their semantics, an
 /// `altr` group holding a `tmap` without its base (or
 /// with its gain map), a `sato` leaving a `dimg` input
@@ -1418,6 +1559,11 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut keys_count: Option<u32> = None;
     let mut saw_ilst = false;
     let mut ilst_indices: Vec<u32> = Vec::new();
+    let mut ilst_locales: Vec<(u16, u16)> = Vec::new();
+    let mut ilst_names: Vec<Vec<u8>> = Vec::new();
+    let mut ilst_itif_ids: Vec<u32> = Vec::new();
+    let mut ctry_lists: Option<usize> = None;
+    let mut lang_lists: Option<usize> = None;
     let mut saw_iinf = false;
     let mut saw_hdlr = false;
     let mut idat: Option<(usize, usize)> = None;
@@ -1592,18 +1738,47 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                                             }
                                             props.push((*b"auxC", IpcoProp::Other));
                                         }
-                                        // Colour: nclx CICP (u16s + full-range
-                                        // flag byte, reserved bits zero) or a
-                                        // non-empty ICC profile (prof/rICC).
+                                        // Colour: nclx CICP (u16 code points
+                                        // + full-range flag byte, reserved
+                                        // bits zero) or an ICC profile
+                                        // (prof/rICC). Code points are the
+                                        // assigned H.273 values only:
+                                        // reserved/unassigned primaries,
+                                        // transfer, or matrix values name
+                                        // no colour a decoder can agree
+                                        // on (2 = unspecified in each).
+                                        // An ICC profile carries its
+                                        // 128-byte header, a size field
+                                        // equal to its length, and the
+                                        // 'acsp' signature.
                                         b"colr" => {
+                                            let u16_at = |at: usize| {
+                                                u16::from_be_bytes(
+                                                    prop_bytes[at..at + 2].try_into().unwrap(),
+                                                )
+                                            };
                                             let colour_type: [u8; 4] = match prop_bytes.get(..4) {
                                                 Some(b"nclx")
                                                     if prop_bytes.len() == 11
-                                                        && prop_bytes[10] & 0x7F == 0 =>
+                                                        && prop_bytes[10] & 0x7F == 0
+                                                        && matches!(
+                                                            u16_at(4),
+                                                            1 | 2 | 4..=12 | 22
+                                                        )
+                                                        && matches!(u16_at(6), 1 | 2 | 4..=18)
+                                                        && matches!(u16_at(8), 0..=2 | 4..=14) =>
                                                 {
                                                     *b"nclx"
                                                 }
-                                                Some(b"prof" | b"rICC") if prop_bytes.len() > 4 => {
+                                                Some(b"prof" | b"rICC")
+                                                    if prop_bytes.len() >= 4 + 128
+                                                        && u32::from_be_bytes(
+                                                            prop_bytes[4..8].try_into().unwrap(),
+                                                        )
+                                                            as usize
+                                                            == prop_bytes.len() - 4
+                                                        && &prop_bytes[40..44] == b"acsp" =>
+                                                {
                                                     *b"icc "
                                                 }
                                                 _ => return None,
@@ -1837,14 +2012,34 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                         saw_keys = true;
                         keys_count = Some(parse_keys(bytes, payload, child_end)?);
                     }
+                    b"ctry" | b"lang" => {
+                        let slot = if kind == b"ctry" {
+                            &mut ctry_lists
+                        } else {
+                            &mut lang_lists
+                        };
+                        if slot.is_some() {
+                            return None; // one locale-list box each
+                        }
+                        *slot = Some(parse_locale_lists(
+                            bytes,
+                            payload,
+                            child_end,
+                            kind == b"ctry",
+                        )?);
+                    }
                     b"ilst" => {
                         if saw_ilst {
                             return None;
                         }
                         saw_ilst = true;
                         // Item box type is its 1-based keys index;
-                        // each carries at least one data value
-                        // (type-set byte zero). Range checked
+                        // each carries at least one exact `data`
+                        // value (well-known type, locale, value
+                        // form), at most one `name` (unique in
+                        // the list) and one `itif` (unique
+                        // nonzero item ID), and nothing else.
+                        // Index/locale existence is checked
                         // after the walk (box order may vary).
                         let mut item = payload;
                         while item < child_end {
@@ -1859,16 +2054,58 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                                 return None;
                             }
                             let mut data = 0u32;
+                            let mut seen_data: Vec<(u32, u16, u16)> = Vec::new();
+                            let (mut saw_name, mut saw_itif) = (false, false);
                             let mut inner = item_payload;
                             while inner < item_end {
                                 let (kind, inner_payload, inner_end) =
                                     isobmff_box(bytes, inner, item_end)?;
-                                if kind == b"data" {
-                                    data += 1;
-                                    let body = &bytes[inner_payload..inner_end];
-                                    if body.len() < 8 || body[0] != 0 {
-                                        return None;
+                                let body = &bytes[inner_payload..inner_end];
+                                match kind {
+                                    b"data" => {
+                                        data += 1;
+                                        if !ilst_data_exact(body) {
+                                            return None;
+                                        }
+                                        let key = (
+                                            u32::from_be_bytes(body[..4].try_into().ok()?),
+                                            u16::from_be_bytes(body[4..6].try_into().ok()?),
+                                            u16::from_be_bytes(body[6..8].try_into().ok()?),
+                                        );
+                                        // One value per type+locale:
+                                        // a second is ambiguous.
+                                        if seen_data.contains(&key) {
+                                            return None;
+                                        }
+                                        seen_data.push(key);
+                                        ilst_locales.push((key.1, key.2));
                                     }
+                                    b"name" => {
+                                        if saw_name
+                                            || body.len() <= 4
+                                            || body[..4] != [0, 0, 0, 0]
+                                            || body[4..].contains(&0)
+                                            || std::str::from_utf8(&body[4..]).is_err()
+                                            || ilst_names.iter().any(|n| n == &body[4..])
+                                        {
+                                            return None;
+                                        }
+                                        saw_name = true;
+                                        ilst_names.push(body[4..].to_vec());
+                                    }
+                                    b"itif" => {
+                                        if saw_itif || body.len() != 8 || body[..4] != [0, 0, 0, 0]
+                                        {
+                                            return None;
+                                        }
+                                        saw_itif = true;
+                                        let id = u32::from_be_bytes(body[4..8].try_into().ok()?);
+                                        if id == 0 || ilst_itif_ids.contains(&id) {
+                                            return None;
+                                        }
+                                        ilst_itif_ids.push(id);
+                                    }
+                                    _ => return None,
                                 }
                                 inner = inner_end;
                             }
@@ -1893,6 +2130,15 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
     if saw_ilst && !keys_count.is_some_and(|c| ilst_indices.iter().all(|i| *i <= c)) {
         return None; // ilst indices name keys that exist
+    }
+    // Locale indices name ctry/lang lists that exist.
+    if ilst_locales.iter().any(|(country, language)| {
+        (*country >= 1 && *country <= 255 && !ctry_lists.is_some_and(|n| *country as usize <= n))
+            || (*language >= 1
+                && *language <= 255
+                && !lang_lists.is_some_and(|n| *language as usize <= n))
+    }) {
+        return None;
     }
     let mut largest = largest?;
     // Every clap crop fits the caps and the largest-ispe
@@ -2008,6 +2254,8 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut ster_entities: Vec<u32> = Vec::new();
     let mut eqiv_entities: Vec<u32> = Vec::new();
     let mut stem_entities: Vec<u32> = Vec::new();
+    let mut pymd_entities: Vec<u32> = Vec::new();
+    let mut brst_entities: Vec<u32> = Vec::new();
     for (kind, version_flags, group_id, entities, tail) in &groups {
         let mut sorted = entities.clone();
         sorted.sort_unstable();
@@ -2018,11 +2266,17 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         {
             return None;
         }
-        if matches!(
-            kind,
-            b"altr" | b"ster" | b"pymd" | b"brst" | b"eqiv" | b"stem"
-        ) && *version_flags != 0
-        {
+        // Defined grouping types are version 0; only
+        // pymd defines flag bits (below).
+        if matches!(kind, b"altr" | b"ster" | b"brst" | b"eqiv" | b"stem") && *version_flags != 0 {
+            return None;
+        }
+        if kind == b"pymd" && version_flags & !3 != 0 {
+            return None;
+        }
+        // Defined groups other than pymd define no
+        // extension bytes.
+        if matches!(kind, b"altr" | b"ster" | b"brst" | b"eqiv" | b"stem") && !tail.is_empty() {
             return None;
         }
         if matches!(kind, b"altr" | b"pymd" | b"eqiv") && entities.len() < 2 {
@@ -2042,28 +2296,42 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                 return None;
             }
         }
-        if kind == b"pymd" && !tail.is_empty() {
-            // Layer extension: one record per entity (binning
-            // u16, tile rows/columns u32), entities ordered
-            // lowest to highest resolution, so binning
-            // strictly falls to the base layer's 1.
-            if tail.len() != entities.len() * 10 {
+        if kind == b"pymd" {
+            // Layer fields are flag-gated, interleaved
+            // per entity: bit 0 a u16 binning factor,
+            // bit 1 u32 tile rows/columns. The tail is
+            // exactly one gated record per entity —
+            // fields without their flag, or a flag
+            // without its fields, fail closed. Entities
+            // are ordered lowest to highest resolution,
+            // so binning strictly falls to the base
+            // layer's 1.
+            let binning = version_flags & 1 != 0;
+            let tiles = version_flags & 2 != 0;
+            let stride = usize::from(binning) * 2 + usize::from(tiles) * 8;
+            if tail.len() != entities.len() * stride {
                 return None;
             }
             let mut previous = u16::MAX;
-            for (i, record) in tail.chunks_exact(10).enumerate() {
-                let binning = u16::from_be_bytes(record[..2].try_into().ok()?);
-                let rows = u32::from_be_bytes(record[2..6].try_into().ok()?);
-                let cols = u32::from_be_bytes(record[6..10].try_into().ok()?);
-                if binning == 0
-                    || binning >= previous
-                    || rows == 0
-                    || cols == 0
-                    || (i + 1 == entities.len() && binning != 1)
-                {
-                    return None;
+            for i in 0..entities.len() {
+                let record = &tail[i * stride..(i + 1) * stride];
+                let mut at = 0usize;
+                if binning {
+                    let factor = u16::from_be_bytes(record[..2].try_into().ok()?);
+                    if factor == 0 || factor >= previous || (i + 1 == entities.len() && factor != 1)
+                    {
+                        return None;
+                    }
+                    previous = factor;
+                    at += 2;
                 }
-                previous = binning;
+                if tiles {
+                    let rows = u32::from_be_bytes(record[at..at + 4].try_into().ok()?);
+                    let cols = u32::from_be_bytes(record[at + 4..at + 8].try_into().ok()?);
+                    if rows == 0 || cols == 0 {
+                        return None;
+                    }
+                }
             }
         }
         if kind == b"altr" {
@@ -2102,6 +2370,12 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         if kind == b"stem" {
             stem_entities.extend_from_slice(entities);
         }
+        if kind == b"pymd" {
+            pymd_entities.extend_from_slice(entities);
+        }
+        if kind == b"brst" {
+            brst_entities.extend_from_slice(entities);
+        }
         if matches!(
             kind,
             b"altr" | b"ster" | b"pymd" | b"brst" | b"eqiv" | b"stem"
@@ -2123,6 +2397,8 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         &mut ster_entities,
         &mut eqiv_entities,
         &mut stem_entities,
+        &mut pymd_entities,
+        &mut brst_entities,
     ] {
         mapped.sort_unstable();
         if mapped.windows(2).any(|pair| pair[0] == pair[1]) {
@@ -9220,9 +9496,10 @@ mod proof223b_tests {
             cover_from("image/heic", &p226_heic(&altr, ok)).is_some(),
             "single altr group"
         );
+        // proof232: altr defines no extension bytes.
         let altr_ext = bx(b"grpl", &p228_group(b"altr", 100, &[1, 2], &[0, 0, 0, 1]));
         assert!(
-            cover_from("image/heic", &p226_heic(&altr_ext, ok)).is_some(),
+            cover_from("image/heic", &p226_heic(&altr_ext, ok)).is_none(),
             "altr group with extension tail"
         );
         let ster = bx(b"grpl", &p228_group(b"ster", 100, &[1, 2], &[]));
@@ -10504,7 +10781,7 @@ mod proof223b_tests {
         assert!(
             cover_from(
                 "image/heic",
-                &p226_heic(&p231_group(b"pymd", 100, &[1, 2], &tail), ok)
+                &p226_heic(&p232_group(b"pymd", 3, 100, &[1, 2], &tail), ok)
             )
             .is_some(),
             "exact pymd layers"
@@ -10662,7 +10939,15 @@ mod proof223b_tests {
             (3, b"Exif", 1),
         ];
         let nclx = bx(b"colr", b"nclx\0\x01\0\x0d\0\x06\x80");
-        let prof = bx(b"colr", b"profICCxxxx");
+        let icc = |kind: &[u8; 4]| {
+            let mut profile = vec![0u8; 128];
+            profile[..4].copy_from_slice(&128u32.to_be_bytes());
+            profile[36..40].copy_from_slice(b"acsp");
+            let mut b = kind.to_vec();
+            b.extend_from_slice(&profile);
+            bx(b"colr", &b)
+        };
+        let prof = icc(b"prof");
         let pixi = bx(b"pixi", &[0, 0, 0, 0, 3, 8, 8, 8]);
         let build = |props: &[u8], ipma: &[u8]| {
             p_heic(&items, None, None, &[], props, ipma, Some(ok), b"hevc-data")
@@ -10697,6 +10982,7 @@ mod proof223b_tests {
                 "nclx trailing",
             ),
             (bx(b"colr", b"prof"), "prof empty profile"),
+            (bx(b"colr", b"profICCxxxx"), "prof not an ICC profile"),
             (bx(b"colr", b"xxxx1234"), "colr unknown colour_type"),
             (bx(b"pixi", &[0, 0, 0, 0, 0]), "pixi zero channels"),
             (bx(b"pixi", &[0, 0, 0, 0, 3, 8, 8]), "pixi short channels"),
@@ -10743,7 +11029,7 @@ mod proof223b_tests {
         // prof + rICC are both ICC forms: one ICC per item.
         let mut props = ispe(640, 480);
         props.extend_from_slice(&prof);
-        props.extend_from_slice(&bx(b"colr", b"rICCyyyy"));
+        props.extend_from_slice(&icc(b"rICC"));
         assert!(
             cover_from(
                 "image/heic",
@@ -10997,6 +11283,403 @@ mod proof223b_tests {
                 cover_from("image/heic", &p226_heic(&extra, ok)).is_none(),
                 "{label}"
             );
+        }
+    }
+    // ---- proof232 seeded helpers ----
+    fn p232_group(kind: &[u8; 4], vf: u32, gid: u32, entities: &[u32], tail: &[u8]) -> Vec<u8> {
+        let mut body = vf.to_be_bytes().to_vec();
+        body.extend_from_slice(&gid.to_be_bytes());
+        body.extend_from_slice(&(entities.len() as u32).to_be_bytes());
+        for e in entities {
+            body.extend_from_slice(&e.to_be_bytes());
+        }
+        body.extend_from_slice(tail);
+        bx(b"grpl", &bx(kind, &body))
+    }
+    fn p232_data(type_code: u32, country: u16, language: u16, value: &[u8]) -> Vec<u8> {
+        let mut b = type_code.to_be_bytes().to_vec();
+        b.extend_from_slice(&country.to_be_bytes());
+        b.extend_from_slice(&language.to_be_bytes());
+        b.extend_from_slice(value);
+        bx(b"data", &b)
+    }
+    fn p232_packed_lang(a: u8, b: u8, c: u8) -> u16 {
+        (((a - b'a' + 1) as u16) << 10) | (((b - b'a' + 1) as u16) << 5) | (c - b'a' + 1) as u16
+    }
+    /// keys (2 mdta entries) + ilst item 1 holding
+    /// `children`, preceded by raw meta children `pre`.
+    fn p232_keys_ilst(pre: &[u8], children: &[u8]) -> Vec<u8> {
+        let entry = |name: &[u8]| {
+            let mut e = ((8 + name.len()) as u32).to_be_bytes().to_vec();
+            e.extend_from_slice(b"mdta");
+            e.extend_from_slice(name);
+            e
+        };
+        let mut entries = entry(b"com.example.a");
+        entries.extend_from_slice(&entry(b"com.example.b"));
+        let mut keys = 0u32.to_be_bytes().to_vec();
+        keys.extend_from_slice(&2u32.to_be_bytes());
+        keys.extend_from_slice(&entries);
+        let mut extra = pre.to_vec();
+        extra.extend_from_slice(&bx(b"keys", &keys));
+        extra.extend_from_slice(&bx(b"ilst", &bx(&1u32.to_be_bytes(), children)));
+        extra
+    }
+    fn p232_locale_list(kind: &[u8; 4], lists: &[&[u16]]) -> Vec<u8> {
+        let mut b = 0u32.to_be_bytes().to_vec();
+        b.extend_from_slice(&(lists.len() as u32).to_be_bytes());
+        for list in lists {
+            b.extend_from_slice(&(list.len() as u16).to_be_bytes());
+            for code in *list {
+                b.extend_from_slice(&code.to_be_bytes());
+            }
+        }
+        bx(kind, &b)
+    }
+
+    #[test]
+    fn proof232_heif_pymd_flag_gating() {
+        // pymd version 0; flag bit 0 gates a u16 binning
+        // factor per layer, bit 1 gates u32 tile
+        // rows/columns per layer, interleaved per entity.
+        // Fields present without their flag (or absent
+        // with it) are a form no reader can agree on.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let binning = [0u8, 2, 0, 1];
+        let mut tiles = Vec::new();
+        for (r, c) in [(1u32, 1u32), (2, 2)] {
+            tiles.extend_from_slice(&r.to_be_bytes());
+            tiles.extend_from_slice(&c.to_be_bytes());
+        }
+        let mut full = p231_layer(2, 1, 1);
+        full.extend_from_slice(&p231_layer(1, 2, 2));
+        for (vf, tail, label) in [
+            (0u32, &[][..], "pymd flags0 no fields"),
+            (1, &binning[..], "pymd binning only"),
+            (2, &tiles[..], "pymd tiles only"),
+            (3, &full[..], "pymd binning+tiles"),
+        ] {
+            assert!(
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_group(b"pymd", vf, 100, &[1, 2], tail), ok)
+                )
+                .is_some(),
+                "{label}"
+            );
+        }
+        let zero_rows = {
+            let mut t = Vec::new();
+            t.extend_from_slice(&0u32.to_be_bytes());
+            t.extend_from_slice(&1u32.to_be_bytes());
+            t.extend_from_slice(&1u32.to_be_bytes());
+            t.extend_from_slice(&1u32.to_be_bytes());
+            t
+        };
+        let zero_cols = {
+            let mut t = Vec::new();
+            t.extend_from_slice(&1u32.to_be_bytes());
+            t.extend_from_slice(&0u32.to_be_bytes());
+            t.extend_from_slice(&1u32.to_be_bytes());
+            t.extend_from_slice(&1u32.to_be_bytes());
+            t
+        };
+        for (vf, tail, label) in [
+            (0u32, full.clone(), "pymd fields without flags"),
+            (1, full.clone(), "pymd tiles without tile flag"),
+            (1, Vec::new(), "pymd binning flag no fields"),
+            (2, binning.to_vec(), "pymd binning without binning flag"),
+            (3, tiles.clone(), "pymd both flags tiles only"),
+            (4, Vec::new(), "pymd reserved flag bit"),
+            (0x0100_0003, full.clone(), "pymd version 1"),
+            (1, vec![0, 1, 0, 1], "pymd binning flat"),
+            (1, vec![0, 2, 0, 2], "pymd binning base not 1"),
+            (1, vec![0, 0, 0, 1], "pymd binning zero"),
+            (2, zero_rows, "pymd tile rows zero"),
+            (2, zero_cols, "pymd tile cols zero"),
+        ] {
+            assert!(
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_group(b"pymd", vf, 100, &[1, 2], &tail), ok)
+                )
+                .is_none(),
+                "{label}"
+            );
+        }
+        // Defined groups other than pymd define no
+        // extension: trailing bytes are not inert.
+        for (kind, entities, label) in [
+            (b"altr" as &[u8; 4], &[1u32, 2][..], "altr tail"),
+            (b"brst", &[1, 2][..], "brst tail"),
+            (b"ster", &[1, 2][..], "ster tail"),
+            (b"eqiv", &[1, 2][..], "eqiv tail"),
+        ] {
+            assert!(
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_group(kind, 0, 100, entities, &[0]), ok)
+                )
+                .is_none(),
+                "{label}"
+            );
+        }
+        // A layer/burst entity belongs to one pyramid /
+        // one burst, as with altr/ster/eqiv/stem.
+        for kind in [b"pymd" as &[u8; 4], b"brst"] {
+            let mut groups = Vec::new();
+            for gid in [100u32, 101] {
+                let mut body = 0u32.to_be_bytes().to_vec();
+                body.extend_from_slice(&gid.to_be_bytes());
+                body.extend_from_slice(&2u32.to_be_bytes());
+                for e in [1u32, 2] {
+                    body.extend_from_slice(&e.to_be_bytes());
+                }
+                groups.extend_from_slice(&bx(kind, &body));
+            }
+            assert!(
+                cover_from("image/heic", &p226_heic(&bx(b"grpl", &groups), ok)).is_none(),
+                "entity in two {} groups",
+                String::from_utf8_lossy(kind)
+            );
+        }
+    }
+
+    #[test]
+    fn proof232_heif_ilst_data_types_and_locales() {
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let eng = p232_packed_lang(b'e', b'n', b'g');
+        let us = u16::from_be_bytes(*b"US");
+        let mut ctry_lang = p232_locale_list(b"ctry", &[&[us]]);
+        ctry_lang.extend_from_slice(&p232_locale_list(b"lang", &[&[eng]]));
+        let mut two_locales = p232_data(1, us, eng, b"hi");
+        two_locales.extend_from_slice(&p232_data(1, 0, 0, b"hello"));
+        let mut named = bx(b"itif", &[0, 0, 0, 0, 0, 0, 0, 7]);
+        let mut name_body = 0u32.to_be_bytes().to_vec();
+        name_body.extend_from_slice(b"title");
+        named.extend_from_slice(&bx(b"name", &name_body));
+        named.extend_from_slice(&p232_data(1, 0, 0, b"v"));
+        let mut transform = Vec::new();
+        for _ in 0..9 {
+            transform.extend_from_slice(&1f64.to_be_bytes());
+        }
+        for (pre, children, label) in [
+            (&[][..], p232_data(1, us, eng, b"hi"), "utf8 US/eng"),
+            (&[][..], p232_data(2, 0, 0, &[0, b'h', 0, b'i']), "utf16be"),
+            (&[][..], p232_data(21, 0, 0, &[0xFF, 0xFE]), "signed int"),
+            (
+                &[][..],
+                p232_data(23, 0, 0, &1.5f32.to_be_bytes()),
+                "float32",
+            ),
+            (
+                &[][..],
+                p232_data(13, 0, 0, &[0xFF, 0xD8, 0xFF, 0xE0]),
+                "jpeg",
+            ),
+            (&ctry_lang[..], p232_data(1, 1, 1, b"hi"), "locale indices"),
+            (&[][..], two_locales, "two locales"),
+            (&[][..], named, "itif+name+data"),
+            (&[][..], p232_data(0, 0, 0, &[9]), "reserved type value"),
+            (&[][..], p232_data(65, 0, 0, &[9]), "int8"),
+            (&[][..], p232_data(79, 0, 0, &transform), "affine transform"),
+        ] {
+            assert!(
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(pre, &children), ok)
+                )
+                .is_some(),
+                "{label}"
+            );
+        }
+        let mut dup_locale = p232_data(1, us, eng, b"a");
+        dup_locale.extend_from_slice(&p232_data(1, us, eng, b"b"));
+        let mut dup_name = bx(b"name", &name_body);
+        dup_name.extend_from_slice(&bx(b"name", &name_body));
+        dup_name.extend_from_slice(&p232_data(1, 0, 0, b"v"));
+        let mut unknown_child = bx(b"free", b"x");
+        unknown_child.extend_from_slice(&p232_data(1, 0, 0, b"v"));
+        let mut bad_name_body = 0u32.to_be_bytes().to_vec();
+        bad_name_body.extend_from_slice(&[0xFF]);
+        let mut bad_name = bx(b"name", &bad_name_body);
+        bad_name.extend_from_slice(&p232_data(1, 0, 0, b"v"));
+        let mut bad_itif = bx(b"itif", &[0, 0, 0, 0, 0, 0, 0]);
+        bad_itif.extend_from_slice(&p232_data(1, 0, 0, b"v"));
+        let mut zero_itif = bx(b"itif", &[0, 0, 0, 0, 0, 0, 0, 0]);
+        zero_itif.extend_from_slice(&p232_data(1, 0, 0, b"v"));
+        for (pre, children, label) in [
+            (&[][..], p232_data(6, 0, 0, b"v"), "unknown type 6"),
+            (&[][..], p232_data(999, 0, 0, b"v"), "unknown type 999"),
+            (&[][..], p232_data(1, 0, 0, &[0xFF]), "utf8 invalid"),
+            (&[][..], p232_data(1, 0, 0, &[]), "utf8 empty"),
+            (&[][..], p232_data(2, 0, 0, &[0, b'h', 0]), "utf16 odd"),
+            (
+                &[][..],
+                p232_data(2, 0, 0, &[0xD8, 0x00]),
+                "utf16 unpaired surrogate",
+            ),
+            (&[][..], p232_data(21, 0, 0, &[0; 5]), "int 5 bytes"),
+            (&[][..], p232_data(21, 0, 0, &[]), "int empty"),
+            (&[][..], p232_data(23, 0, 0, &[0; 8]), "float32 8 bytes"),
+            (&[][..], p232_data(24, 0, 0, &[0; 4]), "float64 4 bytes"),
+            (
+                &[][..],
+                p232_data(23, 0, 0, &f32::NAN.to_be_bytes()),
+                "float32 NaN",
+            ),
+            (&[][..], p232_data(65, 0, 0, &[0; 2]), "int8 2 bytes"),
+            (&[][..], p232_data(70, 0, 0, &[0; 4]), "point 4 bytes"),
+            (&[][..], p232_data(79, 0, 0, &[0; 71]), "transform 71 bytes"),
+            (
+                &[][..],
+                p232_data(13, 0, 0, b"\x89PNG\r\n\x1a\n"),
+                "jpeg type png bytes",
+            ),
+            (
+                &[][..],
+                p232_data(14, 0, 0, &[0xFF, 0xD8, 0xFF]),
+                "png type jpeg bytes",
+            ),
+            (
+                &[][..],
+                p232_data(1, u16::from_be_bytes(*b"U\0"), 0, b"v"),
+                "country half code",
+            ),
+            (
+                &[][..],
+                p232_data(1, u16::from_be_bytes(*b"us"), 0, b"v"),
+                "country lowercase",
+            ),
+            (&[][..], p232_data(1, 1, 0, b"v"), "country index no ctry"),
+            (&[][..], p232_data(1, 0, 1, b"v"), "language index no lang"),
+            (
+                &[][..],
+                p232_data(1, 0, 0xFFFF, b"v"),
+                "language packed invalid",
+            ),
+            (
+                &[][..],
+                p232_data(1, 0, u16::from_be_bytes(*b"zz"), b"v"),
+                "language ascii not packed",
+            ),
+            (&[][..], dup_locale, "duplicate type+locale data"),
+            (&[][..], dup_name, "duplicate name child"),
+            (&[][..], unknown_child, "unknown ilst item child"),
+            (&[][..], bad_name, "name invalid utf8"),
+            (&[][..], bad_itif, "itif truncated"),
+            (&[][..], zero_itif, "itif id zero"),
+            (
+                &p232_locale_list(b"ctry", &[&[u16::from_be_bytes(*b"u1")]])[..],
+                p232_data(1, 1, 0, b"v"),
+                "ctry code not letters",
+            ),
+            (
+                &p232_locale_list(b"lang", &[&[0xFFFF]])[..],
+                p232_data(1, 0, 1, b"v"),
+                "lang code packed invalid",
+            ),
+        ] {
+            assert!(
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(pre, &children), ok)
+                )
+                .is_none(),
+                "{label}"
+            );
+        }
+        // Duplicate ctry box, and two items sharing an
+        // itif id / a name, are ambiguous metadata.
+        let mut dup_ctry = p232_locale_list(b"ctry", &[&[us]]);
+        dup_ctry.extend_from_slice(&p232_locale_list(b"ctry", &[&[us]]));
+        assert!(
+            cover_from(
+                "image/heic",
+                &p226_heic(&p232_keys_ilst(&dup_ctry, &p232_data(1, 1, 0, b"v")), ok)
+            )
+            .is_none(),
+            "duplicate ctry"
+        );
+    }
+
+    #[test]
+    fn proof232_heif_colr_code_point_ranges() {
+        // nclx fields are H.273 code points: reserved /
+        // unassigned values name no colour a decoder can
+        // agree on. prof/rICC carry a real ICC profile
+        // (128-byte header, size field, 'acsp').
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let nclx = |p: u16, t: u16, m: u16| {
+            let mut b = b"nclx".to_vec();
+            b.extend_from_slice(&p.to_be_bytes());
+            b.extend_from_slice(&t.to_be_bytes());
+            b.extend_from_slice(&m.to_be_bytes());
+            b.push(0x80);
+            bx(b"colr", &b)
+        };
+        let icc = |kind: &[u8; 4]| {
+            let mut profile = vec![0u8; 128];
+            profile[..4].copy_from_slice(&128u32.to_be_bytes());
+            profile[36..40].copy_from_slice(b"acsp");
+            let mut b = kind.to_vec();
+            b.extend_from_slice(&profile);
+            bx(b"colr", &b)
+        };
+        let build = |prop: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(prop);
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        for (prop, label) in [
+            (nclx(9, 16, 9), "BT2020 PQ"),
+            (nclx(12, 13, 0), "Display P3 identity matrix"),
+            (nclx(2, 2, 2), "unspecified"),
+            (nclx(22, 18, 14), "EBU3213 HLG ICTCP"),
+            (icc(b"prof"), "prof ICC"),
+            (icc(b"rICC"), "rICC ICC"),
+        ] {
+            assert!(cover_from("image/heic", &build(&prop)).is_some(), "{label}");
+        }
+        let mut bad_size = vec![0u8; 128];
+        bad_size[..4].copy_from_slice(&64u32.to_be_bytes());
+        bad_size[36..40].copy_from_slice(b"acsp");
+        let mut bad_acsp = vec![0u8; 128];
+        bad_acsp[..4].copy_from_slice(&128u32.to_be_bytes());
+        for (prop, label) in [
+            (nclx(0, 13, 0), "primaries reserved 0"),
+            (nclx(3, 13, 0), "primaries reserved 3"),
+            (nclx(13, 13, 0), "primaries unassigned 13"),
+            (nclx(21, 13, 0), "primaries unassigned 21"),
+            (nclx(23, 13, 0), "primaries unassigned 23"),
+            (nclx(256, 13, 0), "primaries 256"),
+            (nclx(1, 0, 1), "transfer reserved 0"),
+            (nclx(1, 3, 1), "transfer reserved 3"),
+            (nclx(1, 19, 1), "transfer unassigned 19"),
+            (nclx(1, 255, 1), "transfer 255"),
+            (nclx(1, 13, 3), "matrix reserved 3"),
+            (nclx(1, 13, 15), "matrix unassigned 15"),
+            (nclx(1, 13, 255), "matrix 255"),
+            (bx(b"colr", b"profICCxxxx"), "prof not an ICC profile"),
+            (
+                bx(b"colr", &[b"prof".as_slice(), &bad_size].concat()),
+                "ICC size field mismatch",
+            ),
+            (
+                bx(b"colr", &[b"rICC".as_slice(), &bad_acsp].concat()),
+                "ICC missing acsp",
+            ),
+            (
+                bx(b"colr", &[b"prof".as_slice(), &[0u8; 127]].concat()),
+                "ICC truncated header",
+            ),
+        ] {
+            assert!(cover_from("image/heic", &build(&prop)).is_none(), "{label}");
         }
     }
 }
