@@ -286,13 +286,33 @@ pub fn diff_texts(old: &str, new: &str) -> Diff {
     // no-newline note on the side that lacks it. (When the
     // last lines already differ, ops already carry a change
     // and the markers apply there.)
-    if old_trailing_newline != new_trailing_newline {
-        if let Some(pos) = ops.iter().rposition(|op| {
+    if old_trailing_newline != new_trailing_newline
+        && !old_lines.is_empty()
+        && !new_lines.is_empty()
+    {
+        // The boundary Equal may be last on only one side
+        // (tail lines deleted/inserted after it): converting
+        // just the both-sides case left the marker off the
+        // rendered patch, which then reconstructed the wrong
+        // trailing state (proof14). Convert that Equal to
+        // Delete+Insert, placing each half where its side's
+        // order requires: the Delete stays in place, the
+        // Insert moves past any following Deletes (new side
+        // exhausted) or, when inserts follow, stays before
+        // them. This matches git's rendering.
+        let last_old = old_lines.len() - 1;
+        let last_new = new_lines.len() - 1;
+        if let Some(pos) = ops.iter().position(|op| {
             matches!(op, DiffOp::Equal { old, new }
-                if *old + 1 == old_lines.len() && *new + 1 == new_lines.len())
+                if *old == last_old || *new == last_new)
         }) {
             if let DiffOp::Equal { old, new } = ops[pos] {
-                ops.splice(pos..=pos, [DiffOp::Delete { old }, DiffOp::Insert { new }]);
+                ops[pos] = DiffOp::Delete { old };
+                let mut at = pos + 1;
+                while at < ops.len() && matches!(ops[at], DiffOp::Delete { .. }) {
+                    at += 1;
+                }
+                ops.insert(at, DiffOp::Insert { new });
             }
         }
     }
@@ -812,5 +832,31 @@ mod proof13_tests {
         assert!(d.similarity() < 1.0);
         // CRLF line endings still normalise away.
         assert!(diff_texts("a\r\nb\r\n", "a\nb\n").stats().is_identical());
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_trailing_newline_change_with_tail_edits() {
+        // New side's last line is an Equal with deletes after
+        // it: the no-newline marker must land on an inserted
+        // copy at the end, as git renders it.
+        let d = diff_texts("a\nb\n", "a");
+        let rendered = d.render_unified("old", "new", 3);
+        assert!(
+            rendered.contains("-a\n-b\n+a\n\\ No newline at end of file\n"),
+            "{rendered}"
+        );
+        assert_eq!(d.reconstruct_new(), "a");
+        // Mirror: old last line Equal with inserts after it.
+        let d = diff_texts("a", "a\nb\n");
+        let rendered = d.render_unified("old", "new", 3);
+        assert!(
+            rendered.contains("-a\n\\ No newline at end of file\n+a\n+b\n"),
+            "{rendered}"
+        );
+        assert_eq!(d.reconstruct_new(), "a\nb\n");
     }
 }

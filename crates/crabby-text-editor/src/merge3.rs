@@ -550,12 +550,25 @@ pub fn merge3(
         theirs_trailing
     };
     stats.output_lines = out.len();
-    // Preserve the dominant line ending instead of silently
-    // converting a CRLF file to LF on a clean merge.
-    let ending = majority_ending(base)
-        .or_else(|| majority_ending(ours))
-        .or_else(|| majority_ending(theirs))
-        .unwrap_or("\n");
+    // Line ending by three-way logic, like the trailing
+    // newline: the side that converted endings relative to
+    // base wins. Base-first majority silently discarded a
+    // clean CRLF<->LF conversion (proof14).
+    let (base_e, ours_e, theirs_e) = (
+        majority_ending(base),
+        majority_ending(ours),
+        majority_ending(theirs),
+    );
+    let ending = if ours_e != base_e && theirs_e == base_e {
+        ours_e
+    } else if theirs_e != base_e && ours_e == base_e {
+        theirs_e
+    } else if ours_e == theirs_e {
+        ours_e
+    } else {
+        base_e.or(ours_e).or(theirs_e)
+    }
+    .unwrap_or("\n");
     let mut text = out.join(ending);
     // Key on out, not text: a single empty line joins to ""
     // but its trailing newline is the whole content — gating
@@ -847,5 +860,30 @@ mod proof13_tests {
         let report = crate::conflicts::conflict_report(&m.text);
         assert_eq!(report.total_conflicts, 1, "{}", m.text);
         assert!(report.malformed.is_empty(), "{:?}", report.malformed);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_line_ending_conversion_merges() {
+        let m = merge3("a\nb\n", "a\r\nb\r\n", "a\nb\n", &MergeOptions::default()).unwrap();
+        assert!(m.is_clean());
+        assert_eq!(m.text, "a\r\nb\r\n");
+        let m = merge3(
+            "a\r\nb\r\n",
+            "a\nb\n",
+            "a\r\nb\r\n",
+            &MergeOptions::default(),
+        )
+        .unwrap();
+        assert!(m.is_clean());
+        assert_eq!(m.text, "a\nb\n");
+        // Ending conversion on one side, content edit on the
+        // other: both apply.
+        let m = merge3("a\nb\n", "a\r\nb\r\n", "a\nB\n", &MergeOptions::default()).unwrap();
+        assert!(m.is_clean());
+        assert_eq!(m.text, "a\r\nB\r\n");
     }
 }

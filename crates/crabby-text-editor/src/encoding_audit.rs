@@ -120,7 +120,16 @@ pub fn audit_utf8(bytes: &[u8]) -> Utf8Audit {
             }
         };
         if i + len > scan.len() {
-            record_invalid(&mut audit, i);
+            if audit.truncated {
+                // Sequence straddles the scan cap: truncated,
+                // not invalid — unless the continuation bytes
+                // already visible are wrong (proof14).
+                if scan[i + 1..].iter().any(|cb| !(0x80..=0xBF).contains(cb)) {
+                    record_invalid(&mut audit, i);
+                }
+            } else {
+                record_invalid(&mut audit, i);
+            }
             break;
         }
         let mut cp: u32 = u32::from(b) & (0x7F >> len);
@@ -153,7 +162,9 @@ pub fn audit_utf8(bytes: &[u8]) -> Utf8Audit {
         audit.multibyte_sequences += 1;
         i += len;
     }
-    audit.valid = audit.invalid_sequences == 0;
+    // A truncated scan never examined the tail, so it
+    // cannot claim validity (proof14).
+    audit.valid = audit.invalid_sequences == 0 && !audit.truncated;
     audit
 }
 
@@ -726,5 +737,26 @@ mod proof13_tests {
     fn proof13_utf16_unpaired_offset_counts_bom() {
         let plan = plan_utf16(&[0xFF, 0xFE, 0x00, 0xD8], Endian::Little);
         assert_eq!(plan.unpaired_offsets, vec![2]);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_utf8_audit_truncated_never_valid() {
+        let mut b = vec![b'a'; MAX_AUDIT_BYTES];
+        b.push(0xff);
+        let audit = audit_utf8(&b);
+        assert!(audit.truncated);
+        assert!(!audit.valid, "unscanned tail claimed valid");
+        // A valid sequence straddling the cap is truncated,
+        // not invalid.
+        let mut b = vec![b'a'; MAX_AUDIT_BYTES - 1];
+        b.extend([0xC3, 0xA9]);
+        let audit = audit_utf8(&b);
+        assert!(audit.truncated);
+        assert_eq!(audit.invalid_sequences, 0);
+        assert!(!audit.valid);
     }
 }

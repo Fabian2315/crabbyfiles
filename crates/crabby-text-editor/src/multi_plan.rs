@@ -721,11 +721,10 @@ fn increment_one(
         next.unsigned_abs().to_string().len()
     };
     let prefix_len = if hex {
-        if next < 0 {
-            3 // "-0x"
-        } else {
-            body_start - s // sign? + "0x", as written
-        }
+        // Sign follows the result, `0x`/`0X` casing follows
+        // the original: copying text[s..body_start] kept a
+        // stale '-' when -0x10 crossed zero (proof14).
+        usize::from(next < 0) + 2
     } else if next < 0 {
         1
     } else {
@@ -746,10 +745,9 @@ fn increment_one(
     let mut replacement = String::with_capacity(prefix_len + width.max(digits));
     if hex {
         if next < 0 {
-            replacement.push_str("-0x");
-        } else {
-            replacement.push_str(&text[s..body_start]); // sign? + 0x case
+            replacement.push('-');
         }
+        replacement.push_str(&text[digits_start..body_start]); // 0x case
     } else if next < 0 {
         replacement.push('-');
     }
@@ -1318,5 +1316,19 @@ mod tests {
         let plan = plan_align_carets(text, &[(1, 1), (4, 4)]);
         assert!(plan.is_valid(), "{:?}", plan.errors);
         assert_eq!(apply_plan(text, &plan).unwrap(), "\t\nab  ");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_hex_increment_crossing_zero_drops_sign_keeps_case() {
+        let plan = plan_increment("-0x10", &[(0, 5)], 20);
+        assert_eq!(plan.edits[0].replacement, "0x04");
+        let plan = plan_increment("-0X10", &[(0, 5)], 20);
+        assert_eq!(plan.edits[0].replacement, "0X04");
+        let plan = plan_increment("0X10", &[(0, 4)], -20);
+        assert_eq!(plan.edits[0].replacement, "-0X04");
     }
 }

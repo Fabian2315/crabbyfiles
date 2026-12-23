@@ -318,6 +318,14 @@ impl Crdt {
         let mut anchor = self.anchor_at(at)?;
         // Pre-check seq space so a batch never half-applies.
         self.next_seq.checked_add(chars.len() as u64)?;
+        // Pre-check clock space against the same bound
+        // `integrate` enforces on peers: a remote ts at the
+        // bound pinned the local clock and the next local
+        // insert applied locally but was refused by every
+        // peer (proof14). Refuse the batch whole instead.
+        if self.clock.saturating_add(chars.len() as u64) > u64::MAX - 1_000_000 {
+            return None;
+        }
         let mut ops = Vec::with_capacity(chars.len());
         for ch in chars {
             let id = self.fresh_id()?;
@@ -1755,5 +1763,28 @@ mod tests {
         }
         assert!(Crdt::decode_op("i 1 1 -1 0 97 0").is_some());
         assert!(Crdt::decode_op("d 1 2 1 1").is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_local_insert_never_generates_unreplicable_op() {
+        let mut a = Crdt::new(1);
+        assert_eq!(
+            a.integrate(Op::Insert {
+                id: Id { actor: 2, seq: 1 },
+                after: None,
+                ch: 'a',
+                ts: u64::MAX - 1_000_000,
+            }),
+            Integrated::Applied
+        );
+        // The next local ts would exceed the admission bound
+        // peers enforce, so the batch must refuse whole
+        // instead of applying locally and diverging.
+        assert!(a.insert_local(1, "x").is_none());
+        assert_eq!(a.text(), "a");
     }
 }

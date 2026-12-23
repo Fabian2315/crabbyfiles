@@ -420,12 +420,24 @@ pub fn lz77_stats(tokens: &[Lz77Token]) -> Result<Lz77Stats> {
     for token in tokens {
         match *token {
             Lz77Token::Literal(_) => {
+                if s.input_len >= MAX_OUTPUT {
+                    return err("lz77 output exceeds cap");
+                }
                 s.literal_count += 1;
                 s.input_len += 1;
                 s.packed_len += 2;
             }
             Lz77Token::Match { offset, length } => {
-                if offset == 0 || offset > MAX_LZ77_WINDOW || length == 0 || length > MAX_LZ77_MATCH
+                // Same checks as the decoder, including offset
+                // within output so far and the output cap
+                // (proof14): stats claimed to validate as the
+                // decoder does but accepted both.
+                if offset == 0
+                    || offset > MAX_LZ77_WINDOW
+                    || offset > s.input_len
+                    || length == 0
+                    || length > MAX_LZ77_MATCH
+                    || s.input_len + length > MAX_OUTPUT
                 {
                     return err("lz77 match token out of range");
                 }
@@ -1487,5 +1499,35 @@ mod tests {
             let text = format!("LEAP23-BPE-1\nmerges {n}\n");
             assert!(BpeModel::load(&text).is_err(), "{n}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_lz77_stats_validates_like_decoder() {
+        assert!(lz77_stats(&[Lz77Token::Match {
+            offset: 1,
+            length: 1
+        }])
+        .is_err());
+        assert!(lz77_stats(&[
+            Lz77Token::Literal(b'a'),
+            Lz77Token::Match {
+                offset: 2,
+                length: 1
+            },
+        ])
+        .is_err());
+        let mut tokens = vec![Lz77Token::Literal(b'a')];
+        tokens.extend(std::iter::repeat_n(
+            Lz77Token::Match {
+                offset: 1,
+                length: 258,
+            },
+            MAX_OUTPUT / 258 + 1,
+        ));
+        assert!(lz77_stats(&tokens).is_err());
     }
 }

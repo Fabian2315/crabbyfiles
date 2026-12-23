@@ -650,55 +650,120 @@ pub struct SignatureHelp {
     pub depth: usize,
 }
 
-/// Find the enclosing call at `caret`: scan backwards tracking
-/// paren/bracket depth and strings/comments naively (quotes on
-/// the same line), counting top-level commas for the active
-/// parameter. `None` when not inside a call's parens. The scan
-/// is capped to the last [`MAX_SCAN_BYTES`] before the caret
-/// (same cap as the completion scan): a call whose opening
-/// paren lies further back reports `None` instead of scanning
-/// — and collecting char indices for — unbounded text.
+/// Find the enclosing call at `caret` by scanning forward
+/// over the capped window with a bracket stack, skipping
+/// strings and comments lexically: commas/parens inside
+/// `"x, y"` or `/* ), */` do not count, and `depth` is the
+/// real call nesting (the old backward scan counted string
+/// contents and hardcoded depth 1, proof14). `None` when not
+/// inside a call's parens. The scan is capped to the last
+/// [`MAX_SCAN_BYTES`] before the caret (same cap as the
+/// completion scan): a call whose opening paren lies further
+/// back reports `None` instead of scanning unbounded text.
 pub fn signature_help_at(text: &str, caret: usize) -> Option<SignatureHelp> {
     let caret = snap(text, caret);
     let window_start = snap(text, caret.saturating_sub(MAX_SCAN_BYTES));
     let before = &text[window_start..caret];
-    let mut depth = 0i32;
-    let mut commas = 0usize;
-    for (rel_pos, c) in before.char_indices().rev() {
-        let pos = window_start + rel_pos;
-        match c {
-            ')' | ']' | '}' => depth += 1,
-            '(' => {
-                if depth == 0 {
-                    // Callee: identifier immediately before
-                    // (within the capped window).
-                    let head = before[..rel_pos].trim_end();
-                    let (start, callee) = word_prefix_at(head, head.len());
-                    let _ = start;
-                    if callee.is_empty() {
-                        return None;
+    // (bracket, callee, open offset, top-level commas)
+    let mut stack: Vec<(char, String, usize, usize)> = Vec::new();
+    let bytes = before.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        // Comments.
+        if before[i..].starts_with("//") {
+            i = before[i..].find('\n').map_or(bytes.len(), |e| i + e);
+            continue;
+        }
+        if before[i..].starts_with("/*") {
+            i = before[i + 2..]
+                .find("*/")
+                .map_or(bytes.len(), |e| i + 2 + e + 2);
+            continue;
+        }
+        // Strings / char literals. A single quote only opens
+        // a literal when a closing quote follows on the line
+        // (lifetimes and apostrophes are not strings).
+        if matches!(c, '"' | '`')
+            || (c == '\'' && {
+                let rest = &before[i + 1..];
+                rest.find('\'')
+                    .is_some_and(|e| e <= 10 && !rest[..e].contains('\n'))
+            })
+        {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => i = (i + 2).min(bytes.len()),
+                    b if b == quote => {
+                        i += 1;
+                        break;
                     }
-                    return Some(SignatureHelp {
-                        callee: callee.to_string(),
-                        open_paren: pos,
-                        active_param: commas,
-                        depth: 1,
-                    });
+                    b'\n' if quote != b'`' => break,
+                    _ => i += 1,
                 }
-                depth -= 1;
             }
-            '[' | '{' => {
-                if depth == 0 {
-                    return None; // inside index/block, not a call
+            continue;
+        }
+        match c {
+            '(' | '[' | '{' => {
+                if stack.len() >= 512 {
+                    return None;
                 }
-                depth -= 1;
+                let callee = if c == '(' {
+                    let head = before[..i].trim_end();
+                    word_prefix_at(head, head.len()).1.to_string()
+                } else {
+                    String::new()
+                };
+                stack.push((c, callee, window_start + i, 0));
             }
-            ',' if depth == 0 => commas = commas.saturating_add(1).min(MAX_PARAMS),
-            ';' if depth == 0 => return None, // statement ended
+            ')' | ']' | '}' => {
+                let want = match c {
+                    ')' => '(',
+                    ']' => '[',
+                    _ => '{',
+                };
+                if stack.last().is_some_and(|(open, ..)| *open == want) {
+                    stack.pop();
+                } else if c == ')' {
+                    // Unmatched close: any enclosing call the
+                    // window knows about has ended.
+                    stack.retain(|(open, ..)| *open != '(');
+                }
+            }
+            ',' => {
+                if let Some(top) = stack.last_mut() {
+                    if top.0 == '(' {
+                        top.3 = (top.3 + 1).min(MAX_PARAMS);
+                    }
+                }
+            }
+            ';' => {
+                // Statement ended outside any bracket: a call
+                // opened before it is not enclosing the caret
+                // unless brackets are still open.
+                if stack.is_empty() {
+                    // keep scanning; a later call may open
+                }
+            }
             _ => {}
         }
+        // Advance one whole char.
+        i += before[i..].chars().next().map_or(1, |ch| ch.len_utf8());
     }
-    None
+    let (open, callee, open_paren, commas) = stack.last()?;
+    if *open != '(' || callee.is_empty() {
+        return None;
+    }
+    let depth = stack.iter().filter(|(o, ..)| *o == '(').count();
+    Some(SignatureHelp {
+        callee: callee.clone(),
+        open_paren: *open_paren,
+        active_param: *commas,
+        depth,
+    })
 }
 
 /// Counts-only completion report for the agent facade.
@@ -871,5 +936,26 @@ mod proof13_tests {
         assert_eq!(sig.params.len(), 2, "{sig:?}");
         let sig = Signature::parse("f(c: char = '(', x: i32)").expect("signature");
         assert_eq!(sig.params.len(), 2, "{sig:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_signature_help_strings_and_depth() {
+        let text = "f(\"x, y\", ";
+        let help = signature_help_at(text, text.len()).unwrap();
+        assert_eq!(help.callee, "f");
+        assert_eq!(help.active_param, 1);
+        assert_eq!(help.depth, 1);
+        let text = "f(g(";
+        let help = signature_help_at(text, text.len()).unwrap();
+        assert_eq!(help.callee, "g");
+        assert_eq!(help.depth, 2);
+        // Commas/parens in comments do not count either.
+        let text = "f(a, /* ), */ ";
+        let help = signature_help_at(text, text.len()).unwrap();
+        assert_eq!(help.active_param, 1);
     }
 }

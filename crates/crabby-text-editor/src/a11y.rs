@@ -766,7 +766,9 @@ impl A11yReport {
         self.issues.iter().filter(|i| i.kind == kind).count()
     }
     pub fn is_clean(&self) -> bool {
-        self.total_issues == 0
+        // A truncated audit never examined the tail, so it
+        // cannot claim the document is clean (proof14).
+        !self.truncated && self.total_issues == 0
     }
 }
 
@@ -1360,5 +1362,18 @@ mod proof13_tests {
         let report = audit_accessibility(&"# x\n".repeat(3_000));
         assert_eq!(report.headings, 3_000);
         assert!(report.truncated, "blocks={} capped silently", report.blocks);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_a11y_is_clean_respects_truncation() {
+        let report = A11yReport {
+            truncated: true,
+            ..Default::default()
+        };
+        assert!(!report.is_clean());
     }
 }

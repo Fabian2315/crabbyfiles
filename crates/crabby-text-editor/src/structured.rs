@@ -1152,6 +1152,26 @@ fn xml_name_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | ':' | '-' | '.')
 }
 
+/// XML 1.0 Char production (bounded): tab/LF/CR, and
+/// everything from space up except the noncharacters
+/// U+FFFE/U+FFFF. Literal control characters in content,
+/// CDATA, comments, PIs or attribute values are invalid
+/// even though only numeric references were checked
+/// (proof14).
+fn xml_char_ok(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r') || ((c as u32) >= 0x20 && !matches!(c as u32, 0xFFFE | 0xFFFF))
+}
+
+fn check_xml_chars(sink: &mut DiagSink, chunk: &str, base: usize) {
+    if let Some((i, c)) = chunk.char_indices().find(|(_, c)| !xml_char_ok(*c)) {
+        sink.error(
+            DiagKind::Syntax,
+            base + i,
+            format!("character U+{:04X} is not valid in XML", c as u32),
+        );
+    }
+}
+
 /// Check XML well-formedness: matched tags, quoted unique
 /// attributes, valid entity references, one root element,
 /// comments/CDATA/PI/DOCTYPE handled, depth/size capped.
@@ -1184,6 +1204,7 @@ pub fn check_xml(text: &str) -> StructuredReport {
                 match text[pos + 4..].find("-->") {
                     Some(end) => {
                         let body = &text[pos + 4..pos + 4 + end];
+                        check_xml_chars(&mut sink, body, pos + 4);
                         if body.contains("--") {
                             sink.error(DiagKind::Syntax, pos, "'--' inside XML comment");
                         }
@@ -1199,7 +1220,10 @@ pub fn check_xml(text: &str) -> StructuredReport {
                     sink.error(DiagKind::Syntax, pos, "CDATA section outside root element");
                 }
                 match text[pos + 9..].find("]]>") {
-                    Some(end) => pos += 9 + end + 3,
+                    Some(end) => {
+                        check_xml_chars(&mut sink, &text[pos + 9..pos + 9 + end], pos + 9);
+                        pos += 9 + end + 3;
+                    }
                     None => {
                         sink.error(DiagKind::Syntax, pos, "unterminated CDATA section");
                         break;
@@ -1207,7 +1231,38 @@ pub fn check_xml(text: &str) -> StructuredReport {
                 }
             } else if text[pos..].starts_with("<?") {
                 match text[pos + 2..].find("?>") {
-                    Some(end) => pos += 2 + end + 2,
+                    Some(end) => {
+                        // The PI target must be a valid name;
+                        // targets beginning "xml" are reserved,
+                        // and the XML declaration is only legal
+                        // at offset 0 (proof14).
+                        let body = &text[pos + 2..pos + 2 + end];
+                        check_xml_chars(&mut sink, body, pos + 2);
+                        let (target, _) = read_xml_name(body, 0);
+                        let lower = target.to_ascii_lowercase();
+                        if target.is_empty() {
+                            sink.error(
+                                DiagKind::Syntax,
+                                pos,
+                                "processing instruction without a target",
+                            );
+                        } else if lower.starts_with("xml")
+                            && !(lower == "xml" && target == "xml" && pos == 0)
+                        {
+                            sink.error(
+                                DiagKind::Syntax,
+                                pos,
+                                "processing instruction target is reserved",
+                            );
+                        } else if body[target.len()..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
+                        {
+                            sink.error(DiagKind::Syntax, pos, "malformed processing instruction");
+                        }
+                        pos += 2 + end + 2;
+                    }
                     None => {
                         sink.error(DiagKind::Syntax, pos, "unterminated processing instruction");
                         break;
@@ -1307,9 +1362,11 @@ pub fn check_xml(text: &str) -> StructuredReport {
                 let mut self_closing = false;
                 let mut tag_closed = false;
                 loop {
+                    let ws_start = pos;
                     while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
                         pos += 1;
                     }
+                    let had_ws = pos > ws_start;
                     if pos >= bytes.len() {
                         sink.error(DiagKind::Syntax, start, "unterminated tag");
                         break;
@@ -1326,6 +1383,15 @@ pub fn check_xml(text: &str) -> StructuredReport {
                         break;
                     }
                     let attr_start = pos;
+                    if !had_ws {
+                        // <a b="1"c="2"/> has no separation
+                        // between attributes (proof14).
+                        sink.error(
+                            DiagKind::Syntax,
+                            attr_start,
+                            "attribute without preceding whitespace",
+                        );
+                    }
                     let (attr, next) = read_xml_name(text, pos);
                     pos = next;
                     if attr.is_empty() {
@@ -1370,6 +1436,8 @@ pub fn check_xml(text: &str) -> StructuredReport {
                     pos += 1;
                     let value_start = pos;
                     while pos < bytes.len() && bytes[pos] != quote {
+                        // Whole-char invalid-XML check is done
+                        // on the value slice after the loop.
                         if bytes[pos] == b'<' {
                             sink.error(DiagKind::Syntax, pos, "'<' in attribute value");
                         }
@@ -1386,6 +1454,7 @@ pub fn check_xml(text: &str) -> StructuredReport {
                         );
                         break;
                     }
+                    check_xml_chars(&mut sink, &text[value_start..pos], value_start);
                     pos += 1; // closing quote
                 }
                 if !tag_closed {
@@ -1415,6 +1484,7 @@ pub fn check_xml(text: &str) -> StructuredReport {
                 pos += text[pos..].chars().next().map_or(1, |c| c.len_utf8());
             }
             let chunk = &text[start..pos];
+            check_xml_chars(&mut sink, chunk, start);
             if stack.is_empty() && !chunk.trim().is_empty() {
                 sink.error(
                     DiagKind::Syntax,
@@ -2117,5 +2187,23 @@ mod proof13_tests {
         assert!(!check_xml("<a \u{1f600}=\"1\"/>").valid);
         // Multibyte character data stepped bytewise into the char.
         assert!(check_xml("<a>\u{1f600}</a>").valid);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_xml_invalid_markup_not_valid() {
+        for text in [
+            "<a b=\"1\"c=\"2\"/>",
+            "<??><a/>",
+            "<a>\u{1}</a>",
+            "<a><![CDATA[\u{2}]]></a>",
+            "text<?xml version=\"1.0\"?><a/>",
+        ] {
+            assert!(!check_xml(text).valid, "{text:?} claimed valid");
+        }
+        assert!(check_xml("<?xml version=\"1.0\"?><a b=\"1\" c=\"2\">ok</a>").valid);
     }
 }

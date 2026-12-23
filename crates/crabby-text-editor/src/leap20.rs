@@ -2898,7 +2898,10 @@ impl Rational {
         let (mut n, mut d) = (num / g, den / g);
         if d < 0 {
             n = n.checked_neg().ok_or_else(|| err("rational: overflow"))?;
-            d = -d;
+            // d == i128::MIN has no positive form: plain -d
+            // panicked in debug and wrapped to a negative
+            // denominator in release (proof14).
+            d = d.checked_neg().ok_or_else(|| err("rational: overflow"))?;
         }
         Ok(Rational { num: n, den: d })
     }
@@ -3376,6 +3379,25 @@ fn one_arg<T: Copy>(vals: &[T], name: &str) -> Res<T> {
         Err(err(format!("expression: {name} takes one argument")))
     }
 }
+/// Flatten a left-deep binary chain (`1+1+1+...`, which the
+/// parser builds without charging nesting depth) into its
+/// base and (op, rhs) steps in evaluation order. Evaluating
+/// it recursively charged depth per term, so flat expressions
+/// the parser accepts were refused as "nesting too deep"
+/// (proof14). `None` past a forged-chain cap.
+fn binary_chain(e: &Expr) -> Option<(&Expr, Vec<(char, &Expr)>)> {
+    let mut steps = Vec::new();
+    let mut cur = e;
+    while let Expr::Binary(op, lhs, rhs) = cur {
+        steps.push((*op, rhs.as_ref()));
+        if steps.len() > 8_192 {
+            return None;
+        }
+        cur = lhs;
+    }
+    steps.reverse();
+    Some((cur, steps))
+}
 fn eval_rat(e: &Expr, vars: &HashMap<String, Rational>, depth: usize) -> Res<Rational> {
     reject_if(depth > MAX_DEPTH, "expression: nesting too deep")?;
     match e {
@@ -3395,26 +3417,31 @@ fn eval_rat(e: &Expr, vars: &HashMap<String, Rational>, depth: usize) -> Res<Rat
             })
         }
         Expr::Factorial(inner) => factorial_rational(eval_rat(inner, vars, depth + 1)?),
-        Expr::Binary(op, lhs, rhs) => {
-            let a = eval_rat(lhs, vars, depth + 1)?;
-            let b = eval_rat(rhs, vars, depth + 1)?;
-            match op {
-                '+' => a.add(b),
-                '-' => a.sub(b),
-                '*' => a.mul(b),
-                '/' => a.div(b),
-                '%' => a.rem(b),
-                '^' => {
-                    reject_if(
-                        !b.is_integer(),
-                        "expression: non-integer exponent in exact mode",
-                    )?;
-                    let exp = i32::try_from(b.num)
-                        .map_err(|_| err("expression: exponent out of range"))?;
-                    a.pow(exp)
-                }
-                _ => Err(err("expression: bad operator")),
+        Expr::Binary(..) => {
+            let (base, steps) =
+                binary_chain(e).ok_or_else(|| err("expression: nesting too deep"))?;
+            let mut a = eval_rat(base, vars, depth + 1)?;
+            for (op, rhs) in steps {
+                let b = eval_rat(rhs, vars, depth + 1)?;
+                a = match op {
+                    '+' => a.add(b)?,
+                    '-' => a.sub(b)?,
+                    '*' => a.mul(b)?,
+                    '/' => a.div(b)?,
+                    '%' => a.rem(b)?,
+                    '^' => {
+                        reject_if(
+                            !b.is_integer(),
+                            "expression: non-integer exponent in exact mode",
+                        )?;
+                        let exp = i32::try_from(b.num)
+                            .map_err(|_| err("expression: exponent out of range"))?;
+                        a.pow(exp)?
+                    }
+                    _ => return Err(err("expression: bad operator")),
+                };
             }
+            Ok(a)
         }
         Expr::Call(name, args) => {
             let vals: Vec<Rational> = args
@@ -3505,30 +3532,33 @@ fn eval_f64(e: &Expr, vars: &HashMap<String, f64>, depth: usize) -> Res<f64> {
             }
             finite((1..=v as u32).fold(1.0f64, |a, i| a * i as f64))
         }
-        Expr::Binary(op, lhs, rhs) => {
-            let a = eval_f64(lhs, vars, depth + 1)?;
-            let b = eval_f64(rhs, vars, depth + 1)?;
-            match op {
-                '+' => finite(a + b),
-                '-' => finite(a - b),
-                '*' => finite(a * b),
-                '/' => {
-                    if b == 0.0 {
-                        Err(err("expression: division by zero"))
-                    } else {
-                        finite(a / b)
+        Expr::Binary(..) => {
+            let (base, steps) =
+                binary_chain(e).ok_or_else(|| err("expression: nesting too deep"))?;
+            let mut a = eval_f64(base, vars, depth + 1)?;
+            for (op, rhs) in steps {
+                let b = eval_f64(rhs, vars, depth + 1)?;
+                a = match op {
+                    '+' => finite(a + b)?,
+                    '-' => finite(a - b)?,
+                    '*' => finite(a * b)?,
+                    '/' => {
+                        if b == 0.0 {
+                            return Err(err("expression: division by zero"));
+                        }
+                        finite(a / b)?
                     }
-                }
-                '%' => {
-                    if b == 0.0 {
-                        Err(err("expression: remainder by zero"))
-                    } else {
-                        finite(a % b)
+                    '%' => {
+                        if b == 0.0 {
+                            return Err(err("expression: remainder by zero"));
+                        }
+                        finite(a % b)?
                     }
-                }
-                '^' => finite(a.powf(b)),
-                _ => Err(err("expression: bad operator")),
+                    '^' => finite(a.powf(b))?,
+                    _ => return Err(err("expression: bad operator")),
+                };
             }
+            Ok(a)
         }
         Expr::Call(name, args) => {
             let vals: Vec<f64> = args
@@ -4528,5 +4558,25 @@ mod tests {
             d = DerNode::universal(16, DerContent::Constructed(vec![d]));
         }
         drop(d);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_rational_min_denominator_refused_not_wrapped() {
+        assert!(Rational::new(1, i128::MIN).is_err());
+        assert!(Rational::new(-1, i128::MIN).is_err());
+        let r = Rational::new(2, i128::MIN).unwrap();
+        assert_eq!((r.num, r.den), (-1, 1i128 << 126));
+    }
+    #[test]
+    fn proof14_flat_expression_chain_evaluates() {
+        let text = vec!["1"; 200].join("+");
+        assert_eq!(expr_eval_exact(&text).unwrap().num, 200);
+        assert_eq!(expr_eval_float(&text).unwrap(), 200.0);
+        let text = vec!["2"; 100].join("*");
+        assert!(expr_eval_float(&text).is_ok());
     }
 }

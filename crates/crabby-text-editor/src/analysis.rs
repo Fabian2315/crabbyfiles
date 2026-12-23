@@ -258,6 +258,10 @@ pub fn analyze_text(text: &str) -> DocumentStats {
     };
     let mut unique: HashSet<String> = HashSet::new();
     let mut word_chars_total = 0usize;
+    // True length of the longest word: the stored value is
+    // truncated to 64 chars, and comparing against it let
+    // a later 65-char word replace a 100-char one (proof14).
+    let mut longest_word_chars = 0usize;
     for c in text.chars() {
         stats.chars += 1;
         if !c.is_whitespace() {
@@ -301,7 +305,8 @@ pub fn analyze_text(text: &str) -> DocumentStats {
         stats.words += 1;
         let core_chars = core.chars().count();
         word_chars_total += core_chars;
-        if core_chars > stats.longest_word.chars().count() {
+        if core_chars > longest_word_chars {
+            longest_word_chars = core_chars;
             stats.longest_word = core.chars().take(64).collect();
         }
         unique.insert(core.to_lowercase());
@@ -1965,5 +1970,15 @@ mod tests {
         // Ordinary indented paragraphs still keep their indent.
         let out = rewrap_text("    hello brave new world of ours", 12);
         assert!(out.lines().all(|l| l.starts_with("    ")), "{out:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_longest_word_compares_true_length() {
+        let stats = analyze_text(&format!("{} {}", "a".repeat(100), "b".repeat(65)));
+        assert_eq!(stats.longest_word, "a".repeat(64));
     }
 }
