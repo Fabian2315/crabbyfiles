@@ -104,9 +104,38 @@ inputs refused). Leap-7 added the real host-conditions probe
 conditions with explicit flags overriding, agent
 `host_conditions` verb): battery/AC/link facts are observed,
 metered/user-active/free-disk have no sysfs source and are
-reported unknown, never guessed. GUI wiring and bus
-registration are still owed; nothing executes a plan
-automatically, and non-Linux hosts report all-unknown.
+reported unknown, never guessed. Leap-27 (chief/bos-next12)
+wires the GUI: Updates > Host conditions opens a modal
+dialog with the probe's observed/unknown lines, pending
+count and the Notify-policy consequence, Probe again
+re-reads sysfs, en/es/fr/de chrome, Light/Dark/Glass
+(`--view host` renders it); `store.host_conditions` is on
+the bus (read-only, audited). Leap-28 (chief/bos-next13)
+adds honest Windows/macOS legs: Windows
+GetSystemPowerStatus (AC/battery/charging) +
+GetDiskFreeSpaceExW free disk, macOS allowlisted
+`/usr/bin/pmset -g batt` + statvfs free disk (also closing
+the macOS preflight free-space unknown), Linux sysfs +
+statvfs free disk. Leap-29 adds honest metered/user-active
+legs where an allowlisted unprivileged source exists, with
+a 300-second user-active idle threshold: Linux metered via
+`/usr/bin/nmcli -g connection.metered connection show
+--active` (NetworkManager guesses are named as guesses) and
+user-active via `/usr/bin/loginctl` session IdleHint/
+IdleSinceHint; Windows user-active via GetLastInputInfo/
+GetTickCount; macOS user-active via `/usr/sbin/ioreg -c
+IOHIDSystem -d 1` HIDIdleTime. Commands use absolute paths
+and fixed argv, no shell, bounded output; absence, failure
+or unparseable output leaves the field named unknown.
+Windows/macOS metered remains unknown (WinRT network cost
+and NWPathMonitor expensive-path are not wired). Pure
+parsers are unit-tested; real NetworkManager/logind,
+Windows and macOS hardware proof is still owed. Leap-28 also
+wires bus reads `store.remote_status` (no fetch),
+`store.import_preview` (applies nothing) and
+`store.uninstall_plan` (removes nothing); batch execution
+verbs remain unwired here. Nothing executes a plan
+automatically.
 
 ## Agent API
 
@@ -433,9 +462,11 @@ the journal pin, otherwise rolls the unrecorded items back
 (the batch lands whole or not at all), and refuses with the
 journal kept on version drift, a recorded item whose
 artifact no longer verifies, or unknown files in a rollback
-target. GUI batch install landed in Leap-26 (below),
-bus registration with it. Nothing downloads or
-executes an installer.
+target. GUI batch install landed in Leap-26 (below; the
+bos-next branch closes the same gap in Leap-32), bus
+registration with it. Leap-29 adds the single-app GUI
+artifact picker below; nothing downloads or executes an
+installer.
 
 ## Agent on-disk batch verbs + GUI batch recovery (Leap-25)
 
@@ -521,8 +552,318 @@ no version at all in the optional planner, the signed
 single-install gate, and batch resolution blockers, instead
 of blaming the offered/installed build.
 
+Leap-29 adds a single-app **Install from file...** dialog on
+the detail page: bounded newest-first picker over regular
+non-symlink files in `~/Downloads` (typed filter, click or
+Up/Down to pick, typed paths elsewhere allowed, AT SetText),
+then Verify before Confirm can arm. Verification requires a
+signature-verified manifest entry for the selected app, no
+revocation, a strictly newer version (no downgrade or
+same-version reinstall), update policy and signed
+dependency/conflict gates, and an existing regular
+non-symlink file whose exact size and SHA-256 match the
+signed entry. Confirm re-checks app/path, then installs
+through the existing journaled staging path, which
+re-verifies before landing; the artifact is never executed.
+Demo/plan/rollback demo modes refuse execution and persist
+nothing. With no production server/key configured, the
+shipped GUI will often honestly refuse until a verified
+manifest is loaded. Still owed: GUI batch install/uninstall
+dialogs and batch bus registration (deliberately untouched
+in Leap-29), plus real signed-manifest/Downloads and
+Windows/macOS proof for the picker.
+
+Leap-30 adds updates depth: an aggregated updates report
+(`update_plan::build_updates_report`) over evaluated offers
+— security/revoked first, ordinary offers, held offers
+named with their policy reason, download totals over
+installable rows only with delta savings — surfaced in a
+GUI **Update plan** modal on the Updates view (honest
+no-verified-manifest state), CLI `--updates-report
+--manifest-file <signed> --pubkey <hex> [--installed ...]`,
+and the sensitive read bus verb `store.updates_report`.
+Plan only everywhere: nothing downloads or installs, and
+batch surfaces were deliberately untouched.
+
+Leap-31 adds library integrity depth: a Library **Audit
+detail...** modal (full bounded findings, manifest-checked
+vs self-consistent honesty, two-step reclaim inside the
+modal; demo fixture reclaim refuses and deletes nothing)
+and agent/bus verbs `store.library_audit` (sensitive read,
+exact totals, bounded finding labels, paths withheld) and
+`store.reclaim_library` (destructive, confirmation-gated,
+approver plan names reclaimable count/bytes, optional
+expected-bytes binding refuses a changed reclaim set;
+re-audits from disk, current install/unknown files/
+symlinks never removed, malformed state refuses). Batch
+surfaces were deliberately untouched then; Leap-32
+(below) wires them.
+
+Leap-32 closes the batch GUI/bus gap: a Batch dialog on
+the Updates and Library views (mode toggle install/
+uninstall, pick list, whole-batch plan lines, two-step
+Plan -> Confirm bound to mode + picks + plan summary;
+changing picks or mode voids the plan) executes the
+journaled on-disk executors — install from Downloads
+artifacts verified size/SHA-256 against the signed entry
+for every needed app, uninstall dependents-first under
+the plan — with demo/preview/malformed-state refusals and
+nothing executed from artifacts. The six facade batch
+verbs are registered on the bus (`store.install_batch`,
+`store.uninstall_batch`, `store.install_batch_on_disk`,
+`store.uninstall_batch_on_disk`,
+`store.recover_install_batch_on_disk`,
+`store.recover_uninstalls_on_disk`; destructive,
+confirmation-gated, approver plan names apps and
+artifact files; artifacts are `app_id=/absolute/path`
+references re-verified against the signed manifest;
+on-disk verbs refuse until a host configures a store
+home via `StoreApp::with_store_home`). Still owed:
+production signed manifest/server and real
+Downloads/Windows/macOS proof for the dialog.
+
+Leap-32 also adds wishlist / collections: a local-only
+list of wished catalog apps grouped by named collection
+(`src/wishlist.rs`; strict atomic 0600 `wishlist.txt` in
+the store home, symlink/corrupt/oversized refused, 256
+entry bound refuses rather than clamps). Detail >
+Wishlist... opens a modal dialog (collection cycling
+Later/Work/Personal, toggle rows, en/es/fr/de,
+Light/Dark/Glass, demo fixture refuses toggles and
+persists nothing); CLI `--wishlist [--home <dir>]` and
+`--wishlist-toggle <app-id> [--collection <name>]`; bus
+`store.wishlist_list` (sensitive read) and
+`store.wishlist_toggle` (confirmation-gated, approver
+plan names app + collection; both refuse without a host
+store home). Wishing downloads, installs and transmits
+nothing; there is no account, sharing or sync backend.
+
+Leap-33 adds ratings/reviews + moderation and a download
+queue, both local-only. Reviews (`src/reviews.rs`):
+pending/approved/flagged/rejected states with legal
+transitions only, one active review per author per app,
+approved-only star aggregates, strict atomic 0600
+`reviews.txt` in the store home (symlink/corrupt/
+oversized refused); Detail > Reviews dialog (submit a
+local 5-star review landing pending, approve first
+pending; demo fixture refuses and persists nothing;
+en/es/fr/de), CLI `--reviews [--app-id <id>]`,
+`--review-submit <app-id> --author/--stars/--title/
+--body`, `--review-moderate <review-id> --state <state>`;
+bus `store.reviews_list` (sensitive read, user-written
+text) + `store.review_submit` + `store.review_moderate`
+(confirmation-gated). Nothing is published, transmitted
+or synced; there is no account or moderation backend.
+Download queue (`src/download_queue.rs`): persisted
+queue state (queued/active/paused/verifying/ready/
+failed/cancelled, size/hash integrity states,
+pause/resume/retry, priority + concurrency bounds, ETA;
+strict atomic 0600 `download-queue.txt`, a forged Ready
+without hash-ok refuses on load); Detail > Download
+queue dialog (enqueue selected app, pause/resume;
+demo fixture refuses and persists nothing; en/es/fr/de),
+CLI `--download-queue` and
+`--download-queue-apply <action>` (shared action
+spelling), bus `store.download_queue_list` (sensitive
+read) + `store.download_queue_apply`
+(confirmation-gated). State only: the queue downloads,
+installs and executes nothing; bytes still move through
+the verified-manifest download path and install stays a
+separate step. Still owed: production server/signing,
+review publication backend, queue fetcher wiring and
+real Windows/macOS proof.
+
+Leap-34 adds per-app storage usage + clear-cache plan and
+gift/redeem code plans, both local-only. Storage
+(`src/storage_usage.rs`): recorded sizes by category
+(app/cache/logs/data/documents/downloads) with safe
+(cache/logs) vs unsafe clear classification, two-step
+clear plan naming exact targets/bytes, strict atomic
+0600 `storage-usage.txt`; Detail > Storage dialog
+(en/es/fr/de), CLI `--storage`, `--storage-record
+<app-id> --sizes app=N,cache=N,...`,
+`--storage-clear-plan [--confirm]`; bus
+`store.storage_usage_list` (sensitive read) +
+`store.storage_clear_cache_plan` (confirmation-gated).
+Live measurement + safe executor (2026-12-22, chief
+lane 4): canonical roots under the store home
+(`install/<app-id>` for the app category,
+`app-storage/<app-id>/<category>` for the rest) are
+walked with entry/depth bounds, symlinks never
+followed; CLI `--storage-measure <app-id>` records
+present categories, `--storage-clear [--app-id <id>]`
+is a live dry-run without `--confirm` and with it
+clears cache/logs contents only (preflighted; symlinked
+or escaping roots, symlinks/special files inside, and
+out-of-bounds trees refuse with nothing deleted; app
+data, documents, downloads and binaries are never
+touched, roots are kept empty); bus
+`store.storage_measure` + `store.storage_clear_cache`
+(both confirmation-gated). Planning still deletes
+nothing. Gift codes
+(`src/gift_redeem.rs`): `CRAB-XXXX-XXXX-XXXX` format +
+checksum validation and redeem plans
+(planned/cancelled/redeemed-elsewhere) in strict atomic
+0600 `gift-redeem-plans.txt`, masked code only — codes
+are never stored or logged; Detail > Gift code dialog,
+CLI `--gift-validate/--gift-plan/--gift-plans`, bus
+`store.gift_code_validate` (sensitive read) +
+`store.gift_redeem_plan` (confirmation-gated). No
+account/balance backend exists; nothing is redeemed or
+credited. Still owed: live size measurement + clear
+executor, gift backend, production server/signing, real
+Windows/macOS proof.
+
 ## Tests
 
 ```sh
 cargo test --manifest-path crates/crabby-store/Cargo.toml
 ```
+
+## Leap-35 sharing + bundles
+
+Library/family sharing records (owned/shared-out/
+shared-in/borrowed/revoked, member cap 6, share plans)
+and app bundles with complete-my-bundle quotes/plans
+live in `sharing.txt` / `bundles.txt` (strict atomic
+0600) behind Detail > Sharing / Bundles dialogs, CLI
+`--sharing*` / `--bundle*`, and bus `store.sharing_list`
++ `store.sharing_plan` / `store.bundle_quote` +
+`store.bundle_plan`. Local records and quotes only: no
+family backend, checkout or payment exists, so nobody is
+granted access and plans buy nothing.
+
+## Leap-36 price history + sale alerts
+
+Recorded price observations (current/lowest/highest per
+app) and sale-alert rules (armed/triggered/paused/
+expired) live in `price-history.txt` (strict atomic
+0600) behind Detail > Price history, CLI
+`--price-history` / `--price-record` / `--price-alert`,
+and bus `store.price_history_list` +
+`store.price_alert_plan`. Local records only: no price
+feed, account or notification backend exists, so nobody
+is notified and nothing is bought.
+
+## Leap-37 app detail media + declarations
+
+Recorded media gallery items (kind, local label, alt
+text, dimensions), permission declarations and privacy
+declarations live in `app-detail.txt` (strict atomic
+0600) behind Detail > Media + privacy, CLI
+`--app-detail` / `--detail-media` /
+`--detail-permission` / `--detail-privacy` /
+`--detail-plan`, and bus `store.app_detail_list` +
+`store.app_detail_declare`. Declarations only: no store
+server, review process or runtime permission backend
+exists, so nothing is verified against an app binary,
+published or granted, and remote media is refused
+(nothing is fetched).
+
+## Leap-38 install size + device compatibility
+
+Recorded per-app requirements (download/install/peak
+bytes, OS + minimum version, architectures, memory,
+display, touch) and a recorded device profile live in
+`compat.txt` (strict atomic 0600) behind Detail > Size +
+compatibility, CLI `--compat` / `--compat-device` /
+`--compat-require` / `--compat-check`, and bus
+`store.app_compat_check` + `store.app_compat_record`.
+Recorded facts only: no device is probed, no store server
+backs the requirements, and checking downloads and
+installs nothing (the verified-install disk preflight
+still runs before any download).
+
+Editorial collections (draft/published/archived lifecycle,
+publish readiness) live in `editorial.txt` and parental
+controls / age ratings (family profiles, per-app ratings,
+approval decisions, named blockers) in `parental.txt`
+(both strict atomic 0600) behind the detail-view dialogs,
+CLI `--editorial*` / `--parental*`, and bus
+`store.editorial_list` + `store.editorial_record` +
+`store.parental_check` + `store.parental_approve`.
+Recorded facts only: no store server publishes or
+features collections, no age or identity is verified, no
+PIN exists in the model, and checking installs and buys
+nothing.
+
+Pre-orders (offer lifecycle, local reservations, release
+readiness/amount-due plan) live in `preorder.txt` and
+add-ons/DLC (catalog, ownership transitions, collection
+quote, base-version install plan) in `addons.txt` (both
+strict atomic 0600) behind the detail-view dialogs, CLI
+`--preorder*` / `--addons` + `--addon-*`, and bus
+`store.preorder_list` + `store.preorder_record` +
+`store.addons_list` + `store.addons_record`. Local
+records only: no store server, checkout or entitlement
+backend backs them, and nothing is charged, reserved
+with a publisher, granted, downloaded or installed.
+
+Update-notes diff (added/removed/unchanged release
+notes between two versions, security highlighting)
+lives in `update-notes-diff.txt` and sandbox grants
+(per-app permission scope/state/expiry with legal
+transitions and sensitive findings) in
+`sandbox-grants.txt` (both strict atomic 0600) behind
+the detail-view dialogs, CLI `--update-notes-diff` /
+`--sandbox-grants`, and bus
+`store.update_notes_diff_list` +
+`store.update_notes_diff_record` +
+`store.sandbox_grants_list` +
+`store.sandbox_grants_record`. Local records/decisions
+only: no store server backs the notes, no update is
+downloaded or installed, and no live host grant is
+issued, revoked or enforced.
+
+Developer responses (response lifecycle with templates
+and unanswered-low-rating audit) live in
+`dev-responses.txt` and search filters/facets (strict
+filter model with facet counts over recorded entries)
+in `search-facets.txt` (both strict atomic 0600) behind
+the detail-view dialogs, CLI `--dev-responses` /
+`--search-facets`, and bus `store.dev_responses_list` +
+`store.dev_responses_record` + `store.search_facets_list`
++ `store.search_facets_record`. Local records/models
+only: nothing is published, no reviewer is contacted,
+and no server is searched.
+
+Bundle depth (bundle updates, pro-rata-capped
+partial-refund plans and gifting plans over the Leap-35
+complete-my-bundle quote) lives in `bundle-depth.txt`
+and currency/region pricing (per-region price records,
+conversion estimates labelled with rate source/date,
+availability and tax-inclusive flags, price audit) in
+`region-pricing.txt` (both strict atomic 0600) behind
+the detail-view dialogs, CLI `--bundle-depth` /
+`--region-pricing`, and bus `store.bundle_depth_list` +
+`store.bundle_depth_record` + `store.region_pricing_list`
++ `store.region_pricing_record`. Local models only: no
+checkout, refund or gift is executed, no live rate is
+fetched and nothing is charged.
+
+Leap-44: subscriptions recorded model (plan, period,
+price, state, renewal day, auto-renew, seats) behind
+the detail Subscriptions dialog, `--subscriptions`
+CLI and `store.subscriptions_list` +
+`store.subscriptions_record`. Local model only: no
+server is contacted and nothing is charged, renewed
+or cancelled.
+
+Leap-45: update scheduling and family purchase
+approvals recorded models (per-app windows with
+metered/battery rules; approval lifecycle with
+approver roles and expiry), detail dialogs, CLI and
+agent verbs, 0600 sidecars. Local models only:
+nothing is downloaded, installed or charged, and no
+PIN or payment is taken.
+
+Leap-46: download history and developer
+verification plan recorded models (finished
+downloads with totals/prune plan; verification
+checklist with legal transitions and submit plan),
+detail dialogs, CLI and agent verbs, 0600
+sidecars. Local models only: nothing is
+downloaded, deleted or submitted, and no store
+server verifies anyone.
+
+Leap-47: ratings histogram recorded model (one-to-five star buckets, average, low-sample/skew audit, display plan), detail dialog, CLI and agent verbs, 0600 sidecar. Local model only: no rating is fetched.
