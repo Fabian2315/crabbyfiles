@@ -93,8 +93,53 @@ impl Default for EnforcedLockPolicy {
     }
 }
 
+/// Canonical unsigned decimal as the shell writer emits:
+/// digits only, no sign, no leading zeros except `0` itself.
+/// `-1`/`+0`/`00` are not writer output; clamping `-1` to 0
+/// would turn a corrupt idle row into idle-lock disabled.
+fn parse_canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Canonical signed decimal (dynamic-lock RSSI): optional `-`
+/// on a non-zero magnitude, no `+`, no leading zeros.
+fn parse_canonical_i64(s: &str) -> Option<i64> {
+    let mag = s.strip_prefix('-').unwrap_or(s);
+    let v = parse_canonical_u64(mag)?;
+    if s.starts_with('-') {
+        if v == 0 {
+            return None;
+        }
+        i64::try_from(v).ok().map(|v| -v)
+    } else {
+        i64::try_from(v).ok()
+    }
+}
+
+fn parse_flag(s: &str) -> Option<bool> {
+    match s {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
 impl EnforcedLockPolicy {
     pub fn from_text(text: &str) -> EnforcedLockPolicy {
+        // Writer shape is LF lines, no blanks, known keys only:
+        // CRLF/blank/unknown-row files are foreign, and honouring
+        // a weakened row from one is exactly the forgery shape.
+        if text.contains('\r')
+            || !text.ends_with('\n')
+            || !(2..=257).contains(&text.lines().count())
+            || text.lines().skip(1).any(|l| l.is_empty())
+        {
+            return EnforcedLockPolicy::default();
+        }
         let mut lines = text.lines();
         // Header must match exactly; anything else is not a
         // policy file we trust (fail closed to defaults).
@@ -105,15 +150,64 @@ impl EnforcedLockPolicy {
             from_file: true,
             ..EnforcedLockPolicy::default()
         };
+        // The writer emits each key once. A differing duplicate
+        // is a splice of two policies: neither first-wins nor
+        // last-wins may honour a weakened row (idle-off,
+        // previews shown) from it, so defaults whole.
+        // Identical duplicates carry no ambiguity.
+        let mut seen: Vec<(&str, Vec<&str>)> = Vec::new();
         for line in lines.take(256) {
             let parts: Vec<&str> = line.split('\t').collect();
+            let Some(key) = parts.first().copied() else {
+                continue;
+            };
+            if !matches!(
+                key,
+                "idle"
+                    | "lock_on_sleep"
+                    | "require"
+                    | "dynamic"
+                    | "attempts"
+                    | "methods"
+                    | "preview"
+                    | "media"
+                    | "widgets"
+            ) {
+                return EnforcedLockPolicy::default();
+            }
+            // Exact writer arity per key: a row with missing or
+            // extra fields is foreign shape, defaults whole.
+            let arity_ok = match key {
+                "dynamic" => parts.len() == 4,
+                "attempts" => parts.len() == 3,
+                _ => parts.len() == 2,
+            };
+            if !arity_ok {
+                return EnforcedLockPolicy::default();
+            }
+            if let Some((_, prior)) = seen.iter().find(|(k, _)| *k == key) {
+                if *prior != parts {
+                    return EnforcedLockPolicy::default();
+                }
+                continue;
+            }
+            seen.push((key, parts.clone()));
             match parts.as_slice() {
                 ["idle", v] => {
-                    if let Ok(n) = v.parse::<i64>() {
-                        p.idle_timeout_secs = n.clamp(0, MAX_IDLE_TIMEOUT_SECS);
+                    // Out-of-range is not writer output: keep the
+                    // restrictive default rather than clamping a
+                    // forged huge idle down to a still-weak 24h.
+                    if let Some(n) =
+                        parse_canonical_u64(v).filter(|n| *n <= MAX_IDLE_TIMEOUT_SECS as u64)
+                    {
+                        p.idle_timeout_secs = n as i64;
                     }
                 }
-                ["lock_on_sleep", v] => p.lock_on_sleep = *v != "0",
+                ["lock_on_sleep", v] => {
+                    if let Some(on) = parse_flag(v) {
+                        p.lock_on_sleep = on;
+                    }
+                }
                 ["require", v] => {
                     p.require_sign_in_after_sleep = match *v {
                         "always" => RequireSignIn::Always,
@@ -122,19 +216,49 @@ impl EnforcedLockPolicy {
                         _ => RequireSignIn::Always,
                     };
                 }
-                ["dynamic", on, _rssi, _grace] => p.dynamic_lock = *on == "1",
-                ["attempts", max, base] => {
-                    if let Ok(n) = max.parse::<u32>() {
-                        p.max_attempts = n.clamp(1, 20);
+                ["dynamic", on, rssi, grace] => {
+                    // The whole row must be writer-shaped; a
+                    // garbage RSSI/grace is not a dynamic-lock
+                    // policy anyone configured.
+                    if let (Some(on), Some(rssi), Some(grace)) = (
+                        parse_flag(on),
+                        parse_canonical_i64(rssi).filter(|n| (-120..=-30).contains(n)),
+                        parse_canonical_u64(grace).filter(|n| *n <= 3600),
+                    ) {
+                        let _ = (rssi, grace);
+                        p.dynamic_lock = on;
                     }
-                    if let Ok(n) = base.parse::<i64>() {
-                        p.base_lockout_secs = n.clamp(1, MAX_LOCKOUT_SECS);
+                }
+                ["attempts", max, base] => {
+                    // Whole row in writer range or defaults whole:
+                    // clamping attempts 21+ down to 20 (or base
+                    // 3601 to 3600) honours a forged weakening
+                    // the writer never emitted.
+                    if let (Some(max), Some(base)) = (
+                        parse_canonical_u64(max).filter(|n| (1..=20).contains(n)),
+                        parse_canonical_u64(base)
+                            .filter(|n| (1..=MAX_LOCKOUT_SECS as u64).contains(n)),
+                    ) {
+                        p.max_attempts = max as u32;
+                        p.base_lockout_secs = base as i64;
                     }
                 }
                 ["methods", v] => {
-                    let set: BTreeSet<String> = v
-                        .split(',')
-                        .filter(|m| {
+                    // Exact token list: empty elements, unknown
+                    // tokens, or duplicates are not writer
+                    // output; keep the default method set whole
+                    // rather than honouring a subset.
+                    if v.is_empty() {
+                        // Writer empty set: no method configured.
+                        // Defaulting to password would invent one.
+                        p.configured_methods = BTreeSet::new();
+                        continue;
+                    }
+                    let tokens: Vec<&str> = v.split(',').collect();
+                    let set: BTreeSet<String> = tokens.iter().map(|m| m.to_string()).collect();
+                    if !tokens.is_empty()
+                        && set.len() == tokens.len()
+                        && tokens.iter().all(|m| {
                             matches!(
                                 *m,
                                 "password"
@@ -144,9 +268,7 @@ impl EnforcedLockPolicy {
                                     | "picture-password"
                             )
                         })
-                        .map(str::to_string)
-                        .collect();
-                    if !set.is_empty() {
+                    {
                         p.configured_methods = set;
                     }
                 }
@@ -158,8 +280,16 @@ impl EnforcedLockPolicy {
                         _ => PreviewMode::HideAll,
                     };
                 }
-                ["media", v] => p.media_controls_on_lock = *v == "1",
-                ["widgets", v] => p.widgets_on_lock = *v == "1",
+                ["media", v] => {
+                    if let Some(on) = parse_flag(v) {
+                        p.media_controls_on_lock = on;
+                    }
+                }
+                ["widgets", v] => {
+                    if let Some(on) = parse_flag(v) {
+                        p.widgets_on_lock = on;
+                    }
+                }
                 _ => {}
             }
         }
@@ -167,15 +297,46 @@ impl EnforcedLockPolicy {
     }
 
     pub fn load_from(path: &std::path::Path) -> EnforcedLockPolicy {
-        // Bounded read: a policy file is a few hundred bytes; a
-        // huge file is not one and must not be slurped whole.
-        let Ok(meta) = std::fs::metadata(path) else {
+        // Guarded bounded read (family-gate pattern): no-follow,
+        // non-blocking open so a symlinked policy or a fifo at
+        // the policy path refuses instead of redirecting or
+        // blocking the greeter; regular files only; group/world-
+        // writable is forgeable by others, so defaults win;
+        // cap+1 bytes so oversize is proven, never truncated
+        // into a parseable prefix or slurped unbounded.
+        use std::io::Read;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let flags = 0o400000 | 0o4000;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let flags = 0x0100 | 0x0004;
+            options.custom_flags(flags);
+        }
+        let Ok(file) = options.open(path) else {
             return EnforcedLockPolicy::default();
         };
-        if meta.len() > 64 * 1024 {
+        let Ok(meta) = file.metadata() else {
+            return EnforcedLockPolicy::default();
+        };
+        if !meta.is_file() {
             return EnforcedLockPolicy::default();
         }
-        std::fs::read_to_string(path)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o022 != 0 {
+                return EnforcedLockPolicy::default();
+            }
+        }
+        let mut buf = Vec::new();
+        if file.take(64 * 1024 + 1).read_to_end(&mut buf).is_err() || buf.len() > 64 * 1024 {
+            return EnforcedLockPolicy::default();
+        }
+        String::from_utf8(buf)
             .map(|t| EnforcedLockPolicy::from_text(&t))
             .unwrap_or_default()
     }
@@ -222,8 +383,46 @@ impl EnforcedLockPolicy {
     pub fn redact(&self, sender: &str, title: &str, body: &str) -> (String, String) {
         match self.preview_mode {
             PreviewMode::HideAll => ("Notification".into(), String::new()),
-            PreviewMode::ShowSenderOnly => (sender.to_string(), String::new()),
-            PreviewMode::ShowAll => (title.to_string(), body.to_string()),
+            PreviewMode::ShowSenderOnly => {
+                // Sender is readout text: escapes/invisibles must
+                // not reach the lock surface through redaction.
+                let clean: String = sender
+                    .chars()
+                    .filter(|c| !c.is_control() && !crate::is_format_spoof(*c))
+                    .take(80)
+                    .collect();
+                let clean = clean.trim().to_string();
+                (
+                    if clean.is_empty() {
+                        "Notification".into()
+                    } else {
+                        clean
+                    },
+                    String::new(),
+                )
+            }
+            PreviewMode::ShowAll => {
+                // Opt-in content is still readout text: escapes
+                // and invisibles must not reach the lock surface,
+                // and length is capped like the sender path.
+                let clean = |s: &str, cap: usize| {
+                    s.chars()
+                        .filter(|c| !c.is_control() && !crate::is_format_spoof(*c))
+                        .take(cap)
+                        .collect::<String>()
+                        .trim()
+                        .to_string()
+                };
+                let title = clean(title, 80);
+                (
+                    if title.is_empty() {
+                        "Notification".into()
+                    } else {
+                        title
+                    },
+                    clean(body, 280),
+                )
+            }
         }
     }
 
@@ -236,7 +435,7 @@ impl EnforcedLockPolicy {
             } else {
                 "defaults (no policy file)"
             },
-            if self.idle_timeout_secs == 0 {
+            if self.idle_timeout_secs <= 0 {
                 "off".to_string()
             } else {
                 format!("{}s", self.idle_timeout_secs)
@@ -266,28 +465,52 @@ impl EnforcedLockPolicy {
 /// `$CRABBY_SHELL_DATA_DIR/lock-policy.txt`, else the shell
 /// data dir under XDG/HOME (mirrors crabby-shell::data_dir).
 pub fn lock_policy_path() -> PathBuf {
-    if let Ok(p) = std::env::var("CRABBY_LOCK_POLICY_FILE") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
+    lock_policy_path_from(
+        std::env::var("CRABBY_LOCK_POLICY_FILE").ok().as_deref(),
+        std::env::var("CRABBY_SHELL_DATA_DIR").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+        std::env::var("XDG_DATA_HOME").ok().as_deref(),
+    )
+}
+
+/// Pure core of [`lock_policy_path`]. Absolute bases only: a
+/// relative env/XDG/HOME value would resolve the enforced
+/// policy into the greeter's cwd, where a planted file could
+/// weaken locking; with no absolute base the path is under
+/// `/nonexistent`, so defaults apply (lock live.rs pattern).
+pub fn lock_policy_path_from(
+    env_file: Option<&str>,
+    shell_data_dir: Option<&str>,
+    home: Option<&str>,
+    xdg_data: Option<&str>,
+) -> PathBuf {
+    // Absolute is not enough: `..`/`.` detours and control or
+    // format characters in a base path are not writer/home shape.
+    fn clean_abs(p: &str) -> bool {
+        p.len() > 1
+            && std::path::Path::new(p).is_absolute()
+            && !p
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_spoof(c))
+            && p.split('/')
+                .skip(1)
+                .all(|part| !part.is_empty() && part != "." && part != "..")
     }
-    if let Ok(p) = std::env::var("CRABBY_SHELL_DATA_DIR") {
-        if !p.is_empty() {
-            return PathBuf::from(p).join("lock-policy.txt");
-        }
+    if let Some(p) = env_file.filter(|p| clean_abs(p)) {
+        return PathBuf::from(p);
     }
-    std::env::var("XDG_DATA_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
+    if let Some(dir) = shell_data_dir.filter(|p| clean_abs(p)) {
+        return PathBuf::from(dir).join("lock-policy.txt");
+    }
+    let data = xdg_data
+        .filter(|s| clean_abs(s))
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var("HOME")
-                .ok()
+            home.filter(|h| clean_abs(h))
                 .map(|h| PathBuf::from(h).join(".local/share"))
         })
-        .unwrap_or_else(|| PathBuf::from(".local/share"))
-        .join("crabby-shell")
-        .join("lock-policy.txt")
+        .unwrap_or_else(|| PathBuf::from("/nonexistent/.local/share"));
+    data.join("crabby-shell").join("lock-policy.txt")
 }
 
 pub fn load_enforced() -> EnforcedLockPolicy {
@@ -341,7 +564,184 @@ mod tests {
         );
         assert_eq!(p.idle_timeout_secs, 900);
         assert_eq!(p.preview_mode, PreviewMode::HideAll);
-        assert_eq!(p.max_attempts, 1);
+        assert_eq!(p.max_attempts, 5); // proof140: 0 is not writer output, no clamp
         assert!(p.method_allowed("password"));
+    }
+
+    #[test]
+    fn proof37_appended_rows_cannot_weaken_policy() {
+        // Differing duplicate keys poison the file whole
+        // (proof173): an appended forged row cannot disable
+        // idle/sleep locking or show previews, and neither
+        // can the strict rows it was spliced onto be honoured.
+        let p = EnforcedLockPolicy::from_text(
+            "crabby-lock-policy\t1\nidle\t300\nlock_on_sleep\t1\nrequire\talways\npreview\thide\nmethods\tpassword\nidle\t0\nlock_on_sleep\t0\nrequire\tnever\npreview\tshow\nmethods\tpin\n",
+        );
+        assert!(!p.from_file);
+        assert_eq!(p.idle_timeout_secs, 900);
+        assert!(p.lock_on_sleep);
+        assert_eq!(p.require_sign_in_after_sleep, RequireSignIn::Always);
+        assert_eq!(p.preview_mode, PreviewMode::HideAll);
+        assert!(p.method_allowed("password") && !p.method_allowed("pin"));
+        // Non-canonical numerics keep restrictive defaults:
+        // -1 must not clamp to idle-off, +0/00 are not writer output.
+        for bad in ["-1", "+0", "00", " 0"] {
+            let p = EnforcedLockPolicy::from_text(&format!("crabby-lock-policy\t1\nidle\t{bad}\n"));
+            assert_eq!(p.idle_timeout_secs, 900, "idle {bad:?}");
+        }
+        let p = EnforcedLockPolicy::from_text(
+            "crabby-lock-policy\t1\nattempts\t-1\t-5\nlock_on_sleep\tbanana\nmedia\tbanana\ndynamic\t1\tbanana\t30\nmethods\tpassword,,pin\n",
+        );
+        assert_eq!((p.max_attempts, p.base_lockout_secs), (5, 30));
+        assert!(p.lock_on_sleep && p.media_controls_on_lock);
+        assert!(!p.dynamic_lock, "garbage rssi row is not dynamic lock");
+        assert!(p.method_allowed("password") && !p.method_allowed("pin"));
+        // Relative env/XDG/HOME never resolve into the cwd.
+        let path = lock_policy_path_from(
+            Some("relative/policy.txt"),
+            Some("relative-data"),
+            Some("relative-home"),
+            Some("relative-xdg"),
+        );
+        assert!(path.is_absolute(), "{path:?}");
+        assert!(!path.starts_with("relative"));
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_policy_shape_and_redact_and_paths() {
+        // CRLF / blank / unknown rows are not writer output: defaults whole,
+        // never a weakened idle/preview honoured from a foreign file.
+        for text in [
+            "crabby-lock-policy\t1\r\nidle\t0\r\npreview\tshow\r\n",
+            "crabby-lock-policy\t1\n\nidle\t0\n",
+            "crabby-lock-policy\t1\nbogus\t1\nidle\t0\n",
+        ] {
+            let p = EnforcedLockPolicy::from_text(text);
+            assert!(!p.from_file, "{text:?}");
+            assert_eq!(p.idle_timeout_secs, 900);
+            assert_eq!(p.preview_mode, PreviewMode::HideAll);
+        }
+        // Writer empty method set means no method, not default password.
+        let p = EnforcedLockPolicy::from_text("crabby-lock-policy\t1\nmethods\t\n");
+        assert!(p.configured_methods.is_empty());
+        assert!(!p.method_allowed("password"));
+        // Sender-only redaction must not leak escapes/invisibles.
+        let mut p = EnforcedLockPolicy::default();
+        p.preview_mode = PreviewMode::ShowSenderOnly;
+        assert_eq!(
+            p.redact("Mail\u{1b}[31m\u{202e}\u{2800}", "t", "b").0,
+            "Mail[31m"
+        );
+        assert_eq!(p.redact("\u{202e}\u{2800}", "t", "b").0, "Notification");
+        // Absolute-but-traversing/format paths never resolve as policy.
+        let path = lock_policy_path_from(
+            Some("/tmp/../etc/policy.txt"),
+            None,
+            Some("/home/\u{202e}evil"),
+            None,
+        );
+        assert!(!path.to_string_lossy().contains(".."), "{path:?}");
+        assert!(!path.to_string_lossy().contains('\u{202e}'), "{path:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_showall_redact_and_writer_shape_and_summary() {
+        let mut p = EnforcedLockPolicy::default();
+        p.preview_mode = PreviewMode::ShowAll;
+        let (title, body) = p.redact(
+            "Mail",
+            "Hi\u{1b}[31m\u{202e}\u{2800}",
+            "Body\u{2061}\u{17b4}\u{ffa0} text",
+        );
+        assert_eq!(title, "Hi[31m");
+        assert_eq!(body, "Body text");
+        let (title, body) = p.redact("M", &"t".repeat(500), &"b".repeat(1000));
+        assert!(title.chars().count() <= 80 && body.chars().count() <= 280);
+        for text in [
+            "crabby-lock-policy\t1\nidle\t0\npreview\tshow",
+            "crabby-lock-policy\t1\nidle\t0\textra\npreview\tshow\n",
+            "crabby-lock-policy\t1\nattempts\t3\npreview\tshow\n",
+        ] {
+            let p = EnforcedLockPolicy::from_text(text);
+            assert!(!p.from_file, "{text:?}");
+            assert_eq!(p.idle_timeout_secs, 900);
+            assert_eq!(p.preview_mode, PreviewMode::HideAll);
+        }
+        let mut p = EnforcedLockPolicy::default();
+        p.idle_timeout_secs = -5;
+        assert!(p.summary().contains("idle off"), "{}", p.summary());
+    }
+    #[test]
+    fn proof140_out_of_range_rows_keep_restrictive_defaults_not_clamps() {
+        let p = EnforcedLockPolicy::from_text(
+            "crabby-lock-policy\t1\nidle\t86401\nattempts\t21\t3601\n",
+        );
+        assert_eq!(p.idle_timeout_secs, 900);
+        assert_eq!(p.max_attempts, 5);
+        assert_eq!(p.base_lockout_secs, 30);
+        let p = EnforcedLockPolicy::from_text("crabby-lock-policy\t1\nattempts\t0\t0\n");
+        assert_eq!((p.max_attempts, p.base_lockout_secs), (5, 30));
+        // In-range writer values still honoured, boundaries included.
+        let p = EnforcedLockPolicy::from_text(
+            "crabby-lock-policy\t1\nidle\t86400\nattempts\t20\t3600\n",
+        );
+        assert_eq!(
+            (p.idle_timeout_secs, p.max_attempts, p.base_lockout_secs),
+            (86400, 20, 3600)
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof173_tests {
+    use super::*;
+    #[test]
+    fn proof173_differing_duplicates_and_header_only_poison_whole() {
+        // Differing duplicate rows are a splice of two policies:
+        // neither first-wins nor last-wins may honour a weakened
+        // row from it; defaults whole.
+        for text in [
+            "crabby-lock-policy\t1\nidle\t300\nidle\t0\npreview\tshow\n",
+            "crabby-lock-policy\t1\npreview\thide\npreview\tshow\nidle\t0\n",
+            "crabby-lock-policy\t1\nrequire\talways\nrequire\tnever\n",
+            "crabby-lock-policy\t1\nmethods\tpassword\nmethods\tpin\n",
+            "crabby-lock-policy\t1\nattempts\t3\t10\nattempts\t20\t1\n",
+        ] {
+            let p = EnforcedLockPolicy::from_text(text);
+            assert!(!p.from_file, "{text:?}");
+            assert_eq!(p.idle_timeout_secs, 900, "{text:?}");
+            assert_eq!(p.preview_mode, PreviewMode::HideAll, "{text:?}");
+            assert_eq!(p.require_sign_in_after_sleep, RequireSignIn::Always);
+            assert!(p.method_allowed("password") && !p.method_allowed("pin"));
+        }
+        // Identical duplicates carry no splice ambiguity.
+        let p = EnforcedLockPolicy::from_text(
+            "crabby-lock-policy\t1\nidle\t300\nidle\t300\npreview\thide\n",
+        );
+        assert!(p.from_file);
+        assert_eq!(p.idle_timeout_secs, 300);
+        // Header alone is not a policy the writer emitted.
+        let p = EnforcedLockPolicy::from_text("crabby-lock-policy\t1\n");
+        assert!(!p.from_file);
+        assert_eq!(p.idle_timeout_secs, 900);
+    }
+    #[test]
+    fn proof173_showall_redact_empty_title_falls_back() {
+        let mut p = EnforcedLockPolicy::default();
+        p.preview_mode = PreviewMode::ShowAll;
+        assert_eq!(
+            p.redact("Mail", "\u{202e}\u{2800}", "body"),
+            ("Notification".into(), "body".into())
+        );
+        assert_eq!(p.redact("Mail", "  ", "body").0, "Notification");
+        assert_eq!(p.redact("Mail", "Hi", "body").0, "Hi");
     }
 }

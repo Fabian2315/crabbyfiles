@@ -55,6 +55,12 @@ pub enum TextObjectKind {
 
 impl TextObjectKind {
     pub fn from_name(s: &str) -> Option<TextObjectKind> {
+        // iW/aW are case-significant (vim): lowercasing first
+        // made them unreachable and returned Word (proof13).
+        match s.trim() {
+            "iW" | "aW" => return Some(TextObjectKind::BigWord),
+            _ => {}
+        }
         Some(match s.trim().to_ascii_lowercase().as_str() {
             "word" | "iw" | "aw" => TextObjectKind::Word,
             "bigword" | "big_word" | "iW" | "aW" => TextObjectKind::BigWord,
@@ -208,10 +214,15 @@ fn sentence_ends(text: &str) -> Vec<usize> {
             }
             // Decimal numbers and abbreviations (only for '.').
             if ch == '.' {
+                // Bounded scan (abbreviations <= 6 chars,
+                // initials 1): scanning the whole prefix
+                // per dot made "a.a.a..." quadratic with
+                // an allocation per dot.
                 let prev_word: String = text[..i]
                     .chars()
                     .rev()
                     .take_while(|c| c.is_alphanumeric() || *c == '.')
+                    .take(7)
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
@@ -510,6 +521,10 @@ fn tag_object(text: &str, caret: usize, scope: Scope) -> Option<(usize, usize)> 
     // innermost one containing the caret (in its content or
     // its tags).
     let mut stack: Vec<(String, usize, usize)> = Vec::new(); // name, open_start, open_end
+                                                             // Open-tag counts: a mismatched closer must not rescan
+                                                             // the whole stack (closers x depth on a tag flood).
+    let mut open_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     let mut best: Option<TagSpan> = None;
     let mut i = 0usize;
     while i < text.len() {
@@ -528,8 +543,18 @@ fn tag_object(text: &str, caret: usize, scope: Scope) -> Option<(usize, usize)> 
                     // Pop to the matching opener, if any;
                     // unmatched openers above it are abandoned
                     // (malformed nesting degrades, not panics).
-                    if let Some(pos) = stack.iter().rposition(|(n, _, _)| *n == name) {
+                    let found = if open_counts.get(&name).copied().unwrap_or(0) > 0 {
+                        stack.iter().rposition(|(n, _, _)| *n == name)
+                    } else {
+                        None
+                    };
+                    if let Some(pos) = found {
                         let (_, open_start, open_end) = stack[pos].clone();
+                        for (n, _, _) in &stack[pos..] {
+                            if let Some(c) = open_counts.get_mut(n) {
+                                *c -= 1;
+                            }
+                        }
                         stack.truncate(pos);
                         let span = TagSpan {
                             open_start,
@@ -551,6 +576,7 @@ fn tag_object(text: &str, caret: usize, scope: Scope) -> Option<(usize, usize)> 
                     }
                 } else if !self_closing && !crate::emmet::is_void(&name) {
                     if stack.len() < 512 {
+                        *open_counts.entry(name.clone()).or_insert(0) += 1;
                         stack.push((name, i, end));
                     }
                 }
@@ -904,5 +930,40 @@ mod tests {
         }
         assert!(expand_selection(text, (5, usize::MAX)).is_some());
         assert!(expand_selection(text, (usize::MAX, 0)).is_none());
+    }
+
+    #[test]
+    fn proof5_sentence_object_dot_flood_is_linear() {
+        // "a.a.a..." made sentence_ends rescan the whole prefix
+        // for every dot (quadratic + allocation per dot).
+        let text = "a.".repeat(100_000);
+        let obj = text_object(&text, 0, TextObjectKind::Sentence, Scope::Inner);
+        assert!(obj.is_some());
+    }
+    #[test]
+    fn proof7_tag_object_mismatched_closer_flood() {
+        // Each mismatched closer rescanned the (512-deep) open
+        // stack: closers x depth work on a tag flood.
+        let mut text = "<div>".repeat(512);
+        text.push_str(&"</span>".repeat(240_000));
+        let _ = text_object(&text, 0, TextObjectKind::Tag, Scope::Inner);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_big_word_names_not_lowercased_away() {
+        assert_eq!(
+            TextObjectKind::from_name("iW"),
+            Some(TextObjectKind::BigWord)
+        );
+        assert_eq!(
+            TextObjectKind::from_name("aW"),
+            Some(TextObjectKind::BigWord)
+        );
+        assert_eq!(TextObjectKind::from_name("iw"), Some(TextObjectKind::Word));
+        assert_eq!(TextObjectKind::from_name("aw"), Some(TextObjectKind::Word));
     }
 }

@@ -61,15 +61,21 @@ pub enum Id {
 
 impl Id {
     pub fn parse(text: &str) -> Option<Self> {
-        let (kind, digits) = text.split_at(1.min(text.len()));
-        if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        // Byte-wise: split_at(1) panicked on a multi-byte
+        // first char from a hostile control line (proof4).
+        let (kind, digits) = text.as_bytes().split_first()?;
+        if digits.is_empty()
+            || digits.len() > 10
+            || !digits.iter().all(|b| b.is_ascii_digit())
+            || (digits.len() > 1 && digits[0] == b'0')
+        {
             return None;
         }
-        let n: u32 = digits.parse().ok()?;
+        let n: u32 = std::str::from_utf8(digits).ok()?.parse().ok()?;
         match kind {
-            "%" => Some(Id::Pane(n)),
-            "@" => Some(Id::Window(n)),
-            "$" => Some(Id::Session(n)),
+            b'%' => Some(Id::Pane(n)),
+            b'@' => Some(Id::Window(n)),
+            b'$' => Some(Id::Session(n)),
             _ => None,
         }
     }
@@ -217,7 +223,7 @@ impl Notification {
 
 fn clean_name(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(MAX_NAME_CHARS)
         .collect()
 }
@@ -271,13 +277,29 @@ pub fn escape_hex(data: &[u8]) -> String {
         .join(" ")
 }
 
-fn parse_block_header(parts: &[&str]) -> Option<(i64, u64, bool)> {
-    if parts.len() < 4 {
+/// Canonical unsigned decimal: digits only, no sign, no
+/// leading zeros (tmux emits exactly one spelling).
+fn parse_canonical_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty()
+        || raw.len() > 19
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
         return None;
     }
-    let time: i64 = parts[1].parse().ok()?;
-    let number: u64 = parts[2].parse().ok()?;
-    let flags: u64 = parts[3].parse().ok()?;
+    raw.parse().ok()
+}
+
+fn parse_block_header(parts: &[&str]) -> Option<(i64, u64, bool)> {
+    if parts.len() != 4 {
+        return None;
+    }
+    let time = i64::try_from(parse_canonical_u64(parts[1])?).ok()?;
+    let number = parse_canonical_u64(parts[2])?;
+    let flags = parse_canonical_u64(parts[3])?;
+    if flags > 1 {
+        return None;
+    }
     Some((time, number, flags & 1 == 1))
 }
 
@@ -299,22 +321,59 @@ pub fn parse_line(line: &str) -> Result<Notification, String> {
         None => (line, ""),
     };
     let parts: Vec<&str> = rest.split(' ').filter(|p| !p.is_empty()).collect();
+    // Fields are single-space separated: a doubled space in
+    // the field zone shifts every payload boundary, so the
+    // payload extraction below works on exact field splits
+    // and refuses empty fields instead of filtering them.
+    let exact_fields = |n: usize| -> Result<(Vec<&str>, &str), String> {
+        let mut fields = Vec::new();
+        let mut remaining = rest;
+        for _ in 0..n {
+            match remaining.split_once(' ') {
+                Some((field, tail)) => {
+                    if field.is_empty() {
+                        return Err(format!("{head}: empty field"));
+                    }
+                    fields.push(field);
+                    remaining = tail;
+                }
+                None => {
+                    if remaining.is_empty() {
+                        return Err(format!("{head}: missing field"));
+                    }
+                    fields.push(remaining);
+                    remaining = "";
+                }
+            }
+        }
+        Ok((fields, remaining))
+    };
     let need_id = |index: usize| -> Result<Id, String> {
         parts
             .get(index)
             .and_then(|p| Id::parse(p))
             .ok_or_else(|| format!("{head}: missing/invalid id"))
     };
-    // Payload after the first `n` space-separated fields.
-    let after_fields = |n: usize| -> &str {
-        let mut remaining = rest;
-        for _ in 0..n {
-            match remaining.split_once(' ') {
-                Some((_, tail)) => remaining = tail,
-                None => return "",
-            }
+    // The id kind is part of the grammar: `%output @3` names
+    // a window where a pane belongs and must not be tracked
+    // as either.
+    let need_pane = |index: usize| -> Result<Id, String> {
+        match need_id(index)? {
+            id @ Id::Pane(_) => Ok(id),
+            _ => Err(format!("{head}: expected pane id")),
         }
-        remaining
+    };
+    let need_window = |index: usize| -> Result<Id, String> {
+        match need_id(index)? {
+            id @ Id::Window(_) => Ok(id),
+            _ => Err(format!("{head}: expected window id")),
+        }
+    };
+    let need_session = |index: usize| -> Result<Id, String> {
+        match need_id(index)? {
+            id @ Id::Session(_) => Ok(id),
+            _ => Err(format!("{head}: expected session id")),
+        }
     };
     Ok(match head {
         "%begin" | "%end" | "%error" => {
@@ -340,8 +399,9 @@ pub fn parse_line(line: &str) -> Result<Notification, String> {
             }
         }
         "%output" => {
-            let pane = need_id(0)?;
-            let (data, truncated) = unescape_output(after_fields(1));
+            let pane = need_pane(0)?;
+            let (_, payload) = exact_fields(1)?;
+            let (data, truncated) = unescape_output(payload);
             Notification::Output {
                 pane,
                 data,
@@ -349,13 +409,19 @@ pub fn parse_line(line: &str) -> Result<Notification, String> {
             }
         }
         "%extended-output" => {
-            let pane = need_id(0)?;
+            let pane = need_pane(0)?;
             let age_ms: u64 = parts
                 .get(1)
-                .and_then(|p| p.parse().ok())
+                .and_then(|p| parse_canonical_u64(p))
                 .ok_or("%extended-output: bad age")?;
-            // Format: %extended-output %pane age : data
-            let payload = after_fields(2).strip_prefix(": ").unwrap_or("");
+            // Format: %extended-output %pane age : data — the
+            // " : " separator is required; without it the
+            // payload boundary is guesswork and data was
+            // silently dropped as empty.
+            let (_, tail) = exact_fields(2)?;
+            let payload = tail
+                .strip_prefix(": ")
+                .ok_or("%extended-output: missing ' : ' separator")?;
             let (data, truncated) = unescape_output(payload);
             Notification::ExtendedOutput {
                 pane,
@@ -365,51 +431,57 @@ pub fn parse_line(line: &str) -> Result<Notification, String> {
             }
         }
         "%window-add" => Notification::WindowAdd {
-            window: need_id(0)?,
+            window: need_window(0)?,
         },
         "%window-close" => Notification::WindowClose {
-            window: need_id(0)?,
+            window: need_window(0)?,
         },
         "%window-renamed" => Notification::WindowRenamed {
-            window: need_id(0)?,
-            name: clean_name(after_fields(1)),
+            window: need_window(0)?,
+            name: clean_name(exact_fields(1)?.1),
         },
         "%unlinked-window-add" => Notification::UnlinkedWindowAdd {
-            window: need_id(0)?,
+            window: need_window(0)?,
         },
         "%unlinked-window-close" => Notification::UnlinkedWindowClose {
-            window: need_id(0)?,
+            window: need_window(0)?,
         },
         "%unlinked-window-renamed" => Notification::UnlinkedWindowRenamed {
-            window: need_id(0)?,
-            name: clean_name(after_fields(1)),
+            window: need_window(0)?,
+            name: clean_name(exact_fields(1)?.1),
         },
         "%layout-change" => Notification::LayoutChange {
-            window: need_id(0)?,
+            window: need_window(0)?,
             // Layout string is the next field; flags/panes follow.
-            layout: parts.get(1).unwrap_or(&"").chars().take(4096).collect(),
+            layout: exact_fields(2)?.0[1].chars().take(4096).collect(),
         },
         "%session-changed" => Notification::SessionChanged {
-            session: need_id(0)?,
-            name: clean_name(after_fields(1)),
+            session: need_session(0)?,
+            name: clean_name(exact_fields(1)?.1),
         },
         "%session-renamed" => Notification::SessionRenamed {
             name: clean_name(rest),
         },
         "%sessions-changed" => Notification::SessionsChanged,
         "%client-session-changed" => Notification::ClientSessionChanged {
-            client: clean_name(parts.first().copied().unwrap_or("")),
-            session: need_id(1)?,
-            name: clean_name(after_fields(2)),
+            client: clean_name(exact_fields(2)?.0[0]),
+            session: need_session(1)?,
+            name: clean_name(exact_fields(2)?.1),
         },
         "%client-detached" => Notification::ClientDetached {
-            client: clean_name(parts.first().copied().unwrap_or("")),
+            client: clean_name(exact_fields(1)?.0[0]),
         },
-        "%pane-mode-changed" => Notification::PaneModeChanged { pane: need_id(0)? },
-        "%pause" => Notification::Pause { pane: need_id(0)? },
-        "%continue" => Notification::Continue { pane: need_id(0)? },
+        "%pane-mode-changed" => Notification::PaneModeChanged {
+            pane: need_pane(0)?,
+        },
+        "%pause" => Notification::Pause {
+            pane: need_pane(0)?,
+        },
+        "%continue" => Notification::Continue {
+            pane: need_pane(0)?,
+        },
         "%subscription-changed" => Notification::SubscriptionChanged {
-            name: clean_name(parts.first().copied().unwrap_or("")),
+            name: clean_name(exact_fields(1)?.0[0]),
         },
         "%message" => Notification::Message {
             text: clean_name(rest),
@@ -465,13 +537,54 @@ impl ControlState {
     /// Feed one line. Returns a completed [`CommandBlock`] when
     /// an `%end`/`%error` closes one.
     pub fn feed_line(&mut self, line: &str) -> Result<Option<CommandBlock>, String> {
+        if let Some((open_number, ..)) = self.open_block {
+            // Inside a command block every line is command
+            // output except the matching %end/%error: output
+            // that merely looks like a notification (%exit,
+            // %window-add, a nested %begin) must not dispatch.
+            let notification = parse_line(line)?;
+            return Ok(match notification {
+                Notification::End { number, .. } | Notification::Error { number, .. }
+                    if number == open_number =>
+                {
+                    self.apply(notification)
+                }
+                Notification::End { .. } | Notification::Error { .. } => {
+                    // Mismatched terminator: desync. Count it,
+                    // keep the block open, never report ok.
+                    self.violations = self.violations.saturating_add(1);
+                    None
+                }
+                _ => {
+                    let text = line.strip_suffix('\r').unwrap_or(line);
+                    self.apply(Notification::BlockLine(
+                        text.chars().take(MAX_NAME_CHARS * 4).collect(),
+                    ))
+                }
+            });
+        }
         let notification = parse_line(line)?;
         Ok(self.apply(notification))
     }
 
     pub fn apply(&mut self, notification: Notification) -> Option<CommandBlock> {
-        if self.exited && !matches!(notification, Notification::Exit { .. }) {
+        if self.exited {
+            // Post-exit notifications are violations, not
+            // state changes (a second %exit included).
             self.violations = self.violations.saturating_add(1);
+            return None;
+        }
+        if self.open_block.is_some()
+            && !matches!(
+                notification,
+                Notification::End { .. } | Notification::Error { .. } | Notification::BlockLine(_)
+            )
+        {
+            // Direct apply() of a live notification while a
+            // block is open is the same desync feed_line
+            // routes to block output; refuse to dispatch it.
+            self.violations = self.violations.saturating_add(1);
+            return None;
         }
         match notification {
             Notification::Begin {
@@ -479,21 +592,24 @@ impl ControlState {
                 from_client,
                 ..
             } => {
-                if self.open_block.is_some() {
-                    // tmux does not nest blocks; a second %begin
-                    // means we lost sync. Count and replace.
-                    self.violations = self.violations.saturating_add(1);
-                }
+                // tmux does not nest blocks; the in-block guard
+                // above already refused a nested %begin, so the
+                // open block (and its lines) is never replaced.
                 self.open_block = Some((number, from_client, Vec::new(), 0));
                 None
             }
             Notification::End { number, .. } | Notification::Error { number, .. } => {
                 let ok = matches!(notification, Notification::End { .. });
+                if let Some((open_number, ..)) = self.open_block {
+                    if open_number != number {
+                        // Mismatched terminator never completes
+                        // (and never reports ok); block stays.
+                        self.violations = self.violations.saturating_add(1);
+                        return None;
+                    }
+                }
                 match self.open_block.take() {
-                    Some((open_number, from_client, lines, dropped)) => {
-                        if open_number != number {
-                            self.violations = self.violations.saturating_add(1);
-                        }
+                    Some((_open_number, from_client, lines, dropped)) => {
                         self.completed_blocks = self.completed_blocks.saturating_add(1);
                         if !ok {
                             self.failed_blocks = self.failed_blocks.saturating_add(1);
@@ -513,6 +629,11 @@ impl ControlState {
                 }
             }
             Notification::BlockLine(text) => {
+                // Direct apply() revalidates like the
+                // parser (proof15): a forged BlockLine is
+                // capped to the same line bound feed_line
+                // enforces, not stored whole.
+                let text: String = text.chars().take(MAX_NAME_CHARS * 4).collect();
                 match self.open_block.as_mut() {
                     Some((_, _, lines, dropped)) => {
                         if lines.len() < MAX_BLOCK_LINES {
@@ -529,38 +650,67 @@ impl ControlState {
                 }
                 None
             }
-            Notification::Output { data, .. } | Notification::ExtendedOutput { data, .. } => {
+            Notification::Output { pane, data, .. }
+            | Notification::ExtendedOutput { pane, data, .. } => {
+                // Forged output revalidates (proof15):
+                // pane must be a pane id, and counted
+                // bytes stay within the parser cap.
+                if !matches!(pane, Id::Pane(_)) || data.len() > MAX_OUTPUT_BYTES {
+                    self.violations = self.violations.saturating_add(1);
+                }
                 self.output_events = self.output_events.saturating_add(1);
-                self.output_bytes = self.output_bytes.saturating_add(data.len() as u64);
+                self.output_bytes = self
+                    .output_bytes
+                    .saturating_add(data.len().min(MAX_OUTPUT_BYTES) as u64);
                 None
             }
             Notification::WindowAdd { window } | Notification::UnlinkedWindowAdd { window } => {
-                if self.windows.len() < MAX_TRACKED {
+                if !matches!(window, Id::Window(_)) {
+                    self.violations = self.violations.saturating_add(1);
+                } else if self.windows.len() < MAX_TRACKED || self.windows.contains(&window) {
                     self.windows.insert(window);
+                } else {
+                    // Past the tracking cap is a counted
+                    // violation, not a silent drop.
+                    self.violations = self.violations.saturating_add(1);
                 }
                 None
             }
             Notification::WindowClose { window } | Notification::UnlinkedWindowClose { window } => {
+                if !matches!(window, Id::Window(_)) {
+                    self.violations = self.violations.saturating_add(1);
+                }
                 self.windows.remove(&window);
                 None
             }
             Notification::SessionChanged { session, name } => {
-                self.session = Some((session, name));
+                if !matches!(session, Id::Session(_)) {
+                    self.violations = self.violations.saturating_add(1);
+                }
+                self.session = Some((session, name.chars().take(MAX_NAME_CHARS).collect()));
                 None
             }
             Notification::Pause { pane } => {
-                if self.paused_panes.len() < MAX_TRACKED {
+                if !matches!(pane, Id::Pane(_)) {
+                    self.violations = self.violations.saturating_add(1);
+                } else if self.paused_panes.len() < MAX_TRACKED || self.paused_panes.contains(&pane)
+                {
                     self.paused_panes.insert(pane);
+                } else {
+                    self.violations = self.violations.saturating_add(1);
                 }
                 None
             }
             Notification::Continue { pane } => {
+                if !matches!(pane, Id::Pane(_)) {
+                    self.violations = self.violations.saturating_add(1);
+                }
                 self.paused_panes.remove(&pane);
                 None
             }
             Notification::Exit { reason } => {
                 self.exited = true;
-                self.exit_reason = reason;
+                self.exit_reason = reason.map(|r| r.chars().take(MAX_NAME_CHARS).collect());
                 None
             }
             Notification::Unknown { .. } => {
@@ -657,6 +807,33 @@ pub fn plan_command(
 ) -> Result<String, String> {
     if args.len() > MAX_ARGS {
         return Err(format!("too many arguments (max {MAX_ARGS})"));
+    }
+    // Target kind is part of each command's grammar, and no
+    // argument may be silently dropped or ignored: an extra
+    // arg the planner does not render is a caller bug (or an
+    // injection attempt) it must not paper over.
+    let target_kind_ok = match command {
+        PlannedCommand::CapturePane
+        | PlannedCommand::SelectPane
+        | PlannedCommand::ResizePane
+        | PlannedCommand::SendKeysLiteral => matches!(target, Some(Id::Pane(_))),
+        PlannedCommand::SelectWindow => matches!(target, Some(Id::Window(_))),
+        PlannedCommand::ListWindows
+        | PlannedCommand::ListPanes
+        | PlannedCommand::RefreshClient
+        | PlannedCommand::DetachClient => target.is_none(),
+    };
+    if !target_kind_ok {
+        return Err("target id kind does not match command".into());
+    }
+    let args_ok = match command {
+        PlannedCommand::ResizePane => args.len() == 2,
+        PlannedCommand::SendKeysLiteral => args.len() == 1 && !args[0].is_empty(),
+        PlannedCommand::RefreshClient => args.is_empty() || args.len() == 2,
+        _ => args.is_empty(),
+    };
+    if !args_ok {
+        return Err("arguments do not match command".into());
     }
     let mut line = command.verb().to_string();
     match command {

@@ -27,7 +27,10 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("{what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control() || c == '|' || c == ';') {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c) || c == '|' || c == ';')
+    {
         return Err(format!("{what} holds control or separator characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -41,9 +44,8 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text)
+        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
 }
 fn esc(text: &str) -> String {
     text.replace('%', "%25")
@@ -52,26 +54,7 @@ fn esc(text: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16).map_err(|_| format!("bad escape %{hex} in file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "file is not UTF-8".to_string())
+    crate::unesc_canonical(text, false)
 }
 
 pub const MAX_PRICE_CENTS: u64 = 100_000_000;
@@ -146,7 +129,7 @@ impl RegionPrice {
             ));
         }
         let yes_no = |text: &str, what: &str| -> Result<bool, String> {
-            match text.trim() {
+            match text {
                 "yes" | "true" => Ok(true),
                 "no" | "false" => Ok(false),
                 other => Err(format!(
@@ -155,9 +138,9 @@ impl RegionPrice {
             }
         };
         let entry = RegionPrice {
-            app_id: parts[0].trim().into(),
-            region: parts[1].trim().into(),
-            currency: parts[2].trim().into(),
+            app_id: parts[0].into(),
+            region: parts[1].into(),
+            currency: parts[2].into(),
             price_cents: num(parts[3], "region pricing price cents")?,
             tax_inclusive: yes_no(parts[4], "tax-inclusive")?,
             available: yes_no(parts[5], "available")?,
@@ -281,21 +264,23 @@ impl RegionPricingBook {
         entries: &str,
     ) -> Result<RegionPricingBook, String> {
         let mut book = RegionPricingBook {
-            base_currency: base_currency.trim().into(),
+            base_currency: base_currency.into(),
             ..RegionPricingBook::default()
         };
-        if !header.trim().is_empty() {
+        if !header.is_empty() {
             let parts: Vec<&str> = header.split('|').collect();
             if parts.len() != 2 {
                 return Err(format!(
                     "region pricing header {header:?} wants rate-source|rate-date"
                 ));
             }
-            book.rate_source = parts[0].trim().into();
-            book.rate_date = parts[1].trim().into();
+            book.rate_source = parts[0].into();
+            book.rate_date = parts[1].into();
         }
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
@@ -303,7 +288,6 @@ impl RegionPricingBook {
     /// Record one price, or
     /// `availability:<app-id>:<region>:<yes/no>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("availability:") {
             let parts: Vec<&str> = rest.split(':').collect();
             if parts.len() != 3 {
@@ -311,7 +295,7 @@ impl RegionPricingBook {
                     "region availability wants availability:<app-id>:<region>:<yes/no>".into(),
                 );
             }
-            let available = match parts[2].trim() {
+            let available = match parts[2] {
                 "yes" | "true" => true,
                 "no" | "false" => false,
                 other => {
@@ -323,9 +307,7 @@ impl RegionPricingBook {
             let entry = self
                 .entries
                 .iter_mut()
-                .find(|e| {
-                    e.app_id.eq_ignore_ascii_case(parts[0].trim()) && e.region == parts[1].trim()
-                })
+                .find(|e| e.app_id.eq_ignore_ascii_case(parts[0]) && e.region == parts[1])
                 .ok_or_else(|| {
                     format!(
                         "region price {:?} in {} is not recorded; refusing",

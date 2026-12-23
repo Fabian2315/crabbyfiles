@@ -432,14 +432,17 @@ impl MediaSettings {
     /// Stable `key=value` lines for persistence/agent reads.
     pub fn to_pairs(&self) -> Vec<(&'static str, String)> {
         let b = |v: bool| if v { "1".into() } else { "0".into() };
+        // Full-precision Display (shortest round-trip):
+        // fixed-decimal formatting silently rounded stored
+        // values on every save/load cycle.
         vec![
-            ("playback_speed", format!("{:.3}", self.playback_speed)),
-            ("crossfade_secs", format!("{:.2}", self.crossfade_secs)),
+            ("playback_speed", format!("{}", self.playback_speed)),
+            ("crossfade_secs", format!("{}", self.crossfade_secs)),
             ("gapless", b(self.gapless)),
             ("normalize", self.normalize.id().into()),
             (
                 "normalize_preamp_db",
-                format!("{:.2}", self.normalize_preamp_db),
+                format!("{}", self.normalize_preamp_db),
             ),
             ("eq_preset", self.eq_preset.id().into()),
             ("eq_enabled", b(self.eq_enabled)),
@@ -447,7 +450,7 @@ impl MediaSettings {
                 "eq_gains_db",
                 self.eq_gains_db
                     .iter()
-                    .map(|g| format!("{g:.2}"))
+                    .map(|g| format!("{g}"))
                     .collect::<Vec<_>>()
                     .join(","),
             ),
@@ -459,7 +462,7 @@ impl MediaSettings {
             ("resume_on_launch", b(self.resume_on_launch)),
             ("autoplay_on_launch", b(self.autoplay_on_launch)),
             ("output_sink", self.output_sink.id().into()),
-            ("seek_step_secs", format!("{:.1}", self.seek_step_secs)),
+            ("seek_step_secs", format!("{}", self.seek_step_secs)),
             ("scan_hidden", b(self.scan_hidden)),
             ("scan_follow_symlinks", b(self.scan_follow_symlinks)),
             ("keep_awake_video", b(self.keep_awake_video)),
@@ -581,5 +584,31 @@ mod proof15_tests {
         s.set_eq_preset(EqPreset::Flat);
         assert_eq!(s.eq_gains_db, [0.0; 5]);
         assert!(!s.eq_enabled);
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_pairs_round_trip_exactly() {
+        // Fixed-decimal formatting silently rounded stored
+        // values on every save/load cycle.
+        let mut s = MediaSettings::default();
+        s.playback_speed = 1.234567;
+        s.crossfade_secs = 1.234;
+        s.normalize_preamp_db = -1.234;
+        s.seek_step_secs = 10.04;
+        s.eq_preset = EqPreset::Custom;
+        s.eq_gains_db = [1.234, -2.345, 0.001, 3.0, -0.5];
+        s.eq_enabled = true;
+        let s = s.validated();
+        let pairs = s.to_pairs();
+        let back = MediaSettings::from_pairs(pairs.iter().map(|(k, v)| (*k, v.as_str())));
+        assert_eq!(back.playback_speed, s.playback_speed);
+        assert_eq!(back.crossfade_secs, s.crossfade_secs);
+        assert_eq!(back.normalize_preamp_db, s.normalize_preamp_db);
+        assert_eq!(back.seek_step_secs, s.seek_step_secs);
+        assert_eq!(back.eq_gains_db, s.eq_gains_db);
     }
 }

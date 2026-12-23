@@ -27,7 +27,10 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("{what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control() || c == '|' || c == ';') {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c) || c == '|' || c == ';')
+    {
         return Err(format!("{what} holds control or separator characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -59,9 +62,8 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text)
+        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
 }
 fn esc(text: &str) -> String {
     text.replace('%', "%25")
@@ -70,26 +72,7 @@ fn esc(text: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16).map_err(|_| format!("bad escape %{hex} in file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "file is not UTF-8".to_string())
+    crate::unesc_canonical(text, false)
 }
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
     if allowed.contains(&value) {
@@ -160,12 +143,12 @@ impl DownloadRecord {
             return Err(format!("download_history spec {spec:?} wants app|version|day|size-mb|result|verified yes/no"));
         }
         let entry = DownloadRecord {
-            app: parts[0].trim().into(),
-            version: parts[1].trim().into(),
+            app: parts[0].into(),
+            version: parts[1].into(),
             day: num(parts[2], "download_history day")?,
             size_mb: num(parts[3], "download_history size-mb")?,
-            result: parts[4].trim().into(),
-            verified: yes_no(parts[5].trim(), "download_history verified")?,
+            result: parts[4].into(),
+            verified: yes_no(parts[5], "download_history verified")?,
         };
         entry.validate()?;
         Ok(entry)
@@ -280,21 +263,22 @@ impl DownloadHistoryBook {
         entries: &str,
     ) -> Result<DownloadHistoryBook, String> {
         let mut book = DownloadHistoryBook {
-            account: owner.trim().into(),
+            account: owner.into(),
             ..Default::default()
         };
-        if !header.trim().is_empty() {
+        if !header.is_empty() {
             book.retention_days = num(header, "download-history retention days")?;
         }
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
     }
     /// Record one entry, or a step: `result:<app>:<version>:<day>:<result>` or `verify:<app>:<version>:<day>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("result:") {
             let parts: Vec<&str> = rest.split(':').collect();
             if parts.len() != 4 {
@@ -314,7 +298,7 @@ impl DownloadHistoryBook {
                     )
                 })?;
             let mut candidate = entry.clone();
-            candidate.result = parts[3].trim().into();
+            candidate.result = parts[3].into();
             if candidate.result != "completed" {
                 candidate.verified = false;
             }

@@ -198,26 +198,54 @@ impl ParseTree {
         self.0.push(ParseNode(sym.into(), term, Vec::new()));
         self.0.len() - 1
     }
+    /// Terminal leaves left to right. The node vector and
+    /// child indices are public, so a forged tree may point
+    /// out of bounds or cycle: out-of-bounds children are
+    /// skipped and traversal stops after a bounded number of
+    /// node visits (a real parse tree visits each node once)
+    /// instead of panicking or looping forever.
     pub fn leaves(&self) -> Vec<String> {
+        let budget = self.0.len().saturating_mul(4).max(64);
         let (mut out, mut stack) = (Vec::new(), vec![self.1]);
+        let mut visits = 0usize;
         while let Some(id) = stack.pop() {
-            let node = &self.0[id];
+            visits += 1;
+            if visits > budget {
+                break;
+            }
+            let Some(node) = self.0.get(id) else {
+                continue;
+            };
             let leaf = node.2.is_empty() && node.1 && node.0 != EPSILON;
             out.extend(leaf.then(|| node.0.clone()));
             stack.extend(node.2.iter().rev());
         }
         out
     }
-    /// S-expression, e.g. `(E (T 'n') (E2 ε))`.
+    /// S-expression, e.g. `(E (T 'n') (E2 ε))`. Forged
+    /// trees (out-of-bounds or cyclic child indices, huge
+    /// symbols) are truncated at a bounded visit/output
+    /// budget rather than panicking or growing without limit.
     pub fn to_sexp(&self) -> String {
+        let budget = self.0.len().saturating_mul(4).max(64);
         let mut out = String::new();
         let mut stack: Vec<(Option<usize>, &'static str)> = vec![(Some(self.1), "")];
+        let mut visits = 0usize;
         while let Some((id, text)) = stack.pop() {
+            if out.len() > 1024 * 1024 {
+                break;
+            }
             let Some(id) = id else {
                 out.push_str(text);
                 continue;
             };
-            let nd = &self.0[id];
+            visits += 1;
+            if visits > budget {
+                continue;
+            }
+            let Some(nd) = self.0.get(id) else {
+                continue;
+            };
             if nd.2.is_empty() {
                 let quoted = format!("'{}'", nd.0);
                 let text = [nd.0.clone(), quoted][usize::from(nd.1 && nd.0 != EPSILON)].clone();
@@ -618,7 +646,10 @@ impl Grammar {
             changed
         });
         let mut follow = blank;
-        follow.get_mut(&self.0).unwrap().insert(END_MARKER.into());
+        follow
+            .entry(self.0.clone())
+            .or_default()
+            .insert(END_MARKER.into());
         fixpoint(|| {
             let mut changed = false;
             for p in &self.1 {
@@ -883,6 +914,10 @@ impl Grammar {
         self.parse_earley_capped(toks, MAX_AMBIGUITY_COUNT)
     }
     pub fn parse_earley_capped(&self, toks: &[String], cap: usize) -> Result<EarleyResult> {
+        // Counts saturate at MAX_AMBIGUITY_COUNT however large
+        // a cap the caller asks for (cap + 1 overflowed at
+        // usize::MAX).
+        let cap = cap.min(MAX_AMBIGUITY_COUNT);
         self.validate()?;
         ensure(toks.len() <= MAX_TOKENS, "too many tokens")?;
         let a = self.augmented();
@@ -1062,7 +1097,13 @@ impl Grammar {
             }
             cnf.push(pr(&lhs, p.1[i..].to_vec()));
         }
-        grammar_from(s0, cnf)
+        let cnf = grammar_from(s0, cnf)?;
+        // Pruning a non-generating start emptied the grammar;
+        // returning Ok with zero productions (which itself
+        // fails validate()) was false-ready (proof14). The
+        // epsilon-start case keeps S0 -> epsilon and passes.
+        cnf.validate()?;
+        Ok(cnf)
     }
     /// CYK membership + one tree (CNF names); `Ok(None)` = rejection.
     pub fn parse_cyk(&self, toks: &[String]) -> Result<Option<ParseTree>> {
@@ -1140,9 +1181,45 @@ impl Grammar {
         Ok(Some(tree))
     }
     pub fn has_left_recursion(&self) -> bool {
-        self.1
-            .iter()
-            .any(|p| matches!(p.1.first(), Some(Symbol::Nonterminal(n)) if n == &p.0))
+        // Left-corner graph, not just direct `A ::= A …`
+        // (proof15: indirect `S ::= A …; A ::= S …` and
+        // nullable-prefix `S ::= A S …; A ::= epsilon` both
+        // reported no left recursion). Edge lhs -> B when B
+        // can appear first in a derivation: scan the rhs
+        // prefix of nullable nonterminals, include the
+        // first non-nullable nonterminal, stop at a
+        // terminal. Left recursion is a cycle in that graph.
+        let nullable = self.nullable();
+        let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for p in &self.1 {
+            for sym in &p.1 {
+                match sym {
+                    Symbol::Terminal(_) => break,
+                    Symbol::Nonterminal(n) => {
+                        edges.entry(p.0.as_str()).or_default().push(n.as_str());
+                        if !nullable.contains(n) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // Cycle check per start node, visited-bounded.
+        for start in edges.keys() {
+            let mut seen: Set = Set::new();
+            let mut stack: Vec<&str> = edges.get(start).cloned().unwrap_or_default();
+            while let Some(node) = stack.pop() {
+                if node == *start {
+                    return true;
+                }
+                if seen.insert(node.to_string()) {
+                    if let Some(next) = edges.get(node) {
+                        stack.extend(next.iter().copied());
+                    }
+                }
+            }
+        }
+        false
     }
     /// Standard ordered algorithm: rewrite `Ai -> Aj γ` (j < i) through Aj,
     /// then `Ai -> Ai α | β` becomes `Ai -> β Ai'`, `Ai' -> α Ai' | ε`
@@ -1481,4 +1558,31 @@ mod tests {
         let _ = gr.parse_ll1_str("x");
         assert!(gr.parse_earley_str("x").unwrap().0);
     });
+    #[test]
+    fn proof7b_forged_tree_and_grammar() {
+        let oob = ParseTree(vec![ParseNode("S".into(), false, vec![9])], 0);
+        assert_eq!(oob.leaves(), Vec::<String>::new());
+        assert!(oob.to_sexp().contains('S'));
+        let root_oob = ParseTree(vec![], 3);
+        assert!(root_oob.leaves().is_empty() && root_oob.to_sexp().is_empty());
+        let self_loop = ParseTree(vec![ParseNode("S".into(), false, vec![0])], 0);
+        assert!(self_loop.leaves().is_empty());
+        assert!(self_loop.to_sexp().len() < 10_000);
+        let empty = Grammar("X".into(), vec![]);
+        let ff = empty.first_follow();
+        assert!(ff.2.contains_key("X"));
+        let gr = g("S ::= 'a' ;");
+        let r = gr.parse_earley_capped(&toks(&["a"]), usize::MAX).unwrap();
+        assert!(r.0 && r.2 >= 1);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_to_cnf_non_generating_start_refused() {
+        let g = Grammar::parse_bnf("S ::= S 'a' ;").unwrap();
+        assert!(g.to_cnf().is_err());
+    }
 }

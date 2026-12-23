@@ -342,8 +342,15 @@ mod tests {
             // Sanity only: a real probe, not a guessed constant.
             assert!(free > 0);
             // Nonexistent nested stage root probes its ancestor.
+            // Free space is live: other processes write between
+            // probes, so compare within a small tolerance, not
+            // exact equality (CI flaked on a 4 KiB drift).
             let nested = dir.join("crabby-store-preflight-nonexistent").join("stage");
-            assert_eq!(available_space_bytes(&nested), Some(free));
+            let nested_free = available_space_bytes(&nested).expect("ancestor volume probes");
+            assert!(
+                nested_free.abs_diff(free) <= 64 * 1024 * 1024,
+                "nested probe {nested_free} vs direct {free}"
+            );
             // A tiny requirement fits; an impossible one blocks.
             assert!(!check_space_for(&dir, 1).blocks());
             assert!(check_space_for(&dir, u64::MAX).blocks());

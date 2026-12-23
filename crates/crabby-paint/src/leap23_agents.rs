@@ -128,17 +128,41 @@ fn fold_coord(v: f64, vel: f64, extent: f64) -> (f64, f64) {
 
 /// Per-channel ARGB blend; `t` is clamped to `[0, 1]`.
 fn blend(a: u32, b: u32, t: f64) -> u32 {
+    // Premultiplied interpolation: stored RGB under alpha 0
+    // is invisible and must not lighten the result, and an
+    // alpha-0 result is canonical transparent black.
     let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
-    let mut out = 0u32;
-    for shift in [24, 16, 8, 0] {
-        let (ca, cb) = (((a >> shift) & 0xff) as f64, ((b >> shift) & 0xff) as f64);
-        out |= ((ca + (cb - ca) * t).round() as u32) << shift;
+    let premul = |c: u32| -> [f64; 4] {
+        let alpha = (c >> 24) as f64;
+        [
+            alpha,
+            ((c >> 16) & 0xff) as f64 * alpha / 255.0,
+            ((c >> 8) & 0xff) as f64 * alpha / 255.0,
+            (c & 0xff) as f64 * alpha / 255.0,
+        ]
+    };
+    let (pa, pb) = (premul(a), premul(b));
+    let mut mixed = [0f64; 4];
+    for i in 0..4 {
+        mixed[i] = pa[i] + (pb[i] - pa[i]) * t;
     }
-    out
+    let alpha = mixed[0].round().clamp(0.0, 255.0) as u32;
+    if alpha == 0 {
+        return 0;
+    }
+    let channel = |v: f64| (v * 255.0 / mixed[0]).round().clamp(0.0, 255.0) as u32;
+    (alpha << 24) | (channel(mixed[1]) << 16) | (channel(mixed[2]) << 8) | channel(mixed[3])
 }
 
 /// Final consistency gate for rendered canvases.
-fn finish_canvas(canvas: Canvas) -> Option<Canvas> {
+fn finish_canvas(mut canvas: Canvas) -> Option<Canvas> {
+    // Rendered alpha-0 pixels are canonical transparent
+    // black whatever bg/colour they came from.
+    for px in &mut canvas.pixels {
+        if *px >> 24 == 0 {
+            *px = 0;
+        }
+    }
     (is_consistent_canvas(&canvas) && canvas.pixels.len() <= MAX_LEAP23_AGENTS_PIXELS)
         .then_some(canvas)
 }
@@ -259,10 +283,17 @@ fn step_boids_inner(flock: &mut BoidFlock, spec: &BoidSpec) {
                     sep.0 -= dx / d2; // inverse-square repulsion
                     sep.1 -= dy / d2;
                 } else {
-                    // Coincident boids: deterministic pseudo-direction.
+                    // Coincident boids: deterministic
+                    // pseudo-direction. Denominator floored
+                    // (proof round 8): a MIN_POSITIVE
+                    // separation radius times a large
+                    // weight overflowed accel to inf, and
+                    // the speed clamp turned inf into NaN
+                    // velocities returned as Some.
                     let angle = 2.399_963 * (i * n + j) as f64;
-                    sep.0 += angle.cos() / spec.separation_radius;
-                    sep.1 += angle.sin() / spec.separation_radius;
+                    let push = 1.0 / spec.separation_radius.max(1e-6);
+                    sep.0 += angle.cos() * push;
+                    sep.1 += angle.sin() * push;
                 }
             }
         }
@@ -294,12 +325,22 @@ fn step_boids_inner(flock: &mut BoidFlock, spec: &BoidSpec) {
             a.0 += steer(xi, w);
             a.1 += steer(yi, h);
         }
-        accel[i] = a;
+        // Never let a non-finite acceleration reach the
+        // integrator (inverse-square separation at tiny
+        // distances can still overflow with max weight).
+        accel[i] = (
+            if a.0.is_finite() { a.0 } else { 0.0 },
+            if a.1.is_finite() { a.1 } else { 0.0 },
+        );
     }
     for i in 0..n {
         let (mut vx, mut vy) = flock.velocities[i];
         vx += accel[i].0 * spec.dt;
         vy += accel[i].1 * spec.dt;
+        if !vx.is_finite() || !vy.is_finite() {
+            vx = 0.0;
+            vy = 0.0;
+        }
         let speed = vx.hypot(vy);
         if speed > spec.max_speed {
             vx *= spec.max_speed / speed;
@@ -355,7 +396,7 @@ pub fn simulate_boids(spec: &BoidSpec, seed: u64) -> Option<BoidFlock> {
     for _ in 0..spec.steps {
         step_boids_inner(&mut flock, spec);
     }
-    Some(flock)
+    flock.validate().then_some(flock)
 }
 
 /// Advance a caller flock by one step. Both inputs are
@@ -371,7 +412,7 @@ pub fn step_boids(flock: &BoidFlock, spec: &BoidSpec) -> Option<BoidFlock> {
     }
     let mut next = flock.clone();
     step_boids_inner(&mut next, spec);
-    Some(next)
+    next.validate().then_some(next)
 }
 
 /// Flock summary: `polarisation` is |mean unit velocity| in
@@ -806,10 +847,76 @@ impl DlaResult {
             }
             seen[a as usize] = true;
         }
+        // Age-order realizability (proof round 13): each
+        // particle after the seed stuck to an existing
+        // cluster, so it must touch a strictly earlier
+        // age. Connectivity alone allowed a forged order
+        // where age 1 teleported far from the seed and
+        // later ages filled the gap.
+        for (idx, &a) in self.age.iter().enumerate() {
+            if a <= 0 {
+                continue;
+            }
+            let (x, y) = (idx % w, idx / w);
+            let touches_earlier = [
+                (x.wrapping_add(1), y),
+                (x.wrapping_sub(1), y),
+                (x, y.wrapping_add(1)),
+                (x, y.wrapping_sub(1)),
+            ]
+            .iter()
+            .any(|&(nx, ny)| {
+                nx < w && ny < h && self.age[ny * w + nx] >= 0 && self.age[ny * w + nx] < a
+            });
+            if !touches_earlier {
+                return false;
+            }
+        }
+        // Producer realizability (proof round 15): the
+        // seed is the grid centre, and each particle
+        // after the seed consumes at least one walker
+        // step, so steps_used >= particle_count - 1.
+        if self.seed_x != self.width / 2 || self.seed_y != self.height / 2 {
+            return false;
+        }
+        if self.steps_used < (self.particle_count - 1) as u64 {
+            return false;
+        }
         let (count, rg, max_r) = dla_radii(&self.age, w, self.seed_x, self.seed_y);
-        count == self.particle_count
-            && (rg - self.radius_of_gyration).abs() <= 1e-6 + 1e-9 * rg
-            && (max_r - self.max_radius).abs() <= 1e-6 + 1e-9 * max_r
+        if count != self.particle_count
+            || (rg - self.radius_of_gyration).abs() > 1e-6 + 1e-9 * rg
+            || (max_r - self.max_radius).abs() > 1e-6 + 1e-9 * max_r
+        {
+            return false;
+        }
+        // Connectivity to the seed is the defining DLA
+        // invariant: scattered particles with recomputed
+        // radii validated and earned a dimension estimate
+        // while dla_is_connected said false (proof 11).
+        let seed_idx = self.seed_y as usize * w + self.seed_x as usize;
+        let mut visited = vec![false; pixels];
+        let mut stack = vec![seed_idx];
+        visited[seed_idx] = true;
+        let mut reached = 0usize;
+        while let Some(idx) = stack.pop() {
+            reached += 1;
+            let (x, y) = (idx % w, idx / w);
+            for (nx, ny) in [
+                (x.wrapping_add(1), y),
+                (x.wrapping_sub(1), y),
+                (x, y.wrapping_add(1)),
+                (x, y.wrapping_sub(1)),
+            ] {
+                if nx < w && ny < h {
+                    let nidx = ny * w + nx;
+                    if !visited[nidx] && self.age[nidx] >= 0 {
+                        visited[nidx] = true;
+                        stack.push(nidx);
+                    }
+                }
+            }
+        }
+        reached == self.particle_count
     }
 
     /// Whether `(x, y)` holds a particle; out-of-range or an
@@ -1342,19 +1449,34 @@ mod tests {
         assert!(dla_dimension_estimate(&result).is_none());
     }
 
-    /// Synthetic result from an occupancy predicate; ages in
-    /// scan order with the seed forced to age 0.
+    /// Synthetic result from an occupancy predicate; ages
+    /// in breadth-first order from the seed so the growth
+    /// order is realizable (proof round 13 validate).
     fn synthetic_dla(seed: (u32, u32), occupied: impl Fn(u32, u32) -> bool) -> DlaResult {
         let (width, height) = (101u32, 101u32);
         let w = width as usize;
         let mut age = vec![-1i64; w * height as usize];
         age[seed.1 as usize * w + seed.0 as usize] = 0;
+        let mut queue = vec![seed];
         let mut next_age = 1i64;
-        for y in 0..height {
-            for x in 0..width {
-                if (x, y) != seed && occupied(x, y) {
-                    age[y as usize * w + x as usize] = next_age;
+        let mut head = 0usize;
+        while head < queue.len() {
+            let (x, y) = queue[head];
+            head += 1;
+            for (nx, ny) in [
+                (x.wrapping_add(1), y),
+                (x.wrapping_sub(1), y),
+                (x, y.wrapping_add(1)),
+                (x, y.wrapping_sub(1)),
+            ] {
+                if nx < width
+                    && ny < height
+                    && age[ny as usize * w + nx as usize] == -1
+                    && occupied(nx, ny)
+                {
+                    age[ny as usize * w + nx as usize] = next_age;
                     next_age += 1;
+                    queue.push((nx, ny));
                 }
             }
         }
@@ -1368,7 +1490,7 @@ mod tests {
             seed_y: seed.1,
             radius_of_gyration: rg,
             max_radius: max_r,
-            steps_used: 0,
+            steps_used: count as u64,
         }
     }
 

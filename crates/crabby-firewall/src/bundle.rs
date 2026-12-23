@@ -29,7 +29,14 @@ pub fn read_text_bounded(path: &Path, cap: u64) -> Result<String, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o4000); // O_NONBLOCK
+        // O_NONBLOCK raw value (no libc dep): Linux/Android
+        // 0o4000, macOS/BSD 0x0004. The Linux value is
+        // O_EXCL on macOS, so a FIFO would block the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        opts.custom_flags(nonblock);
     }
     let f = opts.open(path).map_err(|e| e.to_string())?;
     if !f.metadata().map_err(|e| e.to_string())?.is_file() {
@@ -108,11 +115,29 @@ impl Locale {
         if lang.len() != 2 || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
             return None;
         }
+        if s.len() > 32 {
+            return None;
+        }
         for part in parts {
+            // Each suffix part is alphanumerics with single internal
+            // '.'/'@' separators: "en-US.", "en-@", "en-US..UTF-8"
+            // are garbage suffixes, not locales.
             if part.is_empty()
                 || !part
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'@'))
+                || !part
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                || !part
+                    .bytes()
+                    .last()
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                || part.contains("..")
+                || part.contains(".@")
+                || part.contains("@.")
+                || part.contains("@@")
             {
                 return None;
             }
@@ -270,21 +295,27 @@ impl Prefs {
         // scan with a set: a Vec scan per line is quadratic on a
         // hostile prefs text full of junk keys.
         let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for line in s.lines().take(1024) {
+        // Exact writer grammar (`key=value` LF lines): padded,
+        // tabbed, NBSP or CRLF spellings are not repaired into
+        // settings, and a non-canonical line does not claim the
+        // key against a later canonical one.
+        for line in s.split('\n').take(1024) {
             if let Some((k, v)) = line.split_once('=') {
-                if !seen.insert(k.trim()) {
+                if !matches!(k, "theme" | "profile" | "locale") || !seen.insert(k) {
                     continue;
                 }
-                match (k.trim(), v.trim()) {
+                match (k, v) {
                     ("theme", v @ ("light" | "dark" | "glass")) => p.theme = v.into(),
                     ("profile", "home") => p.profile = Profile::Home,
                     ("profile", "public") => p.profile = Profile::Public,
                     ("profile", "all") => p.profile = Profile::All,
-                    ("locale", v) => {
-                        if let Some(l) = Locale::parse(v) {
-                            p.locale = l;
-                        }
-                    }
+                    // Writer emits Locale::code() only; env
+                    // leniency in Locale::parse (case/region/
+                    // codeset) must not repair a persisted value.
+                    ("locale", "en") => p.locale = Locale::En,
+                    ("locale", "fr") => p.locale = Locale::Fr,
+                    ("locale", "de") => p.locale = Locale::De,
+                    ("locale", "es") => p.locale = Locale::Es,
                     _ => {}
                 }
             }
@@ -343,7 +374,12 @@ fn esc(s: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
 }
-fn unesc(s: &str) -> String {
+/// Strict inverse of [`esc`]: only `\\`/`\t`/`\n`/`\r`
+/// decode. A foreign escape (`\q`, trailing backslash) is
+/// not an audit line this writer produced; preserving it
+/// would let the hash chain verify over text that was
+/// never the recorded field, so callers refuse the log.
+fn unesc(s: &str) -> Option<String> {
     let mut out = String::new();
     let mut it = s.chars();
     while let Some(c) = it.next() {
@@ -353,17 +389,13 @@ fn unesc(s: &str) -> String {
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
                 Some('\\') => out.push('\\'),
-                Some(o) => {
-                    out.push('\\');
-                    out.push(o);
-                }
-                None => out.push('\\'),
+                _ => return None,
             }
         } else {
             out.push(c);
         }
     }
-    out
+    Some(out)
 }
 /// Strict u64: digits only, no sign, no leading zeros.
 fn parse_u64_strict(s: &str) -> Option<u64> {
@@ -430,7 +462,16 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
     let mut anchor_seq = 0u64;
     let mut anchor_hash = "genesis".to_string();
     let mut out = Vec::new();
-    for (i, line) in s.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+    if s.is_empty() {
+        return Ok((out, dropped, anchor_seq, anchor_hash));
+    }
+    // Exact writer grammar: LF-joined lines, no blank padding,
+    // no trailing newline, no raw CR anywhere (esc() only ever
+    // emits CR escaped). Anything else was not written here.
+    for (i, line) in s.split('\n').enumerate() {
+        if line.is_empty() || line.contains('\r') {
+            return Err(format!("audit line {}: blank or CR line", i + 1));
+        }
         if let Some(rest) = line.strip_prefix("#checkpoint\t") {
             if i != 0 {
                 return Err("audit checkpoint must be the first line".into());
@@ -446,8 +487,26 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
             if dropped != anchor_seq {
                 return Err("audit checkpoint dropped/anchor mismatch".into());
             }
-            anchor_hash = unesc(f[2]);
+            anchor_hash = unesc(f[2]).ok_or("non-canonical escape in checkpoint anchor hash")?;
             if anchor_hash.is_empty() || anchor_hash.chars().count() > 128 {
+                return Err("bad checkpoint anchor hash".into());
+            }
+            // A 0/0 checkpoint is genesis: an arbitrary anchor
+            // there would re-root the chain at a forged prev_hash.
+            if anchor_seq == 0 && anchor_hash != "genesis" {
+                return Err("audit checkpoint genesis anchor mismatch".into());
+            }
+            // Conversely "genesis" is only the seq-0 anchor: a
+            // checkpoint claiming dropped entries anchored at
+            // genesis re-roots the chain at a forged prev_hash.
+            if anchor_seq > 0 && anchor_hash == "genesis" {
+                return Err("audit checkpoint genesis anchor mismatch".into());
+            }
+            if anchor_hash
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                || crate::has_identity_format_char(&anchor_hash)
+            {
                 return Err("bad checkpoint anchor hash".into());
             }
             continue;
@@ -462,16 +521,31 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
         // Oversized fields are refused, not silently truncated
         // (truncation would also break the hash chain confusingly).
         let field = |raw: &str| -> Result<String, String> {
-            let v = unesc(raw);
+            let v = unesc(raw).ok_or("non-canonical escape in audit field")?;
             if v.chars().count() > crate::AUDIT_FIELD_CAP {
                 return Err("audit field exceeds cap".into());
+            }
+            // esc() only ever emits tab/newline/CR controls (escaped);
+            // raw ESC/other controls or identity-format chars are
+            // not fields this writer produced.
+            if v.chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                || crate::has_identity_format_char(&v)
+            {
+                return Err("audit field contains control/format characters".into());
             }
             Ok(v)
         };
         let hash_field = |raw: &str| -> Result<String, String> {
-            let v = unesc(raw);
+            let v = unesc(raw).ok_or("non-canonical escape in audit hash field")?;
             if v.is_empty() || v.chars().count() > 128 {
                 return Err("bad audit hash field".into());
+            }
+            if v.chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                || crate::has_identity_format_char(&v)
+            {
+                return Err("audit hash field contains control/format characters".into());
             }
             Ok(v)
         };
@@ -565,32 +639,76 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
         if line.len() > 16 * 1024 {
             continue;
         }
+        // Kernel/ufw lines are ASCII-space separated. Tab or
+        // Unicode-whitespace spellings are not repaired into
+        // fields or verdicts; the line is not evidence.
+        if line.chars().any(|c| c.is_whitespace() && c != ' ') {
+            continue;
+        }
         let up = line.to_ascii_uppercase();
         // A bracketed `[UFW X]` verdict is authoritative; a stray
         // action word elsewhere in the line must not outrank it.
         // Without a bracket, the first action word decides.
+        // Earliest bracket in the line wins: array order would
+        // let a later "[UFW BLOCK]" in a comment outrank the
+        // real "[UFW ALLOW]" verdict (and vice versa).
+        // The bracket verdict must be a whole token: a glued
+        // `note[UFW BLOCK]` or `[UFW BLOCK]IN=...` is not a
+        // verdict this parser may mint an event from.
         let bracket = ["BLOCK", "ALLOW", "DENY", "LIMIT", "LOG"]
             .iter()
-            .find(|a| up.contains(&format!("[UFW {a}]")));
+            .filter_map(|a| {
+                let needle = format!("[UFW {a}]");
+                up.match_indices(&needle)
+                    .find(|(pos, _)| {
+                        (*pos == 0 || up.as_bytes()[pos - 1] == b' ')
+                            && up
+                                .as_bytes()
+                                .get(pos + needle.len())
+                                .is_none_or(|b| *b == b' ')
+                    })
+                    .map(|(pos, _)| (pos, a))
+            })
+            .min_by_key(|(pos, _)| *pos)
+            .map(|(_, a)| a);
+        let tokens: Vec<&str> = up.split(' ').filter(|w| !w.is_empty()).collect();
         let action = match bracket {
             Some(a) => Some(*a),
-            None => up
-                .split_whitespace()
-                .find(|w| ["BLOCK", "ALLOW", "DENY", "LIMIT", "LOG"].contains(w)),
+            // Plain shape is `ACTION IN|OUT ...` as whole
+            // tokens; a stray action word in prose is not one.
+            None => tokens.windows(2).find_map(|w| {
+                (["BLOCK", "ALLOW", "DENY", "LIMIT", "LOG"].contains(&w[0])
+                    && matches!(w[1], "IN" | "OUT"))
+                .then_some(w[0])
+            }),
         };
         let Some(action) = action else { continue };
-        if !up.contains("SRC=") && !up.contains("[UFW") && !up.contains("DPT=") {
+        let has_field_token = tokens.iter().any(|w| {
+            w.get(..4)
+                .is_some_and(|h| h.eq_ignore_ascii_case("SRC=") || h.eq_ignore_ascii_case("DPT="))
+        });
+        if bracket.is_none() && !has_field_token {
             continue;
         }
         // Duplicate fields with different values are conflicting
         // evidence: the field is unknown, never first-wins.
         let field = |k: &str| -> Option<String> {
             let mut found: Option<String> = None;
-            for w in line.split_whitespace() {
-                if let Some(v) = w.strip_prefix(k) {
-                    // Cap copied field length: one hostile token
-                    // must not become a multi-megabyte "address".
-                    let v: String = v.chars().take(128).collect();
+            for w in line.split(' ').filter(|w| !w.is_empty()) {
+                // Field keys match case-insensitively (values keep
+                // their original case); a lowercase src= must not
+                // count as an event with unknown source.
+                let v = w
+                    .get(..k.len())
+                    .filter(|head| head.eq_ignore_ascii_case(k))
+                    .map(|_| &w[k.len()..]);
+                if let Some(v) = v {
+                    // Overlong fields are unknown, never silently
+                    // truncated into a fabricated address/value.
+                    if v.chars().count() > 128 {
+                        return None;
+                    }
+                    let v: String = v.to_string();
                     match &found {
                         None => found = Some(v),
                         Some(prev) if *prev != v => return None,
@@ -605,11 +723,19 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
         // conflicting evidence, reported unknown.
         let nonempty = |k: &str| field(k).map(|v| !v.is_empty()).unwrap_or(false);
         let (in_nonempty, out_nonempty) = (nonempty("IN="), nonempty("OUT="));
+        // Interface fields, when present at all, are authoritative:
+        // a stray " IN " in a comment must not flip an outbound
+        // (OUT=eth0) event to inbound.
+        let has_iface = field("IN=").is_some() || field("OUT=").is_some();
         let direction = if in_nonempty && out_nonempty {
             "unknown"
-        } else if in_nonempty || up.contains(" IN ") {
+        } else if in_nonempty {
             "inbound"
-        } else if out_nonempty || up.contains(" OUT ") {
+        } else if out_nonempty {
+            "outbound"
+        } else if !has_iface && tokens.contains(&"IN") {
+            "inbound"
+        } else if !has_iface && tokens.contains(&"OUT") {
             "outbound"
         } else {
             "unknown"
@@ -618,12 +744,21 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
         while !line.is_char_boundary(raw_end) {
             raw_end -= 1;
         }
+        // Address/proto fields are validated, not copied on
+        // trust: a hostname/garbage/empty value is unknown.
+        let addr = |k: &str| field(k).filter(|v| v.parse::<std::net::IpAddr>().is_ok());
+        let proto = field("PROTO=").filter(|v| {
+            matches!(
+                v.to_ascii_uppercase().as_str(),
+                "TCP" | "UDP" | "ICMP" | "ICMPV6" | "IGMP" | "GRE" | "ESP" | "AH"
+            )
+        });
         out.push(LogEvent {
             action: action.to_string(),
             direction: direction.into(),
-            src: field("SRC="),
-            dst: field("DST="),
-            proto: field("PROTO="),
+            src: addr("SRC="),
+            dst: addr("DST="),
+            proto,
             spt: field("SPT=").and_then(|v| parse_log_port(&v)),
             dpt: field("DPT=").and_then(|v| parse_log_port(&v)),
             raw: line[..raw_end].to_string(),
@@ -639,7 +774,8 @@ fn parse_log_port(v: &str) -> Option<u16> {
     {
         return None;
     }
-    v.parse().ok()
+    // Port 0 is not a real port (same rule as strict_port).
+    v.parse::<u16>().ok().filter(|p| *p > 0)
 }
 
 pub fn log_summary(events: &[LogEvent]) -> String {
@@ -742,6 +878,15 @@ pub fn health_json(snap: &Snapshot) -> String {
 /// Exposure warnings across the whole set (pure analysis).
 pub fn analyze(snap: &Snapshot) -> Vec<String> {
     let mut out = Vec::new();
+    // Parser warnings and unknown enabled state are findings, not
+    // a clean bill: a partial/conflicting ruleset must not analyse
+    // as empty.
+    for w in &snap.warnings {
+        out.push(w.clone());
+    }
+    if snap.status.available && snap.status.enabled.is_none() {
+        out.push("firewall enabled state is unknown; rules may not be enforced".into());
+    }
     if snap.status.available && snap.status.enabled == Some(false) {
         out.push("firewall is OFF while rules exist; rules are not being enforced".into());
     }
@@ -802,6 +947,24 @@ mod tests {
         assert_eq!(ev[0].direction, "inbound");
         assert!(log_summary(&ev).contains("1 blocked"));
     }
+    #[test]
+    fn proof48_log_earliest_bracket_interface_and_port_zero() {
+        // Earliest bracket verdict wins, not BLOCK-first array order.
+        let ev =
+            parse_log("[UFW ALLOW] IN=eth0 OUT= SRC=1.1.1.1 DST=2.2.2.2 DPT=22 note [UFW BLOCK]\n");
+        assert_eq!(ev[0].action, "ALLOW");
+        // Interface fields are authoritative over a stray " IN " word.
+        let ev =
+            parse_log("[UFW BLOCK] IN= OUT=eth0 SRC=1.1.1.1 DST=2.2.2.2 DPT=0 seen IN comment\n");
+        assert_eq!(ev[0].direction, "outbound");
+        assert_eq!(ev[0].dpt, None, "port 0 is not a real port");
+        // Lowercase field keys still carry their values.
+        let ev = parse_log("[UFW BLOCK] in=eth0 out= src=1.1.1.1 dst=2.2.2.2 dpt=443\n");
+        assert_eq!(ev[0].src.as_deref(), Some("1.1.1.1"));
+        assert_eq!(ev[0].dpt, Some(443));
+        assert_eq!(ev[0].direction, "inbound");
+    }
+
     #[test]
     fn a11y_and_health_demo() {
         let snap = demo_snapshot();
@@ -1022,5 +1185,181 @@ mod tests {
         let p = Prefs::from_text(&text);
         assert_eq!(p.theme, "glass");
         assert_eq!(p.profile, Profile::All);
+    }
+
+    #[test]
+    fn proof32_audit_noncanonical_escapes_refuse() {
+        // \q / trailing backslash are not escapes esc() emits;
+        // preserving them lets a foreign audit line verify
+        // against a hash computed over rewritten text.
+        for bad in [
+            "1\t1\ta\\qctor\tact\ttgt\tok\tdet\tgenesis\th1",
+            "1\t1\tactor\\\tact\ttgt\tok\tdet\tgenesis\th1",
+            "#checkpoint\t0\t0\tgen\\qesis",
+        ] {
+            assert!(audit_from_text_checkpoint(bad).is_err(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof74_tests {
+    use super::*;
+
+    #[test]
+    fn proof74_locale_garbage_suffix_refused() {
+        for bad in ["en-US.", "en-.", "en-@", "en-US..UTF-8", "en-US@", "en-.US"] {
+            assert_eq!(Locale::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(Locale::parse("en_US.UTF-8"), Some(Locale::En));
+        assert_eq!(Locale::parse("de-DE"), Some(Locale::De));
+    }
+
+    #[test]
+    fn proof74_audit_checkpoint_genesis_anchor_not_forgeable() {
+        // A 0/0 checkpoint is genesis; an arbitrary anchor hash
+        // there must not re-root the chain at a forged prev_hash.
+        assert!(audit_from_text_checkpoint("#checkpoint\t0\t0\tforged").is_err());
+        assert!(audit_from_text_checkpoint("#checkpoint\t0\t0\tgenesis").is_ok());
+        // Raw control/format chars are not fields esc() produced.
+        assert!(audit_from_text("1\t1\ta\u{1b}ctor\tact\ttgt\tok\tdet\tgenesis\th1").is_err());
+        assert!(audit_from_text("1\t1\tactor\tact\ttgt\tok\tdet\u{202e}\tgenesis\th1").is_err());
+    }
+
+    #[test]
+    fn proof74_log_fields_validated_not_truncated() {
+        let ev = parse_log(
+            "[UFW BLOCK] IN=eth0 OUT= SRC=999.1.1.1 DST=evil.example PROTO=BANANA SPT=1111 DPT=22\n",
+        );
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].src, None, "invalid src kept: {ev:?}");
+        assert_eq!(ev[0].dst, None, "hostname dst kept: {ev:?}");
+        assert_eq!(ev[0].proto, None, "garbage proto kept: {ev:?}");
+        assert_eq!(ev[0].dpt, Some(22));
+        // Empty and overlong fields are unknown, never Some("")
+        // or a silently truncated fabricated address.
+        let long = "1".repeat(200);
+        let ev = parse_log(&format!(
+            "[UFW BLOCK] IN=eth0 SRC= DST={long} PROTO=TCP DPT=22\n"
+        ));
+        assert_eq!(ev[0].src, None);
+        assert_eq!(ev[0].dst, None);
+        let ev = parse_log("[UFW BLOCK] IN=eth0 SRC=1.2.3.4 DST=5.6.7.8 PROTO=TCP DPT=22\n");
+        assert_eq!(ev[0].src.as_deref(), Some("1.2.3.4"));
+        assert_eq!(ev[0].proto.as_deref(), Some("TCP"));
+    }
+}
+
+#[cfg(test)]
+mod proof138_tests {
+    use super::*;
+
+    #[test]
+    fn proof138_prefs_exact_writer_grammar() {
+        // Writer emits exactly `key=value` LF lines; padded,
+        // tabbed, NBSP or CRLF spellings are not repaired into
+        // settings, and a non-canonical line does not claim the
+        // key against a later canonical one.
+        for bad in [
+            "theme =dark\n",
+            "theme= dark\n",
+            "theme=dark \n",
+            " theme=dark\n",
+            "\ttheme=dark\n",
+            "theme=\u{a0}dark\n",
+            "theme=dark\r\n",
+            "profile= public\n",
+            "locale= fr\n",
+        ] {
+            assert_eq!(Prefs::from_text(bad), Prefs::default(), "{bad:?}");
+        }
+        let p = Prefs::from_text("theme =light\ntheme=dark\nprofile=public\nlocale=fr\n");
+        assert_eq!(p.theme, "dark");
+        assert_eq!(p.profile, Profile::Public);
+        assert_eq!(p.locale, Locale::Fr);
+        // Canonical duplicate still first-wins.
+        assert_eq!(Prefs::from_text("theme=dark\ntheme=light\n").theme, "dark");
+    }
+
+    #[test]
+    fn proof138_audit_exact_lines_and_hash_fields() {
+        let good = "1\t1\tactor\tact\ttgt\tok\tdet\tgenesis\th1";
+        assert!(audit_from_text(good).is_ok());
+        for bad in [
+            format!("\n{good}"),
+            format!("{good}\n"),
+            format!("{good}\n\n"),
+            format!("   \n{good}"),
+            format!("\u{a0}\n{good}"),
+            format!("{good}\r"),
+            "1\t1\tactor\tact\ttgt\tok\tdet\rx\tgenesis\th1".to_string(),
+            // Hash fields get the same control/format refusal as
+            // every other field and the checkpoint anchor.
+            "1\t1\tactor\tact\ttgt\tok\tdet\tgenesis\th\u{1b}1".to_string(),
+            "1\t1\tactor\tact\ttgt\tok\tdet\tgen\u{202e}esis\th1".to_string(),
+            "1\t1\tactor\tact\ttgt\tok\tdet\tgenesis\th\u{13430}".to_string(),
+            format!("\n#checkpoint\t0\t0\tgenesis"),
+        ] {
+            assert!(audit_from_text_checkpoint(&bad).is_err(), "{bad:?}");
+        }
+        assert!(audit_from_text_checkpoint("").is_ok());
+        assert!(audit_from_text_checkpoint("#checkpoint\t0\t0\tgenesis").is_ok());
+    }
+
+    #[test]
+    fn proof138_log_token_boundaries_ascii_space_only() {
+        // Bracket verdict must be a whole token, fields are
+        // ASCII-space tokens: glued/Unicode-whitespace spellings
+        // mint no event and no field values.
+        for bad in [
+            "note[UFW BLOCK] IN=eth0 SRC=1.1.1.1 DST=2.2.2.2 DPT=22\n",
+            "[UFW BLOCK]IN=eth0 SRC=1.1.1.1 DST=2.2.2.2 DPT=22\n",
+            "[UFW BLOCK]\tIN=eth0\tSRC=1.1.1.1\tDST=2.2.2.2\tDPT=22\n",
+            "[UFW BLOCK] IN=eth0\u{a0}SRC=1.1.1.1 DST=2.2.2.2 DPT=22\n",
+            "BLOCK\tIN SRC=1.1.1.1 DST=2.2.2.2 DPT=22\n",
+            "random BLOCK party SRC=1.1.1.1\n",
+        ] {
+            assert!(parse_log(bad).is_empty(), "{bad:?} -> {:?}", parse_log(bad));
+        }
+        // Canonical ufw and plain shapes still parse.
+        let ev = parse_log(
+            "Jan  1 host kernel: [UFW BLOCK] IN=eth0 OUT= SRC=1.1.1.1 DST=2.2.2.2 PROTO=TCP DPT=22\n",
+        );
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].src.as_deref(), Some("1.1.1.1"));
+        let ev = parse_log("BLOCK IN SRC=1.1.1.1 DST=2.2.2.2 DPT=22\n");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].direction, "inbound");
+    }
+}
+
+#[cfg(test)]
+mod proof158_tests {
+    use super::*;
+
+    #[test]
+    fn proof158_prefs_locale_exact_writer_code_only() {
+        // to_text emits Locale::code() only (en/fr/de/es);
+        // Locale::parse env leniency (case, region, codeset)
+        // must not repair a persisted prefs value.
+        assert_eq!(Prefs::from_text("locale=fr\n").locale, Locale::Fr);
+        for bad in [
+            "locale=FR\n",
+            "locale=fr-FR\n",
+            "locale=fr_FR.UTF-8\n",
+            "locale=fr@euro\n",
+        ] {
+            assert_eq!(Prefs::from_text(bad).locale, Locale::En, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn proof158_audit_checkpoint_genesis_anchor_only_at_zero() {
+        // "genesis" is the seq-0 anchor; a checkpoint claiming
+        // dropped entries anchored at genesis re-roots the
+        // chain at a forged prev_hash for seq anchor+1.
+        assert!(audit_from_text_checkpoint("#checkpoint\t0\t0\tgenesis").is_ok());
+        assert!(audit_from_text_checkpoint("#checkpoint\t9\t9\tgenesis").is_err());
+        assert!(audit_from_text_checkpoint("#checkpoint\t9\t9\tanchorhash").is_ok());
     }
 }

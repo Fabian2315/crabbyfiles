@@ -104,6 +104,24 @@ fn norm2(a: &[f64]) -> f64 {
     dot(a, a).sqrt()
 }
 
+/// Exact scaling by `2^exp`, chunked so the factor itself
+/// never over/underflows for the exponents extreme inputs
+/// produce.
+fn scale_pow2_15(v: f64, mut exp: i32) -> f64 {
+    let mut out = v;
+    while exp > 0 {
+        let step = exp.min(512);
+        out *= 2f64.powi(step);
+        exp -= step;
+    }
+    while exp < 0 {
+        let step = (-exp).min(512);
+        out *= 2f64.powi(-step);
+        exp += step;
+    }
+    out
+}
+
 /// Deterministic seeded RNG: SplitMix64 uniforms plus
 /// Box–Muller normals. Same seed, same stream, everywhere.
 struct Rng {
@@ -219,7 +237,21 @@ impl AffineForm {
             return None;
         }
         let center = lo / 2.0 + hi / 2.0;
-        let radius = hi / 2.0 - lo / 2.0;
+        let mut radius = hi / 2.0 - lo / 2.0;
+        // Rounding can shrink the interval below [lo, hi]
+        // (at subnormal scale the radius underflowed to
+        // zero and the form became the constant 0, excluding
+        // its own endpoint). Widen by ulps until the
+        // enclosure really covers the endpoints.
+        for _ in 0..8 {
+            if center - radius <= lo && center + radius >= hi {
+                break;
+            }
+            radius = crate::numeric::next_up(radius);
+        }
+        if center - radius > lo || center + radius < hi {
+            return None;
+        }
         AffineForm::build(center, vec![(id, radius)])
     }
 
@@ -279,12 +311,12 @@ impl AffineForm {
     }
 
     pub fn add_const(&self, value: f64) -> Option<AffineForm> {
-        fin(value)
-            .then(|| AffineForm {
-                center: self.center + value,
-                terms: self.terms.clone(),
-            })
-            .filter(|f| fin(f.center))
+        // Route through build: bypassing it returned forms
+        // whose interval enclosure was infinite.
+        if !fin(value) {
+            return None;
+        }
+        AffineForm::build(self.center + value, self.terms.clone())
     }
 
     pub fn scale(&self, factor: f64) -> Option<AffineForm> {
@@ -383,44 +415,67 @@ impl AffineForm {
         f: F,
         critical: impl Fn(f64, f64, f64) -> Vec<f64>,
     ) -> Option<AffineForm> {
+        self.unary_shifted(fresh, 0.0, f, critical)
+    }
+
+    /// Like `unary`, for `f(x - shift)`: the linearisation
+    /// is formed in shifted coordinates `t = x - shift`
+    /// around `center - shift`, so a large centre does not
+    /// cancel in `f(x) - alpha * x` (sin over
+    /// [1e15, 1e15+2] enclosed almost nothing). Critical
+    /// points are supplied in `t` coordinates.
+    fn unary_shifted<F: Fn(f64) -> f64>(
+        &self,
+        fresh: u32,
+        shift: f64,
+        f: F,
+        critical: impl Fn(f64, f64, f64) -> Vec<f64>,
+    ) -> Option<AffineForm> {
         let (lo, hi) = self.interval();
         if self.is_constant() {
-            return AffineForm::constant(f(self.center)).filter(|v| fin(v.center));
+            return AffineForm::constant(f(self.center - shift)).filter(|v| fin(v.center));
         }
         if self.uses(fresh) {
             return None;
         }
-        let (flo, fhi) = (f(lo), f(hi));
+        let (tlo, thi) = (lo - shift, hi - shift);
+        let tcenter = self.center - shift;
+        let (flo, fhi) = (f(tlo), f(thi));
         if !fin(flo) || !fin(fhi) || hi == lo {
             return None;
         }
-        let alpha = (fhi - flo) / (hi - lo);
+        let alpha = if (hi - lo).is_finite() {
+            (fhi - flo) / (hi - lo)
+        } else {
+            (fhi / 2.0 - flo / 2.0) / (hi / 2.0 - lo / 2.0)
+        };
         if !fin(alpha) {
             return None;
         }
-        let mut dev_lo = flo - alpha * lo;
+        let mut dev_lo = flo - alpha * (tlo - tcenter);
         let mut dev_hi = dev_lo;
-        for x in std::iter::once(hi).chain(critical(alpha, lo, hi)) {
-            if x < lo || x > hi || !fin(x) {
+        for t in std::iter::once(thi).chain(critical(alpha, tlo, thi)) {
+            if t < tlo || t > thi || !fin(t) {
                 continue;
             }
-            let d = f(x) - alpha * x;
+            let d = f(t) - alpha * (t - tcenter);
             if !fin(d) {
                 return None;
             }
             dev_lo = dev_lo.min(d);
             dev_hi = dev_hi.max(d);
         }
-        // f(x) in alpha*x + [dev_lo, dev_hi]; centre the
-        // deviation interval and carry its radius afresh.
-        let beta = (dev_lo + dev_hi) / 2.0;
-        let delta = (dev_hi - dev_lo) / 2.0;
-        let scaled = self.scale(alpha)?.add_const(beta)?;
-        let mut terms = scaled.terms.clone();
+        // f in alpha*(x - center) + [dev_lo, dev_hi]; centre
+        // the deviation interval and carry its radius afresh,
+        // widened a few ulps for rounding in the deviation.
+        let beta = dev_lo / 2.0 + dev_hi / 2.0;
+        let delta = (dev_hi / 2.0 - dev_lo / 2.0)
+            + 8.0 * f64::EPSILON * (1.0 + dev_lo.abs() + dev_hi.abs());
+        let mut terms: Vec<(u32, f64)> = self.terms.iter().map(|(i, c)| (*i, c * alpha)).collect();
         if delta != 0.0 {
             terms.push((fresh, delta));
         }
-        AffineForm::build(scaled.center, terms)
+        AffineForm::build(beta, terms)
     }
 
     /// Reciprocal; refused if the interval contains 0.
@@ -492,13 +547,39 @@ impl AffineForm {
         })
     }
 
+    /// Phase of the centre modulo 2pi, by double-double
+    /// argument reduction, plus the shift that maps the
+    /// form's interval to `phase +/- radius`. `None` past
+    /// the range where the quotient is an exact integer;
+    /// callers then fall back to the full [-1, 1] range.
+    fn phase_shift(&self) -> Option<f64> {
+        if self.center.abs() > 1e16 {
+            return None;
+        }
+        let q = (self.center / std::f64::consts::TAU).round();
+        // 2pi in double-double: hi is f64 TAU, lo the rest.
+        let phase =
+            (-q).mul_add(std::f64::consts::TAU, self.center) - q * 2.449_293_598_294_706_4e-16;
+        fin(phase).then_some(self.center - phase)
+    }
+
+    fn full_range(&self, fresh: u32) -> Option<AffineForm> {
+        if self.uses(fresh) {
+            return None;
+        }
+        AffineForm::build(0.0, vec![(fresh, 1.0)])
+    }
+
     pub fn sin(&self, fresh: u32) -> Option<AffineForm> {
         let (lo, hi) = self.interval();
         if hi - lo > 64.0 * std::f64::consts::PI {
             return None;
         }
-        self.unary(fresh, f64::sin, |alpha, lo, hi| {
-            // cos x = alpha
+        let Some(shift) = self.phase_shift() else {
+            return self.full_range(fresh);
+        };
+        self.unary_shifted(fresh, shift, f64::sin, |alpha, lo, hi| {
+            // cos t = alpha
             if alpha.abs() > 1.0 {
                 return Vec::new();
             }
@@ -520,8 +601,11 @@ impl AffineForm {
         if hi - lo > 64.0 * std::f64::consts::PI {
             return None;
         }
-        self.unary(fresh, f64::cos, |alpha, lo, hi| {
-            // -sin x = alpha
+        let Some(shift) = self.phase_shift() else {
+            return self.full_range(fresh);
+        };
+        self.unary_shifted(fresh, shift, f64::cos, |alpha, lo, hi| {
+            // -sin t = alpha
             if alpha.abs() > 1.0 {
                 return Vec::new();
             }
@@ -629,23 +713,27 @@ fn powmod(mut base: u64, mut exp: u64, p: u64) -> u64 {
     result
 }
 
+/// Legendre symbol for a `p` already proven prime (the
+/// public entry point and `EcCurve::is_valid` prove it
+/// once, instead of per point in a counting loop).
+fn legendre_prime(a: u64, p: u64) -> i64 {
+    let a = a % p;
+    if a == 0 {
+        return 0;
+    }
+    if powmod(a, (p - 1) / 2, p) == 1 {
+        1
+    } else {
+        -1
+    }
+}
+
 /// Legendre symbol `(a/p)` in `{-1, 0, 1}` for prime `p`.
 pub fn legendre_symbol_fp(a: u64, p: u64) -> Option<i64> {
     if p < 3 || !is_prime_u64(p) {
         return None;
     }
-    let a = a % p;
-    if a == 0 {
-        return Some(0);
-    }
-    let v = powmod(a, (p - 1) / 2, p);
-    if v == 1 {
-        Some(1)
-    } else if v == p - 1 {
-        Some(-1)
-    } else {
-        None // unreachable for prime p
-    }
+    Some(legendre_prime(a, p))
 }
 
 /// A short-Weierstrass curve `y^2 = x^3 + a x + b` over the
@@ -687,12 +775,27 @@ impl EcCurve {
             b: red(b),
             p,
         };
+        curve.is_valid().then_some(curve)
+    }
+
+    /// The fields are public, so every entry point
+    /// revalidates: a forged literal (composite or tiny
+    /// `p`, singular, unreduced coefficients) must not
+    /// produce group arithmetic — the Fermat-inverse
+    /// formula on a composite modulus returns points that
+    /// are not on the curve at all. Internal helpers take
+    /// a validated curve so point counting does not
+    /// re-prove primality per point.
+    fn is_valid(&self) -> bool {
+        if self.p <= 3 || self.a >= self.p || self.b >= self.p || !is_prime_u64(self.p) {
+            return false;
+        }
         let disc = addmod(
-            mulmod(4, powmod(curve.a, 3, p), p),
-            mulmod(27, mulmod(curve.b, curve.b, p), p),
-            p,
+            mulmod(4, powmod(self.a, 3, self.p), self.p),
+            mulmod(27, mulmod(self.b, self.b, self.p), self.p),
+            self.p,
         );
-        (disc != 0).then_some(curve)
+        disc != 0
     }
 
     fn rhs(&self, x: u64) -> u64 {
@@ -707,8 +810,7 @@ impl EcCurve {
         )
     }
 
-    /// Is `point` on the curve (coordinates must be reduced)?
-    pub fn contains(&self, point: EcPoint) -> bool {
+    fn contains_unchecked(&self, point: EcPoint) -> bool {
         match point {
             EcPoint::Infinity => true,
             EcPoint::Affine { x, y } => {
@@ -717,9 +819,14 @@ impl EcCurve {
         }
     }
 
-    /// The point with the given `x` and the smaller `y`
-    /// (the other root is its negation), if one exists.
-    pub fn point_from_x(&self, x: u64) -> Option<EcPoint> {
+    /// Is `point` on the curve (coordinates must be reduced)?
+    /// A forged curve literal contains nothing, not even
+    /// the identity.
+    pub fn contains(&self, point: EcPoint) -> bool {
+        self.is_valid() && self.contains_unchecked(point)
+    }
+
+    fn point_from_x_unchecked(&self, x: u64) -> Option<EcPoint> {
         if x >= self.p {
             return None;
         }
@@ -727,7 +834,7 @@ impl EcCurve {
         if rhs == 0 {
             return Some(EcPoint::Affine { x, y: 0 });
         }
-        if legendre_symbol_fp(rhs, self.p)? != 1 {
+        if legendre_prime(rhs, self.p) != 1 {
             return None;
         }
         // Tonelli–Shanks.
@@ -742,7 +849,7 @@ impl EcCurve {
                 s += 1;
             }
             let mut z = 2u64;
-            while legendre_symbol_fp(z, p)? != -1 {
+            while legendre_prime(z, p) != -1 {
                 z += 1;
             }
             let mut m = s;
@@ -779,8 +886,17 @@ impl EcCurve {
         Some(EcPoint::Affine { x, y })
     }
 
-    pub fn neg(&self, point: EcPoint) -> Option<EcPoint> {
-        if !self.contains(point) {
+    /// The point with the given `x` and the smaller `y`
+    /// (the other root is its negation), if one exists.
+    pub fn point_from_x(&self, x: u64) -> Option<EcPoint> {
+        if !self.is_valid() {
+            return None;
+        }
+        self.point_from_x_unchecked(x)
+    }
+
+    fn neg_unchecked(&self, point: EcPoint) -> Option<EcPoint> {
+        if !self.contains_unchecked(point) {
             return None;
         }
         Some(match point {
@@ -792,9 +908,15 @@ impl EcCurve {
         })
     }
 
-    /// Group addition. Both points must be on the curve.
-    pub fn add(&self, p1: EcPoint, p2: EcPoint) -> Option<EcPoint> {
-        if !self.contains(p1) || !self.contains(p2) {
+    pub fn neg(&self, point: EcPoint) -> Option<EcPoint> {
+        if !self.is_valid() {
+            return None;
+        }
+        self.neg_unchecked(point)
+    }
+
+    fn add_unchecked(&self, p1: EcPoint, p2: EcPoint) -> Option<EcPoint> {
+        if !self.contains_unchecked(p1) || !self.contains_unchecked(p2) {
             return None;
         }
         let (x1, y1) = match p1 {
@@ -827,39 +949,60 @@ impl EcCurve {
         Some(EcPoint::Affine { x: x3, y: y3 })
     }
 
+    /// Group addition. Both points must be on the curve.
+    pub fn add(&self, p1: EcPoint, p2: EcPoint) -> Option<EcPoint> {
+        if !self.is_valid() {
+            return None;
+        }
+        self.add_unchecked(p1, p2)
+    }
+
     pub fn double(&self, point: EcPoint) -> Option<EcPoint> {
         self.add(point, point)
     }
 
     pub fn sub(&self, p1: EcPoint, p2: EcPoint) -> Option<EcPoint> {
-        self.add(p1, self.neg(p2)?)
+        if !self.is_valid() {
+            return None;
+        }
+        self.add_unchecked(p1, self.neg_unchecked(p2)?)
     }
 
-    /// Scalar multiplication `k * point` (double-and-add).
-    pub fn mul(&self, point: EcPoint, mut k: u64) -> Option<EcPoint> {
-        if !self.contains(point) {
+    fn mul_unchecked(&self, point: EcPoint, mut k: u64) -> Option<EcPoint> {
+        if !self.contains_unchecked(point) {
             return None;
         }
         let mut result = EcPoint::Infinity;
         let mut addend = point;
         while k > 0 {
             if k & 1 == 1 {
-                result = self.add(result, addend)?;
+                result = self.add_unchecked(result, addend)?;
             }
             k >>= 1;
             if k > 0 {
-                addend = self.double(addend)?;
+                addend = self.add_unchecked(addend, addend)?;
             }
         }
         Some(result)
     }
 
+    /// Scalar multiplication `k * point` (double-and-add).
+    pub fn mul(&self, point: EcPoint, k: u64) -> Option<EcPoint> {
+        if !self.is_valid() {
+            return None;
+        }
+        self.mul_unchecked(point, k)
+    }
+
     /// Signed scalar multiplication; `i64::MIN` is handled
     /// through `unsigned_abs`.
     pub fn mul_signed(&self, point: EcPoint, k: i64) -> Option<EcPoint> {
-        let mag = self.mul(point, k.unsigned_abs())?;
+        if !self.is_valid() {
+            return None;
+        }
+        let mag = self.mul_unchecked(point, k.unsigned_abs())?;
         if k < 0 {
-            self.neg(mag)
+            self.neg_unchecked(mag)
         } else {
             Some(mag)
         }
@@ -869,7 +1012,7 @@ impl EcCurve {
     /// search past [`MAX_EC_SEARCH`] (so this is for small
     /// curves / small subgroups, not cryptographic orders).
     pub fn point_order(&self, point: EcPoint) -> Option<u64> {
-        if !self.contains(point) {
+        if !self.is_valid() || !self.contains_unchecked(point) {
             return None;
         }
         if point == EcPoint::Infinity {
@@ -878,7 +1021,7 @@ impl EcCurve {
         let mut acc = point;
         let mut order = 1u64;
         while acc != EcPoint::Infinity {
-            acc = self.add(acc, point)?;
+            acc = self.add_unchecked(acc, point)?;
             order += 1;
             if order > MAX_EC_SEARCH {
                 return None;
@@ -891,12 +1034,12 @@ impl EcCurve {
     /// Legendre sum `p + 1 + sum_x (rhs(x)/p)`. Capped at
     /// [`MAX_EC_COUNT_PRIME`].
     pub fn count_points(&self) -> Option<u64> {
-        if self.p > MAX_EC_COUNT_PRIME {
+        if !self.is_valid() || self.p > MAX_EC_COUNT_PRIME {
             return None;
         }
         let mut total: i128 = self.p as i128 + 1;
         for x in 0..self.p {
-            total += legendre_symbol_fp(self.rhs(x), self.p)? as i128;
+            total += legendre_prime(self.rhs(x), self.p) as i128;
         }
         u64::try_from(total).ok()
     }
@@ -910,14 +1053,14 @@ impl EcCurve {
     /// All affine points, for small `p` (capped like
     /// [`EcCurve::count_points`]).
     pub fn enumerate_points(&self) -> Option<Vec<EcPoint>> {
-        if self.p > MAX_EC_COUNT_PRIME {
+        if !self.is_valid() || self.p > MAX_EC_COUNT_PRIME {
             return None;
         }
         let mut points = Vec::new();
         for x in 0..self.p {
-            if let Some(pt) = self.point_from_x(x) {
+            if let Some(pt) = self.point_from_x_unchecked(x) {
                 points.push(pt);
-                let neg = self.neg(pt)?;
+                let neg = self.neg_unchecked(pt)?;
                 if neg != pt {
                     points.push(neg);
                 }
@@ -934,7 +1077,7 @@ impl EcCurve {
         if bound == 0 || bound > MAX_EC_SEARCH {
             return None;
         }
-        if !self.contains(base) || !self.contains(target) {
+        if !self.is_valid() || !self.contains_unchecked(base) || !self.contains_unchecked(target) {
             return None;
         }
         if target == EcPoint::Infinity {
@@ -947,20 +1090,20 @@ impl EcCurve {
         let mut acc = EcPoint::Infinity;
         for j in 0..m {
             table.entry(acc).or_insert(j);
-            acc = self.add(acc, base)?;
+            acc = self.add_unchecked(acc, base)?;
         }
         // Giant steps: target - i*m*base.
-        let factor = self.neg(self.mul(base, m)?)?;
+        let factor = self.neg_unchecked(self.mul_unchecked(base, m)?)?;
         let mut acc = target;
         let mut i = 0u64;
         while i <= m {
             if let Some(&j) = table.get(&acc) {
                 let k = i.checked_mul(m)?.checked_add(j)?;
-                if k < bound && self.mul(base, k)? == target {
+                if k < bound && self.mul_unchecked(base, k)? == target {
                     return Some(k);
                 }
             }
-            acc = self.add(acc, factor)?;
+            acc = self.add_unchecked(acc, factor)?;
             i += 1;
         }
         None
@@ -972,18 +1115,22 @@ impl EcCurve {
     /// cryptographic protocol: no cofactor/small-subgroup
     /// checks beyond on-curve validation.)
     pub fn ecdh(&self, private_key: u64, peer_public: EcPoint) -> Option<EcPoint> {
-        if private_key == 0 || peer_public == EcPoint::Infinity {
+        if private_key == 0 || peer_public == EcPoint::Infinity || !self.is_valid() {
             return None;
         }
-        let shared = self.mul(peer_public, private_key)?;
+        let shared = self.mul_unchecked(peer_public, private_key)?;
         (shared != EcPoint::Infinity).then_some(shared)
     }
 }
 
 /// Hasse bound check: `|p + 1 - count| <= 2 sqrt(p)`.
 pub fn hasse_bound_holds(p: u64, count: u64) -> bool {
-    let t = (p as f64 + 1.0 - count as f64).abs();
-    t <= 2.0 * (p as f64).sqrt() + 1e-9
+    // Exact integer comparison: u64 as f64 casts erased an
+    // excess of 1 over 2 sqrt(p) at p = 2^62, certifying
+    // an out-of-bound count. |p + 1 - count| <= 2 sqrt(p)
+    // iff (p + 1 - count)^2 <= 4p in u128.
+    let diff = (p as i128 + 1 - count as i128).unsigned_abs();
+    diff * diff <= 4 * p as u128
 }
 
 // =====================================================================
@@ -1030,21 +1177,40 @@ pub fn gram_schmidt(basis: &[Vec<f64>]) -> Option<(Vec<Vec<f64>>, Vec<f64>)> {
         return None;
     }
     let n = basis.len();
+    // Prescale each row by its largest entry: the raw dot
+    // products under/overflowed at extreme row scales, and
+    // the dependence test's absolute floor refused tiny
+    // orthogonal rows outright. mu and the squared norms
+    // are rescaled back below (mu_ij scales by s_i / s_j,
+    // norms by s_i^2).
+    let mut scales = Vec::with_capacity(n);
+    let mut scaled: Vec<Vec<f64>> = Vec::with_capacity(n);
+    for row in basis {
+        let s = row.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        if s == 0.0 {
+            return None;
+        }
+        scales.push(s);
+        scaled.push(row.iter().map(|x| x / s).collect());
+    }
     let mut ortho: Vec<Vec<f64>> = Vec::with_capacity(n);
     let mut mu = vec![vec![0.0; n]; n];
-    let mut norms_sq = Vec::with_capacity(n);
+    let mut norms_sq_scaled = Vec::with_capacity(n);
     for i in 0..n {
-        let mut v = basis[i].clone();
+        let mut v = scaled[i].clone();
         for j in 0..i {
-            let denom = norms_sq[j];
+            let denom = norms_sq_scaled[j];
             if denom <= 0.0 || !fin(denom) {
                 return None;
             }
-            let m = dot(&basis[i], &ortho[j]) / denom;
+            let m = dot(&scaled[i], &ortho[j]) / denom;
             if !fin(m) {
                 return None;
             }
-            mu[i][j] = m;
+            mu[i][j] = m * (scales[i] / scales[j]);
+            if !fin(mu[i][j]) {
+                return None;
+            }
             for k in 0..cols {
                 v[k] -= m * ortho[j][k];
             }
@@ -1052,12 +1218,20 @@ pub fn gram_schmidt(basis: &[Vec<f64>]) -> Option<(Vec<Vec<f64>>, Vec<f64>)> {
         let ns = dot(&v, &v);
         // Relative dependence test: the orthogonal component
         // must not be a rounding artefact of the row itself.
-        let row_sq = dot(&basis[i], &basis[i]);
-        if !fin(ns) || ns <= 1e-24 * row_sq.max(1.0) {
+        let row_sq = dot(&scaled[i], &scaled[i]);
+        if !fin(ns) || ns <= 1e-24 * row_sq {
+            return None;
+        }
+        norms_sq_scaled.push(ns);
+        ortho.push(v);
+    }
+    let mut norms_sq = Vec::with_capacity(n);
+    for i in 0..n {
+        let ns = (norms_sq_scaled[i] * scales[i]) * scales[i];
+        if !fin(ns) || ns <= 0.0 {
             return None;
         }
         norms_sq.push(ns);
-        ortho.push(v);
     }
     Some((mu, norms_sq))
 }
@@ -1529,7 +1703,17 @@ pub fn fwht(input: &[f64], normalize: bool) -> Option<Vec<f64>> {
     if !is_pow2(n) || n > MAX_TRANSFORM_LEN || !all_finite(input) {
         return None;
     }
-    let mut a = input.to_vec();
+    // Prescale by an exact power of two: butterfly sums
+    // overflowed before the normalisation could bring the
+    // result back into range ([1e308, 1e308] normalised is
+    // [sqrt(2)*1e308, 0], not an overflow).
+    let max_abs = input.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let exp = if max_abs > 0.0 {
+        max_abs.log2().ceil() as i32
+    } else {
+        0
+    };
+    let mut a: Vec<f64> = input.iter().map(|x| scale_pow2_15(*x, -exp)).collect();
     let mut len = 1usize;
     while len < n {
         for i in (0..n).step_by(2 * len) {
@@ -1546,6 +1730,9 @@ pub fn fwht(input: &[f64], normalize: bool) -> Option<Vec<f64>> {
         for v in &mut a {
             *v /= s;
         }
+    }
+    for v in &mut a {
+        *v = scale_pow2_15(*v, exp);
     }
     all_finite(&a).then_some(a)
 }
@@ -1590,7 +1777,12 @@ pub fn ntt(input: &[u64], invert: bool) -> Option<Vec<u64>> {
     // Bit-reversal permutation.
     let bits = n.trailing_zeros();
     for i in 0..n {
-        let j = (i as u32).reverse_bits() >> (32 - bits);
+        // bits = 0 for n = 1: shifting a u32 by 32 panicked.
+        let j = if bits == 0 {
+            0
+        } else {
+            (i as u32).reverse_bits() >> (32 - bits)
+        };
         let j = j as usize;
         if i < j {
             a.swap(i, j);
@@ -1704,8 +1896,10 @@ pub fn haar_dwt(input: &[f64], levels: usize) -> Option<Vec<f64>> {
         let prev = a.clone();
         for i in 0..half {
             let (x, y) = (prev[2 * i], prev[2 * i + 1]);
-            a[i] = (x + y) * inv_sqrt2;
-            a[half + i] = (x - y) * inv_sqrt2;
+            // Scale before adding: x + y overflowed for
+            // coefficients whose true value is in range.
+            a[i] = x * inv_sqrt2 + y * inv_sqrt2;
+            a[half + i] = x * inv_sqrt2 - y * inv_sqrt2;
         }
         width = half;
     }
@@ -1732,8 +1926,8 @@ pub fn haar_idwt(coeffs: &[f64], levels: usize) -> Option<Vec<f64>> {
         let prev = a.clone();
         for i in 0..width {
             let (approx, detail) = (prev[i], prev[width + i]);
-            a[2 * i] = (approx + detail) * inv_sqrt2;
-            a[2 * i + 1] = (approx - detail) * inv_sqrt2;
+            a[2 * i] = approx * inv_sqrt2 + detail * inv_sqrt2;
+            a[2 * i + 1] = approx * inv_sqrt2 - detail * inv_sqrt2;
         }
         width *= 2;
     }
@@ -1770,6 +1964,12 @@ pub fn dct_ii(input: &[f64]) -> Option<Vec<f64>> {
         return None;
     }
     let nf = n as f64;
+    // Prescale by the largest entry: the raw cosine sum
+    // overflowed for inputs whose transform is in range.
+    let max_abs = input.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    if max_abs == 0.0 {
+        return Some(vec![0.0; n]);
+    }
     let mut out = Vec::with_capacity(n);
     for k in 0..n {
         let scale = if k == 0 {
@@ -1780,9 +1980,11 @@ pub fn dct_ii(input: &[f64]) -> Option<Vec<f64>> {
         let sum: f64 = input
             .iter()
             .enumerate()
-            .map(|(i, x)| x * (std::f64::consts::PI / nf * (i as f64 + 0.5) * k as f64).cos())
+            .map(|(i, x)| {
+                (x / max_abs) * (std::f64::consts::PI / nf * (i as f64 + 0.5) * k as f64).cos()
+            })
             .sum();
-        out.push(scale * sum);
+        out.push((scale * sum) * max_abs);
     }
     all_finite(&out).then_some(out)
 }
@@ -1794,15 +1996,19 @@ pub fn idct_ii(coeffs: &[f64]) -> Option<Vec<f64>> {
         return None;
     }
     let nf = n as f64;
+    let max_abs = coeffs.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    if max_abs == 0.0 {
+        return Some(vec![0.0; n]);
+    }
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let mut sum = coeffs[0] / nf.sqrt();
+        let mut sum = (coeffs[0] / max_abs) / nf.sqrt();
         for (k, c) in coeffs.iter().enumerate().skip(1) {
-            sum += c
+            sum += (c / max_abs)
                 * (2.0 / nf).sqrt()
                 * (std::f64::consts::PI / nf * (i as f64 + 0.5) * k as f64).cos();
         }
-        out.push(sum);
+        out.push(sum * max_abs);
     }
     all_finite(&out).then_some(out)
 }
@@ -2028,7 +2234,16 @@ pub fn gibbs_bivariate_normal(
     let logp_of = |x: [f64; 2]| -> f64 {
         let zx = (x[0] - mean[0]) / sd[0];
         let zy = (x[1] - mean[1]) / sd[1];
-        -0.5 * (zx * zx - 2.0 * rho * zx * zy + zy * zy) / (1.0 - rho * rho)
+        // Scale before squaring: at |z| ~ 1e154 the raw
+        // squares overflowed to inf - inf + inf = NaN,
+        // although the quadratic form itself is finite.
+        let m = zx.abs().max(zy.abs());
+        if m == 0.0 {
+            return 0.0;
+        }
+        let (a, b) = (zx / m, zy / m);
+        let q = a * a - 2.0 * rho * a * b + b * b;
+        -0.5 * q / (1.0 - rho * rho) * m * m
     };
     for iter in 0..(burn_in + n_samples) {
         // x | y, then y | x.
@@ -2040,8 +2255,12 @@ pub fn gibbs_bivariate_normal(
             return None;
         }
         if iter >= burn_in {
+            let logp = logp_of(current);
+            if !fin(logp) {
+                return None;
+            }
             samples.push(current.to_vec());
-            logps.push(logp_of(current));
+            logps.push(logp);
         }
     }
     Some(McmcResult {
@@ -2064,11 +2283,25 @@ pub fn chain_means(samples: &[Vec<f64>]) -> Option<Vec<f64>> {
         return None;
     }
     let n = samples.len() as f64;
+    // Neumaier-compensated accumulation: plain in-order
+    // summation lost the 1.0 entirely in [1, 1e308, -1e308]
+    // (mean read 0 instead of 1/3).
     let mut means = vec![0.0; dim];
+    let mut comp = vec![0.0; dim];
     for s in samples {
         for i in 0..dim {
-            means[i] += s[i] / n;
+            let term = s[i] / n;
+            let sum = means[i] + term;
+            if means[i].abs() >= term.abs() {
+                comp[i] += (means[i] - sum) + term;
+            } else {
+                comp[i] += (term - sum) + means[i];
+            }
+            means[i] = sum;
         }
+    }
+    for i in 0..dim {
+        means[i] += comp[i];
     }
     all_finite(&means).then_some(means)
 }
@@ -2080,16 +2313,30 @@ pub fn chain_sds(samples: &[Vec<f64>]) -> Option<Vec<f64>> {
     }
     let means = chain_means(samples)?;
     let dim = means.len();
-    let mut var = vec![0.0; dim];
-    for s in samples {
-        for i in 0..dim {
-            var[i] += (s[i] - means[i]) * (s[i] - means[i]);
+    // Scale deviations per dimension: squared deviations
+    // over/underflowed at extreme sample scales although
+    // the SD itself is representable.
+    let mut sds = Vec::with_capacity(dim);
+    for i in 0..dim {
+        let scale = samples
+            .iter()
+            .map(|s| (s[i] / 2.0 - means[i] / 2.0).abs())
+            .fold(0.0f64, f64::max);
+        if scale == 0.0 {
+            sds.push(0.0);
+            continue;
         }
+        let var_scaled: f64 = samples
+            .iter()
+            .map(|s| {
+                let d = (s[i] / 2.0 - means[i] / 2.0) / scale;
+                d * d
+            })
+            .sum::<f64>()
+            / (samples.len() - 1) as f64;
+        // Deviations were halved before scaling; undo it.
+        sds.push(2.0 * scale * var_scaled.sqrt());
     }
-    let sds: Vec<f64> = var
-        .iter()
-        .map(|v| (v / (samples.len() - 1) as f64).sqrt())
-        .collect();
     all_finite(&sds).then_some(sds)
 }
 
@@ -2097,31 +2344,164 @@ fn series_mean_sd(series: &[f64]) -> Option<(f64, f64)> {
     if series.len() < 2 || series.len() > MAX_MCMC_SAMPLES || !all_finite(series) {
         return None;
     }
+    // Work in units of the largest entry: the raw sum and
+    // squared deviations over/underflowed at extreme
+    // scales although mean and SD are representable.
+    let scale = series.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    if scale == 0.0 {
+        return Some((0.0, 0.0));
+    }
+    // Exact constant detection: the scaled mean of a
+    // constant series is off by rounding, which otherwise
+    // manufactures a tiny nonzero SD (and a garbage ESS)
+    // for a stuck chain.
+    if series.iter().all(|x| *x == series[0]) {
+        return Some((series[0], 0.0));
+    }
     let n = series.len() as f64;
-    let mean = series.iter().sum::<f64>() / n;
-    let var = series.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1.0);
-    if !fin(mean) || !fin(var) {
+    let mean_scaled = series.iter().map(|x| (x / scale) / n).sum::<f64>();
+    let var_scaled = series
+        .iter()
+        .map(|x| {
+            let d = x / scale - mean_scaled;
+            d * d
+        })
+        .sum::<f64>()
+        / (n - 1.0);
+    let mean = mean_scaled * scale;
+    let sd = var_scaled.sqrt() * scale;
+    if !fin(mean) || !fin(sd) {
         return None;
     }
-    Some((mean, var.sqrt()))
+    Some((mean, sd))
+}
+
+/// Centred series in units of its largest deviation, for
+/// scale-invariant autocorrelation work. `None` for a
+/// constant series (autocorrelation is undefined there,
+/// not perfect).
+fn centred_scaled(series: &[f64]) -> Option<Vec<f64>> {
+    let (mean, sd) = series_mean_sd(series)?;
+    if sd == 0.0 {
+        return None;
+    }
+    let scale = series
+        .iter()
+        .map(|x| (x / 2.0 - mean / 2.0).abs())
+        .fold(0.0f64, f64::max);
+    if scale == 0.0 || !fin(scale) {
+        return None;
+    }
+    Some(
+        series
+            .iter()
+            .map(|x| (x / 2.0 - mean / 2.0) / scale)
+            .collect(),
+    )
 }
 
 /// Lag-`lag` autocorrelation of a scalar series.
 pub fn chain_autocorrelation(series: &[f64], lag: usize) -> Option<f64> {
-    let (mean, sd) = series_mean_sd(series)?;
-    if lag == 0 {
-        return Some(1.0);
-    }
-    if lag >= series.len() || sd == 0.0 {
+    if series.len() < 2 || series.len() > MAX_MCMC_SAMPLES || !all_finite(series) {
         return None;
     }
-    let n = series.len();
-    let cov: f64 = (0..n - lag)
-        .map(|i| (series[i] - mean) * (series[i + lag] - mean))
-        .sum::<f64>()
-        / (n - lag) as f64;
-    let rho = cov / (sd * sd) * ((n - 1) as f64 / n as f64);
-    fin(rho).then_some(rho.clamp(-1.0, 1.0))
+    if lag == 0 {
+        // Still refuse a constant series: lag-0
+        // autocorrelation of a stuck chain is not 1, it is
+        // undefined.
+        centred_scaled(series)?;
+        return Some(1.0);
+    }
+    if lag >= series.len() {
+        return None;
+    }
+    let c = centred_scaled(series)?;
+    Some(autocorr_from_centred(&c, lag))
+}
+
+/// Lag-`lag` autocorrelation from a centred series,
+/// matching the historical normalisation
+/// `cov_lag / var * (n - 1) / n`.
+fn autocorr_from_centred(c: &[f64], lag: usize) -> f64 {
+    let n = c.len();
+    let acov0: f64 = c.iter().map(|x| x * x).sum();
+    if acov0 <= 0.0 {
+        return 0.0;
+    }
+    let acov: f64 = (0..n - lag).map(|i| c[i] * c[i + lag]).sum();
+    let rho = (acov / acov0) * ((n - 1) as f64).powi(2) / (n as f64 * (n - lag) as f64);
+    if fin(rho) {
+        rho.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// All lag autocovariances `sum_i c[i] c[i+lag]` for
+/// `lag <= max_lag` by FFT (zero-padded to twice the
+/// length): ESS needs up to 2000 lags, and the direct
+/// per-lag rescan of a 200k chain was ~1e9 visits.
+fn autocovariances_fft(c: &[f64], max_lag: usize) -> Vec<f64> {
+    let n = c.len();
+    let mut size = 1usize;
+    while size < 2 * n {
+        size *= 2;
+    }
+    let mut re = vec![0.0f64; size];
+    let mut im = vec![0.0f64; size];
+    re[..n].copy_from_slice(c);
+    fft_in_place(&mut re, &mut im, false);
+    for i in 0..size {
+        let power = re[i] * re[i] + im[i] * im[i];
+        re[i] = power;
+        im[i] = 0.0;
+    }
+    fft_in_place(&mut re, &mut im, true);
+    re.into_iter().take(max_lag + 1).collect()
+}
+
+fn fft_in_place(re: &mut [f64], im: &mut [f64], inverse: bool) {
+    let n = re.len();
+    if n <= 1 {
+        return;
+    }
+    let bits = n.trailing_zeros();
+    for i in 0..n {
+        let j = (i as u32).reverse_bits() >> (32 - bits);
+        let j = j as usize;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let ang = std::f64::consts::TAU / len as f64 * if inverse { 1.0 } else { -1.0 };
+        let (wr, wi) = (ang.cos(), ang.sin());
+        for i in (0..n).step_by(len) {
+            let (mut cwr, mut cwi) = (1.0f64, 0.0f64);
+            for j in 0..len / 2 {
+                let (ur, ui) = (re[i + j], im[i + j]);
+                let (vr, vi) = (re[i + j + len / 2], im[i + j + len / 2]);
+                let tr = vr * cwr - vi * cwi;
+                let ti = vr * cwi + vi * cwr;
+                re[i + j] = ur + tr;
+                im[i + j] = ui + ti;
+                re[i + j + len / 2] = ur - tr;
+                im[i + j + len / 2] = ui - ti;
+                let next_wr = cwr * wr - cwi * wi;
+                cwi = cwr * wi + cwi * wr;
+                cwr = next_wr;
+            }
+        }
+        len *= 2;
+    }
+    if inverse {
+        for i in 0..n {
+            re[i] /= n as f64;
+            im[i] /= n as f64;
+        }
+    }
 }
 
 /// Effective sample size of a scalar chain, by Geyer's
@@ -2129,16 +2509,44 @@ pub fn chain_autocorrelation(series: &[f64], lag: usize) -> Option<f64> {
 /// autocorrelations. Capped at the chain length (an ESS
 /// above `n` from antithetic chains is reported as `n`).
 pub fn effective_sample_size(series: &[f64]) -> Option<f64> {
-    let (_, sd) = series_mean_sd(series)?;
-    let n = series.len();
-    if sd == 0.0 {
-        return Some(n as f64);
+    if series.len() < 2 || series.len() > MAX_MCMC_SAMPLES || !all_finite(series) {
+        return None;
     }
+    // A constant (stuck) chain has no defined ESS; it was
+    // reported as ESS = n with MCSE 0, maximal confidence
+    // in a degenerate sample.
+    let c = centred_scaled(series)?;
+    let n = series.len();
     let max_lag = (n - 1).min(2_000);
+    // Autocorrelations for every lag up front: direct for
+    // short chains, FFT autocovariance for long ones (the
+    // per-lag rescan was quadratic in the lag cap).
+    let rho: Vec<f64> = if n <= 4_096 {
+        (0..=max_lag)
+            .map(|lag| autocorr_from_centred(&c, lag))
+            .collect()
+    } else {
+        let acov = autocovariances_fft(&c, max_lag);
+        let acov0 = acov[0];
+        if !(acov0 > 0.0) || !fin(acov0) {
+            return None;
+        }
+        (0..=max_lag)
+            .map(|lag| {
+                let r =
+                    (acov[lag] / acov0) * ((n - 1) as f64).powi(2) / (n as f64 * (n - lag) as f64);
+                if fin(r) {
+                    r.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    };
     let mut tau = 1.0f64; // 1 + 2 * sum rho_k, via paired sums
     let mut lag = 1usize;
     while lag + 1 <= max_lag {
-        let pair = chain_autocorrelation(series, lag)? + chain_autocorrelation(series, lag + 1)?;
+        let pair = rho[lag] + rho[lag + 1];
         if pair <= 0.0 {
             break;
         }
@@ -2147,9 +2555,8 @@ pub fn effective_sample_size(series: &[f64]) -> Option<f64> {
     }
     if lag <= max_lag && lag % 2 == 1 {
         // Odd trailing lag not yet counted.
-        let rho = chain_autocorrelation(series, lag)?;
-        if rho > 0.0 {
-            tau += 2.0 * rho;
+        if rho[lag] > 0.0 {
+            tau += 2.0 * rho[lag];
         }
     }
     if !fin(tau) || tau <= 0.0 {
@@ -2192,6 +2599,20 @@ pub fn split_rhat(chains: &[&[f64]]) -> Option<f64> {
     if halves.iter().any(|h| h.len() as f64 != n) {
         return None;
     }
+    // R-hat is scale-invariant, but the squared SDs and
+    // mean deviations below over/underflowed at extreme
+    // chain scales. Work in units of the largest entry.
+    let scale = halves
+        .iter()
+        .flat_map(|h| h.iter())
+        .fold(0.0f64, |acc, x| acc.max(x.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    let halves: Vec<Vec<f64>> = halves
+        .iter()
+        .map(|h| h.iter().map(|x| x / scale).collect())
+        .collect();
     let mut means = Vec::with_capacity(halves.len());
     let mut within = 0.0f64;
     for h in &halves {
@@ -2235,6 +2656,24 @@ pub fn importance_estimate(values: &[f64], log_weights: &[f64]) -> Option<(f64, 
     if !fin(max_w) {
         return None;
     }
+    // Scale values by their largest magnitude: the raw
+    // weighted sum overflowed for values at 1e308 although
+    // the estimate itself is representable.
+    let value_scale = values.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    if value_scale == 0.0 {
+        let mut sum_w = 0.0;
+        let mut sum_w2 = 0.0;
+        for lw in log_weights {
+            let w = (lw - max_w).exp();
+            sum_w += w;
+            sum_w2 += w * w;
+        }
+        if sum_w <= 0.0 || !fin(sum_w) {
+            return None;
+        }
+        let ess = sum_w * sum_w / sum_w2;
+        return fin(ess).then_some((0.0, ess));
+    }
     let mut sum_w = 0.0;
     let mut sum_w2 = 0.0;
     let mut sum_wf = 0.0;
@@ -2242,12 +2681,12 @@ pub fn importance_estimate(values: &[f64], log_weights: &[f64]) -> Option<(f64, 
         let w = (lw - max_w).exp();
         sum_w += w;
         sum_w2 += w * w;
-        sum_wf += w * f;
+        sum_wf += w * (f / value_scale);
     }
     if sum_w <= 0.0 || !fin(sum_w) || !fin(sum_wf) {
         return None;
     }
-    let estimate = sum_wf / sum_w;
+    let estimate = (sum_wf / sum_w) * value_scale;
     let ess = sum_w * sum_w / sum_w2;
     (fin(estimate) && fin(ess)).then_some((estimate, ess))
 }
@@ -2285,7 +2724,18 @@ pub fn project_simplex(v: &[f64], radius: f64) -> Option<Vec<f64>> {
     if radius == 0.0 {
         return Some(vec![0.0; v.len()]);
     }
-    let mut sorted = v.to_vec();
+    // Shift by the max and scale to O(1) first (projection
+    // is invariant under a common shift, and homogeneous in
+    // (v, radius)): the raw cumsum overflowed for
+    // v = [1e308, 1e308] and the input came back unchanged.
+    // No MIN_POSITIVE floor: it made subnormal radii and
+    // inputs scale to zero and the projection summed to 0
+    // instead of the requested radius.
+    let scale = v.iter().fold(radius, |m, x| m.max(x.abs()));
+    let shift = v.iter().fold(f64::NEG_INFINITY, |m, x| m.max(*x)) / scale;
+    let w: Vec<f64> = v.iter().map(|x| x / scale - shift).collect();
+    let radius = radius / scale;
+    let mut sorted = w.clone();
     sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
     let mut cumsum = 0.0;
     let mut theta = 0.0;
@@ -2296,7 +2746,7 @@ pub fn project_simplex(v: &[f64], radius: f64) -> Option<Vec<f64>> {
             theta = t;
         }
     }
-    let out: Vec<f64> = v.iter().map(|x| (x - theta).max(0.0)).collect();
+    let out: Vec<f64> = w.iter().map(|x| (x - theta).max(0.0) * scale).collect();
     all_finite(&out).then_some(out)
 }
 
@@ -2319,18 +2769,19 @@ pub fn project_l2_ball(v: &[f64], radius: f64) -> Option<Vec<f64>> {
     if !fin(radius) || radius < 0.0 {
         return None;
     }
-    let n = norm2(v);
-    if !fin(n) {
-        return None;
-    }
-    if n <= radius {
-        return Some(v.to_vec());
-    }
-    if n == 0.0 {
+    // Compare and scale in units of the largest entry:
+    // the raw norm over/underflowed at extreme scales.
+    let m = v.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
+    if m == 0.0 {
         return Some(vec![0.0; v.len()]);
     }
-    let s = radius / n;
-    Some(v.iter().map(|x| x * s).collect())
+    let scaled_norm = norm2(&v.iter().map(|x| x / m).collect::<Vec<f64>>());
+    if radius / m >= scaled_norm {
+        return Some(v.to_vec());
+    }
+    let s = radius / scaled_norm;
+    let out: Vec<f64> = v.iter().map(|x| (x / m) * s).collect();
+    all_finite(&out).then_some(out)
 }
 
 /// Projection onto the L1 ball `{x : ||x||_1 <= radius}`,
@@ -2342,11 +2793,12 @@ pub fn project_l1_ball(v: &[f64], radius: f64) -> Option<Vec<f64>> {
     if !fin(radius) || radius < 0.0 {
         return None;
     }
-    let l1: f64 = v.iter().map(|x| x.abs()).sum();
-    if !fin(l1) {
-        return None;
+    let m = v.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
+    if m == 0.0 {
+        return Some(vec![0.0; v.len()]);
     }
-    if l1 <= radius {
+    let l1_scaled: f64 = v.iter().map(|x| (x / m).abs()).sum();
+    if radius / m >= l1_scaled {
         return Some(v.to_vec());
     }
     let abs: Vec<f64> = v.iter().map(|x| x.abs()).collect();
@@ -2423,9 +2875,14 @@ fn mat_t_vec(a: &[Vec<f64>], v: &[f64], cols: usize) -> Vec<f64> {
 }
 
 /// Lipschitz constant of the least-squares gradient
-/// `A^T(Ax - y)`: the largest eigenvalue of `A^T A`, by
-/// deterministic power iteration (fixed start vector, so
-/// the result is reproducible).
+/// `A^T(Ax - y)`: the largest eigenvalue of `A^T A`.
+/// Computed on a prescaled copy of `A` (the raw products
+/// over/underflowed at extreme entry scales), exactly via
+/// the symmetric eigensolver for modest column counts and
+/// by multi-start power iteration beyond that. A single
+/// all-ones start reported L = 0 for A = [1, -1] (the
+/// start lies in the nullspace), and the proximal solvers
+/// then certified their zero iterate as the optimum.
 pub fn least_squares_lipschitz(a: &[Vec<f64>]) -> Option<f64> {
     if a.is_empty() || a.len() > MAX_CONVEX_DIM {
         return None;
@@ -2437,27 +2894,94 @@ pub fn least_squares_lipschitz(a: &[Vec<f64>]) -> Option<f64> {
     if a.iter().any(|r| r.len() != cols || !all_finite(r)) {
         return None;
     }
-    let mut v = vec![1.0 / (cols as f64).sqrt(); cols];
-    let mut lambda = 0.0;
-    for _ in 0..1_000 {
-        let av = mat_vec(a, &v);
-        let w = mat_t_vec(a, &av, cols);
-        let new_lambda = dot(&v, &w);
-        let n = norm2(&w);
-        if !fin(new_lambda) || !fin(n) {
-            return None;
-        }
-        if n == 0.0 {
-            return Some(0.0);
-        }
-        v = w.iter().map(|x| x / n).collect();
-        if (new_lambda - lambda).abs() <= 1e-12 * new_lambda.abs().max(1.0) {
-            lambda = new_lambda;
-            break;
-        }
-        lambda = new_lambda;
+    let scale = a
+        .iter()
+        .flat_map(|r| r.iter())
+        .fold(0.0f64, |m, x| m.max(x.abs()));
+    if scale == 0.0 {
+        return Some(0.0);
     }
-    fin(lambda).then_some(lambda.max(0.0))
+    let scaled: Vec<Vec<f64>> = a
+        .iter()
+        .map(|r| r.iter().map(|x| x / scale).collect())
+        .collect();
+    let lambda_scaled = if cols <= 32 {
+        // Gram matrix of the scaled design, exact eigen.
+        let mut gram = vec![vec![0.0; cols]; cols];
+        for row in &scaled {
+            for i in 0..cols {
+                for j in 0..cols {
+                    gram[i][j] += row[i] * row[j];
+                }
+            }
+        }
+        let rows: Vec<&[f64]> = gram.iter().map(|r| r.as_slice()).collect();
+        let eig = Matrix::from_rows(&rows)?.symmetric_eigen()?;
+        eig.values.into_iter().fold(0.0f64, f64::max)
+    } else {
+        // Deterministic multi-start power iteration: ones,
+        // alternating signs, and two seeded pseudo-random
+        // starts, so no single nullspace can hide the top
+        // eigenvalue.
+        let mut starts: Vec<Vec<f64>> = vec![
+            vec![1.0; cols],
+            (0..cols)
+                .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+                .collect(),
+        ];
+        let mut rng = crate::leap8::SplitMix64::new(0xC0FF_EE15_600D);
+        for _ in 0..2 {
+            starts.push(
+                (0..cols)
+                    .map(|_| (rng.next_u64() >> 11) as f64 / 9_007_199_254_740_992.0 - 0.5)
+                    .collect(),
+            );
+        }
+        let mut best = 0.0f64;
+        for start in starts {
+            let start_norm = norm2(&start);
+            if start_norm == 0.0 {
+                continue;
+            }
+            let mut v: Vec<f64> = start.iter().map(|x| x / start_norm).collect();
+            let mut lambda = 0.0f64;
+            for _ in 0..1_000 {
+                let av = mat_vec(&scaled, &v);
+                let w = mat_t_vec(&scaled, &av, cols);
+                let new_lambda = dot(&v, &w);
+                let n = norm2(&w);
+                if !fin(new_lambda) || !fin(n) {
+                    return None;
+                }
+                if n == 0.0 {
+                    lambda = 0.0;
+                    break;
+                }
+                v = w.iter().map(|x| x / n).collect();
+                if (new_lambda - lambda).abs() <= 1e-12 * new_lambda.abs().max(1.0) {
+                    lambda = new_lambda;
+                    break;
+                }
+                lambda = new_lambda;
+            }
+            best = best.max(lambda);
+        }
+        best
+    };
+    if !fin(lambda_scaled) || lambda_scaled < 0.0 {
+        return None;
+    }
+    // L = lambda_scaled * scale^2, ordered so a subnormal
+    // result survives (scale^2 alone underflows first).
+    let l = (lambda_scaled * scale) * scale;
+    fin(l).then_some(l)
+}
+
+/// Largest |entry| of a design matrix (0 iff A = 0).
+fn design_scale(a: &[Vec<f64>]) -> f64 {
+    a.iter()
+        .flat_map(|r| r.iter())
+        .fold(0.0f64, |m, x| m.max(x.abs()))
 }
 
 fn lasso_objective(a: &[Vec<f64>], y: &[f64], x: &[f64], lambda: f64) -> f64 {
@@ -2487,16 +3011,53 @@ pub fn lasso_ista_fista(
     if iterations.checked_mul(rows)?.checked_mul(cols)? > 200_000_000 {
         return None;
     }
-    let lipschitz = least_squares_lipschitz(a)?;
-    if lipschitz == 0.0 {
+    let scale = design_scale(a);
+    if scale == 0.0 {
         // A = 0: optimum is x = 0 for lambda > 0, anything
-        // for lambda = 0; report 0.
-        return Some(ConvexSolution {
+        // for lambda = 0; report 0. The objective must
+        // still be finite to report a solution.
+        let objective = lasso_objective(a, y, &vec![0.0; cols], lambda);
+        return fin(objective).then_some(ConvexSolution {
             x: vec![0.0; cols],
-            objective: lasso_objective(a, y, &vec![0.0; cols], lambda),
+            objective,
             iterations: 0,
         });
     }
+    // L under/overflowed (A entries ~1e-200 / 1e200) is not
+    // A = 0: the zero iterate was certified optimal for
+    // min |1e-200 x - 1e-200|^2, whose optimum is x = 1.
+    // Rescale the problem by the entry scale (objective
+    // scales by scale^2, lambda by 1/scale^2) and solve
+    // that; report the objective in original units.
+    let lipschitz = least_squares_lipschitz(a);
+    if !matches!(lipschitz, Some(l) if l > 0.0) {
+        let a_scaled: Vec<Vec<f64>> = a
+            .iter()
+            .map(|r| r.iter().map(|v| v / scale).collect())
+            .collect();
+        let y_scaled: Vec<f64> = y.iter().map(|v| v / scale).collect();
+        if !all_finite(&y_scaled) {
+            return None;
+        }
+        let lambda_scaled = (lambda / scale) / scale;
+        if !fin(lambda_scaled) {
+            // Penalty dominates at any representable x.
+            let objective = lasso_objective(a, y, &vec![0.0; cols], lambda);
+            return fin(objective).then_some(ConvexSolution {
+                x: vec![0.0; cols],
+                objective,
+                iterations: 0,
+            });
+        }
+        let sol = lasso_ista_fista(&a_scaled, &y_scaled, lambda_scaled, iterations, accelerated)?;
+        let objective = lasso_objective(a, y, &sol.x, lambda);
+        return fin(objective).then_some(ConvexSolution {
+            x: sol.x,
+            objective,
+            iterations: sol.iterations,
+        });
+    }
+    let lipschitz = lipschitz.unwrap();
     let step = 1.0 / lipschitz;
     let mut x = vec![0.0; cols];
     let mut z = x.clone();
@@ -2538,6 +3099,74 @@ pub fn lasso_ista_fista(
     })
 }
 
+/// Lower-triangular Cholesky factor of a symmetric
+/// positive-definite matrix, `None` if a pivot is not
+/// positive (relative tolerance, as in `numeric`).
+fn cholesky_factor(a: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
+    let n = a.len();
+    if n == 0 || a.iter().any(|r| r.len() != n || !all_finite(r)) {
+        return None;
+    }
+    let scale = a
+        .iter()
+        .flat_map(|r| r.iter())
+        .fold(0.0f64, |m, x| m.max(x.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    let tol = scale * f64::EPSILON * n as f64 * 4.0;
+    let mut l = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in 0..=i {
+            let mut sum = a[i][j];
+            for k in 0..j {
+                sum -= l[i][k] * l[j][k];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= tol {
+                    return None;
+                }
+                l[i][i] = sum.sqrt();
+            } else {
+                l[i][j] = sum / l[j][j];
+                if !l[i][j].is_finite() {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(l)
+}
+
+/// Solve `L L^T x = rhs` for a lower-triangular Cholesky
+/// factor `L` by forward/back substitution.
+fn solve_cholesky(l: &[Vec<f64>], rhs: &[f64]) -> Option<Vec<f64>> {
+    let n = rhs.len();
+    if l.len() != n || l.iter().any(|r| r.len() != n) {
+        return None;
+    }
+    let mut y = vec![0.0; n];
+    for i in 0..n {
+        let mut sum = rhs[i];
+        for j in 0..i {
+            sum -= l[i][j] * y[j];
+        }
+        if l[i][i] == 0.0 {
+            return None;
+        }
+        y[i] = sum / l[i][i];
+    }
+    let mut x = vec![0.0; n];
+    for i in (0..n).rev() {
+        let mut sum = y[i];
+        for j in i + 1..n {
+            sum -= l[j][i] * x[j];
+        }
+        x[i] = sum / l[i][i];
+    }
+    all_finite(&x).then_some(x)
+}
+
 /// Lasso by ADMM with penalty `rho > 0`: the x-update
 /// solves `(A^T A + rho I) x = A^T y + rho (z - u)` by
 /// Cholesky (reusing `numeric::Matrix`), the z-update is
@@ -2557,7 +3186,15 @@ pub fn lasso_admm(
     if iterations == 0 || iterations > MAX_CONVEX_ITERATIONS {
         return None;
     }
-    if iterations.checked_mul(cols)?.checked_mul(cols)? > 200_000_000 {
+    // Work budget covers the Gram construction
+    // (rows*cols^2), the one Cholesky factorisation
+    // (cols^3) and the per-iteration triangular solves
+    // (iterations*cols^2). It previously counted only the
+    // last term while refactorising every iteration.
+    let work = (rows as u128) * (cols as u128).pow(2)
+        + (cols as u128).pow(3)
+        + (iterations as u128) * (cols as u128).pow(2);
+    if work > 200_000_000 {
         return None;
     }
     // Gram matrix + rho I, factored once.
@@ -2572,8 +3209,10 @@ pub fn lasso_admm(
     for i in 0..cols {
         gram[i][i] += rho;
     }
-    let gram_rows: Vec<&[f64]> = gram.iter().map(|r| r.as_slice()).collect();
-    let matrix = Matrix::from_rows(&gram_rows)?;
+    // Factor here, not via numeric::Matrix: its dimension
+    // cap (32) silently refused every ADMM problem wider
+    // than 32 columns although MAX_CONVEX_DIM admits 256.
+    let chol_rows = cholesky_factor(&gram)?;
     let aty = mat_t_vec(a, y, cols);
     let mut x = vec![0.0; cols];
     let mut z = vec![0.0; cols];
@@ -2582,7 +3221,7 @@ pub fn lasso_admm(
     let mut dual = f64::INFINITY;
     for _ in 0..iterations {
         let rhs: Vec<f64> = (0..cols).map(|i| aty[i] + rho * (z[i] - u[i])).collect();
-        x = matrix.cholesky_solve(&rhs)?;
+        x = solve_cholesky(&chol_rows, &rhs)?;
         let z_prev = z.clone();
         let shifted: Vec<f64> = x.iter().zip(&u).map(|(xi, ui)| xi + ui).collect();
         z = soft_threshold(&shifted, lambda / rho)?;
@@ -2606,7 +3245,6 @@ pub fn lasso_admm(
                     .collect::<Vec<f64>>(),
             );
     }
-    let _ = rows;
     let objective = lasso_objective(a, y, &z, lambda);
     if !fin(objective) || !fin(primal) || !fin(dual) {
         return None;
@@ -2642,10 +3280,10 @@ pub fn box_least_squares(
     if iterations.checked_mul(rows)?.checked_mul(cols)? > 200_000_000 {
         return None;
     }
-    let lipschitz = least_squares_lipschitz(a)?;
     let start = 0.0f64.clamp(lo, hi);
     let mut x = vec![start; cols];
-    if lipschitz == 0.0 {
+    let scale = design_scale(a);
+    if scale == 0.0 {
         let objective = lasso_objective(a, y, &x, 0.0);
         return fin(objective).then_some(ConvexSolution {
             x,
@@ -2653,6 +3291,26 @@ pub fn box_least_squares(
             iterations: 0,
         });
     }
+    // As in lasso: L under/overflow is not A = 0; rescale.
+    let lipschitz = least_squares_lipschitz(a);
+    if !matches!(lipschitz, Some(l) if l > 0.0) {
+        let a_scaled: Vec<Vec<f64>> = a
+            .iter()
+            .map(|r| r.iter().map(|v| v / scale).collect())
+            .collect();
+        let y_scaled: Vec<f64> = y.iter().map(|v| v / scale).collect();
+        if !all_finite(&y_scaled) {
+            return None;
+        }
+        let sol = box_least_squares(&a_scaled, &y_scaled, lo, hi, iterations)?;
+        let objective = lasso_objective(a, y, &sol.x, 0.0);
+        return fin(objective).then_some(ConvexSolution {
+            x: sol.x,
+            objective,
+            iterations: sol.iterations,
+        });
+    }
+    let lipschitz = lipschitz.unwrap();
     let step = 1.0 / lipschitz;
     for _ in 0..iterations {
         let resid: Vec<f64> = mat_vec(a, &x)

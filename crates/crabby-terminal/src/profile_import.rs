@@ -19,6 +19,18 @@
 //! (hidden profiles, WSL/source-generated entries without a
 //! command line, etc.) instead of silently dropping them.
 
+/// Strip control/spoof-format characters and cap length
+/// for text echoed into a skipped-note: notes are printed
+/// to a terminal, so a hostile profile name must not carry
+/// escapes or bidi overrides into the report (proof round
+/// 6; `validate_report` already did this for its own note).
+fn note_safe(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+        .take(128)
+        .collect()
+}
+
 /// Import bounds. The config file is untrusted input (synced,
 /// downloaded, hand-edited): cap the input, the profile count
 /// and every field so a hostile file cannot exhaust memory or
@@ -102,35 +114,85 @@ pub fn split_command_line(cmd: &str) -> Vec<String> {
     out
 }
 
+/// Largest output [`expand_env`] will produce. Expansion
+/// is an amplifier (a short template naming a long value
+/// many times); past the cap the output is truncated
+/// rather than allocated without bound (proof 14).
+pub const MAX_EXPANDED_BYTES: usize = 8192;
+
 /// Expand `%VAR%` (Windows) and `$VAR` / `${VAR}` (POSIX) using
-/// `lookup`. Unknown variables are left as-is.
+/// `lookup`. Unknown variables are left as-is. Names must
+/// match `[A-Za-z_][A-Za-z0-9_]*`; anything else is literal
+/// text, never a lookup. Output is capped at
+/// [`MAX_EXPANDED_BYTES`].
 pub fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    fn valid_name(name: &str) -> bool {
+        let mut chars = name.chars();
+        matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+    fn push_capped(out: &mut String, text: &str) -> bool {
+        // Returns false when the cap is reached.
+        let room = MAX_EXPANDED_BYTES.saturating_sub(out.len());
+        if text.len() <= room {
+            out.push_str(text);
+            true
+        } else {
+            let mut end = room;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&text[..end]);
+            false
+        }
+    }
     let mut out = String::new();
-    let chars: Vec<char> = s.chars().collect();
+    let chars: Vec<char> = s.chars().take(MAX_EXPANDED_BYTES * 2).collect();
     let mut i = 0;
     while i < chars.len() {
+        if out.len() >= MAX_EXPANDED_BYTES {
+            break;
+        }
         match chars[i] {
             '%' => {
-                if let Some(end) = chars[i + 1..].iter().position(|&c| c == '%') {
+                // Name runs to the next '%'; a non-name or a
+                // missing closer is literal. The search is
+                // bounded by the name cap so a run of '%'
+                // cannot rescan quadratically.
+                let limit = (i + 1 + 128).min(chars.len());
+                let end = chars[i + 1..limit].iter().position(|&c| c == '%');
+                let mut expanded = false;
+                if let Some(end) = end {
                     let name: String = chars[i + 1..i + 1 + end].iter().collect();
-                    if !name.is_empty() {
+                    if valid_name(&name) {
                         if let Some(v) = lookup(&name) {
-                            out.push_str(&v);
+                            expanded = true;
                             i += end + 2;
-                            continue;
+                            if !push_capped(&mut out, &v) {
+                                break;
+                            }
                         }
                     }
                 }
-                out.push('%');
-                i += 1;
+                if !expanded {
+                    if !push_capped(&mut out, "%") {
+                        break;
+                    }
+                    i += 1;
+                }
             }
             '$' => {
                 let (name, next) = if chars.get(i + 1) == Some(&'{') {
-                    match chars[i + 2..].iter().position(|&c| c == '}') {
+                    let limit = (i + 2 + 128).min(chars.len());
+                    match chars[i + 2..limit].iter().position(|&c| c == '}') {
                         Some(end) => (
                             chars[i + 2..i + 2 + end].iter().collect::<String>(),
                             i + 2 + end + 1,
                         ),
+                        // Unclosed `${`: literal, and no
+                        // rescanning for a closer that the
+                        // bounded search already ruled out
+                        // nearby.
                         None => (String::new(), i + 1),
                     }
                 } else {
@@ -143,18 +205,25 @@ pub fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
                     }
                     (chars[i + 1..j].iter().collect::<String>(), j)
                 };
-                if !name.is_empty() {
+                if valid_name(&name) {
                     if let Some(v) = lookup(&name) {
-                        out.push_str(&v);
                         i = next;
+                        if !push_capped(&mut out, &v) {
+                            break;
+                        }
                         continue;
                     }
                 }
-                out.push('$');
+                if !push_capped(&mut out, "$") {
+                    break;
+                }
                 i += 1;
             }
             c => {
-                out.push(c);
+                let mut buf = [0u8; 4];
+                if !push_capped(&mut out, c.encode_utf8(&mut buf)) {
+                    break;
+                }
                 i += 1;
             }
         }
@@ -250,7 +319,14 @@ struct JsonParser {
 
 impl JsonParser {
     fn ws(&mut self) {
-        while self.chars.get(self.pos).is_some_and(|c| c.is_whitespace()) {
+        // JSON whitespace only: space/tab/CR/LF. Rust's
+        // `is_whitespace` also admits NBSP and U+2028/29,
+        // which no JSON reader accepts between tokens.
+        while self
+            .chars
+            .get(self.pos)
+            .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+        {
             self.pos += 1;
         }
     }
@@ -270,22 +346,37 @@ impl JsonParser {
         match self.peek()? {
             '{' => {
                 self.pos += 1;
-                let mut pairs = Vec::new();
+                let mut pairs: Vec<(String, Json)> = Vec::new();
+                // JSONC trailing comma: one comma after the
+                // last pair, never a leading/doubled comma.
+                let mut after_comma = false;
                 loop {
                     match self.peek()? {
                         '}' => {
                             self.pos += 1;
                             return Some(Json::Obj(pairs));
                         }
-                        ',' => self.pos += 1, // also absorbs trailing commas
+                        ',' if !pairs.is_empty() && !after_comma => {
+                            self.pos += 1;
+                            after_comma = true;
+                        }
                         '"' => {
                             let key = self.string()?;
+                            // Duplicate keys are refused, not
+                            // last-wins: a second
+                            // `commandline`/`hidden` must not
+                            // replace the value a reviewer read
+                            // first (proof round 9).
+                            if pairs.iter().any(|(k, _)| *k == key) {
+                                return None;
+                            }
                             if self.peek()? != ':' {
                                 return None;
                             }
                             self.pos += 1;
                             let val = self.value_at(depth + 1)?;
                             pairs.push((key, val));
+                            after_comma = false;
                         }
                         _ => return None,
                     }
@@ -294,14 +385,22 @@ impl JsonParser {
             '[' => {
                 self.pos += 1;
                 let mut items = Vec::new();
+                let mut after_comma = false;
                 loop {
                     match self.peek()? {
                         ']' => {
                             self.pos += 1;
                             return Some(Json::Arr(items));
                         }
-                        ',' => self.pos += 1,
-                        _ => items.push(self.value_at(depth + 1)?),
+                        ',' if !items.is_empty() && !after_comma => {
+                            self.pos += 1;
+                            after_comma = true;
+                        }
+                        _ if items.is_empty() || after_comma => {
+                            items.push(self.value_at(depth + 1)?);
+                            after_comma = false;
+                        }
+                        _ => return None,
                     }
                 }
             }
@@ -309,19 +408,54 @@ impl JsonParser {
             't' => self.literal("true", Json::Bool(true)),
             'f' => self.literal("false", Json::Bool(false)),
             'n' => self.literal("null", Json::Null),
-            _ => {
-                let start = self.pos;
-                while self
-                    .chars
-                    .get(self.pos)
-                    .is_some_and(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'))
-                {
+            '-' | '0'..='9' => self.number(),
+            _ => None,
+        }
+    }
+    /// Strict JSON number grammar: `-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?`,
+    /// finite. Rust's f64 parser also accepts `+1`, `01`,
+    /// `1.`, `.5` and overflow-to-inf `1e999`; none of those
+    /// is a number a settings file may carry.
+    fn number(&mut self) -> Option<Json> {
+        let start = self.pos;
+        if self.chars.get(self.pos) == Some(&'-') {
+            self.pos += 1;
+        }
+        match self.chars.get(self.pos) {
+            Some('0') => self.pos += 1,
+            Some('1'..='9') => {
+                while self.chars.get(self.pos).is_some_and(|c| c.is_ascii_digit()) {
                     self.pos += 1;
                 }
-                let s: String = self.chars[start..self.pos].iter().collect();
-                s.parse::<f64>().ok().map(Json::Num)
+            }
+            _ => return None,
+        }
+        if self.chars.get(self.pos) == Some(&'.') {
+            self.pos += 1;
+            if !self.chars.get(self.pos).is_some_and(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            while self.chars.get(self.pos).is_some_and(|c| c.is_ascii_digit()) {
+                self.pos += 1;
             }
         }
+        if matches!(self.chars.get(self.pos), Some('e' | 'E')) {
+            self.pos += 1;
+            if matches!(self.chars.get(self.pos), Some('+' | '-')) {
+                self.pos += 1;
+            }
+            if !self.chars.get(self.pos).is_some_and(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            while self.chars.get(self.pos).is_some_and(|c| c.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        let s: String = self.chars[start..self.pos].iter().collect();
+        s.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(Json::Num)
     }
     fn literal(&mut self, word: &str, val: Json) -> Option<Json> {
         let s: String = self.chars
@@ -346,6 +480,9 @@ impl JsonParser {
             self.pos += 1;
             match c {
                 '"' => return Some(out),
+                // Raw control characters are not JSON string
+                // content; they must be escaped.
+                c if (c as u32) < 0x20 => return None,
                 '\\' => {
                     let e = *self.chars.get(self.pos)?;
                     self.pos += 1;
@@ -359,11 +496,17 @@ impl JsonParser {
                         'r' => out.push('\r'),
                         't' => out.push('\t'),
                         'u' => {
+                            // Exactly four hex digits:
+                            // `from_str_radix` alone also
+                            // accepts a leading `+`.
                             let hex: String = self.chars
                                 [self.pos..self.pos + 4.min(self.chars.len() - self.pos)]
                                 .iter()
                                 .collect();
-                            self.pos += hex.len();
+                            if hex.len() != 4 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                                return None;
+                            }
+                            self.pos += 4;
                             let mut code = u32::from_str_radix(&hex, 16).ok()?;
                             // Surrogate pair.
                             if (0xD800..0xDC00).contains(&code)
@@ -374,10 +517,13 @@ impl JsonParser {
                                     [self.pos + 2..self.pos + 6.min(self.chars.len() - self.pos)]
                                     .iter()
                                     .collect();
-                                if let Ok(low) = u32::from_str_radix(&hex2, 16) {
-                                    if (0xDC00..0xE000).contains(&low) {
-                                        code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
-                                        self.pos += 6;
+                                if hex2.len() == 4 && hex2.chars().all(|c| c.is_ascii_hexdigit()) {
+                                    if let Ok(low) = u32::from_str_radix(&hex2, 16) {
+                                        if (0xDC00..0xE000).contains(&low) {
+                                            code =
+                                                0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                            self.pos += 6;
+                                        }
                                     }
                                 }
                             }
@@ -398,7 +544,12 @@ fn parse_json(src: &str) -> Option<Json> {
         chars: stripped.chars().collect(),
         pos: 0,
     };
-    p.value()
+    let value = p.value()?;
+    // Nothing but whitespace may follow the root value: a
+    // second document appended to the first is not a
+    // settings file this importer may half-read.
+    p.ws();
+    (p.pos == p.chars.len()).then_some(value)
 }
 
 // ------------------------------------------------------------------
@@ -410,6 +561,12 @@ fn parse_json(src: &str) -> Option<Json> {
 /// `defaultProfile` (a GUID) is resolved to the profile name.
 pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
     let mut report = ImportReport::default();
+    if settings_json.len() > MAX_IMPORT_BYTES {
+        report.skipped.push(format!(
+            "settings.json is larger than {MAX_IMPORT_BYTES} bytes; refusing to import"
+        ));
+        return report;
+    }
     let Some(root) = parse_json(settings_json) else {
         report
             .skipped
@@ -446,7 +603,9 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
             .unwrap_or("(unnamed)")
             .to_string();
         if entry.get("hidden").and_then(|v| v.as_bool()) == Some(true) {
-            report.skipped.push(format!("{name}: hidden profile"));
+            report
+                .skipped
+                .push(format!("{}: hidden profile", note_safe(&name)));
             continue;
         }
         let mut cmdline_owned = String::new();
@@ -458,14 +617,17 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
                 Some(cmdline_owned.as_str())
             })
         else {
-            report
-                .skipped
-                .push(format!("{name}: no commandline (generated/WSL profile)"));
+            report.skipped.push(format!(
+                "{}: no commandline (generated/WSL profile)",
+                note_safe(&name)
+            ));
             continue;
         };
         let command = split_command_line(cmdline);
         if command.is_empty() {
-            report.skipped.push(format!("{name}: empty commandline"));
+            report
+                .skipped
+                .push(format!("{}: empty commandline", note_safe(&name)));
             continue;
         }
         let cwd = entry
@@ -501,10 +663,20 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
 /// import, and we say so in `skipped`).
 pub fn import_alacritty(toml: &str) -> ImportReport {
     let mut report = ImportReport::default();
+    if toml.len() > MAX_IMPORT_BYTES {
+        report.skipped.push(format!(
+            "alacritty.toml is larger than {MAX_IMPORT_BYTES} bytes; refusing to import"
+        ));
+        return report;
+    }
     let mut section = String::new();
     let mut program: Option<String> = None;
     let mut args: Vec<String> = Vec::new();
     let mut cwd: Option<String> = None;
+    let mut seen_program = false;
+    let mut seen_args = false;
+    let mut seen_cwd = false;
+    let mut duplicate = false;
     let mut lines = toml.lines().peekable();
     while let Some(raw) = lines.next() {
         // Join a multi-line array value (`args = [` ... `]`).
@@ -533,21 +705,64 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
             continue;
         };
         let (key, value) = (key.trim(), value.trim());
-        match (section.as_str(), key) {
-            ("shell", "program") | ("terminal.shell", "program") => program = toml_string(value),
-            ("shell", "args") | ("terminal.shell", "args") => args = toml_string_array(value),
-            ("", "shell.program") | ("", "terminal.shell.program") => program = toml_string(value),
-            ("", "shell.args") | ("", "terminal.shell.args") => args = toml_string_array(value),
-            ("", "working_directory") | ("general", "working_directory") => {
-                cwd = toml_string(value)
+        // Duplicate keys are a TOML error, not last-wins: an
+        // invalid duplicate must not erase a valid program,
+        // nor a valid one launder an invalid first line.
+        let slot = match (section.as_str(), key) {
+            ("shell", "program") | ("terminal.shell", "program") => Some("program"),
+            ("shell", "args") | ("terminal.shell", "args") => Some("args"),
+            ("", "shell.program") | ("", "terminal.shell.program") => Some("program"),
+            ("", "shell.args") | ("", "terminal.shell.args") => Some("args"),
+            ("", "working_directory") | ("general", "working_directory") => Some("cwd"),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            let seen = match slot {
+                "program" => &mut seen_program,
+                "args" => &mut seen_args,
+                _ => &mut seen_cwd,
+            };
+            if *seen {
+                duplicate = true;
+                report.skipped.push(format!(
+                    "alacritty: duplicate {slot} key; refusing to import"
+                ));
+                program = None;
+                continue;
             }
+            *seen = true;
+            match slot {
+                "program" => program = toml_string(value),
+                "args" => match toml_string_array(value) {
+                    Some(parsed) => args = parsed,
+                    None => report
+                        .skipped
+                        .push("alacritty: shell args is not a string array".to_string()),
+                },
+                _ => cwd = toml_string(value),
+            }
+            continue;
+        }
+        match (section.as_str(), key) {
             ("", "shell") | ("", "terminal.shell") | ("terminal", "shell") => {
                 // Inline table: shell = { program = "pwsh", args = ["-l"] }
+                if seen_program || seen_args {
+                    duplicate = true;
+                    report
+                        .skipped
+                        .push("alacritty: duplicate shell key; refusing to import".to_string());
+                    program = None;
+                    continue;
+                }
+                seen_program = true;
+                seen_args = true;
                 if let Some(p) = inline_value(value, "program") {
                     program = toml_string(&p);
                 }
                 if let Some(a) = inline_value(value, "args") {
-                    args = toml_string_array(&a);
+                    if let Some(parsed) = toml_string_array(&a) {
+                        args = parsed;
+                    }
                 }
             }
             _ => {}
@@ -564,36 +779,48 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
                 source: "alacritty",
             });
         }
-        None => report
+        None if !duplicate => report
             .skipped
             .push("alacritty: no [shell] program configured (login shell)".to_string()),
+        None => {}
     }
     validate_report(report)
 }
 
 fn toml_string(value: &str) -> Option<String> {
-    let v = value.trim().trim_end_matches(',');
+    let v = value.trim();
     let quote = v.chars().next()?;
     if quote != '"' && quote != '\'' {
         return None;
     }
-    // First quoted string wins; a trailing `# comment` is ignored.
     let mut inner = String::new();
-    let mut chars = v[1..].chars();
-    while let Some(c) = chars.next() {
+    let mut chars = v[1..].char_indices();
+    while let Some((at, c)) = chars.next() {
         if quote == '"' && c == '\\' {
-            match chars.next()? {
+            match chars.next()?.1 {
                 '"' => inner.push('"'),
                 '\\' => inner.push('\\'),
                 'n' => inner.push('\n'),
                 't' => inner.push('\t'),
+                'r' => inner.push('\r'),
                 other => {
                     inner.push('\\');
                     inner.push(other);
                 }
             }
         } else if c == quote {
-            return Some(inner);
+            // Only a comment may follow the closing quote.
+            // Trailing garbage (`"bash" evil`, `"bash",`) was
+            // silently truncated to the first string, so the
+            // imported command was not the written one
+            // (proof round 9).
+            let rest = v[1 + at + c.len_utf8()..].trim();
+            if rest.is_empty() || rest.starts_with('#') {
+                return Some(inner);
+            }
+            return None;
+        } else if (c as u32) < 0x20 && c != '\t' {
+            return None;
         } else {
             inner.push(c);
         }
@@ -601,59 +828,151 @@ fn toml_string(value: &str) -> Option<String> {
     None
 }
 
-fn toml_string_array(value: &str) -> Vec<String> {
+fn toml_string_array(value: &str) -> Option<Vec<String>> {
     let v = value.trim();
-    let Some(inner) = v.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-        return Vec::new();
-    };
+    // Find the closing bracket outside strings; only a comment
+    // may follow it (`args = ["-l"] # login` used to import
+    // with the args silently emptied).
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut close = None;
+    for (at, c) in v.char_indices() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if q == '"' && c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                ']' => {
+                    close = Some(at);
+                    break;
+                }
+                _ => {}
+            },
+        }
+    }
+    let close = close?;
+    let tail = v[close + 1..].trim();
+    if !tail.is_empty() && !tail.starts_with('#') {
+        return None;
+    }
+    let inner = v.strip_prefix('[').map(|s| &s[..close - 1])?;
     // Split on commas outside quotes (args rarely contain commas).
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut in_str = false;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
     for c in inner.chars() {
         match c {
-            '"' => {
-                in_str = !in_str;
+            '"' | '\'' if !escaped && quote.is_none_or(|q| q == c) => {
+                quote = if quote.is_some() { None } else { Some(c) };
                 cur.push(c);
             }
-            ',' if !in_str => {
-                if let Some(s) = toml_string(&cur) {
-                    out.push(s);
+            '\\' if quote == Some('"') => {
+                escaped = !escaped;
+                cur.push(c);
+            }
+            ',' if quote.is_none() => {
+                if !cur.trim().is_empty() {
+                    out.push(toml_string(&cur)?);
                 }
                 cur.clear();
             }
-            c => cur.push(c),
+            c => {
+                escaped = false;
+                cur.push(c);
+            }
         }
     }
-    if let Some(s) = toml_string(&cur) {
-        out.push(s);
+    if !cur.trim().is_empty() {
+        out.push(toml_string(&cur)?);
     }
-    out
+    Some(out)
 }
 
+/// Value of `key` in an inline table `{ k = v, … }`, matched
+/// by whole key at entry boundaries. The previous substring
+/// search matched `xprogram =` and a `program =` spelled
+/// inside a string value, importing a command the table did
+/// not declare (proof round 9). Duplicate keys refuse.
 fn inline_value(table: &str, key: &str) -> Option<String> {
     let inner = table.trim().strip_prefix('{')?.strip_suffix('}')?;
-    // Find `key =` then take until the next top-level comma.
-    let needle = format!("{key}");
-    let mut search_from = 0;
-    while let Some(rel) = inner[search_from..].find(&needle) {
-        let at = search_from + rel;
-        let after = inner[at + needle.len()..].trim_start();
-        if let Some(rest) = after.strip_prefix('=') {
-            let rest = rest.trim_start();
-            if rest.starts_with('[') {
-                let end = rest.find(']')?;
-                return Some(rest[..=end].to_string());
+    // Split entries on top-level commas (outside strings and
+    // nested arrays/tables).
+    let mut entries: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in inner.chars() {
+        match quote {
+            Some(q) => {
+                cur.push(c);
+                if escaped {
+                    escaped = false;
+                } else if q == '"' && c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
             }
-            if rest.starts_with('"') {
-                let end = rest[1..].find('"')? + 2;
-                return Some(rest[..end].to_string());
-            }
-            return None;
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    cur.push(c);
+                }
+                '[' | '{' => {
+                    depth += 1;
+                    cur.push(c);
+                }
+                ']' | '}' => {
+                    depth -= 1;
+                    cur.push(c);
+                }
+                ',' if depth == 0 => {
+                    entries.push(std::mem::take(&mut cur));
+                }
+                c => cur.push(c),
+            },
         }
-        search_from = at + needle.len();
     }
-    None
+    if quote.is_some() || depth != 0 {
+        return None;
+    }
+    entries.push(cur);
+    let mut found: Option<String> = None;
+    for entry in entries {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (raw_key, value) = entry.split_once('=')?;
+        // Bare or quoted key, exactly this key.
+        let raw_key = raw_key.trim();
+        let entry_key = raw_key
+            .strip_prefix('"')
+            .and_then(|k| k.strip_suffix('"'))
+            .or_else(|| {
+                raw_key
+                    .strip_prefix('\'')
+                    .and_then(|k| k.strip_suffix('\''))
+            })
+            .unwrap_or(raw_key);
+        if entry_key != key {
+            continue;
+        }
+        if found.is_some() {
+            return None; // duplicate key: refuse the table
+        }
+        found = Some(value.trim().to_string());
+    }
+    found
 }
 
 /// Import kitty's `shell` (and `cwd` via `working_directory` is not
@@ -661,6 +980,12 @@ fn inline_value(table: &str, key: &str) -> Option<String> {
 /// the `env` line are read, env is reported as skipped detail).
 pub fn import_kitty(conf: &str) -> ImportReport {
     let mut report = ImportReport::default();
+    if conf.len() > MAX_IMPORT_BYTES {
+        report.skipped.push(format!(
+            "kitty.conf is larger than {MAX_IMPORT_BYTES} bytes; refusing to import"
+        ));
+        return report;
+    }
     let mut shell: Option<String> = None;
     for raw in conf.lines() {
         let line = raw.trim();
@@ -674,9 +999,10 @@ pub fn import_kitty(conf: &str) -> ImportReport {
         if key == "shell" {
             shell = Some(value.trim().to_string());
         } else if key == "include" {
-            report
-                .skipped
-                .push(format!("kitty: include {} not followed", value.trim()));
+            report.skipped.push(format!(
+                "kitty: include {} not followed",
+                note_safe(value.trim())
+            ));
         }
     }
     match shell {
@@ -714,6 +1040,12 @@ pub fn import_kitty(conf: &str) -> ImportReport {
 /// the default.
 pub fn import_vscode(settings_json: &str) -> ImportReport {
     let mut report = ImportReport::default();
+    if settings_json.len() > MAX_IMPORT_BYTES {
+        report.skipped.push(format!(
+            "settings.json is larger than {MAX_IMPORT_BYTES} bytes; refusing to import"
+        ));
+        return report;
+    }
     let Some(root) = parse_json(settings_json) else {
         report
             .skipped
@@ -735,30 +1067,53 @@ pub fn import_vscode(settings_json: &str) -> ImportReport {
             if entry.as_bool() == Some(false) || entry == &Json::Null {
                 report
                     .skipped
-                    .push(format!("{name}: profile disabled/removed"));
+                    .push(format!("{}: profile disabled/removed", note_safe(name)));
                 continue;
             }
             let path = match entry.get("path") {
                 Some(Json::Str(p)) => Some(p.clone()),
-                Some(Json::Arr(candidates)) => candidates
-                    .iter()
-                    .find_map(|c| c.as_str().map(|s| s.to_string())),
+                // First *usable* candidate: an empty first entry
+                // must not block a later real path.
+                Some(Json::Arr(candidates)) => candidates.iter().find_map(|c| {
+                    c.as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.to_string())
+                }),
                 _ => None,
             };
             let Some(path) = path.filter(|p| !p.trim().is_empty()) else {
                 let why = match entry.get("source").and_then(|v| v.as_str()) {
-                    Some(src) => format!("{name}: source-only profile ({src}), no path"),
-                    None => format!("{name}: no path"),
+                    Some(src) => format!(
+                        "{}: source-only profile ({}), no path",
+                        note_safe(name),
+                        note_safe(src)
+                    ),
+                    None => format!("{}: no path", note_safe(name)),
                 };
                 report.skipped.push(why);
                 continue;
             };
             let mut command = vec![path];
-            if let Some(args) = entry.get("args").and_then(|v| v.as_arr()) {
-                command.extend(
-                    args.iter()
-                        .filter_map(|a| a.as_str().map(|s| s.to_string())),
-                );
+            match entry.get("args") {
+                None => {}
+                Some(Json::Arr(args)) => {
+                    // A non-string arg means the written command
+                    // is not the imported one: refuse, don't drop.
+                    if args.iter().any(|a| a.as_str().is_none()) {
+                        report.skipped.push(format!(
+                            "{}: args contains a non-string entry",
+                            note_safe(name)
+                        ));
+                        continue;
+                    }
+                    command.extend(args.iter().filter_map(|a| a.as_str().map(str::to_string)));
+                }
+                Some(_) => {
+                    report
+                        .skipped
+                        .push(format!("{}: args is not an array", note_safe(name)));
+                    continue;
+                }
             }
             report.profiles.push(ImportedProfile {
                 name: name.clone(),
@@ -836,7 +1191,8 @@ pub fn import_any(path_hint: &str, content: &str) -> ImportReport {
         return ImportReport {
             profiles: Vec::new(),
             skipped: vec![format!(
-                "{path_hint}: file is larger than {MAX_IMPORT_BYTES} bytes; refusing to import"
+                "{}: file is larger than {MAX_IMPORT_BYTES} bytes; refusing to import",
+                note_safe(path_hint)
             )],
             default_profile: None,
         };
@@ -849,7 +1205,8 @@ pub fn import_any(path_hint: &str, content: &str) -> ImportReport {
         None => ImportReport {
             profiles: Vec::new(),
             skipped: vec![format!(
-                "{path_hint}: unrecognised profile config format (expected Windows Terminal/VS Code settings.json, alacritty.toml or kitty.conf)"
+                "{}: unrecognised profile config format (expected Windows Terminal/VS Code settings.json, alacritty.toml or kitty.conf)",
+                note_safe(path_hint)
             )],
             default_profile: None,
         },
@@ -863,8 +1220,33 @@ pub fn import_any(path_hint: &str, content: &str) -> ImportReport {
 /// with a `skipped` note so importing several files never
 /// silently shadows a profile.
 pub fn validate_report(mut report: ImportReport) -> ImportReport {
+    // Incoming skipped notes are untrusted too (a forged
+    // report, or a file with thousands of entries): they are
+    // printed to a terminal, so sanitise and cap each, and
+    // bound the list itself (proof round 9).
+    const MAX_SKIPPED_NOTES: usize = 256;
+    let skipped_over = report.skipped.len() > MAX_SKIPPED_NOTES;
+    report.skipped.truncate(MAX_SKIPPED_NOTES);
+    for note in &mut report.skipped {
+        *note = note_safe(note);
+    }
+    if skipped_over {
+        if let Some(last) = report.skipped.last_mut() {
+            *last = "further skipped notes omitted".to_string();
+        }
+    }
     let mut seen: Vec<String> = Vec::new();
     let mut kept = Vec::new();
+    // Bound total work: a forged report with a million
+    // invalid profiles must not produce a million skipped
+    // notes. Past a generous multiple of the profile cap,
+    // the rest are refused with one note.
+    if report.profiles.len() > MAX_PROFILES * 4 {
+        report.profiles.truncate(MAX_PROFILES * 4);
+        report
+            .skipped
+            .push("profile list far over the import cap; excess profiles not examined".to_string());
+    }
     for mut p in report.profiles {
         if kept.len() >= MAX_PROFILES {
             report.skipped.push(format!(
@@ -879,11 +1261,18 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
                 p.cwd = None;
             }
         }
-        let has_control = p.name.chars().any(|c| c.is_control())
-            || p.command.iter().any(|t| t.chars().any(|c| c.is_control()))
-            || p.cwd
-                .as_deref()
-                .is_some_and(|c| c.chars().any(|ch| ch.is_control()));
+        let has_control = p
+            .name
+            .chars()
+            .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+            || p.command.iter().any(|t| {
+                t.chars()
+                    .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+            })
+            || p.cwd.as_deref().is_some_and(|c| {
+                c.chars()
+                    .any(|ch| ch.is_control() || crate::proof3::is_spoof_format(ch))
+            });
         let over_cap = p.name.chars().count() > MAX_NAME_CHARS
             || p.command.len() > MAX_COMMAND_TOKENS
             || p.command.iter().any(|t| t.len() > MAX_FIELD_BYTES)
@@ -891,10 +1280,12 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
         if p.name.is_empty() || p.command.is_empty() || has_control || over_cap {
             report.skipped.push(format!(
                 "{}: invalid profile (empty name/command, control characters, or over size caps)",
+                // The skipped note is printed to a terminal;
+                // never echo the hostile name verbatim.
                 if p.name.is_empty() {
-                    "(unnamed)"
+                    "(unnamed)".to_string()
                 } else {
-                    &p.name
+                    note_safe(&p.name)
                 }
             ));
             continue;
@@ -902,13 +1293,21 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
         if seen.iter().any(|n| n.eq_ignore_ascii_case(&p.name)) {
             let base = p.name.clone();
             let mut n = 2;
-            while seen
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(&format!("{base} ({n})")))
-            {
+            // The renamed name must stay within the cap
+            // this same function enforces (proof15): a
+            // 128-char duplicate previously renamed to
+            // 132 chars, which re-import would reject.
+            // Truncate the base to fit the suffix.
+            let renamed = loop {
+                let suffix = format!(" ({n})");
+                let keep = MAX_NAME_CHARS.saturating_sub(suffix.chars().count());
+                let candidate: String = base.chars().take(keep).collect::<String>() + &suffix;
+                if !seen.iter().any(|s| s.eq_ignore_ascii_case(&candidate)) {
+                    break candidate;
+                }
                 n += 1;
-            }
-            p.name = format!("{base} ({n})");
+            };
+            p.name = renamed;
             report
                 .skipped
                 .push(format!("{base}: duplicate name renamed to {}", p.name));
@@ -917,6 +1316,21 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
         kept.push(p);
     }
     report.profiles = kept;
+    // Notes generated above are bounded the same way.
+    if report.skipped.len() > MAX_SKIPPED_NOTES {
+        report.skipped.truncate(MAX_SKIPPED_NOTES);
+        if let Some(last) = report.skipped.last_mut() {
+            *last = "further skipped notes omitted".to_string();
+        }
+    }
+    // `default_profile` is echoed and acted on as a kept
+    // profile's name; a declared default that names no kept
+    // profile (or carries escapes) is not a default this
+    // report may claim (proof round 9).
+    report.default_profile = report.default_profile.and_then(|d| {
+        let d = d.trim().to_string();
+        report.profiles.iter().any(|p| p.name == d).then_some(d)
+    });
     report
 }
 

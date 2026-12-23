@@ -227,15 +227,36 @@ impl PcmSink for ResamplingSink {
         Ok(())
     }
     fn write_frames(&mut self, interleaved: &[f32], channels: usize) -> Result<usize, String> {
-        let frames = interleaved.len() / channels.max(1);
-        self.drain_pending()?;
-        let Some(resampler) = &mut self.resampler else {
+        if self.resampler.is_none() {
             return Err("resampling sink not open".into());
-        };
+        }
+        // A caller channel count that disagrees with the
+        // opened format sliced `frames * self.channels`
+        // samples out of a shorter buffer (panic) or silently
+        // truncated a longer one. Refuse loudly.
+        if channels != self.channels {
+            return Err(format!(
+                "resampling sink opened for {} channels, write claims {channels}",
+                self.channels
+            ));
+        }
+        let frames = interleaved.len() / channels;
+        self.drain_pending()?;
+        // Bound the undrained backlog: an inner sink that
+        // keeps taking nothing must not grow `pending`
+        // without limit while writes report success.
+        const MAX_PENDING_SAMPLES: usize = 1 << 20;
+        if self.pending.len() > MAX_PENDING_SAMPLES {
+            return Err("resampling sink backlog full: inner sink not draining".into());
+        }
+        let resampler = self.resampler.as_mut().expect("checked above");
         self.scratch.clear();
         resampler.process(&interleaved[..frames * self.channels], &mut self.scratch);
         self.pending.extend_from_slice(&self.scratch);
         self.drain_pending()?;
+        if self.pending.len() > MAX_PENDING_SAMPLES {
+            return Err("resampling sink backlog full: inner sink not draining".into());
+        }
         Ok(frames)
     }
     fn pause(&mut self) {
@@ -2056,5 +2077,55 @@ mod tests {
             sink.label()
         );
         assert!(sink.paces_realtime());
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_resampling_channel_mismatch_rejected_not_panic() {
+        let mut sink = ResamplingSink::new(Box::new(VecSink::default()), 48000);
+        sink.open(AudioFormat {
+            sample_rate: 44100,
+            channels: 2,
+        })
+        .unwrap();
+        assert!(sink.write_frames(&[0.0; 10], 1).is_err());
+        assert!(sink.write_frames(&[0.0; 10], 0).is_err());
+    }
+    #[test]
+    fn proof34_resampling_pending_bounded_when_inner_takes_nothing() {
+        struct ZeroSink;
+        impl PcmSink for ZeroSink {
+            fn label(&self) -> &str {
+                "zero"
+            }
+            fn is_real(&self) -> bool {
+                false
+            }
+            fn open(&mut self, _f: AudioFormat) -> Result<(), String> {
+                Ok(())
+            }
+            fn write_frames(&mut self, _i: &[f32], _c: usize) -> Result<usize, String> {
+                Ok(0)
+            }
+            fn flush(&mut self) {}
+        }
+        let mut sink = ResamplingSink::new(Box::new(ZeroSink), 48000);
+        sink.open(AudioFormat {
+            sample_rate: 48000,
+            channels: 1,
+        })
+        .unwrap();
+        let chunk = vec![0.0f32; 65_536];
+        let mut refused = false;
+        for _ in 0..64 {
+            if sink.write_frames(&chunk, 1).is_err() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "pending grew without bound / false-ready Ok");
     }
 }

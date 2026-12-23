@@ -28,8 +28,10 @@
 //! entity expansion), and plaintext (`socketType plain` /
 //! `SSL off` without STARTTLS) servers are recorded with a
 //! warning but never selected - credentials require TLS.
-//! POP3 servers are likewise recorded and named unsupported
-//! (Crabby has no POP3 client) instead of silently dropped.
+//! POP3 servers are selectable like IMAP (TLS + usable auth
+//! required): account setup applies one as a POP3/SMTP
+//! account when no usable IMAP server is offered, and the
+//! summary names it either way.
 //!
 //! Leap-26: RFC 6186 SRV records (`_imaps._tcp` etc.) are
 //! queried through the pure-Rust DNS wire client in
@@ -120,9 +122,7 @@ impl DiscoveredServer {
     /// auth list at all, which providers use to mean
     /// password-over-TLS).
     pub fn selectable(&self) -> bool {
-        self.kind != DiscoveredKind::Pop3
-            && self.tls != TlsMode::None
-            && (self.auth.is_empty() || self.auth.iter().any(|a| a.usable()))
+        self.tls != TlsMode::None && (self.auth.is_empty() || self.auth.iter().any(|a| a.usable()))
     }
 
     fn score(&self) -> i32 {
@@ -135,6 +135,8 @@ impl DiscoveredServer {
             (DiscoveredKind::Smtp, 587, TlsMode::StartTls) => score += 100,
             (DiscoveredKind::Smtp, 465, TlsMode::ImplicitTls) => score += 90,
             (DiscoveredKind::Smtp, 25, TlsMode::StartTls) => score += 40,
+            (DiscoveredKind::Pop3, 995, TlsMode::ImplicitTls) => score += 100,
+            (DiscoveredKind::Pop3, 110, TlsMode::StartTls) => score += 80,
             _ => {}
         }
         if self.tls == TlsMode::ImplicitTls {
@@ -209,6 +211,8 @@ impl DiscoveryResult {
         let mut parts = Vec::new();
         if let Some(imap) = self.best(DiscoveredKind::Imap) {
             parts.push(imap.summary());
+        } else if let Some(pop3) = self.best(DiscoveredKind::Pop3) {
+            parts.push(pop3.summary());
         }
         if let Some(smtp) = self.best(DiscoveredKind::Smtp) {
             parts.push(smtp.summary());
@@ -677,12 +681,6 @@ fn push_server(
         ));
         return;
     }
-    if server.kind == DiscoveredKind::Pop3 {
-        warnings.push(format!(
-            "POP3 server {}:{} offered; Crabby has no POP3 client, so it cannot be used",
-            server.host, server.port
-        ));
-    }
     if server.tls == TlsMode::None {
         warnings.push(format!(
             "{} server {}:{} offers plaintext only; refused, credentials require TLS",
@@ -1125,7 +1123,7 @@ pub fn discover_account_settings(
 /// domain - delegation to a provider host is the point of
 /// SRV - but they must be plausible hostnames, the service
 /// must be a TLS one (`_imaps`, `_submissions`, `_imap` and
-/// `_submission` as STARTTLS; `_pop3s` recorded unsupported),
+/// `_submission` as STARTTLS; `_pop3s` selectable as POP3),
 /// and a `.` target is honoured as "not offered".
 pub fn discover_account_settings_with_srv(
     email: &str,
@@ -1470,8 +1468,11 @@ mod tests {
         assert_eq!(imap.username, "user@example.com");
         let smtp = result.best(DiscoveredKind::Smtp).unwrap();
         assert_eq!((smtp.port, smtp.tls), (587, TlsMode::StartTls));
-        // POP3 + plaintext recorded with named warnings.
-        assert!(result.warnings.iter().any(|w| w.contains("POP3")));
+        // POP3 over TLS is selectable; plaintext SMTP is
+        // recorded with a named warning and never selected.
+        let pop3 = result.best(DiscoveredKind::Pop3).unwrap();
+        assert_eq!((pop3.host.as_str(), pop3.port), ("pop.example.com", 995));
+        assert!(pop3.selectable());
         assert!(result.warnings.iter().any(|w| w.contains("plaintext")));
         assert!(result
             .summary()

@@ -68,7 +68,18 @@ fn refuse_sensitive_entry(entry: &Entry) -> Result<(), String> {
 /// A parsed table: header row plus data rows, all cells
 /// strings (no type guessing — clipboard data round-trips
 /// exactly).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for Table {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Table")
+            .field("columns", &self.header.len())
+            .field("rows", &self.rows.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Table {
     pub header: Vec<String>,
     pub rows: Vec<Vec<String>>,
@@ -84,6 +95,19 @@ impl Table {
         }
         if self.rows.len() + 1 > MAX_TABLE_ROWS {
             return Err(format!("table exceeds {MAX_TABLE_ROWS} rows"));
+        }
+        // Cell bytes are bounded in validation, from
+        // lengths alone: a hand-built table must not
+        // materialise gigabytes in a serializer before
+        // the output cap is consulted.
+        let mut total = 0usize;
+        for cell in self.header.iter().chain(self.rows.iter().flatten()) {
+            total = total.saturating_add(cell.len());
+            if total > MAX_STRUCTURED_OUTPUT_BYTES {
+                return Err(format!(
+                    "table cells exceed {MAX_STRUCTURED_OUTPUT_BYTES} bytes"
+                ));
+            }
         }
         for (i, row) in self.rows.iter().enumerate() {
             if row.len() != self.header.len() {
@@ -171,6 +195,10 @@ pub fn detect_delimiter(text: &str) -> Delimiter {
 /// quotes and stray quotes are errors.
 pub fn parse_delimited(text: &str, delimiter: Delimiter) -> Result<Table, String> {
     check_input(text)?;
+    // A UTF-8 BOM is an encoding marker, not part of the
+    // first header cell (it also hid a `password` header
+    // from secret-column detection).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let delim = delimiter.ch();
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
@@ -270,7 +298,56 @@ pub fn parse_table(text: &str) -> Result<(Table, Delimiter), String> {
     Ok((parse_delimited(text, delimiter)?, delimiter))
 }
 
+/// Spreadsheet formula injection: a cell a spreadsheet
+/// would evaluate (`=cmd|...`, `+2+2`, `-2+2`, `@SUM(...)`,
+/// optionally after tab/CR/space padding) is prefixed with
+/// a single quote so it opens as text. Plain signed
+/// numbers (`-2`, `+3.5`) are data, not formulas, and
+/// round-trip untouched. Mirrors the exchange export
+/// guard; the structured table export was missing it.
+pub(crate) fn formula_guard(field: &str) -> String {
+    let trimmed = field.trim_start_matches([' ', '\t', '\r', '\u{b}', '\u{c}', '\u{feff}']);
+    let plain_number = {
+        let body = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+        !body.is_empty()
+            && body
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
+            && body.parse::<f64>().is_ok()
+    };
+    // `|` starts a formula in some spreadsheet imports,
+    // and fullwidth ＝＋－＠ are normalised to their ASCII
+    // forms by others: guard them all.
+    let dangerous = !plain_number
+        && trimmed.chars().next().is_some_and(|c| {
+            matches!(
+                c,
+                '=' | '+' | '-' | '@' | '|' | '\u{ff1d}' | '\u{ff0b}' | '\u{ff0d}' | '\u{ff20}'
+            )
+        });
+    // Also guard an already-guarded cell so a second export
+    // does not strip the protection by ambiguity.
+    let already = field.starts_with('\'')
+        && field[1..]
+            .trim_start_matches([' ', '\t', '\r', '\u{b}', '\u{c}', '\u{feff}'])
+            .chars()
+            .next()
+            .is_some_and(|c| {
+                matches!(
+                    c,
+                    '=' | '+' | '-' | '@' | '|' | '\u{ff1d}' | '\u{ff0b}' | '\u{ff0d}' | '\u{ff20}'
+                )
+            });
+    if dangerous || already {
+        format!("'{field}")
+    } else {
+        field.to_string()
+    }
+}
+
 fn csv_escape(field: &str, delimiter: char) -> String {
+    let guarded = formula_guard(field);
+    let field = guarded.as_str();
     if field.contains(delimiter)
         || field.contains('"')
         || field.contains('\n')
@@ -445,9 +522,23 @@ impl<'a> JsonReader<'a> {
                 }
                 0x00..=0x1F => return Err("control character in JSON string".into()),
                 _ => {
-                    // Copy the full UTF-8 sequence.
+                    // Copy the full UTF-8 sequence, decoding
+                    // only its bounded bytes: validating the
+                    // whole remaining suffix per character
+                    // made multibyte strings quadratic.
                     let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.bytes[start..])
+                    let lead = self.bytes[start];
+                    let width = if lead >= 0xF0 {
+                        4
+                    } else if lead >= 0xE0 {
+                        3
+                    } else if lead >= 0xC0 {
+                        2
+                    } else {
+                        1
+                    };
+                    let end = (start + width).min(self.bytes.len());
+                    let rest = std::str::from_utf8(&self.bytes[start..end])
                         .map_err(|_| "invalid UTF-8 in JSON")?;
                     let c = rest.chars().next().ok_or("invalid UTF-8 in JSON")?;
                     out.push(c);
@@ -479,11 +570,7 @@ impl<'a> JsonReader<'a> {
                 if tok == "null" {
                     return Ok(String::new());
                 }
-                if tok == "true" || tok == "false" || tok.parse::<f64>().is_ok() {
-                    // Reject f64 spellings JSON forbids.
-                    if tok.starts_with('+') || tok.starts_with('.') || tok.contains("NaN") {
-                        return Err(format!("invalid JSON number {tok:?}"));
-                    }
+                if tok == "true" || tok == "false" || is_json_number(tok) {
                     return Ok(tok.to_string());
                 }
                 Err(format!("invalid JSON value {tok:?}"))
@@ -491,6 +578,50 @@ impl<'a> JsonReader<'a> {
             None => Err("unexpected end of JSON".into()),
         }
     }
+}
+
+/// Strict JSON number grammar:
+/// `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`.
+/// `f64::from_str` also accepts `inf`, `01`, `1.`, `-.5`
+/// and friends, none of which is JSON; emitting them
+/// would produce a CSV cell no JSON parser accepts.
+fn is_json_number(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    let mut i = 0;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+                i += 1;
+            }
+        }
+        _ => return false,
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        if !bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            i += 1;
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            i += 1;
+        }
+    }
+    i == bytes.len()
 }
 
 /// JSON array of flat objects -> table. Header is the
@@ -651,6 +782,7 @@ fn split_markdown_row(line: &str) -> Vec<String> {
 /// accepted and discarded.
 pub fn markdown_to_table(text: &str) -> Result<Table, String> {
     check_input(text)?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.len() < 2 {
         return Err("markdown table needs a header and separator row".into());
@@ -1119,6 +1251,17 @@ pub fn parse_ini(text: &str) -> Result<Vec<(String, String, String)>, String> {
 /// objects, top-level keys stay at the root).
 pub fn ini_to_json(text: &str) -> Result<String, String> {
     let entries = parse_ini(text)?;
+    // Top-level keys and section names share one JSON
+    // object namespace: `a=1` plus `[a]` would emit a
+    // duplicate `"a"` key, and downstream parsers would
+    // silently keep only one (shadowing).
+    for (section, key, _) in &entries {
+        if section.is_empty() && entries.iter().any(|(s, _, _)| !s.is_empty() && s == key) {
+            return Err(format!(
+                "top-level key {key:?} collides with section [{key}]"
+            ));
+        }
+    }
     let mut sections: Vec<String> = Vec::new();
     for (section, _, _) in &entries {
         if !sections.contains(section) {

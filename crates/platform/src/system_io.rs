@@ -182,9 +182,7 @@ fn i64_at(buf: &[u8], off: usize) -> Option<i64> {
 /// from the registry) and cap length, so they are safe in UI/logs.
 pub fn sanitize_io_name(name: &str) -> String {
     name.chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
+        .filter(|c| !c.is_control() && !crate::dnd::is_format_char(*c))
         .take(256)
         .collect()
 }

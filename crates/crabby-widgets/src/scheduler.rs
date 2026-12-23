@@ -79,11 +79,30 @@ impl Entry {
 pub const MAX_ERROR_CHARS: usize = 200;
 
 fn cap_error(error: &str) -> String {
+    // Bounded scan, and provider errors are display text:
+    // bidi/invisible format payload is stripped, not kept.
     let cleaned: String = error
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_ERROR_CHARS * 4 + 64)
+        .filter_map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                Some(' ')
+            } else if (c as u32 & 0xffff) >= 0xfffe || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+            {
+                None
+            } else {
+                Some(c)
+            }
+        })
         .collect();
-    let trimmed = cleaned.trim();
+    let trimmed = cleaned.trim_ascii();
     if trimmed.chars().count() <= MAX_ERROR_CHARS {
         trimmed.to_string()
     } else {
@@ -122,20 +141,29 @@ impl RefreshScheduler {
     /// (previously entries kept their first-seen order).
     pub fn sync_board(&mut self, board: &Board) {
         let old = std::mem::take(&mut self.entries);
-        // Forged boards bypass Board::add: cap and dedupe
-        // (first id wins) so sync stays linear-ish and due()
-        // never returns an id twice.
-        let mut seen: Vec<u64> = Vec::new();
-        self.entries = board
-            .widgets
-            .iter()
-            .filter(|w| {
-                let first = !seen.contains(&w.id);
-                seen.push(w.id);
-                first
-            })
-            .take(crate::model::MAX_WIDGETS)
-            .map(|w| {
+        // Forged boards bypass Board::add (proof8: cap so
+        // sync stays linear-ish and due() never returns an
+        // id twice); a duplicated id must not double-due
+        // (proof176): identical duplicate collapses to one
+        // entry, differing kind under one id is ambiguous
+        // and neither copy is tracked.
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut poisoned: Vec<u64> = Vec::new();
+        for w in &board.widgets {
+            if poisoned.contains(&w.id) {
+                continue;
+            }
+            if let Some(i) = entries.iter().position(|e| e.widget_id == w.id) {
+                if entries[i].kind != w.kind {
+                    entries.remove(i);
+                    poisoned.push(w.id);
+                }
+                continue;
+            }
+            if entries.len() >= crate::model::MAX_WIDGETS {
+                continue;
+            }
+            entries.push(
                 old.iter()
                     .find(|e| e.widget_id == w.id && e.kind == w.kind)
                     .cloned()
@@ -147,9 +175,10 @@ impl RefreshScheduler {
                         last_attempt: None,
                         consecutive_failures: 0,
                         last_error: None,
-                    })
-            })
-            .collect();
+                    }),
+            );
+        }
+        self.entries = entries;
     }
 
     pub fn set_visible(&mut self, visible: bool) {
@@ -175,7 +204,9 @@ impl RefreshScheduler {
                 continue;
             }
             if let Some(due_at) = entry.due_at(now) {
-                if now >= due_at {
+                // A future last attempt must not suppress refresh
+                // until the skewed clock catches up.
+                if now >= due_at || entry.last_attempt.is_some_and(|at| at > now) {
                     out.push(entry.widget_id);
                 }
             }
@@ -267,13 +298,14 @@ impl RefreshScheduler {
             return Freshness::Error;
         }
         match (e.last_success, e.interval_secs) {
-            // Future-dated success is not fresh.
-            (Some(at), Some(_)) if now >= 0 && at.saturating_sub(now) > 300 => Freshness::Stale,
+            // A future success (clock skew/forged state) is not
+            // fresh data, mirroring RefreshState.
             (Some(at), Some(interval))
-                if now.saturating_sub(at)
-                    <= i64::try_from(interval)
-                        .unwrap_or(i64::MAX)
-                        .saturating_mul(2) =>
+                if at <= now
+                    && now.saturating_sub(at)
+                        <= i64::try_from(interval)
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(2) =>
             {
                 Freshness::Fresh
             }
@@ -461,6 +493,26 @@ mod tests {
     }
 
     #[test]
+    fn proof75_future_success_not_fresh_and_error_sanitized() {
+        let (_board, mut sched) = scheduler();
+        let id = sched.due(0)[0];
+        assert!(sched.record_success(id, 10_000));
+        assert_eq!(
+            sched.freshness(id, 0),
+            Freshness::Stale,
+            "future success is Fresh"
+        );
+        assert!(sched.record_failure(id, 0, "bad\u{202e}err\u{200b}or\u{e0041}"));
+        let kept = sched.last_error(id).unwrap();
+        assert!(
+            !kept
+                .chars()
+                .any(|c| matches!(c, '\u{202e}' | '\u{200b}' | '\u{e0041}')),
+            "{kept:?}"
+        );
+    }
+
+    #[test]
     fn extreme_timestamps_saturate() {
         let (_board, mut sched) = scheduler();
         sched.max_per_tick = 64;
@@ -495,6 +547,31 @@ mod proof7_tests {
 }
 
 #[cfg(test)]
+mod proof108_tests {
+    use super::*;
+    #[test]
+    fn proof108_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters must not split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert_eq!(cap_error(&format!("a{c}b")), "ab", "{c:?} kept");
+        }
+    }
+}
+
+#[cfg(test)]
 mod proof7b_tests {
     use super::*;
     #[test]
@@ -518,5 +595,40 @@ mod proof7b_tests {
             Freshness::Error,
             "force_due erased error state"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof176_tests {
+    use super::*;
+    use crate::model::WidgetInstance;
+
+    #[test]
+    fn proof176_duplicate_widget_id_never_double_due() {
+        // Hand-built board with a duplicated id (validate()
+        // refuses it, but the scheduler must not double-due or
+        // record success against only the first copy).
+        let mut board = Board::new();
+        board
+            .widgets
+            .push(WidgetInstance::new(7, WidgetKind::Clock));
+        board
+            .widgets
+            .push(WidgetInstance::new(7, WidgetKind::Clock));
+        board
+            .widgets
+            .push(WidgetInstance::new(8, WidgetKind::Weather));
+        let mut sched = RefreshScheduler::new();
+        sched.max_per_tick = 64;
+        sched.sync_board(&board);
+        assert_eq!(sched.due(0), [7, 8], "identical duplicate id once");
+        // Differing kind under one id is ambiguous: neither copy.
+        board.widgets[1].kind = WidgetKind::System;
+        sched.sync_board(&board);
+        assert_eq!(sched.due(0), [8], "differing duplicate id dropped");
+        assert!(!sched.record_success(7, 0));
+        // Error text: NBSP padding is not ASCII whitespace to trim.
+        assert_eq!(cap_error("\u{a0}boom\u{a0}"), "\u{a0}boom\u{a0}");
+        assert_eq!(cap_error("  boom  "), "boom");
     }
 }

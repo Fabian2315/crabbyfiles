@@ -1781,7 +1781,7 @@ fn run_lint(args: &Args) -> i32 {
 
 fn load_writer_for_print(path: &str) -> Result<Document, String> {
     let text = read_lint_text(path, 16 * 1024 * 1024)?;
-    if text.starts_with("CRABDOC 1") {
+    if text.starts_with("CRABDOC ") {
         Document::from_own_format(&text)
     } else if path.ends_with(".md") {
         Ok(Document::from_markdown(path, &text))
@@ -1862,7 +1862,7 @@ fn run_chart(args: &Args) -> i32 {
             return 2;
         }
     };
-    let sheet = if text.starts_with("CRABSHEET 1") {
+    let sheet = if text.starts_with("CRABSHEET ") {
         match Sheet::from_own_format(&text) {
             Ok(s) => s,
             Err(e) => {

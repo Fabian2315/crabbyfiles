@@ -374,9 +374,12 @@ mod tests {
         assert_eq!(m.current(), 2);
         m.switch_relative(-1);
         assert_eq!(m.current(), 1);
-        // Move focused window away; focus stays (window leaves).
+        // Move focused window away; the user stays, so focus
+        // repairs to a visible window instead of following
+        // the moved window onto a hidden workspace.
         assert!(m.move_window(3, Some(2)));
         assert_eq!(m.windows_on(1).len(), 0);
+        assert_ne!(m.focused(), Some(3));
         // Sticky shows everywhere.
         assert!(m.move_window(3, None));
         assert_eq!(m.windows_on(0).len(), 3);
