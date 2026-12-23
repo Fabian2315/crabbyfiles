@@ -25,6 +25,33 @@
 pub const MAX_BINDING_LINES: usize = 512;
 /// Characters in one chord spelling.
 pub const MAX_CHORD_CHARS: usize = 64;
+/// Characters in one override line; longer lines are refused
+/// whole rather than echoed into an error.
+pub const MAX_BINDING_LINE_CHARS: usize = 256;
+
+/// Format characters that render as nothing or reorder their
+/// surroundings; never valid in a key, and never echoed into
+/// an error message (config text is untrusted input to the
+/// status bar / log).
+fn is_hidden_format(c: char) -> bool {
+    crate::proof2::is_hidden_format(c)
+}
+
+/// Untrusted text quoted in an error: controls and format
+/// characters stripped, length capped, so a hostile config
+/// cannot inject escape sequences or flood the status bar
+/// through its own error messages.
+fn echo(text: &str) -> String {
+    let mut out: String = text
+        .chars()
+        .filter(|c| !c.is_control() && !is_hidden_format(*c))
+        .take(48)
+        .collect();
+    if text.chars().count() > 48 {
+        out.push('\u{2026}');
+    }
+    out
+}
 
 /// Modifier keys, as a set. `meta` is Cmd on macOS / Super
 /// elsewhere; the terminal's own defaults do not use it, but
@@ -87,7 +114,29 @@ impl Key {
     /// usual name otherwise (`PageUp`, `F3`, `=`).
     pub fn label(self) -> String {
         match self {
-            Key::Char(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase().to_string(),
+            // Glyphs that are chord syntax get word spellings
+            // so the label always parses back to the same key:
+            // '+' would read as a separator (and `Ctrl++` is
+            // the '=' key), ' ' would be trimmed away.
+            Key::Char('+') => "PlusKey".into(),
+            // Char(' ') is non-canonical (Space is the
+            // key); label it as the chord it means.
+            Key::Char(' ') => "Space".into(),
+            Key::Char(c) if c.is_control() || is_hidden_format(c) => {
+                format!("U{:04X}", c as u32)
+            }
+            Key::Char(c) if c.is_alphabetic() => {
+                let mut upper = c.to_uppercase();
+                match (upper.next(), upper.next()) {
+                    // Only use the uppercase spelling when it
+                    // parses back to this key: 'ı' uppercases
+                    // to 'I' (which parses as 'i') and 'ſ' to
+                    // 'S' ('s'), so those take the Uxxxx form.
+                    (Some(u), None) if u.to_lowercase().eq(std::iter::once(c)) => u.to_string(),
+                    (Some(_), None) => format!("U{:04X}", c as u32),
+                    _ => c.to_string(),
+                }
+            }
             Key::Char(c) => c.to_string(),
             Key::F(n) => format!("F{n}"),
             Key::Tab => "Tab".into(),
@@ -133,20 +182,63 @@ impl Key {
             "period" | "dot" => Key::Char('.'),
             "slash" => Key::Char('/'),
             "backslash" => Key::Char('\\'),
+            "pluskey" => Key::Char('+'),
+            // U0020 is Space under another spelling
+            // (proof15): canonicalise, or Alt+U0020
+            // validates yet can never fire for a real
+            // Alt+Space event.
+            "u0020" => Key::Space,
+            _ if lower.len() > 1
+                && lower.starts_with('u')
+                && (4..=6).contains(&(lower.len() - 1))
+                && lower[1..].bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                // Uxxxx spelling (the label form for keys
+                // whose glyph is syntax or case-ambiguous).
+                // Controls/format/whitespace stay unbindable
+                // however they are spelled.
+                let value = u32::from_str_radix(&lower[1..], 16).ok()?;
+                let c = char::from_u32(value)?;
+                if c.is_control() || c.is_whitespace() || is_hidden_format(c) {
+                    return None;
+                }
+                let mut lower_chars = c.to_lowercase();
+                match (lower_chars.next(), lower_chars.next()) {
+                    (Some(l), None) => Key::Char(l),
+                    _ => Key::Char(c),
+                }
+            }
             _ => {
                 if let Some(rest) = lower.strip_prefix('f') {
-                    if let Ok(n) = rest.parse::<u8>() {
-                        if (1..=24).contains(&n) && rest.len() <= 2 {
-                            return Some(Key::F(n));
+                    // Canonical decimal only: F01 is not F1.
+                    if !rest.is_empty()
+                        && rest.len() <= 2
+                        && rest.bytes().all(|b| b.is_ascii_digit())
+                        && !(rest.len() > 1 && rest.starts_with('0'))
+                    {
+                        if let Ok(n) = rest.parse::<u8>() {
+                            if (1..=24).contains(&n) {
+                                return Some(Key::F(n));
+                            }
                         }
                     }
                 }
                 let mut chars = token.chars();
                 let c = chars.next()?;
-                if chars.next().is_some() || c.is_control() || c.is_whitespace() {
+                if chars.next().is_some()
+                    || c.is_control()
+                    || c.is_whitespace()
+                    || is_hidden_format(c)
+                {
                     return None;
                 }
-                Key::Char(c.to_ascii_lowercase())
+                // Canonicalise case beyond ASCII too (É -> é),
+                // unless lowercasing expands to several chars.
+                let mut lower_chars = c.to_lowercase();
+                match (lower_chars.next(), lower_chars.next()) {
+                    (Some(l), None) => Key::Char(l),
+                    _ => Key::Char(c),
+                }
             }
         })
     }
@@ -211,7 +303,7 @@ impl Chord {
         for token in body.split('+') {
             let token = token.trim();
             if token.is_empty() {
-                return Err(format!("empty component in chord '{text}'"));
+                return Err(format!("empty component in chord '{}'", echo(text)));
             }
             let lower = token.to_ascii_lowercase();
             let slot = match lower.as_str() {
@@ -223,40 +315,47 @@ impl Chord {
             };
             if let Some(slot) = slot {
                 if *slot {
-                    return Err(format!("duplicate modifier '{token}' in chord '{text}'"));
+                    return Err(format!(
+                        "duplicate modifier '{}' in chord '{}'",
+                        echo(token),
+                        echo(text)
+                    ));
                 }
                 *slot = true;
                 continue;
             }
             if key.is_some() {
-                return Err(format!("more than one key in chord '{text}'"));
+                return Err(format!("more than one key in chord '{}'", echo(text)));
             }
-            key = Some(
-                Key::parse(token)
-                    .ok_or_else(|| format!("unknown key '{token}' in chord '{text}'"))?,
-            );
+            key = Some(Key::parse(token).ok_or_else(|| {
+                format!("unknown key '{}' in chord '{}'", echo(token), echo(text))
+            })?);
         }
         match key {
             Some(key) => Ok(Chord { modifiers, key }),
-            None => Err(format!("chord '{text}' has modifiers but no key")),
+            None => Err(format!("chord '{}' has modifiers but no key", echo(text))),
         }
     }
 
     /// True for chords a shell program expects to receive:
     /// Ctrl+letter control codes (Ctrl+C interrupt, Ctrl+D
-    /// EOF, Ctrl+Z suspend, …), Ctrl+[ (Esc), Ctrl+Space
-    /// (NUL), and unmodified typing keys. Binding a terminal
-    /// action to one of these steals it from every program in
-    /// the pane, so defaults never do and overrides are
-    /// flagged by [`validate_binding`]. Ctrl+Shift+letter is
-    /// the conventional escape hatch and is not reserved.
+    /// EOF, Ctrl+Z suspend, …) and their punctuation kin
+    /// (Ctrl+[ Esc, Ctrl+@ NUL, Ctrl+/ US, Ctrl+? DEL),
+    /// unmodified keys (typing, editing, navigation, Escape —
+    /// function keys excepted, terminals conventionally
+    /// intercept those), and Shift-only typing keys
+    /// (Shift+T is how a capital T is typed; Shift+Tab is
+    /// backtab). Binding a terminal action to one of these
+    /// steals it from every program in the pane, so defaults
+    /// never do and overrides are flagged by
+    /// [`validate_binding`]. Ctrl+Shift+letter is the
+    /// conventional escape hatch and is not reserved.
     pub fn is_shell_reserved(self) -> bool {
         let m = self.modifiers;
         if !m.any() {
-            // Plain keys belong to the program, except the
-            // function/navigation keys terminals conventionally
-            // intercept in some contexts — still flag chars and
-            // editing keys, allow F-keys and navigation.
+            return !matches!(self.key, Key::F(_));
+        }
+        if m.shift && !m.ctrl && !m.alt && !m.meta {
             return matches!(
                 self.key,
                 Key::Char(_) | Key::Tab | Key::Enter | Key::Space | Key::Backspace
@@ -265,9 +364,14 @@ impl Chord {
         if m.ctrl && !m.shift && !m.alt && !m.meta {
             return match self.key {
                 Key::Char(c) => {
-                    c.is_ascii_alphabetic() || matches!(c, '[' | '\\' | ']' | '^' | '_')
+                    c.is_ascii_alphabetic()
+                        // Char(' ') is Ctrl+Space (NUL) under
+                        // its U0020 spelling: reserved like
+                        // Key::Space below, or an override
+                        // could bind it dead-or-stealing.
+                        || matches!(c, ' ' | '[' | '\\' | ']' | '^' | '_' | '@' | '/' | '?')
                 }
-                Key::Space => true,
+                Key::Space | Key::Enter | Key::Backspace | Key::Escape => true,
                 _ => false,
             };
         }
@@ -345,10 +449,20 @@ impl Action {
     }
 
     pub fn parse(name: &str) -> Option<Action> {
+        // Bound before allocating the normalised copy: action
+        // names are short, a megabyte "name" is not one.
+        if name.len() > 64 {
+            return None;
+        }
         let name = name.trim().to_ascii_lowercase().replace('_', "-");
         if let Some(rest) = name.strip_prefix("jump-tab-") {
-            let n: u8 = rest.parse().ok()?;
-            return (1..=9).contains(&n).then_some(Action::JumpTab(n));
+            // Canonical single digit: jump-tab-01 / +1 are not
+            // alternate spellings of jump-tab-1.
+            let mut chars = rest.chars();
+            return match (chars.next(), chars.next()) {
+                (Some(c @ '1'..='9'), None) => Some(Action::JumpTab(c as u8 - b'0')),
+                _ => None,
+            };
         }
         Some(match name.as_str() {
             "new-tab" => Action::NewTab,
@@ -499,29 +613,33 @@ impl Conflict {
 /// Every conflict in `bindings`, in table order. The default
 /// table has none (pinned by test).
 pub fn conflicts(bindings: &[Binding]) -> Vec<Conflict> {
+    // A forged slice must not mint unbounded conflicts:
+    // examine a bounded prefix (parsed tables are far
+    // smaller) and report one conflict per chord/action
+    // shape (proof 13).
+    let bindings = &bindings[..bindings.len().min(1024)];
     let mut out = Vec::new();
-    for (i, b) in bindings.iter().enumerate() {
+    let mut first_by_chord: std::collections::HashMap<Chord, Action> =
+        std::collections::HashMap::new();
+    for b in bindings {
         if b.chord.is_shell_reserved() {
             out.push(Conflict::ShellReserved {
                 action: b.action,
                 chord: b.chord,
             });
         }
-        for prev in &bindings[..i] {
-            if prev.chord == b.chord {
-                if prev.action == b.action {
-                    out.push(Conflict::Redundant {
-                        action: b.action,
-                        chord: b.chord,
-                    });
-                } else {
-                    out.push(Conflict::DuplicateChord {
-                        chord: b.chord,
-                        first: prev.action,
-                        second: b.action,
-                    });
-                }
-                break;
+        match first_by_chord.get(&b.chord) {
+            Some(&first) if first == b.action => out.push(Conflict::Redundant {
+                action: b.action,
+                chord: b.chord,
+            }),
+            Some(&first) => out.push(Conflict::DuplicateChord {
+                chord: b.chord,
+                first,
+                second: b.action,
+            }),
+            None => {
+                first_by_chord.insert(b.chord, b.action);
             }
         }
     }
@@ -531,6 +649,36 @@ pub fn conflicts(bindings: &[Binding]) -> Vec<Conflict> {
 /// Validate one proposed binding in isolation (the table-level
 /// checks are [`conflicts`]).
 pub fn validate_binding(binding: Binding) -> Result<(), String> {
+    // A hand-constructed chord must be in the domain the
+    // parser produces: F0/F25 and control/format character
+    // keys have labels that do not parse back and no key
+    // event can ever match them.
+    if let Action::JumpTab(n) = binding.action {
+        if !(1..=9).contains(&n) {
+            return Err(format!("jump-tab-{n} is outside jump-tab-1..=jump-tab-9"));
+        }
+    }
+    match binding.chord.key {
+        // Character keys are stored lowercase; an uppercase
+        // char's label parses back to a different chord, so
+        // the binding could never fire.
+        Key::Char(c)
+            if c.is_alphabetic()
+                && c.to_lowercase().count() == 1
+                && c.to_lowercase().next() != Some(c) =>
+        {
+            return Err(format!(
+                "character key '{c}' is not in canonical lowercase form"
+            ));
+        }
+        Key::F(n) if !(1..=24).contains(&n) => {
+            return Err(format!("function key F{n} is outside F1..=F24"));
+        }
+        Key::Char(c) if c.is_control() || c.is_whitespace() || is_hidden_format(c) => {
+            return Err(format!("character key U{:04X} cannot be bound", c as u32));
+        }
+        _ => {}
+    }
     if binding.chord.is_shell_reserved() {
         return Err(Conflict::ShellReserved {
             action: binding.action,
@@ -566,15 +714,60 @@ pub fn parse_bindings(text: &str) -> ParsedBindings {
     parsed
 }
 
+/// Strip a `#` comment from an override line. A `#` that is
+/// the bound key itself (`Ctrl+#`, `Ctrl+Shift+# # comment`)
+/// is not a comment: only a `#` at line start, or preceded
+/// by whitespace after a complete `action = chord`, starts
+/// one.
+fn strip_binding_comment(raw: &str) -> &str {
+    for (i, c) in raw.char_indices() {
+        if c != '#' {
+            continue;
+        }
+        if i == 0 {
+            return &raw[..0];
+        }
+        let prev = raw[..i].chars().next_back().unwrap_or(' ');
+        if !prev.is_whitespace() {
+            continue;
+        }
+        let before = raw[..i].trim_end();
+        if let Some((_, chord_part)) = before.split_once('=') {
+            let chord_part = chord_part.trim();
+            if chord_part.is_empty() || chord_part.ends_with('+') {
+                continue; // the '#' is the key being bound
+            }
+        }
+        return &raw[..i];
+    }
+    raw
+}
+
 /// Parse overrides, returning (bindings+errors, unbound
 /// actions). Bounded at [`MAX_BINDING_LINES`] non-comment
-/// lines; beyond that one error notes the truncation.
+/// lines and [`MAX_BINDING_LINE_CHARS`] per line; beyond
+/// that, errors note the truncation.
 pub fn parse_overrides(text: &str) -> (ParsedBindings, Vec<Action>) {
     let mut parsed = ParsedBindings::default();
     let mut unbound = Vec::new();
     let mut seen = 0usize;
     for (lineno, raw) in text.lines().enumerate() {
-        let line = raw.split('#').next().unwrap_or("").trim();
+        if raw.chars().take(MAX_BINDING_LINE_CHARS + 1).count() > MAX_BINDING_LINE_CHARS {
+            seen += 1;
+            if seen > MAX_BINDING_LINES {
+                parsed.errors.push(format!(
+                    "line {}: more than {MAX_BINDING_LINES} binding lines; rest ignored",
+                    lineno + 1
+                ));
+                break;
+            }
+            parsed.errors.push(format!(
+                "line {}: longer than {MAX_BINDING_LINE_CHARS} characters; ignored",
+                lineno + 1
+            ));
+            continue;
+        }
+        let line = strip_binding_comment(raw).trim();
         if line.is_empty() {
             continue;
         }
@@ -588,8 +781,9 @@ pub fn parse_overrides(text: &str) -> (ParsedBindings, Vec<Action>) {
         }
         let Some((name, chord_text)) = line.split_once('=') else {
             parsed.errors.push(format!(
-                "line {}: expected 'action = chord', got '{line}'",
-                lineno + 1
+                "line {}: expected 'action = chord', got '{}'",
+                lineno + 1,
+                echo(line)
             ));
             continue;
         };
@@ -597,12 +791,21 @@ pub fn parse_overrides(text: &str) -> (ParsedBindings, Vec<Action>) {
             parsed.errors.push(format!(
                 "line {}: unknown action '{}'",
                 lineno + 1,
-                name.trim()
+                echo(name.trim())
             ));
             continue;
         };
         let chord_text = chord_text.trim();
-        if chord_text.eq_ignore_ascii_case("none") || chord_text.is_empty() {
+        if chord_text.is_empty() {
+            // A truncated line is not an unbind: only the
+            // explicit `none` removes a default chord.
+            parsed.errors.push(format!(
+                "line {}: expected 'action = chord' (or 'action = none' to unbind)",
+                lineno + 1
+            ));
+            continue;
+        }
+        if chord_text.eq_ignore_ascii_case("none") {
             unbound.push(action);
             continue;
         }
@@ -625,17 +828,18 @@ pub fn apply_overrides(
     overrides: &[Binding],
     unbound: &[Action],
 ) -> Vec<Binding> {
-    let replaced: Vec<Action> = overrides.iter().map(|b| b.action).collect();
+    let replaced: std::collections::HashSet<Action> = overrides.iter().map(|b| b.action).collect();
+    let unbound_set: std::collections::HashSet<Action> = unbound.iter().copied().collect();
     let mut out: Vec<Binding> = base
         .iter()
         .copied()
-        .filter(|b| !replaced.contains(&b.action) && !unbound.contains(&b.action))
+        .filter(|b| !replaced.contains(&b.action) && !unbound_set.contains(&b.action))
         .collect();
     out.extend(
         overrides
             .iter()
             .copied()
-            .filter(|b| !unbound.contains(&b.action)),
+            .filter(|b| !unbound_set.contains(&b.action)),
     );
     out
 }
@@ -652,10 +856,19 @@ pub fn apply_overrides(
 pub fn load_overrides(text: &str) -> (Vec<Binding>, Vec<String>) {
     let (parsed, unbound) = parse_overrides(text);
     let mut problems: Vec<String> = parsed.errors;
-    // Drop shell-reserved overrides up front.
+    // Drop shell-reserved, redundant, and unbound-action
+    // overrides up front (unbind + rebind of one action is a
+    // config mistake worth naming; the unbind wins).
     let mut overrides: Vec<Binding> = Vec::new();
     for binding in parsed.bindings {
-        if binding.chord.is_shell_reserved() {
+        if unbound.contains(&binding.action) {
+            problems.push(format!(
+                "{} = {} ignored: {} is also unbound",
+                binding.action.name(),
+                binding.chord.label(),
+                binding.action.name()
+            ));
+        } else if binding.chord.is_shell_reserved() {
             problems.push(format!(
                 "{} = {} steals a key shell programs expect; ignored",
                 binding.action.name(),
@@ -677,34 +890,47 @@ pub fn load_overrides(text: &str) -> (Vec<Binding>, Vec<String>) {
     // Resolve chord collisions: an override colliding with a
     // *different* action (default or earlier override) is
     // dropped and that action keeps its default chords.
+    // Restoring a default can itself collide with a later
+    // override, so iterate — each pass drops exactly one
+    // override and scans the table once (hash map), keeping
+    // a pathological 512-line file linearithmic instead of
+    // rescanning pairwise per dropped line.
     loop {
         let table = apply_overrides(&default_bindings(), &overrides, &unbound);
-        let collision = conflicts(&table).into_iter().find_map(|c| match c {
-            Conflict::DuplicateChord { chord, .. } => Some(chord),
-            _ => None,
-        });
+        let mut first_by_chord: std::collections::HashMap<Chord, Action> =
+            std::collections::HashMap::new();
+        let mut collision = None;
+        for b in &table {
+            match first_by_chord.get(&b.chord) {
+                Some(&first) if first != b.action => {
+                    collision = Some(b.chord);
+                    break;
+                }
+                Some(_) => {}
+                None => {
+                    first_by_chord.insert(b.chord, b.action);
+                }
+            }
+        }
         let Some(chord) = collision else {
             problems.truncate(8);
             return (table, problems);
         };
         // The later override claiming the chord loses; a
         // collision between two overrides drops the second.
-        let loser = overrides
-            .iter()
-            .rposition(|b| b.chord == chord)
-            .expect("collision involves an override");
+        let Some(loser) = overrides.iter().rposition(|b| b.chord == chord) else {
+            // Collision among defaults alone cannot happen
+            // (pinned conflict-free); bail out with defaults
+            // rather than loop forever if that ever changes.
+            problems.truncate(8);
+            return (default_bindings(), problems);
+        };
         let dropped = overrides.remove(loser);
         problems.push(format!(
             "{} = {} collides with another action; ignored",
             dropped.action.name(),
             dropped.chord.label()
         ));
-        if problems.len() > 64 {
-            // Pathological config: fall back to defaults
-            // rather than looping over hundreds of lines.
-            problems.truncate(8);
-            return (default_bindings(), problems);
-        }
     }
 }
 
@@ -921,5 +1147,346 @@ jump-tab-3 = Alt+3
         assert_eq!(parsed.errors.len(), 1);
         // NULs / multibyte do not panic.
         let _ = parse_overrides("find = Ctrl+\u{0}\n\u{1f980} = x\n");
+    }
+
+    // ---- proof round: seeded/hostile depth ----
+
+    fn assert_error_clean(errors: &[String]) {
+        for e in errors {
+            assert!(e.chars().count() <= 192, "error too long: {e:?}");
+            assert!(
+                !e.chars().any(|c| c.is_control()
+                    || matches!(c,
+                        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')),
+                "error carries spoofing chars: {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hash_key_is_bindable_and_comments_still_work() {
+        let (parsed, _) = parse_overrides(
+            "find = Ctrl+#\ncopy = Ctrl+Shift+# # comment\npaste = Ctrl+T # comment\n# full-line comment\n",
+        );
+        assert_eq!(parsed.errors, Vec::<String>::new(), "{:?}", parsed.errors);
+        assert_eq!(parsed.bindings.len(), 3);
+        assert_eq!(
+            lookup(&parsed.bindings, Chord::parse("Ctrl+#").unwrap()),
+            Some(Action::Find)
+        );
+        assert_eq!(
+            lookup(&parsed.bindings, Chord::parse("Ctrl+Shift+#").unwrap()),
+            Some(Action::Copy)
+        );
+        assert_eq!(
+            lookup(&parsed.bindings, Chord::parse("Ctrl+T").unwrap()),
+            Some(Action::Paste)
+        );
+    }
+
+    #[test]
+    fn error_echoes_are_sanitised_and_bounded() {
+        // Hostile config text must not smuggle escape sequences
+        // or bidi overrides into the status bar / log through
+        // an error message, nor flood it with a megabyte line.
+        let text = format!(
+            "\u{1b}[31m\u{202e}bogus = Ctrl+T\n{} = Ctrl+T\nno-equals {}\nfind = Ctrl+\u{1b}[31m\n",
+            "x".repeat(5_000),
+            "y".repeat(5_000)
+        );
+        let (parsed, _) = parse_overrides(&text);
+        assert_eq!(parsed.bindings.len(), 0);
+        assert!(parsed.errors.len() >= 4, "{:?}", parsed.errors);
+        assert_error_clean(&parsed.errors);
+        let err = Chord::parse("Ctrl+\u{1b}[31m\u{202e}").unwrap_err();
+        assert_error_clean(&[err]);
+        let (_, problems) = load_overrides(&text);
+        assert!(problems.len() <= 8);
+        assert_error_clean(&problems);
+    }
+
+    #[test]
+    fn canonical_numeric_and_unicode_keys() {
+        // Non-canonical numeric spellings are refused, not
+        // silently aliased to a different-looking binding.
+        assert!(Chord::parse("Ctrl+F01").is_err());
+        assert!(Chord::parse("Ctrl+F1").is_ok());
+        assert_eq!(Action::parse("jump-tab-01"), None);
+        assert_eq!(Action::parse("jump-tab-+1"), None);
+        assert_eq!(Action::parse("jump-tab-1"), Some(Action::JumpTab(1)));
+        assert_eq!(Action::parse(&"x".repeat(10_000)), None);
+        // Non-ASCII letters canonicalise like ASCII ones.
+        let c = Chord::parse("Ctrl+É").unwrap();
+        assert_eq!(c.key, Key::Char('é'));
+        assert_eq!(Chord::parse(&c.label()).unwrap(), c);
+        // Hidden/format characters are not keys.
+        for bad in [
+            "Ctrl+\u{202e}",
+            "Ctrl+\u{200b}",
+            "Ctrl+\u{e0061}",
+            "Ctrl+\u{fe0f}",
+        ] {
+            assert!(Chord::parse(bad).is_err(), "{bad:?}");
+        }
+        // Constructible char keys round-trip through labels,
+        // including the ones whose glyph is syntax.
+        // Char(' ') is non-canonical: Space is the key
+        // (proof15), and its label parses back to Space.
+        for key in [Key::Char('+'), Key::Space, Key::Char('#'), Key::Char('=')] {
+            let chord = Chord::new(Modifiers::CTRL, key);
+            assert_eq!(
+                Chord::parse(&chord.label()).unwrap(),
+                chord,
+                "label {}",
+                chord.label()
+            );
+        }
+    }
+
+    #[test]
+    fn shell_reserved_covers_plain_and_shift_typing_keys() {
+        for reserved in [
+            "Escape",
+            "Up",
+            "Down",
+            "Left",
+            "Right",
+            "Delete",
+            "Insert",
+            "Home",
+            "End",
+            "Shift+T",
+            "Shift+Tab",
+            "Shift+Enter",
+            "Shift+Space",
+            "Ctrl+@",
+            "Ctrl+/",
+            "Ctrl+Enter",
+            "Ctrl+Backspace",
+            "Ctrl+Escape",
+            "Ctrl+?",
+            "a",
+            "Enter",
+        ] {
+            assert!(
+                Chord::parse(reserved).unwrap().is_shell_reserved(),
+                "{reserved} should be reserved"
+            );
+        }
+        for free in [
+            "F3",
+            "Ctrl+Tab",
+            "Ctrl+Shift+T",
+            "Alt+1",
+            "Shift+PageUp",
+            "Shift+PageDown",
+            "Ctrl+1",
+            "Ctrl+Up",
+        ] {
+            assert!(
+                !Chord::parse(free).unwrap().is_shell_reserved(),
+                "{free} should be free"
+            );
+        }
+        // Defaults stay clean under the widened definition.
+        assert_eq!(conflicts(&default_bindings()), Vec::new());
+        // And load_overrides refuses to steal plain Escape.
+        let (table, problems) = load_overrides("find = Escape\n");
+        assert_eq!(
+            lookup(&table, Chord::parse("Ctrl+Shift+F").unwrap()),
+            Some(Action::Find)
+        );
+        assert!(!problems.is_empty());
+    }
+
+    #[test]
+    fn load_overrides_swap_restore_and_unbind_collisions() {
+        // Swapping two defaults between actions is legitimate:
+        // neither override collides once both are replaced.
+        let (table, problems) = load_overrides("find = Ctrl+Shift+T\nnew-tab = Ctrl+Shift+F\n");
+        assert_eq!(
+            lookup(&table, Chord::parse("Ctrl+Shift+T").unwrap()),
+            Some(Action::Find)
+        );
+        assert_eq!(
+            lookup(&table, Chord::parse("Ctrl+Shift+F").unwrap()),
+            Some(Action::NewTab)
+        );
+        assert_eq!(conflicts(&table), Vec::new(), "{problems:?}");
+        // find steals new-tab's chord (dropped, find's default
+        // restored); copy then collides with the restored
+        // default and is dropped too. Final table is defaults.
+        let (table, problems) = load_overrides("find = Ctrl+Shift+T\ncopy = Ctrl+Shift+F\n");
+        assert_eq!(
+            lookup(&table, Chord::parse("Ctrl+Shift+F").unwrap()),
+            Some(Action::Find)
+        );
+        assert_eq!(
+            lookup(&table, Chord::parse("Ctrl+Shift+T").unwrap()),
+            Some(Action::NewTab)
+        );
+        assert_eq!(
+            lookup(&table, Chord::parse("Ctrl+Shift+C").unwrap()),
+            Some(Action::Copy)
+        );
+        assert_eq!(conflicts(&table), Vec::new());
+        assert!(problems.len() >= 2, "{problems:?}");
+        // One good + one colliding chord for the same action:
+        // the good one applies, the default is not restored.
+        let (table, _) = load_overrides("find = Ctrl+Alt+F\nfind = Ctrl+Shift+T\n");
+        assert_eq!(
+            lookup(&table, Chord::parse("Ctrl+Alt+F").unwrap()),
+            Some(Action::Find)
+        );
+        assert_eq!(lookup(&table, Chord::parse("Ctrl+Shift+F").unwrap()), None);
+        // Unbind + rebind of the same action is reported, and
+        // the unbind wins (no silent resurrection).
+        let (table, problems) = load_overrides("paste = none\npaste = Ctrl+Alt+V\n");
+        assert_eq!(lookup(&table, Chord::parse("Ctrl+Alt+V").unwrap()), None);
+        assert_eq!(lookup(&table, Chord::parse("Ctrl+Shift+V").unwrap()), None);
+        assert!(problems.iter().any(|p| p.contains("paste")), "{problems:?}");
+        // A pathological collision file still resolves to a
+        // conflict-free table with capped problems.
+        let actions = ["find", "copy", "paste", "new-tab", "close-tab", "settings"];
+        let mut text = String::new();
+        for i in 0..MAX_BINDING_LINES {
+            text.push_str(&format!("{} = Ctrl+Alt+Q\n", actions[i % actions.len()]));
+        }
+        let (table, problems) = load_overrides(&text);
+        assert_eq!(conflicts(&table), Vec::new());
+        assert!(problems.len() <= 8);
+        assert_error_clean(&problems);
+    }
+
+    #[test]
+    fn seeded_chord_label_round_trip_corpus() {
+        let keys = [
+            Key::Char('a'),
+            Key::Char('z'),
+            Key::Char('0'),
+            Key::Char('9'),
+            Key::Char('#'),
+            Key::Char('+'),
+            Key::Char('='),
+            Key::Char('-'),
+            Key::Char('['),
+            Key::Char(']'),
+            Key::Char('é'),
+            Key::Tab,
+            Key::Enter,
+            Key::Escape,
+            Key::Space,
+            Key::Backspace,
+            Key::Delete,
+            Key::Insert,
+            Key::Home,
+            Key::End,
+            Key::PageUp,
+            Key::PageDown,
+            Key::Left,
+            Key::Right,
+            Key::Up,
+            Key::Down,
+        ];
+        for bits in 0..16u8 {
+            let modifiers = Modifiers {
+                ctrl: bits & 1 != 0,
+                shift: bits & 2 != 0,
+                alt: bits & 4 != 0,
+                meta: bits & 8 != 0,
+            };
+            for key in keys.iter().copied().chain((1..=24).map(Key::F)) {
+                let chord = Chord::new(modifiers, key);
+                assert_eq!(
+                    Chord::parse(&chord.label()).unwrap(),
+                    chord,
+                    "label {}",
+                    chord.label()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn seeded_hostile_config_never_breaks_the_table() {
+        let tokens = [
+            "find",
+            "copy",
+            "bogus",
+            "=",
+            "Ctrl+T",
+            "Ctrl+C",
+            "Escape",
+            "none",
+            "#",
+            "Ctrl+#",
+            "\u{1b}[31m",
+            "\u{202e}",
+            "jump-tab-3",
+            "Alt+3",
+            "Ctrl+Shift+F",
+            "x".repeat(300).leak() as &str,
+        ];
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _round in 0..60 {
+            let mut text = String::new();
+            for _ in 0..80 {
+                for _ in 0..(next() % 4 + 1) {
+                    text.push_str(tokens[(next() as usize) % tokens.len()]);
+                    text.push(' ');
+                }
+                text.push('\n');
+            }
+            let (parsed, _) = parse_overrides(&text);
+            assert!(parsed.bindings.len() <= MAX_BINDING_LINES);
+            assert_error_clean(&parsed.errors);
+            let (table, problems) = load_overrides(&text);
+            assert_eq!(conflicts(&table), Vec::new(), "text={text:?}");
+            assert!(table.iter().all(|b| !b.chord.is_shell_reserved()));
+            assert!(problems.len() <= 8);
+            assert_error_clean(&problems);
+        }
+    }
+    #[test]
+    fn label_round_trip_case_ambiguous_keys() {
+        for spelling in ["Ctrl+\u{131}", "Ctrl+\u{17f}", "Ctrl+\u{df}", "Ctrl+\u{e9}"] {
+            let chord = Chord::parse(spelling).unwrap();
+            assert_eq!(
+                Chord::parse(&chord.label()).unwrap(),
+                chord,
+                "{spelling} via {}",
+                chord.label()
+            );
+        }
+        // Uxxxx cannot smuggle an unbindable key.
+        for bad in ["Ctrl+U001B", "Ctrl+U0009", "Ctrl+U202E", "Ctrl+U0000"] {
+            assert!(Chord::parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            Chord::parse("Ctrl+U0041").unwrap(),
+            Chord::parse("Ctrl+A").unwrap()
+        );
+    }
+
+    #[test]
+    fn validate_binding_rejects_out_of_domain_keys() {
+        let binding = |key: Key| Binding {
+            action: Action::Find,
+            chord: Chord::new(Modifiers::CTRL_SHIFT, key),
+        };
+        assert!(validate_binding(binding(Key::F(0))).is_err());
+        assert!(validate_binding(binding(Key::F(25))).is_err());
+        assert!(validate_binding(binding(Key::F(24))).is_ok());
+        assert!(validate_binding(binding(Key::Char('\u{1b}'))).is_err());
+        assert!(validate_binding(binding(Key::Char('\u{202e}'))).is_err());
+        assert!(validate_binding(binding(Key::Char('t'))).is_ok());
     }
 }

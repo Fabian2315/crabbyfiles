@@ -91,7 +91,13 @@ pub fn parse_osc52(payload: &str) -> Option<Osc52Request> {
     if payload.len() > MAX_PAYLOAD_BYTES {
         return None;
     }
-    let rest = payload.strip_prefix("52;")?;
+    // Same command grammar as the classifier: `052;c;?`
+    // is the clipboard query vt_stream says it is, and must
+    // reach this gate instead of falling through unparsed.
+    let (command, rest) = crate::proof2::split_osc_command(payload)?;
+    if command != 52 || !payload.contains(';') {
+        return None;
+    }
     let (pc, pd) = rest.split_once(';')?;
     let mut selections: Vec<Selection> = Vec::new();
     if pc.is_empty() {
@@ -164,6 +170,14 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
         let b = val(chunk[1])?;
         let c = if pad == 2 { 0 } else { val(chunk[2])? };
         let d = if pad >= 1 { 0 } else { val(chunk[3])? };
+        // Canonical padding: the unused low bits of the
+        // last data character must be zero. `Zh==` and
+        // `Zg==` decoding to the same byte is two spellings
+        // of one clipboard write, which a strict gate
+        // should not have to reason about.
+        if (pad == 2 && b & 0x0f != 0) || (pad == 1 && c & 0x03 != 0) {
+            return None;
+        }
         let triple = (a << 18) | (b << 12) | (c << 6) | d;
         out.push((triple >> 16) as u8);
         if pad < 2 {
@@ -208,6 +222,12 @@ pub fn encode_base64(data: &[u8]) -> String {
 /// is truncated on a char boundary to the hard cap rather than
 /// streaming an unbounded reply into the pane.
 pub fn build_query_response(selection: Selection, text: &str) -> String {
+    // Numbered cut buffers are 0..=7 (proof15): refuse
+    // (empty reply) instead of silently answering for
+    // buffer 7, which `Selection::code`'s clamp did.
+    if matches!(selection, Selection::Numbered(n) if n > 7) {
+        return String::new();
+    }
     let mut end = text.len().min(HARD_MAX_DECODED_BYTES);
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
@@ -252,6 +272,10 @@ impl Default for Osc52Policy {
 /// Why a request needs the user's say-so, or was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Osc52Reason {
+    /// Forged request: no selection, or a numbered selection
+    /// outside 0..=7 (which `Selection::code` would clamp to a
+    /// different cut buffer than the one named).
+    InvalidSelection,
     WritesDisabled,
     QueriesDisabled,
     OtherSelection,
@@ -267,6 +291,7 @@ pub enum Osc52Reason {
 impl Osc52Reason {
     pub fn label(self) -> &'static str {
         match self {
+            Osc52Reason::InvalidSelection => "clipboard request names no valid selection",
             Osc52Reason::WritesDisabled => "clipboard writes from programs are disabled",
             Osc52Reason::QueriesDisabled => "clipboard reads by programs are disabled",
             Osc52Reason::OtherSelection => "program targeted a non-clipboard selection",
@@ -297,6 +322,19 @@ pub enum Osc52Decision {
 /// Evaluate a parsed request against policy. `focused` says
 /// whether the emitting pane currently has input focus.
 pub fn evaluate(request: &Osc52Request, policy: &Osc52Policy, focused: bool) -> Osc52Decision {
+    if request.selections.is_empty()
+        || request
+            .selections
+            .iter()
+            .any(|s| matches!(s, Selection::Numbered(n) if *n > 7))
+        || request
+            .selections
+            .iter()
+            .enumerate()
+            .any(|(i, s)| request.selections[..i].contains(s))
+    {
+        return Osc52Decision::Deny(Osc52Reason::InvalidSelection);
+    }
     if !policy.allow_other_selections
         && request
             .selections
@@ -314,10 +352,26 @@ pub fn evaluate(request: &Osc52Request, policy: &Osc52Policy, focused: bool) -> 
             }
         }
         Osc52Kind::Clear => {
-            if policy.allow_write {
-                Osc52Decision::Allow(None)
-            } else {
+            if !policy.allow_write {
                 Osc52Decision::Deny(Osc52Reason::WritesDisabled)
+            } else if !focused && policy.confirm_unfocused_write {
+                // Clearing is as destructive as setting: an
+                // unfocused pane must not silently wipe the
+                // clipboard either (proof round 10).
+                Osc52Decision::NeedsConfirmation(Osc52Reason::UnfocusedPane, None)
+            } else {
+                Osc52Decision::Allow(None)
+            }
+        }
+        Osc52Kind::Set(bytes) if bytes.is_empty() => {
+            // An empty set is a clear, gated like one
+            // (proof 13).
+            if !policy.allow_write {
+                Osc52Decision::Deny(Osc52Reason::WritesDisabled)
+            } else if !focused && policy.confirm_unfocused_write {
+                Osc52Decision::NeedsConfirmation(Osc52Reason::UnfocusedPane, None)
+            } else {
+                Osc52Decision::Allow(None)
             }
         }
         Osc52Kind::Set(bytes) => {
@@ -335,10 +389,11 @@ pub fn evaluate(request: &Osc52Request, policy: &Osc52Policy, focused: bool) -> 
             // Clipboard text may contain tab/newline/CR; anything
             // else control-shaped (ESC above all) would let a
             // paste inject terminal sequences into another app.
-            if text
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
-            {
+            if text.chars().any(|c| {
+                (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                    || crate::proof3::is_spoof_format(c)
+                    || matches!(c, '\u{2028}' | '\u{2029}')
+            }) {
                 return Osc52Decision::Deny(Osc52Reason::ControlCharacters);
             }
             let text = text.to_string();
@@ -577,5 +632,16 @@ mod tests {
         assert!(rl.try_acquire(1_000_000));
         assert!(rl.try_acquire(1_000_000));
         assert!(!rl.try_acquire(1_000_000));
+    }
+    #[test]
+    fn base64_padding_bits_must_be_canonical() {
+        assert_eq!(decode_base64("Zg=="), Some(b"f".to_vec()));
+        assert_eq!(decode_base64("Zh=="), None);
+        assert_eq!(decode_base64("Zm8="), Some(b"fo".to_vec()));
+        assert_eq!(decode_base64("Zm9="), None);
+        assert_eq!(decode_base64("Zm9v"), Some(b"foo".to_vec()));
+        // Leading-zero command reaches the gate.
+        assert!(parse_osc52("052;c;Zg==").is_some());
+        assert!(parse_osc52("52;c;Zh==").is_none());
     }
 }

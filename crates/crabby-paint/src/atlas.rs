@@ -21,6 +21,10 @@ use crate::studio::{export_size, ExportPreset};
 pub const MAX_SPRITES: usize = 4_096;
 /// Largest atlas side accepted.
 pub const MAX_ATLAS_DIM: u32 = MAX_CANVAS_DIM;
+/// Largest rendered sheet (pixels): each side was capped
+/// separately, so a forged 8192x8192 plan allocated a
+/// 256 MiB sheet for a 1x1 sprite (proof round 13).
+pub const MAX_ATLAS_PIXELS: u64 = 16_777_216;
 /// Longest sprite/export name kept (chars).
 pub const MAX_SPRITE_NAME_CHARS: usize = 96;
 /// Largest manifest text accepted.
@@ -63,12 +67,24 @@ impl AtlasPlan {
         if sheet == 0 {
             return 0.0;
         }
+        // Saturating: forged placements (pub fields) of
+        // u32::MAX x u32::MAX overflowed the u64 sum, and
+        // overlapping placements reported utilization > 1.
+        // Clip each placement to the sheet: a forged
+        // placement wholly outside covers none of it
+        // (proof round 14).
         let used: u64 = self
             .placements
             .iter()
-            .map(|p| p.width as u64 * p.height as u64)
-            .sum();
-        used as f32 / sheet as f32
+            .map(|p| {
+                let x0 = p.x.min(self.width) as u64;
+                let y0 = p.y.min(self.height) as u64;
+                let x1 = p.x.saturating_add(p.width).min(self.width) as u64;
+                let y1 = p.y.saturating_add(p.height).min(self.height) as u64;
+                x1.saturating_sub(x0) * y1.saturating_sub(y0)
+            })
+            .fold(0u64, u64::saturating_add);
+        (used as f64 / sheet as f64).min(1.0) as f32
     }
 
     pub fn placement(&self, name: &str) -> Option<&PlacedSprite> {
@@ -95,11 +111,33 @@ pub fn sanitize_sprite_name(name: &str) -> String {
     while out.starts_with('.') {
         out.remove(0);
     }
-    if out.is_empty() {
-        "sprite".to_string()
-    } else {
-        out
+    // Trailing dots vanish on Windows; a reserved device
+    // stem (`CON`, `COM1`, ...) is not a plain file.
+    while out.ends_with('.') {
+        out.pop();
     }
+    if out.is_empty() {
+        return "sprite".to_string();
+    }
+    let stem_end = out.find('.').unwrap_or(out.len());
+    if crate::analyze::is_reserved_device_name(&out[..stem_end]) {
+        out.insert(stem_end, '_');
+    }
+    // The reserved-stem insertion must not push the name
+    // past the cap: a 97-char sanitised name was refused
+    // by parse_manifest, so the encoder's own output did
+    // not round-trip (proof round 11). Truncate after
+    // insertion so sanitising is idempotent.
+    while out.chars().count() > MAX_SPRITE_NAME_CHARS {
+        out.pop();
+    }
+    while out.ends_with('.') {
+        out.pop();
+    }
+    if out.is_empty() {
+        return "sprite".to_string();
+    }
+    out
 }
 
 /// Smallest power of two >= `v` (at least 1), capped at
@@ -153,7 +191,10 @@ pub fn pack_sprites(
             ));
         }
         let name = sanitize_sprite_name(&spec.name);
-        if names.contains(&name) {
+        // Case-insensitive: Hero/hero collide as files on
+        // default macOS/Windows filesystems, the same
+        // stance plan_batch_exports takes (proof 11).
+        if names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
             return Err(format!("duplicate sprite name {name:?}"));
         }
         names.push(name);
@@ -234,10 +275,49 @@ pub fn render_atlas(
         || plan.height == 0
         || plan.width > MAX_ATLAS_DIM
         || plan.height > MAX_ATLAS_DIM
+        || plan.width as u64 * plan.height as u64 > MAX_ATLAS_PIXELS
+        || plan.placements.is_empty()
         || plan.placements.len() > MAX_SPRITES
+        // The source list is capped too (proof round 12):
+        // the duplicate scan is quadratic in it.
+        || sprites.len() > MAX_SPRITES
     {
         return None;
     }
+    // Hand-built plans: overlapping or duplicate placements
+    // would silently overwrite sprites; zero-size placements
+    // and duplicate source names are likewise ambiguous.
+    for (i, p) in plan.placements.iter().enumerate() {
+        if p.width == 0 || p.height == 0 {
+            return None;
+        }
+        for q in &plan.placements[i + 1..] {
+            let overlap = p.x < q.x.saturating_add(q.width)
+                && q.x < p.x.saturating_add(p.width)
+                && p.y < q.y.saturating_add(q.height)
+                && q.y < p.y.saturating_add(p.height);
+            if overlap || p.name.eq_ignore_ascii_case(&q.name) {
+                return None;
+            }
+        }
+    }
+    // Duplicate source names after sanitising are
+    // ambiguous: picking the first silently drops a sprite.
+    {
+        let mut seen: Vec<String> = Vec::with_capacity(sprites.len());
+        for (name, _) in sprites {
+            let clean = sanitize_sprite_name(name);
+            // Case-insensitive, matching pack/parse
+            // (proof rounds 11-12).
+            if seen.iter().any(|s| s.eq_ignore_ascii_case(&clean)) {
+                return None;
+            }
+            seen.push(clean);
+        }
+    }
+    // Alpha-0 background RGB is invisible, not a colour
+    // to fill the sheet with.
+    let background = if background >> 24 == 0 { 0 } else { background };
     let mut sheet = Canvas::new(plan.width, plan.height, background);
     for p in &plan.placements {
         let (_, src) = sprites
@@ -255,7 +335,8 @@ pub fn render_atlas(
             for x in 0..p.width {
                 let s = (y * src.width + x) as usize;
                 let d = ((p.y + y) * sheet.width + (p.x + x)) as usize;
-                sheet.pixels[d] = src.pixels[s];
+                let px = src.pixels[s];
+                sheet.pixels[d] = if px >> 24 == 0 { 0 } else { px };
             }
         }
     }
@@ -271,9 +352,16 @@ pub fn manifest_text(plan: &AtlasPlan) -> String {
         plan.width, plan.height, plan.padding
     );
     for p in &plan.placements {
+        // Sanitise like every other name path: a hand-built
+        // placement name with spaces/newlines must not
+        // inject extra manifest lines.
         out.push_str(&format!(
             "{} {} {} {} {}\n",
-            p.name, p.x, p.y, p.width, p.height
+            sanitize_sprite_name(&p.name),
+            p.x,
+            p.y,
+            p.width,
+            p.height
         ));
     }
     out
@@ -293,10 +381,19 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
         .ok_or("bad manifest header")?;
     let (dims, padding_part) = rest.split_once(" padding=").ok_or("bad manifest header")?;
     let (w, h) = dims.split_once('x').ok_or("bad manifest dimensions")?;
-    let parse_u32 = |s: &str| s.parse::<u32>().map_err(|_| format!("bad number {s:?}"));
+    // Canonical spelling only (proof round 9): `+64`,
+    // `064`, `-0` are not spellings manifest_text emits.
+    let parse_u32 = |s: &str| {
+        crate::canonical::parse_canonical_u64(s)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| format!("bad number {s:?}"))
+    };
     let (width, height, padding) = (parse_u32(w)?, parse_u32(h)?, parse_u32(padding_part)?);
     if width == 0 || height == 0 || width > MAX_ATLAS_DIM || height > MAX_ATLAS_DIM {
         return Err("manifest sheet size out of range".into());
+    }
+    if padding > 256 {
+        return Err("manifest padding out of range".into());
     }
     let mut placements: Vec<PlacedSprite> = Vec::new();
     for (i, line) in lines.enumerate() {
@@ -312,7 +409,21 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
             return Err(format!("manifest line {}: expected 5 fields", i + 2));
         }
         let name = sanitize_sprite_name(fields[0]);
-        if placements.iter().any(|p: &PlacedSprite| p.name == name) {
+        if name != fields[0] {
+            // Renaming on parse can collide two distinct
+            // sprites into one identity; a manifest name
+            // must already be in sanitised form, as
+            // manifest_text writes it.
+            return Err(format!(
+                "manifest line {}: name {:?} is not sanitised",
+                i + 2,
+                fields[0]
+            ));
+        }
+        if placements
+            .iter()
+            .any(|p: &PlacedSprite| p.name.eq_ignore_ascii_case(&name))
+        {
             return Err(format!("duplicate sprite name {name:?}"));
         }
         let (x, y, pw, ph) = (
@@ -321,12 +432,34 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
             parse_u32(fields[3])?,
             parse_u32(fields[4])?,
         );
+        // Padding is a claim about the packing: placements
+        // honour it on every side, as pack_sprites emits
+        // (proof round 14).
         if pw == 0
             || ph == 0
-            || x.checked_add(pw).map(|e| e > width).unwrap_or(true)
-            || y.checked_add(ph).map(|e| e > height).unwrap_or(true)
+            || x < padding
+            || y < padding
+            || x.checked_add(pw)
+                .and_then(|e| e.checked_add(padding))
+                .map(|e| e > width)
+                .unwrap_or(true)
+            || y.checked_add(ph)
+                .and_then(|e| e.checked_add(padding))
+                .map(|e| e > height)
+                .unwrap_or(true)
         {
             return Err(format!("manifest line {}: placement out of sheet", i + 2));
+        }
+        // Overlapping placements corrupt each other's
+        // sprites on render; a manifest claiming them is
+        // not a valid packing.
+        if placements.iter().any(|p: &PlacedSprite| {
+            x < p.x + p.width && p.x < x + pw && y < p.y + p.height && p.y < y + ph
+        }) {
+            return Err(format!(
+                "manifest line {}: placement overlaps another",
+                i + 2
+            ));
         }
         placements.push(PlacedSprite {
             name,
@@ -342,7 +475,7 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
     Ok(AtlasPlan {
         width,
         height,
-        padding: padding.min(256),
+        padding,
         placements,
     })
 }
@@ -358,9 +491,13 @@ pub struct BatchExportItem {
 /// Plan a batch of export variants: `base_name` + per-variant
 /// suffix + extension, sized by the existing [`ExportPreset`]
 /// rules. Filenames are sanitized and de-duplicated with
-/// `-2`, `-3`, … suffixes; variants whose preset cannot size
+/// `-2`, `-3`, … suffixes (case-insensitively, as common
+/// filesystems compare); variants whose preset cannot size
 /// the source are skipped (reported by their absence). The
-/// extension is sanitized to alphanumerics (default `png`).
+/// extension must be a known image extension (empty means
+/// `png`); anything else — `exe`, `png.exe` char-filtered
+/// into a spoof — refuses the whole plan, as does a
+/// variant list past the cap (proof round 10).
 pub fn plan_batch_exports(
     base_name: &str,
     width: u32,
@@ -368,16 +505,45 @@ pub fn plan_batch_exports(
     extension: &str,
     variants: &[(String, ExportPreset)],
 ) -> Vec<BatchExportItem> {
+    if variants.len() > MAX_BATCH_VARIANTS {
+        return Vec::new();
+    }
     let base = sanitize_sprite_name(base_name);
-    let ext: String = extension
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(8)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    let ext = if ext.is_empty() { "png".into() } else { ext };
+    // Only an optional single dot plus the bare extension:
+    // "..png", " png", "png." are not spellings to repair
+    // into a plan (proof round 14).
+    let bare = extension.strip_prefix('.').unwrap_or(extension);
+    if !bare.is_empty() && !bare.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Vec::new();
+    }
+    let ext = bare.to_ascii_lowercase();
+    let ext = if ext.is_empty() {
+        if extension.is_empty() {
+            "png".to_string()
+        } else {
+            return Vec::new();
+        }
+    } else if matches!(
+        ext.as_str(),
+        "png"
+            | "bmp"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "qoi"
+            | "tga"
+            | "ppm"
+            | "pgm"
+            | "pbm"
+            | "svg"
+    ) {
+        ext
+    } else {
+        return Vec::new();
+    };
     let mut items: Vec<BatchExportItem> = Vec::new();
-    for (suffix, preset) in variants.iter().take(MAX_BATCH_VARIANTS) {
+    for (suffix, preset) in variants.iter() {
         let Some((w, h)) = export_size(width, height, *preset) else {
             continue;
         };
@@ -389,7 +555,10 @@ pub fn plan_batch_exports(
         };
         let mut filename = format!("{stem}.{ext}");
         let mut n = 2u32;
-        while items.iter().any(|i| i.filename == filename) {
+        while items
+            .iter()
+            .any(|i| i.filename.eq_ignore_ascii_case(&filename))
+        {
             filename = format!("{stem}-{n}.{ext}");
             n += 1;
         }

@@ -63,11 +63,14 @@ pub use persist::{
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use probe::{probe_linux, Probe, Readout};
 pub use tray::{
-    demo_registry, TrayCategory, TrayItem, TrayMenuEntry, TrayRegistry, TrayStatus, ITEM_INTERFACE,
-    MAX_ID_CHARS, MAX_MENU_ITEMS, MAX_MENU_ITEM_CHARS, MAX_TITLE_CHARS, MAX_TOOLTIP_CHARS,
-    MAX_TRAY_ITEMS, MENU_INTERFACE, WATCHER_PATH, WATCHER_SERVICE,
+    demo_registry, TrayCategory, TrayIcon, TrayItem, TrayMenuEntry, TrayRegistry, TrayStatus,
+    ICON_TARGET_DIM, ITEM_INTERFACE, MAX_ICON_BYTES, MAX_ICON_DIM, MAX_ID_CHARS, MAX_MENU_ITEMS,
+    MAX_MENU_ITEM_CHARS, MAX_TITLE_CHARS, MAX_TOOLTIP_CHARS, MAX_TRAY_ITEMS, MENU_INTERFACE,
+    WATCHER_PATH, WATCHER_SERVICE,
 };
-pub use tray_dbus::{item_from_props, parse_menu_layout, parse_registered, SniTransport, TrayRole};
+pub use tray_dbus::{
+    decode_icon_value, item_from_props, parse_menu_layout, parse_registered, SniTransport, TrayRole,
+};
 
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
@@ -80,7 +83,15 @@ pub fn now_unix() -> i64 {
 /// the system `date +%z`, else UTC. (Same approach as
 /// crabby-clock; no timezone database, fixed offset only.)
 pub(crate) fn parse_offset_hhmm(s: &str) -> Option<i32> {
-    let s = s.trim();
+    // Exact `date +%z` shape (proof175): one optional trailing
+    // LF, no trim-repair of padded/CRLF spellings. Real offsets
+    // run -12:00..=+14:00 (crabby-auth parity); -13/-14 mint no
+    // false local time. Negative zero is not an offset spelling
+    // date emits (proof11).
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    if s == "-0000" {
+        return None;
+    }
     let b = s.as_bytes();
     if b.len() != 5 || !(b[0] == b'+' || b[0] == b'-') || !b[1..].iter().all(|c| c.is_ascii_digit())
     {
@@ -88,19 +99,40 @@ pub(crate) fn parse_offset_hhmm(s: &str) -> Option<i32> {
     }
     let h = i32::from(b[1] - b'0') * 10 + i32::from(b[2] - b'0');
     let m = i32::from(b[3] - b'0') * 10 + i32::from(b[4] - b'0');
-    if h > 14 || m > 59 || (h == 14 && m > 0) {
+    if m > 59
+        || (b[0] == b'+' && (h > 14 || (h == 14 && m > 0)))
+        || (b[0] == b'-' && (h > 12 || (h == 12 && m > 0) || (h == 0 && m == 0)))
+    {
         return None;
     }
     let sign = if b[0] == b'-' { -1 } else { 1 };
     Some(sign * (h * 60 + m))
 }
 
+/// Canonical env offset seconds: optional '-', no sign-plus,
+/// leading zeros or surrounding space, whole minutes only
+/// (3599 must not silently truncate to 59 minutes).
+pub(crate) fn parse_offset_secs(s: &str) -> Option<i32> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || digits.len() > 5
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    let secs: i64 = s.parse().ok()?;
+    if !(-12 * 3600..=14 * 3600).contains(&secs) || secs % 60 != 0 {
+        return None;
+    }
+    Some((secs / 60) as i32)
+}
+
 pub fn discover_offset_min() -> i32 {
     if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
-        if let Ok(secs) = v.trim().parse::<i64>() {
-            if (-14 * 3600..=14 * 3600).contains(&secs) {
-                return (secs / 60) as i32;
-            }
+        if let Some(min) = parse_offset_secs(&v) {
+            return min;
         }
     }
     #[cfg(unix)]
@@ -129,5 +161,66 @@ mod tests {
         assert_eq!(parse_offset_hhmm("+9999"), None);
         assert_eq!(parse_offset_hhmm("ééx"), None);
         assert_eq!(parse_offset_hhmm("0500"), None);
+    }
+    #[test]
+    fn proof62_offset_negative_zero_and_env_secs_canonical() {
+        assert_eq!(parse_offset_hhmm("-0000"), None);
+        assert_eq!(parse_offset_hhmm("+0000"), Some(0));
+        assert_eq!(super::parse_offset_secs("3600"), Some(60));
+        assert_eq!(super::parse_offset_secs("-18000"), Some(-300));
+        for bad in [
+            "+3600",
+            "03600",
+            "3599",
+            "-3599",
+            " 3600",
+            "3600 ",
+            "99999999999999999999",
+            "50401",
+        ] {
+            assert_eq!(super::parse_offset_secs(bad), None, "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof175_tests {
+    use super::{parse_offset_hhmm, parse_offset_secs};
+    #[test]
+    fn proof175_offset_asymmetric_range_and_exact_shape() {
+        // Real offsets run -12:00..=+14:00 (crabby-auth parity,
+        // proof173): -13/-14 must not mint a false local time.
+        assert_eq!(parse_offset_hhmm("-1200"), Some(-720));
+        assert_eq!(parse_offset_hhmm("+1400"), Some(840));
+        assert_eq!(parse_offset_hhmm("+0500\n"), Some(300));
+        for bad in [
+            "-1201",
+            "-1300",
+            "-1400",
+            " +0500",
+            "+0500 ",
+            "+0500\n\n",
+            "\u{a0}+0500",
+            "+0500\r\n",
+        ] {
+            assert_eq!(parse_offset_hhmm(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_offset_secs("-43200"), Some(-720));
+        assert_eq!(parse_offset_secs("50400"), Some(840));
+        for bad in ["-43260", "-46800", "-50400"] {
+            assert_eq!(parse_offset_secs(bad), None, "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::parse_offset_hhmm;
+    #[test]
+    fn proof11_offset_negative_zero_and_padding_refused() {
+        assert_eq!(parse_offset_hhmm("+0000"), Some(0));
+        assert_eq!(parse_offset_hhmm("-0000"), None);
+        assert_eq!(parse_offset_hhmm(" +0530 "), None);
+        assert_eq!(parse_offset_hhmm("+0530\n"), Some(330));
     }
 }

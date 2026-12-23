@@ -1891,11 +1891,13 @@ pub fn beta_binomial_posterior(
     let b = beta + (trials - successes) as f64;
     // Scaled forms: a + b overflowed at alpha = beta =
     // 1e308 (mean read 0) and a * b / (a+b)^2 overflowed
-    // at 1e200 (variance NaN, whole posterior refused).
-    // mean = 1/(1 + b/a); variance = mean(1-mean)/(a+b+1)
-    // with a + b formed in units of max(a, b).
-    let mean = 1.0 / (1.0 + b / a);
+    // at 1e200 (variance NaN, whole posterior refused);
+    // b / a overflowed at subnormal a (mean read 0 instead
+    // of the minimum subnormal). Form the mean in units
+    // of max(a, b): mean = (a/m) / (a/m + b/m); variance
+    // = mean(1-mean)/(a+b+1) likewise.
     let m = a.max(b);
+    let mean = (a / m) / (a / m + b / m);
     let variance = mean * (1.0 - mean) / m / (a / m + b / m + 1.0 / m);
     let tail = (1.0 - mass) / 2.0;
     let quantile = |q: f64| -> Option<f64> {

@@ -141,7 +141,10 @@ pub struct PasteReport {
     pub lines: usize,
     /// Lines that would execute immediately on a plain paste
     /// (non-blank lines terminated by a newline). Zero when
-    /// bracketed paste will insert the text literally.
+    /// bracketed paste will insert the text literally. When
+    /// analysis truncated a plain paste this is at least 1:
+    /// the unanalysed tail may submit, and the report must
+    /// not claim otherwise.
     pub submitting_lines: usize,
     /// True when the clipboard exceeded [`MAX_ANALYZE_BYTES`]
     /// and only a prefix was analysed.
@@ -170,14 +173,26 @@ impl PasteReport {
         if self.risk == PasteRisk::Clean {
             return None;
         }
-        let mut labels: Vec<&'static str> = Vec::new();
+        // Highest risk first: three notices must not crowd
+        // the Danger finding (or "runs on paste") out of the
+        // three-label summary (proof round 9).
+        let mut ranked: Vec<(PasteRisk, &'static str)> = Vec::new();
         for f in &self.findings {
             let label = f.kind.label();
-            if !labels.contains(&label) {
-                labels.push(label);
+            if !ranked.iter().any(|(_, l)| *l == label) {
+                ranked.push((f.risk, label));
             }
+        }
+        ranked.sort_by_key(|(risk, _)| std::cmp::Reverse(*risk));
+        let mut labels: Vec<&'static str> = ranked.iter().take(3).map(|(_, l)| *l).collect();
+        if self.submitting_lines > 0
+            && self.risk == PasteRisk::Danger
+            && !labels.contains(&FindingKind::AutoSubmits.label())
+        {
             if labels.len() == 3 {
-                break;
+                labels[2] = FindingKind::AutoSubmits.label();
+            } else {
+                labels.push(FindingKind::AutoSubmits.label());
             }
         }
         let head = match self.risk {
@@ -189,13 +204,11 @@ impl PasteReport {
 }
 
 fn is_hidden_unicode(c: char) -> bool {
-    matches!(c,
-        '\u{200b}'..='\u{200f}'   // zero-width + directional marks
-        | '\u{202a}'..='\u{202e}' // bidi embeddings/overrides
-        | '\u{2060}'..='\u{2064}' // word joiner, invisible ops
-        | '\u{2066}'..='\u{2069}' // bidi isolates
-        | '\u{feff}'              // BOM / zero-width no-break space
-        | '\u{00ad}') // soft hyphen
+    // Shared spoof-format set (proof round 3): the private
+    // copy here missed U+061C, U+206A–206F, tag characters,
+    // Mongolian FVS, … Variation selectors and ZWJ/ZWNJ stay
+    // legitimate (emoji sequences), so they are not flagged.
+    crate::proof3::is_spoof_format(c)
 }
 
 /// Split into logical lines on CR, LF, or CRLF (a CRLF pair is
@@ -225,27 +238,141 @@ fn logical_lines(text: &str) -> Vec<(&str, bool)> {
     out
 }
 
+/// Wrappers that run the following word as a command:
+/// `curl … | sudo sh` is a download pipe into a shell, and
+/// `sudo rm -rf /` is a recursive delete, however the
+/// wrapper is spelled. The word after a wrapper (past its
+/// flags/assignments) is also a command-position word.
+const COMMAND_WRAPPERS: &[&str] = &[
+    "sudo", "doas", "env", "command", "exec", "xargs", "nice", "nohup", "time", "stdbuf", "timeout",
+];
+
+fn is_assignment(word: &str) -> bool {
+    match word.split_once('=') {
+        Some((name, _)) => {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        None => false,
+    }
+}
+
 /// Command-position words of one line: the first word, and the
 /// first word after each `;`, `&&`, `||`, `|`, `$(`, or
-/// backtick. This is a deliberately small shell lexer — enough
-/// to tell `echo sudo` (argument) from `x; sudo y` (command) —
-/// not a shell parser. Quotes are honoured for separators
-/// inside them; nothing is expanded.
+/// backtick. Assignment prefixes (`FOO=bar cmd`) and command
+/// wrappers (`sudo`/`env`/… `cmd`) keep the following word in
+/// command position. This is a deliberately small shell
+/// lexer — enough to tell `echo sudo` (argument) from
+/// `x; sudo y` (command) — not a shell parser. Quotes are
+/// honoured for separators inside them; nothing is expanded.
 fn command_words(line: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut at_command = true;
+    // Just saw a wrapper: its flags, assignments and (for
+    // `timeout`) duration are not the command word.
+    let mut after_wrapper = false;
+    let mut wrapper_name = String::new();
+    // A wrapper flag that takes a separate argument
+    // (`sudo -u root sh`): the argument is not the command.
+    let mut skip_wrapper_arg = false;
     let mut quote: Option<char> = None;
     let mut chars = line.chars().peekable();
-    let flush = |cur: &mut String, at_command: &mut bool, words: &mut Vec<String>| {
-        if !cur.is_empty() {
-            if *at_command {
-                words.push(std::mem::take(cur));
-                *at_command = false;
-            } else {
-                cur.clear();
-            }
+    let flush = |cur: &mut String,
+                 at_command: &mut bool,
+                 after_wrapper: &mut bool,
+                 wrapper_name: &mut String,
+                 skip_wrapper_arg: &mut bool,
+                 words: &mut Vec<String>| {
+        if cur.is_empty() {
+            return;
         }
+        if !*at_command {
+            cur.clear();
+            return;
+        }
+        if *skip_wrapper_arg {
+            *skip_wrapper_arg = false;
+            cur.clear();
+            return;
+        }
+        if is_assignment(cur)
+            || (*after_wrapper
+                && ((cur.starts_with('-') && cur.len() > 1)
+                    || cur.chars().all(|c| c.is_ascii_digit())))
+        {
+            // Only flags that take a separate argument for
+            // *this* wrapper: `env -i sh` / `sudo -i sh`
+            // must not swallow the command word, while
+            // `stdbuf -e L sh` must swallow `L`.
+            let flag_takes_arg = match wrapper_name.as_str() {
+                "sudo" | "doas" => matches!(
+                    cur.as_str(),
+                    "-u" | "-g"
+                        | "-h"
+                        | "-p"
+                        | "-C"
+                        | "-T"
+                        | "-D"
+                        | "-R"
+                        | "-t"
+                        | "--user"
+                        | "--group"
+                        | "--host"
+                        | "--prompt"
+                ),
+                "env" => matches!(cur.as_str(), "-u" | "-C" | "-S" | "--unset" | "--chdir"),
+                "xargs" => matches!(
+                    cur.as_str(),
+                    "-I" | "-L"
+                        | "-n"
+                        | "-P"
+                        | "-s"
+                        | "-d"
+                        | "-a"
+                        | "--max-args"
+                        | "--max-procs"
+                        | "--delimiter"
+                        | "--arg-file"
+                ),
+                "nice" => matches!(cur.as_str(), "-n" | "--adjustment"),
+                "stdbuf" => matches!(
+                    cur.as_str(),
+                    "-i" | "-o" | "-e" | "--input" | "--output" | "--error"
+                ),
+                "timeout" => matches!(cur.as_str(), "-k" | "-s" | "--kill-after" | "--signal"),
+                "exec" => matches!(cur.as_str(), "-a"),
+                "time" => matches!(cur.as_str(), "-o" | "-f" | "--output" | "--format"),
+                _ => false,
+            };
+            if flag_takes_arg {
+                *skip_wrapper_arg = true;
+            }
+            cur.clear();
+            return;
+        }
+        // Shell keywords introduce a command position; they
+        // are not themselves the command (`if curl … | sh`).
+        if matches!(
+            cur.as_str(),
+            "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "{" | "}"
+        ) {
+            cur.clear();
+            *at_command = true;
+            return;
+        }
+        let word = std::mem::take(cur);
+        let base = basename(&word).to_ascii_lowercase();
+        *after_wrapper = COMMAND_WRAPPERS.contains(&base.as_str());
+        if *after_wrapper {
+            *wrapper_name = base;
+        }
+        *at_command = *after_wrapper;
+        words.push(word);
     };
     while let Some(c) = chars.next() {
         if let Some(q) = quote {
@@ -266,23 +393,64 @@ fn command_words(line: &str) -> Vec<String> {
                 }
             }
             ';' | '|' | '&' | '`' => {
-                flush(&mut cur, &mut at_command, &mut words);
+                flush(
+                    &mut cur,
+                    &mut at_command,
+                    &mut after_wrapper,
+                    &mut wrapper_name,
+                    &mut skip_wrapper_arg,
+                    &mut words,
+                );
                 // `&&`/`||`: swallow the second char; a single
                 // `&` (background) also starts a new command.
                 if matches!(c, '|' | '&') && chars.peek() == Some(&c) {
                     let _ = chars.next();
                 }
                 at_command = true;
+                after_wrapper = false;
+                skip_wrapper_arg = false;
             }
-            '(' if cur.ends_with('$') => {
+            '(' => {
+                // Subshell / command substitution / grouping:
+                // what follows is a command position
+                // (`(curl … | sh)`).
                 cur.clear();
                 at_command = true;
+                after_wrapper = false;
+                skip_wrapper_arg = false;
             }
-            c if c.is_whitespace() => flush(&mut cur, &mut at_command, &mut words),
+            ')' | '{' | '}' => {
+                flush(
+                    &mut cur,
+                    &mut at_command,
+                    &mut after_wrapper,
+                    &mut wrapper_name,
+                    &mut skip_wrapper_arg,
+                    &mut words,
+                );
+                at_command = true;
+                after_wrapper = false;
+                skip_wrapper_arg = false;
+            }
+            c if c.is_whitespace() => flush(
+                &mut cur,
+                &mut at_command,
+                &mut after_wrapper,
+                &mut wrapper_name,
+                &mut skip_wrapper_arg,
+                &mut words,
+            ),
             _ => cur.push(c),
         }
     }
-    flush(&mut cur, &mut at_command, &mut words);
+    flush(
+        &mut cur,
+        &mut at_command,
+        &mut after_wrapper,
+        &mut wrapper_name,
+        &mut skip_wrapper_arg,
+        &mut words,
+    );
     words
 }
 
@@ -300,6 +468,29 @@ fn tokens(line: &str) -> Vec<String> {
 
 fn basename(word: &str) -> &str {
     word.rsplit(['/', '\\']).next().unwrap_or(word)
+}
+
+/// Command-name normalisation for shape checks: `curl.exe`,
+/// `sh.exe` and versioned interpreters (`python3.12`) are the
+/// same commands as their bare names.
+fn normalize_cmd(name: &str) -> String {
+    let base = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".com"))
+        .unwrap_or(name);
+    // Cut a trailing version (`python3.12` -> `python`,
+    // `node18` -> `node`) only when a letter stem remains.
+    let stem_end = base
+        .char_indices()
+        .find(|(_, c)| c.is_ascii_digit())
+        .map(|(i, _)| i)
+        .filter(|i| *i > 0 && base[..*i].chars().all(|c| c.is_ascii_alphabetic()));
+    match stem_end {
+        Some(i) if base[i..].chars().all(|c| c.is_ascii_digit() || c == '.') => {
+            base[..i].to_string()
+        }
+        _ => base.to_string(),
+    }
 }
 
 const SHELLS: &[&str] = &[
@@ -333,7 +524,15 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
     let text = &text[..end];
 
     let mut findings: Vec<PasteFinding> = Vec::new();
+    // Risk is tracked separately from the stored list: the
+    // findings cap must not downgrade the verdict when a
+    // Danger line arrives after 64 Notice findings filled
+    // the list (proof round 6).
+    let mut max_risk = PasteRisk::Clean;
     let mut push = |risk: PasteRisk, kind: FindingKind, line: Option<usize>| {
+        if risk > max_risk {
+            max_risk = risk;
+        }
         // One finding per (kind, line); duplicates add noise.
         if findings.len() < MAX_FINDINGS
             && !findings.iter().any(|f| f.kind == kind && f.line == line)
@@ -342,7 +541,14 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
         }
     };
 
-    if text.contains("\u{1b}[201~") {
+    // Both bracket markers, in ESC and C1-CSI spellings: a
+    // program honouring C1 must not be closable by a spelling
+    // the guard does not name.
+    if text.contains("\u{1b}[201~")
+        || text.contains("\u{9b}201~")
+        || text.contains("\u{1b}[200~")
+        || text.contains("\u{9b}200~")
+    {
         push(PasteRisk::Danger, FindingKind::PasteTerminator, None);
     }
     let mut saw_control = false;
@@ -379,6 +585,11 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
         .collect();
     let submitting = if bracketed {
         0
+    } else if truncated {
+        // The tail past the analysis cap was never seen: it
+        // may contain submitting lines even when the
+        // analysed prefix is one unterminated line.
+        non_blank.iter().filter(|(_, _, t)| *t).count().max(1)
     } else {
         non_blank.iter().filter(|(_, _, t)| *t).count()
     };
@@ -394,12 +605,35 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
         }
     }
 
+    // Join shell continuations before shape analysis: a
+    // backslash-newline or a trailing pipe/`&&`/`||` makes
+    // the next physical line part of the same command, and
+    // analysing the halves separately hid
+    // `curl … \\` + `| sh` (proof round 9). Counts and
+    // submitting lines above stay physical.
+    let mut joined: Vec<(usize, String)> = Vec::new();
     for (idx, line, _) in &non_blank {
+        if let Some((_, current)) = joined.last_mut() {
+            let trimmed = current.trim_end().to_string();
+            let backslashes = trimmed.chars().rev().take_while(|c| *c == '\\').count();
+            if backslashes % 2 == 1 {
+                *current = format!("{} {}", &trimmed[..trimmed.len() - 1], line.trim());
+                continue;
+            }
+            if trimmed.ends_with('|') || trimmed.ends_with("&&") {
+                *current = format!("{trimmed} {}", line.trim());
+                continue;
+            }
+        }
+        joined.push((*idx, line.to_string()));
+    }
+    for (idx, line) in &joined {
         let idx = *idx;
+        let line = line.as_str();
         let lower = line.to_ascii_lowercase();
         let cmds: Vec<String> = command_words(line)
             .iter()
-            .map(|w| basename(w).to_ascii_lowercase())
+            .map(|w| normalize_cmd(&basename(w).to_ascii_lowercase()))
             .collect();
         let toks = tokens(line);
 
@@ -421,6 +655,40 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
                 .any(|c| matches!(c.as_str(), "curl" | "wget" | "fetch" | "iwr" | "irm"))
         {
             push(PasteRisk::Danger, FindingKind::DownloadPipeShell, Some(idx));
+        }
+        // Download-and-run without a pipe: a fetcher inside
+        // command/process substitution (or backticks) under
+        // eval/source/a shell executes what it downloads
+        // exactly like `curl | sh` (proof 14).
+        let substitution = line.contains("$(") || line.contains("<(") || line.contains('`');
+        // Tokens, not just command words: the fetcher hides
+        // inside quotes/substitution (`eval "$(curl …)"`).
+        let words: Vec<String> = toks
+            .iter()
+            .map(|t| {
+                let trimmed = t.trim_matches(|c| matches!(c, '$' | '(' | ')' | '"' | '\'' | '`'));
+                let lower = basename(trimmed).to_ascii_lowercase();
+                normalize_cmd(&lower)
+            })
+            .collect();
+        let runner = words
+            .iter()
+            .any(|c| SHELLS.contains(&c.as_str()) || matches!(c.as_str(), "eval" | "source" | "."));
+        if substitution
+            && runner
+            && words
+                .iter()
+                .any(|c| matches!(c.as_str(), "curl" | "wget" | "fetch" | "iwr" | "irm"))
+        {
+            push(PasteRisk::Danger, FindingKind::DownloadPipeShell, Some(idx));
+        }
+        if substitution
+            && runner
+            && (lower.contains("base64 -d")
+                || lower.contains("base64 --decode")
+                || lower.contains("xxd -r"))
+        {
+            push(PasteRisk::Danger, FindingKind::EncodedPipeShell, Some(idx));
         }
         if piped_to_shell
             && (lower.contains("base64 -d")
@@ -480,11 +748,18 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
         }
     }
 
-    let risk = findings
-        .iter()
-        .map(|f| f.risk)
-        .max()
-        .unwrap_or(PasteRisk::Clean);
+    // An unanalysed tail that would execute on paste is
+    // Danger until proven otherwise: truncation must not
+    // hide the submitting lines past the analysis cap.
+    // (Round 6 required the *prefix* to already submit;
+    // a submitting tail behind one huge unterminated line
+    // read as merely "very long".) Bracketed paste inserts
+    // the tail literally, so it stays a notice there.
+    let risk = if truncated && !bracketed {
+        PasteRisk::Danger
+    } else {
+        max_risk
+    };
     let preview = non_blank
         .first()
         .map(|(_, l, _)| preview_line(l))

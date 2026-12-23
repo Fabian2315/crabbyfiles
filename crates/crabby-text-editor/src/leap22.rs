@@ -77,10 +77,15 @@ fn epoch_utc(year: i64, month: u32, day: u32, h: u32, m: u32, s: u32) -> Option<
     (days - 719_162).checked_mul(86_400)?.checked_add(secs)
 }
 fn month_from_name(name: &str) -> Option<u32> {
+    // Exact 3-letter match: searching a concatenated string
+    // matched boundary-crossing fragments ("nfe" -> a month).
     let lower = name.get(..3)?.to_ascii_lowercase();
-    "janfebmaraprmayjunjulaugsepoctnovdec"
-        .find(&lower)
-        .map(|i| (i / 3) as u32 + 1)
+    [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ]
+    .iter()
+    .position(|&m| m == lower)
+    .map(|i| i as u32 + 1)
 }
 fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
     let p: Vec<&str> = s.split(':').collect();
@@ -126,7 +131,13 @@ pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
     }
     let (time, offset) = if let Some(t) = rest.strip_suffix(['Z', 'z']) {
         (t, 0)
-    } else if let Some(i) = rest[1..].find(['+', '-']).map(|i| i + 1) {
+    } else if let Some(i) = rest
+        .as_bytes()
+        .iter()
+        .skip(1)
+        .position(|b| *b == b'+' || *b == b'-')
+        .map(|i| i + 1)
+    {
         (&rest[..i], parse_utc_offset(&rest[i..])?)
     } else {
         (rest, 0)
@@ -1119,17 +1130,265 @@ pub fn fingerprint_message(message: &str) -> String {
         }
         out
     }
-    let out: Vec<String> = truncate_to(message, MAX_LOG_LINE_BYTES)
-        .split_whitespace()
-        .map(|t| {
-            if t.starts_with(['"', '\'']) {
-                "<str>".into()
-            } else {
-                map_token(t)
+    // Secret/email redaction (proof15): fingerprints are
+    // for grouping/sharing log lines, but `password=…`,
+    // `api_key=…`, `Authorization: Bearer …` and email
+    // addresses passed through verbatim (digit runs aside).
+    fn sensitive_key(key: &str) -> bool {
+        let norm: String = key
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        matches!(
+            norm.as_str(),
+            "password"
+                | "passwd"
+                | "pwd"
+                | "secret"
+                | "token"
+                | "apikey"
+                | "auth"
+                | "authorization"
+                | "credential"
+                | "credentials"
+                | "privatekey"
+                | "cookie"
+                | "session"
+                | "bearer"
+                | "basic"
+        ) || [
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "apikey",
+            "credential",
+            "credentials",
+            "privatekey",
+        ]
+        .iter()
+        .any(|suffix| norm.len() > suffix.len() && norm.ends_with(suffix))
+    }
+    fn email_like(value: &str) -> bool {
+        // `<>` included: `<alice@example.com>` leaked because
+        // the angle brackets were not trimmed (proof15 review).
+        let core = value.trim_matches(|c| {
+            matches!(
+                c,
+                ',' | ';' | ':' | '(' | ')' | '[' | ']' | '<' | '>' | '{' | '}' | '"' | '\''
+            )
+        });
+        match core.split_once('@') {
+            Some((local, domain)) => {
+                !local.is_empty()
+                    && domain.contains('.')
+                    && domain
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                    && !domain.starts_with('.')
+                    && !domain.ends_with('.')
             }
-        })
-        .filter(|t| !t.is_empty())
-        .collect();
+            None => false,
+        }
+    }
+    // Auth scheme word, possibly wrapped/quoted: the scheme
+    // itself is not the secret, what follows it is.
+    fn scheme_word(value: &str) -> Option<&'static str> {
+        let core = value.trim_matches(|c| {
+            matches!(
+                c,
+                ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\''
+            )
+        });
+        if core.eq_ignore_ascii_case("bearer") {
+            Some("bearer")
+        } else if core.eq_ignore_ascii_case("basic") {
+            Some("basic")
+        } else {
+            None
+        }
+    }
+    // Quote opened by `value` and not closed within it
+    // (backslash-escaped quotes do not close): a quoted
+    // multi-word value continues into following tokens,
+    // whose words must not leak one by one.
+    fn open_quote(value: &str) -> Option<char> {
+        let mut chars = value.chars();
+        let quote = chars.next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let mut escaped = false;
+        for c in chars {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == quote {
+                return None;
+            }
+        }
+        Some(quote)
+    }
+    fn closes_quote(token: &str, quote: char) -> bool {
+        let mut escaped = false;
+        for c in token.chars() {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == quote {
+                return true;
+            }
+        }
+        false
+    }
+    fn wrapper(c: char) -> bool {
+        matches!(
+            c,
+            ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\''
+        )
+    }
+    fn key_shaped(key: &str) -> bool {
+        !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    }
+    let mut out: Vec<String> = Vec::new();
+    // Previous token was `key:` / `key=` with a sensitive
+    // key (or `Bearer`/`Basic`): this token is the secret.
+    let mut redact_next = false;
+    // Inside a quoted sensitive value: swallow tokens until
+    // the closing quote (one `<redacted>` already emitted).
+    let mut redact_quote: Option<char> = None;
+    // Inside a generic double-quoted string: same, for
+    // `<str>`. (Single quotes are not continued generically:
+    // apostrophes would swallow the rest of the line.)
+    let mut str_quote: Option<char> = None;
+    // Bare sensitive key (`password`) awaiting a separator:
+    // `password = x` / `password : x` leaked because the
+    // spaced separator broke the key=value token shape. A
+    // following non-separator token flushes the key as an
+    // ordinary word (`password expired` stays readable).
+    let mut pending_key: Option<String> = None;
+    for t in truncate_to(message, MAX_LOG_LINE_BYTES).split_whitespace() {
+        if let Some(quote) = redact_quote {
+            if closes_quote(t, quote) {
+                redact_quote = None;
+            }
+            continue;
+        }
+        if let Some(quote) = str_quote {
+            if closes_quote(t, quote) {
+                str_quote = None;
+            }
+            continue;
+        }
+        if redact_next {
+            if t == "=" || t == ":" {
+                continue; // separator noise; secret still next
+            }
+            redact_next = false;
+            // `Authorization: Bearer <secret>`: the scheme
+            // word is not the secret; redact what follows.
+            if let Some(scheme) = scheme_word(t) {
+                out.push(scheme.into());
+                redact_next = true;
+            } else {
+                out.push("<redacted>".into());
+                redact_quote = open_quote(t);
+            }
+            continue;
+        }
+        if let Some(pending) = pending_key.take() {
+            if t == "=" || t == ":" {
+                out.push(format!("{pending}{t}"));
+                redact_next = true;
+                continue;
+            }
+            if let Some(value) = t.strip_prefix(['=', ':']) {
+                let sep = &t[..1];
+                if value.is_empty() {
+                    out.push(format!("{pending}{sep}"));
+                    redact_next = true;
+                } else if let Some(scheme) = scheme_word(value) {
+                    out.push(format!("{pending}{sep}{scheme}"));
+                    redact_next = true;
+                } else {
+                    out.push(format!("{pending}{sep}<redacted>"));
+                    redact_quote = open_quote(value);
+                }
+                continue;
+            }
+            out.push(pending); // not a separator: ordinary word
+        }
+        // `key=value` / `key:value` / bare `key:` forms, with
+        // JSON-ish keys unwrapped: `{"password":"x"}` leaked
+        // because `{"password"` is not key-shaped.
+        if let Some(sep) = t.find(['=', ':']) {
+            let (key, rest) = t.split_at(sep);
+            let value = &rest[1..];
+            let key_core = key.trim_matches(wrapper);
+            if key_shaped(key_core) {
+                if sensitive_key(key_core) {
+                    if value.is_empty() {
+                        out.push(format!("{}{}", map_token(key_core), &rest[..1]));
+                        redact_next = true;
+                    } else if let Some(scheme) = scheme_word(value) {
+                        // `Authorization:Bearer <secret>`: the
+                        // non-empty scheme value used to clear
+                        // redaction and pass the secret through.
+                        out.push(format!("{}{}{scheme}", map_token(key_core), &rest[..1]));
+                        redact_next = true;
+                    } else {
+                        out.push(format!("{}{}<redacted>", map_token(key_core), &rest[..1]));
+                        redact_quote = open_quote(value);
+                    }
+                    continue;
+                }
+                if email_like(value) {
+                    out.push(format!("{}{}<email>", map_token(key_core), &rest[..1]));
+                    continue;
+                }
+            }
+        }
+        // Bare sensitive key: wait for a spaced separator.
+        // `Bearer`/`Basic` redact the next token directly.
+        let bare = t.trim_matches(wrapper);
+        // An unclosed quote (`"password is …`) is quoted
+        // prose, not a bare key: let `<str>` handling take it.
+        if key_shaped(bare) && sensitive_key(bare) && open_quote(t).is_none() {
+            if let Some(scheme) = scheme_word(bare) {
+                out.push(scheme.into());
+                redact_next = true;
+            } else {
+                pending_key = Some(map_token(bare));
+            }
+            continue;
+        }
+        if t.starts_with('"') {
+            out.push("<str>".into());
+            str_quote = open_quote(t);
+            continue;
+        }
+        if t.starts_with('\'') {
+            out.push("<str>".into());
+            continue;
+        }
+        if email_like(t) {
+            out.push("<email>".into());
+            continue;
+        }
+        let mapped = map_token(t);
+        if !mapped.is_empty() {
+            out.push(mapped);
+        }
+    }
+    if let Some(pending) = pending_key {
+        out.push(pending);
+    }
     truncate_to(&out.join(" "), 1024).into()
 }
 pub fn top_fingerprints(rs: &[LogRecord], limit: usize, errors_only: bool) -> Vec<(String, usize)> {
@@ -1180,7 +1439,7 @@ pub fn detect_bursts(rs: &[LogRecord], bucket: i64, k: f64, min: usize) -> Vec<B
         .filter(|(_, &c)| c >= min.max(1) && c as f64 > threshold)
         .map(|(&i, &c)| Burst {
             start_epoch: i.saturating_mul(bucket),
-            end_epoch: (i + 1).saturating_mul(bucket),
+            end_epoch: i.saturating_add(1).saturating_mul(bucket),
             error_count: c,
         })
         .collect()
@@ -1495,4 +1754,30 @@ mod tests {
             2026-01-02T15:04:07Z INFO done");
         assert!(out.records.len() == 4 && out.records[3].level == Info);
     });
+    #[test]
+    fn proof7_iso8601_multibyte_time_no_panic() {
+        // rest[1..] assumed byte 1 was a char boundary.
+        assert_eq!(parse_iso8601_epoch("2024-01-01Té+01:00"), None);
+        assert_eq!(parse_iso8601_epoch("2024-01-01T🦀"), None);
+        assert!(parse_iso8601_epoch("2024-01-01T01:00:00+01:00").is_some());
+    }
+    #[test]
+    fn proof7b_burst_and_month_edges() {
+        assert_eq!(month_from_name("nfe"), None);
+        assert_eq!(month_from_name("arf"), None);
+        assert_eq!(month_from_name("January"), Some(1));
+        let rec = |epoch: i64| LogRecord {
+            timestamp_raw: String::new(),
+            epoch_seconds: Some(epoch),
+            level: LogLevel::Error,
+            source: String::new(),
+            message: "boom".into(),
+            fields: Vec::new(),
+        };
+        let records = vec![rec(i64::MAX), rec(i64::MAX), rec(i64::MAX - 1), rec(0)];
+        let bursts = detect_bursts(&records, 1, 0.0, 1);
+        for b in &bursts {
+            assert!(b.end_epoch >= b.start_epoch || b.start_epoch == i64::MAX);
+        }
+    }
 }

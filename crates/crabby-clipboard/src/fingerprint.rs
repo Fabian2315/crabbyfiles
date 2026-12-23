@@ -295,7 +295,26 @@ impl DedupeIndex {
             withheld: 0,
             truncated: 0,
         };
-        for entry in &history.entries {
+        // Byte budget charged before the sensitivity
+        // scan / shingling: entry-count caps alone let a
+        // forged history hash megabytes. Flag-set
+        // sensitive entries are O(1) and charged nothing;
+        // over-cap entries truncate from length alone.
+        // Truncation is counted, never silent.
+        const MAX_INDEX_SCAN_BYTES: usize = 4 << 20;
+        let mut charged = 0usize;
+        for (position, entry) in history.entries.iter().enumerate() {
+            if entry.sensitive {
+                index.withheld += 1;
+                continue;
+            }
+            if entry.text.len() > crate::model::MAX_ENTRY_BYTES
+                || charged.saturating_add(entry.text.len()) > MAX_INDEX_SCAN_BYTES
+            {
+                index.truncated += history.entries.len() - position;
+                break;
+            }
+            charged = charged.saturating_add(entry.text.len());
             if entry.is_sensitive() {
                 index.withheld += 1;
                 continue;
@@ -386,11 +405,12 @@ impl DedupeIndex {
         if looks_sensitive(text) {
             return Err("refused: sensitive-looking text is never fingerprinted or matched".into());
         }
-        let threshold = if threshold.is_finite() {
-            threshold.clamp(0.0, 1.0)
-        } else {
-            DEFAULT_CLUSTER_THRESHOLD
-        };
+        // Refuse, never clamp: a caller asking for an
+        // impossible threshold must not silently get a
+        // different matching rule.
+        if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+            return Err(format!("threshold {threshold} outside 0..=1"));
+        }
         let shingles = shingle_set(text, self.width);
         let signature = minhash_signature(&shingles);
         let query_simhash = simhash(&shingles);
@@ -434,11 +454,22 @@ impl DedupeIndex {
     /// reported edge is exact-Jaccard verified, so banding
     /// can only miss pairs, never invent them.
     pub fn clusters(&self, threshold: f64) -> ClusterReport {
-        let threshold = if threshold.is_finite() {
-            threshold.clamp(0.5, 1.0)
-        } else {
-            DEFAULT_CLUSTER_THRESHOLD
-        };
+        // No Result in this signature: an invalid
+        // threshold yields an empty report rather than a
+        // silently clamped clustering.
+        if !threshold.is_finite() || !(0.5..=1.0).contains(&threshold) {
+            return ClusterReport {
+                indexed: self.entries.len(),
+                withheld: self.withheld,
+                truncated: self.truncated,
+                candidate_pairs: 0,
+                verified_pairs: 0,
+                clusters: Vec::new(),
+                clusters_total: 0,
+                clustered_entries: 0,
+                reclaimable_bytes: 0,
+            };
+        }
         let n = self.entries.len();
         let mut parent: Vec<usize> = (0..n).collect();
         fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -511,7 +542,16 @@ impl DedupeIndex {
             by_address.entry(entry.address).or_default().push(position);
         }
         for positions in by_address.values() {
-            for i in 0..positions.len() {
+            // Same star-pairing guard as the LSH bands:
+            // thousands of identical entries must not
+            // propose O(k²) pairs (exact-address edges all
+            // score 1.0, so the star clusters identically).
+            let pair_range = if positions.len() > 64 {
+                1
+            } else {
+                positions.len()
+            };
+            for i in 0..pair_range {
                 for j in (i + 1)..positions.len() {
                     let pair = (
                         positions[i].min(positions[j]),

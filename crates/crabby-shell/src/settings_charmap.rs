@@ -242,16 +242,28 @@ pub fn search_symbols(query: &str, limit: usize) -> Vec<(char, &'static str)> {
 /// the range are included (the UI shows them honestly as
 /// empty cells, like the classic applet).
 pub fn block_page(block: &UnicodeBlock, page: usize) -> Vec<char> {
+    // Checked: a huge page is empty, never an overflow panic
+    // or a wrapped first page. A forged end=u32::MAX must
+    // not overflow the codepoint walk either.
+    let Some(skip) = page.checked_mul(PAGE_SIZE) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     let mut cp = block.start;
     let mut skipped = 0usize;
-    while cp <= block.end && out.len() < PAGE_SIZE {
+    loop {
+        if cp > block.end || out.len() >= PAGE_SIZE {
+            break;
+        }
         if let Some(c) = char::from_u32(cp) {
-            if skipped >= page * PAGE_SIZE {
+            if skipped >= skip {
                 out.push(c);
             } else {
                 skipped += 1;
             }
+        }
+        if cp == block.end {
+            break;
         }
         cp += 1;
     }
@@ -270,18 +282,36 @@ pub fn codepoint_label(c: char) -> String {
     format!("U+{:04X}", c as u32)
 }
 
-/// Parse `U+2192`, `2192`, or a literal character.
+/// Control/bidi/format codepoints never enter favorites,
+/// recents or the copy buffer (proof14).
+fn clean_char(c: char) -> bool {
+    !c.is_control()
+        && !matches!(
+            c,
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}' | '\u{00ad}' | '\u{034f}'
+                | '\u{180e}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
+        )
+}
+
+/// Parse `U+2192`, `2192`, or a literal character. Hex forms
+/// are canonical only: `+2192`, `u+2192` and leading-zero
+/// padding past the 4-digit label form are refused.
 pub fn parse_codepoint(text: &str) -> Option<char> {
     let text = text.trim();
     if text.chars().count() == 1 {
-        return text.chars().next();
+        return text.chars().next().filter(|c| clean_char(*c));
     }
-    let hex = text
-        .strip_prefix("U+")
-        .or_else(|| text.strip_prefix("u+"))
-        .unwrap_or(text);
+    let hex = text.strip_prefix("U+").unwrap_or(text);
+    if hex.is_empty()
+        || hex.len() > 6
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+        || (hex.len() > 4 && hex.starts_with('0'))
+    {
+        return None;
+    }
     let cp = u32::from_str_radix(hex, 16).ok()?;
-    char::from_u32(cp)
+    char::from_u32(cp).filter(|c| clean_char(*c))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -335,6 +365,9 @@ impl CharmapSettings {
     }
 
     pub fn toggle_favorite(&mut self, c: char) -> Result<bool, CharmapError> {
+        if !clean_char(c) {
+            return Err(CharmapError::CopyTooLong);
+        }
         if let Some(i) = self.favorites.iter().position(|f| *f == c) {
             self.favorites.remove(i);
             return Ok(false);
@@ -348,6 +381,9 @@ impl CharmapSettings {
 
     /// Append to the copy buffer and record as recent.
     pub fn pick(&mut self, c: char) -> Result<(), CharmapError> {
+        if !clean_char(c) {
+            return Err(CharmapError::CopyTooLong);
+        }
         if self.copy_buffer.chars().count() >= MAX_COPY_LEN {
             return Err(CharmapError::CopyTooLong);
         }
@@ -597,5 +633,46 @@ mod rows_tests {
     fn rows_keep_text_key() {
         let rows = CharmapSettings::default().rows();
         assert!(rows.iter().any(|r| r.id == "charmap.block"));
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_block_page_huge_page_no_overflow() {
+        assert!(block_page(&BLOCKS[0], usize::MAX / PAGE_SIZE + 1).is_empty());
+        assert!(block_page(&BLOCKS[0], usize::MAX).is_empty());
+        assert!(!block_page(&BLOCKS[0], 0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_spoof_codepoints_and_noncanonical_spellings_refused() {
+        for bad in [
+            "U+202E",
+            "U+0000",
+            "U+FEFF",
+            "U+200B",
+            "+2192",
+            "U+00002192",
+            "u+2192",
+        ] {
+            assert_eq!(parse_codepoint(bad), None, "{bad} accepted");
+        }
+        let (s, skipped) = CharmapSettings::from_text_counted(
+            "charmap.copy=U+202E,U+2192\ncharmap.favorites=U+0000\n",
+        )
+        .unwrap();
+        assert_eq!(s.copy_buffer, "\u{2192}");
+        assert!(
+            s.favorites.is_empty() && skipped >= 2,
+            "{s:?} skipped={skipped}"
+        );
+        let mut s = CharmapSettings::default();
+        assert!(s.pick('\u{202e}').is_err() && s.toggle_favorite('\u{0}').is_err());
     }
 }

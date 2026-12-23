@@ -236,7 +236,10 @@ fn unescape_command(raw: &str) -> Option<String> {
             out.push(ch);
         }
     }
-    if out.chars().any(|c| c.is_control() && c != '\t') {
+    if out
+        .chars()
+        .any(|c| (c.is_control() && c != '\t') || crate::proof3::is_spoof_format(c))
+    {
         return None;
     }
     let trimmed = out.trim();
@@ -246,8 +249,19 @@ fn unescape_command(raw: &str) -> Option<String> {
     Some(trimmed.chars().take(MAX_COMMAND_CHARS).collect())
 }
 
-fn parse_mark(payload: &str, prefix: &str) -> Option<ShellMark> {
-    let rest = payload.strip_prefix(prefix)?;
+fn parse_mark(payload: &str, command: u32) -> Option<ShellMark> {
+    // Direct parsers enforce the same payload cap as
+    // on_osc (proof15): oversized payloads refuse whole
+    // instead of unescaping/cloning before truncation.
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return None;
+    }
+    // Shared OSC grammar: `0133;A` is the mark the classifiers
+    // say it is, not a spelling this parser drops.
+    let (value, rest) = crate::proof2::split_osc_command(payload)?;
+    if value != command {
+        return None;
+    }
     let (letter, params) = match rest.split_once(';') {
         Some((letter, params)) => (letter, Some(params)),
         None => (rest, None),
@@ -321,12 +335,12 @@ fn parse_mark(payload: &str, prefix: &str) -> Option<ShellMark> {
 /// Extra `;key=value` parameters (WezTerm sends some) are
 /// ignored beyond the ones documented on [`ShellMark`].
 pub fn parse_osc133(payload: &str) -> Option<ShellMark> {
-    parse_mark(payload, "133;")
+    parse_mark(payload, 133)
 }
 
 /// Parse the VS Code `633;…` variant of the same protocol.
 pub fn parse_osc633(payload: &str) -> Option<ShellMark> {
-    parse_mark(payload, "633;")
+    parse_mark(payload, 633)
 }
 
 /// A validated cwd report is absolute (POSIX, UNC, or Windows
@@ -337,13 +351,21 @@ fn validate_cwd(path: &str) -> bool {
     if path.is_empty() || path.len() > MAX_CWD_BYTES {
         return false;
     }
-    if path.chars().any(|c| c.is_control()) {
+    if path
+        .chars()
+        .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+    {
         return false;
     }
     let b = path.as_bytes();
     path.starts_with('/')
         || path.starts_with("\\\\")
-        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        // Drive-absolute only: `C:relative` and bare `C:` are
+        // drive-relative, not the absolute cwd this validates.
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'/' || b[2] == b'\\'))
 }
 
 /// Parsed OSC 7 report: the path plus the host that reported
@@ -361,8 +383,19 @@ pub struct Osc7 {
 /// `file:///C|/Users/…`) lose the leading slash before the
 /// drive letter.
 pub fn parse_osc7_full(payload: &str) -> Option<Osc7> {
-    let uri = payload.strip_prefix("7;")?;
-    let rest = uri.strip_prefix("file://")?;
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return None;
+    }
+    let (command, uri) = crate::proof2::split_osc_command(payload)?;
+    if command != 7 {
+        return None;
+    }
+    // URI schemes are case-insensitive; `FILE://` is the
+    // same report, not a different (dropped) one.
+    let rest = uri
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file://"))
+        .map(|_| &uri[7..])?;
     // rest = host/path or /path
     let idx = rest.find('/')?;
     let (host_raw, path_raw) = rest.split_at(idx);
@@ -405,7 +438,20 @@ pub fn parse_osc7(payload: &str) -> Option<String> {
 /// the path is usually double-quoted). Other OSC 9 payloads
 /// (notifications, progress) are not cwd reports.
 pub fn parse_osc9_cwd(payload: &str) -> Option<String> {
-    let raw = payload.strip_prefix("9;9;")?.trim();
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return None;
+    }
+    // `09;09;<path>` is the same report; `9;99;<text>` is a
+    // notification, not a cwd, and stays refused here.
+    let (command, rest) = crate::proof2::split_osc_command(payload)?;
+    if command != 9 {
+        return None;
+    }
+    let (sub, path) = crate::proof2::split_osc_command(rest)?;
+    if sub != 9 {
+        return None;
+    }
+    let raw = path.trim();
     let path = raw
         .strip_prefix('"')
         .and_then(|p| p.strip_suffix('"'))
@@ -413,17 +459,22 @@ pub fn parse_osc9_cwd(payload: &str) -> Option<String> {
     validate_cwd(path).then(|| path.to_string())
 }
 
-/// Percent-decode strictly: the result must be valid UTF-8.
+/// Percent-decode strictly: every `%` must introduce two hex
+/// digits and the result must be valid UTF-8. A malformed
+/// escape (`%zz`, trailing `%`) refuses instead of passing
+/// through literally into an adopted cwd.
 fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && (bytes[i + 1] as char).is_ascii_hexdigit()
-            && (bytes[i + 2] as char).is_ascii_hexdigit()
-        {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !(bytes[i + 1] as char).is_ascii_hexdigit()
+                || !(bytes[i + 2] as char).is_ascii_hexdigit()
+            {
+                return None;
+            }
             let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
             out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
@@ -439,14 +490,20 @@ fn percent_decode(s: &str) -> Option<String> {
 /// directory. No host, `localhost`, and loopback always may.
 /// When the local hostname is unknown we cannot prove the
 /// report remote, so it may (shells commonly emit their own
-/// hostname). Otherwise the first DNS label must match,
-/// case-insensitively, so `myhost` matches `myhost.local`.
+/// hostname). Otherwise the names must match
+/// case-insensitively, allowing short/FQDN and `.local`
+/// forms of the same name — never a lookalike FQDN that
+/// merely shares the first label.
 pub fn host_is_local(host: Option<&str>, local_hostname: Option<&str>) -> bool {
     let Some(host) = host.map(|h| h.trim().trim_end_matches('.')) else {
         return true;
     };
-    if host.is_empty()
-        || host.eq_ignore_ascii_case("localhost")
+    if host.is_empty() {
+        // An empty host is no evidence of locality (parse
+        // never produces one; a forged cwd_host can).
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost")
         || host == "::1"
         || host == "[::1]"
         || host == "127.0.0.1"
@@ -459,8 +516,19 @@ pub fn host_is_local(host: Option<&str>, local_hostname: Option<&str>) -> bool {
     if local.is_empty() {
         return true;
     }
-    let first_label = |h: &str| h.split('.').next().unwrap_or(h).to_ascii_lowercase();
-    first_label(host) == first_label(local)
+    // Short/FQDN equivalence only in the shapes shells
+    // actually emit: the same name, the short form of the
+    // local FQDN, or the local short name under `.local`
+    // (mDNS). A lookalike FQDN that merely shares the first
+    // label (`myhost.evil.example` for local `myhost`) is a
+    // different machine and must not adopt its cwd locally.
+    let host_l = host.to_ascii_lowercase();
+    let local_l = local.to_ascii_lowercase();
+    host_l == local_l
+        || host_l == local_l.split('.').next().unwrap_or(&local_l)
+        || host_l
+            .strip_suffix(".local")
+            .is_some_and(|short| short == local_l.split('.').next().unwrap_or(&local_l))
 }
 
 /// Tracks command blocks for one pane.
@@ -479,6 +547,11 @@ pub struct ShellIntegration {
     /// Prompt kind announced by a `P` property, consumed by
     /// the next prompt start.
     pending_prompt_kind: Option<PromptKind>,
+    /// `cwd_host` came from a `RemoteHost` report and pairs
+    /// with the next `CurrentDir` only (proof round 11: a
+    /// stale host attribution must not adopt a later
+    /// unattributed cwd as local/remote).
+    remote_host_pending: bool,
 }
 
 impl Default for ShellIntegration {
@@ -495,6 +568,7 @@ impl ShellIntegration {
             cwd_host: None,
             max_blocks: 500,
             pending_prompt_kind: None,
+            remote_host_pending: false,
         }
     }
 
@@ -542,19 +616,36 @@ impl ShellIntegration {
         if let Some(report) = parse_osc7_full(payload) {
             self.cwd = Some(report.path);
             self.cwd_host = report.host;
+            self.remote_host_pending = false;
             return true;
         }
         if let Some(cwd) = parse_osc9_cwd(payload) {
             self.cwd = Some(cwd);
             self.cwd_host = None;
+            self.remote_host_pending = false;
             return true;
         }
-        if let Some(rest) = payload.strip_prefix("1337;") {
+        if let Some(rest) = crate::proof2::split_osc_command(payload)
+            .filter(|(command, _)| *command == 1337)
+            .map(|(_, rest)| rest)
+        {
             // iTerm2: CurrentDir=<path>, RemoteHost=<user@host>.
             // (1337;File=… images are the grid's business.)
             if let Some(path) = rest.strip_prefix("CurrentDir=") {
                 if validate_cwd(path) {
                     self.cwd = Some(path.to_string());
+                    if self.remote_host_pending {
+                        // The RemoteHost immediately before
+                        // this CurrentDir attributes it.
+                        self.remote_host_pending = false;
+                    } else if self.cwd_host.is_some() {
+                        // Stale attribution from an earlier
+                        // report: this cwd is unattributed.
+                        // Empty host is "unknown", which
+                        // host_is_local refuses (unlike None,
+                        // the never-reported local default).
+                        self.cwd_host = Some(String::new());
+                    }
                     return true;
                 }
                 return false;
@@ -568,6 +659,7 @@ impl ShellIntegration {
                     })
                 {
                     self.cwd_host = Some(host.to_string());
+                    self.remote_host_pending = true;
                     return true;
                 }
                 return false;
@@ -579,10 +671,13 @@ impl ShellIntegration {
         };
         match mark.kind {
             MarkKind::PromptStart => {
-                let kind = mark
-                    .prompt_kind
-                    .or_else(|| self.pending_prompt_kind.take())
-                    .unwrap_or(PromptKind::Primary);
+                // A pending kind pairs with the next prompt
+                // only: take it unconditionally so a prompt
+                // carrying its own kind does not leave a
+                // stale kind to swallow the following prompt
+                // (proof 14).
+                let pending = self.pending_prompt_kind.take();
+                let kind = mark.prompt_kind.or(pending).unwrap_or(PromptKind::Primary);
                 if kind != PromptKind::Primary {
                     // Continuation/right prompt: part of the
                     // current command's input, not a new block,
@@ -686,6 +781,13 @@ impl ShellIntegration {
                 }
                 if let Some(cwd) = mark.cwd {
                     self.cwd = Some(cwd);
+                    // OSC 633 carries no host: a previous
+                    // report's attribution does not transfer
+                    // (the shell may have ssh'd since).
+                    if self.cwd_host.is_some() {
+                        self.cwd_host = Some(String::new());
+                    }
+                    self.remote_host_pending = false;
                 }
             }
         }

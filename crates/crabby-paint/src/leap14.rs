@@ -158,6 +158,12 @@ fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 }
 
 fn rgb(px: u32) -> [f32; 3] {
+    // Fully transparent pixels are canonical transparent
+    // black: stored RGB is invisible and must not drive
+    // analysis (proof round 5).
+    if px >> 24 == 0 {
+        return [0.0; 3];
+    }
     [
         ((px >> 16) & 0xff) as f32 / 255.0,
         ((px >> 8) & 0xff) as f32 / 255.0,
@@ -198,10 +204,13 @@ fn checked(canvas: &Canvas, cap: usize) -> Option<(usize, usize, usize)> {
     Some((canvas.width as usize, canvas.height as usize, n as usize))
 }
 
-/// Bilinear sample of a canvas at fractional `(x, y)` in
-/// `0..=1` RGB; `None` outside the pixel-centre hull extended
+/// Bilinear sample of a canvas at fractional `(x, y)` as
+/// premultiplied RGBA in `0..=1` (rgb already scaled by
+/// alpha); `None` outside the pixel-centre hull extended
 /// by half a pixel (so edge pixels are reachable).
-fn sample_bilinear(canvas: &Canvas, x: f32, y: f32) -> Option<[f32; 3]> {
+/// Proof round 13: straight RGB with alpha discarded let
+/// an alpha-1 pixel warp to fully opaque.
+fn sample_bilinear(canvas: &Canvas, x: f32, y: f32) -> Option<[f32; 4]> {
     if !finite(x) || !finite(y) {
         return None;
     }
@@ -217,16 +226,32 @@ fn sample_bilinear(canvas: &Canvas, x: f32, y: f32) -> Option<[f32; 3]> {
     let y1 = (y0 + 1).min(canvas.height as usize - 1);
     let fx = x - x0 as f32;
     let fy = y - y0 as f32;
-    let at = |xx: usize, yy: usize| rgb(canvas.pixels[yy * canvas.width as usize + xx]);
+    let at = |xx: usize, yy: usize| {
+        let px = canvas.pixels[yy * canvas.width as usize + xx];
+        let a = (px >> 24) as f32 / 255.0;
+        let c = rgb(px);
+        [c[0] * a, c[1] * a, c[2] * a, a]
+    };
     let (a, b, c, d) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
-    let mut out = [0.0f32; 3];
-    for i in 0..3 {
+    let mut out = [0.0f32; 4];
+    for i in 0..4 {
         out[i] = a[i] * (1.0 - fx) * (1.0 - fy)
             + b[i] * fx * (1.0 - fy)
             + c[i] * (1.0 - fx) * fy
             + d[i] * fx * fy;
     }
     Some(out)
+}
+
+/// Pack premultiplied RGBA back to straight-alpha ARGB;
+/// fully transparent canonicalises to 0.
+fn pack_premultiplied(c: [f32; 4]) -> u32 {
+    let a = (c[3].clamp(0.0, 1.0) * 255.0).round() as u32;
+    if a == 0 {
+        return 0;
+    }
+    let inv = 1.0 / c[3].max(1e-9);
+    pack(a, [c[0] * inv, c[1] * inv, c[2] * inv])
 }
 
 // ---------------------------------------------------------------------
@@ -1242,11 +1267,33 @@ pub struct GaussianComponent {
 }
 
 impl GaussianComponent {
+    /// Producer invariants: weight in `(0, 1]`, means in
+    /// the colour domain `fit_gmm` accepts, variances at
+    /// or above the density floor and within the domain
+    /// variance bound.
+    fn valid(&self) -> bool {
+        self.weight.is_finite()
+            && self.weight > 0.0
+            && self.weight <= 1.0
+            && self.mean.iter().all(|v| v.is_finite() && v.abs() <= 1.0e6)
+            && self
+                .variance
+                .iter()
+                .all(|v| v.is_finite() && *v >= 1.0e-6 && *v <= 1.0e12)
+    }
+
     /// Log density of a colour under this component.
+    /// `NEG_INFINITY` for a forged component or a
+    /// non-finite colour (proof round 15: negative
+    /// variance was silently floored into a fabricated
+    /// sharp density).
     pub fn log_density(&self, colour: [f64; 3]) -> f64 {
+        if !self.valid() || colour.iter().any(|v| !v.is_finite()) {
+            return f64::NEG_INFINITY;
+        }
         let mut acc = 0.0;
         for ch in 0..3 {
-            let var = self.variance[ch].max(1e-6);
+            let var = self.variance[ch];
             let d = colour[ch] - self.mean[ch];
             acc += -0.5 * (d * d / var + var.ln() + std::f64::consts::TAU.ln());
         }
@@ -1261,16 +1308,26 @@ pub struct GaussianMixture {
 }
 
 impl GaussianMixture {
+    /// Producer invariants: 1..=MAX_GMM_COMPONENTS valid
+    /// components whose weights sum to 1.
+    fn valid(&self) -> bool {
+        !self.components.is_empty()
+            && self.components.len() <= MAX_GMM_COMPONENTS
+            && self.components.iter().all(|c| c.valid())
+            && (self.components.iter().map(|c| c.weight).sum::<f64>() - 1.0).abs() <= 1.0e-6
+    }
+
     /// Log probability of a colour under the mixture
-    /// (log-sum-exp over components).
+    /// (log-sum-exp over components). `NEG_INFINITY`
+    /// for a forged mixture / non-finite colour.
     pub fn log_probability(&self, colour: [f64; 3]) -> f64 {
-        if self.components.is_empty() || colour.iter().any(|v| !v.is_finite()) {
+        if !self.valid() || colour.iter().any(|v| !v.is_finite()) {
             return f64::NEG_INFINITY;
         }
         let mut terms: Vec<f64> = self
             .components
             .iter()
-            .map(|c| c.weight.max(1e-12).ln() + c.log_density(colour))
+            .map(|c| c.weight.ln() + c.log_density(colour))
             .collect();
         let max = terms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         if !max.is_finite() {
@@ -1282,25 +1339,39 @@ impl GaussianMixture {
         max + terms.iter().sum::<f64>().ln()
     }
 
-    /// Most likely component index for a colour.
-    pub fn assign(&self, colour: [f64; 3]) -> usize {
+    /// Most likely component index for a colour, or
+    /// `None` for an empty mixture / non-finite colour
+    /// (returning 0 was indistinguishable from a real
+    /// assignment to component 0).
+    pub fn assign(&self, colour: [f64; 3]) -> Option<usize> {
+        if !self.valid() || colour.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
         let mut best = 0usize;
         let mut best_ll = f64::NEG_INFINITY;
         for (i, c) in self.components.iter().enumerate() {
-            let ll = c.weight.max(1e-12).ln() + c.log_density(colour);
+            let ll = c.weight.ln() + c.log_density(colour);
             if ll > best_ll {
                 best_ll = ll;
                 best = i;
             }
         }
-        best
+        if best_ll.is_finite() {
+            Some(best)
+        } else {
+            None
+        }
     }
 }
 
 /// Fit a GMM to colours by deterministic k-means seeding
 /// (farthest-point) followed by EM with diagonal covariances
-/// and a variance floor. `components` is clamped to
-/// `1..=MAX_GMM_COMPONENTS` and to the sample count.
+/// and a variance floor. `components` must be in
+/// `1..=MAX_GMM_COMPONENTS` and no more than the sample
+/// count, `em_iterations` at most 200, and the
+/// colours x components x iterations product is charged
+/// (proof round 15: all three were silently clamped /
+/// uncharged).
 pub fn fit_gmm(
     colours: &[[f64; 3]],
     components: usize,
@@ -1309,10 +1380,29 @@ pub fn fit_gmm(
     if colours.is_empty() || colours.len() > MAX_GRABCUT_PIXELS {
         return None;
     }
-    if colours.iter().flatten().any(|v| !v.is_finite()) {
+    // Colour-domain magnitudes only: 1e308 samples
+    // overflowed the moment arithmetic into a fabricated
+    // mixture (proof round 13).
+    if colours
+        .iter()
+        .flatten()
+        .any(|v| !v.is_finite() || v.abs() > 1.0e6)
+    {
         return None;
     }
-    let k = components.clamp(1, MAX_GMM_COMPONENTS).min(colours.len());
+    if components == 0
+        || components > MAX_GMM_COMPONENTS
+        || components > colours.len()
+        || em_iterations > 200
+        || colours
+            .len()
+            .checked_mul(components)
+            .and_then(|v| v.checked_mul(em_iterations.max(1) as usize))
+            .is_none_or(|work| work > 268_435_456)
+    {
+        return None;
+    }
+    let k = components;
     // Farthest-point seeding from the sample mean's nearest
     // sample: deterministic, spreads components over colour
     // space without an RNG.
@@ -1375,12 +1465,14 @@ pub fn fit_gmm(
             })
             .collect(),
     };
-    let iterations = em_iterations.min(200);
+    let iterations = em_iterations;
     for _ in 0..iterations {
         // E-step responsibilities, M-step moments.
         let mut nk = vec![0.0f64; k];
         let mut sums = vec![[0.0f64; 3]; k];
-        let mut resp: Vec<Vec<f64>> = Vec::with_capacity(colours.len());
+        // Flat responsibilities: a Vec<Vec<_>> allocated
+        // one inner vector per colour per iteration.
+        let mut resp: Vec<f64> = Vec::with_capacity(colours.len() * k);
         for &c in colours {
             let logs: Vec<f64> = mixture
                 .components
@@ -1403,7 +1495,7 @@ pub fn fit_gmm(
                     sums[i][ch] += w * c[ch];
                 }
             }
-            resp.push(r);
+            resp.extend_from_slice(&r);
         }
         let mut vars = vec![[0.0f64; 3]; k];
         for (i, comp) in mixture.components.iter_mut().enumerate() {
@@ -1418,7 +1510,7 @@ pub fn fit_gmm(
         }
         for (idx, &c) in colours.iter().enumerate() {
             for i in 0..k {
-                let w = resp[idx][i];
+                let w = resp[idx * k + i];
                 for ch in 0..3 {
                     let d = c[ch] - mixture.components[i].mean[ch];
                     vars[i][ch] += w * d * d;
@@ -1622,7 +1714,11 @@ impl GrabCutResult {
             .pixels
             .iter()
             .zip(self.foreground.iter())
-            .map(|(&p, &fg)| if fg { p | 0xFF00_0000 } else { p & 0x00FF_FFFF })
+            // Foreground keeps its own alpha (forcing
+            // opaque manufactured colour from alpha-0
+            // stored RGB); background is canonical
+            // transparent, not stored RGB under alpha 0.
+            .map(|(&p, &fg)| if fg && p >> 24 != 0 { p } else { 0 })
             .collect();
         Canvas::from_pixels(self.width, self.height, pixels)
     }
@@ -1642,7 +1738,7 @@ pub fn grabcut(
     gamma: f32,
 ) -> Option<GrabCutResult> {
     let (w, h, n) = checked(canvas, MAX_GRABCUT_PIXELS)?;
-    if trimap.len() != n {
+    if trimap.len() != n || components == 0 || components > MAX_GMM_COMPONENTS {
         return None;
     }
     let gamma = sane(gamma, 0.0, 10_000.0, 50.0) as f64;
@@ -1661,6 +1757,17 @@ pub fn grabcut(
         .iter()
         .map(|t| *t != TrimapLabel::SureBackground)
         .collect();
+    // Undecided pixels with no sure-background seed have
+    // no background model to decide against (proof round
+    // 12): an all-Unknown trimap returned all-foreground
+    // at energy 0.0, a perfect segmentation of pixels
+    // nobody decided. Refuse; fully decided trimaps and
+    // rectangle init (sure BG + unknown) still run.
+    let has_unknown = trimap.iter().any(|t| *t == TrimapLabel::Unknown);
+    let has_sure_bg = trimap.iter().any(|t| *t == TrimapLabel::SureBackground);
+    if has_unknown && !has_sure_bg {
+        return None;
+    }
     if labels.iter().all(|&l| l) || labels.iter().all(|&l| !l) {
         // Degenerate trimap: nothing to decide.
         let fg = labels.iter().filter(|&&l| l).count();
@@ -1725,8 +1832,12 @@ pub fn grabcut(
         if fg_colours.is_empty() || bg_colours.is_empty() {
             break;
         }
-        let fg_gmm = fit_gmm(&fg_colours, components, 10)?;
-        let bg_gmm = fit_gmm(&bg_colours, components, 10)?;
+        // A class smaller than the requested component
+        // count gets as many components as it has
+        // samples (fit_gmm itself refuses over-asking).
+        let k = components.min(fg_colours.len()).min(bg_colours.len());
+        let fg_gmm = fit_gmm(&fg_colours, k, 10)?;
+        let bg_gmm = fit_gmm(&bg_colours, k, 10)?;
         // Unary costs: -log p(colour | class), shifted so the
         // cheaper class costs 0 (keeps capacities small).
         let mut unary_fg = vec![0.0f64; n]; // cost of labelling FG
@@ -1997,6 +2108,15 @@ pub fn telea_inpaint(canvas: &Canvas, hole: &[bool], radius: u32) -> Option<Canv
         return Some(canvas.clone());
     }
     let radius = radius.clamp(1, MAX_TELEA_RADIUS) as i32;
+    // Charge hole pixels x window area (proof round 8):
+    // only the canvas pixel cap applied, so a 2048x2048
+    // all-hole canvas at radius 32 scanned ~1.8e10
+    // neighbours (with a gradient evaluation each).
+    let hole_count = hole.iter().filter(|&&v| v).count() as u64;
+    let side = (2 * radius + 1) as u64;
+    if hole_count.saturating_mul(side).saturating_mul(side) > 536_870_912 {
+        return None;
+    }
     let time = fast_marching_times(canvas.width, canvas.height, hole)?;
     // Fill order: increasing arrival time.
     let mut order: Vec<usize> = (0..n).filter(|&i| hole[i]).collect();
@@ -2281,12 +2401,59 @@ impl HomographyMatrix {
         if !x.is_finite() || !y.is_finite() || self.m.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        let w = self.m[6] * x + self.m[7] * y + self.m[8];
-        if w.abs() < 1e-12 {
+        // Scale-relative horizon test (proof round 15):
+        // 1e-13 * I is exactly identity projectively, but
+        // an absolute |w| threshold refused it. Power-of-
+        // two scaling is exact; the row dot products and
+        // divisions are then evaluated in double-double
+        // arithmetic so exactly-representable results
+        // (scaled identity, integer translations) stay
+        // exact instead of landing an ulp past a bound.
+        let max_entry = self.m.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        if max_entry == 0.0 {
             return None;
         }
-        let u = (self.m[0] * x + self.m[1] * y + self.m[2]) / w;
-        let v = (self.m[3] * x + self.m[4] * y + self.m[5]) / w;
+        let scale = max_entry.log2().floor().exp2();
+        let mut m = [0.0f64; 9];
+        for (dst, src) in m.iter_mut().zip(self.m.iter()) {
+            *dst = src / scale;
+        }
+        fn two_sum(a: f64, b: f64) -> (f64, f64) {
+            let s = a + b;
+            let bb = s - a;
+            (s, (a - (s - bb)) + (b - bb))
+        }
+        fn product(a: f64, b: f64) -> (f64, f64) {
+            let hi = a * b;
+            (hi, a.mul_add(b, -hi))
+        }
+        // Double-double dot product of one matrix row
+        // with (x, y, 1), plus the sum of |terms|.
+        let dot = |row: usize| -> ((f64, f64), f64) {
+            let terms = [
+                product(m[3 * row], x),
+                product(m[3 * row + 1], y),
+                (m[3 * row + 2], 0.0),
+            ];
+            let (s1, e1) = two_sum(terms[0].0, terms[1].0);
+            let (s, e2) = two_sum(s1, terms[2].0);
+            let lo = e1 + e2 + terms[0].1 + terms[1].1 + terms[2].1;
+            let hi = s + lo;
+            let mag = terms.iter().map(|t| t.0.abs() + t.1.abs()).sum();
+            ((hi, lo - (hi - s)), mag)
+        };
+        let (w, w_terms) = dot(2);
+        if !w.0.is_finite() || (w.0 + w.1).abs() <= 1e-12 * w_terms {
+            return None;
+        }
+        let divide = |n: (f64, f64)| -> f64 {
+            let q1 = n.0 / w.0;
+            let (ph, pl) = product(q1, w.0);
+            let rem = (n.0 - ph) + (n.1 - pl - q1 * w.1);
+            q1 + rem / w.0
+        };
+        let u = divide(dot(0).0);
+        let v = divide(dot(1).0);
         if u.is_finite() && v.is_finite() {
             Some((u, v))
         } else {
@@ -2295,27 +2462,92 @@ impl HomographyMatrix {
     }
     /// Matrix inverse (adjugate); `None` when singular.
     pub fn inverse(&self) -> Option<Self> {
-        let m = &self.m;
-        if m.iter().any(|v| !v.is_finite()) {
+        if self.m.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
-            + m[2] * (m[3] * m[7] - m[4] * m[6]);
-        if det.abs() < 1e-18 || !det.is_finite() {
+        // Equilibrate by diagonal row/column scaling
+        // (A = R * M * C) and test singularity on A, so
+        // the verdict is invariant under projective
+        // rescaling and under row/column scale disparity
+        // (a large translation is not singular, proof
+        // round 15). inv(M) = C * inv(A) * R.
+        let mut a = self.m;
+        let (mut r_scale, mut c_scale) = ([1.0f64; 3], [1.0f64; 3]);
+        for _ in 0..16 {
+            for r in 0..3 {
+                let max = (0..3).fold(0.0f64, |acc, c| acc.max(a[3 * r + c].abs()));
+                if max == 0.0 || !max.is_finite() {
+                    return None;
+                }
+                if max != 1.0 {
+                    let f = 1.0 / max;
+                    if !f.is_finite() || f == 0.0 {
+                        return None;
+                    }
+                    for c in 0..3 {
+                        a[3 * r + c] *= f;
+                    }
+                    r_scale[r] *= f;
+                }
+            }
+            for c in 0..3 {
+                let max = (0..3).fold(0.0f64, |acc, r| acc.max(a[3 * r + c].abs()));
+                if max == 0.0 || !max.is_finite() {
+                    return None;
+                }
+                if max != 1.0 {
+                    let f = 1.0 / max;
+                    if !f.is_finite() || f == 0.0 {
+                        return None;
+                    }
+                    for r in 0..3 {
+                        a[3 * r + c] *= f;
+                    }
+                    c_scale[c] *= f;
+                }
+            }
+        }
+        if r_scale
+            .iter()
+            .chain(c_scale.iter())
+            .any(|v| !v.is_finite() || *v == 0.0)
+            || a.iter().any(|v| !v.is_finite())
+        {
             return None;
         }
-        let inv = [
-            (m[4] * m[8] - m[5] * m[7]) / det,
-            (m[2] * m[7] - m[1] * m[8]) / det,
-            (m[1] * m[5] - m[2] * m[4]) / det,
-            (m[5] * m[6] - m[3] * m[8]) / det,
-            (m[0] * m[8] - m[2] * m[6]) / det,
-            (m[2] * m[3] - m[0] * m[5]) / det,
-            (m[3] * m[7] - m[4] * m[6]) / det,
-            (m[1] * m[6] - m[0] * m[7]) / det,
-            (m[0] * m[4] - m[1] * m[3]) / det,
+        let det = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6])
+            + a[2] * (a[3] * a[7] - a[4] * a[6]);
+        let row_norm = |r: usize| {
+            (a[3 * r] * a[3 * r] + a[3 * r + 1] * a[3 * r + 1] + a[3 * r + 2] * a[3 * r + 2]).sqrt()
+        };
+        let hadamard = row_norm(0) * row_norm(1) * row_norm(2);
+        if !det.is_finite() || hadamard == 0.0 || det.abs() <= 1e-12 * hadamard {
+            return None;
+        }
+        let adj = [
+            (a[4] * a[8] - a[5] * a[7]) / det,
+            (a[2] * a[7] - a[1] * a[8]) / det,
+            (a[1] * a[5] - a[2] * a[4]) / det,
+            (a[5] * a[6] - a[3] * a[8]) / det,
+            (a[0] * a[8] - a[2] * a[6]) / det,
+            (a[2] * a[3] - a[0] * a[5]) / det,
+            (a[3] * a[7] - a[4] * a[6]) / det,
+            (a[1] * a[6] - a[0] * a[7]) / det,
+            (a[0] * a[4] - a[1] * a[3]) / det,
         ];
-        Some(Self { m: inv })
+        let mut inv = [0.0f64; 9];
+        for r in 0..3 {
+            for c in 0..3 {
+                inv[3 * r + c] = c_scale[r] * adj[3 * r + c] * r_scale[c];
+            }
+        }
+        // Adjugate/scale overflow must not return inf
+        // or flushed-to-zero entries.
+        if inv.iter().all(|v| v.is_finite()) {
+            Some(Self { m: inv })
+        } else {
+            None
+        }
     }
     /// Composition `self ∘ other` (apply `other` first).
     pub fn compose(&self, other: &Self) -> Self {
@@ -2329,11 +2561,23 @@ impl HomographyMatrix {
     }
     /// Scale-normalised copy (`m[8] = 1` when possible).
     pub fn normalized(&self) -> Self {
-        if self.m[8].abs() > 1e-12 {
+        if self.m[8] != 0.0 && self.m.iter().all(|v| v.is_finite()) {
             let s = self.m[8];
             let mut m = self.m;
             for v in m.iter_mut() {
                 *v /= s;
+            }
+            if m.iter().all(|v| v.is_finite()) {
+                return Self { m };
+            }
+        }
+        // m[8] == 0 (or division overflows): scale by the
+        // largest entry so the copy is still canonical.
+        let scale = self.m.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        if scale > 0.0 && scale.is_finite() {
+            let mut m = self.m;
+            for v in m.iter_mut() {
+                *v /= scale;
             }
             Self { m }
         } else {
@@ -2400,14 +2644,18 @@ fn normalizer(points: &[(f64, f64)]) -> Option<(HomographyMatrix, Vec<(f64, f64)
         return None;
     }
     let n = points.len() as f64;
-    let cx = points.iter().map(|p| p.0).sum::<f64>() / n;
-    let cy = points.iter().map(|p| p.1).sum::<f64>() / n;
-    let mean_dist = points
-        .iter()
-        .map(|p| ((p.0 - cx).powi(2) + (p.1 - cy).powi(2)).sqrt())
-        .sum::<f64>()
-        / n;
-    if mean_dist < 1e-12 || !mean_dist.is_finite() {
+    let (mut cx, mut cy) = (0.0f64, 0.0f64);
+    for (i, p) in points.iter().enumerate() {
+        cx += (p.0 - cx) / (i + 1) as f64;
+        cy += (p.1 - cy) / (i + 1) as f64;
+    }
+    let mut mean_dist = 0.0f64;
+    for (i, p) in points.iter().enumerate() {
+        let d = (p.0 - cx).hypot(p.1 - cy);
+        mean_dist += (d - mean_dist) / (i + 1) as f64;
+    }
+    let _ = n;
+    if mean_dist == 0.0 || !mean_dist.is_finite() {
         return None;
     }
     let s = std::f64::consts::SQRT_2 / mean_dist;
@@ -2429,10 +2677,11 @@ pub fn estimate_homography(pairs: &[((f64, f64), (f64, f64))]) -> Option<Homogra
     if pairs.len() < 4 || pairs.len() > MAX_CORRESPONDENCES {
         return None;
     }
-    if pairs
-        .iter()
-        .any(|(a, b)| ![a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite()))
-    {
+    if pairs.iter().any(|(a, b)| {
+        ![a.0, a.1, b.0, b.1]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 1.0e7)
+    }) {
         return None;
     }
     let src: Vec<(f64, f64)> = pairs.iter().map(|p| p.0).collect();
@@ -2462,7 +2711,15 @@ pub fn estimate_homography(pairs: &[((f64, f64), (f64, f64))]) -> Option<Homogra
     };
     // Denormalise: H = T_dst^-1 * H_norm * T_src.
     let result = t_dst.inverse()?.compose(&h_norm).compose(&t_src);
-    Some(result.normalized())
+    let result = result.normalized();
+    // A degenerate destination set (three collinear /
+    // duplicate points) solves to a singular matrix
+    // that does not map its own correspondences; the
+    // DLT residual alone does not refuse it
+    // (proof round 15).
+    result.inverse()?;
+    reprojection_error(&result, pairs)?;
+    Some(result)
 }
 
 /// Mean reprojection error (pixels) of a homography over
@@ -2473,10 +2730,18 @@ pub fn reprojection_error(h: &HomographyMatrix, pairs: &[((f64, f64), (f64, f64)
     }
     let mut sum = 0.0;
     for &(src, dst) in pairs {
+        if ![src.0, src.1, dst.0, dst.1].iter().all(|v| v.is_finite()) {
+            return None;
+        }
         let (u, v) = h.apply(src.0, src.1)?;
         sum += ((u - dst.0).powi(2) + (v - dst.1).powi(2)).sqrt();
     }
-    Some(sum / pairs.len() as f64)
+    let mean = sum / pairs.len() as f64;
+    if mean.is_finite() {
+        Some(mean)
+    } else {
+        None
+    }
 }
 
 /// RANSAC homography result.
@@ -2506,7 +2771,16 @@ pub fn ransac_homography(
     if pairs.len() < 4 || pairs.len() > MAX_CORRESPONDENCES {
         return None;
     }
-    if !threshold_px.is_finite() || threshold_px <= 0.0 {
+    if !threshold_px.is_finite() || threshold_px <= 0.0 || iterations == 0 {
+        return None;
+    }
+    // Non-finite / oversized correspondences are hostile
+    // input, not ordinary outliers to silently drop.
+    if pairs.iter().any(|(a, b)| {
+        ![a.0, a.1, b.0, b.1]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 1.0e7)
+    }) {
         return None;
     }
     // Combined work cap: every hypothesis is scored over
@@ -2559,17 +2833,35 @@ pub fn ransac_homography(
             }
         }
     }
-    let (h, inliers) = best?;
+    let (_h, inliers) = best?;
     if inliers.len() < 4 {
         return None;
     }
-    // Refit on inliers for the final model.
+    // Refit on inliers for the final model. The reported
+    // inliers/error must describe the refined model, and
+    // a failed refit is a refusal, not a fallback model
+    // with an infinite "mean error" inside a Some
+    // (proof round 15).
     let inlier_pairs: Vec<((f64, f64), (f64, f64))> = inliers.iter().map(|&i| pairs[i]).collect();
-    let refined = estimate_homography(&inlier_pairs).unwrap_or(h);
-    let error = reprojection_error(&refined, &inlier_pairs).unwrap_or(f64::INFINITY);
+    let refined = estimate_homography(&inlier_pairs)?;
+    let mut refined_inliers = Vec::new();
+    for (i, &(src, dst)) in pairs.iter().enumerate() {
+        if let Some((u, v)) = refined.apply(src.0, src.1) {
+            let err = ((u - dst.0).powi(2) + (v - dst.1).powi(2)).sqrt();
+            if err <= threshold_px {
+                refined_inliers.push(i);
+            }
+        }
+    }
+    if refined_inliers.len() < 4 {
+        return None;
+    }
+    let refined_pairs: Vec<((f64, f64), (f64, f64))> =
+        refined_inliers.iter().map(|&i| pairs[i]).collect();
+    let error = reprojection_error(&refined, &refined_pairs)?;
     Some(RansacHomography {
         homography: refined,
-        inliers,
+        inliers: refined_inliers,
         inlier_error: error,
         iterations: evaluated,
     })
@@ -2602,6 +2894,27 @@ pub fn warp_bounds(h: &HomographyMatrix, width: u32, height: u32) -> Option<Warp
         (width as f64 - 1.0, height as f64 - 1.0),
         (0.0, height as f64 - 1.0),
     ];
+    // The horizon line must not cross the frame: corner
+    // w values of differing sign mean the true extent is
+    // unbounded and corner-only bounds would report a
+    // folded output (proof round 15).
+    let scale =
+        h.m.iter()
+            .fold(0.0f64, |a, v| a.max(v.abs()))
+            .log2()
+            .floor()
+            .exp2();
+    if scale == 0.0 || h.m.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let ws: Vec<f64> = corners
+        .iter()
+        .map(|&(x, y)| (h.m[6] * x + h.m[7] * y + h.m[8]) / scale)
+        .collect();
+    if ws.iter().any(|&w| w == 0.0) || (ws.iter().any(|&w| w > 0.0) && ws.iter().any(|&w| w < 0.0))
+    {
+        return None;
+    }
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -2662,7 +2975,7 @@ pub fn warp_homography(canvas: &Canvas, h: &HomographyMatrix) -> Option<Canvas> 
             );
             if let Some((sx, sy)) = inverse.apply(u as f64, v as f64) {
                 if let Some(c) = sample_bilinear(canvas, sx as f32, sy as f32) {
-                    pixels[y as usize * bounds.width as usize + x as usize] = pack(0xff, c);
+                    pixels[y as usize * bounds.width as usize + x as usize] = pack_premultiplied(c);
                 }
             }
         }
@@ -2689,26 +3002,37 @@ pub fn project_point(
     centre: (f64, f64),
     focal_px: f64,
 ) -> Option<(f64, f64)> {
-    if ![x, y, centre.0, centre.1, focal_px]
+    // Canvas-scale magnitudes only: extreme finite
+    // inputs overflowed dx/dy and the focal products
+    // into NaN/inf inside a Some (proof round 15).
+    if ![x, y, centre.0, centre.1]
         .iter()
-        .all(|v| v.is_finite())
+        .all(|v| v.is_finite() && v.abs() <= 1.0e7)
+        || !focal_px.is_finite()
         || focal_px <= 0.0
+        || focal_px > 1.0e7
     {
         return None;
     }
     let dx = x - centre.0;
     let dy = y - centre.1;
-    match projection {
+    let denom = dx.hypot(focal_px);
+    let out = match projection {
         Projection::Cylindrical => {
             let u = focal_px * (dx / focal_px).atan();
-            let v = focal_px * dy / (dx * dx + focal_px * focal_px).sqrt();
-            Some((centre.0 + u, centre.1 + v))
+            let v = focal_px * (dy / denom);
+            (centre.0 + u, centre.1 + v)
         }
         Projection::Spherical => {
             let lon = (dx / focal_px).atan();
-            let lat = (dy / (dx * dx + focal_px * focal_px).sqrt()).atan();
-            Some((centre.0 + focal_px * lon, centre.1 + focal_px * lat))
+            let lat = (dy / denom).atan();
+            (centre.0 + focal_px * lon, centre.1 + focal_px * lat)
         }
+    };
+    if out.0.is_finite() && out.1.is_finite() {
+        Some(out)
+    } else {
+        None
     }
 }
 
@@ -2718,7 +3042,10 @@ pub fn project_point(
 /// pixels are transparent.
 pub fn warp_projection(canvas: &Canvas, projection: Projection, focal_px: f32) -> Option<Canvas> {
     let (w, h, n) = checked(canvas, MAX_LEAP14_PIXELS)?;
-    let focal = sane(focal_px, 1.0, 1.0e6, w as f32) as f64;
+    if !focal_px.is_finite() || focal_px <= 0.0 || focal_px > 1.0e6 {
+        return None;
+    }
+    let focal = focal_px as f64;
     let centre = ((w as f64 - 1.0) / 2.0, (h as f64 - 1.0) / 2.0);
     let mut pixels = vec![0u32; n];
     for y in 0..h {
@@ -2728,6 +3055,13 @@ pub fn warp_projection(canvas: &Canvas, projection: Projection, focal_px: f32) -
             let v = y as f64 - centre.1;
             let (sx, sy) = match projection {
                 Projection::Cylindrical => {
+                    // Same longitude guard as Spherical:
+                    // tan periodicity otherwise wraps the
+                    // image into columns outside the
+                    // forward projection's range.
+                    if (u / focal).abs() >= std::f64::consts::FRAC_PI_2 {
+                        continue;
+                    }
                     let dx = focal * (u / focal).tan();
                     let dy = v * (dx * dx + focal * focal).sqrt() / focal;
                     (centre.0 + dx, centre.1 + dy)
@@ -2746,7 +3080,7 @@ pub fn warp_projection(canvas: &Canvas, projection: Projection, focal_px: f32) -
                 }
             };
             if let Some(c) = sample_bilinear(canvas, sx as f32, sy as f32) {
-                pixels[y * w + x] = pack(0xff, c);
+                pixels[y * w + x] = pack_premultiplied(c);
             }
         }
     }
@@ -2808,14 +3142,14 @@ pub fn stitch_pair(
                     let wa = border_weight(rx as f64, ry as f64, reference.width, reference.height);
                     let wb = border_weight(sx, sy, moving.width, moving.height);
                     let total = wa + wb;
-                    let mut c = [0.0f32; 3];
-                    for ch in 0..3 {
+                    let mut c = [0.0f32; 4];
+                    for ch in 0..4 {
                         c[ch] = ((a[ch] as f64 * wa + b[ch] as f64 * wb) / total) as f32;
                     }
-                    pack(0xff, c)
+                    pack_premultiplied(c)
                 }
-                (Some(a), None) => pack(0xff, a),
-                (None, Some((b, _, _))) => pack(0xff, b),
+                (Some(a), None) => pack_premultiplied(a),
+                (None, Some((b, _, _))) => pack_premultiplied(b),
                 (None, None) => 0,
             };
         }
@@ -3326,6 +3660,11 @@ pub fn depth_from_defocus(
         // energy scales as 1/sigma and
         // E_blurred / E_sharp ~ sigma_scene /
         // sqrt(sigma_scene^2 + pair_sigma^2).
+        // A blurred frame with MORE gradient energy than
+        // the sharp frame contradicts the pair (swapped
+        // arguments): no-evidence, not maximum blur at
+        // high confidence (proof round 13).
+        let contradictory = e_sharp[i] > 1e-12 && e_blurred[i] > e_sharp[i] * 1.05;
         let ratio = if e_sharp[i] > 1e-12 {
             (e_blurred[i] / e_sharp[i]).clamp(0.0, 1.0)
         } else {
@@ -3343,7 +3682,7 @@ pub fn depth_from_defocus(
         // Textureless pixels carry no blur information:
         // report sigma 0 at zero confidence rather than a
         // spurious large value from a 0/0 ratio.
-        let s = if e_sharp[i] <= 1e-10 {
+        let s = if e_sharp[i] <= 1e-10 || contradictory {
             0.0
         } else {
             s2.sqrt().min(32.0)
@@ -3358,7 +3697,11 @@ pub fn depth_from_defocus(
         };
         depth[i] = d as f32;
         // Confidence from sharp-frame gradient energy.
-        confidence[i] = (e_sharp[i] / (e_sharp[i] + 1e-4)).clamp(0.0, 1.0) as f32;
+        confidence[i] = if contradictory {
+            0.0
+        } else {
+            (e_sharp[i] / (e_sharp[i] + 1e-4)).clamp(0.0, 1.0) as f32
+        };
     }
     Some(DefocusDepth {
         width: sharp.width,
@@ -3686,8 +4029,8 @@ mod tests {
         }
         let gmm = fit_gmm(&colours, 2, 30).unwrap();
         assert_eq!(gmm.components.len(), 2);
-        let red = gmm.assign([0.9, 0.1, 0.1]);
-        let blue = gmm.assign([0.1, 0.1, 0.9]);
+        let red = gmm.assign([0.9, 0.1, 0.1]).unwrap();
+        let blue = gmm.assign([0.1, 0.1, 0.9]).unwrap();
         assert_ne!(red, blue);
         assert!(gmm.log_probability([0.9, 0.1, 0.1]) > gmm.log_probability([0.5, 0.5, 0.5]));
         assert!(fit_gmm(&[], 2, 10).is_none());

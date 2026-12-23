@@ -959,13 +959,16 @@ pub fn cauchy_pdf(x: f64, x0: f64, gamma: f64) -> Option<f64> {
         return None;
     }
     // ScaledFloat: z*z overflowed for tiny gamma, zeroing
-    // a representable subnormal density.
+    // a representable subnormal density; PI * gamma
+    // overflowed for huge gamma before reaching the scaled
+    // route, so form that product in scaled space too.
     let z = crate::numeric::ScaledFloat::from_f64(x)
         .sub(crate::numeric::ScaledFloat::from_f64(x0))
         .div(crate::numeric::ScaledFloat::from_f64(gamma));
     crate::numeric::ScaledFloat::from_f64(1.0)
         .div(
-            crate::numeric::ScaledFloat::from_f64(std::f64::consts::PI * gamma)
+            crate::numeric::ScaledFloat::from_f64(std::f64::consts::PI)
+                .mul(crate::numeric::ScaledFloat::from_f64(gamma))
                 .mul(crate::numeric::ScaledFloat::from_f64(1.0).add(z.mul(z))),
         )
         .to_f64()

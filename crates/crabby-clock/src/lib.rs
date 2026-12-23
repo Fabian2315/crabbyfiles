@@ -262,6 +262,20 @@ pub mod leap9;
 pub mod model;
 pub mod persist;
 pub mod planner;
+pub mod proof10;
+pub mod proof11;
+pub mod proof12;
+pub mod proof13;
+pub mod proof14;
+pub mod proof15;
+pub mod proof2;
+pub mod proof3;
+pub mod proof4;
+pub mod proof5;
+pub mod proof6;
+pub mod proof7;
+pub mod proof8;
+pub mod proof9;
 pub mod solar;
 pub mod strings;
 pub use crabby_suite_ui::png;
@@ -313,14 +327,15 @@ pub use persist::{
     serialize_store, serialize_store_full, ClockPrefs, Store, MAX_STORE_BYTES,
 };
 pub use planner::{
-    add_business_days, alarm_dst_days, alarm_dst_impacts, bedtime_for_alarm, bedtimes_for_wake,
-    business_days_between, daylight_change, daylight_year, dst_year_summary, is_business_day,
-    next_business_day, nth_weekday_of_month, offset_timeline, pace_plan, pace_plan_with_strategy,
-    parse_clock_time, parse_time_expression, summarize_sleep, timer_finish_timeline,
-    wake_times_for_bedtime, AlarmDstDay, AlarmDstKind, CivilDate, DaylightChange, DaylightYear,
-    DstYearSummary, MonthEndPolicy, OffsetSegment, PacePlan, PaceSplit, PaceStrategy, ParsedWhen,
-    ParsedWhenKind, Recurrence, SleepOption, SleepSummary, TimerFinish, MAX_PACE_LAPS,
-    MAX_RECURRENCE_OCCURRENCES, MAX_TIMER_TIMELINE_ENTRIES,
+    add_business_days, alarm_dst_days, alarm_dst_impacts, alarm_dst_impacts_checked,
+    bedtime_for_alarm, bedtimes_for_wake, business_days_between, daylight_change, daylight_year,
+    dst_year_summary, is_business_day, next_business_day, nth_weekday_of_month, offset_timeline,
+    offset_timeline_checked, pace_plan, pace_plan_with_strategy, parse_clock_time,
+    parse_time_expression, summarize_sleep, timer_finish_timeline, wake_times_for_bedtime,
+    AlarmDstDay, AlarmDstKind, CivilDate, DaylightChange, DaylightYear, DstYearSummary,
+    MonthEndPolicy, OffsetSegment, PacePlan, PaceSplit, PaceStrategy, ParsedWhen, ParsedWhenKind,
+    Recurrence, SleepOption, SleepSummary, TimerFinish, MAX_PACE_LAPS, MAX_RECURRENCE_OCCURRENCES,
+    MAX_TIMER_TIMELINE_ENTRIES,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use solar::{
