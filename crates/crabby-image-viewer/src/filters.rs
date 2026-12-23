@@ -508,19 +508,20 @@ fn catmull_rom(t: f32) -> f32 {
 /// pixel caps). Separable work is O(source + intermediate
 /// + destination).
 fn area_average(img: &Image, width: u32, height: u32) -> Image {
-    // Weights for one destination index, computed on demand
-    // into a reused buffer: materialising a Vec per
-    // destination index made a 1x1 -> 100M x 1 upscale
-    // allocate 100M Vec headers before writing a pixel.
-    fn axis_weights(src: u32, dst: u32, d: u32, weights: &mut Vec<(u32, f32)>) {
-        weights.clear();
+    // Stream box weights instead of materialising one
+    // (index, weight) per source pixel: an extreme-ratio
+    // downscale (100M x 1 -> 1 x 1) allocated ~800 MB of
+    // weights for one output pixel. Accumulate in f64:
+    // f32 sequential sums of millions of tiny weights
+    // stagnate, so an all-white strip averaged to grey.
+    fn for_each_weight(src: u32, dst: u32, d: u32, mut f: impl FnMut(u32, f64)) {
         let scale = src as f64 / dst as f64;
         let (f0, f1) = (d as f64 * scale, (d as f64 + 1.0) * scale);
         let mut i = f0.floor() as i64;
         while (i as f64) < f1 {
             let w = ((i as f64 + 1.0).min(f1) - (i as f64).max(f0)).max(0.0);
             if w > 0.0 {
-                weights.push((i.clamp(0, src as i64 - 1) as u32, (w / scale) as f32));
+                f(i.clamp(0, src as i64 - 1) as u32, w / scale);
             }
             i += 1;
         }
@@ -535,64 +536,59 @@ fn area_average(img: &Image, width: u32, height: u32) -> Image {
     } else {
         (img.width, height)
     };
-    let mut weights: Vec<(u32, f32)> = Vec::new();
     let mut mid: Vec<[f32; 4]> = Vec::with_capacity((first_w as u64 * first_h as u64) as usize);
     if horiz_first {
         for y in 0..img.height {
             for dx in 0..width {
-                axis_weights(img.width, width, dx, &mut weights);
-                let mut acc = [0.0f32; 4];
-                for &(x, w) in &weights {
+                let mut acc = [0.0f64; 4];
+                for_each_weight(img.width, width, dx, |x, w| {
                     let c = channels(img.pixel(x, y));
                     for ch in 0..4 {
-                        acc[ch] += c[ch] * w;
+                        acc[ch] += c[ch] as f64 * w;
                     }
-                }
-                mid.push(acc);
+                });
+                mid.push(acc.map(|v| v as f32));
             }
         }
     } else {
         for dy in 0..height {
-            axis_weights(img.height, height, dy, &mut weights);
             for x in 0..img.width {
-                let mut acc = [0.0f32; 4];
-                for &(y, w) in &weights {
+                let mut acc = [0.0f64; 4];
+                for_each_weight(img.height, height, dy, |y, w| {
                     let c = channels(img.pixel(x, y));
                     for ch in 0..4 {
-                        acc[ch] += c[ch] * w;
+                        acc[ch] += c[ch] as f64 * w;
                     }
-                }
-                mid.push(acc);
+                });
+                mid.push(acc.map(|v| v as f32));
             }
         }
     }
     let mut out = Vec::with_capacity((width as u64 * height as u64) as usize);
     if horiz_first {
         for dy in 0..height {
-            axis_weights(img.height, height, dy, &mut weights);
             for x in 0..width {
-                let mut acc = [0.0f32; 4];
-                for &(y, w) in &weights {
+                let mut acc = [0.0f64; 4];
+                for_each_weight(img.height, height, dy, |y, w| {
                     let c = mid[(y as u64 * width as u64 + x as u64) as usize];
                     for ch in 0..4 {
-                        acc[ch] += c[ch] * w;
+                        acc[ch] += c[ch] as f64 * w;
                     }
-                }
-                out.push(pack(acc));
+                });
+                out.push(pack(acc.map(|v| v as f32)));
             }
         }
     } else {
         for y in 0..height {
             for dx in 0..width {
-                axis_weights(img.width, width, dx, &mut weights);
-                let mut acc = [0.0f32; 4];
-                for &(x, w) in &weights {
+                let mut acc = [0.0f64; 4];
+                for_each_weight(img.width, width, dx, |x, w| {
                     let c = mid[(y as u64 * img.width as u64 + x as u64) as usize];
                     for ch in 0..4 {
-                        acc[ch] += c[ch] * w;
+                        acc[ch] += c[ch] as f64 * w;
                     }
-                }
-                out.push(pack(acc));
+                });
+                out.push(pack(acc.map(|v| v as f32)));
             }
         }
     }

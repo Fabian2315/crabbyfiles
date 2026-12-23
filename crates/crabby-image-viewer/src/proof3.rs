@@ -239,11 +239,11 @@ mod tests {
         let fields = crate::parse_exif_fields(&t);
         let get = |k: &str| fields.iter().find(|(l, _)| l == k).map(|(_, v)| v.as_str());
         assert_eq!(get("Camera make"), None, "duplicate Make: {fields:?}");
-        assert_eq!(
-            get("Camera model"),
-            Some("CC-1"),
-            "interior NUL ends the string"
-        );
+        // Proof21: an interior NUL with a nonzero tail is
+        // audit-invalid ASCII (tiff-bad-ascii-value); the
+        // field voids instead of reporting the truncated
+        // prefix (supersedes the proof3 truncation pin).
+        assert_eq!(get("Camera model"), None, "interior NUL voids the field");
         assert_eq!(get("Aperture"), None, "f/1000000 is not an aperture");
         assert_eq!(get("Focal length"), None, "999999 mm is not a focal length");
 

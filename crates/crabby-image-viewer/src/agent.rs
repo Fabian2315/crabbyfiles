@@ -294,13 +294,13 @@ fn sane_scale(scale: f32) -> f32 {
 }
 
 impl AgentApi {
-    pub fn new(mut gallery: Gallery, permissions: AgentPermissions) -> Self {
+    pub fn new(gallery: Gallery, permissions: AgentPermissions) -> Self {
         // The facade caps what it holds, whatever the
-        // caller constructed.
-        gallery.paths.truncate(MAX_GALLERY);
-        if gallery.index >= gallery.paths.len() {
-            gallery.index = gallery.paths.len().saturating_sub(1);
-        }
+        // caller constructed — through Gallery::new, so
+        // dedupe/selection preservation apply: truncating
+        // the raw vec first lost a selected unique photo
+        // sitting after cap-many duplicates/empties.
+        let gallery = Gallery::new(gallery.paths, gallery.index);
         Self {
             gallery,
             transform: ViewTransform::default(),
@@ -327,7 +327,21 @@ impl AgentApi {
         if self.audit.len() >= 1024 {
             self.audit.drain(..256);
         }
-        let detail: String = detail.chars().take(512).collect();
+        // Details embed filesystem-controlled names:
+        // strip control/bidi injection, not just length.
+        let detail: String = detail
+            .chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(
+                        c,
+                        '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}'
+                            | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}'
+                            | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                    )
+            })
+            .take(512)
+            .collect();
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -360,6 +374,10 @@ impl AgentApi {
         self.gallery.effective_paths()
     }
 
+    fn capped_paths_and_current(&self) -> (Vec<std::path::PathBuf>, usize) {
+        self.gallery.effective_paths_and_current()
+    }
+
     fn gallery_path(&self, index: usize) -> Option<std::path::PathBuf> {
         if index >= MAX_GALLERY {
             return None;
@@ -376,14 +394,39 @@ impl AgentApi {
     }
 
     fn summary(&self, index: usize, path: &Path, current: usize) -> ImageSummary {
+        // Name/path are display text for agent/panel:
+        // a bidi-override filename spoofed its extension
+        // in every listing. (copy_path returns the exact
+        // path text; summaries never did promise that.)
+        // No gallery.is_empty() here: it re-collected the
+        // effective gallery per summary, quadratic over a
+        // duplicate-heavy forged vec. Callers only
+        // summarise paths from the effective list, so
+        // index == current already implies non-empty.
+        let clean = |v: String| -> String {
+            v.chars()
+                .filter(|c| {
+                    !c.is_control()
+                        && !matches!(
+                            c,
+                            '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}'
+                                | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                                | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                                | '\u{FEFF}'
+                        )
+                })
+                .take(4096)
+                .collect()
+        };
         ImageSummary {
             index,
-            current: index == current && !self.gallery.is_empty(),
-            name: path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            path: path.display().to_string(),
+            current: index == current,
+            name: clean(
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ),
+            path: clean(path.display().to_string()),
             extension: path
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -404,9 +447,8 @@ impl AgentApi {
 
     pub fn list_images(&self, limit: usize) -> Result<Vec<ImageSummary>, String> {
         self.read_gate()?;
-        let current = self.current_index();
-        Ok(self
-            .capped_paths()
+        let (paths, current) = self.capped_paths_and_current();
+        Ok(paths
             .iter()
             .take(limit.min(MAX_RESULTS))
             .enumerate()
@@ -417,11 +459,12 @@ impl AgentApi {
     /// Counts/flags-only health; needs `can_read`.
     pub fn health(&self) -> Result<HealthReport, String> {
         self.read_gate()?;
-        let total = self.capped_total();
+        let (paths, index) = self.capped_paths_and_current();
+        let total = paths.len();
         Ok(HealthReport {
             total,
-            index: self.current_index(),
-            has_current: self.gallery.current().is_some(),
+            index,
+            has_current: total > 0,
             scale: sane_scale(self.transform.scale),
             rotation_degrees: match self.transform.rotation {
                 Rotation::Deg0 => 0,
@@ -461,9 +504,9 @@ impl AgentApi {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        let current = self.current_index();
+        let (paths, current) = self.capped_paths_and_current();
         // Forged gallery growth past the cap is not scanned.
-        for (i, path) in self.capped_paths().iter().enumerate() {
+        for (i, path) in paths.iter().enumerate() {
             // Match on the path text only; summary() stats the
             // file, which only matched entries (<= MAX_RESULTS)
             // should pay for.
@@ -663,17 +706,33 @@ impl AgentApi {
 
     pub fn view_state(&self) -> Result<ViewState, String> {
         self.read_gate()?;
+        let (paths, index) = self.capped_paths_and_current();
         Ok(ViewState {
-            index: self.current_index(),
-            total: self.capped_total(),
+            index,
+            total: paths.len(),
             // Name the capped index's photo: gallery.current()
             // wraps over the uncapped forged vec and named
             // a photo past the cap view_state disowns.
-            current_name: self
-                .capped_paths()
-                .get(self.current_index())
+            current_name: paths
+                .get(index)
                 .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
+                .map(|n| {
+                    // Display text: no bidi/control spoofing.
+                    n.to_string_lossy()
+                        .chars()
+                        .filter(|c| {
+                            !c.is_control()
+                                && !matches!(
+                                    c,
+                                    '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}'
+                                        | '\u{200E}' | '\u{200F}' | '\u{2028}'
+                                        | '\u{2029}' | '\u{202A}'..='\u{202E}'
+                                        | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                                )
+                        })
+                        .take(512)
+                        .collect()
+                })
                 .unwrap_or_default(),
             scale: sane_scale(self.transform.scale),
             rotation_degrees: match self.transform.rotation {
@@ -904,9 +963,11 @@ impl AgentApi {
     }
 
     fn export_dir(&self) -> Result<std::path::PathBuf, String> {
+        // Effective first path, like every other verb: a
+        // forged empty first entry has no parent and
+        // reported "no gallery open" over a real gallery.
         let base = self
-            .gallery
-            .paths
+            .capped_paths()
             .first()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .ok_or("no gallery open")?;
@@ -919,8 +980,7 @@ impl AgentApi {
     /// symlinked = error, mirroring the GUI's no-clobber rule.
     fn favorite_paths(&self) -> Result<Vec<std::path::PathBuf>, String> {
         let Some(base) = self
-            .gallery
-            .paths
+            .capped_paths()
             .first()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         else {
@@ -2075,6 +2135,24 @@ impl AgentApi {
             ));
         }
         let new = old.with_file_name(new_name);
+        // A stale gallery entry at the target name (file
+        // deleted) is still a gallery identity: renaming
+        // onto it duplicated the entry and health/list
+        // disagreed with the raw gallery afterwards.
+        let new_norm = crate::library::normalized_path(&new);
+        let old_norm = crate::library::normalized_path(&old);
+        if new_norm != old_norm
+            && self
+                .capped_paths()
+                .iter()
+                .any(|p| crate::library::normalized_path(p) == new_norm)
+        {
+            return Err(refuse(
+                self,
+                format!("refused rename of image {index}: target is a gallery entry"),
+                "target name is another gallery entry; rename never duplicates it".into(),
+            ));
+        }
         if new == old {
             return Err(refuse(
                 self,
@@ -2129,7 +2207,21 @@ impl AgentApi {
                         format!("library sidecar is corrupt/unsupported and was preserved: {e}"),
                     ));
                 }
-                rewrite_library_paths(&text, &old, &new)
+                let rewritten = rewrite_library_paths(&text, &old, &new);
+                // The rewritten sidecar must itself load:
+                // a longer basename can push an escaped
+                // path field past the loader cap, and
+                // reporting success left curation corrupt.
+                if let Some(rewritten) = &rewritten {
+                    if let Err(e) = PhotoLibrary::validate_sidecar_text(rewritten) {
+                        return Err(refuse(
+                            self,
+                            format!("refused rename of image {index}: library rewrite unloadable"),
+                            format!("rewritten library sidecar would not load: {e}"),
+                        ));
+                    }
+                }
+                rewritten
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
@@ -2329,8 +2421,12 @@ impl AgentApi {
         };
         // The GUI's filter rides in the same sidecar; an agent
         // stack edit must not silently drop it.
+        // `filter None` is semantically no filter: it
+        // must not keep an identity sidecar alive.
         let filter_line = previous_sidecar.as_ref().and_then(|text| {
-            crate::edit::sidecar_filter_label(text).map(|label| format!("filter {label}"))
+            crate::edit::sidecar_filter_label(text)
+                .filter(|label| *label != "None")
+                .map(|label| format!("filter {label}"))
         });
         let applied_sidecar = if stack.is_identity() && filter_line.is_none() {
             match std::fs::remove_file(&sidecar) {
@@ -2443,7 +2539,7 @@ impl AgentApi {
             if EditStack::from_sidecar(text).is_none() {
                 self.log(
                     now,
-                    "edit_image",
+                    "restore_edit",
                     format!("refused edit undo of image {index}: invalid sidecar text"),
                     false,
                     "no state changed",
@@ -2490,7 +2586,7 @@ impl AgentApi {
             Err(e) => {
                 self.log(
                     now,
-                    "edit_image",
+                    "restore_edit",
                     format!("refused edit undo of image {index}: sidecar unreadable"),
                     false,
                     "no state changed",
@@ -2582,6 +2678,31 @@ impl AgentApi {
                 format!("no image with index {index}"),
             ));
         };
+        // Clipboard history gets exact path text or
+        // nothing: a non-image entry, a non-UTF8 path
+        // (lossy display names a different file) or
+        // control/bidi characters (history injection)
+        // must not report a successful copy. (A missing
+        // image's path text is still exact.)
+        let exact = path.to_str().filter(|t| {
+            !t.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}'
+                            | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                            | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                            | '\u{FEFF}'
+                    )
+            })
+        });
+        if !is_image_path(&path) || exact.is_none() {
+            return Err(refuse(
+                self,
+                format!("refused clipboard copy of image {index}: not a copyable photo path"),
+                "path is not an image path or not exact clipboard text".into(),
+            ));
+        }
         self.log(
             now,
             "copy_to_clipboard",
@@ -2751,10 +2872,21 @@ fn rename_no_replace(old: &Path, new: &Path) -> std::io::Result<()> {
 /// or Windows-illegal characters, not `.`/`..`, no trailing
 /// dot/space (Windows would strip them silently).
 fn valid_basename(name: &str) -> bool {
-    !name.is_empty()
+    // Windows device names (stem before the first dot)
+    // are not files there, whatever the extension.
+    let stem = name.split('.').next().unwrap_or(name);
+    let reserved = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+    ) || (stem.len() == 4
+        && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
+        && stem[3..].chars().all(|c| ('1'..='9').contains(&c)));
+    !reserved
+        && !name.is_empty()
         && name.len() <= 255
         && name != "."
         && name != ".."
+        && !name.starts_with(' ')
         && !name.ends_with(['.', ' '])
         && !name.chars().any(|c| {
             c.is_control()

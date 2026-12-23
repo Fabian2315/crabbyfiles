@@ -381,6 +381,14 @@ pub fn audit_image(data: &[u8]) -> AuditReport {
         audit_farbfeld(data)
     } else if crate::formats::is_pcx(data) {
         audit_pcx(data)
+    } else if data.len() >= 3
+        && data[0] == b'P'
+        && matches!(data[1], b'1'..=b'6')
+        && data[2].is_ascii_whitespace()
+    {
+        audit_pnm(data)
+    } else if crate::exif::is_svg(data) {
+        audit_svg(data)
     } else if crate::formats::is_tga(data) {
         audit_tga(data)
     } else if data.starts_with(b"<?xpacket") || data.starts_with(b"<x:xmpmeta") {
@@ -397,6 +405,264 @@ pub fn audit_image(data: &[u8]) -> AuditReport {
         );
         report
     }
+}
+
+/// Netpbm P1-P6 audit: header tokens (comments allowed),
+/// maxval range, exact raster/sample count, sample range
+/// and PBM pad bits. These decode in the viewer (PBM via
+/// the own decoder) but audited as "unknown-format": a
+/// clean photo got an error verdict and a hostile one no
+/// structural verdict at all.
+pub fn audit_pnm(data: &[u8]) -> AuditReport {
+    let kind = data.get(1).copied().unwrap_or(0);
+    let format = match kind {
+        b'1' | b'4' => "PBM",
+        b'2' | b'5' => "PGM",
+        _ => "PPM",
+    };
+    let mut report = AuditReport::new(format);
+    if data.len() < 3 || data[0] != b'P' || !matches!(kind, b'1'..=b'6') {
+        report.error("pnm-bad-magic", "missing P1-P6 magic");
+        return report;
+    }
+    let mut pos = 2usize;
+    let next_token = |pos: &mut usize| -> Option<u64> {
+        loop {
+            while *pos < data.len() && data[*pos].is_ascii_whitespace() {
+                *pos += 1;
+            }
+            if *pos < data.len() && data[*pos] == b'#' {
+                while *pos < data.len() && data[*pos] != b'\n' {
+                    *pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let start = *pos;
+        while *pos < data.len() && data[*pos].is_ascii_digit() {
+            *pos += 1;
+        }
+        if start == *pos || *pos - start > 10 {
+            return None;
+        }
+        std::str::from_utf8(&data[start..*pos]).ok()?.parse().ok()
+    };
+    let (Some(w), Some(h)) = (next_token(&mut pos), next_token(&mut pos)) else {
+        report.error("pnm-bad-header", "width/height tokens missing or invalid");
+        return report;
+    };
+    check_pixel_claim(&mut report, format, w, h);
+    if w == 0 || h == 0 {
+        return report;
+    }
+    let maxval = if matches!(kind, b'1' | b'4') {
+        1
+    } else {
+        let Some(maxval) = next_token(&mut pos) else {
+            report.error("pnm-bad-header", "maxval token missing or invalid");
+            return report;
+        };
+        if maxval == 0 || maxval > 65535 {
+            report.error("pnm-bad-maxval", format!("maxval {maxval}"));
+            return report;
+        }
+        maxval
+    };
+    if report.has_errors() {
+        return report;
+    }
+    let channels: u64 = if matches!(kind, b'3' | b'6') { 3 } else { 1 };
+    let samples = w * h * channels;
+    match kind {
+        b'1' | b'4' => {
+            if let Err(e) = crate::formats::decode_pbm(data) {
+                report.error("pbm-decoder-rejects", e);
+            }
+        }
+        b'5' | b'6' => {
+            // Exactly one whitespace separator: a CRLF pair
+            // shifts every sample in the render decoder.
+            if pos >= data.len() || !data[pos].is_ascii_whitespace() {
+                report.error("pnm-missing-separator", "no whitespace before raster");
+                return report;
+            }
+            if data[pos] == b'\r' && data.get(pos + 1) == Some(&b'\n') {
+                report.error("pnm-crlf-separator", "CRLF raster separator shifts samples");
+                return report;
+            }
+            let raster = &data[pos + 1..];
+            let bytes_per: u64 = if maxval > 255 { 2 } else { 1 };
+            if raster.len() as u64 != samples * bytes_per {
+                report.error(
+                    "pnm-raster-length",
+                    format!("{} raster byte(s) for {samples} sample(s)", raster.len()),
+                );
+                return report;
+            }
+            let over = if bytes_per == 1 {
+                raster.iter().any(|&v| v as u64 > maxval)
+            } else {
+                raster
+                    .chunks_exact(2)
+                    .any(|c| u16::from_be_bytes([c[0], c[1]]) as u64 > maxval)
+            };
+            if over {
+                report.error("pnm-sample-over-maxval", "sample exceeds maxval");
+            }
+        }
+        _ => {
+            // Plain P2/P3: exact sample count, digits only,
+            // each within maxval; trailing tokens are
+            // appended payload, not samples.
+            let mut count: u64 = 0;
+            loop {
+                while pos < data.len() && data[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos < data.len() && data[pos] == b'#' {
+                    while pos < data.len() && data[pos] != b'\n' {
+                        pos += 1;
+                    }
+                    continue;
+                }
+                if pos >= data.len() {
+                    break;
+                }
+                let start = pos;
+                while pos < data.len() && !data[pos].is_ascii_whitespace() && data[pos] != b'#' {
+                    pos += 1;
+                }
+                let token = &data[start..pos];
+                let value = if token.len() <= 10 && token.iter().all(|b| b.is_ascii_digit()) {
+                    std::str::from_utf8(token)
+                        .ok()
+                        .and_then(|t| t.parse::<u64>().ok())
+                } else {
+                    None
+                };
+                match value {
+                    Some(v) if v <= maxval => count += 1,
+                    Some(_) => {
+                        report.error("pnm-sample-over-maxval", "sample exceeds maxval");
+                        return report;
+                    }
+                    None => {
+                        report.error("pnm-bad-sample", "sample token is not a number");
+                        return report;
+                    }
+                }
+                if count > samples {
+                    report.error("pnm-trailing-samples", "more samples than geometry");
+                    return report;
+                }
+            }
+            if count != samples {
+                report.error(
+                    "pnm-sample-count",
+                    format!("{count} of {samples} sample(s) present"),
+                );
+            }
+        }
+    }
+    report
+}
+
+/// SVG audit: the static-image profile only. Script,
+/// event handlers, foreignObject, entities/external DTD
+/// and non-local references are active/external content
+/// an image audit must name, however the rasterizer
+/// skips them. Valid SVG previously audited as
+/// "unknown-format".
+pub fn audit_svg(data: &[u8]) -> AuditReport {
+    let mut report = AuditReport::new("SVG");
+    if data.len() > 1024 * 1024 {
+        report.error("svg-over-cap", "past the 1 MiB SVG decoder cap");
+        return report;
+    }
+    let text = String::from_utf8_lossy(data).to_ascii_lowercase();
+    for (needle, code, what) in [
+        ("<script", "svg-script", "script element"),
+        (
+            "<foreignobject",
+            "svg-foreign-object",
+            "foreignObject element",
+        ),
+        ("<!entity", "svg-entity", "ENTITY declaration"),
+    ] {
+        if text.contains(needle) {
+            report.error(code, format!("active content: {what}"));
+        }
+    }
+    if text.contains("<!doctype") && (text.contains("system") || text.contains("public")) {
+        // Only the doctype declaration itself: a text
+        // node saying "system" is not an external DTD.
+        if let Some(at) = text.find("<!doctype") {
+            let decl = &text[at..text[at..].find('>').map(|i| at + i).unwrap_or(text.len())];
+            if decl.contains("system") || decl.contains("public") {
+                report.error("svg-external-dtd", "external DTD reference");
+            }
+        }
+    }
+    // Event-handler attributes: whitespace + on<name> + '='.
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i].is_ascii_whitespace() && &bytes[i + 1..i + 3] == b"on" {
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            let mut k = j;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if j > i + 3 && k < bytes.len() && bytes[k] == b'=' {
+                report.error("svg-event-handler", "event-handler attribute");
+                break;
+            }
+        }
+        i += 1;
+    }
+    // href values must be local fragments or data:image.
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("href") {
+        let after = &rest[at + 4..];
+        let after = after.trim_start();
+        if let Some(after) = after.strip_prefix('=') {
+            let after = after.trim_start();
+            let value = after
+                .strip_prefix('"')
+                .and_then(|v| v.split('"').next())
+                .or_else(|| after.strip_prefix('\'').and_then(|v| v.split('\'').next()))
+                .unwrap_or("");
+            let value = value.trim();
+            if !value.is_empty() && !value.starts_with('#') && !value.starts_with("data:image/") {
+                report.error(
+                    "svg-external-reference",
+                    "href is not a local fragment or data:image",
+                );
+                break;
+            }
+        }
+        rest = &rest[at + 4..];
+    }
+    // CSS url(...) references likewise.
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("url(") {
+        let value = rest[at + 4..].trim_start().trim_start_matches(['"', '\'']);
+        if !value.starts_with('#') && !value.starts_with("data:image/") {
+            report.error("svg-external-reference", "url() is not a local fragment");
+            break;
+        }
+        rest = &rest[at + 4..];
+    }
+    if !report.has_errors() {
+        if let Err(e) = crate::decode_still(data) {
+            report.error("svg-decoder-rejects", e);
+        }
+    }
+    report
 }
 
 // ---------------------------------------------------------------- JPEG
@@ -2413,17 +2679,19 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                     Some(raw) if raw.len() == expected => {
                         // Filter bytes must be 0..=4 per row.
                         let mut off = 0usize;
-                        for row_len in
+                        'rows: for (row_len, repeat) in
                             crate::metadata::png_row_lens(w, h, bit_depth, color_type, interlace)
                         {
-                            if raw.get(off).is_none_or(|&f| f > 4) {
-                                report.error(
-                                    "png-bad-filter-byte",
-                                    "IDAT row filter byte is not 0..=4",
-                                );
-                                break;
+                            for _ in 0..repeat {
+                                if raw.get(off).is_none_or(|&f| f > 4) {
+                                    report.error(
+                                        "png-bad-filter-byte",
+                                        "IDAT row filter byte is not 0..=4",
+                                    );
+                                    break 'rows;
+                                }
+                                off += row_len; // row_len includes filter byte
                             }
-                            off += row_len; // row_len includes filter byte
                         }
                         if color_type == 3
                             && !crate::metadata::png_palette_indices_ok(
@@ -4476,25 +4744,51 @@ fn audit_tiff_like(data: &[u8], format: &'static str) -> AuditReport {
             queue.push((next, depth));
         }
     }
+    // Extent cross-checks are sweep-line, not pairwise:
+    // 100k identical strip segments (legal dedup) or 512k
+    // shared value extents made the pairwise loops
+    // quadratic (billions of iterations) in a cheap
+    // structural audit. Identical extents dedupe first;
+    // overlap findings cap once the verdict is established.
+    fn merged(mut extents: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+        extents.sort_unstable();
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in extents {
+            if end <= start {
+                continue;
+            }
+            match out.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => out.push((start, end)),
+            }
+        }
+        out
+    }
+    fn overlaps_any(merged: &[(usize, usize)], start: usize, end: usize) -> bool {
+        if end <= start {
+            return false;
+        }
+        let i = merged.partition_point(|&(_, e)| e <= start);
+        merged.get(i).is_some_and(|&(s, _)| s < end)
+    }
+    let ifd_merged = merged(ifd_extents.clone());
+    let segment_merged = merged(segment_extents.clone());
     // A value extent overlapping ANY directory (not just
     // its own entry array, and including the next-IFD
     // pointer field) reads parser geometry as field data.
+    // A value laid over pixel data reads pixels as fields.
+    let mut value_ifd_errors = 0usize;
+    let mut value_segment_errors = 0usize;
     for &(tag, _, _, start, end) in &value_extents {
-        if ifd_extents
-            .iter()
-            .any(|&(istart, iend)| start < iend && istart < end)
-        {
+        if value_ifd_errors < 16 && overlaps_any(&ifd_merged, start, end) {
+            value_ifd_errors += 1;
             report.error(
                 "tiff-value-overlaps-ifd",
                 format!("tag {tag} value extent overlaps a directory"),
             );
         }
-        // A value laid over pixel data (its own page's or
-        // another's) reads pixels as field data.
-        if segment_extents
-            .iter()
-            .any(|&(sstart, send)| start < send && sstart < end)
-        {
+        if value_segment_errors < 16 && overlaps_any(&segment_merged, start, end) {
+            value_segment_errors += 1;
             report.error(
                 "tiff-value-overlaps-segment",
                 format!("tag {tag} value extent overlaps pixel data"),
@@ -4504,43 +4798,69 @@ fn audit_tiff_like(data: &[u8], format: &'static str) -> AuditReport {
     // Partially shared value extents: two fields sharing
     // some but not all bytes. Exactly identical extents of
     // the same type/count are writer dedup and stay legal.
-    for i in 0..value_extents.len() {
-        for j in i + 1..value_extents.len() {
-            let (tag_a, typ_a, n_a, start_a, end_a) = value_extents[i];
-            let (tag_b, typ_b, n_b, start_b, end_b) = value_extents[j];
-            if start_a < end_b
-                && start_b < end_a
-                && !(start_a == start_b && end_a == end_b && typ_a == typ_b && n_a == n_b)
-            {
-                report.error(
-                    "tiff-value-extents-overlap",
-                    format!("tags {tag_a} and {tag_b} value extents partially overlap"),
-                );
+    {
+        let mut extents = value_extents.clone();
+        extents.sort_unstable_by_key(|&(tag, typ, n, start, end)| (start, end, typ, n, tag));
+        extents.dedup_by(|a, b| a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.4 == b.4);
+        let mut active: Vec<(u16, u16, u64, usize, usize)> = Vec::new();
+        let mut errors = 0usize;
+        'values: for extent in extents {
+            let (tag_b, typ_b, n_b, start_b, end_b) = extent;
+            active.retain(|&(_, _, _, _, end_a)| end_a > start_b);
+            for &(tag_a, typ_a, n_a, start_a, end_a) in &active {
+                if start_a < end_b
+                    && start_b < end_a
+                    && !(start_a == start_b && end_a == end_b && typ_a == typ_b && n_a == n_b)
+                {
+                    errors += 1;
+                    report.error(
+                        "tiff-value-extents-overlap",
+                        format!("tags {tag_a} and {tag_b} value extents partially overlap"),
+                    );
+                    if errors >= 16 {
+                        break 'values;
+                    }
+                }
             }
+            active.push(extent);
         }
     }
     // Segments against each other: partial overlap (or
     // containment with a different length) decodes the same
     // bytes as two row ranges. An exactly repeated segment
     // is the deliberate dedup form and stays legal.
-    for i in 0..segment_extents.len() {
-        for j in i + 1..segment_extents.len() {
-            let (a, b) = (segment_extents[i], segment_extents[j]);
-            if a.0 < b.1 && b.0 < a.1 && a != b {
-                report.error(
-                    "tiff-segments-overlap",
-                    "pixel segments partially overlap each other",
-                );
+    {
+        let mut extents = segment_extents.clone();
+        extents.sort_unstable();
+        extents.dedup();
+        let mut active: Vec<(usize, usize)> = Vec::new();
+        let mut errors = 0usize;
+        'segments: for b in extents {
+            active.retain(|&(_, end)| end > b.0);
+            for &a in &active {
+                if a.0 < b.1 && b.0 < a.1 && a != b {
+                    errors += 1;
+                    report.error(
+                        "tiff-segments-overlap",
+                        "pixel segments partially overlap each other",
+                    );
+                    if errors >= 16 {
+                        break 'segments;
+                    }
+                }
             }
+            active.push(b);
         }
     }
     // A segment laid over any directory reads parser
     // geometry as pixels.
+    let mut segment_ifd_errors = 0usize;
     for &(start, end) in &segment_extents {
-        if ifd_extents
-            .iter()
-            .any(|&(istart, iend)| start < iend && istart < end)
-        {
+        if segment_ifd_errors >= 16 {
+            break;
+        }
+        if overlaps_any(&ifd_merged, start, end) {
+            segment_ifd_errors += 1;
             report.error(
                 "tiff-segment-overlaps-ifd",
                 "pixel segment extent overlaps a directory",

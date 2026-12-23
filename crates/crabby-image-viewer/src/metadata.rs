@@ -145,19 +145,25 @@ impl XmpMetadata {
 /// (raw TIFF/XMP/IIM) are not gated here.
 pub(crate) fn container_has_image(data: &[u8]) -> bool {
     if data.starts_with(&[0xFF, 0xD8]) {
-        let (mut sof, mut sos) = (false, false);
+        let (mut sof, mut sos, mut scan_before_frame) = (false, false, false);
         let ok = walk_jpeg_segments_pub(data, &mut |marker, _| {
             if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
                 sof = true;
             }
             if marker == 0xDA {
+                // A scan before any frame is not an image
+                // a decoder can open, however complete the
+                // segment walk looks afterwards.
+                if !sof {
+                    scan_before_frame = true;
+                }
                 sos = true;
             }
         });
-        ok && sof && sos
+        ok && sof && sos && !scan_before_frame
     } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         let mut pos = 8usize;
-        let (mut idat, mut iend) = (false, false);
+        let (mut ihdr, mut idat, mut iend) = (false, false, false);
         while pos + 8 <= data.len() {
             let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
             let kind = &data[pos + 4..pos + 8];
@@ -167,16 +173,36 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
             if end > data.len() {
                 return false;
             }
+            if pos == 8 {
+                // IHDR must be first, exact-sized, CRC-valid
+                // and claim a real geometry: IDAT+IEND alone
+                // reported metadata for a non-image.
+                if kind != b"IHDR" || len != 13 {
+                    return false;
+                }
+                let stored = u32::from_be_bytes(data[end - 4..end].try_into().unwrap());
+                if crate::hostile::crc32(&data[pos + 4..pos + 8 + len]) != stored {
+                    return false;
+                }
+                let w = u32::from_be_bytes(data[pos + 8..pos + 12].try_into().unwrap());
+                let h = u32::from_be_bytes(data[pos + 12..pos + 16].try_into().unwrap());
+                if w == 0 || h == 0 {
+                    return false;
+                }
+                ihdr = true;
+            }
             if kind == b"IDAT" && len > 0 {
                 idat = true;
             }
             if kind == b"IEND" {
-                iend = true;
+                // Exact end: bytes after IEND are appended
+                // data the claim does not describe.
+                iend = len == 0 && end == data.len();
                 break;
             }
             pos = end;
         }
-        idat && iend
+        ihdr && idat && iend
     } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         let Some(end) = webp_exact_end(data) else {
             return false;
@@ -1151,14 +1177,48 @@ fn normalize_xml(xml: &str) -> String {
     // doctype internal subset is not a packet field.
     // Unterminated constructs drop the rest of the packet
     // rather than leaking their contents as fields.
+    // Quoted-attribute context is tracked: markup inside
+    // an attribute value is not markup, and a raw '<'
+    // there is malformed XML — stripping the "comment"
+    // fabricated field values (xmp:Label="Red<!--x-->Blue"
+    // read as RedBlue). Malformed input drops the rest.
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
+    let mut in_tag = false;
+    let mut quote: Option<char> = None;
     loop {
         let Some(at) = rest.find('<') else {
             out.push_str(rest);
             return out;
         };
+        // Advance tag/quote state over the text before '<'.
+        for c in rest[..at].chars() {
+            match quote {
+                Some(q) => {
+                    if c == q {
+                        quote = None;
+                    }
+                }
+                None => match c {
+                    '>' if in_tag => in_tag = false,
+                    '"' | '\'' if in_tag => quote = Some(c),
+                    _ => {}
+                },
+            }
+        }
+        if quote.is_some() {
+            // Raw '<' inside an attribute value.
+            out.push_str(&rest[..at]);
+            return out;
+        }
         let tail = &rest[at..];
+        if in_tag {
+            // '<' inside a tag but outside quotes is not a
+            // construct start; copy it and stay in the tag.
+            out.push_str(&rest[..=at]);
+            rest = &rest[at + 1..];
+            continue;
+        }
         let (terminator, is_cdata) = if tail.starts_with("<![CDATA[") {
             ("]]>", true)
         } else if tail.starts_with("<!--") {
@@ -1186,6 +1246,9 @@ fn normalize_xml(xml: &str) -> String {
                 None => return out,
             }
         } else {
+            // A tag start (or stray '<' in text): copy it;
+            // quote tracking applies until the closing '>'.
+            in_tag = true;
             out.push_str(&rest[..=at]);
             rest = &rest[at + 1..];
             continue;
@@ -2871,7 +2934,7 @@ fn adler32(data: &[u8]) -> u32 {
 fn validate_png_zlib(
     stream: &[u8],
     expected: usize,
-    row_lens: &[usize],
+    row_lens: &[(usize, u64)],
     palette: Option<(u32, u32, u8, u8, usize)>,
     what: &str,
 ) -> Result<(), String> {
@@ -2895,14 +2958,16 @@ fn validate_png_zlib(
     // decoder can read.
     {
         let mut at = 0usize;
-        for &row_len in row_lens {
-            match out.get(at) {
-                Some(&filter) if filter <= 4 => {}
-                _ => {
-                    return Err(format!("{what}: PNG row filter byte is not 0..=4"));
+        for &(row_len, repeat) in row_lens {
+            for _ in 0..repeat {
+                match out.get(at) {
+                    Some(&filter) if filter <= 4 => {}
+                    _ => {
+                        return Err(format!("{what}: PNG row filter byte is not 0..=4"));
+                    }
                 }
+                at += row_len;
             }
-            at += row_len;
         }
     }
     if let Some((w, h, depth, interlace, entries)) = palette {
@@ -3269,13 +3334,16 @@ pub(crate) fn png_palette_indices_ok(
     at == raw.len()
 }
 
+/// Row lengths as (length, repeat) runs: materialising
+/// one usize per row allocated 1.6 GB for a 1x200M
+/// depth-1 header before the IDAT stream was inspected.
 pub(crate) fn png_row_lens(
     w: u32,
     h: u32,
     bit_depth: u8,
     color_type: u8,
     interlace: u8,
-) -> Vec<usize> {
+) -> Vec<(usize, u64)> {
     let channels: u64 = match color_type {
         0 | 3 => 1,
         2 => 3,
@@ -3299,11 +3367,11 @@ pub(crate) fn png_row_lens(
             let pw = (w as u64).saturating_sub(x0).div_ceil(dx);
             let ph = (h as u64).saturating_sub(y0).div_ceil(dy);
             if pw > 0 && ph > 0 {
-                rows.extend(std::iter::repeat_n(row(pw), ph as usize));
+                rows.push((row(pw), ph));
             }
         }
-    } else {
-        rows.extend(std::iter::repeat_n(row(w as u64), h as usize));
+    } else if h > 0 {
+        rows.push((row(w as u64), h as u64));
     }
     rows
 }
@@ -3881,6 +3949,12 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
         if first && kind != b"IHDR" {
             return Err("strip metadata: PNG does not start with IHDR".into());
         }
+        // Chunk types are four ASCII letters with the
+        // reserved bit (third letter) uppercase; anything
+        // else audits as an error and must not be certified.
+        if !kind.iter().all(|b| b.is_ascii_alphabetic()) || kind[2].is_ascii_lowercase() {
+            return Err("strip metadata: PNG chunk type is not valid".into());
+        }
         first = false;
         let stored_crc = u32::from_be_bytes(data[end - 4..end].try_into().unwrap());
         if png_crc32(kind, &data[pos + 8..end - 4]) != stored_crc {
@@ -4098,6 +4172,12 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
                     | b"pHYs"
                     | b"cICP"
             );
+        // A palette image whose only PLTE is late would
+        // strip to a colour-type-3 PNG with no PLTE, which
+        // own audit/decoder reject: refuse, as embed does.
+        if late_colour && kind == b"PLTE" && color_type == 3 {
+            return Err("strip metadata: PNG PLTE chunk appears after IDAT".into());
+        }
         let label: Option<std::borrow::Cow<'static, str>> = if late_colour {
             Some(format!("late {} chunk", String::from_utf8_lossy(kind)).into())
         } else if iccp_malformed {
@@ -4275,6 +4355,8 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
     let mut seen_vp8x = false;
     let mut seen_anim = false;
     let mut seen_anmf = false;
+    let mut seen_still = false;
+    let mut kept_extended = false;
     let mut seen_singletons: Vec<[u8; 4]> = Vec::new();
     while pos + 8 <= end_limit {
         let kind = &data[pos..pos + 4];
@@ -4332,6 +4414,7 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
         }
         if matches!(kind, b"VP8 " | b"VP8L") && len > 0 {
             seen_image = true;
+            seen_still = true;
         }
         // Duplicate singleton/image chunks: a second VP8
         // carrying a secret was certified clean (audit
@@ -4371,6 +4454,9 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
                 }
             }
             None => {
+                if matches!(kind, b"ANIM" | b"ANMF" | b"ALPH" | b"ICCP") {
+                    kept_extended = true;
+                }
                 if kind == b"ANMF" {
                     // Nested subchunks after the 16-byte frame
                     // header: only ALPH/VP8 /VP8L belong there.
@@ -4444,8 +4530,13 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
     if !seen_image {
         return Err("strip metadata: WebP has no image chunk".into());
     }
-    if !seen_vp8x && seen_singletons.iter().any(|k| k == b"ALPH") {
-        return Err("strip metadata: WebP ALPH chunk without VP8X".into());
+    // Still+animation and extended chunks without VP8X
+    // strip to output own audit rejects.
+    if seen_still && seen_anim {
+        return Err("strip metadata: WebP has both a still image and animation".into());
+    }
+    if !seen_vp8x && kept_extended {
+        return Err("strip metadata: WebP extended chunk without VP8X".into());
     }
     // VP8X flags must describe the chunks that remain: a
     // header claiming ICC/alpha/animation with no such
@@ -5024,6 +5115,9 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
             .ok_or("embed XMP: truncated PNG chunk")?;
         if first && kind != b"IHDR" {
             return Err("embed XMP: PNG does not start with IHDR".into());
+        }
+        if !kind.iter().all(|b| b.is_ascii_alphabetic()) || kind[2].is_ascii_lowercase() {
+            return Err("embed XMP: PNG chunk type is not valid".into());
         }
         first = false;
         let stored_crc = u32::from_be_bytes(data[end - 4..end].try_into().unwrap());

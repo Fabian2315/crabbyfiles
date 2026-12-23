@@ -93,11 +93,15 @@ impl ViewTransform {
     /// Where the rotated image lands on screen (logical px).
     pub fn display_rect(&self, vp: Rect, img_w: u32, img_h: u32) -> Rect {
         let (dw, dh) = self.displayed_size(img_w, img_h);
-        let c = vp.center();
-        let sane = |v: f32| if v.is_finite() { v } else { 0.0 };
+        // f64 centre/pan math, clamped finite: finite
+        // forged pan/viewport near f32::MAX overflowed
+        // to inf geometry, and an overflowing centre
+        // silently teleported the rect to the origin.
+        let sane = |v: f32| if v.is_finite() { v as f64 } else { 0.0 };
+        let clamp = |v: f64| v.clamp(-1.0e38, 1.0e38) as f32;
         Rect::new(
-            sane(c.x) + sane(self.pan.x) - dw / 2.0,
-            sane(c.y) + sane(self.pan.y) - dh / 2.0,
+            clamp(sane(vp.x()) + sane(vp.width()) / 2.0 + sane(self.pan.x) - dw as f64 / 2.0),
+            clamp(sane(vp.y()) + sane(vp.height()) / 2.0 + sane(self.pan.y) - dh as f64 / 2.0),
             dw,
             dh,
         )

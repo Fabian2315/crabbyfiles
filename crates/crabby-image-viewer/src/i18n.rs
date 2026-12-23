@@ -34,6 +34,12 @@ impl Locale {
         // is exact: empty subtags/modifiers (`fr@`,
         // `fr--FR`) are not locales a writer produced.
         let s = s.trim();
+        // No locale name is anywhere near this long; the
+        // cap keeps junk input from allocating a subtag
+        // vec proportional to its size.
+        if s.len() > 256 {
+            return None;
+        }
         let (base, modifier) = match s.split_once('@') {
             Some((base, modifier)) => (base, Some(modifier)),
             None => (s, None),
@@ -64,9 +70,16 @@ impl Locale {
         // Sequence: optional script, optional region,
         // then variants; repeated regions/scripts
         // (fr-FR-FR) are junk.
+        // Reject over-long chains before the loop: it
+        // lowercased and linearly searched every distinct
+        // variant even after shape_ok was already false,
+        // quadratic on junk input.
+        if subtags.len() > 12 {
+            return None;
+        }
         let mut stage = 0u8; // 0 script, 1 region, 2 variant
         let mut seen_variants: Vec<String> = Vec::new();
-        let mut shape_ok = subtags.len() <= 12;
+        let mut shape_ok = true;
         let mut ext_singletons: Vec<String> = Vec::new();
         let mut in_extension = false;
         let mut ext_has_subtag = false;
