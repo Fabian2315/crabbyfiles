@@ -758,10 +758,16 @@ fn clap_fits_canvas(
 /// named item declared in `iinf`, no self-references or
 /// reference cycles, `thmb`/`auxl`/`cdsc`/`prem` naming
 /// exactly one item in a role its item type can fill, a
-/// grid's `dimg` count equal to its rows x columns, and
-/// a `clap`'s signed centre offsets keeping its crop
-/// inside its own item's canvas (the largest `ispe` when
-/// no association ties it to an item). A malformed box
+/// grid/overlay item naming its `dimg` inputs (a grid's
+/// count equal to its rows x columns, its tiles coded
+/// image items, no derivation input a metadata item), an
+/// `auxC` exactly formed, singleton per item, and only
+/// associated to an auxiliary (`auxl` source) item, an
+/// `ispe` associated to a derived item equal to its
+/// output canvas, and a `clap`'s signed centre offsets
+/// keeping its crop inside its own item's canvas (the
+/// largest `ispe` when no association ties it to an
+/// item). A malformed box
 /// anywhere on the walk fails closed.
 fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     isobmff_image_mime(bytes)?;
@@ -903,6 +909,33 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                                                     field(7),
                                                 ),
                                             ));
+                                        }
+                                        // Auxiliary type: full box
+                                        // version/flags zero, then a
+                                        // NUL-terminated aux_type URN
+                                        // and optional subtype bytes.
+                                        // An unterminated or empty
+                                        // URN names no auxiliary type
+                                        // a decoder can agree on.
+                                        b"auxC" => {
+                                            if prop_bytes.len() < 6
+                                                || prop_bytes[..4] != [0, 0, 0, 0]
+                                            {
+                                                return None;
+                                            }
+                                            let aux_type = &prop_bytes[4..];
+                                            let Some(nul) = aux_type.iter().position(|b| *b == 0)
+                                            else {
+                                                return None;
+                                            };
+                                            let urn = &aux_type[..nul];
+                                            if urn.is_empty()
+                                                || std::str::from_utf8(urn).is_err()
+                                                || urn.iter().any(|b| *b < 0x20 || *b == 0x7F)
+                                            {
+                                                return None;
+                                            }
+                                            props.push((*b"auxC", IpcoProp::Other));
                                         }
                                         _ => props.push((kind.try_into().ok()?, IpcoProp::Other)),
                                     }
@@ -1072,17 +1105,33 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
     let mut clap_items: Vec<Vec<usize>> = vec![Vec::new(); props.len()];
     let mut item_rotated: Vec<bool> = vec![false; items.len()];
+    let mut auxc_items: Vec<u32> = Vec::new();
     for (item_id, index, _) in &associations {
         let at = item_at(*item_id)?;
         let (kind, prop) = props.get(index - 1)?;
-        if matches!(kind, b"ispe" | b"clap" | b"irot" | b"imir") {
+        if matches!(kind, b"ispe" | b"clap" | b"irot" | b"imir" | b"auxC") {
             singletons.push((*item_id, *kind));
         }
         if kind == b"irot" {
             item_rotated[at] = true;
         }
+        if kind == b"auxC" {
+            auxc_items.push(*item_id);
+        }
         match prop {
-            IpcoProp::Ispe(w, h) => item_canvas[at] = Some((*w, *h)),
+            IpcoProp::Ispe(w, h) => {
+                // An ispe associated to a derived item
+                // states that item's own geometry, so it
+                // must equal the grid/overlay output
+                // canvas, not a tile size.
+                if let Some((_, _, canvas, _)) = derived_dims.iter().find(|(id, ..)| id == item_id)
+                {
+                    if canvas != &(*w, *h) {
+                        return None;
+                    }
+                }
+                item_canvas[at] = Some((*w, *h));
+            }
             IpcoProp::Clap(..) => clap_items[index - 1].push(at),
             IpcoProp::Other => {}
         }
@@ -1161,6 +1210,18 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                         return None;
                     }
                 }
+                // A derivation input is an image item, not
+                // metadata. Grid tiles are coded image
+                // items, not nested derivations; identity
+                // and overlay inputs may legitimately be
+                // derived (an iden wrapping a grid, an
+                // overlay layer that is itself derived),
+                // with cycles refused by the graph below.
+                b"dimg" => {
+                    if is_metadata(to_type) || (from_type == b"grid" && is_derived(to_type)) {
+                        return None;
+                    }
+                }
                 _ => {}
             }
             if matches!(kind, b"auxl" | b"thmb" | b"dimg" | b"cdsc") {
@@ -1201,6 +1262,29 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         .any(|id| auxiliary_items.contains(id))
     {
         return None; // auxiliary images are not thumbnails
+    }
+    // A grid/overlay item whose canvas counts toward the
+    // reported geometry must name its input items: a
+    // derived canvas with no dimg reference has no tiles
+    // or layers a decoder could compose it from, however
+    // bounded the canvas is. (Identity/tone-map/sample-
+    // transform items state no canvas here, so an orphan
+    // one cannot inflate the reported geometry; their
+    // dimg arity is checked above when present.)
+    for (item_id, ..) in &derived_dims {
+        if !references
+            .iter()
+            .any(|(kind, from, _)| kind == b"dimg" && from == item_id)
+        {
+            return None;
+        }
+    }
+    // An auxC association claims an auxiliary type for
+    // its item, so that item must actually be an
+    // auxiliary image: the source of an auxl reference.
+    // An unassociated auxC names no item and is inert.
+    if auxc_items.iter().any(|id| !auxiliary_items.contains(id)) {
+        return None;
     }
     // Iterative three-colour cycle check (the graph is
     // bounded by the item/reference caps above; a deep
@@ -5372,16 +5456,22 @@ mod proof223b_tests {
     /// `ispe`. `iloc_mode`: 0 = correct extent, 1 = no iloc,
     /// 2 = extent past EOF, 3 = extent length truncated.
     fn heic_derived(item_type: &[u8; 4], payload: &[u8], iloc_mode: u8) -> Vec<u8> {
+        // Coded tile/constituent items the derived item
+        // names via dimg (proof223g: a grid/overlay canvas
+        // with no named inputs is not a valid cover).
+        let inputs: u16 = if item_type == b"grid" {
+            (payload[2] as u16 + 1) * (payload[3] as u16 + 1)
+        } else {
+            1
+        };
         let build = |extent_offset: u32, extent_len: u32| -> Vec<u8> {
-            let mut infe_body = vec![2u8, 0, 0, 0]; // version 2
-            infe_body.extend_from_slice(&1u16.to_be_bytes()); // item_ID
-            infe_body.extend_from_slice(&0u16.to_be_bytes()); // protection
-            infe_body.extend_from_slice(item_type);
-            infe_body.push(0); // item_name
-            let mut iinf_body = vec![0u8, 0, 0, 0]; // full box
-            iinf_body.extend_from_slice(&1u16.to_be_bytes()); // entry_count
-            iinf_body.extend_from_slice(&bx(b"infe", &infe_body));
-            let mut meta_children = bx(b"iinf", &iinf_body);
+            let mut items: Vec<(u16, &[u8; 4])> = vec![(1, item_type)];
+            for id in 2..=inputs + 1 {
+                items.push((id, b"hvc1"));
+            }
+            let mut meta_children = e_iinf(&items);
+            let tile_ids: Vec<u32> = (2..=inputs as u32 + 1).collect();
+            meta_children.extend_from_slice(&e_iref(0, &[(b"dimg", 1, &tile_ids)]));
             if iloc_mode != 1 {
                 let mut iloc_body = vec![0u8, 0, 0, 0]; // version 0
                 iloc_body.push(0x44); // offset_size=4, length_size=4
@@ -6205,5 +6295,232 @@ mod proof223b_tests {
             cover_from("image/heic", &build(&bomb)).is_none(),
             "auxl count bomb"
         );
+    }
+
+    // ---- proof223g seeded helpers ----
+    /// HEIC whose item 1 is a derived item with `payload`
+    /// located via iloc; `iref`/`ipma` optional, `props`
+    /// is the raw ipco content.
+    fn g_heic(
+        items: &[(u16, &[u8; 4])],
+        payload: &[u8],
+        iref: Option<&[u8]>,
+        props: &[u8],
+        ipma: &[u8],
+    ) -> Vec<u8> {
+        let make = |extent_offset: u32| -> Vec<u8> {
+            let mut meta = e_iinf(items);
+            let mut iloc_body = vec![0u8, 0, 0, 0];
+            iloc_body.push(0x44);
+            iloc_body.push(0x00);
+            iloc_body.extend_from_slice(&1u16.to_be_bytes());
+            iloc_body.extend_from_slice(&1u16.to_be_bytes());
+            iloc_body.extend_from_slice(&0u16.to_be_bytes());
+            iloc_body.extend_from_slice(&1u16.to_be_bytes());
+            iloc_body.extend_from_slice(&extent_offset.to_be_bytes());
+            iloc_body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            meta.extend_from_slice(&bx(b"iloc", &iloc_body));
+            if let Some(iref) = iref {
+                meta.extend_from_slice(iref);
+            }
+            meta.extend_from_slice(&e_iprp(props, ipma));
+            let mut out = bx(b"ftyp", b"heic\0\0\0\0heicmif1");
+            let mut meta_payload = vec![0u8, 0, 0, 0];
+            meta_payload.extend_from_slice(&meta);
+            out.extend_from_slice(&bx(b"meta", &meta_payload));
+            out
+        };
+        let offset = (make(0).len() + 8) as u32;
+        let mut out = make(offset);
+        out.extend_from_slice(&bx(b"mdat", payload));
+        out
+    }
+    fn g_auxc(version: u8, flags: u8, aux_type: &[u8], subtype: &[u8]) -> Vec<u8> {
+        let mut body = vec![version, 0, 0, flags];
+        body.extend_from_slice(aux_type);
+        body.extend_from_slice(subtype);
+        bx(b"auxC", &body)
+    }
+
+    #[test]
+    fn proof223g_heif_derived_dimg_completeness() {
+        // Grid item 1: 1 row x 2 cols, 1024x512 canvas.
+        // 2,3 coded tiles; 4 Exif; 5 identity-derived;
+        // 6 coded; 7 thumbnail candidate.
+        let items = [
+            (1u16, b"grid" as &[u8; 4]),
+            (2, b"hvc1"),
+            (3, b"hvc1"),
+            (4, b"Exif"),
+            (5, b"iden"),
+            (6, b"hvc1"),
+            (7, b"hvc1"),
+        ];
+        let payload = grid_payload(1, 1, 2, 1024, 512);
+        let grid = |iref: Option<&[u8]>| g_heic(&items, &payload, iref, &ispe(512, 512), &[]);
+        // Valid: dimg names exactly the two coded tiles;
+        // an identity item may also wrap the whole grid
+        // (derived input to iden is legitimate nesting).
+        let ok = e_iref(0, &[(b"dimg", 1, &[2, 3])]);
+        assert!(
+            cover_from("image/heic", &grid(Some(&ok))).is_some(),
+            "grid with tiles"
+        );
+        let ok_iden = e_iref(0, &[(b"dimg", 1, &[2, 3]), (b"dimg", 5, &[1])]);
+        assert!(
+            cover_from("image/heic", &grid(Some(&ok_iden))).is_some(),
+            "iden wrapping grid"
+        );
+        for bad in [
+            // A grid canvas with no dimg at all is not a
+            // decodable cover, however bounded the canvas:
+            // no tile items are named as its inputs. An
+            // iref carrying only other references (here a
+            // thumbnail of the grid) does not supply them.
+            None,
+            Some(e_iref(0, &[(b"thmb", 7, &[1])])),
+            // Tile count exact but a tile is a metadata
+            // item, or another derivation (iden of a coded
+            // item, acyclic): grid tiles are coded image
+            // items, not metadata or nested derivations.
+            Some(e_iref(0, &[(b"dimg", 1, &[2, 4])])),
+            Some(e_iref(0, &[(b"dimg", 1, &[2, 5]), (b"dimg", 5, &[6])])),
+            // Identity derivation whose one input is Exif.
+            Some(e_iref(0, &[(b"dimg", 1, &[2, 3]), (b"dimg", 5, &[4])])),
+        ] {
+            assert!(
+                cover_from("image/heic", &grid(bad.as_deref())).is_none(),
+                "bad grid dimg {bad:?}"
+            );
+        }
+        // Overlay item 1, 800x600: constituents may be a
+        // coded item and an identity derivation, but the
+        // overlay must name at least its dimg inputs, and
+        // a metadata constituent is not an image layer.
+        let iovl_items = [
+            (1u16, b"iovl" as &[u8; 4]),
+            (2, b"hvc1"),
+            (3, b"iden"),
+            (4, b"hvc1"),
+            (5, b"mime"),
+        ];
+        let mut iovl = vec![0u8, 1];
+        iovl.extend_from_slice(&[0; 8]);
+        iovl.extend_from_slice(&800u32.to_be_bytes());
+        iovl.extend_from_slice(&600u32.to_be_bytes());
+        let overlay = |iref: Option<&[u8]>| g_heic(&iovl_items, &iovl, iref, &ispe(800, 600), &[]);
+        let ok = e_iref(0, &[(b"dimg", 1, &[2, 3]), (b"dimg", 3, &[4])]);
+        assert!(
+            cover_from("image/heic", &overlay(Some(&ok))).is_some(),
+            "iovl with constituents"
+        );
+        for bad in [None, Some(e_iref(0, &[(b"dimg", 1, &[2, 5])]))] {
+            assert!(
+                cover_from("image/heic", &overlay(bad.as_deref())).is_none(),
+                "bad iovl dimg {bad:?}"
+            );
+        }
+        // An ispe associated to the grid item states the
+        // grid's own geometry: it must equal the output
+        // canvas, not a tile size. Matching ispe passes.
+        let ok_ipma = e_ipma(0, 0, &[(1, &[(true, 1)])]);
+        let matching = g_heic(
+            &items,
+            &payload,
+            Some(&e_iref(0, &[(b"dimg", 1, &[2, 3])])),
+            &ispe(1024, 512),
+            &ok_ipma,
+        );
+        assert!(
+            cover_from("image/heic", &matching).is_some(),
+            "grid ispe equals canvas"
+        );
+        let mismatched = g_heic(
+            &items,
+            &payload,
+            Some(&e_iref(0, &[(b"dimg", 1, &[2, 3])])),
+            &ispe(512, 512),
+            &ok_ipma,
+        );
+        assert!(
+            cover_from("image/heic", &mismatched).is_none(),
+            "grid ispe is a tile size, not the canvas"
+        );
+    }
+
+    #[test]
+    fn proof223g_heif_auxc_association_exact() {
+        // 1 coded master, 2 coded auxiliary (alpha), 3
+        // coded thumbnail candidate. props: ispe, auxC.
+        let items = [(1u16, b"hvc1" as &[u8; 4]), (2, b"hvc1"), (3, b"hvc1")];
+        let alpha = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0";
+        let build = |props: &[u8], ipma: &[u8], iref: &[u8]| -> Vec<u8> {
+            let mut meta = e_iinf(&items);
+            meta.extend_from_slice(iref);
+            meta.extend_from_slice(&e_iprp(props, ipma));
+            e_heic(&meta)
+        };
+        let auxl = e_iref(0, &[(b"auxl", 2, &[1])]);
+        let mut props = ispe(640, 480);
+        props.extend_from_slice(&g_auxc(0, 0, alpha, &[]));
+        // Valid: auxC associated to the auxiliary item
+        // (the auxl source), with or without a subtype;
+        // an unassociated auxC in ipco names no item and
+        // is inert, like an unassociated clap.
+        let on_aux = e_ipma(0, 0, &[(2, &[(false, 2)])]);
+        assert!(
+            cover_from("image/heic", &build(&props, &on_aux, &auxl)).is_some(),
+            "auxC on auxiliary item"
+        );
+        let mut props_sub = ispe(640, 480);
+        props_sub.extend_from_slice(&g_auxc(0, 0, alpha, &[1, 2, 3]));
+        assert!(
+            cover_from("image/heic", &build(&props_sub, &on_aux, &auxl)).is_some(),
+            "auxC with subtype"
+        );
+        assert!(
+            cover_from("image/heic", &build(&props, &[], &auxl)).is_some(),
+            "unassociated auxC"
+        );
+        // auxC on the master, or on an item with no auxl
+        // reference at all, claims an auxiliary type for
+        // an item that is not an auxiliary image.
+        let on_master = e_ipma(0, 0, &[(1, &[(false, 2)])]);
+        assert!(
+            cover_from("image/heic", &build(&props, &on_master, &auxl)).is_none(),
+            "auxC on master"
+        );
+        assert!(
+            cover_from("image/heic", &build(&props, &on_aux, &[])).is_none(),
+            "auxC without auxl"
+        );
+        // Two auxC properties on one auxiliary item: its
+        // auxiliary type is ambiguous, not either URN.
+        let mut props_two = props.clone();
+        props_two.extend_from_slice(&g_auxc(0, 0, b"urn:example:depth\0", &[]));
+        let two_on_aux = e_ipma(0, 0, &[(2, &[(false, 2), (false, 3)])]);
+        assert!(
+            cover_from("image/heic", &build(&props_two, &two_on_aux, &auxl)).is_none(),
+            "two auxC one item"
+        );
+        // Malformed auxC payloads fail closed wherever
+        // they sit: bad version/flags, aux_type with no
+        // NUL terminator, empty aux_type, non-UTF-8
+        // aux_type.
+        for bad_auxc in [
+            g_auxc(1, 0, alpha, &[]),
+            g_auxc(0, 1, alpha, &[]),
+            g_auxc(0, 0, b"urn:example:alpha", &[]),
+            g_auxc(0, 0, b"\0", &[]),
+            g_auxc(0, 0, b"urn:\xff\0", &[]),
+            bx(b"auxC", &[0, 0, 0]),
+        ] {
+            let mut bad_props = ispe(640, 480);
+            bad_props.extend_from_slice(&bad_auxc);
+            assert!(
+                cover_from("image/heic", &build(&bad_props, &on_aux, &auxl)).is_none(),
+                "bad auxC {bad_auxc:?}"
+            );
+        }
     }
 }
