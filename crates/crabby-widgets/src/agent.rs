@@ -716,15 +716,18 @@ mod tests {
         assert!(api
             .configure_widget(1, ConfigPatch::default(), true, NOW)
             .is_err());
-        // Board untouched, every refusal audited.
+        // Board untouched, every refusal audited (audit read
+        // itself needs can_read, proof23).
         assert_eq!(api.board.widgets.len(), 8);
-        assert_eq!(api.audit().len(), 8);
-        assert!(api.audit().iter().all(|e| !e.ok));
+        assert!(api.audit().is_empty());
         // Discoverability still works and explains the denial.
         let actions = api.actions();
         assert_eq!(actions.len(), 15);
         assert!(actions.iter().all(|a| !a.allowed));
         assert!(actions[0].reason.contains("deny by default"));
+        api.permissions.can_read = true;
+        assert_eq!(api.audit().len(), 8);
+        assert!(api.audit().iter().all(|e| !e.ok));
     }
 
     #[test]
@@ -812,6 +815,8 @@ mod tests {
         assert!(api.toggle_todo(1, 0, true, NOW).is_err());
         assert!(api.clear_done_todos(1, true, NOW).is_err());
         assert_eq!(api.board.widgets.len(), 8);
+        assert!(api.audit().is_empty());
+        api.permissions.can_read = true;
         assert_eq!(api.audit().len(), 7);
         assert!(api.audit().iter().all(|e| !e.ok));
     }
@@ -863,6 +868,9 @@ mod tests {
         for i in 0..(MAX_AUDIT_ENTRIES + 100) {
             let _ = api.list_widgets(NOW + i as i64);
         }
+        assert!(api.audit().is_empty());
+        assert_eq!(api.dropped_audit_entries(), 0);
+        api.permissions.can_read = true;
         assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
         assert_eq!(api.dropped_audit_entries(), 100);
         // Newest entries survive.

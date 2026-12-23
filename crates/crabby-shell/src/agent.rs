@@ -7581,6 +7581,10 @@ mod tests {
         assert!(api.privacy_overview(1).is_err());
         assert!(api.list_app_permissions().is_err());
         assert!(api.recent_permission_access(None, 5, 2).is_err());
+        // Audit itself is gated by can_read (proof23); the
+        // refusals are still recorded for a reader.
+        assert!(api.audit().is_empty());
+        api.permissions.can_read = true;
         assert!(api.audit().iter().any(|e| !e.ok));
     }
 

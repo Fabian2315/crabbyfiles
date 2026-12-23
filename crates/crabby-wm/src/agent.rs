@@ -736,10 +736,13 @@ mod tests {
         let id = api.wm.windows[0].id;
         assert!(api.focus(id, 1).is_err());
         assert!(api.close(id, true, 1).is_err());
-        // Denied control attempts are audited.
+        // Denied control attempts are audited (audit read
+        // itself needs can_read, proof23).
+        assert!(api.audit().is_empty());
+        assert!(api.actions().iter().all(|a| !a.allowed));
+        api.permissions.can_read = true;
         assert_eq!(api.audit().len(), 2);
         assert!(api.audit().iter().all(|a| !a.ok));
-        assert!(api.actions().iter().all(|a| !a.allowed));
     }
 
     #[test]
