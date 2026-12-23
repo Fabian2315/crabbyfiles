@@ -44,7 +44,7 @@ dispatched by magic bytes:
 | FLAC | Vorbis TITLE/ARTIST/ALBUM/DATE/TRACKNUMBER/GENRE/COMPOSER/COMMENT | Unknown keys, vendor, all other blocks and audio frames preserved; padding rebuilt to keep file size stable when it fits |
 | PNG | iTXt Title/Author/Album/Creation Time/Track/Genre/Composer/Comment (reads tEXt/zTXt too) | CRC-validated chunk walk; IDAT untouched; bad CRC refuses the rewrite |
 | JPEG | COM comment only | Scan data verbatim; other fields refused honestly |
-| PDF | Info-dict Title/Author/Subject/Keywords/CreationDate (Title/Artist/Comment/Genre/Year; Album/Track/Composer refused) | Incremental update appended — original bytes untouched, unknown info keys preserved, `/ID` carried, `/ModDate` stamped; info object created when absent; classic-xref and xref-stream trailers; PDFDocEncoding + UTF-16BE strings |
+| PDF | Info-dict Title/Author/Subject/Keywords/CreationDate (Title/Artist/Comment/Genre/Year) + XMP `xmpDM:album`/`trackNumber`/`composer` (Album/Track/Composer) | Incremental update appended — original bytes untouched, unknown info keys and unknown RDF preserved, `/ID` carried, `/ModDate` stamped; info object and XMP packet created when absent; classic-xref and xref-stream trailers; PDFDocEncoding + UTF-16BE strings |
 
 Rewrites are atomic (temp file in the same folder, same
 permissions, fsync, rename), can preserve the modification time
@@ -88,13 +88,18 @@ for operations, sort, search, and rename.
   signed PDFs refuse edits/strips (an appended revision would
   alter a signed document; detection is a `/ByteRange` scan, so a
   content stream merely containing that text also refuses).
-  Album/Track/Composer have no info-dictionary equivalent and are
-  refused per-file. XMP packet contents are read (filling fields
-  the info dictionary lacks) and kept in sync on edit — managed
+  Album/Track/Composer have no info-dictionary equivalent and
+  live only in XMP Dynamic Media (`xmpDM:album` /
+  `xmpDM:trackNumber` / `xmpDM:composer`; track is a bare
+  integer, so an N/M total is refused rather than truncated,
+  and hostile track shapes read as absent). XMP packet contents
+  are read (filling fields the info dictionary lacks, with
+  `xmpDM:artist`/`genre`/`releaseDate` behind info and
+  `dc:`/`pdf:`/`xmp:`) and kept in sync on edit — managed
   properties rewritten, unknown RDF properties preserved, packet
   created when absent — and comments-only strip removes
-  `dc:description`; all-tags/EXIF strip removes the catalog
-  reference. The XMP stream object itself remains in earlier
+  `dc:description` only; all-tags/EXIF strip removes the catalog
+  reference and names the Dynamic Media fields dropped. The XMP stream object itself remains in earlier
   revisions, and a metadata stream that cannot be decoded
   (unknown filter/decode parameters) refuses edits rather than
   going stale. Verified against

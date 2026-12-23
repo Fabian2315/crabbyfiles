@@ -531,6 +531,29 @@ version (currently 0.2.0, pre-release; packaging prep on
 ### Files: German translation review
 - Improve German wording, grammar, and terminology across the file manager
   and its dialogs (#856).
+### Files: PDF Album/Track/Composer via XMP Dynamic Media (2026-12-22)
+- **PDF Properties now reads/edits/strips Album, Track, and
+  Composer** (AI-assisted, Roshan-directed; chief lane 1),
+  closing the last refused Details fields for PDF: the trio has
+  no info-dictionary equivalent, so it lives in the XMP packet
+  as `xmpDM:album` / `xmpDM:trackNumber` / `xmpDM:composer`
+  (element and attribute forms, prefix-to-URI checked, composer
+  Bag/Seq joined, track number normalized and hostile shapes
+  read as absent), with `xmpDM:artist` / `xmpDM:genre` /
+  `xmpDM:releaseDate` as read fallbacks behind the info
+  dictionary and `dc:`/`pdf:`/`xmp:` (info wins where both
+  exist) and kept in sync on edit so no stale copy resurrects.
+  Edits create the packet when absent, preserve unknown RDF
+  (including unknown `xmpDM:` properties), honor removals, and
+  refuse on an unreadable metadata stream or a Track total
+  (`xmpDM:trackNumber` is a single integer); all-tags/EXIF
+  strip names the Dynamic Media fields it drops, comments-only
+  strip leaves them. Properties dialog and agent
+  `files.properties` gain it through the existing dispatch, no
+  catalog change. Honest limits: VM fixture tests only;
+  encrypted/signed PDFs still refused; earlier revisions
+  retain stripped values.
+
 ### Files: PDF XMP metadata sync (2026-12-22)
 - **PDF Properties now reads and syncs the XMP packet**
   (AI-assisted, Roshan-directed; chief lane 1), closing the
