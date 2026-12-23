@@ -364,7 +364,12 @@ error.
   by the sound engine (`src/sound.rs`: theme sound or
   synthesised chime via one allowlisted OS player, burst
   coalescing, `--sound-test` audition, `--no-sound` /
-  `CRABBY_NOTIFICATIONS_SOUND=off` kill switch; D-Bus
+  `CRABBY_NOTIFICATIONS_SOUND=off` kill switch,
+  `--sound-volume 0..=100` / `--sound-device NAME` volume
+  and output-device selection (env
+  `CRABBY_NOTIFICATIONS_SOUND_VOLUME` / `_DEVICE`, applied
+  once per player plan, honest labels where a player
+  cannot honour them, volume 0 = silence); D-Bus
   `sound` capability only when a player exists). No player
   on the host means an honest no-sound outcome; real
   Windows/macOS/PipeWire-desktop proof is still owed.

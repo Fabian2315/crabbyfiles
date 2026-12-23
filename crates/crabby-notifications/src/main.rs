@@ -2165,6 +2165,8 @@ struct Args {
     digest_opt: Option<(String, bool)>,
     sound_opt: Option<(String, bool)>,
     no_sound: bool,
+    sound_volume: Option<u8>,
+    sound_device: Option<String>,
     sound_test: Option<Urgency>,
     sound_test_name: Option<String>,
     digest_daemon: bool,
@@ -2208,6 +2210,8 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         digest_opt: None,
         sound_opt: None,
         no_sound: false,
+        sound_volume: None,
+        sound_device: None,
         sound_test: None,
         sound_test_name: None,
         digest_daemon: false,
@@ -2386,6 +2390,29 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 flag(&inline, "--no-sound")?;
                 dup(a.no_sound, "--no-sound")?;
                 a.no_sound = true;
+            }
+            "--sound-volume" => {
+                dup(a.sound_volume.is_some(), "--sound-volume")?;
+                let v = value(&mut it, "--sound-volume", false)?;
+                let n: u8 = v
+                    .parse()
+                    .map_err(|_| format!("--sound-volume needs 0..=100, got {}", echo(&v)))?;
+                if n > 100 {
+                    return Err(format!("--sound-volume needs 0..=100, got {n}"));
+                }
+                a.sound_volume = Some(n);
+            }
+            "--sound-device" => {
+                dup(a.sound_device.is_some(), "--sound-device")?;
+                let v = value(&mut it, "--sound-device", false)?;
+                if !crabby_notifications::valid_output_device(&v) {
+                    return Err(format!(
+                        "--sound-device needs an output device name like \
+                         alsa_output.pci-0000_00_1f.3.analog-stereo or hw:0,0, got {}",
+                        echo(&v)
+                    ));
+                }
+                a.sound_device = Some(v);
             }
             "--sound-test" => {
                 dup(a.sound_test.is_some(), "--sound-test")?;
@@ -2642,7 +2669,38 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 .into(),
         );
     }
+    if (a.sound_volume.is_some() || a.sound_device.is_some())
+        && (a.no_sound
+            || digest_mode
+            || a.digest_daemon
+            || a.digest_once
+            || a.summary
+            || a.sound_opt.is_some()
+            || a.demo
+            || a.render.is_some()
+            || a.dump_a11y)
+    {
+        return Err(
+            "--sound-volume/--sound-device cannot be combined with --no-sound/--digest/--summary/--sound-off/--sound-on/--demo/--render/--dump-a11y"
+                .into(),
+        );
+    }
     Ok(a)
+}
+
+/// Effective volume/device settings: environment base
+/// (`CRABBY_NOTIFICATIONS_SOUND_VOLUME` / `_DEVICE`),
+/// overridden field-by-field by `--sound-volume` /
+/// `--sound-device`.
+fn sound_settings(args: &Args) -> crabby_notifications::SoundSettings {
+    let mut settings = crabby_notifications::SoundSettings::from_env();
+    if let Some(volume) = args.sound_volume {
+        settings.volume_percent = volume;
+    }
+    if let Some(device) = &args.sound_device {
+        settings.output_device = Some(device.clone());
+    }
+    settings
 }
 
 fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
@@ -2765,6 +2823,18 @@ Usage: crabby-notifications [--theme light|dark|glass] [--demo]
   --no-sound       Never play notification sound in this
                    process (GUI, --serve-dbus, --post);
                    env CRABBY_NOTIFICATIONS_SOUND=off too
+  --sound-volume <0..=100>
+                   Notification sound volume percent
+                   (GUI, --serve-dbus, --post, --sound-test;
+                   env CRABBY_NOTIFICATIONS_SOUND_VOLUME;
+                   0 is silence). Default 100
+  --sound-device <name>
+                   Output device for notification sound,
+                   e.g. alsa_output...analog-stereo or
+                   hw:0,0 (env
+                   CRABBY_NOTIFICATIONS_SOUND_DEVICE).
+                   Default: player default output;
+                   unsupported on macOS/Windows players
   --sound-test <low|normal|critical>
                    Play the notification chime once and exit
                    (audition; combine with --sound-name NAME
@@ -2804,7 +2874,12 @@ stubs with tested payload conversion; see the Platform tab.
 
 /// `--serve-dbus`: headless freedesktop notification server.
 #[cfg(unix)]
-fn run_serve_dbus(store: Option<PathBuf>, clock: LocalClock, no_sound: bool) -> i32 {
+fn run_serve_dbus(
+    store: Option<PathBuf>,
+    clock: LocalClock,
+    no_sound: bool,
+    settings: crabby_notifications::SoundSettings,
+) -> i32 {
     use crabby_notifications::dbus_server::transport;
     let mut conn = match transport::connect_and_own() {
         Ok(conn) => conn,
@@ -2872,8 +2947,9 @@ fn run_serve_dbus(store: Option<PathBuf>, clock: LocalClock, no_sound: bool) -> 
         }
     };
     center.set_clock(crabby_notifications::now_unix(), &clock);
-    let mut server = crabby_notifications::NotificationServer::new(center)
-        .with_sound(crabby_notifications::SoundEngine::new(no_sound));
+    let mut server = crabby_notifications::NotificationServer::new(center).with_sound(
+        crabby_notifications::SoundEngine::new_with_settings(no_sound, settings),
+    );
     loop {
         // Reload-before-serve: pick up external writes (new
         // posts, permission/focus changes, dismissals) before
@@ -2975,8 +3051,13 @@ fn run_serve_dbus(store: Option<PathBuf>, clock: LocalClock, no_sound: bool) -> 
 }
 
 #[cfg(not(unix))]
-fn run_serve_dbus(store: Option<PathBuf>, clock: LocalClock, no_sound: bool) -> i32 {
-    let _ = (clock, no_sound);
+fn run_serve_dbus(
+    store: Option<PathBuf>,
+    clock: LocalClock,
+    no_sound: bool,
+    settings: crabby_notifications::SoundSettings,
+) -> i32 {
+    let _ = (clock, no_sound, settings);
     eprintln!("crabby-notifications: --serve-dbus is Linux/Unix only");
     1
 }
@@ -3012,7 +3093,12 @@ fn main() {
         }
     };
     if args.serve_dbus {
-        std::process::exit(run_serve_dbus(args.store.clone(), clock, args.no_sound));
+        std::process::exit(run_serve_dbus(
+            args.store.clone(),
+            clock,
+            args.no_sound,
+            sound_settings(&args),
+        ));
     }
     // Explicit --store/env wins; otherwise the absolute-XDG
     // default, or None (session-only GUI; --post/--summary
@@ -3038,7 +3124,10 @@ fn main() {
         }
     };
     if let Some(urgency) = args.sound_test {
-        let mut engine = crabby_notifications::SoundEngine::new(args.no_sound);
+        let mut engine = crabby_notifications::SoundEngine::new_with_settings(
+            args.no_sound,
+            sound_settings(&args),
+        );
         let outcome = engine.play_test(
             args.sound_test_name.as_deref(),
             urgency,
@@ -3081,7 +3170,10 @@ fn main() {
                 // A one-shot poster plays its own sound
                 // decision before exiting (blocking, bounded);
                 // silent decisions and --no-sound stay silent.
-                let mut engine = crabby_notifications::SoundEngine::new(args.no_sound);
+                let mut engine = crabby_notifications::SoundEngine::new_with_settings(
+                    args.no_sound,
+                    sound_settings(&args),
+                );
                 let sound = match &out.sound {
                     crabby_notifications::SoundDecision::Play(name) => engine.play_test(
                         name.as_deref(),
@@ -3306,6 +3398,7 @@ fn main() {
         clock
     };
     let mut app = App::new(kind, demo, store, args.focus, app_clock, args.no_sound);
+    app.sound.set_settings(sound_settings(&args));
     if let Some(locale) = args.locale {
         app.locale = locale;
     }
@@ -3599,6 +3692,45 @@ mod tests {
         }
         // Demo apps never play, whatever the flags say.
         assert!(!demo().sound.enabled());
+    }
+
+    #[test]
+    fn chief1141_sound_volume_device_cli_parse() {
+        let p = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()).collect());
+        let a = p(&["--sound-volume", "40", "--sound-device", "hw:1,0"]).unwrap();
+        assert_eq!(a.sound_volume, Some(40));
+        assert_eq!(a.sound_device.as_deref(), Some("hw:1,0"));
+        // CLI overrides env base field-by-field.
+        let settings = sound_settings(&a);
+        assert_eq!(settings.volume_percent, 40);
+        assert_eq!(settings.output_device.as_deref(), Some("hw:1,0"));
+        assert_eq!(p(&["--sound-volume=0"]).unwrap().sound_volume, Some(0));
+        assert_eq!(
+            p(&["--sound-volume", "100"]).unwrap().sound_volume,
+            Some(100)
+        );
+        assert!(p(&["--sound-volume", "50", "--serve-dbus"]).is_ok());
+        assert!(p(&["--sound-volume", "50", "--sound-test", "low"]).is_ok());
+        assert!(p(&["--sound-device", "alsa_output.test.analog-stereo"]).is_ok());
+        for bad in [
+            vec!["--sound-volume"],
+            vec!["--sound-volume", "101"],
+            vec!["--sound-volume", "-1"],
+            vec!["--sound-volume", "loud"],
+            vec!["--sound-volume", "50%"],
+            vec!["--sound-volume", "50", "--sound-volume", "60"],
+            vec!["--sound-device"],
+            vec!["--sound-device", "-D"],
+            vec!["--sound-device", "sink name"],
+            vec!["--sound-device", "/dev/dsp"],
+            vec!["--sound-device", "hw:0", "--sound-device", "hw:1"],
+            vec!["--sound-volume", "50", "--no-sound"],
+            vec!["--sound-device", "hw:0", "--demo"],
+            vec!["--sound-volume", "50", "--render", "x.png"],
+            vec!["--sound-volume", "50", "--sound-off", "mail"],
+        ] {
+            assert!(p(&bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

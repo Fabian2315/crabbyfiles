@@ -87,9 +87,22 @@ app, the testing still owed before the app can be called done.
       confirm sound-off apps, focus/quiet silencing, and
       `suppress-sound` senders stay silent while allowed
       banners sound once, and a flooding sender coalesces.
-- [ ] Volume / output-device selection for notification
-      sound (engine currently uses the player default sink
-      at a fixed amplitude cap).
+- [x] Volume / output-device selection for notification
+      sound landed (2026-12-23 11:41 EST, chief lane 5):
+      `SoundSettings` (0-100% volume, grammar-validated
+      device), `--sound-volume`/`--sound-device` + env
+      `CRABBY_NOTIFICATIONS_SOUND_VOLUME`/`_DEVICE` wired
+      GUI/`--serve-dbus`/`--post`/`--sound-test`, applied
+      once per plan (paplay/pw-play/pw-cat/aplay/afplay
+      player-side or software-scaled chime), honest
+      unsupported labels (Windows theme wav, macOS/Windows
+      device), volume 0 = silence + no `sound` capability.
+      Offline chief1141 tests: 5 lib + 1 bin.
+- [ ] Real-hardware volume/device proof: non-default sink
+      + reduced volume audible on PipeWire/ALSA Linux,
+      `afplay -v` on macOS, scaled chime on Windows; GUI
+      volume slider / device picker (selection is CLI/env
+      only so far).
 - [ ] Screen-reader announcement of the Apps Sound toggle
       and the details-dialog sound row (Orca/UIA/VoiceOver).
 ## Browser extension context-menu/command model owed (2026-12-22, chief lane 2)

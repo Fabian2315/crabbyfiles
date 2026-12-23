@@ -220,7 +220,17 @@ Mouse wheel scrolls lists.
   `CRABBY_NOTIFICATIONS_SOUND=off` disables it per process;
   demo/render never play. The D-Bus `sound` capability is
   advertised only when the engine is enabled and a player
-  exists on the host.
+  exists on the host. Volume / output-device selection:
+  `--sound-volume 0..=100` and `--sound-device NAME`
+  (env `CRABBY_NOTIFICATIONS_SOUND_VOLUME` / `_DEVICE`),
+  applied exactly once per plan — player-side where
+  supported (`paplay --volume/--device`, `pw-play`/`pw-cat`
+  `--volume/--target`, `aplay -D`, `afplay -v`), otherwise
+  by scaling the synthesised chime; combinations a player
+  cannot honour (theme wav via Windows `SoundPlayer`,
+  device selection on macOS/Windows) are labelled in the
+  outcome instead of silently claimed. Volume 0 is silence
+  (no player spawned, no `sound` capability).
 
 ## Semantic agent API
 

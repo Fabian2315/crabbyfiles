@@ -27,6 +27,20 @@
 //! into the script. No player on the host is an honest
 //! `NoPlayer` outcome, not a fabricated success.
 //!
+//! Volume / output-device selection ([`SoundSettings`],
+//! `--sound-volume` / `--sound-device`, env
+//! `CRABBY_NOTIFICATIONS_SOUND_VOLUME` /
+//! `CRABBY_NOTIFICATIONS_SOUND_DEVICE`): applied exactly
+//! once per plan — player-side where the player supports it
+//! (`paplay --volume/--device`, `pw-play`/`pw-cat`
+//! `--volume/--target`, `aplay -D`, `afplay -v`), otherwise
+//! by scaling the synthesised chime in software. Where a
+//! player cannot honour a setting (theme wav through
+//! Windows `SoundPlayer`, device selection on macOS /
+//! Windows) the plan's `via` label says so instead of
+//! silently claiming it. Volume 0 is honest silence: no
+//! player is spawned and no `sound` capability is claimed.
+//!
 //! Bursts coalesce: at most one sound per
 //! [`MIN_INTERVAL_MS`] (critical posts get the shorter
 //! [`CRITICAL_MIN_INTERVAL_MS`] window), so a flooding sender
@@ -93,6 +107,143 @@ pub fn sound_enabled_from_env() -> bool {
     sound_enabled_for_env_value(std::env::var("CRABBY_NOTIFICATIONS_SOUND").ok().as_deref())
 }
 
+/// Longest accepted output-device name (Pulse sink names and
+/// ALSA `plughw:CARD=...,DEV=...` forms fit comfortably).
+pub const MAX_OUTPUT_DEVICE_CHARS: usize = 128;
+
+/// Output-device grammar: starts alphanumeric, then
+/// alphanumerics and `. _ - : , = @`. Refuses argv injection
+/// (leading `-`), paths, whitespace and shell characters, so
+/// a device value can only ever be one inert argv element.
+pub fn valid_output_device(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    name.len() <= MAX_OUTPUT_DEVICE_CHARS
+        && name.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | ',' | '=' | '@')
+        })
+}
+
+/// User volume / output-device selection for notification
+/// sound. Default is 100% on the player's default output,
+/// which reproduces the pre-settings playback plans exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoundSettings {
+    pub volume_percent: u8,
+    pub output_device: Option<String>,
+}
+
+impl Default for SoundSettings {
+    fn default() -> Self {
+        SoundSettings {
+            volume_percent: 100,
+            output_device: None,
+        }
+    }
+}
+
+impl SoundSettings {
+    /// Validated constructor: `None` for volume > 100 or a
+    /// device name outside [`valid_output_device`].
+    pub fn new(volume_percent: u8, output_device: Option<String>) -> Option<Self> {
+        if volume_percent > 100 {
+            return None;
+        }
+        if let Some(device) = &output_device {
+            if !valid_output_device(device) {
+                return None;
+            }
+        }
+        Some(SoundSettings {
+            volume_percent,
+            output_device,
+        })
+    }
+
+    /// Pure env parsing (testable): a strict `0..=100`
+    /// integer volume and a grammar-valid device; anything
+    /// else falls back to the default for that field rather
+    /// than failing startup or passing junk to a player.
+    pub fn from_env_values(volume: Option<&str>, device: Option<&str>) -> Self {
+        let volume_percent = volume
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .filter(|v| *v <= 100)
+            .unwrap_or(100);
+        let output_device = device
+            .map(str::trim)
+            .filter(|d| valid_output_device(d))
+            .map(str::to_string);
+        SoundSettings {
+            volume_percent,
+            output_device,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_env_values(
+            std::env::var("CRABBY_NOTIFICATIONS_SOUND_VOLUME")
+                .ok()
+                .as_deref(),
+            std::env::var("CRABBY_NOTIFICATIONS_SOUND_DEVICE")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    fn volume_fraction(&self) -> String {
+        format!("{:.2}", self.volume_percent as f64 / 100.0)
+    }
+
+    /// Honest `via` suffix describing what was applied.
+    /// `volume_applied` / `device_applied` are false where
+    /// the chosen player cannot honour that setting.
+    fn via_suffix(&self, volume_applied: bool, device_applied: bool) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.volume_percent != 100 {
+            if volume_applied {
+                parts.push(format!("at {}% volume", self.volume_percent));
+            } else {
+                parts.push(format!(
+                    "volume not applied (player cannot scale this sound; {}% requested)",
+                    self.volume_percent
+                ));
+            }
+        }
+        if let Some(device) = &self.output_device {
+            if device_applied {
+                parts.push(format!("on {device}"));
+            } else {
+                parts.push("default output (device selection unsupported here)".into());
+            }
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", parts.join(", "))
+        }
+    }
+}
+
+/// Scale s16le PCM by a volume percent, rounding to nearest.
+/// 100 is the identity, 0 is silence; an odd trailing byte
+/// is dropped rather than panicking on a malformed buffer.
+pub fn scale_pcm(pcm: &[u8], volume_percent: u8) -> Vec<u8> {
+    let volume = volume_percent.min(100) as i32;
+    if volume == 100 {
+        return pcm.to_vec();
+    }
+    let mut out = Vec::with_capacity(pcm.len() - pcm.len() % 2);
+    for chunk in pcm.chunks_exact(2) {
+        let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+        let scaled = (sample * volume + if sample >= 0 { 50 } else { -50 }) / 100;
+        out.extend_from_slice(&(scaled.clamp(-32768, 32767) as i16).to_le_bytes());
+    }
+    out
+}
+
 /// Note schedule for one urgency: (frequency Hz, start secs,
 /// length secs) plus peak amplitude (fraction of full scale).
 fn chime_notes(urgency: Urgency) -> (&'static [(f64, f64, f64)], f64) {
@@ -147,10 +298,21 @@ pub fn chime_pcm(urgency: Urgency) -> Vec<u8> {
     pcm
 }
 
+/// Chime PCM scaled to a volume percent (software volume
+/// for players with no volume control of their own).
+pub fn chime_pcm_at(urgency: Urgency, volume_percent: u8) -> Vec<u8> {
+    scale_pcm(&chime_pcm(urgency), volume_percent)
+}
+
 /// The chime wrapped as a canonical 44-byte-header WAV, for
 /// players that take a file (`afplay`, Windows `SoundPlayer`).
 pub fn chime_wav(urgency: Urgency) -> Vec<u8> {
-    let pcm = chime_pcm(urgency);
+    chime_wav_at(urgency, 100)
+}
+
+/// [`chime_wav`] scaled to a volume percent.
+pub fn chime_wav_at(urgency: Urgency, volume_percent: u8) -> Vec<u8> {
+    let pcm = chime_pcm_at(urgency, volume_percent);
     let mut wav = Vec::with_capacity(44 + pcm.len());
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
@@ -291,10 +453,8 @@ fn is_wav(path: &Path) -> bool {
 pub const WINDOWS_PLAY_SCRIPT: &str =
     "$p=$env:CRABBY_NOTIFICATION_SOUND_FILE; (New-Object Media.SoundPlayer $p).PlaySync()";
 
-/// Build the playback plan for a host. `available` probes a
-/// program name on PATH; `temp_wav` is the private temp path
-/// to use when the player needs a file. `None` means no
-/// allowlisted player exists on this host.
+/// Build the playback plan for a host with default
+/// [`SoundSettings`] (100% volume, default output).
 pub fn plan_playback(
     os: SoundOs,
     available: &dyn Fn(&str) -> bool,
@@ -302,83 +462,163 @@ pub fn plan_playback(
     theme: Option<&Path>,
     temp_wav: &Path,
 ) -> Option<PlayPlan> {
+    plan_playback_with(
+        &SoundSettings::default(),
+        os,
+        available,
+        urgency,
+        theme,
+        temp_wav,
+    )
+}
+
+/// Build the playback plan for a host honouring `settings`.
+/// `available` probes a program name on PATH; `temp_wav` is
+/// the private temp path to use when the player needs a
+/// file. `None` means no allowlisted player exists on this
+/// host. Volume is applied exactly once: player-side where
+/// supported, software-scaled chime where not.
+pub fn plan_playback_with(
+    settings: &SoundSettings,
+    os: SoundOs,
+    available: &dyn Fn(&str) -> bool,
+    urgency: Urgency,
+    theme: Option<&Path>,
+    temp_wav: &Path,
+) -> Option<PlayPlan> {
+    let volume = settings.volume_percent;
+    // paplay volume is 0..=65536 (PA_VOLUME_NORM).
+    let paplay_volume = (volume as u32 * 65536 + 50) / 100;
     match os {
         SoundOs::Linux => {
             if let Some(file) = theme {
                 let file_arg = file.to_string_lossy().into_owned();
                 for program in ["paplay", "pw-play"] {
                     if available(program) {
+                        let mut args: Vec<String> = Vec::new();
+                        if program == "paplay" {
+                            if volume != 100 {
+                                args.push(format!("--volume={paplay_volume}"));
+                            }
+                            if let Some(device) = &settings.output_device {
+                                args.push(format!("--device={device}"));
+                            }
+                        } else {
+                            if volume != 100 {
+                                args.push(format!("--volume={}", settings.volume_fraction()));
+                            }
+                            if let Some(device) = &settings.output_device {
+                                args.push(format!("--target={device}"));
+                            }
+                        }
+                        args.push(file_arg);
                         return Some(PlayPlan {
                             program: program.into(),
-                            args: vec![file_arg],
+                            args,
                             stdin_pcm: None,
                             env: Vec::new(),
                             temp_file: None,
-                            via: format!("theme sound via {program}"),
+                            via: format!(
+                                "theme sound via {program}{}",
+                                settings.via_suffix(true, true)
+                            ),
                         });
                     }
                 }
-                if is_wav(file) && available("aplay") {
+                // aplay has a device flag but no volume control:
+                // a theme wav can only honour the device, so at
+                // volume != 100 fall through to the scaled chime
+                // rather than playing the theme at full volume.
+                if volume == 100 && is_wav(file) && available("aplay") {
+                    let mut args = vec!["-q".to_string()];
+                    if let Some(device) = &settings.output_device {
+                        args.push("-D".into());
+                        args.push(device.clone());
+                    }
+                    args.push(file_arg);
                     return Some(PlayPlan {
                         program: "aplay".into(),
-                        args: vec!["-q".into(), file_arg],
+                        args,
                         stdin_pcm: None,
                         env: Vec::new(),
                         temp_file: None,
-                        via: "theme sound via aplay".into(),
+                        via: format!("theme sound via aplay{}", settings.via_suffix(true, true)),
                     });
                 }
-                // Theme file exists but no player can take it:
-                // fall through to the chime rather than silence.
+                // Theme file exists but no player can take it
+                // (or honour the volume): chime rather than silence.
             }
-            let pcm = chime_pcm(urgency);
             let rate = SAMPLE_RATE.to_string();
-            for (program, args) in [
-                (
-                    "paplay",
-                    vec![
-                        "--raw".into(),
-                        "--format=s16le".into(),
-                        format!("--rate={rate}"),
-                        "--channels=1".into(),
-                    ],
-                ),
-                (
-                    "pw-cat",
-                    vec![
-                        "--playback".into(),
-                        "--format=s16".into(),
-                        format!("--rate={rate}"),
-                        "--channels=1".into(),
-                        "-".into(),
-                    ],
-                ),
-                (
-                    "aplay",
-                    vec![
-                        "-q".into(),
-                        "-t".into(),
-                        "raw".into(),
-                        "-f".into(),
-                        "S16_LE".into(),
-                        "-r".into(),
-                        rate,
-                        "-c".into(),
-                        "1".into(),
-                        "-".into(),
-                    ],
-                ),
-            ] {
-                if available(program) {
-                    return Some(PlayPlan {
-                        program: program.into(),
-                        args,
-                        stdin_pcm: Some(pcm),
-                        env: Vec::new(),
-                        temp_file: None,
-                        via: format!("chime via {program}"),
-                    });
+            if available("paplay") {
+                let mut args = vec![
+                    "--raw".into(),
+                    "--format=s16le".into(),
+                    format!("--rate={rate}"),
+                    "--channels=1".into(),
+                ];
+                if volume != 100 {
+                    args.push(format!("--volume={paplay_volume}"));
                 }
+                if let Some(device) = &settings.output_device {
+                    args.push(format!("--device={device}"));
+                }
+                return Some(PlayPlan {
+                    program: "paplay".into(),
+                    args,
+                    stdin_pcm: Some(chime_pcm(urgency)),
+                    env: Vec::new(),
+                    temp_file: None,
+                    via: format!("chime via paplay{}", settings.via_suffix(true, true)),
+                });
+            }
+            if available("pw-cat") {
+                let mut args = vec![
+                    "--playback".into(),
+                    "--format=s16".into(),
+                    format!("--rate={rate}"),
+                    "--channels=1".into(),
+                ];
+                if volume != 100 {
+                    args.push(format!("--volume={}", settings.volume_fraction()));
+                }
+                if let Some(device) = &settings.output_device {
+                    args.push(format!("--target={device}"));
+                }
+                args.push("-".into());
+                return Some(PlayPlan {
+                    program: "pw-cat".into(),
+                    args,
+                    stdin_pcm: Some(chime_pcm(urgency)),
+                    env: Vec::new(),
+                    temp_file: None,
+                    via: format!("chime via pw-cat{}", settings.via_suffix(true, true)),
+                });
+            }
+            if available("aplay") {
+                let mut args = vec!["-q".to_string()];
+                if let Some(device) = &settings.output_device {
+                    args.push("-D".into());
+                    args.push(device.clone());
+                }
+                args.extend([
+                    "-t".into(),
+                    "raw".into(),
+                    "-f".into(),
+                    "S16_LE".into(),
+                    "-r".into(),
+                    rate,
+                    "-c".into(),
+                    "1".into(),
+                    "-".into(),
+                ]);
+                return Some(PlayPlan {
+                    program: "aplay".into(),
+                    args,
+                    stdin_pcm: Some(chime_pcm_at(urgency, volume)),
+                    env: Vec::new(),
+                    temp_file: None,
+                    via: format!("chime via aplay{}", settings.via_suffix(true, true)),
+                });
             }
             None
         }
@@ -386,35 +626,54 @@ pub fn plan_playback(
             if !available("afplay") {
                 return None;
             }
+            // afplay scales with -v but cannot select an output
+            // device; the via label says so when one was asked.
+            let mut args: Vec<String> = Vec::new();
+            if volume != 100 {
+                args.push("-v".into());
+                args.push(settings.volume_fraction());
+            }
             if let Some(file) = theme.filter(|f| is_wav(f)) {
+                args.push(file.to_string_lossy().into_owned());
                 return Some(PlayPlan {
                     program: "afplay".into(),
-                    args: vec![file.to_string_lossy().into_owned()],
+                    args,
                     stdin_pcm: None,
                     env: Vec::new(),
                     temp_file: None,
-                    via: "theme sound via afplay".into(),
+                    via: format!("theme sound via afplay{}", settings.via_suffix(true, false)),
                 });
             }
+            args.push(temp_wav.to_string_lossy().into_owned());
             Some(PlayPlan {
                 program: "afplay".into(),
-                args: vec![temp_wav.to_string_lossy().into_owned()],
+                args,
                 stdin_pcm: None,
                 env: Vec::new(),
                 temp_file: Some((temp_wav.to_path_buf(), chime_wav(urgency))),
-                via: "chime via afplay".into(),
+                via: format!("chime via afplay{}", settings.via_suffix(true, false)),
             })
         }
         SoundOs::Windows => {
             if !available("powershell.exe") {
                 return None;
             }
+            // SoundPlayer has neither volume nor device
+            // selection: the chime wav is software-scaled, a
+            // theme wav cannot be, and the label says which.
             let (file, temp_file, via) = match theme.filter(|f| is_wav(f)) {
-                Some(file) => (file.to_path_buf(), None, "theme sound via SoundPlayer"),
+                Some(file) => (
+                    file.to_path_buf(),
+                    None,
+                    format!(
+                        "theme sound via SoundPlayer{}",
+                        settings.via_suffix(false, false)
+                    ),
+                ),
                 None => (
                     temp_wav.to_path_buf(),
-                    Some((temp_wav.to_path_buf(), chime_wav(urgency))),
-                    "chime via SoundPlayer",
+                    Some((temp_wav.to_path_buf(), chime_wav_at(urgency, volume))),
+                    format!("chime via SoundPlayer{}", settings.via_suffix(true, false)),
                 ),
             };
             Some(PlayPlan {
@@ -431,7 +690,7 @@ pub fn plan_playback(
                     file.to_string_lossy().into_owned(),
                 )],
                 temp_file,
-                via: via.into(),
+                via,
             })
         }
         SoundOs::Other => None,
@@ -635,6 +894,7 @@ fn temp_wav_path() -> PathBuf {
 /// coalescing is deterministically testable.
 pub struct SoundEngine {
     enabled: bool,
+    settings: SoundSettings,
     os: SoundOs,
     theme_roots: Vec<PathBuf>,
     available: Box<dyn Fn(&str) -> bool + Send>,
@@ -646,8 +906,15 @@ impl SoundEngine {
     /// Engine for this host. `no_sound` is the CLI kill
     /// switch; the environment kill switch applies on top.
     pub fn new(no_sound: bool) -> Self {
+        Self::new_with_settings(no_sound, SoundSettings::from_env())
+    }
+
+    /// Engine for this host with explicit volume/device
+    /// settings (CLI flags override the environment).
+    pub fn new_with_settings(no_sound: bool, settings: SoundSettings) -> Self {
         SoundEngine {
             enabled: !no_sound && sound_enabled_from_env(),
+            settings,
             os: host_os(),
             theme_roots: theme_sound_roots(),
             available: Box::new(|program| find_in_path(program).is_some()),
@@ -666,12 +933,27 @@ impl SoundEngine {
     ) -> Self {
         SoundEngine {
             enabled,
+            settings: SoundSettings::default(),
             os,
             theme_roots,
             available,
             runner,
             last_attempt_ms: None,
         }
+    }
+
+    /// Replace the volume/device settings (builder style).
+    pub fn with_settings(mut self, settings: SoundSettings) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    pub fn settings(&self) -> &SoundSettings {
+        &self.settings
+    }
+
+    pub fn set_settings(&mut self, settings: SoundSettings) {
+        self.settings = settings;
     }
 
     pub fn enabled(&self) -> bool {
@@ -683,7 +965,9 @@ impl SoundEngine {
     /// present for this host.
     pub fn capability_honest(&self) -> bool {
         self.enabled
-            && plan_playback(
+            && self.settings.volume_percent > 0
+            && plan_playback_with(
+                &self.settings,
                 self.os,
                 &*self.available,
                 Urgency::Normal,
@@ -704,6 +988,9 @@ impl SoundEngine {
         if !self.enabled {
             return SoundOutcome::Disabled;
         }
+        if self.settings.volume_percent == 0 {
+            return SoundOutcome::Silent("notification sound volume is 0%".into());
+        }
         if coalesce {
             if let Some(last) = self.last_attempt_ms {
                 let window = if urgency == Urgency::Critical {
@@ -717,7 +1004,8 @@ impl SoundEngine {
             }
         }
         let theme = name.and_then(|n| find_theme_sound(n, &self.theme_roots));
-        let Some(plan) = plan_playback(
+        let Some(plan) = plan_playback_with(
+            &self.settings,
             self.os,
             &*self.available,
             urgency,
@@ -1134,5 +1422,338 @@ mod tests {
         assert!(find_in_path("a/b").is_none());
         assert!(find_in_path("").is_none());
         assert!(find_in_path("crabby-definitely-not-a-player-xyz").is_none());
+    }
+    // ---- chief1141: volume + output-device selection ----
+
+    fn settings(volume: u8, device: Option<&str>) -> SoundSettings {
+        SoundSettings::new(volume, device.map(str::to_string)).unwrap()
+    }
+
+    #[test]
+    fn chief1141_settings_validation_and_env_parsing() {
+        assert_eq!(SoundSettings::default().volume_percent, 100);
+        assert_eq!(SoundSettings::default().output_device, None);
+        assert!(SoundSettings::new(101, None).is_none());
+        for ok in [
+            "alsa_output.pci-0000_00_1f.3.analog-stereo",
+            "hw:0,0",
+            "plughw:CARD=PCH,DEV=0",
+            "bluez_output.AA_BB_CC_DD_EE_FF.1",
+            "default",
+        ] {
+            assert!(valid_output_device(ok), "{ok}");
+            assert!(SoundSettings::new(50, Some(ok.into())).is_some(), "{ok}");
+        }
+        for bad in [
+            "",
+            "-D",
+            "--volume=0",
+            "sink name",
+            "sink;rm",
+            "sink$(id)",
+            "/dev/dsp",
+            "sink\nname",
+            "sink\0name",
+            ".hidden",
+            "sink|cat",
+            "sïnk",
+        ] {
+            assert!(!valid_output_device(bad), "{bad:?}");
+            assert!(
+                SoundSettings::new(50, Some(bad.into())).is_none(),
+                "{bad:?}"
+            );
+        }
+        assert!(!valid_output_device(
+            &"a".repeat(MAX_OUTPUT_DEVICE_CHARS + 1)
+        ));
+        // Env: strict volume, invalid values fall back honestly.
+        assert_eq!(
+            SoundSettings::from_env_values(None, None),
+            SoundSettings::default()
+        );
+        assert_eq!(
+            SoundSettings::from_env_values(Some("40"), Some("hw:1")).volume_percent,
+            40
+        );
+        assert_eq!(
+            SoundSettings::from_env_values(Some("40"), Some("hw:1"))
+                .output_device
+                .as_deref(),
+            Some("hw:1")
+        );
+        for bad_vol in ["", "loud", "-5", "101", "50%", "5.5", " 50x"] {
+            assert_eq!(
+                SoundSettings::from_env_values(Some(bad_vol), None).volume_percent,
+                100,
+                "{bad_vol:?}"
+            );
+        }
+        assert_eq!(
+            SoundSettings::from_env_values(Some("0"), None).volume_percent,
+            0
+        );
+        assert_eq!(
+            SoundSettings::from_env_values(None, Some("-evil")).output_device,
+            None
+        );
+        assert_eq!(
+            SoundSettings::from_env_values(None, Some("")).output_device,
+            None
+        );
+    }
+
+    #[test]
+    fn chief1141_pcm_scaling_exact_and_bounded() {
+        let pcm: Vec<u8> = [0i16, 1000, -1000, 32767, -32768, 3, -3]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(scale_pcm(&pcm, 100), pcm, "100% identity");
+        assert!(scale_pcm(&pcm, 0).iter().all(|b| *b == 0), "0% silence");
+        let half: Vec<i16> = scale_pcm(&pcm, 50)
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(half, vec![0, 500, -500, 16384, -16384, 2, -2]);
+        // Odd trailing byte is dropped, never panics.
+        assert_eq!(scale_pcm(&[1, 2, 3], 50).len(), 2);
+        // Chime at 25% peaks near a quarter of the full chime.
+        let peak = |b: &[u8]| {
+            b.chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+                .max()
+                .unwrap() as u32
+        };
+        let full = peak(&chime_pcm(Urgency::Normal));
+        let quarter = peak(&chime_pcm_at(Urgency::Normal, 25));
+        assert!(
+            quarter * 4 <= full + 4 && quarter > full / 5,
+            "{full} {quarter}"
+        );
+        assert_eq!(
+            chime_wav_at(Urgency::Normal, 100),
+            chime_wav(Urgency::Normal)
+        );
+    }
+
+    #[test]
+    fn chief1141_linux_plans_apply_volume_and_device_once() {
+        let tmp = Path::new("/tmp/x.wav");
+        let s = settings(50, Some("alsa_output.test.analog-stereo"));
+        // paplay chime: player-side volume+device, PCM untouched.
+        let plan = plan_playback_with(
+            &s,
+            SoundOs::Linux,
+            &|p| p == "paplay",
+            Urgency::Normal,
+            None,
+            tmp,
+        )
+        .unwrap();
+        assert!(
+            plan.args.contains(&"--volume=32768".to_string()),
+            "{:?}",
+            plan.args
+        );
+        assert!(plan
+            .args
+            .contains(&"--device=alsa_output.test.analog-stereo".to_string()));
+        assert_eq!(
+            plan.stdin_pcm.unwrap(),
+            chime_pcm(Urgency::Normal),
+            "no double scaling"
+        );
+        assert!(plan.via.contains("50%"), "{}", plan.via);
+        // pw-cat chime: fractional volume + target.
+        let plan = plan_playback_with(
+            &s,
+            SoundOs::Linux,
+            &|p| p == "pw-cat",
+            Urgency::Normal,
+            None,
+            tmp,
+        )
+        .unwrap();
+        assert!(
+            plan.args.contains(&"--volume=0.50".to_string()),
+            "{:?}",
+            plan.args
+        );
+        assert!(plan
+            .args
+            .contains(&"--target=alsa_output.test.analog-stereo".to_string()));
+        // aplay chime: -D device + software-scaled PCM.
+        let plan = plan_playback_with(
+            &settings(50, Some("hw:1,0")),
+            SoundOs::Linux,
+            &|p| p == "aplay",
+            Urgency::Normal,
+            None,
+            tmp,
+        )
+        .unwrap();
+        assert!(
+            plan.args.windows(2).any(|w| w == ["-D", "hw:1,0"]),
+            "{:?}",
+            plan.args
+        );
+        assert_eq!(plan.stdin_pcm.unwrap(), chime_pcm_at(Urgency::Normal, 50));
+        // Theme file via paplay/pw-play carries volume+device.
+        let theme = Path::new("/usr/share/sounds/bell.oga");
+        let plan = plan_playback_with(
+            &s,
+            SoundOs::Linux,
+            &|p| p == "paplay",
+            Urgency::Normal,
+            Some(theme),
+            tmp,
+        )
+        .unwrap();
+        assert!(plan.args.contains(&"--volume=32768".to_string()));
+        let plan = plan_playback_with(
+            &s,
+            SoundOs::Linux,
+            &|p| p == "pw-play",
+            Urgency::Normal,
+            Some(theme),
+            tmp,
+        )
+        .unwrap();
+        assert!(
+            plan.args.contains(&"--volume=0.50".to_string()),
+            "{:?}",
+            plan.args
+        );
+        assert!(plan
+            .args
+            .contains(&"--target=alsa_output.test.analog-stereo".to_string()));
+        // aplay cannot scale a theme wav: volume<100 falls back to scaled chime.
+        let wav_theme = Path::new("/usr/share/sounds/bell.wav");
+        let plan = plan_playback_with(
+            &settings(50, None),
+            SoundOs::Linux,
+            &|p| p == "aplay",
+            Urgency::Normal,
+            Some(wav_theme),
+            tmp,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.stdin_pcm.as_deref(),
+            Some(&chime_pcm_at(Urgency::Normal, 50)[..])
+        );
+        // ...but at 100% the theme wav still plays via aplay with device.
+        let plan = plan_playback_with(
+            &settings(100, Some("hw:0")),
+            SoundOs::Linux,
+            &|p| p == "aplay",
+            Urgency::Normal,
+            Some(wav_theme),
+            tmp,
+        )
+        .unwrap();
+        assert!(plan.args.windows(2).any(|w| w == ["-D", "hw:0"]));
+        assert!(plan.stdin_pcm.is_none());
+        // Default settings reproduce the legacy plan byte-for-byte.
+        let legacy = plan_playback(
+            SoundOs::Linux,
+            &|p| p == "paplay",
+            Urgency::Normal,
+            None,
+            tmp,
+        )
+        .unwrap();
+        let modern = plan_playback_with(
+            &SoundSettings::default(),
+            SoundOs::Linux,
+            &|p| p == "paplay",
+            Urgency::Normal,
+            None,
+            tmp,
+        )
+        .unwrap();
+        assert_eq!(legacy, modern);
+    }
+
+    #[test]
+    fn chief1141_macos_windows_plans_honest_about_limits() {
+        let tmp = Path::new("/tmp/x.wav");
+        let s = settings(25, Some("SomeDevice"));
+        // afplay: -v fraction; device selection unsupported, labelled.
+        let plan = plan_playback_with(
+            &s,
+            SoundOs::MacOs,
+            &|p| p == "afplay",
+            Urgency::Normal,
+            None,
+            tmp,
+        )
+        .unwrap();
+        assert!(
+            plan.args.windows(2).any(|w| w == ["-v", "0.25"]),
+            "{:?}",
+            plan.args
+        );
+        assert!(plan.via.contains("25%"), "{}", plan.via);
+        assert!(plan.via.contains("default output"), "{}", plan.via);
+        assert_eq!(
+            plan.temp_file.unwrap().1,
+            chime_wav(Urgency::Normal),
+            "afplay scales, wav untouched"
+        );
+        // Windows chime: scaled wav; device unsupported, labelled.
+        let plan = plan_playback_with(
+            &s,
+            SoundOs::Windows,
+            &|p| p == "powershell.exe",
+            Urgency::Normal,
+            None,
+            tmp,
+        )
+        .unwrap();
+        assert_eq!(plan.temp_file.unwrap().1, chime_wav_at(Urgency::Normal, 25));
+        assert!(
+            plan.via.contains("25%") && plan.via.contains("default output"),
+            "{}",
+            plan.via
+        );
+        // Windows theme wav cannot be scaled: labelled, not silently full-volume-claimed.
+        let theme = Path::new("C:/sounds/bell.wav");
+        let plan = plan_playback_with(
+            &s,
+            SoundOs::Windows,
+            &|p| p == "powershell.exe",
+            Urgency::Normal,
+            Some(theme),
+            tmp,
+        )
+        .unwrap();
+        assert!(plan.via.contains("volume not applied"), "{}", plan.via);
+    }
+
+    #[test]
+    fn chief1141_engine_zero_volume_silent_and_settings_reach_plan() {
+        let mock = MockRunner::default();
+        let plans = mock.plans.clone();
+        let mut e =
+            engine(true, SoundOs::Linux, &["paplay"], mock).with_settings(settings(0, None));
+        assert!(!e.capability_honest(), "0% cannot claim sound capability");
+        let out = e.play_decision(&SoundDecision::Play(None), Urgency::Critical, 0);
+        assert!(matches!(out, SoundOutcome::Silent(_)), "{out:?}");
+        assert!(plans.lock().unwrap().is_empty(), "no player spawned at 0%");
+
+        let mock = MockRunner::default();
+        let plans = mock.plans.clone();
+        let mut e = engine(true, SoundOs::Linux, &["paplay"], mock)
+            .with_settings(settings(30, Some("hw:2")));
+        assert_eq!(e.settings().volume_percent, 30);
+        assert!(e.capability_honest());
+        let out = e.play_decision(&SoundDecision::Play(None), Urgency::Normal, 0);
+        assert!(matches!(out, SoundOutcome::Played { .. }), "{out:?}");
+        let plans = plans.lock().unwrap();
+        assert_eq!(plans.len(), 1);
+        assert!(plans[0].args.contains(&"--device=hw:2".to_string()));
+        assert!(plans[0].args.iter().any(|a| a.starts_with("--volume=")));
     }
 }

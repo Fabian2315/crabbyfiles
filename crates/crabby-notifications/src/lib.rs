@@ -92,11 +92,12 @@ pub use schedule::{
     parse_offset_hhmm, weekday_minute_from_unix, FocusSchedule, ScheduleSet,
 };
 pub use sound::{
-    chime_pcm, chime_wav, find_in_path, find_theme_sound, host_os, now_ms, plan_playback,
-    sound_enabled_for_env_value, sound_enabled_from_env, theme_sound_roots, valid_sound_name,
-    OsRunner, PlayPlan, SoundEngine, SoundOs, SoundOutcome, SoundRunner, CRITICAL_MIN_INTERVAL_MS,
-    MAX_SOUND_NAME_CHARS, MAX_THEME_SOUND_BYTES, MIN_INTERVAL_MS, PLAYER_TIMEOUT_MS,
-    SAMPLE_RATE as SOUND_SAMPLE_RATE, WINDOWS_PLAY_SCRIPT,
+    chime_pcm, chime_pcm_at, chime_wav, chime_wav_at, find_in_path, find_theme_sound, host_os,
+    now_ms, plan_playback, plan_playback_with, scale_pcm, sound_enabled_for_env_value,
+    sound_enabled_from_env, theme_sound_roots, valid_output_device, valid_sound_name, OsRunner,
+    PlayPlan, SoundEngine, SoundOs, SoundOutcome, SoundRunner, SoundSettings,
+    CRITICAL_MIN_INTERVAL_MS, MAX_OUTPUT_DEVICE_CHARS, MAX_SOUND_NAME_CHARS, MAX_THEME_SOUND_BYTES,
+    MIN_INTERVAL_MS, PLAYER_TIMEOUT_MS, SAMPLE_RATE as SOUND_SAMPLE_RATE, WINDOWS_PLAY_SCRIPT,
 };
 pub use tz::{
     discover_local_clock, discover_local_zone, format_utc_offset, load_zone_named, parse_posix_tz,
