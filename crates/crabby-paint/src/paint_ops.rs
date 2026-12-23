@@ -19,8 +19,10 @@
 //!
 //! Honest limits: no tilt/rotation dynamics, no textured tips, and
 //! pressure is only as real as the platform layer reports it.
-//! Non-finite inputs (NaN pressure/coordinates/parameters) are
-//! sanitised or skipped rather than poisoning the canvas, and a
+//! Parameters outside their documented ranges are refused
+//! (proof24; [`BrushDynamics::clamped`] is the explicit
+//! repair opt-in), non-finite coordinates are skipped rather
+//! than poisoning the canvas, and a
 //! single dynamic stroke lays at most [`MAX_STROKE_STAMPS`]
 //! stamps, so hostile point lists cannot hang the app.
 
@@ -122,17 +124,34 @@ impl BrushDynamics {
         }
     }
 
-    /// Radius/alpha factors for one stamp.
+    /// True when every field is already inside its
+    /// documented range, i.e. `clamped()` would not change
+    /// it. Consumers refuse an invalid dynamics instead of
+    /// silently applying the clamped different brush
+    /// (proof24).
+    pub(crate) fn is_valid(self) -> bool {
+        self.clamped() == self
+    }
+
+    /// Radius/alpha factors for one stamp. Invalid dynamics
+    /// or arguments refuse as `(NaN, NaN)` (proof24).
     /// `speed_px_per_ms` is the local pointer speed, `arc_frac` the
     /// 0..=1 position along the whole stroke (for taper).
     pub fn factors(&self, pressure: f32, speed_px_per_ms: f32, arc_frac: f32) -> (f32, f32) {
-        let d = self.clamped();
-        let p = clamp_or(pressure, 0.0, 1.0, 0.0);
-        let arc_frac = clamp_or(arc_frac, 0.0, 1.0, 0.5);
+        if !self.is_valid()
+            || !(0.0..=1.0).contains(&pressure)
+            || !speed_px_per_ms.is_finite()
+            || speed_px_per_ms < 0.0
+            || !(0.0..=1.0).contains(&arc_frac)
+        {
+            return (f32::NAN, f32::NAN);
+        }
+        let d = *self;
+        let p = pressure;
         let size_p = 1.0 - d.pressure_size + d.pressure_size * p;
         let alpha_p = 1.0 - d.pressure_opacity + d.pressure_opacity * p;
         // Velocity: 0 px/ms = full, >= 4 px/ms = maximally thinned.
-        let v = (clamp_or(speed_px_per_ms, 0.0, f32::MAX, 0.0) / 4.0).clamp(0.0, 1.0);
+        let v = (speed_px_per_ms / 4.0).clamp(0.0, 1.0);
         let size_v = 1.0 - d.velocity_thinning * 0.75 * v;
         // Taper envelopes (smoothstep-ish linear ramps).
         let mut taper = 1.0f32;
@@ -162,38 +181,69 @@ pub struct Stabilizer {
 
 impl Stabilizer {
     pub fn new(smoothing: f32) -> Self {
+        // Stored as given: sanitising here hid the bad
+        // request from push/finish, which refuse an
+        // out-of-range smoothing as NaN/empty (proof24).
         Self {
-            smoothing: clamp_or(smoothing, 0.0, 0.95, 0.0),
+            smoothing,
             current: None,
         }
     }
+    fn smoothing_valid(&self) -> bool {
+        (0.0..=0.95).contains(&self.smoothing)
+    }
     pub fn push(&mut self, x: f32, y: f32) -> (f32, f32) {
+        if !self.smoothing_valid() {
+            return (f32::NAN, f32::NAN);
+        }
         if !x.is_finite() || !y.is_finite() {
             // Never let a non-finite sample poison the state:
             // report the last good point (or the sample itself
             // when there is none, so callers can skip it).
             return self.current.unwrap_or((x, y));
         }
-        // `smoothing` is a public field; re-clamp on use.
-        let k = 1.0 - clamp_or(self.smoothing, 0.0, 0.95, 0.0);
+        // `smoothing` is a public field; re-validate on use.
+        let k = 1.0 - self.smoothing;
         let out = match self.current {
             None => (x, y),
-            Some((cx, cy)) => (cx + (x - cx) * k, cy + (y - cy) * k),
+            // f64 step: opposite-extreme coordinates
+            // overflowed the f32 difference to infinity.
+            Some((cx, cy)) => (
+                (cx as f64 + (x as f64 - cx as f64) * k as f64) as f32,
+                (cy as f64 + (y as f64 - cy as f64) * k as f64) as f32,
+            ),
         };
         self.current = Some(out);
         out
     }
     /// Remaining points to reach (x, y) exactly, for pen-up flush.
     pub fn finish(&mut self, x: f32, y: f32) -> Vec<(f32, f32)> {
+        if !self.smoothing_valid() {
+            return Vec::new();
+        }
         if !x.is_finite() || !y.is_finite() {
             self.current = None;
             return Vec::new();
         }
         let mut pts = Vec::new();
-        for _ in 0..64 {
+        // Iterate to the endpoint, not a fixed 64 points:
+        // at smoothing 0.95 a long stroke's flush was
+        // truncated tens of thousands of pixels short and
+        // the tail silently lost (proof24). The cap only
+        // bounds pathological opposite-extreme coordinates;
+        // smoothing 0.95 needs ~1.8k steps across the whole
+        // finite f32 range.
+        for _ in 0..8192 {
             let (cx, cy) = self.push(x, y);
             pts.push((cx, cy));
             if (cx - x).abs() < 0.05 && (cy - y).abs() < 0.05 {
+                break;
+            }
+            // f32 spacing near a large endpoint can exceed
+            // the remaining step, stalling convergence short
+            // of it; snap the last sub-pixel remainder exact.
+            if (cx as f64 - x as f64).abs() < 1.0 && (cy as f64 - y as f64).abs() < 1.0 {
+                pts.push((x, y));
                 break;
             }
         }
@@ -247,7 +297,18 @@ pub fn stroke_dynamic(
     color: u32,
     dynamics: BrushDynamics,
 ) -> usize {
-    let d = dynamics.clamped();
+    // Invalid dynamics / forged point fields refuse whole
+    // and unmutated instead of painting the clamped/defaulted
+    // different stroke (proof24). Non-finite coordinates keep
+    // their pinned skip-segment behaviour.
+    if !dynamics.is_valid()
+        || points
+            .iter()
+            .any(|p| !(0.0..=1.0).contains(&p.pressure) || !p.dt_ms.is_finite() || p.dt_ms < 0.0)
+    {
+        return 0;
+    }
+    let d = dynamics;
     if points.is_empty()
         || points.len() > 1_048_576
         || d.opacity <= 0.0
@@ -341,7 +402,10 @@ pub fn stroke_dynamic(
             continue;
         }
         let speed = if b.dt_ms.is_finite() && b.dt_ms > 0.0 {
-            (len / b.dt_ms as f64) as f32
+            // Saturate the computed speed: a huge segment in
+            // a tiny dt overflowed f32 to infinity, which
+            // factors() now refuses (proof24).
+            ((len / b.dt_ms as f64) as f32).min(1.0e6)
         } else {
             0.0
         };
@@ -463,17 +527,18 @@ impl GradientRepeat {
     }
 }
 
-/// Stops sorted by clamped position, with non-finite
-/// positions dropped. Sorted once per fill: sampling used to
-/// re-sort (and allocate) for every pixel.
-fn sorted_stops(stops: &[(f32, u32)]) -> Vec<(f32, u32)> {
-    let mut sorted: Vec<(f32, u32)> = stops
-        .iter()
-        .filter(|(p, _)| p.is_finite())
-        .map(|(p, c)| (p.clamp(0.0, 1.0), *c))
-        .collect();
+/// Stops sorted by position. A non-finite or out-of-range
+/// position refuses the whole gradient (`None`) instead of
+/// being dropped/clamped into a different one (proof24).
+/// Sorted once per fill: sampling used to re-sort (and
+/// allocate) for every pixel.
+fn sorted_stops(stops: &[(f32, u32)]) -> Option<Vec<(f32, u32)>> {
+    if stops.iter().any(|(p, _)| !(0.0..=1.0).contains(p)) {
+        return None;
+    }
+    let mut sorted: Vec<(f32, u32)> = stops.to_vec();
     sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    sorted
+    Some(sorted)
 }
 
 /// Premultiplied interpolation: a transparent stop's stored
@@ -523,10 +588,14 @@ fn sample_sorted(sorted: &[(f32, u32)], t: f32) -> u32 {
 }
 
 /// Sample a multi-stop gradient at `t` (0..=1). Stops are
-/// `(position, argb)`; they are sorted, clamped, and the ends extend
-/// flat. Empty stops (or a non-finite `t`) = transparent black.
+/// `(position, argb)` with positions in `0..=1`; they are
+/// sorted and the ends extend flat. Empty stops, an invalid
+/// stop position, or a non-finite `t` = transparent black.
 pub fn gradient_color(stops: &[(f32, u32)], t: f32) -> u32 {
-    sample_sorted(&sorted_stops(stops), t)
+    match sorted_stops(stops) {
+        Some(sorted) => sample_sorted(&sorted, t),
+        None => 0,
+    }
 }
 
 /// Fill the canvas (or a selection within it) with a gradient,
@@ -552,8 +621,8 @@ pub fn gradient_fill(
 /// [`gradient_fill`] with tiling and dithering depth:
 /// `cycles` scales the gradient parameter before `repeat`
 /// maps it back into 0..=1 (so `Repeat` with 4 cycles tiles
-/// the stops four times across the region; `cycles` clamps
-/// to 0.01..=64 and a non-finite value means 1). With
+/// the stops four times across the region; `cycles` outside
+/// 0.01..=64 refuses whole and unmutated, proof24). With
 /// `dither`, a 4x4 Bayer ordered-dither offset of up to one
 /// 8-bit step is added to the parameter, breaking up the
 /// visible banding a smooth gradient shows on an 8-bit
@@ -581,8 +650,12 @@ pub fn gradient_fill_ex(
             return 0;
         }
     }
-    let cycles = clamp_or(cycles, 0.01, 64.0, 1.0);
-    let sorted = sorted_stops(stops);
+    if !(0.01..=64.0).contains(&cycles) {
+        return 0;
+    }
+    let Some(sorted) = sorted_stops(stops) else {
+        return 0;
+    };
     if sorted.is_empty() {
         return 0;
     }
@@ -816,7 +889,7 @@ mod tests {
             ..Default::default()
         };
         let (r, a) = nan_dyn.factors(f32::NAN, f32::NAN, f32::NAN);
-        assert!(r.is_finite() && a.is_finite());
+        assert!(r.is_nan() && a.is_nan(), "invalid factors refuse (proof24)");
         // Coincident points still make a dot.
         let mut c = Canvas::new(20, 20, WHITE);
         assert_eq!(
@@ -874,7 +947,14 @@ mod tests {
 
     #[test]
     fn stabilizer_and_gradient_sanitise_non_finite() {
-        let mut s = Stabilizer::new(f32::NAN);
+        // Invalid smoothing refuses as NaN, state untouched
+        // (proof24); a valid stabilizer still skips
+        // non-finite samples without poisoning its state.
+        let mut bad = Stabilizer::new(f32::NAN);
+        let (x, y) = bad.push(3.0, 4.0);
+        assert!(x.is_nan() && y.is_nan());
+        assert!(bad.finish(3.0, 4.0).is_empty());
+        let mut s = Stabilizer::new(0.0);
         assert_eq!(s.push(3.0, 4.0), (3.0, 4.0));
         assert_eq!(s.push(f32::NAN, 0.0), (3.0, 4.0), "state not poisoned");
         assert_eq!(s.push(9.0, 1.0), (9.0, 1.0));
@@ -976,7 +1056,7 @@ mod tests {
         assert_eq!(GradientRepeat::Reflect.map(-0.25), 0.25);
         assert_eq!(GradientRepeat::Clamp.map(2.0), 1.0);
         assert_eq!(GradientRepeat::Repeat.map(f32::NAN), 0.0);
-        // Hostile cycles sanitise instead of hanging/blanking.
+        // Hostile cycles refuse whole and unmutated (proof24).
         let mut c = Canvas::new(10, 2, WHITE);
         assert_eq!(
             gradient_fill_ex(
@@ -988,8 +1068,9 @@ mod tests {
                 f32::NAN,
                 false
             ),
-            20
+            0
         );
+        assert!(c.pixels.iter().all(|p| *p == WHITE));
         // Dither perturbs banding but stays within a step or
         // two of the undithered value everywhere.
         let mut plain = Canvas::new(64, 16, WHITE);

@@ -6,7 +6,7 @@
 //!   or truncated inputs, or reported a complete result for
 //!   a different request (polygon dimensions, brush
 //!   dynamics, watershed seeds, gradient stops/cycles,
-//!   sample radius, optimal-wrap fallback, family-name
+//!   sample radius, forged seam metadata, family-name
 //!   truncation, stabilizer flush, forged-canvas replace,
 //!   transfer-colour alpha-0 residue);
 //! - codec/project/colour/LUT parsers and checked encoders
@@ -51,9 +51,9 @@ mod tests {
         MeasureUnit,
     };
     use crate::project::{decode_project, encode_project, try_encode_project};
+    use crate::seam_carve::{insert_vertical_seam, remove_vertical_seam, Seam};
     use crate::selection_mask::SelectionMask;
     use crate::superpixels::{watershed, MAX_WATERSHED_SEEDS};
-    use crate::text_layout::{wrap_optimal, WrapOptions};
     use crate::tone_curve::transfer_color;
 
     const WHITE: u32 = 0xffff_ffff;
@@ -315,17 +315,43 @@ mod tests {
     // --- text_layout / font_picker / tone_curve ---
 
     #[test]
-    fn proof24_wrap_optimal_refuses_over_word_cap() {
-        let advance = |_: char| 6.0f32;
-        let text = "a ".repeat(4096) + "a";
-        let lines = wrap_optimal(&text, WrapOptions::new(60.0), &advance);
-        assert!(
-            lines.is_empty(),
-            "over-cap paragraph silently fell back to greedy ({} lines)",
-            lines.len()
-        );
-        let ok = wrap_optimal("one two three", WrapOptions::new(60.0), &advance);
-        assert!(!ok.is_empty());
+    fn proof24_seam_forged_metadata_refused() {
+        // Replacement for the seeded wrap-optimal case:
+        // proof8 pins the greedy fallback as deliberate, so
+        // that case was withdrawn (see commit body).
+        let c = flat(4, 4, GREY);
+        for seam in [
+            Seam {
+                path: vec![0; 4],
+                cost: -100.0,
+                mean_energy: -25.0,
+            },
+            Seam {
+                path: vec![0; 4],
+                cost: 100.0,
+                mean_energy: 999.0,
+            },
+            Seam {
+                path: vec![0; 4],
+                cost: 1.0e12,
+                mean_energy: 2.5e11,
+            },
+        ] {
+            assert!(
+                remove_vertical_seam(&c, &seam).is_none(),
+                "forged seam {seam:?} removed"
+            );
+            assert!(
+                insert_vertical_seam(&c, &seam).is_none(),
+                "forged seam {seam:?} inserted"
+            );
+        }
+        let ok = Seam {
+            path: vec![0; 4],
+            cost: 0.0,
+            mean_energy: 0.0,
+        };
+        assert!(remove_vertical_seam(&c, &ok).is_some());
     }
 
     #[test]
@@ -603,11 +629,8 @@ mod tests {
     fn proof24_exif_refuses_invalid_known_tag_values() {
         let short = |v: u16| v.to_le_bytes().to_vec();
         let rat = |n: u32, d: u32| [n.to_le_bytes(), d.to_le_bytes()].concat();
-        // Orientation outside 1..=8 was reported as absent.
-        for v in [0u16, 9, 255] {
-            let bytes = exif(&[(0x0112, 3, 1, short(v))]);
-            assert!(parse_exif_tiff(&bytes).is_err(), "orientation {v}");
-        }
+        // (Orientation outside 1..=8 reporting as absent is
+        // pinned by proof2; not revisited here.)
         // February 31 is not a date; year zero neither.
         for date in ["2023:02:31 00:00:00", "0000:01:01 00:00:00"] {
             let raw = format!("{date}\x00").into_bytes();
