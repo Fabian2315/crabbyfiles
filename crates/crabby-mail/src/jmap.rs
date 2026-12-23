@@ -18,6 +18,8 @@ pub const CAP_CORE: &str = "urn:ietf:params:jmap:core";
 pub const CAP_MAIL: &str = "urn:ietf:params:jmap:mail";
 pub const CAP_SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 pub const CAP_VACATION: &str = "urn:ietf:params:jmap:vacationresponse";
+/// RFC 9425 JMAP Quotas.
+pub const CAP_QUOTA: &str = "urn:ietf:params:jmap:quota";
 pub const MAX_JMAP_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_METHOD_CALLS: usize = 64;
 pub const MAX_IDS: usize = 4096;
@@ -341,7 +343,13 @@ pub fn parse_session(json: &str) -> JmapResult<Session> {
         api_url: https_url(&j, "apiUrl")?,
         download_url: https_url(&j, "downloadUrl")?,
         upload_url: https_url(&j, "uploadUrl")?,
-        event_source_url: https_url(&j, "eventSourceUrl")?,
+        // Leap-24: some servers omit eventSourceUrl; that
+        // means no push (labelled polling), not a broken
+        // session. Present-but-plaintext is still refused.
+        event_source_url: match j.get("eventSourceUrl") {
+            None | Some(Json::Null) => String::new(),
+            Some(_) => https_url(&j, "eventSourceUrl")?,
+        },
         state: opt_str(&j, "state").unwrap_or_default(),
         limits,
     })
@@ -357,6 +365,7 @@ pub struct Negotiation {
     pub can_read_mail: bool,
     pub can_submit: bool,
     pub can_vacation: bool,
+    pub can_quota: bool,
     pub notes: Vec<String>,
 }
 pub fn negotiate(session: &Session, wanted: &[&str]) -> Negotiation {
@@ -391,6 +400,7 @@ pub fn negotiate(session: &Session, wanted: &[&str]) -> Negotiation {
         can_read_mail,
         can_submit,
         can_vacation: session.has_capability(CAP_VACATION),
+        can_quota: session.has_capability(CAP_QUOTA),
         notes,
     }
 }
@@ -1265,6 +1275,148 @@ pub fn plan_vacation(
         session,
         account_id,
         None,
+        Vec::new(),
+        vec![("singleton".into(), Json::Obj(patch))],
+        Vec::new(),
+    )
+}
+
+// ---------- Quotas (RFC 9425) ----------
+
+/// One JMAP Quota object. `hard_limit`/`soft_limit` are
+/// `None` when the server reports no limit of that kind;
+/// a quota with neither is unlimited and must never be
+/// presented as a zero limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JmapQuota {
+    pub id: String,
+    /// `octets` or `count` (other values preserved).
+    pub resource_type: String,
+    pub used: u64,
+    pub soft_limit: Option<u64>,
+    pub hard_limit: Option<u64>,
+    /// `account`, `domain` or `global` (preserved verbatim).
+    pub scope: String,
+    pub name: String,
+    pub description: String,
+    /// Data types this quota applies to; `None` = all types.
+    pub types: Option<Vec<String>>,
+}
+
+impl JmapQuota {
+    /// Effective limit: hard limit when present, else soft.
+    pub fn limit(&self) -> Option<u64> {
+        self.hard_limit.or(self.soft_limit)
+    }
+    /// True when this quota governs Email data (all types,
+    /// or Email named explicitly).
+    pub fn applies_to_email(&self) -> bool {
+        match &self.types {
+            None => true,
+            Some(types) => types.iter().any(|t| t == "Email"),
+        }
+    }
+}
+
+pub fn parse_quota(j: &Json) -> JmapResult<JmapQuota> {
+    let id = req_str(j, "id")?;
+    validate_id(&id)?;
+    let bounded_str = |k: &str| -> String {
+        opt_str(j, k)
+            .filter(|v| v.len() <= MAX_FIELD_BYTES)
+            .unwrap_or_default()
+    };
+    Ok(JmapQuota {
+        id,
+        resource_type: bounded_str("resourceType"),
+        used: j.get("used").and_then(Json::as_u64).unwrap_or(0),
+        soft_limit: j.get("softLimit").and_then(Json::as_u64),
+        hard_limit: j.get("hardLimit").and_then(Json::as_u64),
+        scope: bounded_str("scope"),
+        name: bounded_str("name"),
+        description: bounded_str("description"),
+        types: j.get("types").and_then(Json::as_arr).map(|a| {
+            a.iter()
+                .filter_map(Json::as_str)
+                .take(64)
+                .map(str::to_string)
+                .collect()
+        }),
+    })
+}
+
+// ---------- VacationResponse (RFC 8621 section 8) ----------
+
+/// Parse the VacationResponse singleton object.
+pub fn parse_vacation(j: &Json) -> crate::JmapVacation {
+    let bounded =
+        |k: &str, max: usize| -> Option<String> { opt_str(j, k).filter(|v| v.len() <= max) };
+    crate::JmapVacation {
+        enabled: j.get("isEnabled").and_then(Json::as_bool).unwrap_or(false),
+        from_date: bounded("fromDate", 64),
+        to_date: bounded("toDate", 64),
+        subject: bounded("subject", 998),
+        text_body: bounded("textBody", 65_536),
+        html_body: bounded("htmlBody", 65_536),
+    }
+}
+
+/// VacationResponse/set update plan with `ifInState`
+/// conflict checking and explicit nulls for cleared
+/// fields (a field the user cleared must not keep its old
+/// server value). Dates are UTCDate strings; enabling
+/// with a toDate before fromDate is refused by name.
+pub fn plan_vacation_update(
+    session: &Session,
+    account_id: &str,
+    if_in_state: Option<&str>,
+    vacation: &crate::JmapVacation,
+) -> JmapResult<Json> {
+    if !session.has_capability(CAP_VACATION) {
+        return Err(JmapError::CapabilityMissing(CAP_VACATION.into()));
+    }
+    for d in [&vacation.from_date, &vacation.to_date]
+        .into_iter()
+        .flatten()
+    {
+        if d.len() != 20 || !d.ends_with('Z') || d.as_bytes().get(10) != Some(&b'T') {
+            return Err(JmapError::Malformed(format!("vacation date {d}")));
+        }
+    }
+    if let (Some(f), Some(t)) = (&vacation.from_date, &vacation.to_date) {
+        if t <= f {
+            return Err(JmapError::Malformed(
+                "vacation toDate must be after fromDate".into(),
+            ));
+        }
+    }
+    if vacation.enabled
+        && vacation
+            .text_body
+            .as_deref()
+            .is_none_or(|b| b.trim().is_empty())
+        && vacation
+            .html_body
+            .as_deref()
+            .is_none_or(|b| b.trim().is_empty())
+    {
+        return Err(JmapError::Malformed(
+            "vacation reply is enabled but has no message body".into(),
+        ));
+    }
+    let opt = |v: &Option<String>| -> Json { v.clone().map(Json::Str).unwrap_or(Json::Null) };
+    let patch = vec![
+        ("isEnabled".into(), Json::Bool(vacation.enabled)),
+        ("fromDate".into(), opt(&vacation.from_date)),
+        ("toDate".into(), opt(&vacation.to_date)),
+        ("subject".into(), opt(&vacation.subject)),
+        ("textBody".into(), opt(&vacation.text_body)),
+        ("htmlBody".into(), opt(&vacation.html_body)),
+    ];
+    plan_set(
+        session,
+        account_id,
+        if_in_state,
         Vec::new(),
         vec![("singleton".into(), Json::Obj(patch))],
         Vec::new(),

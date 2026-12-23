@@ -158,6 +158,12 @@ fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 }
 
 fn rgb(px: u32) -> [f32; 3] {
+    // Fully transparent pixels are canonical transparent
+    // black: stored RGB is invisible and must not drive
+    // analysis (proof round 5).
+    if px >> 24 == 0 {
+        return [0.0; 3];
+    }
     [
         ((px >> 16) & 0xff) as f32 / 255.0,
         ((px >> 8) & 0xff) as f32 / 255.0,
@@ -198,10 +204,13 @@ fn checked(canvas: &Canvas, cap: usize) -> Option<(usize, usize, usize)> {
     Some((canvas.width as usize, canvas.height as usize, n as usize))
 }
 
-/// Bilinear sample of a canvas at fractional `(x, y)` in
-/// `0..=1` RGB; `None` outside the pixel-centre hull extended
+/// Bilinear sample of a canvas at fractional `(x, y)` as
+/// premultiplied RGBA in `0..=1` (rgb already scaled by
+/// alpha); `None` outside the pixel-centre hull extended
 /// by half a pixel (so edge pixels are reachable).
-fn sample_bilinear(canvas: &Canvas, x: f32, y: f32) -> Option<[f32; 3]> {
+/// Proof round 13: straight RGB with alpha discarded let
+/// an alpha-1 pixel warp to fully opaque.
+fn sample_bilinear(canvas: &Canvas, x: f32, y: f32) -> Option<[f32; 4]> {
     if !finite(x) || !finite(y) {
         return None;
     }
@@ -217,16 +226,32 @@ fn sample_bilinear(canvas: &Canvas, x: f32, y: f32) -> Option<[f32; 3]> {
     let y1 = (y0 + 1).min(canvas.height as usize - 1);
     let fx = x - x0 as f32;
     let fy = y - y0 as f32;
-    let at = |xx: usize, yy: usize| rgb(canvas.pixels[yy * canvas.width as usize + xx]);
+    let at = |xx: usize, yy: usize| {
+        let px = canvas.pixels[yy * canvas.width as usize + xx];
+        let a = (px >> 24) as f32 / 255.0;
+        let c = rgb(px);
+        [c[0] * a, c[1] * a, c[2] * a, a]
+    };
     let (a, b, c, d) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
-    let mut out = [0.0f32; 3];
-    for i in 0..3 {
+    let mut out = [0.0f32; 4];
+    for i in 0..4 {
         out[i] = a[i] * (1.0 - fx) * (1.0 - fy)
             + b[i] * fx * (1.0 - fy)
             + c[i] * (1.0 - fx) * fy
             + d[i] * fx * fy;
     }
     Some(out)
+}
+
+/// Pack premultiplied RGBA back to straight-alpha ARGB;
+/// fully transparent canonicalises to 0.
+fn pack_premultiplied(c: [f32; 4]) -> u32 {
+    let a = (c[3].clamp(0.0, 1.0) * 255.0).round() as u32;
+    if a == 0 {
+        return 0;
+    }
+    let inv = 1.0 / c[3].max(1e-9);
+    pack(a, [c[0] * inv, c[1] * inv, c[2] * inv])
 }
 
 // ---------------------------------------------------------------------
@@ -1282,8 +1307,14 @@ impl GaussianMixture {
         max + terms.iter().sum::<f64>().ln()
     }
 
-    /// Most likely component index for a colour.
-    pub fn assign(&self, colour: [f64; 3]) -> usize {
+    /// Most likely component index for a colour, or
+    /// `None` for an empty mixture / non-finite colour
+    /// (returning 0 was indistinguishable from a real
+    /// assignment to component 0).
+    pub fn assign(&self, colour: [f64; 3]) -> Option<usize> {
+        if self.components.is_empty() || colour.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
         let mut best = 0usize;
         let mut best_ll = f64::NEG_INFINITY;
         for (i, c) in self.components.iter().enumerate() {
@@ -1293,7 +1324,11 @@ impl GaussianMixture {
                 best = i;
             }
         }
-        best
+        if best_ll.is_finite() {
+            Some(best)
+        } else {
+            None
+        }
     }
 }
 
@@ -1309,7 +1344,14 @@ pub fn fit_gmm(
     if colours.is_empty() || colours.len() > MAX_GRABCUT_PIXELS {
         return None;
     }
-    if colours.iter().flatten().any(|v| !v.is_finite()) {
+    // Colour-domain magnitudes only: 1e308 samples
+    // overflowed the moment arithmetic into a fabricated
+    // mixture (proof round 13).
+    if colours
+        .iter()
+        .flatten()
+        .any(|v| !v.is_finite() || v.abs() > 1.0e6)
+    {
         return None;
     }
     let k = components.clamp(1, MAX_GMM_COMPONENTS).min(colours.len());
@@ -1622,7 +1664,11 @@ impl GrabCutResult {
             .pixels
             .iter()
             .zip(self.foreground.iter())
-            .map(|(&p, &fg)| if fg { p | 0xFF00_0000 } else { p & 0x00FF_FFFF })
+            // Foreground keeps its own alpha (forcing
+            // opaque manufactured colour from alpha-0
+            // stored RGB); background is canonical
+            // transparent, not stored RGB under alpha 0.
+            .map(|(&p, &fg)| if fg && p >> 24 != 0 { p } else { 0 })
             .collect();
         Canvas::from_pixels(self.width, self.height, pixels)
     }
@@ -1661,6 +1707,17 @@ pub fn grabcut(
         .iter()
         .map(|t| *t != TrimapLabel::SureBackground)
         .collect();
+    // Undecided pixels with no sure-background seed have
+    // no background model to decide against (proof round
+    // 12): an all-Unknown trimap returned all-foreground
+    // at energy 0.0, a perfect segmentation of pixels
+    // nobody decided. Refuse; fully decided trimaps and
+    // rectangle init (sure BG + unknown) still run.
+    let has_unknown = trimap.iter().any(|t| *t == TrimapLabel::Unknown);
+    let has_sure_bg = trimap.iter().any(|t| *t == TrimapLabel::SureBackground);
+    if has_unknown && !has_sure_bg {
+        return None;
+    }
     if labels.iter().all(|&l| l) || labels.iter().all(|&l| !l) {
         // Degenerate trimap: nothing to decide.
         let fg = labels.iter().filter(|&&l| l).count();
@@ -1997,6 +2054,15 @@ pub fn telea_inpaint(canvas: &Canvas, hole: &[bool], radius: u32) -> Option<Canv
         return Some(canvas.clone());
     }
     let radius = radius.clamp(1, MAX_TELEA_RADIUS) as i32;
+    // Charge hole pixels x window area (proof round 8):
+    // only the canvas pixel cap applied, so a 2048x2048
+    // all-hole canvas at radius 32 scanned ~1.8e10
+    // neighbours (with a gradient evaluation each).
+    let hole_count = hole.iter().filter(|&&v| v).count() as u64;
+    let side = (2 * radius + 1) as u64;
+    if hole_count.saturating_mul(side).saturating_mul(side) > 536_870_912 {
+        return None;
+    }
     let time = fast_marching_times(canvas.width, canvas.height, hole)?;
     // Fill order: increasing arrival time.
     let mut order: Vec<usize> = (0..n).filter(|&i| hole[i]).collect();
@@ -2473,10 +2539,18 @@ pub fn reprojection_error(h: &HomographyMatrix, pairs: &[((f64, f64), (f64, f64)
     }
     let mut sum = 0.0;
     for &(src, dst) in pairs {
+        if ![src.0, src.1, dst.0, dst.1].iter().all(|v| v.is_finite()) {
+            return None;
+        }
         let (u, v) = h.apply(src.0, src.1)?;
         sum += ((u - dst.0).powi(2) + (v - dst.1).powi(2)).sqrt();
     }
-    Some(sum / pairs.len() as f64)
+    let mean = sum / pairs.len() as f64;
+    if mean.is_finite() {
+        Some(mean)
+    } else {
+        None
+    }
 }
 
 /// RANSAC homography result.
@@ -2662,7 +2736,7 @@ pub fn warp_homography(canvas: &Canvas, h: &HomographyMatrix) -> Option<Canvas> 
             );
             if let Some((sx, sy)) = inverse.apply(u as f64, v as f64) {
                 if let Some(c) = sample_bilinear(canvas, sx as f32, sy as f32) {
-                    pixels[y as usize * bounds.width as usize + x as usize] = pack(0xff, c);
+                    pixels[y as usize * bounds.width as usize + x as usize] = pack_premultiplied(c);
                 }
             }
         }
@@ -2746,7 +2820,7 @@ pub fn warp_projection(canvas: &Canvas, projection: Projection, focal_px: f32) -
                 }
             };
             if let Some(c) = sample_bilinear(canvas, sx as f32, sy as f32) {
-                pixels[y * w + x] = pack(0xff, c);
+                pixels[y * w + x] = pack_premultiplied(c);
             }
         }
     }
@@ -2808,14 +2882,14 @@ pub fn stitch_pair(
                     let wa = border_weight(rx as f64, ry as f64, reference.width, reference.height);
                     let wb = border_weight(sx, sy, moving.width, moving.height);
                     let total = wa + wb;
-                    let mut c = [0.0f32; 3];
-                    for ch in 0..3 {
+                    let mut c = [0.0f32; 4];
+                    for ch in 0..4 {
                         c[ch] = ((a[ch] as f64 * wa + b[ch] as f64 * wb) / total) as f32;
                     }
-                    pack(0xff, c)
+                    pack_premultiplied(c)
                 }
-                (Some(a), None) => pack(0xff, a),
-                (None, Some((b, _, _))) => pack(0xff, b),
+                (Some(a), None) => pack_premultiplied(a),
+                (None, Some((b, _, _))) => pack_premultiplied(b),
                 (None, None) => 0,
             };
         }
@@ -3326,6 +3400,11 @@ pub fn depth_from_defocus(
         // energy scales as 1/sigma and
         // E_blurred / E_sharp ~ sigma_scene /
         // sqrt(sigma_scene^2 + pair_sigma^2).
+        // A blurred frame with MORE gradient energy than
+        // the sharp frame contradicts the pair (swapped
+        // arguments): no-evidence, not maximum blur at
+        // high confidence (proof round 13).
+        let contradictory = e_sharp[i] > 1e-12 && e_blurred[i] > e_sharp[i] * 1.05;
         let ratio = if e_sharp[i] > 1e-12 {
             (e_blurred[i] / e_sharp[i]).clamp(0.0, 1.0)
         } else {
@@ -3343,7 +3422,7 @@ pub fn depth_from_defocus(
         // Textureless pixels carry no blur information:
         // report sigma 0 at zero confidence rather than a
         // spurious large value from a 0/0 ratio.
-        let s = if e_sharp[i] <= 1e-10 {
+        let s = if e_sharp[i] <= 1e-10 || contradictory {
             0.0
         } else {
             s2.sqrt().min(32.0)
@@ -3358,7 +3437,11 @@ pub fn depth_from_defocus(
         };
         depth[i] = d as f32;
         // Confidence from sharp-frame gradient energy.
-        confidence[i] = (e_sharp[i] / (e_sharp[i] + 1e-4)).clamp(0.0, 1.0) as f32;
+        confidence[i] = if contradictory {
+            0.0
+        } else {
+            (e_sharp[i] / (e_sharp[i] + 1e-4)).clamp(0.0, 1.0) as f32
+        };
     }
     Some(DefocusDepth {
         width: sharp.width,
@@ -3686,8 +3769,8 @@ mod tests {
         }
         let gmm = fit_gmm(&colours, 2, 30).unwrap();
         assert_eq!(gmm.components.len(), 2);
-        let red = gmm.assign([0.9, 0.1, 0.1]);
-        let blue = gmm.assign([0.1, 0.1, 0.9]);
+        let red = gmm.assign([0.9, 0.1, 0.1]).unwrap();
+        let blue = gmm.assign([0.1, 0.1, 0.9]).unwrap();
         assert_ne!(red, blue);
         assert!(gmm.log_probability([0.9, 0.1, 0.1]) > gmm.log_probability([0.5, 0.5, 0.5]));
         assert!(fit_gmm(&[], 2, 10).is_none());

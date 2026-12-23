@@ -477,21 +477,47 @@ impl SampleRate {
     }
     /// Parse "48000", "48kHz", "44.1 kHz", "s16le 2ch 48000Hz" tails.
     pub fn parse(text: &str) -> Option<SampleRate> {
-        let t = text.trim().to_ascii_lowercase();
-        if let Ok(hz) = t.parse::<u32>() {
-            return Some(SampleRate { hz });
-        }
-        let num: String = t
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.')
-            .collect();
-        if t.contains("khz") {
-            let khz: f64 = num.parse().ok()?;
-            return Some(SampleRate {
-                hz: (khz * 1000.0).round() as u32,
-            });
-        }
-        None
+        // Exact shapes only: canonical Hz ("48000") or decimal
+        // kHz with optional single space ("44.1 kHz", "48kHz").
+        // Out-of-range, signed, leading-zero, junk-embedded or
+        // non-integral-Hz values are refused, never rounded or
+        // saturated into a plausible rate.
+        let t = text.trim();
+        let canonical = |v: &str| {
+            !v.is_empty()
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && !(v.len() > 1 && v.starts_with('0'))
+        };
+        let hz = if canonical(t) {
+            t.parse::<u32>().ok()?
+        } else {
+            let lower = t.to_ascii_lowercase();
+            let num = lower
+                .strip_suffix("khz")
+                .map(|n| n.strip_suffix(' ').unwrap_or(n))?;
+            if num.ends_with(' ') {
+                return None;
+            }
+            let (whole, frac) = match num.split_once('.') {
+                Some((w, f)) => (w, f),
+                None => (num, ""),
+            };
+            if !canonical(whole) || frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            if num.contains('.') && frac.is_empty() {
+                return None;
+            }
+            let whole: u32 = whole.parse().ok()?;
+            let frac_hz: u32 = if frac.is_empty() {
+                0
+            } else {
+                frac.parse::<u32>().ok()? * 10u32.pow(3 - frac.len() as u32)
+            };
+            whole.checked_mul(1000)?.checked_add(frac_hz)?
+        };
+        let rate = SampleRate { hz };
+        rate.is_valid().then_some(rate)
     }
 }
 
@@ -2625,17 +2651,30 @@ pub struct PactlInfo {
 }
 
 pub fn parse_pactl_info(text: &str) -> PactlInfo {
+    // A duplicated key is ambiguous (spliced output): the field
+    // is dropped rather than first/last-won, and an empty value
+    // is not a device name. Values are bounded.
     let mut info = PactlInfo::default();
-    for line in text.lines() {
+    let mut seen: Vec<&str> = Vec::new();
+    for line in text.lines().take(4096) {
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
-        let value = value.trim().to_string();
-        match key.trim() {
-            "Server Name" => info.server_name = Some(value),
-            "Default Sink" => info.default_sink = Some(value),
-            "Default Source" => info.default_source = Some(value),
-            _ => {}
+        let key = key.trim();
+        let slot = match key {
+            "Server Name" => &mut info.server_name,
+            "Default Sink" => &mut info.default_sink,
+            "Default Source" => &mut info.default_source,
+            _ => continue,
+        };
+        if seen.contains(&key) {
+            *slot = None;
+            continue;
+        }
+        seen.push(key);
+        let value = value.trim();
+        if !value.is_empty() && value.len() <= 512 && !value.chars().any(|c| c.is_control()) {
+            *slot = Some(value.to_string());
         }
     }
     info
@@ -2823,27 +2862,59 @@ pub fn parse_wpctl_status(text: &str) -> Vec<VolumeReading> {
 /// Parse `wpctl get-volume @DEFAULT_AUDIO_SINK@` output:
 /// `Volume: 0.60` or `Volume: 0.60 [MUTED]`.
 pub fn parse_wpctl_get_volume(text: &str) -> Option<(Volume, bool)> {
-    let rest = text.trim().strip_prefix("Volume:")?.trim();
-    let muted = rest.contains("MUTED");
-    let number: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    let value: f64 = number.parse().ok()?;
-    Some((Volume::new((value * 100.0).round() as u16), muted))
+    // Same exact readback shape as parse_wpctl_volume: a
+    // "MUTED" substring (UNMUTED), over-range float or trailing
+    // junk must not become a volume/mute reading.
+    let (pct, muted) = parse_wpctl_volume(text)?;
+    Some((Volume::new(u16::from(pct)), muted))
 }
 
 /// Parse `amixer sget Master` (or Capture): channel lines like
 /// `  Front Left: Playback 65536 [100%] [0.00dB] [on]`.
 /// Returns the first channel's percent and on/off (muted = off).
 pub fn parse_amixer_sget(text: &str) -> Option<(Volume, bool)> {
-    for line in text.lines() {
-        if !line.contains('%') {
+    // Channel lines only ("Front Left: Playback .. [60%] [on]"):
+    // exactly one canonical percent (<=150) and exactly one
+    // on/off marker; conflicting markers or a junk percent line
+    // are ambiguous, not a reading.
+    for line in text.lines().take(4096) {
+        let trimmed = line.trim();
+        // Real `amixer sget` output carries a header line
+        // `Limits: Playback 0 - 65536` (or Capture) before the
+        // channel lines; it contains ": Playback " but no
+        // bracketed percent/state and is not a channel reading.
+        if trimmed.starts_with("Limits:") {
             continue;
         }
-        let percent = parse_percent_token(line)?;
-        let muted = line.contains("[off]");
-        return Some((Volume::new(percent), muted));
+        if !trimmed.contains(": Playback ") && !trimmed.contains(": Capture ") {
+            continue;
+        }
+        let mut pct: Option<u16> = None;
+        let mut state: Option<bool> = None;
+        for seg in trimmed.split('[').skip(1) {
+            let Some(inner) = seg.split(']').next() else {
+                return None;
+            };
+            if let Some(num) = inner.strip_suffix('%') {
+                if num.is_empty()
+                    || !num.bytes().all(|b| b.is_ascii_digit())
+                    || (num.len() > 1 && num.starts_with('0'))
+                {
+                    return None;
+                }
+                let value: u16 = num.parse().ok()?;
+                if value > Volume::OVERAMPLIFIED_MAX_PERCENT || pct.is_some() {
+                    return None;
+                }
+                pct = Some(value);
+            } else if inner == "on" || inner == "off" {
+                if state.is_some() {
+                    return None;
+                }
+                state = Some(inner == "off");
+            }
+        }
+        return Some((Volume::new(pct?), state?));
     }
     None
 }
@@ -4759,18 +4830,62 @@ pub fn play_test_sound_with(runner: Runner<'_>, roots: &[PathBuf]) -> ExecOutcom
 /// Parse `wpctl get-volume @DEFAULT_AUDIO_SINK@`:
 /// `Volume: 0.60` or `Volume: 0.60 [MUTED]`.
 pub fn parse_wpctl_volume(stdout: &str) -> Option<(u8, bool)> {
-    let rest = stdout.trim().strip_prefix("Volume:")?.trim();
-    let muted = rest.contains("[MUTED]");
-    let value: f32 = rest.split_whitespace().next()?.parse().ok()?;
-    let pct = (value * 100.0).round().clamp(0.0, 150.0) as u8;
-    Some((pct, muted))
+    // Exact readback shape (mirrors settings_backends, widened
+    // to this module's 150% ceiling): `Volume: 0.60` /
+    // `Volume: 0.60 [MUTED]`, optional trailing newline.
+    // NaN/inf/signed/scientific/over-range/trailing junk are
+    // refused, never clamped into a false reading.
+    let text = stdout.strip_suffix('\n').unwrap_or(stdout);
+    let (value, muted) = match text.strip_suffix(" [MUTED]") {
+        Some(v) => (v, true),
+        None => (text, false),
+    };
+    let frac = value.strip_prefix("Volume: ")?;
+    let (whole, digits) = frac.split_once('.')?;
+    if !matches!(whole, "0" | "1")
+        || digits.is_empty()
+        || digits.len() > 4
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let value: f64 = frac.parse().ok()?;
+    if !(0.0..=1.5).contains(&value) {
+        return None;
+    }
+    Some((((value * 100.0).round()) as u8, muted))
 }
 
 /// Parse `pactl get-sink-volume @DEFAULT_SINK@` first percentage.
 pub fn parse_pactl_volume(stdout: &str) -> Option<u8> {
-    stdout
-        .split_whitespace()
-        .find_map(|tok| tok.strip_suffix('%').and_then(|n| n.parse::<u8>().ok()))
+    // Must be a pactl volume line, and every channel percent
+    // must be canonical, in range and in agreement: an
+    // over-range first channel must not shift the reading to
+    // the next percent token.
+    if !stdout.starts_with("Volume: ") {
+        return None;
+    }
+    let mut pct: Option<u8> = None;
+    for token in stdout.split_whitespace() {
+        if let Some(num) = token.strip_suffix('%') {
+            if num.is_empty()
+                || !num.bytes().all(|b| b.is_ascii_digit())
+                || (num.len() > 1 && num.starts_with('0'))
+            {
+                return None;
+            }
+            let value: u32 = num.parse().ok()?;
+            if value > u32::from(Volume::OVERAMPLIFIED_MAX_PERCENT) {
+                return None;
+            }
+            match pct {
+                None => pct = Some(value as u8),
+                Some(prev) if prev != value as u8 => return None,
+                _ => {}
+            }
+        }
+    }
+    pct
 }
 
 fn volume_chain(
@@ -6104,6 +6219,30 @@ mod tests {
         assert_eq!((volume, muted), (Volume::new(60), false));
         let (_, muted) = parse_amixer_sget("  Front Left: Playback 0 [0%] [off]\n").unwrap();
         assert!(muted);
+        // Full real `amixer sget Master` shape, including the
+        // Limits header line that precedes the channel lines.
+        let (volume, muted) = parse_amixer_sget(
+            "Simple mixer control 'Master',0\n\
+             \x20 Capabilities: pvolume pswitch pswitch-joined\n\
+             \x20 Playback channels: Front Left - Front Right\n\
+             \x20 Limits: Playback 0 - 65536\n\
+             \x20 Mono:\n\
+             \x20 Front Left: Playback 39321 [60%] [-13.29dB] [on]\n\
+             \x20 Front Right: Playback 39321 [60%] [-13.29dB] [on]\n",
+        )
+        .unwrap();
+        assert_eq!((volume, muted), (Volume::new(60), false));
+        // Same for Capture, muted.
+        let (volume, muted) = parse_amixer_sget(
+            "Simple mixer control 'Capture',0\n\
+             \x20 Capabilities: cvolume cswitch cswitch-joined\n\
+             \x20 Capture channels: Front Left - Front Right\n\
+             \x20 Limits: Capture 0 - 65536\n\
+             \x20 Front Left: Capture 26214 [40%] [13.50dB] [off]\n\
+             \x20 Front Right: Capture 26214 [40%] [13.50dB] [off]\n",
+        )
+        .unwrap();
+        assert_eq!((volume, muted), (Volume::new(40), true));
 
         let list = parse_aplay_list(
             "**** List of PLAYBACK Hardware Devices ****\n\
@@ -6624,7 +6763,10 @@ mod tests {
         // platform; Windows/macOS keep the stored-only label
         // (asserted in spatial_tests via support_for).
         let spatial = rows.iter().find(|r| r.id == "sound.spatial").unwrap();
+        #[cfg(target_os = "linux")]
         assert!(matches!(spatial.support, Support::Available));
+        #[cfg(not(target_os = "linux"))]
+        assert!(matches!(spatial.support, Support::StoredOnly(_)));
         // Legacy row ids from settings.rs are preserved.
         for id in ["sound.volume", "sound.muted", "sound.system_sounds"] {
             assert!(rows.iter().any(|r| r.id == id), "missing row {id}");
@@ -6922,7 +7064,10 @@ mod spatial_tests {
         let hrir_dir = dir.join("pulseaudio/hrir");
         std::fs::create_dir_all(&hrir_dir).unwrap();
         std::fs::write(hrir_dir.join("hrir.wav"), b"wav").unwrap();
-        let hrir = hrir_dir.join("hrir.wav");
+        // Construct the expected path exactly as find_hrir does
+        // (root.join(candidate)) so separator spelling matches
+        // the argv the mock must recognize on every OS.
+        let hrir = dir.join(HRIR_CANDIDATES[0]);
         let hrir_arg = format!("hrir={}", hrir.to_string_lossy());
         let runner = MockRunner::new()
             .on(
@@ -7028,5 +7173,119 @@ mod spatial_tests {
             backend_capabilities(Platform::Linux, None).spatial_enhancements,
             Support::Available
         ));
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_sample_rate_canonical_and_in_range() {
+        assert_eq!(SampleRate::parse("48000"), Some(SampleRate { hz: 48000 }));
+        assert_eq!(
+            SampleRate::parse("44.1 kHz"),
+            Some(SampleRate { hz: 44100 })
+        );
+        assert_eq!(SampleRate::parse("48kHz"), Some(SampleRate { hz: 48000 }));
+        for bad in [
+            "0",
+            "7999",
+            "384001",
+            "+48000",
+            "048000",
+            "48 garbage khz",
+            "999999khz",
+            "44.1005khz",
+            "-48khz",
+            "48.0.1khz",
+            "khz",
+            "48 khz junk",
+        ] {
+            assert_eq!(SampleRate::parse(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn proof11_wpctl_volume_exact_not_clamped_or_guessed() {
+        assert_eq!(parse_wpctl_volume("Volume: 0.60\n"), Some((60, false)));
+        assert_eq!(
+            parse_wpctl_volume("Volume: 1.50 [MUTED]"),
+            Some((150, true))
+        );
+        for bad in [
+            "Volume: NaN",
+            "Volume: inf",
+            "Volume: -0.50",
+            "Volume: 1.51",
+            "Volume: 6e-1",
+            "Volume: 0.60 extra",
+            "Volume: 0.60 [MUTED] extra",
+            "Volume:0.60",
+            "junk Volume: 0.60",
+            "Volume: +0.60",
+            "Volume: .60",
+            "Volume: 0.60000",
+        ] {
+            assert_eq!(parse_wpctl_volume(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn proof11_pactl_volume_no_shift_or_conflict() {
+        assert_eq!(
+            parse_pactl_volume(
+                "Volume: front-left: 39321 /  60% / -13 dB, front-right: 39321 /  60% / -13 dB"
+            ),
+            Some(60)
+        );
+        for bad in [
+            "junk 60%",
+            "Volume: front-left: 1 / 999% / 0 dB, front-right: 1 / 60% / 0 dB",
+            "Volume: front-left: 1 / +60% / 0 dB",
+            "Volume: front-left: 1 / 060% / 0 dB",
+            "Volume: front-left: 1 / 151% / 0 dB",
+            "Volume: front-left: 1 / 60% / 0 dB, front-right: 1 / 61% / 0 dB",
+            "Volume: no percent",
+        ] {
+            assert_eq!(parse_pactl_volume(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn proof11_wpctl_get_and_amixer_unambiguous() {
+        assert_eq!(
+            parse_wpctl_get_volume("Volume: 0.60 [MUTED]").map(|(v, m)| (v.percent, m)),
+            Some((60, true))
+        );
+        for bad in [
+            "Volume: 0.60 UNMUTED",
+            "Volume: 9.99",
+            "Volume: NaN",
+            "Volume: 0.60 [MUTED] [MUTED]",
+            "Volume: 0.60 junk",
+        ] {
+            assert_eq!(parse_wpctl_get_volume(bad), None, "{bad}");
+        }
+        assert_eq!(
+            parse_amixer_sget("  Front Left: Playback 1 [60%] [on]\n").map(|(v, m)| (v.percent, m)),
+            Some((60, false))
+        );
+        for bad in [
+            "  Front Left: Playback 1 [60%] [on] [off]\n",
+            "  Front Left: Playback 1 [151%] [on]\n",
+            "junk 60% [off]\n",
+            "  Front Left: Playback 1 [060%] [on]\n",
+        ] {
+            assert_eq!(parse_amixer_sget(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn proof11_pactl_info_duplicate_default_ambiguous() {
+        let info = parse_pactl_info("Default Sink: a\nDefault Sink: b\nDefault Source: mic\n");
+        assert_eq!(
+            info.default_sink, None,
+            "duplicate default sink first/last-won"
+        );
+        assert_eq!(info.default_source.as_deref(), Some("mic"));
+        let info = parse_pactl_info("Default Sink: \nServer Name: x\nServer Name: y\n");
+        assert_eq!(info.default_sink, None);
+        assert_eq!(info.server_name, None);
     }
 }

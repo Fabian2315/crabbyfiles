@@ -62,6 +62,12 @@ pub fn normalize_email(email: &str) -> String {
 /// deliverability claim.
 pub fn plausible_email(email: &str) -> bool {
     let e = normalize_email(email);
+    // Quoted-string local parts and domain literals are real
+    // mailboxes (see `mailbox`); the shape check below stays
+    // as the typo guard for everything else.
+    if crate::mailbox::is_valid_mailbox(&e) {
+        return true;
+    }
     if e.is_empty() || e.len() > 254 || e.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
@@ -131,6 +137,82 @@ pub struct ContactPhone {
     pub kind: EmailKind,
 }
 
+/// A month/day date with optional year (vCard BDAY /
+/// ANNIVERSARY). Yearless dates (`--MM-DD`) are first-class:
+/// many address books know the day but not the year.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContactDate {
+    pub year: Option<i32>,
+    pub month: u32,
+    pub day: u32,
+}
+
+impl ContactDate {
+    pub fn new(year: Option<i32>, month: u32, day: u32) -> Option<ContactDate> {
+        let max_day = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => 29,
+            _ => return None,
+        };
+        if day == 0 || day > max_day {
+            return None;
+        }
+        if let Some(y) = year {
+            if !(1850..=2200).contains(&y) {
+                return None;
+            }
+            // Feb 29 needs a leap year when the year is known.
+            if month == 2 && day == 29 && !(y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) {
+                return None;
+            }
+        }
+        Some(ContactDate { year, month, day })
+    }
+    /// vCard value: `YYYYMMDD`, `YYYY-MM-DD`, or `--MM-DD`.
+    pub fn parse_vcard(value: &str) -> Option<ContactDate> {
+        let v = value.trim().split('T').next().unwrap_or("").trim();
+        if let Some(rest) = v.strip_prefix("--") {
+            let rest = rest.replace('-', "");
+            if rest.len() != 4 {
+                return None;
+            }
+            return ContactDate::new(None, rest[..2].parse().ok()?, rest[2..].parse().ok()?);
+        }
+        let digits: String = v.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 8 && v.chars().all(|c| c.is_ascii_digit() || c == '-') {
+            return ContactDate::new(
+                Some(digits[..4].parse().ok()?),
+                digits[4..6].parse().ok()?,
+                digits[6..8].parse().ok()?,
+            );
+        }
+        if digits.len() == 4 {
+            return ContactDate::new(None, digits[..2].parse().ok()?, digits[2..].parse().ok()?);
+        }
+        None
+    }
+    pub fn to_vcard(self) -> String {
+        match self.year {
+            Some(y) => format!("{y:04}-{:02}-{:02}", self.month, self.day),
+            None => format!("--{:02}-{:02}", self.month, self.day),
+        }
+    }
+    pub fn label(self) -> String {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let m = MONTHS
+            .get((self.month.saturating_sub(1)) as usize)
+            .copied()
+            .unwrap_or("?");
+        match self.year {
+            Some(y) => format!("{m} {}, {y}", self.day),
+            None => format!("{m} {}", self.day),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Contact {
     /// Stable local id (`c1`, `c2`, ... or the vCard `UID`).
@@ -146,6 +228,20 @@ pub struct Contact {
     /// Group names this contact belongs to.
     pub groups: Vec<String>,
     pub favorite: bool,
+    /// vCard BDAY (Leap-32).
+    pub birthday: Option<ContactDate>,
+    /// vCard ANNIVERSARY (Leap-32).
+    pub anniversary: Option<ContactDate>,
+    /// vCard CATEGORIES distinct from group membership
+    /// (groups also export as CATEGORIES for compat; the
+    /// union is written, categories parse back here and
+    /// group names stay groups — see leap32 docs).
+    pub categories: Vec<String>,
+    /// PHOTO reference (URI or `data:` prefix summary) —
+    /// binary photo data is never decoded here; the raw
+    /// line is also preserved in extra_vcard_lines when
+    /// it is not a plain URI.
+    pub photo_ref: Option<String>,
     /// Unix seconds; 0 = unknown.
     pub created_unix: i64,
     pub updated_unix: i64,
@@ -212,6 +308,15 @@ impl Contact {
                 "more than {MAX_EMAILS_PER_CONTACT} e-mail addresses"
             ));
         }
+        if let Some(photo) = &self.photo_ref {
+            let lower = photo.to_ascii_lowercase();
+            if !(lower.starts_with("https://")
+                || lower.starts_with("http://")
+                || lower.starts_with("data:image/"))
+            {
+                problems.push("photo reference must be an http(s) URI or data:image".into());
+            }
+        }
         for e in &self.emails {
             if !plausible_email(&e.address) {
                 problems.push(format!("implausible e-mail address: {}", e.address));
@@ -241,6 +346,19 @@ impl Contact {
         self.groups.retain(|g| !g.trim().is_empty());
         self.groups.sort();
         self.groups.dedup();
+        self.categories = self
+            .categories
+            .iter()
+            .map(|c| clamp(c, MAX_FIELD_CHARS))
+            .filter(|c| !c.is_empty())
+            .collect();
+        self.categories.sort();
+        self.categories.dedup();
+        self.categories.truncate(64);
+        if let Some(photo) = &self.photo_ref {
+            let photo = clamp(photo, MAX_FIELD_CHARS);
+            self.photo_ref = if photo.is_empty() { None } else { Some(photo) };
+        }
     }
 }
 
@@ -536,6 +654,20 @@ impl AddressBook {
             keep.notes.push_str(&other.notes);
         }
         keep.favorite |= other.favorite;
+        if keep.birthday.is_none() {
+            keep.birthday = other.birthday;
+        }
+        if keep.anniversary.is_none() {
+            keep.anniversary = other.anniversary;
+        }
+        for cat in other.categories {
+            if !keep.categories.contains(&cat) {
+                keep.categories.push(cat);
+            }
+        }
+        if keep.photo_ref.is_none() {
+            keep.photo_ref = other.photo_ref;
+        }
         keep.extra_vcard_lines.extend(other.extra_vcard_lines);
         keep.sanitize();
         keep.updated_unix = now_unix;
@@ -824,9 +956,38 @@ pub fn write_vcards(contacts: &[Contact]) -> String {
         if !c.notes.is_empty() {
             push(format!("NOTE:{}", vcard_escape(&c.notes)));
         }
-        if !c.groups.is_empty() {
-            let cats: Vec<String> = c.groups.iter().map(|g| vcard_escape(g)).collect();
-            push(format!("CATEGORIES:{}", cats.join(",")));
+        if let Some(bday) = c.birthday {
+            push(format!("BDAY:{}", bday.to_vcard()));
+        }
+        if let Some(anniv) = c.anniversary {
+            push(format!("ANNIVERSARY:{}", anniv.to_vcard()));
+        }
+        {
+            let mut cats: Vec<String> = c.groups.clone();
+            for cat in &c.categories {
+                if !cats.contains(cat) {
+                    cats.push(cat.clone());
+                }
+            }
+            if !cats.is_empty() {
+                let cats: Vec<String> = cats.iter().map(|g| vcard_escape(g)).collect();
+                push(format!("CATEGORIES:{}", cats.join(",")));
+            }
+        }
+        if let Some(photo) = &c.photo_ref {
+            // Only plain URIs are written from the modelled
+            // field; binary PHOTO lines preserved verbatim
+            // in extra_vcard_lines are written below and
+            // must not be duplicated.
+            let lower = photo.to_ascii_lowercase();
+            if (lower.starts_with("https://") || lower.starts_with("http://"))
+                && !c
+                    .extra_vcard_lines
+                    .iter()
+                    .any(|l| l.to_ascii_uppercase().starts_with("PHOTO"))
+            {
+                push(format!("PHOTO;VALUE=URI:{}", photo));
+            }
         }
         for line in &c.extra_vcard_lines {
             // Verbatim, but never let a preserved line break out
@@ -960,7 +1121,27 @@ pub fn parse_vcards(input: &str) -> (Vec<Contact>, ContactImportReport) {
                 for cat in value.split(',') {
                     let cat = clamp(&vcard_unescape(cat), MAX_FIELD_CHARS);
                     if !cat.is_empty() && !c.groups.contains(&cat) {
-                        c.groups.push(cat);
+                        c.groups.push(cat.clone());
+                    }
+                    if !cat.is_empty() && !c.categories.contains(&cat) {
+                        c.categories.push(cat);
+                    }
+                }
+            }
+            "BDAY" => c.birthday = ContactDate::parse_vcard(value),
+            "ANNIVERSARY" => c.anniversary = ContactDate::parse_vcard(value),
+            "PHOTO" => {
+                let v = value.trim();
+                let lower = v.to_ascii_lowercase();
+                if lower.starts_with("https://") || lower.starts_with("http://") {
+                    c.photo_ref = Some(clamp(v, MAX_FIELD_CHARS));
+                } else {
+                    // Binary/base64 or data: photo: keep a
+                    // bounded reference summary and preserve
+                    // the raw line verbatim for round-trip.
+                    c.photo_ref = Some(format!("data:image ({} chars, preserved)", v.len()));
+                    if c.extra_vcard_lines.len() < 64 {
+                        c.extra_vcard_lines.push(line.clone());
                     }
                 }
             }
@@ -1192,6 +1373,13 @@ mod tests {
             authentication: None,
             autocrypt: None,
             autocrypt_gossip: Vec::new(),
+            arc_headers: Vec::new(),
+            report_body: None,
+            tnef_summary: None,
+            smime_summary: None,
+            list_post: None,
+            list_help: None,
+            list_subscribe: None,
         }
     }
 

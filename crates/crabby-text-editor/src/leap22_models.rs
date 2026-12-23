@@ -187,6 +187,15 @@ impl MarkovChain {
     }
     fn train_token_strings(&mut self, tokens: &[String]) -> Result<()> {
         ensure(!tokens.is_empty(), "empty sequence")?;
+        // Reserved spellings collide with BOS/EOS/UNK ids:
+        // training "<s>" made its probability exactly 0
+        // despite smoothing (proof13).
+        ensure(
+            tokens
+                .iter()
+                .all(|t| !matches!(t.as_str(), "<s>" | "</s>" | "<unk>")),
+            "reserved token",
+        )?;
         ensure(tokens.len() <= MAX_TOKENS, "token cap")?;
         let total = self.trained_tokens + tokens.len();
         ensure(total <= MAX_TOKENS * 5, "training cap")?;
@@ -253,6 +262,12 @@ impl MarkovChain {
     }
     pub fn log_probability_tokens(&self, tokens: &[&str]) -> Result<f64> {
         ensure(!tokens.is_empty(), "empty scoring sequence")?;
+        ensure(
+            tokens
+                .iter()
+                .all(|t| !matches!(*t, "<s>" | "</s>" | "<unk>")),
+            "reserved token",
+        )?;
         ensure(tokens.len() <= MAX_TOKENS, "token cap")?;
         let mut ctx = vec![0u32; self.order];
         let mut ll = 0.0;
@@ -1491,5 +1506,21 @@ mod tests {
         s.push("a", 1.0).unwrap();
         assert!(s.push("b", f64::INFINITY).is_err());
         assert_eq!(s.sample(), vec![&"a"]);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_markov_reserved_tokens_refused() {
+        let mut chain = MarkovChain::new(1, 0.1).unwrap();
+        assert!(chain.train_tokens(&["<s>"]).is_err());
+        chain.train_tokens(&["hello", "world"]).unwrap();
+        assert!(chain.log_probability_tokens(&["<s>"]).is_err());
+        assert!(chain
+            .log_probability_tokens(&["hello"])
+            .unwrap()
+            .is_finite());
     }
 }

@@ -130,34 +130,37 @@ pub fn placement_cells(
     want_cols: Option<u32>,
     want_rows: Option<u32>,
 ) -> (u32, u32) {
-    let cw = cell_w.max(1) as u64;
-    let ch = cell_h.max(1) as u64;
-    let natural_cols = ((w as u64).div_ceil(cw)).max(1);
-    let natural_rows = ((h as u64).div_ceil(ch)).max(1);
+    // u128 throughout: direct callers are not parser-capped,
+    // and c * cell_w * h overflows u64 at u32 extremes
+    // (proof round 4). The result is clamped below anyway.
+    let cw = u128::from(cell_w.max(1));
+    let ch = u128::from(cell_h.max(1));
+    let natural_cols = u128::from(w).div_ceil(cw).max(1);
+    let natural_rows = u128::from(h).div_ceil(ch).max(1);
     let (cols, rows) = match (want_cols, want_rows) {
-        (Some(c), Some(r)) => (c as u64, r as u64),
+        (Some(c), Some(r)) => (u128::from(c), u128::from(r)),
         (Some(c), None) => {
             // rows = cols * cell_w * h / (w * cell_h)
             let rows = if w == 0 {
                 natural_rows
             } else {
-                (c as u64 * cw * h as u64).div_ceil(w as u64 * ch)
+                (u128::from(c) * cw * u128::from(h)).div_ceil(u128::from(w) * ch)
             };
-            (c as u64, rows)
+            (u128::from(c), rows)
         }
         (None, Some(r)) => {
             let cols = if h == 0 {
                 natural_cols
             } else {
-                (r as u64 * ch * w as u64).div_ceil(h as u64 * cw)
+                (u128::from(r) * ch * u128::from(w)).div_ceil(u128::from(h) * cw)
             };
-            (cols, r as u64)
+            (cols, u128::from(r))
         }
         (None, None) => (natural_cols, natural_rows),
     };
     (
-        cols.clamp(1, MAX_PLACEMENT_CELLS as u64) as u32,
-        rows.clamp(1, MAX_PLACEMENT_CELLS as u64) as u32,
+        cols.clamp(1, u128::from(MAX_PLACEMENT_CELLS)) as u32,
+        rows.clamp(1, u128::from(MAX_PLACEMENT_CELLS)) as u32,
     )
 }
 
@@ -272,6 +275,11 @@ pub fn parse_sixel(payload: &[u8]) -> Result<SixelImage, GraphicsError> {
     }
 
     let mut colors: Vec<SixelColor> = Vec::new();
+    // Index -> slot, so redefining a register is O(1): a
+    // linear scan per definition made a payload of repeated
+    // redefinitions quadratic (proof round 11).
+    let mut color_slots: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+    let mut saw_raster = false;
     let mut claimed: Option<(u32, u32)> = None;
     let mut aspect = (1u32, 1u32);
     let mut max_color_index: Option<u16> = None;
@@ -285,13 +293,28 @@ pub fn parse_sixel(payload: &[u8]) -> Result<SixelImage, GraphicsError> {
     while i < data.len() {
         match data[i] {
             b'"' => {
-                // Raster attributes: "Pan;Pad;Ph;Pv
-                let (nums, next) = parse_semi_numbers(data, i + 1, 4)?;
-                if nums.len() < 2 {
-                    return Err(GraphicsError::Malformed("raster attributes need aspect"));
+                // Raster attributes: "Pan;Pad;Ph;Pv — exactly
+                // once, aspect or aspect+claim, never partial
+                // (a 3-field claim was silently ignored, a
+                // second block silently overwrote the first,
+                // and zero aspect was clamped to 1).
+                if saw_raster {
+                    return Err(GraphicsError::Malformed(
+                        "duplicate sixel raster attributes",
+                    ));
                 }
-                aspect = (nums[0].max(1), nums[1].max(1));
-                if nums.len() >= 4 {
+                saw_raster = true;
+                let (nums, next) = parse_semi_numbers(data, i + 1, 4)?;
+                if nums.len() != 2 && nums.len() != 4 {
+                    return Err(GraphicsError::Malformed(
+                        "raster attributes need aspect or aspect+size",
+                    ));
+                }
+                if nums[0] == 0 || nums[1] == 0 {
+                    return Err(GraphicsError::Malformed("zero sixel aspect"));
+                }
+                aspect = (nums[0], nums[1]);
+                if nums.len() == 4 {
                     // A claim past the caps is refused even if the
                     // data is small: renderers pre-allocate from it.
                     check_dim(nums[2], nums[3])?;
@@ -308,8 +331,7 @@ pub fn parse_sixel(payload: &[u8]) -> Result<SixelImage, GraphicsError> {
                     .map_err(|_| GraphicsError::Malformed("colour index too large"))?;
                 max_color_index = Some(max_color_index.map_or(index, |m| m.max(index)));
                 if nums.len() >= 5 {
-                    if colors.len() >= MAX_SIXEL_COLORS && !colors.iter().any(|c| c.index == index)
-                    {
+                    if colors.len() >= MAX_SIXEL_COLORS && !color_slots.contains_key(&index) {
                         return Err(GraphicsError::TooLarge {
                             what: "sixel colour registers",
                             limit: MAX_SIXEL_COLORS as u64,
@@ -337,9 +359,10 @@ pub fn parse_sixel(payload: &[u8]) -> Result<SixelImage, GraphicsError> {
                         _ => return Err(GraphicsError::Malformed("sixel colour space not 1/2")),
                     };
                     // Redefinition replaces, never grows unboundedly.
-                    if let Some(slot) = colors.iter_mut().find(|c| c.index == index) {
-                        *slot = SixelColor { index, r, g, b };
+                    if let Some(&slot) = color_slots.get(&index) {
+                        colors[slot] = SixelColor { index, r, g, b };
                     } else {
+                        color_slots.insert(index, colors.len());
                         colors.push(SixelColor { index, r, g, b });
                     }
                 } else if nums.len() != 1 {
@@ -416,6 +439,20 @@ pub fn parse_sixel(payload: &[u8]) -> Result<SixelImage, GraphicsError> {
     let width = max_x as u32;
     let height = ((max_band + 1) * 6) as u32;
     check_dim(width, height)?;
+    if let Some((claimed_w, claimed_h)) = claimed {
+        // The claim is the canvas a renderer allocates; a
+        // claim smaller than the data extent truncates (or
+        // overflows) that allocation. A larger canvas with
+        // blank margins stays legitimate.
+        // Height compares by band: a claim of 8px legitimately
+        // arrives as two 6px bands (actual height 12).
+        if claimed_w < width || claimed_h.div_ceil(6) < height / 6 {
+            return Err(GraphicsError::DimensionMismatch {
+                claimed: (claimed_w, claimed_h),
+                actual: (width, height),
+            });
+        }
+    }
     colors.sort_by_key(|c| c.index);
     Ok(SixelImage {
         width,
@@ -587,7 +624,14 @@ impl KittyCommand {
     /// known. `None` for PNG (size is whatever the file is).
     pub fn expected_raw_bytes(&self) -> Option<u64> {
         let bpp = self.format.bytes_per_pixel()?;
-        Some(self.width? as u64 * self.height? as u64 * bpp)
+        // Forged dimensions past the parser caps have no
+        // expected size; unchecked multiplication overflowed
+        // (panic in debug, wrap in release) at u32 extremes.
+        let (w, h) = (self.width?, self.height?);
+        if check_dim(w, h).is_err() {
+            return None;
+        }
+        Some(w as u64 * h as u64 * bpp)
     }
     pub fn is_transmission(&self) -> bool {
         matches!(
@@ -626,6 +670,26 @@ pub fn base64_decoded_len(text: &str) -> Result<usize, GraphicsError> {
             }
             _ => return Err(GraphicsError::Malformed("base64 alphabet violation")),
         }
+    }
+    // Canonical form: unused trailing bits in the final
+    // quantum must be zero, else the same bytes have a
+    // second spelling (`AB==` for 0x00) that lenient
+    // decoders accept and strict ones refuse (proof 14).
+    let val = |b: u8| -> u32 {
+        match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 0,
+        }
+    };
+    if padding == 2 && val(bytes[bytes.len() - 3]) & 0x0F != 0 {
+        return Err(GraphicsError::Malformed("base64 trailing bits set"));
+    }
+    if padding == 1 && val(bytes[bytes.len() - 2]) & 0x03 != 0 {
+        return Err(GraphicsError::Malformed("base64 trailing bits set"));
     }
     Ok(bytes.len() / 4 * 3 - padding)
 }
@@ -672,7 +736,10 @@ pub fn base64_decode_capped(text: &str, cap: usize) -> Result<Vec<u8>, GraphicsE
 /// Returns `None` for non-PNG / truncated input.
 pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     const SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
-    if bytes.len() < 24 || &bytes[..8] != SIG {
+    // Signature + complete IHDR chunk (length, type, 13
+    // data bytes, CRC): a 24-byte prefix is a truncated
+    // header, not a probe result (proof 14).
+    if bytes.len() < 33 || &bytes[..8] != SIG {
         return None;
     }
     // First chunk must be a 13-byte IHDR.
@@ -681,7 +748,8 @@ pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
     let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
     let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
-    if w == 0 || h == 0 {
+    // Dimensions past the image caps are not usable here.
+    if check_dim(w, h).is_err() {
         return None;
     }
     Some((w, h))
@@ -735,7 +803,10 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
         payload_b64: String::new(),
         unknown_keys: Vec::new(),
     };
-    let mut seen_keys: Vec<char> = Vec::new();
+    // Hash set, not a Vec scan: a 1 MiB chunk can carry
+    // ~200k distinct unknown keys, and a linear duplicate
+    // check per pair is quadratic CPU on hostile input.
+    let mut seen_keys: std::collections::HashSet<char> = std::collections::HashSet::new();
     if !control.is_empty() {
         for pair in control.split(',') {
             let mut chars = pair.chars();
@@ -746,10 +817,9 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
                 return Err(GraphicsError::Malformed("kitty control pair without '='"));
             }
             let value: &str = &pair[key.len_utf8() + 1..];
-            if seen_keys.contains(&key) {
+            if !seen_keys.insert(key) {
                 return Err(GraphicsError::Malformed("duplicate kitty control key"));
             }
-            seen_keys.push(key);
             let num = |cap: u32| -> Result<u32, GraphicsError> {
                 if value.is_empty() || value.len() > 10 {
                     return Err(GraphicsError::Malformed("kitty numeric value"));
@@ -791,6 +861,15 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
                 'x' => cmd.x_offset = num(100_000)?, // delete-by-cell x
                 'y' => cmd.y_offset = num(100_000)?,
                 'z' => {
+                    // Canonical decimal: no `+5`, `05`, `-0`.
+                    let digits = value.strip_prefix('-').unwrap_or(value);
+                    if digits.is_empty()
+                        || !digits.bytes().all(|b| b.is_ascii_digit())
+                        || (digits.len() > 1 && digits.starts_with('0'))
+                        || value == "-0"
+                    {
+                        return Err(GraphicsError::Malformed("kitty z value"));
+                    }
                     cmd.z = value
                         .parse::<i32>()
                         .map_err(|_| GraphicsError::Malformed("kitty z value"))?;
@@ -912,8 +991,81 @@ pub fn kitty_response(cmd: &KittyCommand, result: Result<(), &GraphicsError>) ->
         Err(e) => format!("EINVAL:{e}"),
     };
     // Error text is ours, but keep the reply single-line safe.
-    let body: String = body.chars().filter(|c| !c.is_control()).take(120).collect();
+    let body: String = body
+        .chars()
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+        .take(120)
+        .collect();
     Some(format!("\x1b_Gi={id};{body}\x1b\\").into_bytes())
+}
+
+/// Revalidate one kitty chunk whose pub fields may have been
+/// forged after `parse_kitty`: payload length is recomputed
+/// from the base64 text and must match the recorded field,
+/// geometry/placement/quiet values must be in the domains
+/// the parser enforces, and a final raw transmission must
+/// match its declared geometry.
+fn validate_kitty_chunk(cmd: &KittyCommand) -> Result<(), GraphicsError> {
+    if cmd.payload_b64.len() > MAX_KITTY_CHUNK_BYTES {
+        return Err(GraphicsError::TooLarge {
+            what: "kitty chunk bytes",
+            limit: MAX_KITTY_CHUNK_BYTES as u64,
+            got: cmd.payload_b64.len() as u64,
+        });
+    }
+    let decoded = base64_decoded_len(&cmd.payload_b64)?;
+    if decoded != cmd.payload_decoded_len {
+        return Err(GraphicsError::Malformed(
+            "kitty payload_decoded_len does not match payload",
+        ));
+    }
+    if decoded > MAX_KITTY_TOTAL_BYTES {
+        return Err(GraphicsError::TooLarge {
+            what: "kitty payload",
+            limit: MAX_KITTY_TOTAL_BYTES as u64,
+            got: decoded as u64,
+        });
+    }
+    if cmd.quiet > 2
+        || cmd.x_offset > 100_000
+        || cmd.y_offset > 100_000
+        || cmd.z.unsigned_abs() > 1_000_000
+        || cmd.unknown_keys.len() > 16
+    {
+        return Err(GraphicsError::Malformed("kitty control value out of range"));
+    }
+    for dim in [cmd.width, cmd.height] {
+        if dim.is_some_and(|d| d == 0 || d > MAX_IMAGE_DIM) {
+            return Err(GraphicsError::Malformed("kitty dimension out of range"));
+        }
+    }
+    if let (Some(w), Some(h)) = (cmd.width, cmd.height) {
+        check_dim(w, h)?;
+    }
+    for cells in [cmd.cols, cmd.rows] {
+        if cells.is_some_and(|c| c == 0 || c > MAX_PLACEMENT_CELLS) {
+            return Err(GraphicsError::Malformed(
+                "kitty placement cells out of range",
+            ));
+        }
+    }
+    if cmd.is_transmission() && !cmd.continuation && cmd.format != KittyFormat::Png {
+        if cmd.width.is_none() || cmd.height.is_none() {
+            return Err(GraphicsError::Malformed(
+                "raw kitty transmission without s=/v= dimensions",
+            ));
+        }
+    }
+    if cmd.is_transmission() && !cmd.continuation && !cmd.more_chunks && !cmd.compressed {
+        if let Some(expected) = cmd.expected_raw_bytes() {
+            if decoded as u64 != expected {
+                return Err(GraphicsError::Malformed(
+                    "kitty raw payload length does not match geometry",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Assembles chunked kitty transmissions. Feed each parsed
@@ -942,8 +1094,25 @@ impl KittyAssembler {
         self.decoded_total = 0;
     }
     pub fn feed(&mut self, chunk: KittyCommand) -> Result<Option<KittyCommand>, GraphicsError> {
-        if self.pending.is_none() && !chunk.more_chunks {
-            return Ok(Some(chunk)); // single-shot
+        // Pub fields can be forged after parsing: revalidate
+        // the chunk whole (payload length recomputed, never
+        // trusted from payload_decoded_len) before any path
+        // — single-shot included — reports it ready.
+        if let Err(e) = validate_kitty_chunk(&chunk) {
+            self.abandon();
+            return Err(e);
+        }
+        if self.pending.is_none() {
+            if chunk.continuation {
+                // Orphan continuation: geometry lived on a
+                // head we never saw; refuse, don't invent it.
+                return Err(GraphicsError::Malformed(
+                    "kitty continuation chunk with no transmission in progress",
+                ));
+            }
+            if !chunk.more_chunks {
+                return Ok(Some(chunk)); // single-shot
+            }
         }
         match &mut self.pending {
             None => {
@@ -953,6 +1122,19 @@ impl KittyAssembler {
                 Ok(None)
             }
             Some(head) => {
+                // Only a continuation chunk may continue a
+                // transmission (proof round 4): a delete or a
+                // fresh transmission arriving mid-stream was
+                // swallowed as payload, its action/geometry
+                // silently lost. Refuse and abandon, so the
+                // caller can re-feed the chunk as its own
+                // command if it still wants it.
+                if !chunk.continuation {
+                    self.abandon();
+                    return Err(GraphicsError::Malformed(
+                        "non-continuation kitty chunk during chunked transmission",
+                    ));
+                }
                 // Continuation chunks carry only m= (and payload)
                 // per spec; an id, if present, must agree.
                 if let (Some(a), Some(b)) = (head.image_id, chunk.image_id) {
@@ -994,8 +1176,14 @@ impl KittyAssembler {
                         }
                     }
                     // Concatenated base64 must still be well-formed
-                    // (padding only at the very end).
-                    base64_decoded_len(&done.payload_b64)?;
+                    // (padding only at the very end), and its
+                    // recomputed length must be the length we
+                    // accounted — not a forged field's claim.
+                    if base64_decoded_len(&done.payload_b64)? != done.payload_decoded_len {
+                        return Err(GraphicsError::Malformed(
+                            "assembled kitty payload length mismatch",
+                        ));
+                    }
                     Ok(Some(done))
                 }
             }
@@ -1093,6 +1281,21 @@ impl ImageStore {
         source: &'static str,
     ) -> Result<StoreReport, GraphicsError> {
         check_dim(width, height)?;
+        // Placement/source/id are refused outside their
+        // domains, not clamped into a footprint or label
+        // the caller did not ask for (proof 14).
+        if cols == 0 || cols > MAX_PLACEMENT_CELLS || rows == 0 || rows > MAX_PLACEMENT_CELLS {
+            return Err(GraphicsError::Malformed("placement cells out of range"));
+        }
+        if !matches!(source, "sixel" | "kitty") {
+            return Err(GraphicsError::Malformed("unknown image source"));
+        }
+        if id == Some(0) {
+            return Err(GraphicsError::Malformed("image id 0 is reserved"));
+        }
+        if z.unsigned_abs() > 1_000_000 {
+            return Err(GraphicsError::Malformed("image z out of range"));
+        }
         let rgba = width as u64 * height as u64 * 4;
         if rgba > self.budget_bytes {
             return Err(GraphicsError::TooLarge {
@@ -1119,8 +1322,8 @@ impl ImageStore {
             width,
             height,
             rgba_bytes: rgba,
-            cols: cols.clamp(1, MAX_PLACEMENT_CELLS),
-            rows: rows.clamp(1, MAX_PLACEMENT_CELLS),
+            cols,
+            rows,
             z,
             source,
             last_used: self.clock,
@@ -1311,6 +1514,8 @@ mod tests {
         png.extend_from_slice(b"IHDR");
         png.extend_from_slice(&640u32.to_be_bytes());
         png.extend_from_slice(&480u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]); // rest of IHDR
+        png.extend_from_slice(&[0, 0, 0, 0]); // CRC
         assert_eq!(png_dimensions(&png), Some((640, 480)));
         assert_eq!(png_dimensions(b"not a png at all......"), None);
         assert_eq!(png_dimensions(&png[..10]), None);

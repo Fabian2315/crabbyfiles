@@ -909,6 +909,29 @@ pub enum MsgValue {
     Map(Vec<(MsgValue, MsgValue)>),
     Ext(i8, Vec<u8>),
 }
+// Iterative Drop for public recursive value types (see
+// leap19): forged deep values must be droppable safely.
+impl Drop for MsgValue {
+    fn drop(&mut self) {
+        fn take(v: &mut MsgValue, stack: &mut Vec<MsgValue>) {
+            match v {
+                MsgValue::Array(items) => stack.append(items),
+                MsgValue::Map(pairs) => {
+                    for (k, val) in pairs.drain(..) {
+                        stack.push(k);
+                        stack.push(val);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
+    }
+}
 impl MsgValue {
     pub fn float(v: f64) -> MsgValue {
         MsgValue::Float(v.to_bits())
@@ -1072,10 +1095,24 @@ fn msgpack_read(cur: &mut Cursor, depth: usize, strict_keys: bool) -> Res<MsgVal
         Kind::Map => {
             reject_if(n > MAX_NODES, "msgpack: map too large")?;
             let mut pairs: Vec<(MsgValue, MsgValue)> = Vec::with_capacity(n.min(1024));
+            let mut seen_keys: std::collections::HashSet<Vec<u8>> =
+                std::collections::HashSet::new();
             for _ in 0..n {
                 let k = msgpack_read(cur, depth + 1, strict_keys)?;
-                if strict_keys && pairs.iter().any(|(ek, _)| *ek == k) {
-                    return Err(Leap20Error::at(at, "msgpack: duplicate map key"));
+                if strict_keys {
+                    // Hash the canonical encoding: comparing
+                    // against every prior key was quadratic.
+                    match msgpack_encode(&k) {
+                        Ok(encoded) => {
+                            if !seen_keys.insert(encoded) {
+                                return Err(Leap20Error::at(at, "msgpack: duplicate map key"));
+                            }
+                        }
+                        Err(_) if pairs.iter().any(|(ek, _)| *ek == k) => {
+                            return Err(Leap20Error::at(at, "msgpack: duplicate map key"));
+                        }
+                        Err(_) => {}
+                    }
                 }
                 let v = msgpack_read(cur, depth + 1, strict_keys)?;
                 pairs.push((k, v));
@@ -1240,6 +1277,24 @@ pub enum BenValue {
     List(Vec<BenValue>),
     Dict(Vec<(Vec<u8>, BenValue)>),
 }
+impl Drop for BenValue {
+    fn drop(&mut self) {
+        fn take(v: &mut BenValue, stack: &mut Vec<BenValue>) {
+            match v {
+                BenValue::List(items) => stack.append(items),
+                BenValue::Dict(pairs) => {
+                    stack.extend(pairs.drain(..).map(|(_, val)| val));
+                }
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
+    }
+}
 impl BenValue {
     pub fn get(&self, key: &[u8]) -> Option<&BenValue> {
         match self {
@@ -1305,8 +1360,8 @@ fn bencode_read(cur: &mut Cursor, depth: usize) -> Res<BenValue> {
                         return Ok(BenValue::Dict(pairs));
                     }
                     Some(_) => {
-                        let key = match bencode_read(cur, depth + 1)? {
-                            BenValue::Bytes(k) => k,
+                        let key = match &mut bencode_read(cur, depth + 1)? {
+                            BenValue::Bytes(k) => std::mem::take(k),
                             _ => return Err(Leap20Error::at(at, "bencode: dict key not a string")),
                         };
                         if let Some((prev, _)) = pairs.last() {
@@ -1417,6 +1472,20 @@ pub enum ProtoValue {
     Fixed32(u32),
     Bytes(Vec<u8>),
     Group(Vec<ProtoField>),
+}
+impl Drop for ProtoValue {
+    fn drop(&mut self) {
+        fn take(v: &mut ProtoValue, stack: &mut Vec<ProtoValue>) {
+            if let ProtoValue::Group(fields) = v {
+                stack.extend(fields.drain(..).map(|f| f.value));
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProtoField {
@@ -1624,6 +1693,24 @@ pub enum TextValue {
     Ident(String),
     List(Vec<TextValue>),
     Message(Vec<(String, TextValue)>),
+}
+impl Drop for TextValue {
+    fn drop(&mut self) {
+        fn take(v: &mut TextValue, stack: &mut Vec<TextValue>) {
+            match v {
+                TextValue::List(items) => stack.append(items),
+                TextValue::Message(fields) => {
+                    stack.extend(fields.drain(..).map(|(_, val)| val));
+                }
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
+    }
 }
 /// Parse the prototext subset editors meet in `.textproto`
 pub fn prototext_parse(text: &str) -> Res<Vec<(String, TextValue)>> {
@@ -1948,25 +2035,36 @@ fn parse_text_scalar(tok: &str) -> Option<TextValue> {
 /// Render prototext fields back to text (2-space indent,
 pub fn prototext_render(fields: &[(String, TextValue)]) -> Res<String> {
     let mut out = String::new();
-    render_fields(fields, 0, &mut out)?;
+    render_fields(fields, 0, 0, &mut out)?;
     check_output_len(out.len())?;
     Ok(out)
 }
-fn render_fields(fields: &[(String, TextValue)], indent: usize, out: &mut String) -> Res<()> {
-    reject_if(indent > MAX_DEPTH, "prototext: nesting too deep to render")?;
+fn render_fields(
+    fields: &[(String, TextValue)],
+    indent: usize,
+    depth: usize,
+    out: &mut String,
+) -> Res<()> {
+    reject_if(depth > MAX_DEPTH, "prototext: nesting too deep to render")?;
     for (name, value) in fields {
+        // Check before copying: forged field names/values
+        // otherwise build output far past the cap first.
+        reject_if(
+            name.len() > MAX_LEAP20_OUTPUT.saturating_sub(out.len()),
+            "prototext: output too large",
+        )?;
         out.push_str(&"  ".repeat(indent));
         out.push_str(name);
         match value {
             TextValue::Message(inner) => {
                 out.push_str(" {\n");
-                render_fields(inner, indent + 1, out)?;
+                render_fields(inner, indent + 1, depth + 1, out)?;
                 out.push_str(&"  ".repeat(indent));
                 out.push_str("}\n");
             }
             _ => {
                 out.push_str(": ");
-                render_value(value, indent, out)?;
+                render_value(value, indent, depth, out)?;
                 out.push('\n');
             }
         }
@@ -1974,7 +2072,12 @@ fn render_fields(fields: &[(String, TextValue)], indent: usize, out: &mut String
     }
     Ok(())
 }
-fn render_value(v: &TextValue, indent: usize, out: &mut String) -> Res<()> {
+fn render_value(v: &TextValue, indent: usize, depth: usize, out: &mut String) -> Res<()> {
+    // Depth is tracked separately from indent: nested lists
+    // previously recursed at the same indent, so a forged
+    // List(List(List(...))) overflowed the stack.
+    reject_if(depth > MAX_DEPTH, "prototext: nesting too deep to render")?;
+    reject_if(out.len() > MAX_LEAP20_OUTPUT, "prototext: output too large")?;
     match v {
         TextValue::Int(i) => out.push_str(&i.to_string()),
         TextValue::Float(f) => {
@@ -1986,8 +2089,19 @@ fn render_value(v: &TextValue, indent: usize, out: &mut String) -> Res<()> {
                 out.push_str(&format!("{f:?}"));
             }
         }
-        TextValue::Ident(s) => out.push_str(s),
+        TextValue::Ident(s) => {
+            reject_if(
+                s.len() > MAX_LEAP20_OUTPUT.saturating_sub(out.len()),
+                "prototext: output too large",
+            )?;
+            out.push_str(s);
+        }
         TextValue::Str(bytes) => {
+            // Escaped form is at least as long as the input.
+            reject_if(
+                bytes.len() > MAX_LEAP20_OUTPUT.saturating_sub(out.len()),
+                "prototext: output too large",
+            )?;
             out.push('"');
             for &b in bytes {
                 match b {
@@ -2008,13 +2122,13 @@ fn render_value(v: &TextValue, indent: usize, out: &mut String) -> Res<()> {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                render_value(item, indent, out)?;
+                render_value(item, indent, depth + 1, out)?;
             }
             out.push(']');
         }
         TextValue::Message(inner) => {
             out.push_str("{\n");
-            render_fields(inner, indent + 1, out)?;
+            render_fields(inner, indent + 1, depth + 1, out)?;
             out.push_str(&"  ".repeat(indent));
             out.push('}');
         }
@@ -2043,6 +2157,19 @@ pub struct DerNode {
 pub enum DerContent {
     Primitive(Vec<u8>),
     Constructed(Vec<DerNode>),
+}
+impl Drop for DerNode {
+    fn drop(&mut self) {
+        let mut stack: Vec<DerNode> = Vec::new();
+        if let DerContent::Constructed(children) = &mut self.content {
+            stack.append(children);
+        }
+        while let Some(mut node) = stack.pop() {
+            if let DerContent::Constructed(children) = &mut node.content {
+                stack.append(children);
+            }
+        }
+    }
 }
 impl DerNode {
     pub fn universal(tag: u32, content: DerContent) -> DerNode {
@@ -2771,7 +2898,10 @@ impl Rational {
         let (mut n, mut d) = (num / g, den / g);
         if d < 0 {
             n = n.checked_neg().ok_or_else(|| err("rational: overflow"))?;
-            d = -d;
+            // d == i128::MIN has no positive form: plain -d
+            // panicked in debug and wrapped to a negative
+            // denominator in release (proof14).
+            d = d.checked_neg().ok_or_else(|| err("rational: overflow"))?;
         }
         Ok(Rational { num: n, den: d })
     }
@@ -2961,9 +3091,22 @@ impl Rational {
                 break;
             }
             seen.insert(rem, digits.len());
-            rem *= 10;
-            digits.push((b'0' + (rem / den) as u8) as char);
-            rem %= den;
+            // rem < den <= i128::MAX, so rem * 10 overflows
+            // u128 near the top of the range. Ten additions
+            // with one conditional subtraction each compute
+            // floor(10*rem/den) and (10*rem)%den exactly:
+            // the accumulator stays below 2*den throughout.
+            let mut digit = 0u8;
+            let mut acc = 0u128;
+            for _ in 0..10 {
+                acc += rem;
+                if acc >= den {
+                    acc -= den;
+                    digit += 1;
+                }
+            }
+            digits.push((b'0' + digit) as char);
+            rem = acc;
         }
         match cycle_start {
             Some(idx) => format!("{sign}{int_part}.{}({})", &digits[..idx], &digits[idx..]),
@@ -2990,6 +3133,37 @@ pub enum Expr {
     Factorial(Box<Expr>),
     Binary(char, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
+}
+impl Drop for Expr {
+    fn drop(&mut self) {
+        fn take(v: &mut Expr, stack: &mut Vec<Expr>) {
+            match v {
+                Expr::Neg(inner) | Expr::Factorial(inner) => {
+                    stack.push(std::mem::replace(
+                        &mut **inner,
+                        Expr::Num(Rational { num: 0, den: 1 }),
+                    ));
+                }
+                Expr::Binary(_, lhs, rhs) => {
+                    stack.push(std::mem::replace(
+                        &mut **lhs,
+                        Expr::Num(Rational { num: 0, den: 1 }),
+                    ));
+                    stack.push(std::mem::replace(
+                        &mut **rhs,
+                        Expr::Num(Rational { num: 0, den: 1 }),
+                    ));
+                }
+                Expr::Call(_, args) => stack.append(args),
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
+    }
 }
 struct ExprParser<'a> {
     bytes: &'a [u8],
@@ -3205,6 +3379,25 @@ fn one_arg<T: Copy>(vals: &[T], name: &str) -> Res<T> {
         Err(err(format!("expression: {name} takes one argument")))
     }
 }
+/// Flatten a left-deep binary chain (`1+1+1+...`, which the
+/// parser builds without charging nesting depth) into its
+/// base and (op, rhs) steps in evaluation order. Evaluating
+/// it recursively charged depth per term, so flat expressions
+/// the parser accepts were refused as "nesting too deep"
+/// (proof14). `None` past a forged-chain cap.
+fn binary_chain(e: &Expr) -> Option<(&Expr, Vec<(char, &Expr)>)> {
+    let mut steps = Vec::new();
+    let mut cur = e;
+    while let Expr::Binary(op, lhs, rhs) = cur {
+        steps.push((*op, rhs.as_ref()));
+        if steps.len() > 8_192 {
+            return None;
+        }
+        cur = lhs;
+    }
+    steps.reverse();
+    Some((cur, steps))
+}
 fn eval_rat(e: &Expr, vars: &HashMap<String, Rational>, depth: usize) -> Res<Rational> {
     reject_if(depth > MAX_DEPTH, "expression: nesting too deep")?;
     match e {
@@ -3224,26 +3417,31 @@ fn eval_rat(e: &Expr, vars: &HashMap<String, Rational>, depth: usize) -> Res<Rat
             })
         }
         Expr::Factorial(inner) => factorial_rational(eval_rat(inner, vars, depth + 1)?),
-        Expr::Binary(op, lhs, rhs) => {
-            let a = eval_rat(lhs, vars, depth + 1)?;
-            let b = eval_rat(rhs, vars, depth + 1)?;
-            match op {
-                '+' => a.add(b),
-                '-' => a.sub(b),
-                '*' => a.mul(b),
-                '/' => a.div(b),
-                '%' => a.rem(b),
-                '^' => {
-                    reject_if(
-                        !b.is_integer(),
-                        "expression: non-integer exponent in exact mode",
-                    )?;
-                    let exp = i32::try_from(b.num)
-                        .map_err(|_| err("expression: exponent out of range"))?;
-                    a.pow(exp)
-                }
-                _ => Err(err("expression: bad operator")),
+        Expr::Binary(..) => {
+            let (base, steps) =
+                binary_chain(e).ok_or_else(|| err("expression: nesting too deep"))?;
+            let mut a = eval_rat(base, vars, depth + 1)?;
+            for (op, rhs) in steps {
+                let b = eval_rat(rhs, vars, depth + 1)?;
+                a = match op {
+                    '+' => a.add(b)?,
+                    '-' => a.sub(b)?,
+                    '*' => a.mul(b)?,
+                    '/' => a.div(b)?,
+                    '%' => a.rem(b)?,
+                    '^' => {
+                        reject_if(
+                            !b.is_integer(),
+                            "expression: non-integer exponent in exact mode",
+                        )?;
+                        let exp = i32::try_from(b.num)
+                            .map_err(|_| err("expression: exponent out of range"))?;
+                        a.pow(exp)?
+                    }
+                    _ => return Err(err("expression: bad operator")),
+                };
             }
+            Ok(a)
         }
         Expr::Call(name, args) => {
             let vals: Vec<Rational> = args
@@ -3292,10 +3490,12 @@ fn isqrt_i128(v: i128) -> i128 {
         return 0;
     }
     let mut x = (v as f64).sqrt() as i128 + 1;
-    while x * x > v {
+    // Compare via division: near i128::MAX, x*x itself
+    // overflows before it can be compared with v.
+    while x > v / x {
         x -= 1;
     }
-    while (x + 1) * (x + 1) <= v {
+    while x + 1 <= v / (x + 1) {
         x += 1;
     }
     x
@@ -3332,30 +3532,33 @@ fn eval_f64(e: &Expr, vars: &HashMap<String, f64>, depth: usize) -> Res<f64> {
             }
             finite((1..=v as u32).fold(1.0f64, |a, i| a * i as f64))
         }
-        Expr::Binary(op, lhs, rhs) => {
-            let a = eval_f64(lhs, vars, depth + 1)?;
-            let b = eval_f64(rhs, vars, depth + 1)?;
-            match op {
-                '+' => finite(a + b),
-                '-' => finite(a - b),
-                '*' => finite(a * b),
-                '/' => {
-                    if b == 0.0 {
-                        Err(err("expression: division by zero"))
-                    } else {
-                        finite(a / b)
+        Expr::Binary(..) => {
+            let (base, steps) =
+                binary_chain(e).ok_or_else(|| err("expression: nesting too deep"))?;
+            let mut a = eval_f64(base, vars, depth + 1)?;
+            for (op, rhs) in steps {
+                let b = eval_f64(rhs, vars, depth + 1)?;
+                a = match op {
+                    '+' => finite(a + b)?,
+                    '-' => finite(a - b)?,
+                    '*' => finite(a * b)?,
+                    '/' => {
+                        if b == 0.0 {
+                            return Err(err("expression: division by zero"));
+                        }
+                        finite(a / b)?
                     }
-                }
-                '%' => {
-                    if b == 0.0 {
-                        Err(err("expression: remainder by zero"))
-                    } else {
-                        finite(a % b)
+                    '%' => {
+                        if b == 0.0 {
+                            return Err(err("expression: remainder by zero"));
+                        }
+                        finite(a % b)?
                     }
-                }
-                '^' => finite(a.powf(b)),
-                _ => Err(err("expression: bad operator")),
+                    '^' => finite(a.powf(b))?,
+                    _ => return Err(err("expression: bad operator")),
+                };
             }
+            Ok(a)
         }
         Expr::Call(name, args) => {
             let vals: Vec<f64> = args
@@ -4315,5 +4518,65 @@ mod tests {
         assert_eq!(b("-16").shr(2).to_string(), "-4");
         assert!(b("1").divmod(&b("0")).is_err() && BigInt::parse("12x").is_err());
         assert!(BigInt::from_i64(2).pow(100_000).is_err() && b("-1").isqrt().is_err());
+    }
+    #[test]
+    fn proof7b_rational_and_isqrt_extremes() {
+        let r = Rational::new(i128::MAX - 1, i128::MAX).unwrap();
+        let s = r.to_decimal_string();
+        assert!(s.starts_with("0.999"), "{s}");
+        let r2 = Rational::new(1, i128::MAX).unwrap();
+        assert!(r2.to_decimal_string().starts_with("0.000"));
+        for v in [i128::MAX, i128::MAX - 1] {
+            let out = expr_eval_exact(&format!("sqrt({v})"));
+            assert!(out.is_err(), "{v}: {out:?}");
+        }
+        let sq = (1i128 << 63) * (1i128 << 63);
+        assert!(expr_eval_exact(&format!("sqrt({sq})")).is_ok());
+    }
+
+    #[test]
+    fn proof7b_prototext_deep_and_deep_drops() {
+        let mut v = TextValue::Int(1);
+        for _ in 0..100_000 {
+            v = TextValue::List(vec![v]);
+        }
+        assert!(prototext_render(&[("f".into(), v)]).is_err());
+        let big = TextValue::Str(vec![b'a'; MAX_LEAP20_OUTPUT + 1]);
+        assert!(prototext_render(&[("f".into(), big)]).is_err());
+        let mut m = MsgValue::Nil;
+        for _ in 0..100_000 {
+            m = MsgValue::Array(vec![m]);
+        }
+        drop(m);
+        let mut e = Expr::Num(Rational::int(1));
+        for _ in 0..100_000 {
+            e = Expr::Neg(Box::new(e));
+        }
+        drop(e);
+        let mut d = DerNode::null();
+        for _ in 0..50_000 {
+            d = DerNode::universal(16, DerContent::Constructed(vec![d]));
+        }
+        drop(d);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_rational_min_denominator_refused_not_wrapped() {
+        assert!(Rational::new(1, i128::MIN).is_err());
+        assert!(Rational::new(-1, i128::MIN).is_err());
+        let r = Rational::new(2, i128::MIN).unwrap();
+        assert_eq!((r.num, r.den), (-1, 1i128 << 126));
+    }
+    #[test]
+    fn proof14_flat_expression_chain_evaluates() {
+        let text = vec!["1"; 200].join("+");
+        assert_eq!(expr_eval_exact(&text).unwrap().num, 200);
+        assert_eq!(expr_eval_float(&text).unwrap(), 200.0);
+        let text = vec!["2"; 100].join("*");
+        assert!(expr_eval_float(&text).is_ok());
     }
 }

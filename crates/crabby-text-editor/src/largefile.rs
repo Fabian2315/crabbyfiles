@@ -95,10 +95,15 @@ impl LineIndexBuilder {
         if self.truncated {
             return false;
         }
-        if self.total_bytes.saturating_add(chunk.len()) > MAX_INDEX_BYTES {
-            self.truncated = true;
-            return false;
-        }
+        // Index the fitting prefix of an oversized chunk
+        // before truncating: rejecting it whole left a huge
+        // file indexed as empty.
+        let (chunk, over_cap) = if self.total_bytes.saturating_add(chunk.len()) > MAX_INDEX_BYTES {
+            let fit = MAX_INDEX_BYTES.saturating_sub(self.total_bytes);
+            (&chunk[..fit.min(chunk.len())], true)
+        } else {
+            (chunk, false)
+        };
         let base = self.total_bytes;
         for (i, &b) in chunk.iter().enumerate() {
             if b == 0 {
@@ -136,11 +141,20 @@ impl LineIndexBuilder {
             }
         }
         self.total_bytes = base + chunk.len();
+        if over_cap {
+            self.truncated = true;
+            return false;
+        }
         true
     }
 
     pub fn finish(self) -> LineIndex {
-        let longest = self.longest_line.max(self.current_line_len);
+        // A trailing lone CR is trimmed by `line_range`, so
+        // it must not inflate the final line's length here.
+        let final_len = self
+            .current_line_len
+            .saturating_sub(usize::from(self.pending_cr));
+        let longest = self.longest_line.max(final_len);
         LineIndex {
             checkpoints: self.checkpoints,
             total_bytes: self.total_bytes,
@@ -279,10 +293,26 @@ impl LineIndex {
         let count = count.min(10_000);
         let mut out = Vec::with_capacity(count.min(self.line_count));
         let mut line = start.min(self.line_count);
+        if count == 0 || line >= self.line_count {
+            return out;
+        }
+        // One checkpoint seek, then walk forward: calling
+        // line_range per line rescanned up to CHECKPOINT_EVERY
+        // lines each, quadratic in the window size.
+        let mut at = self.line_start(bytes, line);
         while out.len() < count && line < self.line_count {
-            let (s, e) = self.line_range(bytes, line);
-            out.push((line, s, e));
+            let mut end = bytes[at.min(bytes.len())..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|off| at + off)
+                .unwrap_or(bytes.len());
+            let next = if end < bytes.len() { end + 1 } else { end };
+            if end > at && bytes[end - 1] == b'\r' {
+                end -= 1;
+            }
+            out.push((line, at, end));
             line += 1;
+            at = next;
         }
         out
     }
@@ -340,7 +370,12 @@ impl LargeFilePolicy {
     pub fn for_stats(stats: &IndexStats) -> LargeFilePolicy {
         let mut reasons = Vec::new();
         let huge_line = stats.longest_line >= HUGE_LINE_BYTES;
-        let large = stats.bytes >= LARGE_BYTES || stats.lines >= LARGE_LINES || huge_line;
+        // Truncated counts are floors: the real file is at
+        // least cap-sized, so it is large by construction.
+        let large = stats.truncated
+            || stats.bytes >= LARGE_BYTES
+            || stats.lines >= LARGE_LINES
+            || huge_line;
         let very_large = stats.bytes >= VERY_LARGE_BYTES;
         if stats.bytes >= LARGE_BYTES {
             reasons.push(format!(
@@ -362,6 +397,9 @@ impl LargeFilePolicy {
         }
         if very_large {
             reasons.push("very large file: minimap and outline off".to_string());
+        }
+        if stats.truncated {
+            reasons.push("index truncated at cap: counts are floors, treating as large".into());
         }
         if stats.saw_nul {
             reasons.push("contains NUL bytes: treated as binary-leaning".to_string());
@@ -540,5 +578,26 @@ mod tests {
         let _ = index.line_range(&bytes[..10], 599);
         let _ = index.line_of_offset(&bytes[..10], 5000);
         let _ = index.window(&[], 0, 5);
+    }
+    #[test]
+    fn proof7_largefile_oversized_chunk_prefix_and_policy() {
+        // One chunk crossing the byte cap indexed nothing, and
+        // policy ignored `truncated`, so a huge file could
+        // report as small/normal.
+        let mut builder = LineIndexBuilder::new();
+        builder.total_bytes = MAX_INDEX_BYTES - 10;
+        assert!(!builder.feed(b"0123456789ABCDEF"));
+        let index = builder.finish();
+        assert!(index.truncated());
+        assert_eq!(index.total_bytes(), MAX_INDEX_BYTES);
+        let stats = IndexStats {
+            bytes: 10,
+            lines: 1,
+            longest_line: 10,
+            mean_line_bytes: 10,
+            saw_nul: false,
+            truncated: true,
+        };
+        assert!(LargeFilePolicy::for_stats(&stats).is_large);
     }
 }

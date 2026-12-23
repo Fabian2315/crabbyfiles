@@ -65,6 +65,9 @@ pub struct PngMeta {
     /// An IEND chunk was seen. Without it the stream is
     /// truncated however cleanly it ends.
     pub seen_iend: bool,
+    /// A non-empty IDAT chunk was seen. Without image
+    /// data the stream is a header, not an intact image.
+    pub seen_idat: bool,
     pub truncated: bool,
 }
 
@@ -179,10 +182,12 @@ pub fn png_metadata(bytes: &[u8]) -> Result<PngMeta, String> {
         has_transparency: false,
         animated: false,
         seen_iend: false,
+        seen_idat: false,
         truncated: false,
     };
     let mut pos = 8usize;
     let mut seen_ihdr = false;
+    let mut seen_plte = false;
     while pos < bytes.len() {
         if meta.chunks.len() >= MAX_PNG_CHUNKS {
             meta.truncated = true;
@@ -267,6 +272,8 @@ pub fn png_metadata(bytes: &[u8]) -> Result<PngMeta, String> {
             }
             "tRNS" => meta.has_transparency = true,
             "acTL" => meta.animated = true,
+            "PLTE" => seen_plte = true,
+            "IDAT" if len > 0 => meta.seen_idat = true,
             _ => {}
         }
         if meta.color_type == 4 || meta.color_type == 6 {
@@ -275,6 +282,11 @@ pub fn png_metadata(bytes: &[u8]) -> Result<PngMeta, String> {
         let is_iend = kind == "IEND";
         if is_iend {
             meta.seen_iend = true;
+            if len != 0 {
+                // IEND is defined empty; a payload-bearing
+                // IEND is corrupt, not intact.
+                meta.truncated = true;
+            }
         }
         meta.chunks.push(PngChunk { kind, len, crc_ok });
         pos = data_end + 4;
@@ -287,6 +299,10 @@ pub fn png_metadata(bytes: &[u8]) -> Result<PngMeta, String> {
     }
     if !meta.seen_iend {
         // Stream ended (cleanly or not) before IEND.
+        meta.truncated = true;
+    }
+    if meta.color_type == 3 && !seen_plte {
+        // Palette image with no palette cannot render.
         meta.truncated = true;
     }
     Ok(meta)
@@ -321,6 +337,9 @@ pub struct JpegMeta {
     pub seen_sos: bool,
     /// An end-of-image marker terminated the scan data.
     pub seen_eoi: bool,
+    /// Entropy bytes between the SOS header and EOI. Zero
+    /// means the scan carries no image data.
+    pub scan_bytes: usize,
     pub truncated: bool,
 }
 
@@ -461,10 +480,30 @@ fn parse_exif(tiff_data: &[u8]) -> Option<ExifSummary> {
         if visited > 4 {
             break;
         }
-        let count = match tiff.u16_at(off) {
-            Some(c) => (c as usize).min(MAX_EXIF_ENTRIES),
+        let declared = match tiff.u16_at(off) {
+            Some(c) => c as usize,
             None => continue,
         };
+        let count = declared.min(MAX_EXIF_ENTRIES);
+        // Pointer tags past the harvesting cap still
+        // count: a GPS pointer at entry 129+ must not
+        // read as "no GPS" on a share-safety surface.
+        // The declared count is a u16 and reads are
+        // bounds-checked, so this scan is bounded.
+        if kind == 0 && declared > count {
+            for idx in count..declared {
+                let entry = off + 2 + idx * 12;
+                match tiff.u16_at(entry) {
+                    Some(0x8825) => summary.has_gps = true,
+                    Some(0x8769) => {
+                        if let Some(sub) = tiff.u32_at(entry + 8) {
+                            ifds.push((sub as usize, 1));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         for idx in 0..count {
             let entry = off + 2 + idx * 12;
             let (Some(tag), Some(ty), Some(n)) = (
@@ -527,6 +566,7 @@ pub fn jpeg_metadata(bytes: &[u8]) -> Result<JpegMeta, String> {
         has_jfif: false,
         seen_sos: false,
         seen_eoi: false,
+        scan_bytes: 0,
         truncated: false,
     };
     let mut pos = 2usize;
@@ -566,12 +606,14 @@ pub fn jpeg_metadata(bytes: &[u8]) -> Result<JpegMeta, String> {
                     break;
                 }
             };
+            let entropy_start = scan;
             while scan + 1 < bytes.len() {
                 if bytes[scan] == 0xFF {
                     match bytes[scan + 1] {
                         0x00 | 0xD0..=0xD7 => scan += 2, // stuffed / restart
                         0xD9 => {
                             meta.seen_eoi = true;
+                            meta.scan_bytes = scan - entropy_start;
                             break;
                         }
                         0xFF => scan += 1, // fill byte
@@ -608,7 +650,25 @@ pub fn jpeg_metadata(bytes: &[u8]) -> Result<JpegMeta, String> {
         match marker {
             0xE0 if data.starts_with(b"JFIF\0") => meta.has_jfif = true,
             0xE1 if data.starts_with(b"Exif\0\0") => {
-                meta.exif = parse_exif(&data[6..]);
+                // Merge, never overwrite: a second malformed
+                // or sparse EXIF segment must not erase
+                // facts (above all GPS presence) from an
+                // earlier one.
+                match (meta.exif.take(), parse_exif(&data[6..])) {
+                    (None, new) => meta.exif = new,
+                    (Some(old), None) => meta.exif = Some(old),
+                    (Some(mut old), Some(new)) => {
+                        old.make = old.make.or(new.make);
+                        old.model = old.model.or(new.model);
+                        old.orientation = old.orientation.or(new.orientation);
+                        old.datetime = old.datetime.or(new.datetime);
+                        old.pixel_width = old.pixel_width.or(new.pixel_width);
+                        old.pixel_height = old.pixel_height.or(new.pixel_height);
+                        old.has_gps = old.has_gps || new.has_gps;
+                        old.entries_read = old.entries_read.saturating_add(new.entries_read);
+                        meta.exif = Some(old);
+                    }
+                }
             }
             0xC0 | 0xC1 | 0xC2 if data.len() >= 6 => {
                 meta.height = u16::from_be_bytes([data[1], data[2]]) as u32;
@@ -788,7 +848,7 @@ pub fn image_meta_report(bytes: &[u8]) -> Result<ImageMetaReport, String> {
             detail: m.summary(),
             has_gps: false,
             text_chunks: m.text_chunks.len(),
-            intact: m.all_crc_ok() && m.seen_iend && !m.truncated,
+            intact: m.all_crc_ok() && m.seen_iend && m.seen_idat && !m.truncated,
         })
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
         let m = jpeg_metadata(bytes)?;
@@ -799,7 +859,7 @@ pub fn image_meta_report(bytes: &[u8]) -> Result<ImageMetaReport, String> {
             detail: m.summary(),
             has_gps: m.exif.as_ref().is_some_and(|e| e.has_gps),
             text_chunks: 0,
-            intact: m.seen_sos && m.seen_eoi && !m.truncated,
+            intact: m.seen_sos && m.seen_eoi && m.scan_bytes > 0 && !m.truncated,
         })
     } else {
         Err("unsupported image format for metadata".into())

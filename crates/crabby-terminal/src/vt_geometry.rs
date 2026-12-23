@@ -469,7 +469,26 @@ impl VtGeometry {
         final_byte: u8,
     ) -> Outcome {
         self.sanitize();
-        let params = &params[..params.len().min(MAX_PARAMS)];
+        // Over-cap parameter lists and extra parameters for
+        // fixed-arity ops refuse whole instead of truncating
+        // to a different request that still reports applied.
+        let arity_ok = params.len() <= MAX_PARAMS
+            && match (private, intermediates, final_byte) {
+                (_, b"\"", b'p') => params.len() <= 2,
+                (_, b"!", b'p') => params.is_empty(),
+                (
+                    None,
+                    [],
+                    b'A' | b'B' | b'e' | b'C' | b'a' | b'D' | b'E' | b'F' | b'G' | b'`' | b'd'
+                    | b'g' | b'I' | b'Z' | b'S' | b'T' | b'u',
+                ) => params.len() <= 1,
+                (None, [], b'H' | b'f' | b'r' | b's') => params.len() <= 2,
+                _ => true,
+            };
+        if !arity_ok {
+            self.ops_rejected = self.ops_rejected.saturating_add(1);
+            return Outcome::Rejected;
+        }
         let outcome = self.apply_csi_inner(private, params, intermediates, final_byte);
         match outcome {
             Outcome::Ignored => self.ops_ignored = self.ops_ignored.saturating_add(1),
@@ -513,20 +532,24 @@ impl VtGeometry {
         let n = Self::param(p, 0, 1) as usize;
         match (private, fin) {
             (None, b'A') => {
+                self.pending_wrap = false;
                 self.row = self.row.saturating_sub(n);
                 self.clamp_cursor();
                 Outcome::CursorMoved
             }
             (None, b'B') | (None, b'e') => {
+                self.pending_wrap = false;
                 self.row = self.row.saturating_add(n).min(self.rows - 1);
                 self.clamp_cursor();
                 Outcome::CursorMoved
             }
             (None, b'C') | (None, b'a') => {
+                self.pending_wrap = false;
                 self.col = self.col.saturating_add(n).min(self.h_bounds().1);
                 Outcome::CursorMoved
             }
             (None, b'D') => {
+                self.pending_wrap = false;
                 self.col = self
                     .col
                     .saturating_sub(n)
@@ -534,16 +557,19 @@ impl VtGeometry {
                 Outcome::CursorMoved
             }
             (None, b'E') => {
+                self.pending_wrap = false;
                 self.col = self.h_bounds().0;
                 self.row = self.row.saturating_add(n).min(self.rows - 1);
                 Outcome::CursorMoved
             }
             (None, b'F') => {
+                self.pending_wrap = false;
                 self.col = self.h_bounds().0;
                 self.row = self.row.saturating_sub(n);
                 Outcome::CursorMoved
             }
             (None, b'G') | (None, b'`') => {
+                self.pending_wrap = false;
                 let base = if self.origin_mode {
                     self.h_bounds().0
                 } else {
@@ -553,6 +579,7 @@ impl VtGeometry {
                 Outcome::CursorMoved
             }
             (None, b'd') => {
+                self.pending_wrap = false;
                 let base = if self.origin_mode { self.scroll_top } else { 0 };
                 self.row = base.saturating_add(n - 1).min(self.v_bounds().1);
                 Outcome::CursorMoved
@@ -846,6 +873,7 @@ impl VtGeometry {
         };
         let mut params: Vec<u32> = Vec::new();
         let mut current: Option<u32> = None;
+        let mut poisoned = false;
         while i < rest.len() && (0x30..=0x3F).contains(&rest[i]) {
             match rest[i] {
                 b'0'..=b'9' => {
@@ -856,13 +884,15 @@ impl VtGeometry {
                             .min(MAX_PARAM),
                     );
                 }
-                b';' | b':' => {
-                    if params.len() < MAX_PARAMS {
-                        params.push(current.unwrap_or(0));
-                    }
+                b';' => {
+                    params.push(current.unwrap_or(0));
                     current = None;
                 }
-                _ => {}
+                // ':' sub-parameters and private-marker bytes
+                // inside the parameter run poison it: skipping
+                // them fused digits ("1<2" became 12) and
+                // flattened sub-parameters into parameters.
+                _ => poisoned = true,
             }
             i += 1;
             if i > 512 {
@@ -871,16 +901,28 @@ impl VtGeometry {
             }
         }
         if current.is_some() || !params.is_empty() {
-            if params.len() < MAX_PARAMS {
-                params.push(current.unwrap_or(0));
+            params.push(current.unwrap_or(0));
+        }
+        if poisoned || params.len() > MAX_PARAMS {
+            // Consume intermediates + final to resynchronise,
+            // then refuse whole.
+            while i < rest.len() && (0x20..=0x2F).contains(&rest[i]) {
+                i += 1;
             }
+            if i < rest.len() && (0x40..=0x7E).contains(&rest[i]) {
+                i += 1;
+            }
+            self.ops_rejected = self.ops_rejected.saturating_add(1);
+            return (Outcome::Rejected, i);
         }
         let mut inter = Vec::new();
         while i < rest.len() && (0x20..=0x2F).contains(&rest[i]) {
-            if inter.len() < 4 {
-                inter.push(rest[i]);
-            }
+            inter.push(rest[i]);
             i += 1;
+            if inter.len() > 4 {
+                self.ops_rejected = self.ops_rejected.saturating_add(1);
+                return (Outcome::Rejected, i);
+            }
         }
         if i >= rest.len() || !(0x40..=0x7E).contains(&rest[i]) {
             self.ops_rejected = self.ops_rejected.saturating_add(1);
