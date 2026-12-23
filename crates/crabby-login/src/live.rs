@@ -1572,6 +1572,7 @@ mod proof15_tests {
         assert!(
             second_on.is_ok() && tracked_after == Some(pid) && !alive,
             "double-on not idempotent: result {second_on:?}, tracked {tracked_after:?} (was {pid}), alive after off: {alive}"
+        );
     }
 }
 

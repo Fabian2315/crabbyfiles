@@ -528,11 +528,7 @@ fn resolution_seal(set_id: u64, resolved: &ResolvedPlacement) -> u64 {
     // intact over a matched set resolve never produced.
     mix(&resolved.matched_indices.len().to_le_bytes());
     mix(&resolved.matched_rules.len().to_le_bytes());
-    for (index, name) in resolved
-        .matched_indices
-        .iter()
-        .zip(&resolved.matched_rules)
-    {
+    for (index, name) in resolved.matched_indices.iter().zip(&resolved.matched_rules) {
         mix(&index.to_le_bytes());
         mix(name.as_bytes());
         mix(&[0xff]);
@@ -1439,6 +1435,7 @@ mod proof15_tests {
             resolved.seal,
             resolution_seal(set.set_id, &resolved),
             "appended matched name left the seal intact"
+        );
     }
 }
 

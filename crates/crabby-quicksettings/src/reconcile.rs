@@ -538,6 +538,7 @@ mod proof15_tests {
             )),
             "no Brightness drift entry with actual 0: {:?}",
             report.entries
+        );
     }
 }
 

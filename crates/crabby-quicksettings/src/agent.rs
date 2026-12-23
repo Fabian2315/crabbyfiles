@@ -941,6 +941,7 @@ mod proof14_tests {
         assert!(
             a.plan_change(Change::Slider(Slider::Volume, 255)).is_err(),
             "volume 255 clamp-planned"
+        );
     }
 }
 

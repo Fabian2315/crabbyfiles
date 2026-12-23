@@ -274,8 +274,7 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
             (Some(uid), Some(_gid)) => Some(uid),
             _ => None,
         };
-        let name_shadowed =
-            seen_names.contains(username) && !sig_by_name.contains_key(username);
+        let name_shadowed = seen_names.contains(username) && !sig_by_name.contains_key(username);
         seen_names.insert(username.to_string());
         let uid_shadowed = match canonical {
             Some(uid) => seen_uids.contains(&uid) && !sig_by_uid.contains_key(&uid),
@@ -1422,6 +1421,8 @@ mod proof14_tests {
             assert!(
                 parse_desktop_session("real", text, SessionKind::Wayland, "/x").is_none(),
                 "duplicate merged: {text:?}"
+            );
+        }
     }
 }
 
