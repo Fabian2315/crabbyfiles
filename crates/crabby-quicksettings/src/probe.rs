@@ -78,7 +78,7 @@ fn clean_name(name: &str) -> String {
 fn list(dir: &Path) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
-            rd.take(512)
+            rd.take(65_536)
                 .filter_map(|e| e.ok())
                 .map(|e| clean_name(&e.file_name().to_string_lossy()))
                 .filter(|n| !n.is_empty())
@@ -86,6 +86,7 @@ fn list(dir: &Path) -> Vec<String> {
         })
         .unwrap_or_default();
     out.sort();
+    out.truncate(4096);
     out
 }
 
@@ -158,9 +159,13 @@ pub fn estimate_minutes(remaining: f64, rate: f64) -> Option<u32> {
     if !minutes.is_finite() || minutes < 1.0 {
         return None;
     }
-    // Cap at a week: beyond that the estimate is noise from a
-    // near-zero rate, not a runtime anyone should display.
-    Some(minutes.min(7.0 * 24.0 * 60.0) as u32)
+    // Beyond a week the estimate is noise from a near-zero
+    // rate: refuse, never clamp into a plausible runtime
+    // (proof18).
+    if minutes > 7.0 * 24.0 * 60.0 {
+        return None;
+    }
+    Some(minutes as u32)
 }
 
 /// /sys/class/backlight/*/actual_brightness over max_brightness.
@@ -275,7 +280,22 @@ pub fn probe_linux() -> Probe {
                     // ratio is time-to-empty; while charging use
                     // (full-now)/rate, never label it time-to-full
                     // from the discharging ratio.
-                    let num = |f: &str| read(&dir.join(f)).and_then(|s| s.parse::<f64>().ok());
+                    // Canonical sysfs integers only: free-form
+                    // f64 spellings (1e9, +5, 007, inf) are
+                    // not energy readings (proof18).
+                    let num = |f: &str| {
+                        read(&dir.join(f)).and_then(|s| {
+                            let s = s.trim();
+                            if s.is_empty()
+                                || s.len() > 19
+                                || !s.bytes().all(|b| b.is_ascii_digit())
+                                || (s.len() > 1 && s.starts_with('0'))
+                            {
+                                return None;
+                            }
+                            s.parse::<f64>().ok().filter(|v| v.is_finite())
+                        })
+                    };
                     b.minutes_left = if b.charging {
                         match (num("energy_full"), num("energy_now"), num("power_now")) {
                             (Some(full), Some(now), Some(w)) if full > now => {
@@ -565,7 +585,7 @@ mod tests {
         assert!(parse_battery("NaN", "Charging", "BAT0").is_none());
         assert_eq!(estimate_minutes(f64::NAN, 10.0), None);
         assert_eq!(estimate_minutes(10.0, f64::INFINITY), None);
-        assert_eq!(estimate_minutes(1e18, 1.0), Some(7 * 24 * 60));
+        assert_eq!(estimate_minutes(1e18, 1.0), None);
         assert_eq!(parse_brightness("-1", "100"), None);
         assert_eq!(parse_brightness("nan", "100"), None);
         assert_eq!(parse_brightness("50", "inf"), None);

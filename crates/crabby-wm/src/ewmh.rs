@@ -162,6 +162,12 @@ pub fn parse_desktop_names(bytes: &[u8]) -> Vec<String> {
             .filter(|c| !c.is_control())
             .take(256)
             .collect();
+        // Control-only name cleans to empty: like an interior
+        // hole it ends the list, else later names shift into
+        // the wrong desktop slots (proof18).
+        if name.is_empty() {
+            break;
+        }
         names.push(name);
     }
     names
@@ -253,12 +259,11 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
     // evidence (proof16): refuse the whole sync rather
     // than letting the last copy win and take focus.
     {
-        let mut ids: Vec<u64> = Vec::new();
+        let mut ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for w in &snap.windows {
-            if w.id == 0 || ids.contains(&w.id) {
+            if w.id == 0 || !ids.insert(w.id) {
                 return;
             }
-            ids.push(w.id);
         }
     }
     let want = snap.desktop_count.clamp(1, crate::model::MAX_WORKSPACES);
@@ -293,17 +298,23 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
     let _ = wm.switch_workspace(monitor, current_id);
 
     let live: Vec<u64> = snap.windows.iter().map(|w| w.id).collect();
+    let live_set: std::collections::HashSet<u64> = live.iter().copied().collect();
     let stale: Vec<u64> = wm
         .windows
         .iter()
         .map(|w| w.id)
-        .filter(|id| !live.contains(id))
+        .filter(|id| !live_set.contains(id))
         .collect();
     for id in stale {
         let _ = wm.close_window(id);
     }
     for win in &snap.windows {
-        let ws_index = win.desktop.unwrap_or(current).min(want - 1);
+        // Out-of-range desktop is corrupt: land on current,
+        // never clamp to the last workspace (proof18).
+        let ws_index = match win.desktop {
+            Some(d) if d < want => d,
+            _ => current,
+        };
         let ws_id = wm.workspaces[ws_index].id;
         wm.upsert_external_window(crate::model::ExternalWindow {
             id: win.id,
@@ -324,8 +335,17 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
             always_on_top: win.always_on_top,
         });
     }
+    // Windows refused by upsert (contradictory flags, id
+    // collisions) must leave no dangling z/mru/focus
+    // entries (proof18): stacking/focus use only windows
+    // that actually landed in the model.
+    let live: Vec<u64> = live
+        .into_iter()
+        .filter(|id| wm.window(*id).is_some())
+        .collect();
+    let live_set: std::collections::HashSet<u64> = live.iter().copied().collect();
     // Stacking: snapshot order is bottom-to-top.
-    wm.z_order.retain(|id| live.contains(id));
+    wm.z_order.retain(|id| live_set.contains(id));
     for id in &live {
         if !wm.z_order.contains(id) {
             wm.z_order.push(*id);
@@ -335,16 +355,19 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
         .sort_by_key(|id| live.iter().position(|l| l == id).unwrap_or(usize::MAX));
     // MRU: active first, then reverse stacking.
     let mut mru: Vec<u64> = Vec::new();
-    if let Some(active) = snap.active_window.filter(|a| live.contains(a)) {
+    let mut mru_set: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    if let Some(active) = snap.active_window.filter(|a| live_set.contains(a)) {
+        mru_set.insert(active);
         mru.push(active);
     }
     for id in live.iter().rev() {
-        if !mru.contains(id) {
+        if !mru_set.contains(id) {
+            mru_set.insert(*id);
             mru.push(*id);
         }
     }
     wm.mru = mru;
-    match snap.active_window.filter(|a| live.contains(a)) {
+    match snap.active_window.filter(|a| live_set.contains(a)) {
         Some(active) => {
             // Focus without un-minimizing a window the WM says
             // is minimized: set the fields directly.
@@ -357,7 +380,7 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
             // No active window published: keep a live focus
             // if we have one, else fall back to the most
             // recent non-minimized window (never dangling).
-            if wm.focused.is_none_or(|f| !live.contains(&f)) {
+            if wm.focused.is_none_or(|f| !live_set.contains(&f)) {
                 wm.focused = wm
                     .mru
                     .iter()

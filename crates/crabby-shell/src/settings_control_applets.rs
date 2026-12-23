@@ -257,6 +257,7 @@ const fn sib_args(program: &'static str, args: &'static [&'static str]) -> Mappi
 const fn page(page: &'static str, anchor: &'static str) -> Mapping {
     Mapping::Settings { page, anchor }
 }
+#[allow(dead_code)]
 const fn gap(reason: &'static str) -> Mapping {
     Mapping::NotImplemented { reason }
 }

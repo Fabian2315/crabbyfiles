@@ -678,9 +678,12 @@ impl Scheduler {
     /// `oversize` (and counts as dropped) instead of silently
     /// yielding an empty, enabled scheduler.
     pub fn from_text(text: &str) -> ParsedScheduler {
+        // Master switch defaults OFF when absent (proof18):
+        // to_text always writes it, so a missing line is a
+        // deleted/corrupt field, not consent to run tasks.
         let mut sched = Scheduler {
             tasks: Vec::new(),
-            enabled: true,
+            enabled: false,
         };
         let mut dropped = 0usize;
         if text.len() > MAX_TEXT_BYTES {
@@ -754,6 +757,7 @@ impl Scheduler {
             // Unknown or duplicated fields for this task are
             // corrupt lines, counted rather than ignored.
             let mut seen: Vec<&str> = Vec::new();
+            let mut bad_arg_field = false;
             for (i, f, _) in &fields {
                 if *i != id {
                     continue;
@@ -767,11 +771,21 @@ impl Scheduler {
                         | "missed"
                         | "last_run"
                         | "last_result"
-                ) || f
-                    .strip_prefix("arg")
-                    .is_some_and(|n| n.parse::<usize>().is_ok_and(|n| n < MAX_ARGS));
+                ) || f.strip_prefix("arg").is_some_and(|n| {
+                    // Canonical arg{n} only (proof18):
+                    // arg01/arg+1 were "known" but never
+                    // assembled, silently changing argv.
+                    n.parse::<usize>()
+                        .is_ok_and(|v| v < MAX_ARGS && n == v.to_string())
+                });
                 if !known || seen.contains(&f.as_str()) {
                     dropped += 1;
+                }
+                // Arg-shaped but non-canonical: the argv in
+                // the file is not the argv we would run, so
+                // the whole task drops (proof18).
+                if f.starts_with("arg") && !known {
+                    bad_arg_field = true;
                 }
                 seen.push(f.as_str());
             }
@@ -792,7 +806,7 @@ impl Scheduler {
             }
             let has_orphan_arg = (args.len()..MAX_ARGS).any(|i| get(&format!("arg{i}")).is_some());
             let task = (|| {
-                if has_orphan_arg {
+                if has_orphan_arg || bad_arg_field {
                     return None;
                 }
                 Some(Task {
@@ -805,10 +819,10 @@ impl Scheduler {
                     // last_run/last_result drops the task
                     // (counted) instead of guessing a default
                     // that could enable or misreport it.
-                    enabled: match get("enabled") {
-                        Some(v) => parse_bool(&v)?,
-                        None => true,
-                    },
+                    // Missing enabled drops the task
+                    // (proof18): deleting the line must not
+                    // re-enable a disabled task.
+                    enabled: parse_bool(&get("enabled")?)?,
                     missed: match get("missed") {
                         Some(v) => MissedPolicy::from_slug(&v)?,
                         None => MissedPolicy::Skip,
@@ -1333,7 +1347,10 @@ mod integrity_tests {
         let (s, skipped) =
             SchedulerSettings::from_text_counted("scheduler.enabled=banana\n").unwrap();
         assert_eq!(skipped, 1);
-        assert!(s.scheduler.enabled, "garbage keeps default, counted");
+        assert!(
+            !s.scheduler.enabled,
+            "garbage master switch fails closed, counted"
+        );
         assert!(SchedulerSettings::from_text_counted(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
         // Garbage task enabled drops the task instead of
         // guessing enabled=true.

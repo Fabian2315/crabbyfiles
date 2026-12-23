@@ -227,7 +227,10 @@ impl LayoutReport {
         if self.total_cells == 0 {
             return 0;
         }
-        ((self.occupied_cells * 100) / self.total_cells) as u32
+        // Forged report: occupied > total is incoherent;
+        // saturate at 100 without overflowing (proof18).
+        let pct = (self.occupied_cells as u128 * 100) / self.total_cells as u128;
+        pct.min(100) as u32
     }
     pub fn is_compact(&self) -> bool {
         self.holes.is_empty()

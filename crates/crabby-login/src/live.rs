@@ -48,6 +48,49 @@ fn clean_error(e: &dyn std::fmt::Display) -> String {
     sanitize_display_text(&e.to_string(), 200)
 }
 
+/// Run a fixed-argv helper with a deadline and capped stdout
+/// (proof18): `.output()` collected unbounded output with no
+/// timeout on the greeter's main thread, so a hung or
+/// flooding `setxkbmap`/`gsettings` froze password entry.
+/// Returns (success, stdout-capped-at-16KiB).
+#[cfg(unix)]
+fn run_bounded(program: &str, args: &[&str]) -> Result<(bool, String), String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("could not run {program}: {}", clean_error(&e)))?;
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(out) = stdout.as_mut() {
+            let _ = out.take(16_384).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{program} timed out"));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not wait for {program}: {e}"));
+            }
+        }
+    };
+    let buf = reader.join().unwrap_or_default();
+    Ok((status.success(), String::from_utf8_lossy(&buf).into_owned()))
+}
+
 // ---------- Desktop Entry Exec -> argv ----------
 
 /// Programs that are never a session (or login shell)
@@ -684,10 +727,19 @@ impl A11yLauncher {
         // running singleton) so the status can be honest.
         std::thread::sleep(Duration::from_millis(80));
         match child.try_wait() {
-            Ok(Some(status)) if !status.success() => {
-                Err(format!("{program} exited immediately ({status})"))
+            // Exit 0 this fast is a singleton hand-off or a
+            // no-op wrapper, not a tool running under Crabby
+            // (proof18): tracking the dead child claimed
+            // "launched" and toggling off stopped nothing.
+            Ok(Some(status)) => Err(format!(
+                "{program} exited immediately ({status}); not running under Crabby"
+            )),
+            Ok(None) => Ok(child),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(format!("could not confirm {program} launched: {e}"))
             }
-            _ => Ok(child),
         }
     }
 
@@ -714,9 +766,22 @@ impl A11yLauncher {
     fn stop(slot: &mut Option<Child>, label: &str) -> String {
         match slot.take() {
             Some(mut child) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                format!("{label} stopped.")
+                // Already exited on its own: claiming
+                // "stopped" is false-ready (proof18).
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return format!("{label} was not running under Crabby; nothing stopped.");
+                }
+                let killed = child.kill();
+                let waited = child.wait();
+                match (killed, waited) {
+                    (Ok(()), Ok(_)) => format!("{label} stopped."),
+                    (Err(e), _) | (_, Err(e)) => {
+                        // May still be alive: keep tracking it
+                        // rather than orphaning a running tool.
+                        *slot = Some(child);
+                        format!("{label} could not be stopped: {e}")
+                    }
+                }
             }
             None => format!("{label} was not running under Crabby; nothing stopped."),
         }
@@ -781,21 +846,14 @@ impl A11yLauncher {
             }
             A11yTool::Magnifier => {
                 let (program, args) = a11y_command(tool, on);
-                let output = Command::new(program)
-                    .args(args)
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|e| format!("could not run gsettings: {}", clean_error(&e)))?;
-                if output.status.success() {
+                let (success, _out) = run_bounded(program, args)?;
+                if success {
                     Ok(format!(
                         "Magnifier {} via gsettings (org.gnome.desktop.a11y.applications).",
                         if on { "enabled" } else { "disabled" }
                     ))
                 } else {
-                    Err(format!(
-                        "gsettings refused the magnifier change ({})",
-                        output.status
-                    ))
+                    Err("gsettings refused the magnifier change".into())
                 }
             }
         }
@@ -939,28 +997,18 @@ pub fn apply_keyboard(code: &str) -> Result<String, String> {
 #[cfg(unix)]
 pub fn apply_keyboard(code: &str) -> Result<String, String> {
     let args = xkb_args(code).ok_or_else(|| format!("no setxkbmap mapping for keyboard {code}"))?;
-    let output = Command::new("/usr/bin/setxkbmap")
-        .args(&args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("could not run setxkbmap: {}", clean_error(&e)))?;
-    if !output.status.success() {
-        return Err(format!(
-            "setxkbmap refused layout {code} ({})",
-            output.status
-        ));
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (success, _out) = run_bounded("/usr/bin/setxkbmap", &arg_refs)?;
+    if !success {
+        return Err(format!("setxkbmap refused layout {code}"));
     }
-    let query = Command::new("/usr/bin/setxkbmap")
-        .arg("-query")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| {
-            format!(
-                "setxkbmap applied but read-back failed: {}",
-                clean_error(&e)
-            )
-        })?;
-    let stdout = String::from_utf8_lossy(&query.stdout);
+    let (query_success, stdout) = run_bounded("/usr/bin/setxkbmap", &["-query"])
+        .map_err(|e| format!("setxkbmap applied but read-back failed: {e}"))?;
+    // A failed query whose stdout happens to contain the
+    // layout is not proof it applied (proof18).
+    if !query_success {
+        return Err("setxkbmap read-back query failed".into());
+    }
     match verify_xkb_readback(code, &stdout) {
         Ok(layout) => Ok(format!(
             "Keyboard layout applied via setxkbmap; read back layout: {layout}."
@@ -1597,7 +1645,7 @@ mod proof18_tests {
         let mut slot = Some(child);
         let msg = A11yLauncher::stop(&mut slot, "Screen reader (orca)");
         assert!(
-            !msg.ends_with("stopped."),
+            msg.contains("nothing stopped"),
             "already-exited tool claimed stopped: {msg}"
         );
     }

@@ -180,7 +180,9 @@ impl MemoryInfo {
 pub fn parse_meminfo(text: &str) -> Option<MemoryInfo> {
     let mut total: Option<u64> = None;
     let mut available: Option<u64> = None;
-    for line in text.lines().take(1024) {
+    // Junk lines must not crowd out the real fields
+    // (proof18): scan a large bounded prefix.
+    for line in text.lines().take(65_536) {
         let mut parts = line.split_whitespace();
         let slot = match parts.next() {
             Some("MemTotal:") => &mut total,

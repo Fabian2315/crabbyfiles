@@ -524,10 +524,14 @@ impl PowerPlanSet {
         };
         let mut skipped = 0usize;
         let mut seen_active = false;
+        let mut plan_lines = 0usize;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
+            }
+            if line.starts_with("power.plan.") {
+                plan_lines += 1;
             }
             let ok = (|| {
                 let (key, value) = line.split_once('=')?;
@@ -585,13 +589,20 @@ impl PowerPlanSet {
             }
         }
         if set.plans.is_empty() {
+            // Empty text is first-run defaults; plan lines
+            // present but none parsed, or a named active
+            // with no plans, is corruption — never silently
+            // replace the file with defaults (proof18).
+            if plan_lines > 0
+                || (seen_active && PowerPlanSet::default().plan(&set.active_id).is_none())
+            {
+                return Err(PowerPlanError::UnknownPlan(set.active_id.clone()));
+            }
             set = PowerPlanSet::default();
         } else if set.active().is_none() {
-            // Keep the parsed plans; fall back to the first as
-            // active rather than inventing a plan.
-            if let Some(first) = set.plans.first() {
-                set.active_id = first.id.clone();
-            }
+            // Unknown/missing active: refuse rather than
+            // silently promoting a different plan (proof18).
+            return Err(PowerPlanError::UnknownPlan(set.active_id.clone()));
         }
         set.validate()?;
         Ok((set, skipped))
@@ -819,12 +830,10 @@ mod proof14_tests {
             skipped >= 1 && set.plan("balanced").is_none_or(|p| !p.builtin),
             "{set:?} skipped={skipped}"
         );
-        // Trailing colon fields are not ignored.
-        let (set, skipped) = PowerPlanSet::from_text("power.active=mine\npower.plan.mine=Mine:custom:false:15:5:30:15:0:0:sleep:sleep:5-100:junk\n").unwrap();
-        assert!(
-            skipped >= 1 && set.plan("mine").is_none(),
-            "{set:?} skipped={skipped}"
-        );
+        // Trailing colon fields are not ignored: the only
+        // plan line is corrupt, so the file refuses whole
+        // instead of defaulting (proof18).
+        assert!(PowerPlanSet::from_text("power.active=mine\npower.plan.mine=Mine:custom:false:15:5:30:15:0:0:sleep:sleep:5-100:junk\n").is_err());
         // Duplicate active: first wins, counted.
         let text = PowerPlanSet::default().to_text().replace(
             "power.active=balanced",

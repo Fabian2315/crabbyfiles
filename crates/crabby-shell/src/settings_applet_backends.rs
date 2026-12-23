@@ -1088,6 +1088,15 @@ pub fn write_state_text(
         return Err(format!("{module} has no applet backend"));
     }
     let (canonical, skipped) = canonical_text(module, text)?;
+    // Partially-dropped input refuses before writing
+    // (proof18), matching sync_module/clear_module_keys:
+    // dropped lines can be security-relevant and must not
+    // overwrite good state under a clean success report.
+    if skipped > 0 {
+        return Err(format!(
+            "{module} state text has {skipped} dropped line(s); refusing to overwrite"
+        ));
+    }
     let mut report = SyncReport {
         state_file: state_file(roots, module),
         merged: 1,

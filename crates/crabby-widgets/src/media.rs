@@ -235,10 +235,12 @@ impl MediaSession {
     /// duration are known.
     pub fn progress(&self) -> Option<f32> {
         match (self.position_secs, self.duration_secs) {
+            // Position past duration is incoherent, not
+            // "100% played" (proof18).
             (Some(pos), Some(dur))
-                if pos.is_finite() && dur.is_finite() && pos >= 0.0 && dur > 0.0 =>
+                if pos.is_finite() && dur.is_finite() && pos >= 0.0 && dur > 0.0 && pos <= dur =>
             {
-                Some((pos / dur).clamp(0.0, 1.0) as f32)
+                Some((pos / dur) as f32)
             }
             _ => None,
         }

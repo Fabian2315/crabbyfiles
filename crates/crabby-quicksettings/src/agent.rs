@@ -66,8 +66,10 @@ pub struct StateSnapshot {
     pub dnd: bool,
     pub night_light: bool,
     pub dark_mode: bool,
-    pub brightness: u8,
-    pub volume: u8,
+    /// None when the forged pub-field percent is >100:
+    /// unknown, never clamped to a plausible 100 (proof18).
+    pub brightness: Option<u8>,
+    pub volume: Option<u8>,
     pub muted: bool,
     pub power_profile: &'static str,
     pub battery_percent: Option<u8>,
@@ -189,13 +191,15 @@ impl AgentApi {
             dnd: self.state.dnd,
             night_light: self.state.night_light,
             dark_mode: self.state.dark_mode,
-            // Forged pub-field percents are never reported
-            // raw (proof16): clamp like summary_line does.
-            brightness: self.state.brightness.min(100),
-            volume: self.state.volume.min(100),
+            brightness: (self.state.brightness <= 100).then_some(self.state.brightness),
+            volume: (self.state.volume <= 100).then_some(self.state.volume),
             muted: self.state.muted,
             power_profile: self.state.power_profile.id(),
-            battery_percent: self.state.battery.as_ref().map(|b| b.percent.min(100)),
+            battery_percent: self
+                .state
+                .battery
+                .as_ref()
+                .and_then(|b| (b.percent <= 100).then_some(b.percent)),
             battery_label: self.state.battery.as_ref().map(|b| b.label()),
             tray_items: self.tray.len(),
             tray_attention: self.tray.attention_count(),
@@ -964,17 +968,9 @@ mod proof16_tests {
             source: "test".into(),
         });
         let snap = a.get_state().unwrap();
-        assert!(
-            snap.brightness <= 100,
-            "brightness {} reported raw",
-            snap.brightness
-        );
-        assert!(snap.volume <= 100, "volume {} reported raw", snap.volume);
-        assert!(
-            snap.battery_percent.is_some_and(|p| p <= 100),
-            "battery {:?} reported raw",
-            snap.battery_percent
-        );
+        assert_eq!(snap.brightness, None, "forged brightness reported");
+        assert_eq!(snap.volume, None, "forged volume reported");
+        assert_eq!(snap.battery_percent, None, "forged battery reported");
     }
 }
 
@@ -1000,8 +996,8 @@ mod proof18_tests {
             source: "test".into(),
         });
         let snap = agent.get_state().unwrap();
-        assert_ne!(snap.brightness, 100, "forged brightness clamped");
-        assert_ne!(snap.volume, 100, "forged volume clamped");
+        assert_eq!(snap.brightness, None, "forged brightness clamped");
+        assert_eq!(snap.volume, None, "forged volume clamped");
         assert_eq!(snap.battery_percent, None);
         let label = snap.battery_label.unwrap_or_default();
         assert!(!label.contains("100%"), "battery label clamped: {label}");

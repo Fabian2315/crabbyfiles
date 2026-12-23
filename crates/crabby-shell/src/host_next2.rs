@@ -54,7 +54,9 @@
 //! extension-execute verb or CLI op exists.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use crate::host_deep::dbus_wire;
 use crate::host_exec::{hash_hex, journal, scoped_dir};

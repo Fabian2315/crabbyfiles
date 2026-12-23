@@ -17060,7 +17060,7 @@ impl GroupState21 {
             extras: Vec::new(),
         }
     }
-    pub(crate) fn extra(&self, group: &Group21, key: &str) -> String {
+    fn extra(&self, group: &Group21, key: &str) -> String {
         extra_get21(&self.extras, group.extras, key)
     }
     pub fn module_text(&self, slug: &str) -> &str {

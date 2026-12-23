@@ -373,6 +373,11 @@ pub fn plan_storage_pool(request: &PoolPlanRequest) -> Result<StoragePoolPlan, V
             have: members.len(),
             max: MAX_POOL_MEMBERS,
         });
+        // Bounded refusal (proof18): validating a hostile
+        // inventory member-by-member is quadratic work and
+        // unbounded refusal allocation — exactly what the
+        // cap exists to prevent.
+        return Err(refusals);
     }
 
     let mut seen: Vec<&str> = Vec::new();

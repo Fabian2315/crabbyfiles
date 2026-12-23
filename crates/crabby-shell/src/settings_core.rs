@@ -815,14 +815,16 @@ pub fn deep_link(p: &CorePage) -> String {
 pub fn search_pages(query: &str) -> Vec<&'static CorePage> {
     use crate::settings_bundle::fold;
     let mut tokens: Vec<String> = Vec::new();
-    for tok in fold(&query.chars().take(512).collect::<String>())
-        .split_whitespace()
-        .take(16)
-    {
-        // Repeated tokens must not inflate a page's score.
+    // Dedupe before capping (proof18): duplicate tokens
+    // must not crowd a real token past the cap, silently
+    // dropping it from the every-token-must-match rule.
+    for tok in fold(&query.chars().take(512).collect::<String>()).split_whitespace() {
         if !tokens.iter().any(|t| t == tok) {
             tokens.push(tok.to_string());
         }
+    }
+    if tokens.len() > 16 {
+        return Vec::new();
     }
     if tokens.is_empty() {
         return Vec::new();

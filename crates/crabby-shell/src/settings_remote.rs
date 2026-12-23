@@ -182,6 +182,15 @@ impl RemoteDesktopSettings {
     }
 
     pub fn remove_allowed_user(&mut self, user: &str) -> Result<(), RemoteError> {
+        // Removing the last user while enabled would break
+        // validate()'s invariant and leave a false-ready
+        // exposure (proof18): refuse, state unchanged.
+        if self.enabled
+            && self.allowed_users.len() == 1
+            && self.allowed_users.iter().any(|u| u == user)
+        {
+            return Err(RemoteError::DesktopWithoutUsers);
+        }
         let before = self.allowed_users.len();
         self.allowed_users.retain(|u| u != user);
         if self.allowed_users.len() == before {

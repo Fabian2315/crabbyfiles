@@ -194,6 +194,11 @@ pub struct Battery {
 
 impl Battery {
     pub fn label(&self) -> String {
+        // Forged percent >100 is unknown, not clamped to a
+        // plausible full battery (proof18).
+        if self.percent > 100 {
+            return "Battery level unknown".into();
+        }
         let state = if self.charging {
             "Charging"
         } else if self.plugged {
@@ -218,7 +223,7 @@ impl Battery {
         }
     }
     pub fn is_low(&self) -> bool {
-        !self.plugged && self.percent.min(100) <= 20
+        !self.plugged && self.percent <= 20
     }
 }
 
@@ -1860,7 +1865,7 @@ mod tests {
             minutes_left: None,
             source: "test".into(),
         };
-        assert!(b.label().starts_with("100%"), "{}", b.label());
+        assert!(b.label().contains("unknown"), "{}", b.label());
         assert!(!b.is_low());
     }
 }

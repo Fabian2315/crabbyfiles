@@ -432,8 +432,7 @@ pub fn deserialize_with_tray_pins(
                     )),
                 }
             }
-            "toggle" | "slider" | "muted" | "profile" | "saved-radios" | "schedule"
-            | "tray-pin" => {
+            "toggle" | "slider" | "muted" | "profile" | "saved-radios" | "tray-pin" => {
                 repairs.push(format!(
                     "line {}: malformed {} record ignored",
                     lineno + 1,
