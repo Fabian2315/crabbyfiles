@@ -470,9 +470,16 @@ pub fn summary(plan: &RestorePlan) -> String {
         plan.fallback_cwds,
         plan.est_memory_bytes / (1024 * 1024)
     );
-    for warning in &plan.warnings {
+    // Forged warnings are sanitised and bounded
+    // (proof15): this summary is a counts-only surface,
+    // not an escape/bidi echo, and must not grow with
+    // a forged warning list.
+    for warning in plan.warnings.iter().take(8) {
         out.push_str("; warning: ");
-        out.push_str(warning);
+        out.push_str(&crate::host_osc::sanitize_host_text(warning, 160));
+    }
+    if plan.warnings.len() > 8 {
+        out.push_str(&format!("; +{} more warning(s)", plan.warnings.len() - 8));
     }
     out
 }

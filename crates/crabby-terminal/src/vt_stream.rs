@@ -242,7 +242,7 @@ impl StreamEvent {
                 }
                 match string_kind {
                     StringKind::Osc => {
-                        let (kind, parsed) = crate::vt::classify_osc_payload(payload);
+                        let (kind, parsed, _subform) = crate::vt::classify_osc_payload(payload);
                         if parsed != *osc_command {
                             SequenceKind::Malformed
                         } else {
@@ -1007,7 +1007,7 @@ fn osc_kind(command: Option<u32>, payload: &[u8]) -> SequenceKind {
     // The shared OSC table in `vt` (proof round 4): this
     // used to be a second copy that knew neither the
     // leap-era numbers nor query forms.
-    let (kind, parsed) = crate::vt::classify_osc_payload(payload);
+    let (kind, parsed, _subform) = crate::vt::classify_osc_payload(payload);
     debug_assert_eq!(parsed, command);
     kind
 }

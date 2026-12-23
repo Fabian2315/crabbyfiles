@@ -130,8 +130,34 @@ pub struct ScrollOp {
 
 impl ScrollOp {
     /// Cells saved versus repainting the whole region.
+    /// A forged op whose `exposed` is not exactly the
+    /// strip `region` + `dy` implies (disjoint, wrong
+    /// side, dy 0, |dy| past the region, region past the
+    /// grid cap) saves nothing: the metric must not
+    /// claim a near-total saving for a copy that cannot
+    /// happen (proof15).
     pub fn saving(&self) -> u64 {
-        self.region.area().saturating_sub(self.exposed.area())
+        let region = self.region;
+        if region.is_empty()
+            || region.x > MAX_GRID_CELLS
+            || region.y > MAX_GRID_CELLS
+            || region.w > MAX_GRID_CELLS
+            || region.h > MAX_GRID_CELLS
+            || self.dy == 0
+            || self.dy.unsigned_abs() as usize >= region.h
+        {
+            return 0;
+        }
+        let n = self.dy.unsigned_abs() as usize;
+        let expected = if self.dy < 0 {
+            DamageRect::new(region.x, region.bottom() - n, region.w, n)
+        } else {
+            DamageRect::new(region.x, region.y, region.w, n)
+        };
+        if self.exposed != expected {
+            return 0;
+        }
+        region.area().saturating_sub(self.exposed.area())
     }
 }
 
@@ -157,9 +183,17 @@ impl FramePlan {
     pub fn repaint_cells(&self, cols: usize, rows: usize) -> u64 {
         match self {
             FramePlan::Clean => 0,
-            FramePlan::Rects(rects) | FramePlan::ScrollThenRects { rects, .. } => rects
-                .iter()
-                .fold(0u64, |acc, r| acc.saturating_add(r.area())),
+            // Clip each rect to the grid and cap the total
+            // at the grid area: forged/overlapping rects
+            // cannot repaint more cells than exist
+            // (proof15).
+            FramePlan::Rects(rects) | FramePlan::ScrollThenRects { rects, .. } => {
+                rects.iter().fold(0u64, |acc, r| {
+                    let clipped = r.clamped(cols, rows).map(|c| c.area()).unwrap_or(0);
+                    acc.saturating_add(clipped)
+                        .min((cols as u64).saturating_mul(rows as u64))
+                })
+            }
             FramePlan::Full => (cols as u64).saturating_mul(rows as u64),
         }
     }

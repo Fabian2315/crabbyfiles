@@ -119,7 +119,9 @@ impl Key {
             // '+' would read as a separator (and `Ctrl++` is
             // the '=' key), ' ' would be trimmed away.
             Key::Char('+') => "PlusKey".into(),
-            Key::Char(' ') => "U0020".into(),
+            // Char(' ') is non-canonical (Space is the
+            // key); label it as the chord it means.
+            Key::Char(' ') => "Space".into(),
             Key::Char(c) if c.is_control() || is_hidden_format(c) => {
                 format!("U{:04X}", c as u32)
             }
@@ -181,7 +183,11 @@ impl Key {
             "slash" => Key::Char('/'),
             "backslash" => Key::Char('\\'),
             "pluskey" => Key::Char('+'),
-            "u0020" => Key::Char(' '),
+            // U0020 is Space under another spelling
+            // (proof15): canonicalise, or Alt+U0020
+            // validates yet can never fire for a real
+            // Alt+Space event.
+            "u0020" => Key::Space,
             _ if lower.len() > 1
                 && lower.starts_with('u')
                 && (4..=6).contains(&(lower.len() - 1))
@@ -668,9 +674,7 @@ pub fn validate_binding(binding: Binding) -> Result<(), String> {
         Key::F(n) if !(1..=24).contains(&n) => {
             return Err(format!("function key F{n} is outside F1..=F24"));
         }
-        Key::Char(c)
-            if c != ' ' && (c.is_control() || c.is_whitespace() || is_hidden_format(c)) =>
-        {
+        Key::Char(c) if c.is_control() || c.is_whitespace() || is_hidden_format(c) => {
             return Err(format!("character key U{:04X} cannot be bound", c as u32));
         }
         _ => {}
@@ -1228,12 +1232,9 @@ jump-tab-3 = Alt+3
         }
         // Constructible char keys round-trip through labels,
         // including the ones whose glyph is syntax.
-        for key in [
-            Key::Char('+'),
-            Key::Char(' '),
-            Key::Char('#'),
-            Key::Char('='),
-        ] {
+        // Char(' ') is non-canonical: Space is the key
+        // (proof15), and its label parses back to Space.
+        for key in [Key::Char('+'), Key::Space, Key::Char('#'), Key::Char('=')] {
             let chord = Chord::new(Modifiers::CTRL, key);
             assert_eq!(
                 Chord::parse(&chord.label()).unwrap(),
@@ -1372,7 +1373,6 @@ jump-tab-3 = Alt+3
             Key::Char('-'),
             Key::Char('['),
             Key::Char(']'),
-            Key::Char(' '),
             Key::Char('é'),
             Key::Tab,
             Key::Enter,

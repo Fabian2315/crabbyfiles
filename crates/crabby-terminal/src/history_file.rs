@@ -615,43 +615,57 @@ fn parse_fish(bytes: &[u8], report: &mut HistoryReport, sink: &mut EntrySink) {
 /// position — concretely, sort is stable by (timestamp or
 /// position). Bounded to [`MAX_ENTRIES`], newest kept.
 pub fn merge(reports: &[HistoryReport]) -> Vec<HistoryEntry> {
-    let mut all: Vec<(usize, HistoryEntry)> = Vec::new();
+    // Dedupe/sort over references and clone only the
+    // survivors (proof15): cloning every entry of every
+    // forged report before the MAX_ENTRIES cap made
+    // memory scale with the forged input. Forged
+    // timestamps outside the parser's valid range count
+    // as absent — they must not win dedupe, sort as
+    // real dates, or serialise as a `#<huge>` line that
+    // reparses as a command.
+    let valid_ts = |entry: &HistoryEntry| entry.started_at.and_then(valid_timestamp);
+    let mut newest: std::collections::BTreeMap<&str, (usize, &HistoryEntry)> =
+        std::collections::BTreeMap::new();
+    let mut pos = 0usize;
     for report in reports {
         for entry in &report.entries {
-            let pos = all.len();
-            all.push((pos, entry.clone()));
-        }
-    }
-    // Keep newest occurrence of each command text.
-    let mut newest: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    for (pos, entry) in &all {
-        let key = entry.command.clone();
-        match newest.get(&key) {
-            Some(&existing) => {
-                let existing_ts = all[existing].1.started_at.unwrap_or(i64::MIN);
-                let this_ts = entry.started_at.unwrap_or(i64::MIN);
-                if this_ts >= existing_ts {
-                    newest.insert(key, *pos);
+            let replace = match newest.get(entry.command.as_str()) {
+                Some(&(_, existing)) => {
+                    valid_ts(entry).unwrap_or(i64::MIN) >= valid_ts(existing).unwrap_or(i64::MIN)
                 }
+                None => true,
+            };
+            if replace {
+                newest.insert(entry.command.as_str(), (pos, entry));
             }
-            None => {
-                newest.insert(key, *pos);
-            }
+            pos += 1;
         }
     }
-    let keep: std::collections::BTreeSet<usize> = newest.values().copied().collect();
-    let mut merged: Vec<(i64, usize, HistoryEntry)> = all
-        .into_iter()
-        .filter(|(pos, _)| keep.contains(pos))
-        .map(|(pos, entry)| (entry.started_at.unwrap_or(i64::MIN), pos, entry))
-        .collect();
-    merged.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    let mut entries: Vec<HistoryEntry> = merged.into_iter().map(|(_, _, e)| e).collect();
-    if entries.len() > MAX_ENTRIES {
-        let drop = entries.len() - MAX_ENTRIES;
-        entries.drain(..drop);
+    let mut merged: Vec<(usize, &HistoryEntry)> = newest.into_values().collect();
+    // Timestamped first in chronological order;
+    // untimestamped after, relative order kept (the
+    // documented contract — they previously sorted
+    // first under an i64::MIN key and were evicted
+    // first past the cap).
+    merged.sort_by(|a, b| {
+        let key = |e: &HistoryEntry| match valid_ts(e) {
+            Some(ts) => (0, ts),
+            None => (1, 0),
+        };
+        key(a.1).cmp(&key(b.1)).then(a.0.cmp(&b.0))
+    });
+    if merged.len() > MAX_ENTRIES {
+        let drop = merged.len() - MAX_ENTRIES;
+        merged.drain(..drop);
     }
-    entries
+    merged
+        .into_iter()
+        .map(|(_, entry)| {
+            let mut entry = entry.clone();
+            entry.started_at = valid_ts(&entry);
+            entry
+        })
+        .collect()
 }
 
 /// What writing `entries` in `target` format would lose.
@@ -716,20 +730,28 @@ pub fn export_plan(entries: &[HistoryEntry], target: HistoryFormat) -> ExportPla
 pub fn serialise(entries: &[HistoryEntry], target: HistoryFormat) -> String {
     let mut out = String::new();
     for entry in entries.iter().take(MAX_ENTRIES) {
+        // The byte cap binds before an entry is rendered
+        // or appended (proof15): one forged mega-entry
+        // previously serialised whole past the cap, and
+        // newline escaping doubled it before any check.
+        if entry.command.len() > MAX_HISTORY_BYTES {
+            break;
+        }
+        let mut rendered = String::new();
         match target {
             HistoryFormat::Bash => {
                 if let Some(ts) = entry.started_at.filter(|ts| *ts >= 0) {
-                    out.push_str(&format!("#{ts}\n"));
+                    rendered.push_str(&format!("#{ts}\n"));
                 }
-                out.push_str(&entry.command);
-                out.push('\n');
+                rendered.push_str(&entry.command);
+                rendered.push('\n');
             }
             HistoryFormat::ZshPlain => {
-                out.push_str(&entry.command.replace('\n', "\\\n"));
-                out.push('\n');
+                rendered.push_str(&entry.command.replace('\n', "\\\n"));
+                rendered.push('\n');
             }
             HistoryFormat::ZshExtended => {
-                out.push_str(&format!(
+                rendered.push_str(&format!(
                     ": {}:{};{}\n",
                     entry.started_at.unwrap_or(0).max(0),
                     entry.elapsed_secs.unwrap_or(0),
@@ -738,30 +760,33 @@ pub fn serialise(entries: &[HistoryEntry], target: HistoryFormat) -> String {
             }
             HistoryFormat::Fish => {
                 let escaped = entry.command.replace('\\', "\\\\").replace('\n', "\\n");
-                out.push_str(&format!("- cmd: {escaped}\n"));
+                rendered.push_str(&format!("- cmd: {escaped}\n"));
                 if let Some(ts) = entry.started_at.filter(|ts| *ts >= 0) {
-                    out.push_str(&format!("  when: {ts}\n"));
+                    rendered.push_str(&format!("  when: {ts}\n"));
                 }
                 if !entry.paths.is_empty() {
-                    out.push_str("  paths:\n");
+                    rendered.push_str("  paths:\n");
                     for path in &entry.paths {
-                        // The byte cap binds inside one entry's
-                        // path list too, not just between entries.
-                        if out.len() > MAX_HISTORY_BYTES {
+                        // The byte cap binds inside one
+                        // entry's path list too, checked
+                        // before escaping the path.
+                        if rendered.len().saturating_add(path.len()) > MAX_HISTORY_BYTES {
                             break;
                         }
-                        // Escape newlines too: a path carrying
-                        // one injected whole `- cmd:` records
-                        // into the exported file (proof round 6).
+                        // Escape newlines too: a path
+                        // carrying one injected whole
+                        // `- cmd:` records into the
+                        // exported file (proof round 6).
                         let escaped = path.replace('\\', "\\\\").replace('\n', "\\n");
-                        out.push_str(&format!("    - {escaped}\n"));
+                        rendered.push_str(&format!("    - {escaped}\n"));
                     }
                 }
             }
         }
-        if out.len() > MAX_HISTORY_BYTES {
+        if out.len().saturating_add(rendered.len()) > MAX_HISTORY_BYTES {
             break;
         }
+        out.push_str(&rendered);
     }
     out
 }

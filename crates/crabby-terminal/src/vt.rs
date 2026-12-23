@@ -243,6 +243,19 @@ pub struct Sequence {
     /// For OSC: the numeric command (`52` in `OSC 52;…`), if the
     /// payload starts with one.
     pub osc_command: Option<u32>,
+    /// For OSC commands whose sub-form decides the kind
+    /// (OSC 9 notification vs 9;9 cwd vs 9;4 progress,
+    /// colour query vs set, OSC 1337 sub-commands, OSC 50
+    /// query vs set): the canonical sub-form tag the
+    /// scanner saw (`"notification"`, `"cwd"`,
+    /// `"progress"`, `"query"`, `"set"`, `"clipboard"`,
+    /// `"host"`), `None` when the command alone decides
+    /// the kind. Recorded because `osc_command` alone
+    /// cannot tell a Sensitive sub-form from a Stateful
+    /// one (proof15, the OSC analogue of `intermediates`):
+    /// a record claiming the Stateful kind without the
+    /// matching tag is Malformed, never downgraded.
+    pub osc_subform: Option<&'static str>,
     /// True when a cap cut this sequence short or it was never
     /// terminated. The bytes are still consumed so scanning can
     /// resynchronise at a known point.
@@ -293,8 +306,37 @@ impl Sequence {
             SequenceKind::Notification => {
                 matches!(self.osc_command, Some(9 | 99 | 777))
             }
-            SequenceKind::HostCommand | SequenceKind::Query => true,
-            SequenceKind::OscOther => true,
+            // Query/HostCommand/OscOther accept only the
+            // OSC numbers the classifier can actually emit
+            // for them (proof15): a Query record carrying a
+            // title command is a forged record, Malformed
+            // like every other shape lie, not merely
+            // Sensitive. `None` is the CSI/ESC/ENQ form.
+            SequenceKind::Query => matches!(
+                self.osc_command,
+                None | Some(4 | 5 | 10..=19 | 21 | 22 | 50 | 1337)
+            ),
+            SequenceKind::HostCommand => {
+                matches!(self.osc_command, None | Some(3 | 20 | 50 | 51 | 1337))
+            }
+            SequenceKind::OscOther => match self.osc_command {
+                None => true,
+                Some(cmd) => !matches!(
+                    cmd,
+                    0..=22
+                        | 50..=52
+                        | 66
+                        | 99
+                        | 104..=106
+                        | 110..=119
+                        | 133
+                        | 633
+                        | 777
+                        | 1337
+                        | 3008
+                        | 5522
+                ),
+            },
             // OSC 66 text sizing rides as Sgr; OSC 9;4
             // progress rides as Mode.
             SequenceKind::Sgr => matches!(self.osc_command, None | Some(66)),
@@ -446,6 +488,31 @@ impl Sequence {
             SequenceKind::Malformed => false,
         };
         if !shape_ok {
+            return Risk::Malformed;
+        }
+        // OSC sub-form consistency (proof15): the tag the
+        // scanner recorded must be the one this kind +
+        // command pair is emitted with. A notification
+        // record relabelled WorkingDirectory still carries
+        // "notification", not "cwd", so it is Malformed
+        // instead of downgrading to Stateful; likewise
+        // colour query vs set and 1337 sub-commands.
+        let subform_ok = match (self.kind, self.osc_command) {
+            (SequenceKind::WorkingDirectory, Some(9 | 1337)) => self.osc_subform == Some("cwd"),
+            (SequenceKind::Mode, Some(9)) => self.osc_subform == Some("progress"),
+            (SequenceKind::Notification, Some(9)) => self.osc_subform == Some("notification"),
+            (SequenceKind::Color, Some(4 | 5 | 10..=19 | 21 | 22)) => {
+                self.osc_subform == Some("set")
+            }
+            (SequenceKind::Query, Some(4 | 5 | 10..=19 | 21 | 22 | 50 | 1337)) => {
+                self.osc_subform == Some("query")
+            }
+            (SequenceKind::HostCommand, Some(50)) => self.osc_subform == Some("set"),
+            (SequenceKind::HostCommand, Some(1337)) => self.osc_subform == Some("host"),
+            (SequenceKind::Clipboard, Some(1337)) => self.osc_subform == Some("clipboard"),
+            _ => self.osc_subform.is_none(),
+        };
+        if !subform_ok {
             return Risk::Malformed;
         }
         kind_risk(self.kind)
@@ -746,6 +813,7 @@ fn seq(kind: SequenceKind, start: usize, end: usize) -> Sequence {
         final_byte: None,
         private_marker: None,
         osc_command: None,
+        osc_subform: None,
         intermediates: Vec::new(),
         truncated: false,
     }
@@ -1147,14 +1215,15 @@ fn scan_string(
     }
     let end = j.min(limit).max(start + 1);
     let payload = &input[payload_start.min(end)..end];
-    let (kind, osc_command) = match family {
+    let (kind, osc_command, osc_subform) = match family {
         StringFamily::Osc => classify_osc(payload),
-        StringFamily::Dcs => (SequenceKind::Dcs, None),
-        StringFamily::Apc => (SequenceKind::Apc, None),
-        StringFamily::Other => (SequenceKind::StringOther, None),
+        StringFamily::Dcs => (SequenceKind::Dcs, None, None),
+        StringFamily::Apc => (SequenceKind::Apc, None, None),
+        StringFamily::Other => (SequenceKind::StringOther, None, None),
     };
     let mut s = seq(kind, start, end);
     s.osc_command = osc_command;
+    s.osc_subform = osc_subform;
     s.truncated = oversized || !terminated;
     if s.truncated {
         // Keep the family kind for OSC so a truncated clipboard
@@ -1180,7 +1249,9 @@ fn scan_string(
 /// replay sanitiser kept clipboard writes and focus
 /// steals. Unknown numbers stay OscOther, whose risk is
 /// now Sensitive.
-pub(crate) fn classify_osc_payload(payload: &[u8]) -> (SequenceKind, Option<u32>) {
+pub(crate) fn classify_osc_payload(
+    payload: &[u8],
+) -> (SequenceKind, Option<u32>, Option<&'static str>) {
     // One grammar with the streaming classifier and the
     // acting parsers (proof rounds 2–3): leading zeros are
     // part of the number however many there are — a digit
@@ -1188,73 +1259,74 @@ pub(crate) fn classify_osc_payload(payload: &[u8]) -> (SequenceKind, Option<u32>
     // sequence and let a clipboard write through the replay
     // sanitiser — and the digits must be delimited.
     let Some((value, rest)) = crate::proof3::split_osc_bytes(payload) else {
-        return (SequenceKind::OscOther, None);
+        return (SequenceKind::OscOther, None, None);
     };
     // Colour query form: a `?` spec field (`10;?`,
     // `4;1;?`, `4;1;rgb:…;2;?`) elicits a response.
     let colour_query = rest == b"?" || rest.split(|&b| b == b';').any(|f| f == b"?");
-    let kind = match value {
-        0 | 1 | 2 => SequenceKind::Title,
+    let (kind, subform) = match value {
+        0 | 1 | 2 => (SequenceKind::Title, None),
         // Legacy default-deny host state (leap20): X
         // property, background pixmap path, Emacs payload.
-        3 | 20 | 51 => SequenceKind::HostCommand,
-        6 => SequenceKind::Color, // iTerm2 tab colour
-        7 => SequenceKind::WorkingDirectory,
-        8 => SequenceKind::Hyperlink,
+        3 | 20 | 51 => (SequenceKind::HostCommand, None),
+        6 => (SequenceKind::Color, None), // iTerm2 tab colour
+        7 => (SequenceKind::WorkingDirectory, None),
+        8 => (SequenceKind::Hyperlink, None),
         9 => {
             // OSC 9;9;<cwd> is ConEmu cwd, OSC 9;4;… is
             // taskbar progress; bare OSC 9;<text> is an
             // iTerm2-style notification.
             if crate::proof3::rest_is_subcommand(rest, 9) {
-                SequenceKind::WorkingDirectory
+                (SequenceKind::WorkingDirectory, Some("cwd"))
             } else if crate::proof3::rest_is_subcommand(rest, 4) {
-                SequenceKind::Mode
+                (SequenceKind::Mode, Some("progress"))
             } else {
-                SequenceKind::Notification
+                (SequenceKind::Notification, Some("notification"))
             }
         }
         21 => {
             // kitty colour set/query batch: `key=?` queries.
             if rest.split(|&b| b == b';').any(|f| f.ends_with(b"=?")) {
-                SequenceKind::Query
+                (SequenceKind::Query, Some("query"))
             } else {
-                SequenceKind::Color
+                (SequenceKind::Color, Some("set"))
             }
         }
         22 => {
             if rest == b"?" {
-                SequenceKind::Query
+                (SequenceKind::Query, Some("query"))
             } else {
-                SequenceKind::Color // pointer shape: appearance state
+                // pointer shape: appearance state
+                (SequenceKind::Color, Some("set"))
             }
         }
         50 => {
             if rest == b"?" {
-                SequenceKind::Query // font query
+                (SequenceKind::Query, Some("query")) // font query
             } else {
-                SequenceKind::HostCommand // font set / menu
+                (SequenceKind::HostCommand, Some("set")) // font set / menu
             }
         }
-        52 | 5522 => SequenceKind::Clipboard,
+        52 | 5522 => (SequenceKind::Clipboard, None),
         // kitty text sizing: presentation, sized text rides
         // inside the sequence and must survive replay.
-        66 => SequenceKind::Sgr,
-        99 | 777 => SequenceKind::Notification,
-        133 | 633 | 3008 => SequenceKind::ShellIntegration,
+        66 => (SequenceKind::Sgr, None),
+        99 | 777 => (SequenceKind::Notification, None),
+        133 | 633 | 3008 => (SequenceKind::ShellIntegration, None),
         1337 => classify_osc1337(rest),
         4 | 5 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 => {
             if colour_query {
-                SequenceKind::Query
+                (SequenceKind::Query, Some("query"))
             } else {
-                SequenceKind::Color
+                (SequenceKind::Color, Some("set"))
             }
         }
         104 | 105 | 106 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 => {
-            SequenceKind::Color
+            (SequenceKind::Color, None)
         }
-        _ => SequenceKind::OscOther,
+        _ => (SequenceKind::OscOther, None),
     };
-    (kind, Some(value))
+    (kind, Some(value), subform)
 }
 
 /// OSC 1337 sub-commands (leap18::iterm2_host, image_plan,
@@ -1263,20 +1335,20 @@ pub(crate) fn classify_osc_payload(payload: &[u8]) -> (SequenceKind, Option<u32>
 /// focus/profile/scrollback/attention/user-var are host
 /// actions, and an unrecognised sub-command is a host
 /// command we have not reviewed — never stateful-by-default.
-fn classify_osc1337(rest: &[u8]) -> SequenceKind {
+fn classify_osc1337(rest: &[u8]) -> (SequenceKind, Option<&'static str>) {
     let token_end = rest
         .iter()
         .position(|&b| b == b'=' || b == b';' || b == b':')
         .unwrap_or(rest.len());
     match &rest[..token_end] {
-        b"CurrentDir" | b"RemoteHost" => SequenceKind::WorkingDirectory,
-        b"CopyToClipboard" | b"EndCopy" => SequenceKind::Clipboard,
-        b"ReportCellSize" => SequenceKind::Query,
-        _ => SequenceKind::HostCommand,
+        b"CurrentDir" | b"RemoteHost" => (SequenceKind::WorkingDirectory, Some("cwd")),
+        b"CopyToClipboard" | b"EndCopy" => (SequenceKind::Clipboard, Some("clipboard")),
+        b"ReportCellSize" => (SequenceKind::Query, Some("query")),
+        _ => (SequenceKind::HostCommand, Some("host")),
     }
 }
 
-fn classify_osc(payload: &[u8]) -> (SequenceKind, Option<u32>) {
+fn classify_osc(payload: &[u8]) -> (SequenceKind, Option<u32>, Option<&'static str>) {
     // Payload here still carries its terminator; strip it so
     // exact-match checks (OSC 9;9, `10;?`) are not
     // terminator-sensitive.
