@@ -1103,3 +1103,73 @@ mod proof16_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    fn win(id: u64, desktop: Option<usize>) -> EwmhWindow {
+        EwmhWindow {
+            id,
+            title: format!("w{id}"),
+            app: "app".into(),
+            desktop,
+            pid: None,
+            rect: None,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
+            urgent: false,
+            state_atoms: Vec::new(),
+        }
+    }
+
+    fn snap(windows: Vec<EwmhWindow>) -> EwmhSnapshot {
+        EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: None,
+            current_desktop: Some(0),
+            desktop_count: 2,
+            desktop_names: vec!["one".into(), "two".into()],
+            workareas: Vec::new(),
+            windows,
+        }
+    }
+
+    #[test]
+    fn proof18_sync_refused_window_leaves_no_dangling_focus_mru_z() {
+        let mut bad = win(101, Some(0));
+        bad.minimized = true;
+        bad.maximized = true;
+        bad.fullscreen = true;
+        let mut s = snap(vec![bad, win(102, Some(0))]);
+        s.active_window = Some(101);
+        let mut wm = Wm::new();
+        sync_into(&mut wm, &s);
+        assert!(wm.window(101).is_none(), "contradictory window imported");
+        assert_ne!(wm.focused, Some(101), "dangling focus on refused window");
+        assert!(!wm.mru.contains(&101), "dangling mru: {:?}", wm.mru);
+        assert!(!wm.z_order.contains(&101), "dangling z: {:?}", wm.z_order);
+    }
+
+    #[test]
+    fn proof18_sync_out_of_range_desktop_lands_on_current_not_last() {
+        let s = snap(vec![win(101, Some(99))]);
+        let mut wm = Wm::new();
+        sync_into(&mut wm, &s);
+        let w = wm.window(101).expect("window imported");
+        assert_eq!(
+            w.workspace, wm.workspaces[0].id,
+            "out-of-range desktop clamped to last workspace"
+        );
+    }
+
+    #[test]
+    fn proof18_desktop_names_control_only_name_does_not_shift() {
+        let names = parse_desktop_names(b"one\0\x01\x02\0three\0");
+        assert_eq!(names, vec!["one".to_string()], "{names:?}");
+    }
+}

@@ -1929,3 +1929,27 @@ mod proof15_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_forged_slider_never_clamp_applied_or_verified() {
+        assert_eq!(argv_for_change(&Change::Slider(Slider::Volume, 250)), None);
+        assert_eq!(
+            argv_for_change(&Change::Slider(Slider::Brightness, 250)),
+            None
+        );
+        assert!(argv_chain_for_change(&Change::Slider(Slider::Volume, 250)).is_empty());
+        assert_eq!(
+            parse_readback(
+                &Change::Slider(Slider::Volume, 250),
+                "wpctl",
+                "Volume: 1.00\n"
+            ),
+            None,
+            "forged 250 verified against clamped 100"
+        );
+    }
+}

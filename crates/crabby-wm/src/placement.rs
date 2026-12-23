@@ -1037,3 +1037,19 @@ mod proof9_tests {
         assert_eq!(order, vec![w.id]);
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_smart_place_65th_existing_window_not_ignored() {
+        let area = Geo::new(0, 0, 400, 400);
+        let mut existing: Vec<Geo> = (0..64).map(|_| Geo::new(390, 390, 10, 10)).collect();
+        // The real occupant of the top-left 200x200.
+        existing.push(Geo::new(0, 0, 200, 200));
+        let placed = smart_place(area, 100, 100, &existing);
+        let overlap = total_overlap(placed, &existing);
+        assert_eq!(overlap, 0, "placed {placed:?} overlaps existing");
+    }
+}

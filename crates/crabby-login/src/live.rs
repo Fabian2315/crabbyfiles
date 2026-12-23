@@ -1575,3 +1575,30 @@ mod proof17_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn proof18_a11y_tool_exiting_zero_immediately_is_not_launched() {
+        // Singleton hand-off / no-op wrapper: exit 0 within the
+        // check window is not a running tool under Crabby.
+        let result = A11yLauncher::spawn_checked("/bin/true", &[]);
+        assert!(result.is_err(), "dead child reported launched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof18_stop_of_already_exited_tool_is_honest() {
+        let mut child = Command::new("/bin/true").spawn().unwrap();
+        child.wait().unwrap();
+        let mut slot = Some(child);
+        let msg = A11yLauncher::stop(&mut slot, "Screen reader (orca)");
+        assert!(
+            !msg.ends_with("stopped."),
+            "already-exited tool claimed stopped: {msg}"
+        );
+    }
+}

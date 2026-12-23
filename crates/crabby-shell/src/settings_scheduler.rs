@@ -1359,3 +1359,49 @@ mod integrity_tests {
         assert!(s.scheduler.tasks.is_empty());
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_noncanonical_arg_field_drops_task_counted() {
+        // arg01/arg+1 are known-shaped but never assembled:
+        // the task must not run with a silently different argv.
+        for field in ["arg01", "arg+1", "arg00"] {
+            let text = format!(
+                "scheduler.enabled=true\ntask.a.name=A\ntask.a.program=/bin/true\n\
+                 task.a.trigger=daily:09:00\ntask.a.enabled=true\ntask.a.{field}=x\n"
+            );
+            let parsed = Scheduler::from_text(&text);
+            assert!(
+                parsed.scheduler.tasks.is_empty(),
+                "{field}: {:?}",
+                parsed.scheduler.tasks
+            );
+            assert!(parsed.dropped >= 1, "{field} dropped={}", parsed.dropped);
+        }
+    }
+
+    #[test]
+    fn proof18_missing_enabled_never_reenables() {
+        // to_text always writes both enabled fields; deleting
+        // one must not resurrect a disabled task/scheduler.
+        let text = "scheduler.enabled=true\ntask.a.name=A\ntask.a.program=/bin/true\n\
+                    task.a.trigger=daily:09:00\n";
+        let parsed = Scheduler::from_text(text);
+        assert!(
+            parsed.scheduler.tasks.is_empty(),
+            "{:?}",
+            parsed.scheduler.tasks
+        );
+        assert!(parsed.dropped >= 1);
+        let text = "task.a.name=A\ntask.a.program=/bin/true\n\
+                    task.a.trigger=daily:09:00\ntask.a.enabled=true\n";
+        let parsed = Scheduler::from_text(text);
+        assert!(
+            !parsed.scheduler.enabled,
+            "missing master switch defaulted on"
+        );
+    }
+}

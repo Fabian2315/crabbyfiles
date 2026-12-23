@@ -3237,3 +3237,66 @@ mod proof16b_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_wireless_junk_lines_do_not_crowd_out_real_iface() {
+        let mut text = String::new();
+        for i in 0..5000 {
+            text.push_str(&format!("junk{i} not-a-reading\n"));
+        }
+        text.push_str("wl0: 0000 49. -60. -256 0 0 0 0 0 0\n");
+        let rows = parse_wireless(&text);
+        assert!(rows.iter().any(|(n, _)| n == "wl0"), "{rows:?}");
+    }
+
+    #[test]
+    fn proof18_battery_junk_entries_do_not_crowd_out_real_battery() {
+        let root = std::env::temp_dir().join(format!("crabby-lock-proof18-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Real battery first: readdir order must not be what
+        // saves it from the junk entries created after it.
+        let bat = root.join("BAT0");
+        std::fs::create_dir_all(&bat).unwrap();
+        std::fs::write(bat.join("type"), "Battery\n").unwrap();
+        std::fs::write(bat.join("status"), "Discharging\n").unwrap();
+        std::fs::write(bat.join("capacity"), "5\n").unwrap();
+        std::fs::write(bat.join("present"), "1\n").unwrap();
+        for i in 0..3000 {
+            let dir = root.join(format!("AC{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("type"), "Mains\n").unwrap();
+        }
+        let (status, _label) = read_battery_from(&root);
+        assert_eq!(status.percent, Some(5), "real battery crowded out");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proof18_battery_minutes_zero_is_unknown_not_imminent() {
+        // A nonzero charge draining to a sub-minute estimate
+        // is noise, not "0 minutes left".
+        assert_eq!(
+            battery_minutes(
+                BatteryState::Discharging,
+                Some(1),
+                Some(1_000_000),
+                Some(1_000_000),
+                None,
+                None,
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn proof18_wireless_link_over_100_is_not_full_signal() {
+        assert_eq!(signal_bars(1000.0), 0);
+        let rows = parse_wireless("wl0: 0000 1000. -60. -256 0 0 0 0 0 0\n");
+        assert!(rows.is_empty(), "{rows:?}");
+    }
+}

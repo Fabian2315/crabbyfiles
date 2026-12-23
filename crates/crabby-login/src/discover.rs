@@ -1378,3 +1378,35 @@ mod proof16_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_junk_desktop_files_do_not_crowd_out_real_session() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-login-proof18-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("zz-real.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Real Session\n\
+             Exec=/bin/true\n",
+        )
+        .unwrap();
+        for i in 0..300 {
+            std::fs::write(
+                root.join(format!("junk{i:03}.desktop")),
+                "[Desktop Entry]\nType=Application\nName=Junk\n",
+            )
+            .unwrap();
+        }
+        let sessions = discover_sessions_in(&[(root.clone(), SessionKind::Wayland)]);
+        assert!(
+            sessions.iter().any(|s| s.name == "Real Session"),
+            "real session crowded out: {sessions:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

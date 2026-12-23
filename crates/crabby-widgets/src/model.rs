@@ -1253,3 +1253,30 @@ mod proof17_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_layout_duplicate_ids_do_not_crowd_out_distinct_widgets() {
+        let mut widgets: Vec<_> = (0..MAX_WIDGETS)
+            .map(|_| WidgetInstance::new(1, WidgetKind::Weather))
+            .collect();
+        widgets.push(WidgetInstance::new(2, WidgetKind::Clock));
+        let board = Board {
+            widgets,
+            next_id: 3,
+        };
+        let placements = board.layout(4);
+        assert!(
+            placements.iter().any(|p| p.id == 2),
+            "distinct widget crowded out by duplicate ids: {placements:?}"
+        );
+        assert_eq!(
+            placements.iter().filter(|p| p.id == 1).count(),
+            1,
+            "duplicate id placed repeatedly"
+        );
+    }
+}

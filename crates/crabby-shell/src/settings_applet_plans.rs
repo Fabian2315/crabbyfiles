@@ -1815,3 +1815,33 @@ mod tests {
         assert!(refusal.to_string().contains("srgb"));
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_pool_plan_refusals_bounded_for_hostile_inventory() {
+        let members: Vec<PoolMember> = (0..10_000)
+            .map(|i| PoolMember {
+                id: format!("disk{i}"),
+                size_bytes: 1_000_000,
+                media: MemberMedia::Ssd,
+                is_system: true,
+                is_boot: false,
+                has_data: false,
+            })
+            .collect();
+        let request = PoolPlanRequest {
+            members,
+            resiliency: PoolResiliency::Simple,
+            acknowledge_data_erasure: true,
+        };
+        let refusals = plan_storage_pool(&request).unwrap_err();
+        assert!(
+            refusals.len() <= MAX_POOL_MEMBERS + 1,
+            "{} refusals for hostile inventory",
+            refusals.len()
+        );
+    }
+}

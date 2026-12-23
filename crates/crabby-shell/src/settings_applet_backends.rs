@@ -3738,3 +3738,29 @@ mod integrity_tests {
         assert!(out.total_legs > 1, "{}", out.message);
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_write_state_text_refuses_partially_dropped_input() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-shell-proof18-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let roots = BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        };
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        let file = state_file(&roots, "remote");
+        std::fs::write(&file, "sentinel\n").unwrap();
+        let result = write_state_text(&roots, "remote", "garbage-line\n");
+        assert!(
+            result.is_err(),
+            "partially dropped input applied: {result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "sentinel\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

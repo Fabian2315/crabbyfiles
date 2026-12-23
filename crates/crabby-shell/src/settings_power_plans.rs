@@ -835,3 +835,28 @@ mod proof14_tests {
         assert!(skipped >= 1, "duplicate active not counted");
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_unknown_active_plan_not_silently_repaired() {
+        // Active names a plan that is not in the file: a
+        // different plan must not be promoted clean.
+        let text = PowerPlanSet::default()
+            .to_text()
+            .replace("power.active=balanced", "power.active=nonexistent");
+        match PowerPlanSet::from_text(&text) {
+            Err(_) => {}
+            Ok((set, skipped)) => panic!(
+                "unknown active repaired to {} skipped={skipped}",
+                set.active_id
+            ),
+        }
+        // Plan lines present but all corrupt + named active:
+        // defaults must not silently replace the file.
+        let text = "power.active=performance\npower.plan.mine=garbage\n";
+        assert!(PowerPlanSet::from_text(text).is_err());
+    }
+}

@@ -729,3 +729,14 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_estimate_minutes_refuses_implausible_not_clamps() {
+        assert_eq!(estimate_minutes(1.0e12, 1.0), None);
+        assert_eq!(estimate_minutes(60.0, 1.0), Some(3600));
+    }
+}

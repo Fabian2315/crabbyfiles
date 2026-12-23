@@ -977,3 +977,33 @@ mod proof16_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+    use crate::tray::demo_registry;
+
+    #[test]
+    fn proof18_forged_percents_unknown_not_clamped_to_100() {
+        let mut agent = AgentApi::new(
+            QuickState::default(),
+            demo_registry(),
+            AgentPermissions::default(),
+        );
+        agent.state.brightness = 250;
+        agent.state.volume = 250;
+        agent.state.battery = Some(crate::model::Battery {
+            percent: 250,
+            charging: false,
+            plugged: false,
+            minutes_left: None,
+            source: "test".into(),
+        });
+        let snap = agent.get_state().unwrap();
+        assert_ne!(snap.brightness, 100, "forged brightness clamped");
+        assert_ne!(snap.volume, 100, "forged volume clamped");
+        assert_eq!(snap.battery_percent, None);
+        let label = snap.battery_label.unwrap_or_default();
+        assert!(!label.contains("100%"), "battery label clamped: {label}");
+    }
+}

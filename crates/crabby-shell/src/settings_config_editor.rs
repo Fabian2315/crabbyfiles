@@ -628,3 +628,32 @@ mod proof17_tests {
         assert!(skipped >= 1, "duplicate wrapper not counted: {skipped}");
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_seeded_protected_value_round_trips_clean() {
+        let mut settings = ConfigEditorSettings::default();
+        settings
+            .tree
+            .seed("system.version", ConfigValue::Str("0.2.0".into()));
+        let text = settings.to_text();
+        let (back, skipped) = ConfigEditorSettings::from_text_counted(&text).unwrap();
+        assert_eq!(skipped, 0, "own export counted corrupt: {text}");
+        assert_eq!(
+            back.tree.get("system.version"),
+            Some(&ConfigValue::Str("0.2.0".into()))
+        );
+    }
+
+    #[test]
+    fn proof18_seed_refuses_unexportable_value() {
+        let mut tree = ConfigTree::default();
+        tree.seed("ui.label", ConfigValue::Str("a\nb".into()));
+        assert_eq!(tree.get("ui.label"), None, "control-char seed stored");
+        tree.seed("ui.big", ConfigValue::Str("x".repeat(100_000)));
+        assert_eq!(tree.get("ui.big"), None, "overlong seed stored");
+    }
+}

@@ -2607,3 +2607,32 @@ mod tests {
         assert!(runner.calls().is_empty());
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_platform_volume_brightness_refuse_forged_readbacks() {
+        assert_eq!(parse_win_volume("101 True"), None);
+        assert_eq!(parse_win_volume("50 True trailing"), None);
+        assert_eq!(parse_win_volume("+50 True"), None);
+        assert_eq!(
+            parse_osascript_volume("output volume:101, output muted:false"),
+            None
+        );
+        assert_eq!(
+            parse_osascript_volume("output volume:10, output volume:90, output muted:true"),
+            None,
+            "duplicate output volume last-won"
+        );
+        assert_eq!(
+            parse_osascript_volume("output volume:10, output muted:banana"),
+            None
+        );
+        assert_eq!(parse_osascript_volume("output volume:10"), None);
+        assert_eq!(parse_win_brightness("error 404"), None);
+        assert_eq!(parse_win_brightness("101"), None);
+        assert_eq!(parse_win_brightness("50 60"), None);
+    }
+}

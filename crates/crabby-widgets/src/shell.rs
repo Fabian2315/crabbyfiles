@@ -911,3 +911,23 @@ mod proof7b_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_utilisation_forged_report_never_over_100_or_overflows() {
+        let report = LayoutReport {
+            columns: 1,
+            rows: 1,
+            widget_count: 1,
+            occupied_cells: usize::MAX / 2,
+            total_cells: 10,
+            holes: Vec::new(),
+            overflow_rows: 0,
+        };
+        assert!(report.utilisation_percent() <= 100);
+        assert!(!report.is_compact() || report.holes.is_empty());
+    }
+}

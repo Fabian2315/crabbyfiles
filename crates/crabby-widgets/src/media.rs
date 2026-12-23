@@ -2487,3 +2487,32 @@ mod proof17_tests {
         assert_eq!(picked.state, PlaybackState::Playing);
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_progress_position_past_duration_is_unknown() {
+        let mut session = MediaSession {
+            title: "t".into(),
+            artist: String::new(),
+            album: String::new(),
+            state: PlaybackState::Playing,
+            position_secs: Some(500.0),
+            duration_secs: Some(100.0),
+            source: "test".into(),
+            bus_name: String::new(),
+            track_id: None,
+            can_play: false,
+            can_pause: false,
+            can_go_next: false,
+            can_go_previous: false,
+            can_seek: false,
+            can_control: false,
+        };
+        assert_eq!(session.progress(), None);
+        session.position_secs = Some(50.0);
+        assert_eq!(session.progress(), Some(0.5));
+    }
+}

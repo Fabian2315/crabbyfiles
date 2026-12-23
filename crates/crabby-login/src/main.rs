@@ -3139,3 +3139,70 @@ mod proof17_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::{App, SeedState, DEMO_NOW_UNIX};
+    use crabby_login::persist::GreeterPrefs;
+    use crabby_login::time::OffsetSource;
+
+    fn app_with_prefs(tag: &str, prefs: GreeterPrefs) -> (App, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-login-proof18-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("login-prefs.txt");
+        prefs.save_to(&path).unwrap();
+        let app = App::new(
+            ui::ThemeKind::Light,
+            false,
+            false,
+            false,
+            0,
+            OffsetSource::Explicit,
+            Some(DEMO_NOW_UNIX),
+            SeedState::Greeter,
+            Some(path.clone()),
+        );
+        (app, path)
+    }
+
+    #[test]
+    fn proof18_remembered_a11y_not_shown_on_unless_applied() {
+        let mut prefs = GreeterPrefs::default();
+        prefs.accessibility.screen_reader = true;
+        prefs.keyboard_code = Some("de".into());
+        let (app, _path) = app_with_prefs("startup", prefs);
+        assert!(
+            !app.a11y.screen_reader || app.status.contains("launched"),
+            "remembered screen reader shown on but never launched: {}",
+            app.status
+        );
+        assert!(
+            app.locale.keyboard().code != "de" || app.status.contains("applied"),
+            "remembered keyboard shown but never applied: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn proof18_keyboard_cycle_failed_apply_rolls_back_unpersisted() {
+        let (mut app, path) = app_with_prefs("kb", GreeterPrefs::default());
+        let before_code = app.locale.keyboard().code;
+        let before_file = std::fs::read(&path).unwrap();
+        app.activate("kb-next");
+        if app.status.contains("not applied") {
+            assert_eq!(
+                app.locale.keyboard().code,
+                before_code,
+                "failed layout kept in UI: {}",
+                app.status
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                before_file,
+                "failed layout persisted"
+            );
+        }
+    }
+}

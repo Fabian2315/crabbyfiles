@@ -670,3 +670,21 @@ mod proof11_tests {
         assert!(RemoteSettings::from_text(ok).is_ok());
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_remove_last_user_while_enabled_refused() {
+        let mut s = RemoteDesktopSettings::default();
+        s.add_allowed_user("alice").unwrap();
+        s.enabled = true;
+        assert!(s.remove_allowed_user("alice").is_err());
+        assert_eq!(s.allowed_users, vec!["alice".to_string()]);
+        assert!(s.validate().is_ok());
+        // Disabled: removal is fine.
+        s.enabled = false;
+        assert!(s.remove_allowed_user("alice").is_ok());
+    }
+}

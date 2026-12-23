@@ -1428,3 +1428,18 @@ mod leap3_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_search_duplicate_tokens_do_not_crowd_out_real_token() {
+        let query = format!("{}zzzznope", "display ".repeat(16));
+        assert!(
+            search_pages(&query).is_empty(),
+            "17th token silently ignored"
+        );
+        assert!(!search_pages("display display").is_empty());
+    }
+}

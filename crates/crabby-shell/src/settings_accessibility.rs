@@ -2432,3 +2432,30 @@ mod executor_tests {
         assert!(out.attempted.is_empty());
     }
 }
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_decision_fails_closed_without_audit_or_redaction() {
+        let mut agent = AgentAccessSettings {
+            enabled: true,
+            default_permission: Permission::Allow,
+            ..Default::default()
+        };
+        agent.audit.enabled = false;
+        assert_eq!(
+            agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Deny,
+            "agent allowed with audit off"
+        );
+        agent.audit.enabled = true;
+        agent.audit.redact_sensitive_content = false;
+        assert_ne!(
+            agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Allow,
+            "sensitive read allowed without redaction"
+        );
+    }
+}
