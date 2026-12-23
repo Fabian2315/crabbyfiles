@@ -6688,3 +6688,14 @@ app, the testing still owed before the app can be called done.
       rows once the sheet model grows them).
 - [ ] GUI function-picker entries and Light/Dark/Glass
       screenshots owed; real Windows/macOS proof owed.
+## Mail IMAP MULTISEARCH (2026-12-23, chief lane 3)
+- [ ] Real-server proof owed: Cyrus/Dovecot MULTISEARCH
+      advertisement, `personal`/`subscribed`/`subtree`/
+      `subtree-one` source resolution, silent no-match
+      mailboxes under COUNT, ACL-hidden mailboxes, and
+      `NO [LIMIT]` / `OK [LIMIT]` partial-result behaviour.
+      Mock-server + unit tests only so far.
+- [ ] Sync/GUI wiring owed: cross-folder search surface
+      adopting `ImapClient::multisearch` (Light/Dark/Glass
+      screenshots) — protocol layer only, selected-folder
+      `UID SEARCH` remains the live path.

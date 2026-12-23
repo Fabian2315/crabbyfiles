@@ -141,6 +141,24 @@ version (currently 0.2.0, pre-release; packaging prep on
   generated document IDs are `doc-<n>` not UUIDs,
   credential-bearing and `javascript:`/`data:` navigation
   URLs refuse by name, and no extension code executes.
+### Mail: IMAP MULTISEARCH multimailbox search (2026-12-23)
+- **RFC 7377 `ESEARCH IN (...)` at the protocol layer**
+  (AI-assisted, Roshan-directed; chief lane 3): search many
+  mailboxes in one command without disturbing the selected
+  folder. Source specifiers `selected` / `personal` /
+  `subscribed` / `mailboxes` / `subtree` / `subtree-one`
+  with validation (duplicate specifiers/mailboxes, INBOX
+  folding, injection/oversize refusal; `selected-delayed`
+  and reserved scope options refused by name), per-mailbox
+  `TAG`/`MAILBOX`/`UIDVALIDITY` correlator parsing reusing
+  the ESEARCH aggregates, mixed-tag/duplicate-mailbox
+  collection refusal, and a summary roll-up that never
+  presents a partial sum as a total. `ImapClient::multisearch`
+  is MULTISEARCH-capability-gated; SEARCHRES SAVE is legal
+  only for the sole-`selected` source. Honest limits:
+  protocol layer only (sync/GUI still search the selected
+  folder; no cross-folder search surface yet) and no
+  real-server proof yet; mock-server + unit tests offline.
 
 ### Clock: NOAA solar-time verification (2026-12-23)
 

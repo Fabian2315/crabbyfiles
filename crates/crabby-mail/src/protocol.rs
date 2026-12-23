@@ -182,6 +182,9 @@ use crate::imap_esearch::{
 use crate::imap_gmail::{
     gmail_label_wire, gmail_labels_wire, imap_id_wire, parse_gmail_fetch_line, parse_imap_id_line,
     validate_gmail_raw, within_wire, GmailFetch, WithinAge,
+use crate::imap_multisearch::{
+    capabilities_offer_multisearch, collect_multisearch_results, MultiSearchMailboxResult,
+    MultiSearchRequest,
 };
 use crate::quota::{
     capabilities_offer_quota, parse_quota_responses, quota_resources_from_capabilities,
@@ -2072,6 +2075,10 @@ impl<T: Transport> ImapClient<T> {
     pub fn supports_esearch(&self) -> bool {
         capabilities_offer_search(&self.capabilities, "ESEARCH")
     }
+    /// RFC 7377 MULTISEARCH (multimailbox `ESEARCH IN`).
+    pub fn supports_multisearch(&self) -> bool {
+        capabilities_offer_multisearch(&self.capabilities)
+    }
     pub fn supports_esort(&self) -> bool {
         capabilities_offer_search(&self.capabilities, "ESORT")
     }
@@ -2223,6 +2230,59 @@ impl<T: Transport> ImapClient<T> {
             }
         }
         proto("server sent no ESEARCH reply")
+    }
+
+    /// `ESEARCH IN (...) [RETURN (...)] criteria`
+    /// (RFC 7377 MULTISEARCH): search many mailboxes in
+    /// one command without disturbing the selected
+    /// mailbox. One result per mailbox that had matches
+    /// (silent mailboxes had none, per RFC 7377 section
+    /// 2.1); an empty vec is the honest no-matches answer.
+    /// `options: None` sends no RETURN, which implies ALL.
+    /// SAVE is legal only for the sole-`selected` source
+    /// and a `selected` source needs a selected folder;
+    /// both are refused locally, nothing sent.
+    pub fn multisearch(
+        &mut self,
+        request: &MultiSearchRequest,
+        criteria: &ImapSearch,
+        options: Option<EsearchReturn>,
+    ) -> MailResult<Vec<MultiSearchMailboxResult>> {
+        let source_opts = request.source_opts_wire()?;
+        if request.includes_selected() {
+            self.require_selected("ESEARCH IN (selected ...)")?;
+        }
+        if let Some(options) = options {
+            if options.save && !request.is_sole_selected() {
+                return invalid(
+                    "SEARCHRES SAVE is only valid when selected is the sole MULTISEARCH source (RFC 7377 section 2.2)",
+                );
+            }
+        }
+        self.require_search_cap("MULTISEARCH")?;
+        match options {
+            Some(options) => {
+                self.require_return_option_caps(criteria, options, "CONTEXT=SEARCH")?;
+            }
+            None => {
+                if criteria.fuzzy {
+                    self.require_search_cap("SEARCH=FUZZY")?;
+                }
+            }
+        }
+        let return_opts = match options {
+            Some(options) => format!(" {}", options.wire()?),
+            None => String::new(),
+        };
+        let lines = self.command(
+            &format!(
+                "ESEARCH {source_opts}{return_opts} {}",
+                criteria.to_criteria()?
+            ),
+            None,
+        )?;
+        let texts: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+        collect_multisearch_results(&texts)
     }
 
     /// `UID SORT (keys) charset criteria` (RFC 5256): UIDs in
@@ -17316,6 +17376,163 @@ mod tests {
         assert!(sent.contains("UID STORE $ +FLAGS (\\Flagged)"), "{sent}");
         assert!(sent.contains("UID COPY $ \"Archive\""), "{sent}");
         assert!(sent.contains("UID MOVE $ \"Archive\""), "{sent}");
+        let _ = client.logout();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn multisearch_over_mock_server() {
+        use crate::imap_esearch::EsearchReturn;
+        use crate::imap_multisearch::{MultiSearchRequest, MultiSearchSource};
+        let caps = "IMAP4rev1 ESEARCH MULTISEARCH SEARCHRES";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 3 EXISTS\r\n");
+                    send(w, "* OK [UIDVALIDITY 777] validity\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains("ESEARCH IN (PERSONAL)") {
+                    // No matches anywhere: tagged OK only.
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("ESEARCH IN") {
+                    send(
+                        w,
+                        &format!(
+                            "* ESEARCH (TAG \"{tag}\" MAILBOX \"INBOX\" UIDVALIDITY 777) UID ALL 4,9\r\n"
+                        ),
+                    );
+                    send(
+                        w,
+                        &format!(
+                            "* ESEARCH (TAG \"{tag}\" MAILBOX \"Archive\" UIDVALIDITY 42) UID ALL 12\r\n"
+                        ),
+                    );
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(client.supports_multisearch());
+        client
+            .login("alice@example.com", &Secret::new("fake-password"))
+            .unwrap();
+        let criteria = ImapSearch {
+            unseen_only: true,
+            ..Default::default()
+        };
+        // No selected folder yet: named sources still work,
+        // and the selected mailbox is not disturbed.
+        let request = MultiSearchRequest::mailboxes(["INBOX", "Archive"]).unwrap();
+        let results = client.multisearch(&request, &criteria, None).unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].mailbox, "INBOX");
+        assert_eq!(results[0].uidvalidity, 777);
+        assert_eq!(results[0].result.expand_all(10).unwrap(), vec![4, 9]);
+        assert_eq!(results[1].match_count(), Some(1));
+        // Empty overall result is an empty vec, not an error.
+        let empty = client
+            .multisearch(
+                &MultiSearchRequest::personal(),
+                &criteria,
+                Some(EsearchReturn::count_only()),
+            )
+            .unwrap();
+        assert!(empty.is_empty());
+        // SAVE with a non-selected source: refused locally.
+        let before = transcript.lock().unwrap().len();
+        let save = EsearchReturn {
+            save: true,
+            ..Default::default()
+        };
+        assert!(client.multisearch(&request, &criteria, Some(save)).is_err());
+        // selected source without a selected folder: refused.
+        let selected = MultiSearchRequest::new(vec![MultiSearchSource::Selected]).unwrap();
+        assert!(client.multisearch(&selected, &criteria, None).is_err());
+        assert_eq!(transcript.lock().unwrap().len(), before);
+        // After SELECT, sole-selected SAVE is legal.
+        client.select("INBOX").unwrap();
+        let results = client
+            .multisearch(&selected, &criteria, Some(save))
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(
+            sent.contains("ESEARCH IN (mailboxes \"INBOX\" \"Archive\") UNSEEN"),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("ESEARCH IN (personal) RETURN (COUNT) UNSEEN"),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("ESEARCH IN (selected) RETURN (SAVE) UNSEEN"),
+            "{sent}"
+        );
+        let _ = client.logout();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn multisearch_unadvertised_refused_locally() {
+        use crate::imap_multisearch::MultiSearchRequest;
+        let caps = "IMAP4rev1 ESEARCH";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(!client.supports_multisearch());
+        client
+            .login("alice@example.com", &Secret::new("fake-password"))
+            .unwrap();
+        let before = transcript.lock().unwrap().len();
+        let criteria = ImapSearch {
+            unseen_only: true,
+            ..Default::default()
+        };
+        assert!(client
+            .multisearch(&MultiSearchRequest::personal(), &criteria, None)
+            .is_err());
+        assert_eq!(transcript.lock().unwrap().len(), before);
         let _ = client.logout();
         server.join().unwrap();
     }

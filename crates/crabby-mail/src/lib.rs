@@ -440,6 +440,13 @@ pub use mailbox::{
     canonical_mailbox, is_valid_mailbox, parse_mailbox as parse_addr_spec, MailDomain, Mailbox,
     MAX_DOMAIN_BYTES, MAX_LOCAL_BYTES, MAX_MAILBOX_BYTES,
 };
+pub mod imap_multisearch;
+pub use imap_multisearch::{
+    capabilities_offer_multisearch, collect_multisearch_results, parse_multisearch_line,
+    parse_multisearch_source_opts, summarize_multisearch, MultiSearchMailboxResult,
+    MultiSearchRequest, MultiSearchSource, MultiSearchSummary, MAX_MULTISEARCH_MAILBOXES,
+    MAX_MULTISEARCH_MAILBOX_BYTES, MAX_MULTISEARCH_RESULTS, MAX_MULTISEARCH_SOURCES,
+};
 pub mod imap_esearch;
 pub use imap_esearch::{
     capabilities_offer_search, parse_esearch_all, parse_esearch_line, parse_partial_range,

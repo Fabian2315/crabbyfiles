@@ -338,3 +338,15 @@ raw-search GUI surface, ID is not sent automatically on
 connect), and real-Gmail proof (label encoding variants,
 system-label set, `X-GM-RAW` refusal codes) plus
 Cyrus/Dovecot WITHIN/ID proof.
+IMAP MULTISEARCH notes (2026-12-23): RFC 7377 multimailbox
+`ESEARCH IN (...)` is implemented at the protocol layer in
+`src/imap_multisearch.rs` + `ImapClient::multisearch`
+(source specifiers incl. `subtree-one`, `selected-delayed`
+and reserved scope options refused by name, per-mailbox
+TAG/MAILBOX/UIDVALIDITY correlators, SAVE only for
+sole-`selected`, capability-gated, mock-server tests).
+Still owed/honest: sync/GUI wiring (no cross-folder search
+surface; selected-folder `UID SEARCH` remains the live
+path) and real-server (Cyrus/Dovecot) proof of source
+resolution, silent no-match mailboxes, and `[LIMIT]`
+partial-result behaviour.
