@@ -325,7 +325,10 @@ impl SessionState {
         }
         let mut cursor_budget = MAX_TOTAL_CURSORS;
         for (i, tab) in tabs.iter().enumerate() {
-            if tab.selections.len() > 1
+            // Single non-caret selections persist too
+            // (proof20: length-1 sets were skipped and the
+            // anchor silently lost on round-trip).
+            if !tab.selections.is_empty()
                 && tab.selections.len() <= MAX_CURSORS_PER_TAB
                 && tab.selections.len() <= cursor_budget
             {
@@ -736,7 +739,7 @@ impl SessionState {
                             // silently shifted the primary
                             // index onto a different selection.
                             let selections = parse_cursor_set(entries);
-                            if let Some(selections) = selections.filter(|s| s.len() > 1) {
+                            if let Some(selections) = selections.filter(|s| !s.is_empty()) {
                                 let old_len = tab_cursors
                                     .iter()
                                     .find(|(i, _, _)| *i == idx)
@@ -1585,7 +1588,7 @@ mod tests {
         assert_eq!(parsed.tabs[0].primary_selection, 1);
         assert!(parsed.tabs[1].selections.is_empty());
         // Hostile cursors records: garbage pairs drop, a set
-        // left with one selection is not a multi set.
+        // malformed pairs drop the whole set.
         let text =
             "crabby-text-editor-session 1\ntab\t/a.rs\t0\t0\ncursors\t0\t9\t1:2,garbage,3:x\n";
         let parsed = SessionState::parse(text).unwrap();

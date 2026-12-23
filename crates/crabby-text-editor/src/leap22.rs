@@ -85,14 +85,14 @@ fn epoch_utc(year: i64, month: u32, day: u32, h: u32, m: u32, s: u32) -> Option<
         .copied()
         .unwrap_or(0)
         + if month == 2 && is_leap { 1 } else { 0 };
-    if !(0..=9999).contains(&year) || day == 0 || day > dim || h > 23 || m > 59 || s > 60 {
+    if !(0..=9999).contains(&year) || day == 0 || day > dim || h > 23 || m > 59 || s > 59 {
         return None;
     }
     let y1 = year - 1;
     let cum = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
     let days = 365 * y1 + y1 / 4 - y1 / 100 + y1 / 400 + cum[(month - 1) as usize] + day as i64 - 1
         + if month > 2 && is_leap { 1 } else { 0 };
-    let secs = h as i64 * 3600 + m as i64 * 60 + s.min(59) as i64;
+    let secs = h as i64 * 3600 + m as i64 * 60 + s as i64;
     (days - 719_162).checked_mul(86_400)?.checked_add(secs)
 }
 fn month_from_name(name: &str) -> Option<u32> {
@@ -107,27 +107,55 @@ fn month_from_name(name: &str) -> Option<u32> {
     .map(|i| i as u32 + 1)
 }
 fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
+    // Strict fields (proof20: `12:00:5x` parsed by
+    // taking leading digits and ignoring the rest, and a
+    // leap second 60 was silently clamped to 59).
+    fn field(text: &str) -> Option<u32> {
+        if text.is_empty() || text.len() > 2 || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    }
     let p: Vec<&str> = s.split(':').collect();
     if !(2..=3).contains(&p.len()) {
         return None;
     }
     let raw = p.get(2).copied().unwrap_or("0");
-    let digits: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let (h, m, sec): (u32, u32, u32) =
-        (p[0].parse().ok()?, p[1].parse().ok()?, digits.parse().ok()?);
-    (digits.len() <= 2 && h <= 23 && m <= 59 && sec <= 60).then_some((h, m, sec))
+    let (sec_text, frac) = match raw.split_once('.') {
+        Some((sec, frac)) => (sec, Some(frac)),
+        None => (raw, None),
+    };
+    if let Some(frac) = frac {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let (h, m, sec) = (field(p[0])?, field(p[1])?, field(sec_text)?);
+    (h <= 23 && m <= 59 && sec <= 59).then_some((h, m, sec))
 }
 fn parse_utc_offset(s: &str) -> Option<i64> {
     let (sign, rest) = match s.strip_prefix('-') {
         Some(r) => (-1i64, r),
         None => (1, s.strip_prefix('+')?),
     };
-    let digits: String = rest.chars().filter(|c| *c != ':').collect();
-    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    // `+HH`, `+HHMM`, or `+HH:MM` only (proof20:
+    // colon-stripping accepted `+1:2:3` / `+::12`, and
+    // right-padding turned `+1` into +10:00).
+    let digits: String = match rest.split_once(':') {
+        Some((h, m)) => {
+            if h.len() != 2 || m.len() != 2 {
+                return None;
+            }
+            format!("{h}{m}")
+        }
+        None if rest.len() == 2 => format!("{rest}00"),
+        None if rest.len() == 4 => rest.to_string(),
+        None => return None,
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let padded = format!("{digits:0<4}");
-    let (h, m): (i64, i64) = (padded[..2].parse().ok()?, padded[2..].parse().ok()?);
+    let (h, m): (i64, i64) = (digits[..2].parse().ok()?, digits[2..].parse().ok()?);
     (h <= 23 && m <= 59).then_some(sign * (h * 3600 + m * 60))
 }
 pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
@@ -1031,27 +1059,73 @@ fn split_token(s: &str) -> (&str, &str) {
     }
 }
 fn scan_quoted(line: &str, i: &mut usize) -> Option<String> {
+    // Single-pass escape decoding (proof20: ordered
+    // replace() decoded `\\n` into backslash+newline and
+    // never decoded \uXXXX; invalid escapes passed through
+    // as data). JSON escape set; anything else refuses.
     let bytes = line.as_bytes();
     if bytes.get(*i) != Some(&b'"') {
         return None;
     }
     *i += 1;
-    let start = *i;
+    let mut out = String::new();
+    let push = |out: &mut String, c: char| {
+        if out.len() < MAX_FIELD_VALUE_BYTES {
+            out.push(c);
+        }
+    };
     while *i < bytes.len() {
         match bytes[*i] {
-            b'\\' => *i = (*i + 2).min(bytes.len()),
             b'"' => {
-                let raw = &line[start..*i];
                 *i += 1;
-                let out = raw
-                    .replace("\\n", "\n")
-                    .replace("\\t", "\t")
-                    .replace("\\r", "\r")
-                    .replace("\\\"", "\"")
-                    .replace("\\\\", "\\");
                 return Some(truncate_to(&out, MAX_FIELD_VALUE_BYTES).into());
             }
-            _ => *i += 1,
+            b'\\' => {
+                let esc = *bytes.get(*i + 1)?;
+                *i += 2;
+                match esc {
+                    b'n' => push(&mut out, '\n'),
+                    b't' => push(&mut out, '\t'),
+                    b'r' => push(&mut out, '\r'),
+                    b'b' => push(&mut out, '\u{0008}'),
+                    b'f' => push(&mut out, '\u{000c}'),
+                    b'"' => push(&mut out, '"'),
+                    b'\\' => push(&mut out, '\\'),
+                    b'/' => push(&mut out, '/'),
+                    b'u' => {
+                        let hex = |at: usize| -> Option<u32> {
+                            let text = line.get(at..at + 4)?;
+                            if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                return None;
+                            }
+                            u32::from_str_radix(text, 16).ok()
+                        };
+                        let mut unit = hex(*i)?;
+                        *i += 4;
+                        if (0xd800..0xdc00).contains(&unit) {
+                            // High surrogate: a low one must follow.
+                            if bytes.get(*i) != Some(&b'\\') || bytes.get(*i + 1) != Some(&b'u') {
+                                return None;
+                            }
+                            let low = hex(*i + 2)?;
+                            if !(0xdc00..0xe000).contains(&low) {
+                                return None;
+                            }
+                            *i += 6;
+                            unit = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
+                        } else if (0xdc00..0xe000).contains(&unit) {
+                            return None;
+                        }
+                        push(&mut out, char::from_u32(unit)?);
+                    }
+                    _ => return None,
+                }
+            }
+            _ => {
+                let c = line[*i..].chars().next()?;
+                push(&mut out, c);
+                *i += c.len_utf8();
+            }
         }
     }
     None
@@ -1267,10 +1341,12 @@ fn parse_json_line(line: &str) -> Option<(LogRecord, bool)> {
     i += 1;
     let mut pairs: Pairs = Vec::new();
     let mut truncated = false;
+    let mut after_comma = false;
     loop {
         skip_ws(&mut i);
         match bytes.get(i) {
-            Some(b'}') => break,
+            // Trailing comma (proof20) is not JSON.
+            Some(b'}') if !after_comma => break,
             Some(b'"') => {}
             _ => return None,
         }
@@ -1339,9 +1415,28 @@ fn parse_json_line(line: &str) -> Option<(LogRecord, bool)> {
         pairs.push((key, value));
         skip_ws(&mut i);
         match bytes.get(i) {
-            Some(b',') => i += 1,
+            Some(b',') => {
+                i += 1;
+                after_comma = true;
+            }
             Some(b'}') => break,
             _ => return None,
+        }
+    }
+    // The closing brace must end the line (proof20:
+    // trailing garbage was silently dropped and the line
+    // presented as a clean structured record). The
+    // field-cap break above also lands here with `i`
+    // mid-object; that subset is already diagnosed, so
+    // only check when the object actually closed.
+    if pairs.is_empty() {
+        return None;
+    }
+    if !truncated {
+        i += 1; // past '}'
+        skip_ws(&mut i);
+        if i != bytes.len() {
+            return None;
         }
     }
     Some((record_from_pairs(pairs), truncated))
@@ -1566,16 +1661,32 @@ pub fn fingerprint_message(message: &str) -> String {
         // implicit-flow shape was never scanned), and bare
         // `a=1&k=v` / `a=1;k=v` tokens.
         fn redact_pairs(span: &str) -> String {
-            let sep = if span.contains('&') { '&' } else { ';' };
-            span.split(sep)
-                .map(|pair| match pair.split_once('=') {
+            // Split on BOTH separators (proof20: choosing
+            // one let the pair after the other separator
+            // leak), preserving each separator as written.
+            let mut out = String::with_capacity(span.len());
+            let mut rest = span;
+            loop {
+                let (pair, sep, tail) = match rest.find(['&', ';']) {
+                    Some(i) => (&rest[..i], Some(&rest[i..i + 1]), &rest[i + 1..]),
+                    None => (rest, None, ""),
+                };
+                match pair.split_once('=') {
                     Some((key, _)) if sensitive_key(key) => {
-                        format!("{key}=<redacted>")
+                        out.push_str(key);
+                        out.push_str("=<redacted>");
                     }
-                    _ => pair.to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join(&sep.to_string())
+                    _ => out.push_str(pair),
+                }
+                match sep {
+                    Some(sep) => {
+                        out.push_str(sep);
+                        rest = tail;
+                    }
+                    None => break,
+                }
+            }
+            out
         }
         let query_start = match text.find('?') {
             Some(i) => Some(i + 1),
@@ -1844,6 +1955,10 @@ pub fn filter_records<'a>(
         .collect()
 }
 pub fn render_summary(rs: &[LogRecord]) -> String {
+    // Cap once (proof20): counts scanned the whole forged
+    // slice while top_fingerprints capped, so the summary
+    // claimed counts its fingerprints never covered.
+    let rs = &rs[..rs.len().min(MAX_LOG_LINES)];
     let errors = rs.iter().filter(|r| r.level.is_error()).count();
     let warnings = rs.iter().filter(|r| r.level == LogLevel::Warn).count();
     let mut lines = vec![format!(

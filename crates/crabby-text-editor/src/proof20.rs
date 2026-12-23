@@ -412,7 +412,7 @@ mod tests {
             ..Default::default()
         };
         let out = group_by(&table, true, 0, 1, Agg::Mean).unwrap();
-        assert_eq!(out.rows[1][1], "1e308");
+        assert_eq!(out.rows[1][1].parse::<f64>().unwrap(), 1e308);
         let big = "x".repeat(9_000);
         let table = Table {
             rows: vec![

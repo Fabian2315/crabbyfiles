@@ -526,6 +526,12 @@ impl JsonValue {
             Close(char, usize),
             Comma,
             Key(&'a str),
+            // Iterator frames (proof20: pushing every item
+            // of a forged huge container materialised the
+            // whole work stack before the output cap
+            // tripped). One frame per nesting level.
+            ArrayItems(&'a [JsonValue], usize, usize),
+            ObjectItems(&'a [(String, JsonValue)], usize, usize),
         }
         let mut stack: Vec<Work> = vec![Work::Value(self, 0)];
         while let Some(work) = stack.pop() {
@@ -568,6 +574,31 @@ impl JsonValue {
                     }
                     if indent.is_some() && ch != '\0' {
                         out.push(ch);
+                    }
+                }
+                Work::ArrayItems(items, idx, level) => {
+                    if let Some(item) = items.get(idx) {
+                        stack.push(Work::ArrayItems(items, idx + 1, level));
+                        stack.push(Work::Value(item, level + 1));
+                        if indent.is_some() {
+                            stack.push(Work::Close('\0', level + 1));
+                        }
+                        if idx > 0 {
+                            stack.push(Work::Comma);
+                        }
+                    }
+                }
+                Work::ObjectItems(entries, idx, level) => {
+                    if let Some((k, item)) = entries.get(idx) {
+                        stack.push(Work::ObjectItems(entries, idx + 1, level));
+                        stack.push(Work::Value(item, level + 1));
+                        stack.push(Work::Key(k));
+                        if indent.is_some() {
+                            stack.push(Work::Close('\0', level + 1));
+                        }
+                        if idx > 0 {
+                            stack.push(Work::Comma);
+                        }
                     }
                 }
                 Work::Value(v, level) => match v {
@@ -614,17 +645,7 @@ impl JsonValue {
                             return false;
                         }
                         stack.push(Work::Close(']', level));
-                        for (i, item) in items.iter().enumerate().rev() {
-                            stack.push(Work::Value(item, level + 1));
-                            if indent.is_some() {
-                                // '\0' sentinel: newline+indent
-                                // prefix, no closing bracket.
-                                stack.push(Work::Close('\0', level + 1));
-                            }
-                            if i > 0 {
-                                stack.push(Work::Comma);
-                            }
-                        }
+                        stack.push(Work::ArrayItems(items, 0, level));
                     }
                     JsonValue::Object(entries) => {
                         if entries.is_empty() {
@@ -637,16 +658,7 @@ impl JsonValue {
                             return false;
                         }
                         stack.push(Work::Close('}', level));
-                        for (i, (k, item)) in entries.iter().enumerate().rev() {
-                            stack.push(Work::Value(item, level + 1));
-                            stack.push(Work::Key(k));
-                            if indent.is_some() {
-                                stack.push(Work::Close('\0', level + 1));
-                            }
-                            if i > 0 {
-                                stack.push(Work::Comma);
-                            }
-                        }
+                        stack.push(Work::ObjectItems(entries, 0, level));
                     }
                 },
             }

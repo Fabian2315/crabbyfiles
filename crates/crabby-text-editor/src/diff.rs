@@ -346,7 +346,9 @@ impl Diff {
         if denom == 0 {
             return 1.0;
         }
-        self.stats().equal as f64 / denom as f64
+        // Forged ops can claim more equals than lines
+        // (proof20: similarity returned 100.0).
+        (self.stats().equal as f64 / denom as f64).min(1.0)
     }
 
     /// Reconstruct the new text from the ops alone (the proof
@@ -490,6 +492,20 @@ impl Diff {
                 })
                 .collect::<String>()
         };
+        // Line content too (proof20: a forged line with an
+        // embedded newline forged +++/@@ header lines).
+        // Tabs are legitimate content and stay.
+        let clean_line = |s: &str| {
+            s.chars()
+                .map(|c| {
+                    if c != '\t' && crate::unicode_audit::is_display_hostile(c) {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect::<String>()
+        };
         let mut out = format!("--- {}\n+++ {}\n", clean(old_label), clean(new_label));
         for hunk in self.hunks(context) {
             // Unified headers are 1-based; a zero-count side
@@ -513,7 +529,9 @@ impl Diff {
                 match *op {
                     DiffOp::Equal { old, .. } => {
                         out.push(' ');
-                        out.push_str(self.old_lines.get(old).map_or("", String::as_str));
+                        out.push_str(&clean_line(
+                            self.old_lines.get(old).map_or("", String::as_str),
+                        ));
                         out.push('\n');
                         if old.checked_add(1) == Some(self.old_lines.len())
                             && !self.old_trailing_newline
@@ -523,7 +541,9 @@ impl Diff {
                     }
                     DiffOp::Delete { old } => {
                         out.push('-');
-                        out.push_str(self.old_lines.get(old).map_or("", String::as_str));
+                        out.push_str(&clean_line(
+                            self.old_lines.get(old).map_or("", String::as_str),
+                        ));
                         out.push('\n');
                         if old.checked_add(1) == Some(self.old_lines.len())
                             && !self.old_trailing_newline
@@ -533,7 +553,9 @@ impl Diff {
                     }
                     DiffOp::Insert { new } => {
                         out.push('+');
-                        out.push_str(self.new_lines.get(new).map_or("", String::as_str));
+                        out.push_str(&clean_line(
+                            self.new_lines.get(new).map_or("", String::as_str),
+                        ));
                         out.push('\n');
                         if new.checked_add(1) == Some(self.new_lines.len())
                             && !self.new_trailing_newline
