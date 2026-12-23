@@ -2745,7 +2745,9 @@ fn puny_decode_digit(c: char) -> Option<i64> {
 /// returns the input unchanged, and [`idna_encode_label`]
 /// decides whether a prefix is needed at all.
 pub fn punycode_encode(label: &str) -> Result<String, String> {
-    let input: Vec<char> = label.chars().collect();
+    // Bounded collect (proof21: a huge label was fully
+    // collected before the length check).
+    let input: Vec<char> = label.chars().take(257).collect();
     if input.len() > 256 {
         return Err("label too long to punycode-encode".to_string());
     }
@@ -2971,15 +2973,20 @@ pub fn idna_encode_domain(domain: &str) -> Result<String, String> {
     if body.is_empty() {
         return Err("empty domain".to_string());
     }
+    // Early cap (proof21: every label was encoded and
+    // joined before the 253-byte check; decode already
+    // checked up front).
     let mut parts = Vec::new();
+    let mut total = root_dot.len();
     for label in body.split('.') {
-        parts.push(idna_encode_label(label)?);
+        let encoded = idna_encode_label(label)?;
+        total = total.saturating_add(encoded.len() + usize::from(!parts.is_empty()));
+        if total > 253 {
+            return Err("domain exceeds 253 bytes".to_string());
+        }
+        parts.push(encoded);
     }
-    let out = format!("{}{}", parts.join("."), root_dot);
-    if out.len() > 253 {
-        return Err("domain exceeds 253 bytes".to_string());
-    }
-    Ok(out)
+    Ok(format!("{}{}", parts.join("."), root_dot))
 }
 
 pub fn idna_decode_domain(domain: &str) -> Result<String, String> {
@@ -3110,6 +3117,10 @@ pub fn percent_decode(text: &str) -> Result<Vec<u8>, String> {
 /// Form (`application/x-www-form-urlencoded`) decoding: `+`
 /// means space, then percent-decoding.
 pub fn percent_decode_form(text: &str) -> Result<Vec<u8>, String> {
+    // Cap before the replace clone (proof21).
+    if text.len() > MAX_CODEC_BYTES {
+        return Err("input too large".to_string());
+    }
     percent_decode(&text.replace('+', " "))
 }
 

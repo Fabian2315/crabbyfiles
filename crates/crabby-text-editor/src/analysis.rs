@@ -599,16 +599,38 @@ pub fn rewrap_text(text: &str, width: usize) -> String {
     let src: Vec<&str> = body.split('\n').collect();
     let mut out: Vec<String> = Vec::new();
     let mut i = 0usize;
-    let mut in_fence = false;
+    // (char, run): tilde fences and long fences pass
+    // through too (proof21: only ``` toggled, so ~~~ and
+    // ```` blocks were rewrapped as prose).
+    let mut in_fence: Option<(char, usize)> = None;
     while i < src.len() {
         let line = src[i];
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
+        let trimmed = line.trim_start_matches(' ');
+        let marker = if line.len() - trimmed.len() <= 3
+            && (trimmed.starts_with("```") || trimmed.starts_with("~~~"))
+        {
+            let c = trimmed.chars().next().unwrap();
+            Some((c, trimmed.chars().take_while(|&x| x == c).count()))
+        } else {
+            None
+        };
+        let is_marker = match (in_fence, marker) {
+            (None, Some(m)) => {
+                in_fence = Some(m);
+                true
+            }
+            (Some((open, open_run)), Some((c, run))) if c == open && run >= open_run => {
+                in_fence = None;
+                true
+            }
+            _ => false,
+        };
+        if is_marker {
             out.push(line.to_string());
             i += 1;
             continue;
         }
-        if in_fence || line.trim().is_empty() || is_table_row(line) {
+        if in_fence.is_some() || line.trim().is_empty() || is_table_row(line) {
             out.push(line.to_string());
             i += 1;
             continue;
@@ -621,7 +643,10 @@ pub fn rewrap_text(text: &str, width: usize) -> String {
         while j < src.len() {
             let next = src[j];
             if next.trim().is_empty()
-                || next.trim_start().starts_with("```")
+                || {
+                    let t = next.trim_start_matches(' ');
+                    next.len() - t.len() <= 3 && (t.starts_with("```") || t.starts_with("~~~"))
+                }
                 || is_table_row(next)
                 || list_marker(next).is_some()
             {
@@ -977,9 +1002,7 @@ fn string_comment_mask(text: &str, lang: Language) -> Vec<bool> {
             if matches!(span.kind, TokenKind::String | TokenKind::Comment) {
                 let a = (line_start + span.start).min(text.len());
                 let b = (line_start + span.end).min(text.len());
-                for slot in masked.iter_mut().take(b).skip(a) {
-                    *slot = true;
-                }
+                masked[a..b].fill(true);
             }
         }
         line_start += text[line_start..]

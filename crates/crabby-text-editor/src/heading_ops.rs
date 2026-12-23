@@ -351,7 +351,9 @@ pub fn parse_headings(text: &str) -> Vec<Heading> {
         let trimmed = line.trim();
         let setext_level = if !trimmed.is_empty() && trimmed.chars().all(|c| c == '=') {
             Some(1)
-        } else if trimmed.len() >= 2 && trimmed.chars().all(|c| c == '-') {
+        } else if !trimmed.is_empty() && trimmed.chars().all(|c| c == '-') {
+            // A single `-` is a setext underline too
+            // (proof21; outline already treated it so).
             Some(2)
         } else {
             None
@@ -373,7 +375,22 @@ pub fn parse_headings(text: &str) -> Vec<Heading> {
                 continue;
             }
         }
-        prev_was_text = !trimmed.is_empty();
+        // List items, quotes, tables and indented code are
+        // not setext titles (proof21: "- item" over "---"
+        // became a heading; outline already guarded this).
+        let list_item = ["- ", "* ", "+ "]
+            .iter()
+            .any(|marker| trimmed.starts_with(marker))
+            || {
+                let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+                digits > 0
+                    && matches!(trimmed[digits..].chars().next(), Some('.' | ')'))
+                    && trimmed[digits + 1..].starts_with([' ', '\t'])
+            };
+        prev_was_text = !trimmed.is_empty()
+            && line.len() - line.trim_start_matches(' ').len() <= 3
+            && !list_item
+            && !trimmed.starts_with(['>', '|']);
     }
     // Deduplicate slugs in document order. Hash-based: a
     // linear scan per candidate is cubic on a document of
@@ -382,7 +399,11 @@ pub fn parse_headings(text: &str) -> Vec<Heading> {
     let mut next_suffix: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for h in &mut headings {
-        let base = slugify(&h.title);
+        // Slug from the full title (proof21: the stored
+        // title is capped at 512 chars, so long headings
+        // differing past the cap got anchors matching
+        // neither GitHub anchor).
+        let base = slugify(&full_title(&lines, h));
         if used.insert(base.clone()) {
             h.slug = base;
         } else {

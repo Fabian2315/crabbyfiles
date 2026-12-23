@@ -127,13 +127,21 @@ impl QuickfixItem {
     /// `path:line:col: severity: message` in the 1-based form
     /// tools print (round-trips through [`parse_output`]).
     pub fn render(&self) -> String {
+        // Single line always (proof21): newlines/control
+        // chars in a forged path/message rendered extra
+        // lines that parse_output read back as new items.
+        let clean = |text: &str| -> String {
+            text.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect()
+        };
         format!(
             "{}:{}:{}: {}: {}",
-            self.path,
+            clean(&self.path),
             self.line.saturating_add(1),
             self.col.saturating_add(1),
             self.severity.name(),
-            self.message
+            clean(&self.message)
         )
     }
 }
@@ -326,28 +334,34 @@ impl QuickfixList {
     /// `floor` (e.g. `Severity::Warning` keeps errors and
     /// warnings). Order and title are preserved.
     pub fn filtered_severity(&self, floor: Severity) -> QuickfixList {
-        QuickfixList::from_items(
+        let mut out = QuickfixList::from_items(
             self.title.clone(),
             self.items
                 .iter()
                 .filter(|i| i.severity.at_least(floor))
                 .cloned()
                 .collect(),
-        )
+        );
+        // A filtered view of a truncated list is still
+        // truncated (proof21: dropped reset to 0).
+        out.dropped = out.dropped.saturating_add(self.dropped);
+        out
     }
 
     /// A new list with only items whose path contains
     /// `needle` (case-insensitive).
     pub fn filtered_path(&self, needle: &str) -> QuickfixList {
         let needle = needle.to_ascii_lowercase();
-        QuickfixList::from_items(
+        let mut out = QuickfixList::from_items(
             self.title.clone(),
             self.items
                 .iter()
                 .filter(|i| i.path.to_ascii_lowercase().contains(&needle))
                 .cloned()
                 .collect(),
-        )
+        );
+        out.dropped = out.dropped.saturating_add(self.dropped);
+        out
     }
 
     /// `(path, count)` groups in first-appearance order, for

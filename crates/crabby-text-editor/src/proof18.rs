@@ -56,7 +56,7 @@ mod tests {
         let t = Instant::now();
         let v = parse_yaml(&text).expect("yaml parses");
         assert_fast(t, "parse_yaml wide map");
-        match v {
+        match &v {
             crate::leap17::JsonValue::Object(m) => assert_eq!(m.len(), 25_000),
             other => panic!("expected object, got {other:?}"),
         }
@@ -74,7 +74,7 @@ mod tests {
         let patch =
             diff_json_patch(&JsonValue::Object(members), &JsonValue::Object(after)).expect("diff");
         assert_fast(t, "diff_json_patch");
-        match patch {
+        match &patch {
             JsonValue::Array(ops) => assert_eq!(ops.len(), 1),
             other => panic!("expected ops, got {other:?}"),
         }
@@ -96,7 +96,7 @@ mod tests {
         let t = Instant::now();
         let merged = merge_patch(&target, &patch).expect("merge");
         assert_fast(t, "merge_patch");
-        match merged {
+        match &merged {
             JsonValue::Object(m) => assert!(m.is_empty()),
             other => panic!("expected object, got {other:?}"),
         }

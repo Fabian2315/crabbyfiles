@@ -1071,6 +1071,12 @@ fn write_toml_table(
         }
     }
     for (k, v) in members {
+        // Header only for table members (proof21: the
+        // full path was rebuilt, cloning every segment,
+        // for every scalar member and then discarded).
+        if !matches!(v, JsonValue::Object(_)) && !is_table_array(v) {
+            continue;
+        }
         let mut child_path = path.to_vec();
         child_path.push(k.clone());
         let header = child_path
@@ -1327,7 +1333,7 @@ impl YamlParser {
             self.pos += 1;
             let key = self.parse_key(&key_raw, offset)?;
             let rest = rest.trim();
-            let value = if rest.is_empty() {
+            let mut value = if rest.is_empty() {
                 self.parse_nested(indent, depth)?
             } else {
                 let v = self.parse_value_after_key(rest, indent, depth)?;
@@ -1337,10 +1343,13 @@ impl YamlParser {
             // (proof18: a quoted "<<" emitted for a literal
             // key parsed back as a merge, losing the key).
             if key == "<<" && key_raw.trim() == "<<" {
-                match value {
-                    JsonValue::Object(_) => merges.push(value),
-                    JsonValue::Array(items) => {
-                        for item in items {
+                // JsonValue implements Drop (proof21), so
+                // fields cannot move out; drain instead.
+                if matches!(value, JsonValue::Object(_)) {
+                    merges.push(value);
+                } else if let JsonValue::Array(items) = &mut value {
+                    {
+                        for item in items.drain(..) {
                             if !matches!(item, JsonValue::Object(_)) {
                                 return Err(Leap18Error::at(
                                     offset,
@@ -1350,7 +1359,8 @@ impl YamlParser {
                             merges.push(item);
                         }
                     }
-                    _ => return Err(Leap18Error::at(offset, "merge key value must be a mapping")),
+                } else {
+                    return Err(Leap18Error::at(offset, "merge key value must be a mapping"));
                 }
                 continue;
             }
@@ -1359,9 +1369,9 @@ impl YamlParser {
             }
             members.push((key, value));
         }
-        for merge in merges {
-            if let JsonValue::Object(pairs) = merge {
-                for (k, v) in pairs {
+        for mut merge in merges {
+            if let JsonValue::Object(pairs) = &mut merge {
+                for (k, v) in pairs.drain(..) {
                     if seen.insert(k.clone()) {
                         members.push((k, v));
                     }
@@ -1472,9 +1482,9 @@ impl YamlParser {
         if raw == "?" {
             return Err(Leap18Error::at(offset, "complex keys are not supported"));
         }
-        match self.parse_inline(raw, MAX_DATA_DEPTH)? {
-            JsonValue::String(s) => Ok(s),
-            JsonValue::Number(n) => Ok(n),
+        match &self.parse_inline(raw, MAX_DATA_DEPTH)? {
+            JsonValue::String(s) => Ok(s.clone()),
+            JsonValue::Number(n) => Ok(n.clone()),
             JsonValue::Bool(b) => Ok(b.to_string()),
             JsonValue::Null => Ok("null".into()),
             _ => Err(Leap18Error::at(offset, "mapping key must be a scalar")),
@@ -1673,9 +1683,9 @@ fn split_yaml_prefixes(text: &str) -> (Option<String>, Option<String>, &str) {
 fn apply_yaml_tag(tag: Option<&str>, value: JsonValue, body: &str) -> Res<JsonValue> {
     let Some(tag) = tag else { return Ok(value) };
     match tag {
-        "!!str" => Ok(JsonValue::String(match value {
-            JsonValue::String(s) => s,
-            JsonValue::Number(n) => n,
+        "!!str" => Ok(JsonValue::String(match &value {
+            JsonValue::String(s) => s.clone(),
+            JsonValue::Number(n) => n.clone(),
             JsonValue::Bool(b) => b.to_string(),
             JsonValue::Null => "null".into(),
             _ => body.to_string(),

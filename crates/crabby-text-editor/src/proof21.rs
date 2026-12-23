@@ -140,10 +140,7 @@ mod tests {
         let text = format!("{{\"{key}\":{{{inner}}}}}");
         let report = validate_json(&text);
         let total: usize = report.diagnostics.iter().map(|d| d.message.len()).sum();
-        assert!(
-            total < 1_000_000,
-            "diagnostic bytes amplified: {total}"
-        );
+        assert!(total < 1_000_000, "diagnostic bytes amplified: {total}");
         assert_eq!(report.stats.duplicate_keys, 200);
     }
 
@@ -348,14 +345,8 @@ mod tests {
         // Every level cloned all existing members (including
         // the whole nested subtree); scalar bytes were
         // charged only once for the whole merge.
-        let mut target = JsonValue::Object(vec![(
-            "leaf".into(),
-            JsonValue::Number("1".into()),
-        )]);
-        let mut patch = JsonValue::Object(vec![(
-            "leaf".into(),
-            JsonValue::Number("2".into()),
-        )]);
+        let mut target = JsonValue::Object(vec![("leaf".into(), JsonValue::Number("1".into()))]);
+        let mut patch = JsonValue::Object(vec![("leaf".into(), JsonValue::Number("2".into()))]);
         for _ in 0..80 {
             target = JsonValue::Object(vec![
                 ("s".into(), JsonValue::String("x".repeat(90_000))),
@@ -376,10 +367,7 @@ mod tests {
         // before descending, rehashing every nested key at
         // every ancestor: depth^2 key hashing.
         let build = |leaf: &str| {
-            let mut v = JsonValue::Object(vec![(
-                "leaf".into(),
-                JsonValue::Number(leaf.into()),
-            )]);
+            let mut v = JsonValue::Object(vec![("leaf".into(), JsonValue::Number(leaf.into()))]);
             for _ in 0..50 {
                 v = JsonValue::Object(vec![
                     ("k".repeat(300_000), JsonValue::Number("1".into())),
@@ -391,7 +379,7 @@ mod tests {
         let t = Instant::now();
         let out = diff_json_patch(&build("1"), &build("2")).unwrap();
         assert_fast(t, "diff_json_patch subtree eq");
-        match out {
+        match &out {
             JsonValue::Array(ops) => assert_eq!(ops.len(), 1),
             other => panic!("expected patch array, got {other:?}"),
         }
@@ -467,13 +455,7 @@ mod tests {
         // as complete.
         let mut list = QuickfixList::new("t");
         for i in 0..MAX_ITEMS + 5 {
-            list.push(QuickfixItem::new(
-                "a.rs",
-                i,
-                0,
-                Severity::Error,
-                "boom",
-            ));
+            list.push(QuickfixItem::new("a.rs", i, 0, Severity::Error, "boom"));
         }
         assert_eq!(list.dropped, 5);
         assert_eq!(list.filtered_severity(Severity::Error).dropped, 5);
