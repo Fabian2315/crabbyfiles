@@ -404,6 +404,14 @@ impl SpeechSettings {
         // against the profiles actually present.
         let mut pending_active: Option<String> = None;
         let mut pending_enabled = false;
+        // Duplicate scalars: the first occurrence claims the
+        // key, even if its value then fails to parse, so a
+        // later duplicate can never override it; later ones
+        // are counted (proof14: appended duplicates weakened
+        // push-to-talk / dictation privacy). HashSet: unknown
+        // keys are claimed too, and a Vec scan was quadratic
+        // over tens of thousands of short lines.
+        let mut seen_scalars: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -411,6 +419,11 @@ impl SpeechSettings {
             }
             let ok = (|| {
                 let (key, value) = line.split_once('=')?;
+                if key != "speech.profile" {
+                    if !seen_scalars.insert(key) {
+                        return None;
+                    }
+                }
                 match key {
                     "speech.enabled" => pending_enabled = parse_bool(value)?,
                     "speech.dictation_enabled" => settings.dictation_enabled = parse_bool(value)?,
@@ -812,5 +825,32 @@ mod rows_tests {
         ] {
             assert!(rows.iter().any(|r| r.id == id), "missing {id}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_duplicate_scalars_cannot_weaken_mic_privacy() {
+        let (s, skipped) = SpeechSettings::from_text("speech.push_to_talk=true\nspeech.dictation_enabled=false\nspeech.push_to_talk=false\nspeech.dictation_enabled=true\nspeech.voice_commands_enabled=true\nspeech.voice_commands_enabled=false\n").unwrap();
+        assert!(
+            s.push_to_talk && !s.dictation_enabled && s.voice_commands_enabled,
+            "{s:?}"
+        );
+        assert!(skipped >= 3, "duplicates not counted: {skipped}");
+    }
+
+    #[test]
+    fn proof15_invalid_first_scalar_still_claims_key() {
+        // Fail-safe pin: a malformed first value claims the
+        // key, so the later well-formed duplicate that would
+        // drop push-to-talk is still refused and the
+        // protective default stands.
+        let (s, skipped) =
+            SpeechSettings::from_text("speech.push_to_talk=junk\nspeech.push_to_talk=false\n")
+                .unwrap();
+        assert!(s.push_to_talk, "{s:?}");
+        assert!(skipped >= 2, "both lines not counted: {skipped}");
     }
 }

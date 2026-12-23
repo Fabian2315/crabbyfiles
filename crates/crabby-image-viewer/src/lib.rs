@@ -36,6 +36,21 @@
 //!   models.
 //! - [`tools`]: duplicate detection with keeper recommendation,
 //!   batch export and contact sheets (Leap-3 library tools).
+//! - [`proof2`]: cross-surface consistency harness (audit vs
+//!   decoder vs metadata readers vs strip/embed vs colour
+//!   claims must agree; disagreement is a viewer bug).
+//! - [`proof3`]: hostile/false-ready depth round 3
+//!   (recursion-as-allocation, duplicate singletons,
+//!   container-flag disagreement, chunk/chain order).
+//! - [`proof5`]: hostile/false-ready depth round 5.
+//! - [`proof6`]: hostile/false-ready depth round 6.
+//! - [`proof7`]: hostile/false-ready depth round 7.
+//! - [`proof10`]: hostile/false-ready depth round 10.
+//! - [`proof11`]: hostile/false-ready depth round 11.
+//! - [`proof12`]: hostile/false-ready depth round 12.
+//! - [`proof13`]: hostile/false-ready depth round 13.
+//! - [`proof14`]: hostile/false-ready depth round 14.
+//! - [`proof15`]: hostile/false-ready depth round 15.
 //! - [`hostile`]: strict structural audit (false-ready /
 //!   hostile-input findings per container) plus the seeded
 //!   mutation/truncation corpus harness over every parser.
@@ -64,6 +79,20 @@ pub mod jpeg_encode;
 pub mod library;
 pub mod metadata;
 pub mod prefs;
+pub mod proof10;
+pub mod proof11;
+pub mod proof12;
+pub mod proof13;
+pub mod proof14;
+pub mod proof15;
+pub mod proof2;
+pub mod proof3;
+pub mod proof4;
+pub mod proof5;
+pub mod proof6;
+pub mod proof7;
+pub mod proof8;
+pub mod proof9;
 pub mod recents;
 pub mod safeio;
 pub mod slideshow;
@@ -77,7 +106,8 @@ pub use agent::{
     ImageSummary, MetadataReport, StripOutcome, ViewState,
 };
 pub use analysis::{
-    analyze, duplicate_groups, hamming, similarity_label, ImageAnalysis, PaletteColor,
+    analyze, duplicate_groups, duplicate_groups_checked, hamming, similarity_label, ImageAnalysis,
+    PaletteColor,
 };
 pub use anim::{decode_animation, AnimFrame, AnimKind, Animation, Player};
 pub use color::{apply_color_profile, color_info, ColorInfo, Conversion};
@@ -112,15 +142,16 @@ pub use metadata::{
     EmbedReport, IptcMetadata, StripReport, XmpMetadata,
 };
 pub use prefs::{default_prefs_path, ViewerPrefs};
+pub use proof2::{cross_check_sweep, hard_violations};
 pub use recents::{default_recents_path, Recents, MAX_RECENTS};
 pub use tiff::{
     decode_tiff, decode_tiff_page, encode_tiff, is_tiff, tiff_info, tiff_page_info, TiffInfo,
 };
 pub use tools::{
-    contact_sheet, ensure_export_dir, export_batch, export_batch_paths, facts_for_path,
-    find_duplicate_groups, group_signature, load_for_export, scan_paths, write_contact_sheet,
-    BatchReport, BatchScope, BatchSettings, DismissedGroups, DuplicateGroup, DuplicateKind,
-    DuplicateScan, PhotoFacts,
+    contact_sheet, contact_sheet_capacity, contact_sheet_checked, ensure_export_dir, export_batch,
+    export_batch_paths, facts_for_path, find_duplicate_groups, find_duplicate_groups_checked,
+    group_signature, load_for_export, scan_paths, write_contact_sheet, BatchReport, BatchScope,
+    BatchSettings, DismissedGroups, DuplicateGroup, DuplicateKind, DuplicateScan, PhotoFacts,
 };
 pub use view::{blit_fit, blit_transformed, fit_scale, Rotation, ViewTransform};
 
@@ -147,57 +178,101 @@ pub fn decode_still_page(data: &[u8], page: usize) -> Result<Image, String> {
 /// codecs are a hard wall): an explicit open says so instead of a
 /// generic unknown-format error, and the gallery never lists them.
 pub fn unsupported_bmff_brand(data: &[u8]) -> Option<&'static str> {
+    // JPEG XL container signature box, and the raw
+    // codestream signature: named like AVIF/HEIC instead
+    // of a generic unknown-format error.
+    if data.starts_with(&[0xFF, 0x0A]) || data.starts_with(b"\x00\x00\x00\x0cJXL \r\n\x87\n") {
+        return Some("JPEG XL");
+    }
     if data.len() < 12 || &data[4..8] != b"ftyp" {
         return None;
     }
-    match &data[8..12] {
-        b"avif" | b"avis" => Some("AVIF"),
-        b"heic" | b"heix" | b"hevc" | b"mif1" | b"mif2" | b"msf1" => Some("HEIC/HEIF"),
-        _ => None,
+    // The declared box shape decides where the brands
+    // live: size 1 is the 64-bit largesize form (brands
+    // after it), size 0 extends to EOF, and a box too
+    // small to hold major+minor contains no brand at all,
+    // whatever bytes follow it.
+    let size32 = u32::from_be_bytes(data[0..4].try_into().ok()?);
+    let (brand_at, box_end) = match size32 {
+        0 => (8usize, data.len()),
+        1 => {
+            if data.len() < 24 {
+                return None;
+            }
+            let largesize = u64::from_be_bytes(data[8..16].try_into().ok()?);
+            if largesize < 24 {
+                return None;
+            }
+            (16usize, (largesize as usize).min(data.len()))
+        }
+        size if size < 16 => return None,
+        size => (8usize, (size as usize).min(data.len())),
+    };
+    let brand_name = |brand: &[u8]| -> Option<&'static str> {
+        match brand {
+            b"avif" | b"avis" | b"avci" => Some("AVIF"),
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs"
+            | b"mif1" | b"mif2" | b"msf1" => Some("HEIC/HEIF"),
+            b"jxl " => Some("JPEG XL"),
+            _ => None,
+        }
+    };
+    // Major brand first, then compatible brands: an isom
+    // file declaring avif compatibility is still an AVIF
+    // this viewer cannot decode.
+    let mut at = brand_at;
+    while at + 4 <= box_end {
+        if let Some(kind) = brand_name(&data[at..at + 4]) {
+            return Some(kind);
+        }
+        // Skip the minor version between major and
+        // compatible brands.
+        at += if at == brand_at { 8 } else { 4 };
     }
+    None
 }
 
 fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
     if let Some(kind) = unsupported_bmff_brand(data) {
         return Err(format!(
-            "{kind} is not supported yet (no AV1/HEVC decoder); convert to JPEG/PNG to view"
+            "{kind} is not supported yet (no decoder for it); convert to JPEG/PNG to view"
         ));
     }
     if formats::is_ico(data) {
         if page == 0 {
             formats::decode_ico(data)
         } else {
-            Err(format!("ICO has no page {}", page + 1))
+            Err(format!("ICO has no page {}", page.saturating_add(1)))
         }
     } else if formats::is_pam(data) {
         if page == 0 {
             formats::decode_pam(data)
         } else {
-            Err(format!("PAM has no page {}", page + 1))
+            Err(format!("PAM has no page {}", page.saturating_add(1)))
         }
     } else if formats::is_pfm(data) {
         if page == 0 {
             formats::decode_pfm(data)
         } else {
-            Err(format!("PFM has no page {}", page + 1))
+            Err(format!("PFM has no page {}", page.saturating_add(1)))
         }
     } else if formats::is_farbfeld(data) {
         if page == 0 {
             formats::decode_farbfeld(data)
         } else {
-            Err(format!("farbfeld has no page {}", page + 1))
+            Err(format!("farbfeld has no page {}", page.saturating_add(1)))
         }
     } else if formats::is_pcx(data) {
         if page == 0 {
             formats::decode_pcx(data)
         } else {
-            Err(format!("PCX has no page {}", page + 1))
+            Err(format!("PCX has no page {}", page.saturating_add(1)))
         }
     } else if formats::is_qoi(data) {
         if page == 0 {
             formats::decode_qoi(data)
         } else {
-            Err(format!("QOI has no page {}", page + 1))
+            Err(format!("QOI has no page {}", page.saturating_add(1)))
         }
     } else if tiff::is_tiff(data) {
         tiff::decode_tiff_page(data, page)
@@ -217,7 +292,7 @@ fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
         Err(format!(
             "{} has no page {} (only TIFF is multi-page)",
             exif::format_name(data),
-            page + 1
+            page.saturating_add(1)
         ))
     }
 }
@@ -227,6 +302,11 @@ fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
 /// by seed so a demo gallery looks like distinct shots. Also used by
 /// tests that need a non-trivial image without fixture files.
 pub fn synthetic_photo(seed: u32, width: u32, height: u32) -> Image {
+    // Over-cap geometry: width*height overflowed u32 and
+    // the push loop ran billions of iterations.
+    if width as u64 * height as u64 > 100_000_000 {
+        return Image::new(0, 0, Vec::new());
+    }
     let palettes: [((u8, u8, u8), (u8, u8, u8), (u8, u8, u8)); 6] = [
         ((0x2b, 0x5e, 0xa7), (0xf2, 0xa6, 0x5a), (0x1e, 0x3a, 0x5f)), // dusk coast
         ((0x7e, 0xc8, 0xe3), (0xff, 0xf3, 0xb0), (0x2d, 0x6a, 0x4f)), // alpine noon
@@ -240,7 +320,7 @@ pub fn synthetic_photo(seed: u32, width: u32, height: u32) -> Image {
     let sun_y = height as f32 * (0.24 + 0.05 * (seed % 3) as f32);
     let sun_r = height as f32 * 0.11;
     let phase = seed as f32 * 1.7;
-    let mut pixels = Vec::with_capacity((width * height) as usize);
+    let mut pixels = Vec::with_capacity((width as u64 * height as u64) as usize);
     for y in 0..height {
         let t = y as f32 / height.max(1) as f32;
         for x in 0..width {

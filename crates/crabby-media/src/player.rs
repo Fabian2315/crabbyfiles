@@ -12,9 +12,9 @@
 //! instead of accumulating wall-clock dt; the stub path keeps the
 //! dt clock so demo behavior is unchanged.
 
+use crate::dsp::DspConfig;
 use crate::library::Library;
 use crate::playlist::RecentlyPlayed;
-use crate::dsp::DspConfig;
 use crate::settings::{MediaSettings, OutputSink};
 use crate::subtitles::SubtitleSelection;
 use crate::track::Track;
@@ -332,6 +332,33 @@ pub struct Player {
     rng: Rng,
 }
 
+/// Queue bound, matching the persistence cap: a queue past
+/// it would silently lose its tail on save, so play/restore
+/// window around the start/current track (as the agent
+/// already did) and enqueue refuses past it.
+pub const MAX_QUEUE_ENTRIES: usize = crate::persist::MAX_QUEUE_ENTRIES;
+
+/// Window `ids` to the queue cap around `focus` (clamped),
+/// returning the window and the adjusted focus index.
+fn window_queue(ids: Vec<u64>, focus: usize) -> (Vec<u64>, usize) {
+    if ids.len() <= MAX_QUEUE_ENTRIES {
+        return (ids, focus);
+    }
+    let focus = focus.min(ids.len() - 1);
+    let begin = focus
+        .saturating_sub(MAX_QUEUE_ENTRIES / 2)
+        .min(ids.len() - MAX_QUEUE_ENTRIES);
+    (
+        ids[begin..begin + MAX_QUEUE_ENTRIES].to_vec(),
+        focus - begin,
+    )
+}
+
+/// Play-history bound: previous-track walking needs recent
+/// entries, not an ever-growing Vec over a long session
+/// (repeat-all overnight pushed one entry per track forever).
+pub const MAX_PLAY_HISTORY: usize = 1024;
+
 impl Default for Player {
     fn default() -> Self {
         Self::new(0xC0FF_EE15_600D_F00D)
@@ -375,6 +402,17 @@ impl Player {
             .copied()
     }
 
+    fn push_history(&mut self, id: u64) {
+        if self.history.last() == Some(&id) {
+            return;
+        }
+        self.history.push(id);
+        if self.history.len() > MAX_PLAY_HISTORY {
+            let excess = self.history.len() - MAX_PLAY_HISTORY;
+            self.history.drain(..excess);
+        }
+    }
+
     pub fn current<'a>(&self, library: &'a Library) -> Option<&'a Track> {
         self.current_id().and_then(|id| library.get(id))
     }
@@ -392,7 +430,7 @@ impl Player {
     /// Number of tracks after the cursor (no allocation).
     pub fn up_next_len(&self) -> usize {
         match self.cursor {
-            Some(cursor) => self.order.len().saturating_sub(cursor + 1),
+            Some(cursor) => self.order.len().saturating_sub(cursor.saturating_add(1)),
             None => 0,
         }
     }
@@ -403,7 +441,7 @@ impl Player {
         };
         self.order
             .iter()
-            .skip(cursor + 1)
+            .skip(cursor.saturating_add(1))
             .take(limit)
             .filter_map(|qi| self.queue.get(*qi).copied())
             .collect()
@@ -419,6 +457,7 @@ impl Player {
         recent: &mut RecentlyPlayed,
         now_secs: u64,
     ) {
+        let (ids, start_index) = window_queue(ids, start_index);
         self.queue = ids;
         self.rebuild_order(start_index);
         self.cursor = if self.order.is_empty() { None } else { Some(0) };
@@ -426,17 +465,24 @@ impl Player {
         self.start_current(library, recent, now_secs);
     }
 
-    /// Append to the queue ("Play next" inserts after current).
-    pub fn enqueue(&mut self, id: u64, play_next: bool) {
+    /// Append to the queue ("Play next" inserts after
+    /// current). Returns false at the queue cap instead of
+    /// growing state a save would silently drop.
+    pub fn enqueue(&mut self, id: u64, play_next: bool) -> bool {
+        if self.queue.len() >= MAX_QUEUE_ENTRIES {
+            return false;
+        }
         self.queue.push(id);
         let qi = self.queue.len() - 1;
         if play_next {
             if let Some(cursor) = self.cursor {
-                self.order.insert((cursor + 1).min(self.order.len()), qi);
-                return;
+                self.order
+                    .insert(cursor.saturating_add(1).min(self.order.len()), qi);
+                return true;
             }
         }
         self.order.push(qi);
+        true
     }
 
     /// Restore a previously snapshotted queue (agent undo):
@@ -445,10 +491,11 @@ impl Player {
     /// the user with sound. Position resets to the track start.
     pub fn restore_queue(&mut self, library: &Library, ids: Vec<u64>, current_id: Option<u64>) {
         self.stop();
-        self.queue = ids;
-        let start = current_id
-            .and_then(|id| self.queue.iter().position(|q| *q == id))
+        let focus = current_id
+            .and_then(|id| ids.iter().position(|q| *q == id))
             .unwrap_or(0);
+        let (ids, start) = window_queue(ids, focus);
+        self.queue = ids;
         self.order = (0..self.queue.len()).collect();
         if start > 0 && start < self.queue.len() {
             self.order.rotate_left(start);
@@ -478,14 +525,20 @@ impl Player {
 
     fn rebuild_order(&mut self, start_queue_index: usize) {
         self.order = (0..self.queue.len()).collect();
+        if self.queue.is_empty() {
+            return;
+        }
+        // Past-the-end start clamps to the last track in both
+        // modes (shuffle already did; plain order silently
+        // restarted at the first track).
+        let start = start_queue_index.min(self.queue.len() - 1);
         if self.shuffle && self.order.len() > 1 {
             // Current track stays first; the rest shuffles behind it.
-            let start = start_queue_index.min(self.queue.len() - 1);
             self.order.retain(|qi| *qi != start);
             self.rng.shuffle(&mut self.order);
             self.order.insert(0, start);
-        } else if start_queue_index > 0 && start_queue_index < self.queue.len() {
-            self.order.rotate_left(start_queue_index);
+        } else if start > 0 {
+            self.order.rotate_left(start);
         }
     }
 
@@ -501,8 +554,11 @@ impl Player {
         // Rebuild around the current track, keeping it at the cursor.
         let cursor = self.cursor.unwrap_or(0);
         let played: Vec<usize> = self.order.iter().take(cursor).copied().collect();
+        // Hash set, not Vec::contains per queue entry:
+        // toggling shuffle mid-queue was O(queue^2).
+        let played_set: std::collections::HashSet<usize> = played.iter().copied().collect();
         let mut rest: Vec<usize> = (0..self.queue.len())
-            .filter(|qi| *qi != current_qi && !played.contains(qi))
+            .filter(|qi| *qi != current_qi && !played_set.contains(qi))
             .collect();
         if on {
             self.rng.shuffle(&mut rest);
@@ -534,9 +590,7 @@ impl Player {
                 self.output.start(track);
                 self.push_dsp();
                 self.subtitles = self.pick_subtitles(track);
-                if self.history.last() != Some(&id) {
-                    self.history.push(id);
-                }
+                self.push_history(id);
                 recent.record(id, now_secs);
                 self.arm_next(library);
                 return true;
@@ -631,12 +685,16 @@ impl Player {
         self.state = PlaybackState::Playing;
         if let Some(track) = self.current(library).cloned() {
             self.subtitles = self.pick_subtitles(&track);
-            if self.history.last() != Some(&track.id) {
-                self.history.push(track.id);
-            }
+            self.push_history(track.id);
             recent.record(track.id, now_secs);
         }
-        self.position_secs = self.output.position_secs().unwrap_or(0.0);
+        // A forged backend position must not poison the
+        // transport (progress/seek would lie or stall).
+        self.position_secs = self
+            .output
+            .position_secs()
+            .filter(|p| p.is_finite() && *p >= 0.0)
+            .unwrap_or(0.0);
         self.arm_next(library);
         true
     }
@@ -665,9 +723,7 @@ impl Player {
         self.output.start(&track);
         self.output.seek(self.position_secs);
         self.state = PlaybackState::Playing;
-        if self.history.last() != Some(&track.id) {
-            self.history.push(track.id);
-        }
+        self.push_history(track.id);
         recent.record(track.id, now_secs);
         self.push_dsp();
         self.arm_next(library);
@@ -758,6 +814,13 @@ impl Player {
         recent: &mut RecentlyPlayed,
         now_secs: u64,
     ) -> bool {
+        // Nothing loaded (or the current id no longer
+        // resolves): there is no previous/restart to claim.
+        // The fallthrough seek(0) used to report success
+        // for an empty player.
+        if self.current(library).is_none() {
+            return false;
+        }
         if self.position_secs > 3.0 {
             self.seek(library, 0.0);
             if self.state == PlaybackState::Stopped {
@@ -768,8 +831,10 @@ impl Player {
         // History's last entry is the current track; step to the one
         // before it and reposition the cursor to match.
         if self.history.len() >= 2 {
-            self.history.pop();
-            let target = *self.history.last().unwrap();
+            // Peek first: popping the current entry before
+            // knowing the target is still queued destroyed
+            // history on a miss.
+            let target = self.history[self.history.len() - 2];
             if let Some(pos) = self
                 .order
                 .iter()
@@ -777,7 +842,8 @@ impl Player {
             {
                 self.cursor = Some(pos);
                 // start_current re-pushes history only if different;
-                // pop again so it records cleanly.
+                // pop both so it records cleanly.
+                self.history.pop();
                 self.history.pop();
                 return self.start_current(library, recent, now_secs);
             }
@@ -803,7 +869,11 @@ impl Player {
         // Sleep timer counts playing time; expiry pauses (the
         // fade gain for the sink chain is dsp::sleep_fade_gain).
         if let Some(remaining) = self.sleep_remaining_secs {
-            if dt_secs.is_finite() && dt_secs > 0.0 {
+            if !remaining.is_finite() {
+                // Forged NaN timer: clear it instead of sticking
+                // at zero effective volume and never pausing.
+                self.sleep_remaining_secs = None;
+            } else if dt_secs.is_finite() && dt_secs > 0.0 {
                 let left = remaining - dt_secs;
                 if left <= 0.0 {
                     self.sleep_remaining_secs = None;
@@ -829,7 +899,10 @@ impl Player {
                 return false;
             }
             self.position_secs = pos;
-            let duration = self.current(library).and_then(|t| t.duration_secs);
+            let duration = self
+                .current(library)
+                .and_then(|t| t.duration_secs)
+                .filter(|d| d.is_finite() && *d >= 0.0);
             let ended = self.output.finished() || duration.map(|d| pos >= d).unwrap_or(false);
             if !ended {
                 return false;
@@ -839,14 +912,29 @@ impl Player {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return false;
         }
-        self.position_secs += dt_secs * f64::from(self.settings.playback_speed);
+        // Settings are a public field: a forged NaN/negative
+        // speed bypassing validated() turned position NaN
+        // (instant end-of-track skip) or rewound it. Tick
+        // with the validated speed and a sanitised position.
+        if !self.position_secs.is_finite() || self.position_secs < 0.0 {
+            self.position_secs = 0.0;
+        }
+        let speed = self.settings.clone().validated().playback_speed;
+        self.position_secs += dt_secs * f64::from(speed);
         if let Some((a, b)) = self.ab_loop {
             if self.position_secs >= b {
                 self.seek(library, a);
                 return false;
             }
         }
-        let Some(duration) = self.current(library).and_then(|t| t.duration_secs) else {
+        // NaN/negative/inf duration is unknown, not
+        // already-ended: position < NaN is false, so an
+        // unfiltered duration ended the track on first tick.
+        let Some(duration) = self
+            .current(library)
+            .and_then(|t| t.duration_secs)
+            .filter(|d| d.is_finite() && *d >= 0.0)
+        else {
             return false; // unknown duration: plays until user acts
         };
         if self.position_secs < duration {
@@ -881,6 +969,7 @@ impl Player {
                     self.position_secs = overflow.min(
                         self.current(library)
                             .and_then(|t| t.duration_secs)
+                            .filter(|d| d.is_finite() && *d >= 0.0)
                             .unwrap_or(overflow),
                     );
                 }
@@ -955,9 +1044,15 @@ impl Player {
         }
         let fade = self
             .sleep_remaining_secs
+            .filter(|r| r.is_finite())
             .map(|r| crate::dsp::sleep_fade_gain(r, 10.0))
             .unwrap_or(1.0);
-        self.volume * fade
+        let volume = if self.volume.is_finite() {
+            self.volume.clamp(0.0, 1.0)
+        } else {
+            crate::persist::DEFAULT_VOLUME
+        };
+        volume * fade
     }
 
     /// 0.0..=1.0 progress, `None` when duration is unknown.
@@ -1145,5 +1240,136 @@ mod tests {
         p.tick(&lib, 61.0, &mut recent, 67);
         assert_eq!(p.state, PlaybackState::Paused);
         assert_eq!(p.sleep_remaining_secs, None);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    use std::path::PathBuf;
+    fn lib_with(durations: &[Option<f64>]) -> (Library, Vec<u64>) {
+        let mut lib = Library::new();
+        let mut ids = Vec::new();
+        for (i, d) in durations.iter().enumerate() {
+            let mut t = Track::from_path(0, PathBuf::from(format!("/m/p{i}.mp3")), 1).unwrap();
+            t.duration_secs = *d;
+            ids.push(lib.insert(t));
+        }
+        (lib, ids)
+    }
+    #[test]
+    fn proof15_start_index_clamps_and_invalid_duration_never_ends_track() {
+        let (lib, ids) = lib_with(&[Some(10.0), Some(10.0), Some(10.0)]);
+        let mut recent = RecentlyPlayed::default();
+        let mut p = Player::new(1);
+        p.play_queue(&lib, ids.clone(), 99, &mut recent, 0);
+        assert_eq!(
+            p.current_id(),
+            Some(ids[2]),
+            "start_index past end must clamp to last"
+        );
+        // NaN/negative duration is unknown, not already-ended.
+        for bad in [f64::NAN, -5.0, f64::INFINITY] {
+            let (lib, ids) = lib_with(&[Some(bad), Some(10.0)]);
+            let mut p = Player::new(1);
+            p.play_queue(&lib, ids.clone(), 0, &mut recent, 0);
+            p.tick(&lib, 1.0, &mut recent, 1);
+            assert_eq!(
+                p.current_id(),
+                Some(ids[0]),
+                "duration {bad} ended the track"
+            );
+            assert_eq!(p.state, PlaybackState::Playing);
+        }
+        // A forged NaN sleep timer clears instead of sticking
+        // at zero effective volume forever.
+        let (lib, ids) = lib_with(&[Some(100.0)]);
+        let mut p = Player::new(1);
+        p.play_queue(&lib, ids, 0, &mut recent, 0);
+        p.sleep_remaining_secs = Some(f64::NAN);
+        p.tick(&lib, 1.0, &mut recent, 1);
+        assert_eq!(p.sleep_remaining_secs, None);
+        assert!(p.effective_volume() > 0.0);
+    }
+    #[test]
+    fn proof15_history_is_bounded_and_previous_keeps_it_on_miss() {
+        let durations = vec![Some(60.0); 4];
+        let (lib, ids) = lib_with(&durations);
+        let mut recent = RecentlyPlayed::default();
+        let mut p = Player::new(1);
+        p.repeat = RepeatMode::All;
+        p.play_queue(&lib, ids.clone(), 0, &mut recent, 0);
+        for i in 0..3000 {
+            p.next(&lib, &mut recent, i);
+        }
+        assert!(
+            p.history.len() <= 1024,
+            "history grew to {}",
+            p.history.len()
+        );
+        // Previous still walks back after the cap.
+        let cur = p.current_id();
+        assert!(p.previous(&lib, &mut recent, 9999));
+        assert_ne!(p.current_id(), cur);
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    use std::path::PathBuf;
+    fn lib_n(n: usize) -> (Library, Vec<u64>) {
+        let mut lib = Library::new();
+        let mut ids = Vec::new();
+        for i in 0..n {
+            let mut t = Track::from_path(0, PathBuf::from(format!("/m/{i}.mp3")), 1).unwrap();
+            t.duration_secs = Some(60.0);
+            ids.push(lib.insert(t));
+        }
+        (lib, ids)
+    }
+    #[test]
+    fn proof24_queue_is_capped_windowed_and_enqueue_refuses() {
+        let (lib, ids) = lib_n(3);
+        let mut recent = RecentlyPlayed::default();
+        let mut p = Player::new(1);
+        // A queue far past the persistence cap windows around
+        // the start track instead of retaining (then silently
+        // losing on save) the whole list.
+        let big: Vec<u64> = (0..50_000u64).collect();
+        p.play_queue(&lib, big, 49_999, &mut recent, 0);
+        assert!(p.queue.len() <= 10_000, "queue {}", p.queue.len());
+        assert!(p.queue.contains(&49_999), "start track windowed out");
+        // Restore likewise, keeping the current track.
+        let big: Vec<u64> = (0..50_000u64).collect();
+        p.restore_queue(&lib, big, Some(49_999));
+        assert!(p.queue.len() <= 10_000, "restored {}", p.queue.len());
+        assert_eq!(p.current_id(), Some(49_999));
+        // Enqueue at the cap refuses instead of growing past it.
+        p.queue = vec![ids[0]; 10_000];
+        p.order = (0..10_000).collect();
+        p.cursor = Some(0);
+        assert!(!p.enqueue(ids[1], false), "enqueue past cap claimed ok");
+        assert_eq!(p.queue.len(), 10_000);
+    }
+    #[test]
+    fn proof24_tick_forged_speed_and_position_do_not_poison() {
+        let (lib, ids) = lib_n(2);
+        let mut recent = RecentlyPlayed::default();
+        let mut p = Player::new(1);
+        p.play_queue(&lib, ids, 0, &mut recent, 0);
+        // Public settings field bypasses validated(): a NaN
+        // speed must not turn position NaN and stall forever.
+        p.settings.playback_speed = f32::NAN;
+        p.tick(&lib, 1.0, &mut recent, 1);
+        assert!(p.position_secs.is_finite(), "position {}", p.position_secs);
+        assert!(p.position_secs > 0.0);
+        p.settings.playback_speed = -5.0;
+        let before = p.position_secs;
+        p.tick(&lib, 1.0, &mut recent, 2);
+        assert!(p.position_secs >= before, "negative speed rewound");
+        p.position_secs = f64::NAN;
+        p.tick(&lib, 1.0, &mut recent, 3);
+        assert!(p.position_secs.is_finite());
     }
 }

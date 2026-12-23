@@ -73,6 +73,8 @@ pub mod patch;
 pub mod patience;
 pub mod phonetic;
 pub mod piecetable;
+#[cfg(test)]
+mod proof15;
 pub mod prose;
 pub mod quickfix;
 pub mod references;
@@ -196,8 +198,8 @@ pub use table::{
     TableDiagnostic, TableReport,
 };
 pub use unicode_audit::{
-    are_confusable, audit_unicode, skeleton as confusable_skeleton, strip_dangerous, Finding,
-    FindingKind, Severity, UnicodeAudit,
+    are_confusable, audit_unicode, is_display_hostile, is_invisible_format, is_noncharacter,
+    skeleton as confusable_skeleton, strip_dangerous, Finding, FindingKind, Severity, UnicodeAudit,
 };
 
 pub use grammar::{
@@ -352,6 +354,12 @@ use std::path::{Path, PathBuf};
 /// agent facade keeps its own stricter cap.
 pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Aggregate byte budget for retained undo snapshots (full
+/// text clones). Past it the oldest snapshots drop, so a
+/// large document keeps fewer undo steps instead of
+/// retaining count-cap x document-size bytes.
+pub const MAX_UNDO_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Read a file with the [`MAX_FILE_BYTES`] cap enforced
 /// *during* the read (`take(cap + 1)`), so a file that grows
 /// between a metadata check and the read still cannot force
@@ -391,14 +399,20 @@ pub fn read_file_capped_to(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     }
     let mut bytes = Vec::new();
     file.by_ref()
-        .take(cap + 1)
+        // Saturating: cap == u64::MAX must not overflow (debug
+        // panic; release take(0) would report a false empty file).
+        .take(cap.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     if bytes.len() as u64 > cap {
+        let limit = if cap >= 1024 * 1024 {
+            format!("{} MiB", cap / (1024 * 1024))
+        } else {
+            format!("{cap} bytes")
+        };
         return Err(format!(
-            "{} is larger than the {} MiB editor limit; not opened",
-            path.display(),
-            cap / (1024 * 1024)
+            "{} is larger than the {limit} editor limit; not opened",
+            path.display()
         ));
     }
     Ok(bytes)
@@ -743,6 +757,10 @@ fn highlight_line(line: &str, lang: Language, in_block: &mut bool) -> Vec<Span> 
     let b = line.as_bytes();
     let mut spans: Vec<Span> = Vec::new();
     let mut i = 0usize;
+    // Once a '<' finds no '>' on the line, no later '<' can
+    // open a tag either; rescanning to end-of-line per '<'
+    // made a tag flood quadratic.
+    let mut tags_possible = true;
     let push = |spans: &mut Vec<Span>, start: usize, end: usize, kind: TokenKind| {
         if end > start {
             spans.push(Span { start, end, kind });
@@ -934,11 +952,15 @@ fn highlight_line(line: &str, lang: Language, in_block: &mut bool) -> Vec<Span> 
             continue;
         }
         // HTML tags.
-        if lang == Language::Html && c == '<' {
-            let end = line[i..].find('>').map(|o| i + o + 1).unwrap_or(b.len());
-            push(&mut spans, i, end, TokenKind::Keyword);
-            i = end;
-            continue;
+        if lang == Language::Html && c == '<' && tags_possible {
+            match line[i..].find('>') {
+                Some(o) => {
+                    push(&mut spans, i, i + o + 1, TokenKind::Keyword);
+                    i += o + 1;
+                    continue;
+                }
+                None => tags_possible = false,
+            }
         }
         i += line[i..]
             .chars()
@@ -971,6 +993,10 @@ fn highlight_markdown(line: &str) -> Vec<Span> {
     // Inline `code`, **bold** (shown as keyword), [text](url).
     let b = line.as_bytes();
     let mut i = 0;
+    // Once a '[' finds no "](" (or no ')' after it), no later
+    // '[' can form a link either; retrying the search at every
+    // '[' made a bracket flood quadratic in line length.
+    let mut links_possible = true;
     while i < b.len() {
         if b[i] == b'`' {
             if let Some(off) = find_sub(&b[i + 1..], b"`") {
@@ -994,17 +1020,21 @@ fn highlight_markdown(line: &str) -> Vec<Span> {
                 continue;
             }
         }
-        if b[i] == b'[' {
-            if let Some(close) = line[i..].find("](") {
-                if let Some(paren) = line[i + close..].find(')') {
-                    spans.push(Span {
-                        start: i,
-                        end: i + close + paren + 1,
-                        kind: TokenKind::Link,
-                    });
-                    i += close + paren + 1;
-                    continue;
-                }
+        if b[i] == b'[' && links_possible {
+            match line[i..].find("](") {
+                Some(close) => match line[i + close..].find(')') {
+                    Some(paren) => {
+                        spans.push(Span {
+                            start: i,
+                            end: i + close + paren + 1,
+                            kind: TokenKind::Link,
+                        });
+                        i += close + paren + 1;
+                        continue;
+                    }
+                    None => links_possible = false,
+                },
+                None => links_possible = false,
             }
         }
         i += line[i..]
@@ -1202,6 +1232,22 @@ impl Document {
         &self.text[s..e]
     }
 
+    /// Owned texts of lines `first..=last` in one pass.
+    /// `line_range` scans from byte 0, so mapping
+    /// `line_text` over a whole document (sort, reverse,
+    /// dedupe, indent-convert) was quadratic in line count.
+    pub(crate) fn line_span_texts(&self, first: usize, last: usize) -> Vec<String> {
+        if last < first {
+            return Vec::new();
+        }
+        let (s, _) = self.line_range(first);
+        let (_, e) = self.line_range(last);
+        if s > e {
+            return Vec::new();
+        }
+        self.text[s..e].split('\n').map(str::to_string).collect()
+    }
+
     /// 0-based (line, column-in-chars) for a byte offset.
     pub fn line_col(&self, offset: usize) -> (usize, usize) {
         // Clamp to a boundary: a stale/hostile offset must not
@@ -1223,16 +1269,47 @@ impl Document {
     }
 
     pub fn selection(&self) -> (usize, usize) {
-        (self.cursor.min(self.anchor), self.cursor.max(self.anchor))
+        // Cursor/anchor are pub and can hold stale/forged
+        // offsets (past the end, mid-char) after external
+        // state restore; every caller slices with this range,
+        // so it is clamped to char boundaries here, once.
+        let a = clamp_boundary(&self.text, self.cursor);
+        let b = clamp_boundary(&self.text, self.anchor);
+        (a.min(b), a.max(b))
     }
 
     pub fn has_selection(&self) -> bool {
-        self.cursor != self.anchor
+        let (a, b) = self.selection();
+        a != b
+    }
+
+    /// Snap forged/stale cursor+anchor into the text so ops
+    /// that index by them directly cannot panic.
+    pub(crate) fn normalize_caret(&mut self) {
+        self.cursor = clamp_boundary(&self.text, self.cursor);
+        self.anchor = clamp_boundary(&self.text, self.anchor);
     }
 
     pub fn selected_text(&self) -> &str {
         let (s, e) = self.selection();
         &self.text[s..e]
+    }
+
+    /// Count cap and aggregate byte cap for a snapshot
+    /// stack: snapshots are full-text clones, so 200 of
+    /// them on a 32MiB document retained ~6.4GiB. Oldest
+    /// snapshots drop first; at least the newest always
+    /// stays, so one undo step survives even for a huge
+    /// document. Shared by every path that pushes a
+    /// snapshot — apply_formatted_text pushed manually and
+    /// bypassed the byte cap (proof14).
+    fn prune_snapshots(stack: &mut Vec<Snapshot>) {
+        while stack.len() > 200
+            || (stack.len() > 1
+                && stack.iter().map(|s| s.text.len()).sum::<usize>() > MAX_UNDO_SNAPSHOT_BYTES)
+        {
+            stack.remove(0);
+        }
     }
 
     fn snapshot(&mut self, kind: EditKind) {
@@ -1242,9 +1319,7 @@ impl Document {
                 cursor: self.cursor,
                 anchor: self.anchor,
             });
-            if self.undo.len() > 200 {
-                self.undo.remove(0);
-            }
+            Self::prune_snapshots(&mut self.undo);
         }
         self.redo.clear();
         self.last_edit = kind;
@@ -1263,9 +1338,14 @@ impl Document {
             cursor: self.cursor,
             anchor: self.anchor,
         });
+        while self.redo.len() > 1
+            && self.redo.iter().map(|s| s.text.len()).sum::<usize>() > MAX_UNDO_SNAPSHOT_BYTES
+        {
+            self.redo.remove(0);
+        }
         self.text = snap.text;
-        self.cursor = snap.cursor.min(self.text.len());
-        self.anchor = snap.anchor.min(self.text.len());
+        self.cursor = clamp_boundary(&self.text, snap.cursor);
+        self.anchor = clamp_boundary(&self.text, snap.anchor);
         self.dirty = true;
         self.break_coalesce();
         true
@@ -1281,8 +1361,8 @@ impl Document {
             anchor: self.anchor,
         });
         self.text = snap.text;
-        self.cursor = snap.cursor.min(self.text.len());
-        self.anchor = snap.anchor.min(self.text.len());
+        self.cursor = clamp_boundary(&self.text, snap.cursor);
+        self.anchor = clamp_boundary(&self.text, snap.anchor);
         self.dirty = true;
         self.break_coalesce();
         true
@@ -1294,6 +1374,7 @@ impl Document {
         if s.is_empty() {
             return;
         }
+        self.normalize_caret();
         let typing = !s.contains('\n') && s.chars().count() == 1;
         self.snapshot(if typing {
             EditKind::Typing
@@ -1311,6 +1392,7 @@ impl Document {
     /// Enter key: newline + copy of the current line's indent, plus
     /// one level after `{`, `[`, `(` or a trailing `:` (Python).
     pub fn insert_newline(&mut self) {
+        self.normalize_caret();
         let (line, _) = self.line_col(self.selection().0);
         let line_text = self.line_text(line).to_string();
         let indent: String = line_text
@@ -1327,6 +1409,7 @@ impl Document {
     }
 
     pub fn backspace(&mut self) {
+        self.normalize_caret();
         if self.has_selection() {
             self.snapshot(EditKind::Other);
             let (a, b) = self.selection();
@@ -1349,6 +1432,7 @@ impl Document {
     }
 
     pub fn delete_forward(&mut self) {
+        self.normalize_caret();
         if self.has_selection() {
             self.backspace();
             return;
@@ -1365,6 +1449,7 @@ impl Document {
 
     /// Ctrl+Backspace: delete the word before the caret.
     pub fn delete_word_back(&mut self) {
+        self.normalize_caret();
         if self.has_selection() {
             self.backspace();
             return;
@@ -1428,7 +1513,9 @@ impl Document {
             self.folds
                 .visible_step(&folds, self.line_count(), line, delta_lines)
         } else {
-            (line as isize + delta_lines).clamp(0, self.line_count() as isize - 1) as usize
+            (line as isize)
+                .saturating_add(delta_lines)
+                .clamp(0, self.line_count() as isize - 1) as usize
         };
         let offset = self.offset_of(target, goal);
         self.cursor = offset;
@@ -1553,79 +1640,72 @@ impl Document {
             self.insert("    ");
             return;
         }
-        let (a, b) = self.selection();
-        let (first, _) = self.line_col(a);
-        let (last, last_col) = self.line_col(b);
-        let last = if last_col == 0 && last > first {
-            last - 1
-        } else {
-            last
-        };
-        self.snapshot(EditKind::Other);
-        // Work bottom-up so offsets above stay valid.
-        for line in (first..=last).rev() {
-            let (s, _) = self.line_range(line);
-            if outdent {
-                let text = self.line_text(line).to_string();
-                let strip = if text.starts_with('\t') {
-                    1
+        let (first, last) = self.command_line_span();
+        // Transform the span in one pass and splice once:
+        // per-line line_range rescans plus per-line
+        // replace_range memmoves were quadratic on a
+        // whole-document Tab.
+        let lines: Vec<String> = self
+            .line_span_texts(first, last)
+            .into_iter()
+            .map(|text| {
+                if outdent {
+                    let strip = if text.starts_with('\t') {
+                        1
+                    } else {
+                        text.chars().take(4).take_while(|c| *c == ' ').count()
+                    };
+                    text[strip..].to_string()
+                } else if text.is_empty() {
+                    text
                 } else {
-                    text.chars().take(4).take_while(|c| *c == ' ').count()
-                };
-                if strip > 0 {
-                    self.text.replace_range(s..s + strip, "");
+                    format!("    {text}")
                 }
-            } else if !self.line_text(line).is_empty() {
-                self.text.insert_str(s, "    ");
-            }
+            })
+            .collect();
+        if !self.replace_lines(first, last, lines) {
+            // Nothing to (out)dent: keep the span selected but
+            // do not fabricate an undo step or a dirty flag.
+            let (s, _) = self.line_range(first);
+            let (_, e) = self.line_range(last);
+            self.anchor = s;
+            self.cursor = e;
         }
-        let (s, _) = self.line_range(first);
-        let (_, e) = self.line_range(last);
-        self.anchor = s;
-        self.cursor = e;
-        self.dirty = true;
     }
 
     /// Ctrl+/ line-comment toggle over the selected lines.
+    /// Returns false when the language has no line comment or
+    /// every selected line is blank (nothing toggled, no undo
+    /// step, no dirty flag).
     pub fn toggle_comment(&mut self) -> bool {
         let Some(prefix) = self.language().line_comment() else {
             return false;
         };
-        let (a, b) = self.selection();
-        let (first, _) = self.line_col(a);
-        let (last, last_col) = self.line_col(b);
-        let last = if last_col == 0 && last > first {
-            last - 1
-        } else {
-            last
-        };
-        let all_commented = (first..=last).all(|l| {
-            let t = self.line_text(l).trim_start();
+        let (first, last) = self.command_line_span();
+        // One pass over the span (see indent: the per-line
+        // rescan/splice version was quadratic).
+        let span = self.line_span_texts(first, last);
+        let all_commented = span.iter().all(|l| {
+            let t = l.trim_start();
             t.is_empty() || t.starts_with(prefix)
         });
-        self.snapshot(EditKind::Other);
-        for line in (first..=last).rev() {
-            let (s, _) = self.line_range(line);
-            let text = self.line_text(line).to_string();
-            if text.trim().is_empty() {
-                continue;
-            }
-            let indent_len = text.len() - text.trim_start().len();
-            if all_commented {
-                let rest = &text[indent_len + prefix.len()..];
-                let strip = prefix.len() + usize::from(rest.starts_with(' '));
-                self.text
-                    .replace_range(s + indent_len..s + indent_len + strip, "");
-            } else {
-                self.text.insert_str(s + indent_len, &format!("{prefix} "));
-            }
-        }
-        let (s, _) = self.line_range(first);
-        let (_, e) = self.line_range(last);
-        self.anchor = s;
-        self.cursor = e;
-        self.dirty = true;
-        true
+        let lines: Vec<String> = span
+            .into_iter()
+            .map(|text| {
+                if text.trim().is_empty() {
+                    return text;
+                }
+                let indent_len = text.len() - text.trim_start().len();
+                if all_commented {
+                    let rest = &text[indent_len + prefix.len()..];
+                    let strip = prefix.len() + usize::from(rest.starts_with(' '));
+                    format!("{}{}", &text[..indent_len], &text[indent_len + strip..])
+                } else {
+                    format!("{}{prefix} {}", &text[..indent_len], &text[indent_len..])
+                }
+            })
+            .collect();
+        self.replace_lines(first, last, lines)
     }
 
     // ---- editing commands (palette / keys / agent) ----
@@ -1686,20 +1766,13 @@ impl Document {
         if last <= first {
             return false;
         }
-        let mut lines: Vec<String> = (first..=last)
-            .map(|l| self.line_text(l).to_string())
-            .collect();
-        lines.sort_by(|a, b| {
-            let key = a
-                .to_lowercase()
-                .cmp(&b.to_lowercase())
-                .then_with(|| a.cmp(b));
-            if descending {
-                key.reverse()
-            } else {
-                key
-            }
-        });
+        let mut lines: Vec<String> = self.line_span_texts(first, last);
+        // Cache lowercase keys once: recomputing them inside
+        // the comparator allocated two Strings per comparison.
+        lines.sort_by_cached_key(|a| (a.to_lowercase(), a.clone()));
+        if descending {
+            lines.reverse();
+        }
         self.replace_lines(first, last, lines)
     }
 
@@ -1716,9 +1789,12 @@ impl Document {
         } else {
             last
         };
-        let mut joined = self.line_text(first).trim_end().to_string();
-        for line in first + 1..=last {
-            let part = self.line_text(line).trim();
+        // One pass over the span: line_text rescans from byte
+        // 0 per line, quadratic on a whole-document join.
+        let span = self.line_span_texts(first, last);
+        let mut joined = span[0].trim_end().to_string();
+        for line in &span[1..] {
+            let part = line.trim();
             if part.is_empty() {
                 continue;
             }
@@ -1748,32 +1824,30 @@ impl Document {
         if !down && first == 0 {
             return false;
         }
-        let mut lines: Vec<String> = (0..count).map(|l| self.line_text(l).to_string()).collect();
+        // One pass to collect (line_text per line rescans from
+        // byte 0: quadratic), and build the rotated order by
+        // slicing instead of Vec::insert per block line (also
+        // quadratic memmove for a large block).
+        let lines: Vec<String> = self.line_span_texts(0, count - 1);
+        let mut moved: Vec<String> = Vec::with_capacity(count);
         if down {
-            let block: Vec<String> = lines.drain(first..=last).collect();
-            for (i, line) in block.into_iter().enumerate() {
-                lines.insert(first + 1 + i, line);
-            }
+            moved.extend_from_slice(&lines[..first]);
+            moved.push(lines[last + 1].clone());
+            moved.extend_from_slice(&lines[first..=last]);
+            moved.extend_from_slice(&lines[last + 2..]);
         } else {
-            let block: Vec<String> = lines.drain(first..=last).collect();
-            for (i, line) in block.into_iter().enumerate() {
-                lines.insert(first - 1 + i, line);
-            }
+            moved.extend_from_slice(&lines[..first - 1]);
+            moved.extend_from_slice(&lines[first..=last]);
+            moved.push(lines[first - 1].clone());
+            moved.extend_from_slice(&lines[last + 1..]);
         }
-        let (s, _) = self.line_range(0);
-        let (_, e) = self.line_range(count - 1);
-        let joined = lines.join("\n");
-        if self.text[s..e] == joined {
+        if !self.replace_lines(0, count - 1, moved) {
             return false;
         }
-        self.snapshot(EditKind::Other);
-        self.text.replace_range(s..e, &joined);
         let new_first = if down { first + 1 } else { first - 1 };
         let new_last = if down { last + 1 } else { last - 1 };
         self.anchor = self.line_range(new_first).0;
         self.cursor = self.line_range(new_last).1;
-        self.dirty = true;
-        self.goal_col = None;
         true
     }
 
@@ -1832,9 +1906,12 @@ impl Document {
             (0, self.line_count() - 1)
         };
         let mut changed = 0usize;
-        let lines: Vec<String> = (first..=last)
-            .map(|l| {
-                let text = self.line_text(l);
+        // line_span_texts, not line_text per line (quadratic
+        // rescans from byte 0 on a whole-document trim).
+        let lines: Vec<String> = self
+            .line_span_texts(first, last)
+            .into_iter()
+            .map(|text| {
                 let trimmed = text.trim_end_matches([' ', '\t']);
                 if trimmed.len() != text.len() {
                     changed += 1;
@@ -1905,45 +1982,103 @@ impl Document {
 
     // ---- find / replace ----
 
+    /// Visit every non-overlapping match in order without
+    /// materialising the match list: find-next on a document
+    /// with tens of millions of matches must not allocate a
+    /// tuple per match just to report "3 of N".
+    ///
+    /// Case-sensitive search streams `str::find`; the
+    /// case-insensitive path is KMP over chars (equivalence
+    /// classes are lowercase forms), so an adversarial
+    /// query like `a`*5000+`b` over `a`*200000 is linear,
+    /// not the old O(doc x query) naive scan.
+    pub(crate) fn scan_matches(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        whole_word: bool,
+        visit: &mut dyn FnMut((usize, usize)),
+    ) {
+        if query.is_empty() {
+            return;
+        }
+        if case_sensitive {
+            let mut pos = 0usize;
+            while let Some(off) = self.text[pos..].find(query) {
+                let (start, end) = (pos + off, pos + off + query.len());
+                let word_ok = !whole_word
+                    || (self.text[..start]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !is_word_char(c))
+                        && self.text[end..]
+                            .chars()
+                            .next()
+                            .is_none_or(|c| !is_word_char(c)));
+                if word_ok {
+                    visit((start, end));
+                    pos = end;
+                } else {
+                    pos = start
+                        + self.text[start..]
+                            .chars()
+                            .next()
+                            .map_or(1, |c| c.len_utf8());
+                }
+            }
+            return;
+        }
+        let hay: Vec<char> = self.text.chars().collect();
+        let needle: Vec<char> = query.chars().collect();
+        if needle.len() > hay.len() {
+            return;
+        }
+        let mut offsets: Vec<usize> = self.text.char_indices().map(|(i, _)| i).collect();
+        offsets.push(self.text.len());
+        let eq = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
+        // KMP failure function over the needle.
+        let mut pi = vec![0usize; needle.len()];
+        let mut j = 0usize;
+        for i in 1..needle.len() {
+            while j > 0 && !eq(needle[i], needle[j]) {
+                j = pi[j - 1];
+            }
+            if eq(needle[i], needle[j]) {
+                j += 1;
+            }
+            pi[i] = j;
+        }
+        let mut j = 0usize;
+        for i in 0..hay.len() {
+            while j > 0 && !eq(hay[i], needle[j]) {
+                j = pi[j - 1];
+            }
+            if eq(hay[i], needle[j]) {
+                j += 1;
+            }
+            if j == needle.len() {
+                let start = i + 1 - needle.len();
+                let word_ok = !whole_word
+                    || ((start == 0 || !is_word_char(hay[start - 1]))
+                        && (i + 1 >= hay.len() || !is_word_char(hay[i + 1])));
+                if word_ok {
+                    visit((offsets[start], offsets[i + 1]));
+                    j = 0;
+                } else {
+                    j = pi[j - 1];
+                }
+            }
+        }
+    }
+
     pub fn find_all(
         &self,
         query: &str,
         case_sensitive: bool,
         whole_word: bool,
     ) -> Vec<(usize, usize)> {
-        if query.is_empty() {
-            return Vec::new();
-        }
-        let hay: Vec<char> = self.text.chars().collect();
-        let needle: Vec<char> = query.chars().collect();
-        // Byte offset of each char index, plus a sentinel.
-        let mut offsets: Vec<usize> = self.text.char_indices().map(|(i, _)| i).collect();
-        offsets.push(self.text.len());
-        let eq = |a: char, b: char| {
-            if case_sensitive {
-                a == b
-            } else {
-                a.to_lowercase().eq(b.to_lowercase())
-            }
-        };
         let mut out = Vec::new();
-        if needle.len() > hay.len() {
-            return out;
-        }
-        let mut i = 0;
-        while i + needle.len() <= hay.len() {
-            if (0..needle.len()).all(|k| eq(hay[i + k], needle[k])) {
-                let word_ok = !whole_word
-                    || ((i == 0 || !is_word_char(hay[i - 1]))
-                        && (i + needle.len() >= hay.len() || !is_word_char(hay[i + needle.len()])));
-                if word_ok {
-                    out.push((offsets[i], offsets[i + needle.len()]));
-                    i += needle.len().max(1);
-                    continue;
-                }
-            }
-            i += 1;
-        }
+        self.scan_matches(query, case_sensitive, whole_word, &mut |m| out.push(m));
         out
     }
 
@@ -1956,27 +2091,30 @@ impl Document {
         whole_word: bool,
         forward: bool,
     ) -> Option<(usize, usize)> {
-        let matches = self.find_all(query, case_sensitive, whole_word);
-        if matches.is_empty() {
-            return None;
-        }
         let (sel_a, sel_b) = self.selection();
-        let idx = if forward {
-            matches
-                .iter()
-                .position(|&(s, _)| s >= sel_b || (s == sel_a && sel_a == sel_b))
-                .unwrap_or(0)
-        } else {
-            matches
-                .iter()
-                .rposition(|&(_, e)| e <= sel_a)
-                .unwrap_or(matches.len() - 1)
-        };
-        let (s, e) = matches[idx];
+        let mut total = 0usize;
+        let mut first: Option<(usize, (usize, usize))> = None;
+        let mut last: Option<(usize, (usize, usize))> = None;
+        let mut chosen: Option<(usize, (usize, usize))> = None;
+        self.scan_matches(query, case_sensitive, whole_word, &mut |(s, e)| {
+            if first.is_none() {
+                first = Some((total, (s, e)));
+            }
+            last = Some((total, (s, e)));
+            if forward {
+                if chosen.is_none() && (s >= sel_b || (s == sel_a && sel_a == sel_b)) {
+                    chosen = Some((total, (s, e)));
+                }
+            } else if e <= sel_a {
+                chosen = Some((total, (s, e)));
+            }
+            total += 1;
+        });
+        let (idx, (s, e)) = chosen.or(if forward { first } else { last })?;
         self.anchor = s;
         self.cursor = e;
         self.break_coalesce();
-        Some((idx, matches.len()))
+        Some((idx, total))
     }
 
     /// Replace the current selection if it matches the query, then
@@ -1989,8 +2127,13 @@ impl Document {
         whole_word: bool,
     ) -> bool {
         let (a, b) = self.selection();
-        let matches = self.find_all(query, case_sensitive, whole_word);
-        if !matches.contains(&(a, b)) {
+        let mut on_match = false;
+        self.scan_matches(query, case_sensitive, whole_word, &mut |m| {
+            if m == (a, b) {
+                on_match = true;
+            }
+        });
+        if !on_match {
             // Not sitting on a match: just jump to the next one.
             return self
                 .find_next(query, case_sensitive, whole_word, true)
@@ -2013,21 +2156,41 @@ impl Document {
         case_sensitive: bool,
         whole_word: bool,
     ) -> usize {
-        let matches = self.find_all(query, case_sensitive, whole_word);
-        if matches.is_empty() {
+        // Expansion cap first, counted before building
+        // anything: matches x replacement was unbounded
+        // (1M matches x 1MiB replacement built ~1TiB), while
+        // regex replace-all already caps total expansion at
+        // 16 MiB (proof14). Refusing returns 0 and changes
+        // nothing; the signature cannot distinguish that
+        // from "no matches" (chief-call).
+        let mut matches = 0usize;
+        self.scan_matches(query, case_sensitive, whole_word, &mut |_| {
+            matches += 1;
+        });
+        if matches == 0
+            || matches
+                .checked_mul(replacement.len())
+                .is_none_or(|expansion| expansion > 16 * 1_048_576)
+        {
             return 0;
         }
         // Single forward pass building the output: replacing
         // range-by-range would memmove the tail per match,
-        // O(matches x doc).
-        let mut out = String::with_capacity(
-            self.text.len() + matches.len().saturating_mul(replacement.len()),
-        );
-        let mut last = 0;
-        for &(s, e) in &matches {
+        // O(matches x doc). Capacity is only the old length:
+        // pre-sizing by matches x replacement.len() could
+        // overflow usize / panic on capacity for a huge
+        // replacement; growth is bounded by the real output.
+        let mut out = String::with_capacity(self.text.len());
+        let mut last = 0usize;
+        let mut count = 0usize;
+        self.scan_matches(query, case_sensitive, whole_word, &mut |(s, e)| {
             out.push_str(&self.text[last..s]);
             out.push_str(replacement);
             last = e;
+            count += 1;
+        });
+        if count == 0 {
+            return 0;
         }
         out.push_str(&self.text[last..]);
         self.snapshot(EditKind::Other);
@@ -2035,7 +2198,7 @@ impl Document {
         self.cursor = clamp_boundary(&self.text, self.cursor);
         self.anchor = self.cursor;
         self.dirty = true;
-        matches.len()
+        count
     }
 
     // ---- regex find / replace (own bounded Pike VM) ----
@@ -2344,9 +2507,7 @@ impl Document {
             cursor: self.cursor,
             anchor: self.anchor,
         });
-        if self.undo.len() > 200 {
-            self.undo.remove(0);
-        }
+        Self::prune_snapshots(&mut self.undo);
         self.redo.clear();
         self.break_coalesce();
         self.cursor = clamp_boundary(&self.text, cursor);
@@ -2558,6 +2719,45 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// Stream every (possibly overlapping) start offset of
+/// `needle` in `text`, left to right, in O(text + needle).
+/// Restarting `str::find` after each rejected candidate
+/// re-preprocesses the needle per candidate, which is
+/// quadratic when a long needle has many near-matches.
+/// `visit` returns false to stop early.
+pub(crate) fn for_each_kmp_match(text: &str, needle: &str, visit: &mut dyn FnMut(usize) -> bool) {
+    let (hay, pat) = (text.as_bytes(), needle.as_bytes());
+    if pat.is_empty() || pat.len() > hay.len() {
+        return;
+    }
+    let mut pi = vec![0usize; pat.len()];
+    let mut j = 0usize;
+    for i in 1..pat.len() {
+        while j > 0 && pat[i] != pat[j] {
+            j = pi[j - 1];
+        }
+        if pat[i] == pat[j] {
+            j += 1;
+        }
+        pi[i] = j;
+    }
+    let mut j = 0usize;
+    for (i, &b) in hay.iter().enumerate() {
+        while j > 0 && b != pat[j] {
+            j = pi[j - 1];
+        }
+        if b == pat[j] {
+            j += 1;
+        }
+        if j == pat.len() {
+            if !visit(i + 1 - pat.len()) {
+                return;
+            }
+            j = pi[j - 1];
+        }
+    }
+}
+
 fn clamp_boundary(text: &str, offset: usize) -> usize {
     let mut o = offset.min(text.len());
     while o > 0 && !text.is_char_boundary(o) {
@@ -2744,6 +2944,8 @@ impl Editor {
         if idx >= self.tabs.len() {
             return;
         }
+        // `active` is pub; a forged value must not survive.
+        self.active = self.active.min(self.tabs.len() - 1);
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
             self.new_tab();
@@ -2760,18 +2962,32 @@ impl Editor {
         if self.tabs.len() < 2 {
             return;
         }
+        // Clamp first: a forged active == usize::MAX overflowed
+        // the +1 (debug panic) before the modulo could help.
+        let active = self.active.min(self.tabs.len() - 1);
         self.active = if forward {
-            (self.active + 1) % self.tabs.len()
+            (active + 1) % self.tabs.len()
         } else {
-            (self.active + self.tabs.len() - 1) % self.tabs.len()
+            (active + self.tabs.len() - 1) % self.tabs.len()
         };
     }
 
     pub fn doc(&self) -> &Document {
-        &self.tabs[self.active]
+        // `tabs` is pub: a forged empty list must not panic
+        // (len - 1 underflow / index). Report a shared empty
+        // document; doc_mut reseeds a real tab.
+        if self.tabs.is_empty() {
+            static EMPTY: std::sync::OnceLock<Document> = std::sync::OnceLock::new();
+            return EMPTY.get_or_init(|| Document::untitled(0));
+        }
+        &self.tabs[self.active.min(self.tabs.len() - 1)]
     }
 
     pub fn doc_mut(&mut self) -> &mut Document {
+        if self.tabs.is_empty() {
+            self.new_tab();
+        }
+        self.active = self.active.min(self.tabs.len() - 1);
         &mut self.tabs[self.active]
     }
 
@@ -3358,5 +3574,170 @@ mod tests {
         d.anchor = 0;
         d.delete_forward();
         assert_eq!(d.text, "x", "delete took the whole flag");
+    }
+
+    #[test]
+    fn proof6_forged_caret_ops_do_not_panic() {
+        // Pub cursor/anchor can hold stale/forged offsets (past
+        // the end, mid-char); no editing op may panic on them.
+        let mut d = doc("aé🦀b\nsecond");
+        d.cursor = usize::MAX;
+        d.anchor = 2; // inside 'é'
+        assert_eq!(d.selected_text(), "é🦀b\nsecond");
+        d.insert("x");
+        assert_eq!(d.text, "ax");
+        d.cursor = usize::MAX;
+        d.anchor = usize::MAX;
+        d.backspace();
+        assert_eq!(d.text, "a");
+        d.cursor = 0;
+        d.anchor = 0;
+        d.delete_forward();
+        assert_eq!(d.text, "");
+        let mut d = doc("one\ntwo");
+        d.cursor = usize::MAX;
+        d.anchor = usize::MAX;
+        d.insert_newline();
+        assert!(d.text.starts_with("one\ntwo\n"));
+        d.move_vertical(isize::MAX, false);
+        assert_eq!(d.line_col(d.cursor).0, d.line_count() - 1);
+        d.move_vertical(isize::MIN, false);
+        assert_eq!(d.line_col(d.cursor).0, 0);
+        // Forged active tab index must not panic doc()/cycle().
+        let mut e = Editor::new();
+        e.new_tab();
+        e.active = usize::MAX;
+        let _ = e.doc().title();
+        e.cycle(true);
+        assert!(e.active < e.tabs.len());
+        e.active = usize::MAX;
+        e.close_tab(0);
+        assert!(e.active < e.tabs.len());
+    }
+
+    #[test]
+    fn proof6_find_all_adversarial_and_correct() {
+        // Naive scan was O(doc x query): 200k x 5k here.
+        let d = doc(&"a".repeat(200_000));
+        let q = format!("{}b", "a".repeat(5_000));
+        assert!(d.find_all(&q, true, false).is_empty());
+        assert!(d.find_all(&q, false, false).is_empty());
+        // Semantics preserved: case folding (incl. multi-char
+        // lowercase), whole-word, non-overlapping.
+        let d = doc("K k \u{212a} İ i̇ aa aaa");
+        assert_eq!(d.find_all("k", false, true).len(), 3);
+        assert_eq!(d.find_all("i̇", false, false).len(), 1);
+        assert_eq!(d.find_all("aa", true, false).len(), 2);
+        assert_eq!(d.find_all("aa", true, true).len(), 1);
+        let mut d = doc(&"a ".repeat(50_000));
+        assert_eq!(d.find_next("a", true, true, true), Some((0, 50_000)));
+    }
+
+    #[test]
+    fn proof6_line_ops_whole_document_linear() {
+        // Per-line line_range rescans + per-line replace_range
+        // made whole-document line ops quadratic in line count.
+        let text: String = (0..60_000).map(|i| format!("line{i}  \n")).collect();
+        let mut d = Document::from_path(PathBuf::from("x.rs"), text.clone());
+        d.select_all();
+        d.indent(false);
+        assert!(d.text.starts_with("    line0"));
+        d.select_all();
+        d.indent(true);
+        assert!(d.text.starts_with("line0"));
+        d.select_all();
+        assert!(d.toggle_comment());
+        assert!(d.text.starts_with("// line0"));
+        assert_eq!(d.trim_trailing_whitespace(), 60_000);
+        let mut d = doc(&text);
+        d.cursor = 0;
+        d.anchor = 0;
+        assert!(d.move_lines(true));
+        assert!(d.text.starts_with("line1"));
+        let mut d = doc(&text);
+        d.select_all();
+        assert!(d.join_lines());
+        assert!(!d.text.trim_end().contains('\n'));
+    }
+
+    #[test]
+    fn proof6_markdown_link_flood_linear() {
+        // Every '[' rescanned for "](" to end of line.
+        let line = "[".repeat(100_000);
+        assert!(highlight(&line, Language::Markdown)[0].is_empty());
+        let line = "[a](x".repeat(20_000);
+        assert!(highlight(&line, Language::Markdown)[0].is_empty());
+        // Real links still highlight.
+        let spans = highlight("see [x](https://e.dev) end", Language::Markdown);
+        assert!(spans[0].iter().any(|s| s.kind == TokenKind::Link));
+    }
+
+    #[test]
+    fn proof6_read_file_capped_extreme_cap() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof6-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.txt");
+        std::fs::write(&path, b"hello").unwrap();
+        // cap + 1 overflowed at u64::MAX (panic in debug,
+        // take(0) false-empty success in release).
+        assert_eq!(read_file_capped_to(&path, u64::MAX).unwrap(), b"hello");
+        let err = read_file_capped_to(&path, 3).unwrap_err();
+        assert!(err.contains("3 bytes"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn proof8_highlight_html_tag_flood_and_undo_budget_and_empty_editor() {
+        // Every '<' with no later '>' rescanned to end of line.
+        let text = "<".repeat(400_000);
+        let spans = highlight(&text, Language::Html);
+        assert_eq!(spans.len(), 1);
+        // Undo snapshots are full-text clones capped only by
+        // count (200): a 1MiB document retained ~200MiB.
+        let mut d = doc(&"a".repeat(1_000_000));
+        for i in 0..100 {
+            d.cursor = d.text.len();
+            d.anchor = d.cursor;
+            d.insert(if i % 2 == 0 { "b" } else { "c" });
+            d.break_coalesce();
+        }
+        let mut undos = 0usize;
+        while d.undo() {
+            undos += 1;
+        }
+        assert!(undos < 100, "undo retained {undos} 1MiB snapshots");
+        assert!(undos >= 8, "undo budget too tight: {undos}");
+        // Forged empty tab list panicked doc()/doc_mut().
+        let mut editor = Editor::new();
+        editor.tabs.clear();
+        assert_eq!(editor.doc().text, "");
+        editor.doc_mut().insert("x");
+        assert_eq!(editor.doc().text, "x");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_apply_formatted_text_respects_undo_byte_cap() {
+        let a = "a".repeat(17 * 1024 * 1024);
+        let b = "b".repeat(17 * 1024 * 1024);
+        let mut doc = Document::from_path(PathBuf::from("t.txt"), a.clone());
+        for text in [b.clone(), a.clone(), b.clone(), a.clone(), b] {
+            assert!(doc.apply_formatted_text(text, 0, 0));
+        }
+        let retained: usize = doc.undo.iter().map(|s| s.text.len()).sum();
+        assert!(
+            retained <= MAX_UNDO_SNAPSHOT_BYTES,
+            "retained {retained} undo bytes"
+        );
+    }
+    #[test]
+    fn proof14_replace_all_expansion_cap_refuses_whole() {
+        let mut doc = Document::from_path(PathBuf::from("t.txt"), "a".repeat(20_000));
+        let replacement = "x".repeat(1024);
+        assert_eq!(doc.replace_all("a", &replacement, true, false), 0);
+        assert_eq!(doc.text.len(), 20_000);
+        assert!(doc.text.starts_with('a'));
     }
 }

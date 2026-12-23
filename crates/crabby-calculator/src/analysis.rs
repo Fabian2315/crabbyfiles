@@ -12,6 +12,8 @@
 //! infinity only where the return type has no `None` channel
 //! for them (sum/range/variance), never as NaN.
 
+use crate::numeric::ScaledFloat;
+
 /// Most values accepted from a typed dataset. The GUI field is
 /// far smaller; this bounds pasted/agent-supplied input so a
 /// huge paste cannot force an unbounded allocation/sort.
@@ -27,6 +29,12 @@ pub const MAX_ANALYSIS_VALUES: usize = 100_000;
 /// as `1e999`) are rejected, as are datasets over
 /// [`MAX_DATASET_VALUES`].
 pub fn parse_dataset(input: &str) -> Result<Vec<f64>, String> {
+    // Bound the scan itself: 10k numbers need far less than
+    // this, and an unbounded paste was split/trimmed whole
+    // before the value cap ever ran.
+    if input.len() > 1024 * 1024 {
+        return Err("dataset is too large".into());
+    }
     let mut out = Vec::new();
     for tok in input.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
         let tok = tok.trim();
@@ -101,29 +109,162 @@ pub fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
     }
 }
 
-/// Neumaier-compensated sum (the Kahan variant that also
-/// recovers terms smaller than the running sum, e.g.
-/// [1e16, 1, -1e16] sums to 1, not 0). If a partial sum
-/// overflows, the sum is recomputed on halved values (exact
-/// in binary floating point) and doubled, so cancellation
-/// like [1e308, 1e308, -1e308] still yields 1e308 while a
-/// truly out-of-range sum honestly returns infinity.
+/// Exact sum of finite values, correctly rounded (ties to
+/// even), honestly infinite only when the true sum rounds
+/// out of f64 range. A compensated (Kahan/Neumaier) sum
+/// still loses terms when a partial sum overflows and the
+/// values are halved to recover: halving flushes a subnormal
+/// term such as 5e-324 to zero, so
+/// [1e308, 1e308, -1e308, -1e308, 5e-324] summed to 0
+/// instead of 5e-324. Accumulating the exact integer
+/// mantissas (each finite f64 is an integer multiple of
+/// 2^-1074) in a wide fixed-point accumulator avoids every
+/// intermediate rounding; the result is rounded once.
 fn compensated_sum(values: &[f64]) -> f64 {
-    let (mut sum, mut comp) = (0.0f64, 0.0f64);
-    for v in values {
-        let t = sum + v;
-        if !t.is_finite() && sum.is_finite() && v.is_finite() {
-            let halved: Vec<f64> = values.iter().map(|x| x / 2.0).collect();
-            return compensated_sum(&halved) * 2.0;
-        }
-        if sum.abs() >= v.abs() {
-            comp += (sum - t) + v;
-        } else {
-            comp += (v - t) + sum;
-        }
-        sum = t;
+    if values.iter().any(|v| !v.is_finite()) {
+        // Callers refuse non-finite input; propagate plainly
+        // rather than inventing a value if one ever slips in.
+        return values.iter().sum();
     }
-    sum + comp
+    // 36 words = 2304 bits: the largest finite magnitude is
+    // below 2^2098 in units of 2^-1074, and the analysis
+    // caps keep the term count far below 2^200.
+    let mut pos = vec![0u64; 36];
+    let mut neg = vec![0u64; 36];
+    fn add_shifted(acc: &mut Vec<u64>, mantissa: u64, shift: usize) {
+        let word = shift / 64;
+        let bit = shift % 64;
+        let mut carry: u128 = 0;
+        let mut i = word;
+        let mut addend = (mantissa as u128) << bit;
+        while addend != 0 || carry != 0 {
+            if i >= acc.len() {
+                acc.push(0);
+            }
+            let total = acc[i] as u128 + (addend as u64) as u128 + carry;
+            acc[i] = total as u64;
+            carry = total >> 64;
+            addend >>= 64;
+            i += 1;
+        }
+    }
+    for v in values {
+        let bits = v.to_bits();
+        let exp_field = ((bits >> 52) & 0x7ff) as usize;
+        let frac = bits & ((1u64 << 52) - 1);
+        let (mantissa, shift) = if exp_field == 0 {
+            (frac, 0)
+        } else {
+            (frac | (1u64 << 52), exp_field - 1)
+        };
+        if mantissa == 0 {
+            continue;
+        }
+        if bits >> 63 != 0 {
+            add_shifted(&mut neg, mantissa, shift);
+        } else {
+            add_shifted(&mut pos, mantissa, shift);
+        }
+    }
+    let cmp = pos.iter().rev().cmp(neg.iter().rev());
+    if cmp == std::cmp::Ordering::Equal {
+        return 0.0;
+    }
+    let (big, small, negative) = if cmp == std::cmp::Ordering::Greater {
+        (pos, neg, false)
+    } else {
+        (neg, pos, true)
+    };
+    // magnitude = big - small (big > small, so no final borrow).
+    let mut mag = vec![0u64; big.len()];
+    let mut borrow: i128 = 0;
+    for i in 0..big.len() {
+        let d = big[i] as i128 - small.get(i).copied().unwrap_or(0) as i128 - borrow;
+        if d < 0 {
+            mag[i] = (d + (1i128 << 64)) as u64;
+            borrow = 1;
+        } else {
+            mag[i] = d as u64;
+            borrow = 0;
+        }
+    }
+    let top = mag
+        .iter()
+        .rposition(|w| *w != 0)
+        .expect("nonzero magnitude");
+    let highest = top * 64 + (63 - mag[top].leading_zeros() as usize);
+    let sign_bit = if negative { 1u64 << 63 } else { 0 };
+    if highest < 53 {
+        // Exact: in units of 2^-1074 the bit pattern of the
+        // result is the integer itself (subnormal below
+        // 2^52, exponent field 1 from 2^52 up).
+        return f64::from_bits(sign_bit | mag[0]);
+    }
+    let bit_at = |i: usize| -> u64 { (mag[i / 64] >> (i % 64)) & 1 };
+    let mut shift = highest - 52;
+    let mut mantissa: u64 = 0;
+    for i in 0..53 {
+        mantissa |= bit_at(shift + i) << i;
+    }
+    // Round to nearest, ties to even, on the dropped bits.
+    let round_bit = bit_at(shift - 1);
+    let sticky = (0..shift - 1).any(|i| bit_at(i) != 0);
+    if round_bit != 0 && (sticky || mantissa % 2 != 0) {
+        mantissa += 1;
+        if mantissa == 1u64 << 53 {
+            mantissa >>= 1;
+            shift += 1;
+        }
+    }
+    let exp_field = (shift + 1) as u64;
+    if exp_field >= 0x7ff {
+        return if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    f64::from_bits(sign_bit | (exp_field << 52) | (mantissa - (1u64 << 52)))
+}
+
+/// Multiply by 2^e in chunks, so e may exceed the f64
+/// exponent range (the scale itself need not be
+/// representable). Exact unless the result over/underflows.
+fn scalbn(x: f64, e: i32) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let mut result = x;
+    let mut e = e;
+    while e > 0 {
+        let step = e.min(512);
+        result *= (step as f64).exp2();
+        e -= step;
+        if !result.is_finite() {
+            break;
+        }
+    }
+    while e < 0 {
+        let step = (-e).min(512);
+        result *= (-step as f64).exp2();
+        e += step;
+        if result == 0.0 {
+            break;
+        }
+    }
+    result
+}
+
+/// floor(log2(|v|)) for finite nonzero v.
+fn exponent_of(v: f64) -> i32 {
+    let bits = v.to_bits();
+    let exp_field = ((bits >> 52) & 0x7ff) as i32;
+    if exp_field != 0 {
+        exp_field - 1023
+    } else {
+        let frac = bits & ((1u64 << 52) - 1);
+        63 - frac.leading_zeros() as i32 - 1074
+    }
 }
 
 /// Mean of finite values, always finite: when the plain sum
@@ -139,32 +280,35 @@ fn stable_mean(values: &[f64]) -> f64 {
     }
 }
 
-/// Deviations from `mean`, scaled into [-1, 1] by the largest
-/// deviation, plus that scale. Squaring raw deviations
-/// overflows for spreads above ~1e154 even though the stdev
-/// itself is representable; scaled squares never overflow.
-/// When a deviation itself overflows (opposite-signed values
-/// near f64::MAX) the scaled form is computed directly.
-fn scaled_deviations(values: &[f64], mean: f64) -> (Vec<f64>, f64) {
-    let devs: Vec<f64> = values.iter().map(|v| v - mean).collect();
-    let scale = devs.iter().fold(0.0f64, |m, d| m.max(d.abs()));
-    if scale.is_finite() {
-        if scale == 0.0 {
-            return (vec![0.0; values.len()], 0.0);
-        }
-        (devs.iter().map(|d| d / scale).collect(), scale)
-    } else {
-        let scale = values
-            .iter()
-            .fold(mean.abs(), |m, v| m.max(v.abs()))
-            .max(1.0);
-        let scaled: Vec<f64> = values.iter().map(|v| v / scale - mean / scale).collect();
-        let inner = scaled.iter().fold(0.0f64, |m, d| m.max(d.abs()));
-        if inner == 0.0 {
-            return (vec![0.0; values.len()], 0.0);
-        }
-        (scaled.iter().map(|d| d / inner).collect(), scale * inner)
+/// Deviations from the mean, scaled by a power of two,
+/// plus that power's exponent: true deviation = dev * 2^exp.
+/// Squaring raw deviations overflows for spreads above
+/// ~1e154 even though the stdev itself is representable,
+/// and a deviation itself can overflow for opposite-signed
+/// values near f64::MAX ([-1.7e308, 1.7e308, 1.7e308] has
+/// deviations past the f64 range but a finite stdev). The
+/// scale is therefore carried as an exponent, never as an
+/// f64 that could itself overflow to infinity; scaling by a
+/// power of two is exact, so no precision is lost either.
+/// Centering is shifted by the first value before averaging:
+/// for a tight cluster at huge magnitude (points one ulp
+/// apart at 1e308) the rounded mean is a whole ulp away
+/// from the true centre, which would corrupt every
+/// deviation; differences from a reference point are exact
+/// there, and their mean is small and accurate.
+fn scaled_deviations(values: &[f64]) -> (Vec<f64>, i32) {
+    let scale_base = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale_base == 0.0 || !scale_base.is_finite() || values.is_empty() {
+        return (vec![0.0; values.len()], 0);
     }
+    let exp = exponent_of(scale_base) + 1;
+    let reference = scalbn(values[0], -exp);
+    let shifted: Vec<f64> = values
+        .iter()
+        .map(|v| scalbn(*v, -exp) - reference)
+        .collect();
+    let centre = compensated_sum(&shifted) / values.len() as f64;
+    (shifted.iter().map(|d| d - centre).collect(), exp)
 }
 
 /// Summary statistics. `None` for empty, non-finite, or
@@ -184,11 +328,11 @@ pub fn summarize(values: &[f64]) -> Option<Summary> {
     let count = values.len();
     let sum = compensated_sum(values);
     let mean = stable_mean(values);
-    let (devs, scale) = scaled_deviations(values, mean);
+    let (devs, exp) = scaled_deviations(values);
     let sq_scaled: f64 = devs.iter().map(|d| d * d).sum();
-    let stdev_population = scale * (sq_scaled / count as f64).sqrt();
+    let stdev_population = scalbn((sq_scaled / count as f64).sqrt(), exp);
     let stdev_sample = if count > 1 {
-        Some(scale * (sq_scaled / (count - 1) as f64).sqrt())
+        Some(scalbn((sq_scaled / (count - 1) as f64).sqrt(), exp))
     } else {
         None
     };
@@ -262,19 +406,34 @@ pub fn linear_regression(xs: &[f64], ys: &[f64]) -> Option<Regression> {
         return None;
     }
     let (mx, my) = (stable_mean(xs), stable_mean(ys));
-    let (dx, sx) = scaled_deviations(xs, mx);
-    let (dy, sy) = scaled_deviations(ys, my);
-    if sx == 0.0 {
-        return None;
-    }
+    let (dx, ex) = scaled_deviations(xs);
+    let (dy, ey) = scaled_deviations(ys);
     let sxx: f64 = dx.iter().map(|d| d * d).sum();
     let syy: f64 = dy.iter().map(|d| d * d).sum();
     let sxy: f64 = dx.iter().zip(dy.iter()).map(|(a, b)| a * b).sum();
     if sxx == 0.0 {
         return None;
     }
-    let slope = (sxy / sxx) * sy / sx;
-    let intercept = my - slope * mx;
+    let slope = scalbn(sxy / sxx, ey - ex);
+    // intercept = my - slope*mx, evaluated in scaled space:
+    // slope*mx can overflow (slope 2 at mx 1e308) although
+    // the difference is a modest finite number. Scaling by
+    // powers of two is exact, so this loses nothing.
+    let intercept = if slope == 0.0 || mx == 0.0 {
+        my
+    } else if !slope.is_finite() {
+        slope
+    } else {
+        let e_slope = exponent_of(slope);
+        let e_term = e_slope + exponent_of(mx) + 1;
+        let e = if my == 0.0 {
+            e_term
+        } else {
+            e_term.max(exponent_of(my))
+        };
+        let term = scalbn(slope, -e_slope - 1) * scalbn(mx, e_slope + 1 - e);
+        scalbn(scalbn(my, -e) - term, e)
+    };
     if !slope.is_finite() || !intercept.is_finite() {
         return None;
     }
@@ -326,7 +485,8 @@ pub const MAX_DATE_YEAR: i64 = 999_999_999;
 impl Date {
     pub fn new(year: i64, month: u32, day: u32) -> Option<Date> {
         let d = Date { year, month, day };
-        if year.abs() <= MAX_DATE_YEAR
+        // unsigned_abs: i64::MIN.abs() panics/wraps.
+        if year.unsigned_abs() <= MAX_DATE_YEAR as u64
             && (1..=12).contains(&month)
             && day >= 1
             && day <= days_in_month(year, month)
@@ -382,7 +542,9 @@ impl Date {
 
     /// 0 = Sunday .. 6 = Saturday.
     pub fn weekday(self) -> u32 {
-        (self.to_days() + 4).rem_euclid(7) as u32
+        // rem_euclid first: to_days() can clamp to i64::MAX
+        // for struct-literal years, where +4 would overflow.
+        (self.to_days().rem_euclid(7) + 4).rem_euclid(7) as u32
     }
 
     pub fn weekday_name(self) -> &'static str {
@@ -406,10 +568,15 @@ impl Date {
     /// calendar convention). Saturates at the supported year
     /// range instead of overflowing.
     pub fn add_months(self, months: i64) -> Date {
-        let total = (self.year as i128) * 12 + (self.month as i128 - 1) + months as i128;
-        let year = total
-            .div_euclid(12)
-            .clamp(-(MAX_DATE_YEAR as i128), MAX_DATE_YEAR as i128) as i64;
+        // Clamp the total month count, not just the year:
+        // clamping the year alone kept the wrapped month, so
+        // Dec of the last supported year + 1 month landed in
+        // Jan of the same year, eleven months backwards.
+        let total = ((self.year as i128) * 12 + (self.month as i128 - 1) + months as i128).clamp(
+            -(MAX_DATE_YEAR as i128) * 12,
+            MAX_DATE_YEAR as i128 * 12 + 11,
+        );
+        let year = total.div_euclid(12) as i64;
         let month = total.rem_euclid(12) as u32 + 1;
         let day = self.day.min(days_in_month(year, month)).max(1);
         Date { year, month, day }
@@ -426,7 +593,11 @@ impl Date {
             month: 1,
             day: 1,
         };
-        (self.to_days() - jan1.to_days() + 1).clamp(1, 366) as u32
+        (self
+            .to_days()
+            .saturating_sub(jan1.to_days())
+            .saturating_add(1))
+        .clamp(1, 366) as u32
     }
 
     /// ISO-8601 week date: (ISO year, week 1..=53, weekday
@@ -473,7 +644,14 @@ impl Date {
         // Step onto a business day first (at most 2 steps),
         // after which whole weeks preserve the weekday.
         while remaining > 0 && !(1..=5).contains(&cur.weekday()) {
-            cur = cur.add_days(dir);
+            let next = cur.add_days(dir);
+            if next == cur {
+                // Saturated at the supported-range clamp on a
+                // weekend: stepping cannot move, so return
+                // instead of looping forever.
+                return cur;
+            }
+            cur = next;
             if (1..=5).contains(&cur.weekday()) {
                 remaining -= 1;
             }
@@ -486,7 +664,12 @@ impl Date {
             cur = cur.add_days(dir * jump);
         }
         while remaining > 0 {
-            cur = cur.add_days(dir);
+            let next = cur.add_days(dir);
+            if next == cur {
+                // Saturated at the clamp (see above).
+                return cur;
+            }
+            cur = next;
             if (1..=5).contains(&cur.weekday()) {
                 remaining -= 1;
             }
@@ -524,7 +707,15 @@ impl Date {
 /// Whole years/months/days between two dates (age-style), for
 /// `from <= to`. Returns None when `from > to`.
 pub fn breakdown_between(from: Date, to: Date) -> Option<(i64, i64, i64)> {
-    if from > to {
+    // Struct-literal dates can be invalid (day u32::MAX,
+    // month 13); borrowing months to cover a bogus day
+    // would loop for billions of iterations. Refuse any
+    // date that is not a real calendar date. The year is
+    // not range-checked here, only the month/day shape.
+    let valid = |d: Date| {
+        (1..=12).contains(&d.month) && d.day >= 1 && d.day <= days_in_month(d.year, d.month)
+    };
+    if !valid(from) || !valid(to) || from > to {
         return None;
     }
     let mut years = to.year.saturating_sub(from.year);
@@ -538,7 +729,7 @@ pub fn breakdown_between(from: Date, to: Date) -> Option<(i64, i64, i64)> {
     while days < 0 {
         months -= 1;
         if pm == 1 {
-            py -= 1;
+            py = py.saturating_sub(1);
             pm = 12;
         } else {
             pm -= 1;
@@ -675,6 +866,13 @@ pub fn compound_growth(
         return principal + monthly_contribution * months as f64;
     }
     let n = months as f64;
+    // Exact fixed point: principal = -c/r stays -c/r under
+    // the recurrence for any term, however large the growth
+    // factor (where the direct form below is inf - inf).
+    let q = monthly_contribution / r;
+    if q.is_finite() && principal + q == 0.0 {
+        return -q;
+    }
     // Growth factor (1+r)^n; powf handles r <= -1 where log1p
     // is undefined, matching the recurrence's sign flips.
     let factor = if r > -1.0 {
@@ -695,7 +893,32 @@ pub fn compound_growth(
     } else {
         monthly_contribution * (factor - 1.0) / r
     };
-    grown + contributed
+    let balance = grown + contributed;
+    if balance.is_finite() {
+        return balance;
+    }
+    // Overflowed terms can still cancel: balance is
+    // (principal + c/r) * factor - c/r, and when the
+    // coefficient vanishes (principal = -c/r, the fixed
+    // point of the recurrence) the balance is exactly
+    // -c/r however large the factor, not inf - inf = NaN.
+    // The rearranged form is only a fallback: the direct
+    // form above keeps expm1 accuracy for tiny rates.
+    let q = monthly_contribution / r;
+    let coeff = principal + q;
+    if coeff == 0.0 {
+        return -q;
+    }
+    let rearranged = coeff * factor - q;
+    if rearranged.is_nan() {
+        // Non-finite inputs propagate as before; for finite
+        // inputs the direct overflow sign is the honest one.
+        balance
+    } else if rearranged.is_finite() {
+        rearranged
+    } else {
+        balance
+    }
 }
 
 // ---------- deeper statistics ----------
@@ -722,8 +945,8 @@ pub fn shape(values: &[f64]) -> Option<Shape> {
     // shape itself is a small finite number. Z-scores are
     // formed in scaled space so the subtraction cannot
     // overflow either.
-    let (devs, scale) = scaled_deviations(values, s.mean);
-    let sd_scaled = s.stdev_population / scale;
+    let (devs, exp) = scaled_deviations(values);
+    let sd_scaled = scalbn(s.stdev_population, -exp);
     let n = values.len() as f64;
     let m3: f64 = devs.iter().map(|d| (d / sd_scaled).powi(3)).sum::<f64>() / n;
     let m4: f64 = devs.iter().map(|d| (d / sd_scaled).powi(4)).sum::<f64>() / n;
@@ -903,15 +1126,15 @@ pub fn covariance(xs: &[f64], ys: &[f64]) -> Option<(f64, Option<f64>)> {
         return None;
     }
     let n = xs.len() as f64;
-    let (dx, sx) = scaled_deviations(xs, stable_mean(xs));
-    let (dy, sy) = scaled_deviations(ys, stable_mean(ys));
+    let (dx, ex) = scaled_deviations(xs);
+    let (dy, ey) = scaled_deviations(ys);
     let scaled: f64 = dx.iter().zip(dy.iter()).map(|(a, b)| a * b).sum();
-    let pop = (scaled / n) * sx * sy;
+    let pop = scalbn(scaled / n, ex + ey);
     if !pop.is_finite() {
         return None;
     }
     let sample = if xs.len() > 1 {
-        let v = (scaled / (n - 1.0)) * sx * sy;
+        let v = scalbn(scaled / (n - 1.0), ex + ey);
         if !v.is_finite() {
             return None;
         }
@@ -922,26 +1145,88 @@ pub fn covariance(xs: &[f64], ys: &[f64]) -> Option<(f64, Option<f64>)> {
     Some((pop, sample))
 }
 
-/// Standard normal CDF via the Abramowitz-Stegun erf
-/// approximation (|error| < 1.5e-7). Labelled approximate
-/// wherever shown; good for z-table work, not for tails
-/// beyond about 6 sigma where it saturates to 0/1.
+/// Standard normal CDF, computed from the complementary
+/// error function so the tails keep relative accuracy: the
+/// old Abramowitz-Stegun erf approximation (|error| up to
+/// 1.5e-7 absolute) saturated beyond about 6 sigma, and that
+/// absolute dust multiplied by a 1e308 forward in Black-76
+/// pricing swamped the true price by seven orders of
+/// magnitude. NaN in stays NaN, +/-infinity saturate to 1/0.
 pub fn normal_cdf(z: f64) -> f64 {
-    // Clamp approximation dust to a true probability; NaN in
-    // stays NaN, +/-infinity saturate to 1/0.
-    (0.5 * (1.0 + erf(z / std::f64::consts::SQRT_2))).clamp(0.0, 1.0)
+    if z.is_nan() {
+        return f64::NAN;
+    }
+    let x = z / std::f64::consts::SQRT_2;
+    let cdf = if x >= 0.0 {
+        1.0 - 0.5 * erfc_nonneg(x)
+    } else {
+        0.5 * erfc_nonneg(-x)
+    };
+    cdf.clamp(0.0, 1.0)
 }
 
-fn erf(x: f64) -> f64 {
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let y = 1.0
-        - (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736) * t
-            + 0.254_829_592)
-            * t
-            * (-x * x).exp();
-    sign * y
+/// `erfc(x)` for x >= 0: Taylor series for erf below 1.5,
+/// continued fraction for the regularized upper incomplete
+/// gamma `Q(1/2, x^2)` above it (same algorithm as the
+/// engine's erf/erfc, which keeps full relative accuracy
+/// far into the tail).
+fn erfc_nonneg(x: f64) -> f64 {
+    if x <= 1.5 {
+        // erf Taylor series with Neumaier compensation.
+        let mut term = x;
+        let mut sum = x;
+        let mut compensation = 0.0f64;
+        for n in 1..=100u32 {
+            term *= -x * x / n as f64;
+            let add = term / (2 * n + 1) as f64;
+            let total = sum + add;
+            if sum.abs() >= add.abs() {
+                compensation += (sum - total) + add;
+            } else {
+                compensation += (add - total) + sum;
+            }
+            sum = total;
+            if add.abs() <= sum.abs() * 1e-18 {
+                break;
+            }
+        }
+        return 1.0 - (2.0 / std::f64::consts::PI.sqrt()) * (sum + compensation);
+    }
+    if x > 30.0 {
+        return 0.0;
+    }
+    let big_x = x * x;
+    const TINY: f64 = 1e-300;
+    let mut b = big_x + 0.5;
+    let mut c = 1.0 / TINY;
+    let mut d = 1.0 / b;
+    let mut h = d;
+    for i in 1..=1000u32 {
+        let i = i as f64;
+        let an = -i * (i - 0.5);
+        b += 2.0;
+        d = an * d + b;
+        if d.abs() < TINY {
+            d = TINY;
+        }
+        c = b + an / c;
+        if c.abs() < TINY {
+            c = TINY;
+        }
+        d = 1.0 / d;
+        let delta = d * c;
+        h *= delta;
+        if (delta - 1.0).abs() < 1e-16 {
+            break;
+        }
+    }
+    let residual = x.mul_add(x, -big_x);
+    let coeff = x / std::f64::consts::PI.sqrt() * h * (1.0 - residual);
+    if big_x > 600.0 {
+        (-big_x + 700.0).exp() * coeff * (-700.0f64).exp()
+    } else {
+        (-big_x).exp() * coeff
+    }
 }
 
 /// Largest trial count the binomial helpers accept. The PMF
@@ -970,7 +1255,7 @@ pub fn binomial_pmf(n: u32, k: u32, p: f64) -> Option<f64> {
         .map(|i| ((n - small + i) as f64).ln() - (i as f64).ln())
         .sum();
     Some(
-        (ln_coeff + k as f64 * p.ln() + (n - k) as f64 * (1.0 - p).ln())
+        (ln_coeff + k as f64 * p.ln() + (n - k) as f64 * (-p).ln_1p())
             .exp()
             .clamp(0.0, 1.0),
     )
@@ -1103,13 +1388,19 @@ pub fn weighted_mean(values: &[f64], weights: &[f64]) -> Option<f64> {
     if v_max == 0.0 {
         return Some(0.0);
     }
-    let mut num = 0.0;
-    let mut den = 0.0;
-    for (v, w) in values.iter().zip(weights.iter()) {
-        let w = w / w_max;
-        num += (v / v_max) * w;
-        den += w;
-    }
+    // Exact (compensated) summation of the scaled terms:
+    // in input order [1, 1e308, -1e308] scaled to
+    // [1e-308, 1, -1], and the 1e-308 was absorbed by the
+    // 1 before the -1 cancelled it, reporting mean 0
+    // instead of 1/3.
+    let terms: Vec<f64> = values
+        .iter()
+        .zip(weights.iter())
+        .map(|(v, w)| (v / v_max) * (w / w_max))
+        .collect();
+    let scaled_weights: Vec<f64> = weights.iter().map(|w| w / w_max).collect();
+    let num = compensated_sum(&terms);
+    let den = compensated_sum(&scaled_weights);
     let result = v_max * (num / den);
     result.is_finite().then_some(result)
 }
@@ -1189,19 +1480,21 @@ pub fn harmonic_mean(values: &[f64]) -> Option<f64> {
 /// holidays are locale data this app does not invent.
 pub fn business_days_between(from: Date, to: Date) -> i64 {
     if to < from {
-        return -business_days_between(to, from);
+        return business_days_between(to, from).saturating_neg();
     }
-    let days = from.days_until(to);
+    // i128 internally: struct-literal extreme dates clamp
+    // to_days() to i64 extremes, where weeks * 5 overflowed.
+    let days = from.days_until(to) as i128;
     let weeks = days / 7;
     let mut count = weeks * 5;
-    let start = from.add_days(weeks * 7);
-    for i in 0..(days % 7) {
+    let start = from.add_days((weeks * 7).clamp(i64::MIN as i128, i64::MAX as i128) as i64);
+    for i in 0..(days % 7) as i64 {
         let wd = start.add_days(i).weekday();
         if (1..=5).contains(&wd) {
             count += 1;
         }
     }
-    count
+    count.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 /// One month of an amortisation schedule.
@@ -1257,12 +1550,18 @@ pub fn npv(rate: f64, cash_flows: &[f64]) -> Option<f64> {
     {
         return None;
     }
-    // Horner from the last flow: stable and O(n).
-    let mut acc = 0.0;
+    // Horner from the last flow: stable and O(n). The
+    // accumulator is a scaled float (mantissa plus a wide
+    // exponent) because a suffix partial sum can overflow
+    // f64 although later flows cancel it back into range:
+    // [1e308, 1e308, -1e308, -1e308] at rate 0 is exactly
+    // 0, not a refusal. A result that truly overflows
+    // still converts to `None`.
+    let mut acc = ScaledFloat::zero();
     for cf in cash_flows.iter().rev() {
-        acc = acc / (1.0 + rate) + cf;
+        acc = acc.div_f64(1.0 + rate).add(ScaledFloat::from_f64(*cf));
     }
-    acc.is_finite().then_some(acc)
+    acc.to_f64()
 }
 
 /// Internal rate of return: the per-period rate where NPV is
@@ -1373,7 +1672,7 @@ pub fn normal_inverse_cdf(p: f64) -> Option<f64> {
         (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
             / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
     } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        let q = (-2.0 * (-p).ln_1p()).sqrt();
         -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
             / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
     };
@@ -1386,16 +1685,16 @@ pub fn normal_inverse_cdf(p: f64) -> Option<f64> {
 pub const MAX_POISSON_LAMBDA: f64 = 100_000.0;
 
 pub fn poisson_pmf(lambda: f64, k: u32) -> Option<f64> {
-    if !lambda.is_finite() || lambda < 0.0 || lambda > MAX_POISSON_LAMBDA {
+    // Cap first: the ln-factorial sum used to run over
+    // 2..=k before this check, so k = u32::MAX burned
+    // billions of ln evaluations to return None.
+    if !lambda.is_finite() || lambda < 0.0 || lambda > MAX_POISSON_LAMBDA || k > MAX_BINOMIAL_N {
         return None;
     }
     if lambda == 0.0 {
         return Some(if k == 0 { 1.0 } else { 0.0 });
     }
-    let ln_fact: f64 = (2..=k).map(|i| (i as f64).ln()).sum();
-    if k > MAX_BINOMIAL_N {
-        return None;
-    }
+    let ln_fact = ln_gamma(k as f64 + 1.0)?;
     Some(
         (-lambda + k as f64 * lambda.ln() - ln_fact)
             .exp()
@@ -1419,12 +1718,20 @@ pub fn poisson_cdf(lambda: f64, k: u32) -> Option<f64> {
         }
         Some(total.clamp(0.0, 1.0))
     } else {
-        let mut term = poisson_pmf(lambda, k + 1)?;
+        // pmf(k + 1) by recurrence from pmf(k): k may sit at
+        // the PMF cap, where evaluating pmf(k + 1) directly
+        // would refuse the whole CDF.
+        let mut term = poisson_pmf(lambda, k)? * lambda / (k as f64 + 1.0);
         let mut tail = term;
         let mut i = k + 1;
-        // Tail terms shrink once i > lambda; bound the walk.
-        while term > 1e-18 && i < MAX_BINOMIAL_N {
+        // Tail terms shrink once i > lambda. Bound the walk
+        // by steps, not by the PMF cap: at lambda ~ k ~ cap
+        // half the mass lies past the cap index, and stopping
+        // there reported cdf(99999, 99999) ~= 0.999.
+        let mut steps = 0u32;
+        while term > 1e-18 && steps < 300_000 {
             i += 1;
+            steps += 1;
             term *= lambda / i as f64;
             tail += term;
         }
@@ -1445,128 +1752,12 @@ fn ln_gamma(x: f64) -> Option<f64> {
     crate::engine::lgamma(x).ok()
 }
 
-/// Continued fraction for the incomplete beta function.
-fn beta_continued_fraction(a: f64, b: f64, x: f64) -> Option<f64> {
-    const MAX_ITER: usize = 200;
-    const EPS: f64 = 3e-14;
-    const TINY: f64 = 1e-300;
-    let qab = a + b;
-    let qap = a + 1.0;
-    let qam = a - 1.0;
-    let mut c = 1.0;
-    let mut d = 1.0 - qab * x / qap;
-    if d.abs() < TINY {
-        d = TINY;
-    }
-    d = 1.0 / d;
-    let mut h = d;
-    for m in 1..=MAX_ITER {
-        let m = m as f64;
-        let m2 = 2.0 * m;
-        let aa = m * (b - m) * x / ((qam + m2) * (a + m2));
-        d = 1.0 + aa * d;
-        if d.abs() < TINY {
-            d = TINY;
-        }
-        c = 1.0 + aa / c;
-        if c.abs() < TINY {
-            c = TINY;
-        }
-        d = 1.0 / d;
-        h *= d * c;
-        let aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
-        d = 1.0 + aa * d;
-        if d.abs() < TINY {
-            d = TINY;
-        }
-        c = 1.0 + aa / c;
-        if c.abs() < TINY {
-            c = TINY;
-        }
-        d = 1.0 / d;
-        let delta = d * c;
-        h *= delta;
-        if (delta - 1.0).abs() < EPS {
-            return h.is_finite().then_some(h);
-        }
-    }
-    None
-}
-
 /// Regularised incomplete beta I_x(a, b), a/b > 0, x in [0, 1].
+/// Delegates to the applied kernel, which handles the
+/// large-shape regimes (Stirling front factor, step limit)
+/// this module's old copy overflowed or refused on.
 fn regularized_beta(x: f64, a: f64, b: f64) -> Option<f64> {
-    if !(0.0..=1.0).contains(&x) || a <= 0.0 || b <= 0.0 {
-        return None;
-    }
-    if x == 0.0 {
-        return Some(0.0);
-    }
-    if x == 1.0 {
-        return Some(1.0);
-    }
-    let bt =
-        (ln_gamma(a + b)? - ln_gamma(a)? - ln_gamma(b)? + a * x.ln() + b * (1.0 - x).ln()).exp();
-    if !bt.is_finite() {
-        return None;
-    }
-    // Evaluate on whichever side the fraction converges fast.
-    let v = if x < (a + 1.0) / (a + b + 2.0) {
-        bt * beta_continued_fraction(a, b, x)? / a
-    } else {
-        1.0 - bt * beta_continued_fraction(b, a, 1.0 - x)? / b
-    };
-    v.is_finite().then(|| v.clamp(0.0, 1.0))
-}
-
-/// Regularised lower incomplete gamma P(a, x), a > 0, x >= 0:
-/// series below a + 1, continued fraction for Q above it.
-fn regularized_gamma_p(a: f64, x: f64) -> Option<f64> {
-    if a <= 0.0 || x < 0.0 || !a.is_finite() || !x.is_finite() {
-        return None;
-    }
-    if x == 0.0 {
-        return Some(0.0);
-    }
-    let gln = ln_gamma(a)?;
-    if x < a + 1.0 {
-        let (mut ap, mut sum, mut del) = (a, 1.0 / a, 1.0 / a);
-        for _ in 0..1000 {
-            ap += 1.0;
-            del *= x / ap;
-            sum += del;
-            if del.abs() < sum.abs() * 1e-15 {
-                break;
-            }
-        }
-        let v = sum * (-x + a * x.ln() - gln).exp();
-        v.is_finite().then(|| v.clamp(0.0, 1.0))
-    } else {
-        const TINY: f64 = 1e-300;
-        let mut b = x + 1.0 - a;
-        let mut c = 1.0 / TINY;
-        let mut d = 1.0 / b;
-        let mut h = d;
-        for i in 1..1000 {
-            let an = -(i as f64) * (i as f64 - a);
-            b += 2.0;
-            d = an * d + b;
-            if d.abs() < TINY {
-                d = TINY;
-            }
-            c = b + an / c;
-            if c.abs() < TINY {
-                c = TINY;
-            }
-            d = 1.0 / d;
-            let delta = d * c;
-            h *= delta;
-            if (delta - 1.0).abs() < 1e-15 {
-                break;
-            }
-        }
-        let q = (-x + a * x.ln() - gln).exp() * h;
-        q.is_finite().then(|| (1.0 - q).clamp(0.0, 1.0))
-    }
+    crate::applied::regularized_incomplete_beta(x, a, b)
 }
 
 /// Student-t CDF at `t` with `df` degrees of freedom
@@ -1579,8 +1770,30 @@ pub fn student_t_cdf(t: f64, df: f64) -> Option<f64> {
     if t == 0.0 {
         return Some(0.5);
     }
-    let x = df / (df + t * t);
-    let ib = regularized_beta(x, df / 2.0, 0.5)?;
+    // x = 1 / (1 + (t/sqrt(df))^2) in log form: t*t
+    // overflowed at |t| > 1e154, zeroing representable
+    // tails (student_t_cdf(-1e200, 1) ~ 3.18e-201).
+    let log_ratio = 2.0 * (t.abs().ln() - 0.5 * df.ln());
+    let x = if log_ratio > 0.0 {
+        (-log_ratio).exp() / (1.0 + (-log_ratio).exp())
+    } else {
+        1.0 / (1.0 + log_ratio.exp())
+    };
+    let ib = if x < 1e-8 {
+        // I_x(a, 1/2) ~ x^a / (a B(a, 1/2)) for tiny x, in
+        // log form: x itself underflows for |t| > 1e154
+        // although the tail probability is representable.
+        let a = df / 2.0;
+        let ln_x = if log_ratio > 0.0 {
+            -log_ratio - (-log_ratio).exp().ln_1p()
+        } else {
+            -log_ratio.exp().ln_1p()
+        };
+        let ln_beta = ln_gamma(a)? + ln_gamma(0.5)? - ln_gamma(a + 0.5)?;
+        (a * ln_x - a.ln() - ln_beta).exp()
+    } else {
+        regularized_beta(x, df / 2.0, 0.5)?
+    };
     Some(if t > 0.0 { 1.0 - 0.5 * ib } else { 0.5 * ib })
 }
 
@@ -1594,26 +1807,29 @@ pub fn student_t_inverse_cdf(p: f64, df: f64) -> Option<f64> {
     if p == 0.5 {
         return Some(0.0);
     }
-    if p < 0.5 {
-        return student_t_inverse_cdf(1.0 - p, df).map(|v| -v);
-    }
+    // Bisect on the tail probability q = min(p, 1-p) via
+    // cdf(-t): recursing on 1 - p rounded to 1 for
+    // p = 1e-17 (refusing a Cauchy quantile of -3.18e16),
+    // and the old hi cap refused p = 1 - 1e-13 outright.
+    // 1 - p is exact for p > 1/2 (Sterbenz), so q is exact.
+    let (q, sign) = if p < 0.5 { (p, -1.0) } else { (1.0 - p, 1.0) };
     let (mut lo, mut hi) = (0.0f64, 1.0f64);
-    while student_t_cdf(hi, df)? < p {
+    while student_t_cdf(-hi, df)? > q {
         lo = hi;
         hi *= 2.0;
-        if hi > 1e12 {
+        if !hi.is_finite() {
             return None;
         }
     }
     for _ in 0..200 {
-        let mid = 0.5 * (lo + hi);
-        if student_t_cdf(mid, df)? < p {
+        let mid = lo + 0.5 * (hi - lo);
+        if student_t_cdf(-mid, df)? > q {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    Some(0.5 * (lo + hi))
+    Some(sign * (lo + 0.5 * (hi - lo)))
 }
 
 /// Chi-square CDF at `x` with `df` degrees of freedom.
@@ -1621,7 +1837,10 @@ pub fn chi_square_cdf(x: f64, df: f64) -> Option<f64> {
     if !x.is_finite() || x < 0.0 || !(df > 0.0 && df <= 1e6) {
         return None;
     }
-    regularized_gamma_p(df / 2.0, x / 2.0)
+    // Delegate to the hardened applied kernel: the local
+    // copy's 1000-term series truncated at large df
+    // (chi_square_cdf(999998, 1e6) read 0.4213 for 0.4996).
+    crate::applied::regularized_gamma_p(df / 2.0, x / 2.0)
 }
 
 /// Two-sided t confidence interval for the mean at the given
@@ -1639,9 +1858,18 @@ pub fn mean_confidence_interval(values: &[f64], confidence: f64) -> Option<(f64,
         return Some((s.mean, s.mean));
     }
     let tcrit = student_t_inverse_cdf(0.5 + confidence / 2.0, (values.len() - 1) as f64)?;
-    let margin = tcrit * sd / (values.len() as f64).sqrt();
-    let (lo, hi) = (s.mean - margin, s.mean + margin);
-    (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    // Scaled arithmetic for the margin and endpoints:
+    // tcrit * sd overflows for sd ~ 1e308 although dividing
+    // by sqrt(n) brings the margin back into range (and a
+    // huge tcrit with a tiny sd is the mirror image). An
+    // endpoint that truly overflows still refuses.
+    let margin = ScaledFloat::from_f64(tcrit)
+        .mul(ScaledFloat::from_f64(sd))
+        .div_f64((values.len() as f64).sqrt());
+    let mean = ScaledFloat::from_f64(s.mean);
+    let lo = mean.sub(margin).to_f64()?;
+    let hi = mean.add(margin).to_f64()?;
+    Some((lo, hi))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1675,14 +1903,27 @@ pub fn one_sample_t_test(values: &[f64], mu: f64) -> Option<TTest> {
     if values.len() < 2 || !mu.is_finite() {
         return None;
     }
-    let s = summarize(values)?;
+    // Scale by an exact power of two first: the statistic is
+    // scale-invariant, but the sample sd overflows at 1e200
+    // scale and underflows to zero at 1e-200.
+    let max_abs = values.iter().fold(mu.abs(), |m, v| m.max(v.abs()));
+    if !max_abs.is_finite() {
+        return None;
+    }
+    let exp = if max_abs > 0.0 {
+        exponent_of(max_abs)
+    } else {
+        0
+    };
+    let scaled: Vec<f64> = values.iter().map(|v| scalbn(*v, -exp)).collect();
+    let s = summarize(&scaled)?;
     let sd = s.stdev_sample?;
     if sd == 0.0 {
         return None;
     }
-    let diff = s.mean - mu;
+    let diff = s.mean - scalbn(mu, -exp);
     let t = diff / (sd / (values.len() as f64).sqrt());
-    t_test_result(t, (values.len() - 1) as f64, diff)
+    t_test_result(t, (values.len() - 1) as f64, scalbn(diff, exp))
 }
 
 /// Welch's two-sample t test (unequal variances), with the
@@ -1692,7 +1933,22 @@ pub fn welch_t_test(a: &[f64], b: &[f64]) -> Option<TTest> {
     if a.len() < 2 || b.len() < 2 {
         return None;
     }
-    let (sa, sb) = (summarize(a)?, summarize(b)?);
+    // Common exact power-of-two scale for both samples: the
+    // statistic/df are scale-invariant, but sample variances
+    // overflow at 1e200 scale and underflow to zero at
+    // 1e-200, refusing identical samples.
+    let max_abs = a.iter().chain(b.iter()).fold(0.0f64, |m, v| m.max(v.abs()));
+    if !max_abs.is_finite() {
+        return None;
+    }
+    let exp = if max_abs > 0.0 {
+        exponent_of(max_abs)
+    } else {
+        0
+    };
+    let scaled_a: Vec<f64> = a.iter().map(|v| scalbn(*v, -exp)).collect();
+    let scaled_b: Vec<f64> = b.iter().map(|v| scalbn(*v, -exp)).collect();
+    let (sa, sb) = (summarize(&scaled_a)?, summarize(&scaled_b)?);
     let (va, vb) = (sa.variance_sample?, sb.variance_sample?);
     if !va.is_finite() || !vb.is_finite() || (va == 0.0 && vb == 0.0) {
         return None;
@@ -1703,7 +1959,7 @@ pub fn welch_t_test(a: &[f64], b: &[f64]) -> Option<TTest> {
     let diff = sa.mean - sb.mean;
     let t = diff / se2.sqrt();
     let df = se2 * se2 / (qa * qa / (na - 1.0) + qb * qb / (nb - 1.0));
-    t_test_result(t, df, diff)
+    t_test_result(t, df, scalbn(diff, exp))
 }
 
 /// Chi-square goodness-of-fit: returns (statistic, df,
@@ -1724,7 +1980,9 @@ pub fn chi_square_goodness_of_fit(observed: &[f64], expected: &[f64]) -> Option<
     let statistic: f64 = observed
         .iter()
         .zip(expected.iter())
-        .map(|(o, e)| (o - e) * (o - e) / e)
+        // Divide before squaring: (1e200)^2 overflows
+        // although (o-e)^2/e = 1e200 is representable.
+        .map(|(o, e)| (o - e) * ((o - e) / e))
         .sum();
     if !statistic.is_finite() {
         return None;
@@ -1765,7 +2023,7 @@ pub fn geometric_pmf(k: u32, p: f64) -> Option<f64> {
         return Some(if k == 1 { 1.0 } else { 0.0 });
     }
     Some(
-        (p.ln() + (k - 1) as f64 * (1.0 - p).ln())
+        (p.ln() + (k - 1) as f64 * (-p).ln_1p())
             .exp()
             .clamp(0.0, 1.0),
     )
@@ -1802,7 +2060,7 @@ pub fn negative_binomial_pmf(k: u32, r: u32, p: f64) -> Option<f64> {
     }
     let ln_coeff = ln_gamma((k + r) as f64)? - ln_gamma(r as f64)? - ln_gamma((k + 1) as f64)?;
     Some(
-        (ln_coeff + r as f64 * p.ln() + k as f64 * (1.0 - p).ln())
+        (ln_coeff + r as f64 * p.ln() + k as f64 * (-p).ln_1p())
             .exp()
             .clamp(0.0, 1.0),
     )
@@ -1925,7 +2183,18 @@ pub fn weibull_cdf(x: f64, shape: f64, scale: f64) -> Option<f64> {
     if x <= 0.0 {
         return Some(0.0);
     }
-    let t = (x / scale).powf(shape);
+    let ratio = x / scale;
+    let t = if ratio > 0.0 && ratio.is_finite() {
+        ratio.powf(shape)
+    } else {
+        // x / scale itself over/underflowed, but a tiny
+        // shape can still rescue a moderate (x/scale)^shape:
+        // x = 1e308, scale = 5e-324, shape = 1e-300 gives
+        // t ~ 1 and a CDF of 1 - 1/e. Form t in log space.
+        // (A log t past the exp range saturates the CDF at
+        // 1 or 0, which the clamp below reports honestly.)
+        (shape * (x.ln() - scale.ln())).exp()
+    };
     if !t.is_finite() {
         return Some(1.0);
     }
@@ -1941,7 +2210,17 @@ pub fn f_cdf(f: f64, d1: f64, d2: f64) -> Option<f64> {
     if f <= 0.0 {
         return Some(0.0);
     }
-    let x = (d1 * f) / (d1 * f + d2);
+    // x = d1 f / (d1 f + d2) via the log ratio: (d2/d1)/f
+    // overflowed to inf (x read 0) for small d1 and tiny f,
+    // although x itself is a representable subnormal and
+    // the CDF is moderate.
+    let e = d2.ln() - d1.ln() - f.ln();
+    let x = if e > 0.0 {
+        let t = (-e).exp();
+        t / (1.0 + t)
+    } else {
+        1.0 / (1.0 + e.exp())
+    };
     regularized_beta(x, d1 / 2.0, d2 / 2.0)
 }
 
@@ -1988,11 +2267,16 @@ pub fn one_way_anova(groups: &[&[f64]]) -> Option<Anova> {
         return None;
     }
     // Scale by the largest deviation so squares stay in range;
-    // F and eta-squared are scale-invariant.
+    // F and eta-squared are scale-invariant. Deviations are
+    // formed on halved values: v - grand itself overflows
+    // for opposite-signed extremes (v = -1.7e308 against a
+    // positive grand mean), which refused a computable F.
+    // Halving is exact and the common factor cancels in
+    // both F and eta-squared.
     let scale = groups
         .iter()
         .flat_map(|g| g.iter())
-        .map(|v| (v - grand).abs())
+        .map(|v| (v / 2.0 - grand / 2.0).abs())
         .fold(0.0f64, f64::max);
     if scale == 0.0 || !scale.is_finite() {
         return None;
@@ -2000,10 +2284,10 @@ pub fn one_way_anova(groups: &[&[f64]]) -> Option<Anova> {
     let mut ss_between = 0.0f64;
     let mut ss_within = 0.0f64;
     for (g, s) in groups.iter().zip(summaries.iter()) {
-        let dm = (s.mean - grand) / scale;
+        let dm = (s.mean / 2.0 - grand / 2.0) / scale;
         ss_between += s.count as f64 * dm * dm;
         for v in *g {
-            let d = (v - s.mean) / scale;
+            let d = (v / 2.0 - s.mean / 2.0) / scale;
             ss_within += d * d;
         }
     }
@@ -2064,36 +2348,41 @@ pub fn quadratic_roots(a: f64, b: f64, c: f64) -> Option<QuadraticRoots> {
         let r = -c / b;
         return r.is_finite().then_some(QuadraticRoots::Linear(r));
     }
-    // Scale coefficients only when b*b / 4ac could overflow
-    // or underflow: the roots are unchanged by a common
-    // factor, but unconditional scaling would round exact
-    // textbook cases (x^2 - 3x + 2) off their exact roots.
-    let scale = a.abs().max(b.abs()).max(c.abs());
-    let (a, b, c) = if scale > 1e100 || scale < 1e-100 {
-        (a / scale, b / scale, c / scale)
-    } else {
-        (a, b, c)
-    };
-    let disc = b * b - 4.0 * a * c;
-    if disc > 0.0 {
+    // Discriminant and roots in scaled arithmetic
+    // (mantissa plus a wide exponent): a common-factor
+    // rescaling cannot cover coefficients at disparate
+    // scales, where 4ac underflows to -0 and fabricates a
+    // double root (a = 5e-324, c = -1e-100 has roots near
+    // +/-4.5e111), or one coefficient flushes to zero when
+    // the others are scaled down. Scaled products keep
+    // every coefficient's mantissa intact, so textbook
+    // cases keep their exact roots, and a root that truly
+    // overflows f64 still refuses.
+    let (sa, sb, sc) = (
+        ScaledFloat::from_f64(a),
+        ScaledFloat::from_f64(b),
+        ScaledFloat::from_f64(c),
+    );
+    let disc = sb.mul(sb).sub(sa.mul(sc).mul_f64(4.0));
+    if disc.is_zero() {
+        let r = sb.neg().div(sa.mul_f64(2.0)).to_f64()?;
+        Some(QuadraticRoots::Double(r))
+    } else if !disc.is_negative() {
         let sqrt_disc = disc.sqrt();
+        // Cancellation-safe q, as before.
         let q = if b >= 0.0 {
-            -0.5 * (b + sqrt_disc)
+            sb.add(sqrt_disc)
         } else {
-            -0.5 * (b - sqrt_disc)
-        };
-        let (r1, r2) = (q / a, c / q);
-        if !r1.is_finite() || !r2.is_finite() {
-            return None;
+            sb.sub(sqrt_disc)
         }
+        .mul_f64(-0.5);
+        let r1 = q.div(sa).to_f64()?;
+        let r2 = sc.div(q).to_f64()?;
         Some(QuadraticRoots::TwoReal(r1.min(r2), r1.max(r2)))
-    } else if disc == 0.0 {
-        let r = -b / (2.0 * a);
-        r.is_finite().then_some(QuadraticRoots::Double(r))
     } else {
-        let re = -b / (2.0 * a);
-        let im = (-disc).sqrt() / (2.0 * a.abs());
-        (re.is_finite() && im.is_finite()).then_some(QuadraticRoots::Complex { re, im })
+        let re = sb.neg().div(sa.mul_f64(2.0)).to_f64()?;
+        let im = disc.neg().sqrt().div(sa.abs().mul_f64(2.0)).to_f64()?;
+        Some(QuadraticRoots::Complex { re, im })
     }
 }
 
@@ -2178,13 +2467,25 @@ pub fn best_rational(x: f64, max_denominator: u64) -> Option<(i64, i64)> {
         let q = a * q1 + q2;
         if q > cap {
             // Best semiconvergent within the cap:
-            // k = floor((cap + q2) / q1), candidate
+            // k = floor((cap - q2) / q1) (the + form
+            // overshot the cap: 3/8 for a cap of 5), candidate
             // (k*p1 + p2) / (k*q1 + q2); keep whichever of it
             // and the last convergent is closer to x.
             if q1 > 0 {
-                let k = (cap + q2) / q1;
+                let k = (cap - q2) / q1;
                 if k >= 1 {
                     let (sp, sq) = (k * p1 + p2, k * q1 + q2);
+                    // Clamp the numerator to the i64 range
+                    // before comparing: an unclamped
+                    // semiconvergent past i64 used to return
+                    // None although a representable answer
+                    // exists.
+                    let limit = if sign < 0 {
+                        (i64::MAX as i128) + 1
+                    } else {
+                        i64::MAX as i128
+                    };
+                    let sp = sp.min(limit);
                     let err_conv = (target - p1 as f64 / q1 as f64).abs();
                     let err_semi = (target - sp as f64 / sq as f64).abs();
                     if err_semi < err_conv {
@@ -2206,14 +2507,32 @@ pub fn best_rational(x: f64, max_denominator: u64) -> Option<(i64, i64)> {
         }
     }
     if q1 == 0 {
-        // x itself is past the exact-integer range; the cap
-        // still bounds q, so report the nearest integer over 1
-        // only when that integer is representable in i64.
-        return i64::try_from(sign * (target.round() as i128))
-            .ok()
-            .map(|p| (p, 1));
+        // x itself is past the exact-integer range. The best
+        // representable p/q is the nearest integer over 1,
+        // clamped to the i64 numerator range (the negative
+        // side reaches one further, to i64::MIN): returning
+        // None here contradicted the documented contract
+        // (None only for non-finite x / zero cap) although
+        // (i64::MAX, 1) is the closest answer the return
+        // type can express for e.g. x = 1e19.
+        let limit = if sign < 0 {
+            (i64::MAX as i128) + 1
+        } else {
+            i64::MAX as i128
+        };
+        let p = (target.round() as i128).min(limit);
+        return i64::try_from(sign * p).ok().map(|p| (p, 1));
     }
-    i64::try_from(sign * p1).ok().zip(i64::try_from(q1).ok())
+    // A convergent numerator past i64 (huge x with a small
+    // denominator cap) clamps the same way instead of
+    // refusing: q is already within the cap.
+    let limit = if sign < 0 {
+        (i64::MAX as i128) + 1
+    } else {
+        i64::MAX as i128
+    };
+    let p = p1.min(limit);
+    i64::try_from(sign * p).ok().zip(i64::try_from(q1).ok())
 }
 
 #[cfg(test)]

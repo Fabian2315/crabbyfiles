@@ -912,8 +912,8 @@ impl Decoder for FlacDecoder {
                 // reports a position nothing has verified.
                 // At the declared total there is no frame to
                 // validate.
-                let pending_frames = (self.pending.len() - self.pending_pos)
-                    / self.format.channels.max(1) as usize;
+                let pending_frames =
+                    (self.pending.len() - self.pending_pos) / self.format.channels.max(1) as usize;
                 if pending_frames > 0 || self.total_samples == Some(target) {
                     break;
                 }

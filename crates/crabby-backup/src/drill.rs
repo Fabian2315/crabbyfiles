@@ -125,6 +125,21 @@ impl Default for DrillPolicy {
     }
 }
 
+/// Canonical policy number: digits only, no sign, no leading
+/// zeros. `+5`/`05` parse in Rust but are not spellings the
+/// policy writers emit; accepting them lets a spliced file
+/// smuggle values past a reader that compares text.
+fn parse_policy_u64(v: &str) -> Option<u64> {
+    if v.is_empty()
+        || v.len() > 20
+        || !v.bytes().all(|b| b.is_ascii_digit())
+        || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse().ok()
+}
+
 impl DrillPolicy {
     pub fn validate(&self) -> Result<(), String> {
         if self.interval_days == 0 || self.interval_days > 3_650 {
@@ -161,21 +176,31 @@ impl DrillPolicy {
         }
         let mut policy = Self::default();
         let mut seen: Vec<&str> = Vec::new();
-        for raw in text.lines() {
-            let line = raw.trim();
+        for line in text.lines() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
+            // Exact `key=value` only (proof130): writers emit
+            // no padding, and trim-repair would let a spliced
+            // line carry a second spelling past a reader that
+            // compares text. A single CRLF is line ending, not
+            // padding; doubled CR stays in the line and fails.
+            if line.trim() != line {
+                return Err(format!("padded drill policy line {line:?}"));
+            }
             let (key, value) = line
                 .split_once('=')
-                .ok_or_else(|| format!("drill policy line without '=': {line:?}"))?;
-            let (key, value) = (key.trim(), value.trim());
+                .ok_or_else(|| format!("bad drill policy line {line:?}"))?;
+            if key.trim() != key || value.trim() != value {
+                return Err(format!("padded drill policy line {line:?}"));
+            }
             if seen.contains(&key) {
                 return Err(format!("duplicate drill policy key {key:?}"));
             }
             seen.push(key);
             let num = |v: &str| -> Result<u64, String> {
-                v.parse::<u64>()
+                parse_policy_u64(v)
+                    .ok_or(())
                     .map_err(|_| format!("drill policy {key} is not a number: {v:?}"))
             };
             let boolean = |v: &str| -> Result<bool, String> {
@@ -207,6 +232,11 @@ impl DrillPolicy {
                 "max_drill_secs" => policy.max_drill_secs = Some(num(value)?),
                 other => return Err(format!("unknown drill policy key {other:?}")),
             }
+        }
+        if seen.is_empty() {
+            // An empty/comment-only file is a truncated policy,
+            // not a request for defaults.
+            return Err("empty drill policy text".into());
         }
         policy.validate()?;
         Ok(policy)
@@ -491,9 +521,8 @@ impl DrillPlan {
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.chars().count() <= MAX_ID_CHARS
-        && !id
-            .chars()
-            .any(|c| c.is_control() || c == '\u{202e}' || c == '\u{2066}')
+        && !id.chars().any(|c| c.is_control())
+        && !crate::has_invisible_format(id)
 }
 
 /// Merge duplicate ids keep-worst: verification failure and
@@ -1090,7 +1119,7 @@ impl DrillRecord {
             if s == "-" {
                 Some(None)
             } else {
-                s.parse().ok().map(Some)
+                crate::parse_canonical_u64(s).map(Some)
             }
         }
         let p: Vec<&str> = line.split('\t').collect();
@@ -1104,16 +1133,16 @@ impl DrillRecord {
             _ => return None,
         };
         let record = Self {
-            finished_unix: p[1].parse().ok()?,
+            finished_unix: crate::parse_canonical_u64(p[1])?,
             point_id: p[2].to_string(),
             verdict,
-            expected_files: p[4].parse().ok()?,
+            expected_files: crate::parse_canonical_u64(p[4])?,
             restored_files: opt(p[5])?,
-            expected_bytes: p[6].parse().ok()?,
+            expected_bytes: crate::parse_canonical_u64(p[6])?,
             restored_bytes: opt(p[7])?,
             checksum_mismatches: opt(p[8])?,
-            sample_checked: p[9].parse().ok()?,
-            sample_failed: p[10].parse().ok()?,
+            sample_checked: crate::parse_canonical_u64(p[9])?,
+            sample_failed: crate::parse_canonical_u64(p[10])?,
             duration_secs: opt(p[11])?,
         };
         // A line claiming a pass its own measurements refute
@@ -1213,7 +1242,7 @@ pub fn load_drill_history(job_dir: &std::path::Path) -> Vec<DrillRecord> {
     {
         return Vec::new();
     }
-    let Ok(mut file) = std::fs::File::open(&path) else {
+    let Ok(mut file) = crate::open_regular_no_follow(&path) else {
         return Vec::new();
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -1318,6 +1347,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn proof79_drill_record_canonical_numbers() {
+        let good = "drill1\t10\tp1\tpassed\t2\t2\t3\t3\t0\t1\t0\t5";
+        assert!(DrillRecord::from_line(good).is_some());
+        for bad in [
+            good.replace("\t10\t", "\t010\t"),
+            good.replace("\t2\t2\t", "\t02\t2\t"),
+            good.replace("\t0\t1\t0\t5", "\t00\t1\t0\t5"),
+            good.replace("\t5", "\t+5"),
+        ] {
+            assert!(DrillRecord::from_line(&bad).is_none(), "{bad:?}");
+        }
+    }
     #[test]
     fn never_drilled_is_run_now_and_selects_never_drilled_oldest() {
         let mut recent = point("recent", 1);
@@ -1712,5 +1754,31 @@ mod tests {
         assert!(load_drill_history(&dir).is_empty());
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "x");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof16_policy_empty_and_noncanonical_numbers_refused() {
+        assert!(DrillPolicy::from_text("").is_err());
+        assert!(DrillPolicy::from_text("# only a comment\n").is_err());
+        assert!(DrillPolicy::from_text("interval_days=+30\n").is_err());
+        assert!(DrillPolicy::from_text("interval_days=030\n").is_err());
+        assert!(DrillPolicy::from_text("interval_days=30\n").is_ok());
+    }
+    #[test]
+    fn proof130_policy_text_exact_no_trim_repair() {
+        for bad in [
+            " interval_days=30\n",
+            "interval_days=30 \n",
+            "interval_days =30\n",
+            "interval_days= 30\n",
+            "\tinterval_days=30\n",
+            "interval_days=30\r\r\n",
+            " # comment\ninterval_days=30\n",
+            "\u{feff}interval_days=30\n",
+            "interval_days\u{200b}=30\n",
+            " \ninterval_days=30\n",
+        ] {
+            assert!(DrillPolicy::from_text(bad).is_err(), "{bad:?}");
+        }
+        assert!(DrillPolicy::from_text("# comment\n\ninterval_days=30\n").is_ok());
     }
 }

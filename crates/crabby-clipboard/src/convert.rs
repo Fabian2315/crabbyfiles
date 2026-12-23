@@ -551,7 +551,7 @@ pub fn parse_datetime(text: &str) -> Result<i64, String> {
     // Bare integer: seconds, or milliseconds when too large
     // to be a plausible seconds value (past year 33658).
     if let Ok(value) = t.parse::<i64>() {
-        if value.abs() >= 100_000_000_000 {
+        if value.unsigned_abs() >= 100_000_000_000 {
             return Ok(value / 1000);
         }
         return Ok(value);
@@ -588,19 +588,30 @@ pub fn parse_datetime(text: &str) -> Result<i64, String> {
             .parse()
             .map_err(|_| format!("bad minute in {t:?}"))?;
         let second: i64 = if bits.len() == 3 {
-            bits[2]
-                .split('.')
-                .next()
-                .unwrap_or("0")
-                .parse()
-                .map_err(|_| format!("bad second in {t:?}"))?
+            // Optional fractional seconds: `.` must be
+            // followed by digits only. `.garbage` is not a
+            // fraction to silently drop.
+            let (secs, fraction) = match bits[2].split_once('.') {
+                Some((secs, fraction)) => (secs, Some(fraction)),
+                None => (bits[2], None),
+            };
+            if let Some(fraction) = fraction {
+                if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!("bad fractional seconds in {t:?}"));
+                }
+            }
+            secs.parse().map_err(|_| format!("bad second in {t:?}"))?
         } else {
             0
         };
-        if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..=60).contains(&second) {
+        // Leap second `:60` is refused, not clamped to
+        // `:59`: silently moving the instant by a second
+        // is a reinterpretation, and no civil date here
+        // can prove the leap actually occurred.
+        if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&second) {
             return Err(format!("time out of range in {t:?}"));
         }
-        seconds += hour * 3600 + minute * 60 + second.min(59) - offset_secs;
+        seconds += hour * 3600 + minute * 60 + second - offset_secs;
     }
     Ok(seconds)
 }
@@ -615,14 +626,27 @@ fn parse_offset(time: &str) -> Result<(&str, i64), String> {
     if let Some(pos) = time.rfind(['+', '-']) {
         if pos > 0 {
             let offset = &time[pos..];
-            let digits: String = offset[1..].chars().filter(|c| *c != ':').collect();
-            if digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()) {
+            // Exactly `±HH:MM` or `±HHMM`. Stripping every
+            // ':' first would reinterpret `+1:234` as
+            // `+12:34`; that is a different offset, not a
+            // spelling of one.
+            let body = &offset[1..];
+            let digits: Option<String> = if body.len() == 5 && body.as_bytes()[2] == b':' {
+                Some(format!("{}{}", &body[..2], &body[3..]))
+            } else if body.len() == 4 {
+                Some(body.to_string())
+            } else {
+                None
+            };
+            if let Some(digits) = digits.filter(|d| d.bytes().all(|b| b.is_ascii_digit())) {
                 let hours: i64 = digits[..2].parse().map_err(|_| "bad offset")?;
                 let minutes: i64 = digits[2..].parse().map_err(|_| "bad offset")?;
-                if hours > 14 || minutes > 59 {
+                let sign = if offset.starts_with('-') { -1 } else { 1 };
+                // Civil offsets run -12:00..=+14:00.
+                let limit = if sign < 0 { 12 } else { 14 };
+                if hours > limit || minutes > 59 || (hours == limit && minutes > 0) {
                     return Err(format!("offset {offset} out of range"));
                 }
-                let sign = if offset.starts_with('-') { -1 } else { 1 };
                 return Ok((&time[..pos], sign * (hours * 3600 + minutes * 60)));
             }
             return Err(format!("bad offset in {time:?}"));
@@ -672,9 +696,12 @@ pub fn parse_duration(text: &str) -> Result<i64, String> {
         let parts: Vec<&str> = t.split(':').collect();
         if parts.len() == 2 || parts.len() == 3 {
             let mut total: i64 = 0;
-            for part in &parts {
+            for (idx, part) in parts.iter().enumerate() {
                 let value: i64 = part.parse().map_err(|_| format!("bad duration {t:?}"))?;
-                if value < 0 {
+                // Only the leading component may exceed 59
+                // (`90:00` is 90 minutes); `90:90` is not a
+                // clock duration to reinterpret as 91:30.
+                if value < 0 || (idx > 0 && value >= 60) {
                     return Err(format!("bad duration {t:?}"));
                 }
                 total = total
@@ -687,17 +714,35 @@ pub fn parse_duration(text: &str) -> Result<i64, String> {
         return Err(format!("bad duration {t:?}"));
     }
     let upper = t.to_ascii_uppercase();
+    let iso = upper.starts_with('P');
     let body = upper.strip_prefix('P').unwrap_or(&upper);
     let mut total: f64 = 0.0;
     let mut matched = false;
     let mut chars = body.chars().peekable();
-    let mut in_time = !upper.starts_with('P');
+    let mut in_time = !iso;
+    let mut seen_t = false;
+    let mut matched_in_time = false;
+    let mut seen_week = false;
+    let mut seen_fraction = false;
+    // ISO components must appear once, in order, on the
+    // correct side of `T`: `P1M` is a month (no fixed
+    // length in seconds, refused rather than read as a
+    // minute) and `P1D2H` is missing its `T`.
+    let mut last_rank: Option<u8> = None;
     while let Some(c) = chars.next() {
-        if c == 'T' {
+        if c == 'T' && iso {
+            if seen_t {
+                return Err(format!("bad duration {t:?}"));
+            }
+            seen_t = true;
             in_time = true;
+            last_rank = None;
             continue;
         }
         if c.is_whitespace() || c == ',' {
+            if iso {
+                return Err(format!("bad duration {t:?}"));
+            }
             continue;
         }
         if !c.is_ascii_digit() && c != '.' {
@@ -732,15 +777,52 @@ pub fn parse_duration(text: &str) -> Result<i64, String> {
         if unit.is_empty() {
             return Err(format!("duration {t:?} has a number with no unit"));
         }
+        if number.starts_with('.') || number.ends_with('.') {
+            return Err(format!("bad duration {t:?}"));
+        }
         let value: f64 = number.parse().map_err(|_| format!("bad duration {t:?}"))?;
         if !value.is_finite() || value < 0.0 {
             return Err(format!("bad duration {t:?}"));
         }
+        if iso {
+            // A fractional component must be the last one,
+            // and a week component stands alone.
+            if seen_fraction || (seen_week && matched) {
+                return Err(format!("bad duration {t:?}"));
+            }
+            let rank = match (in_time, unit.as_str()) {
+                (false, "Y") => 0,
+                (false, "M") => 1,
+                (false, "W") => 2,
+                (false, "D") => 3,
+                (true, "H") => 0,
+                (true, "M") => 1,
+                (true, "S") => 2,
+                // Time units before `T`, date units after
+                // it, and anything else: not this grammar.
+                _ => return Err(format!("bad duration {t:?}")),
+            };
+            if last_rank.is_some_and(|last| rank <= last) {
+                return Err(format!("bad duration {t:?}"));
+            }
+            last_rank = Some(rank);
+            if unit == "W" {
+                seen_week = true;
+            }
+            if number.contains('.') {
+                seen_fraction = true;
+            }
+        }
         let multiplier = match unit.as_str() {
+            // Years/months have no fixed length in seconds.
+            "Y" | "M" if iso && !in_time => {
+                return Err(format!(
+                    "duration {t:?} uses years/months, which have no fixed length"
+                ));
+            }
             "W" | "WEEK" | "WEEKS" => 604_800.0,
             "D" | "DAY" | "DAYS" => 86_400.0,
             "H" | "HOUR" | "HOURS" | "HR" | "HRS" => 3600.0,
-            "M" if in_time => 60.0,
             "M" | "MIN" | "MINS" | "MINUTE" | "MINUTES" => 60.0,
             "S" | "SEC" | "SECS" | "SECOND" | "SECONDS" => 1.0,
             "MS" => 0.001,
@@ -748,6 +830,12 @@ pub fn parse_duration(text: &str) -> Result<i64, String> {
         };
         total += value * multiplier;
         matched = true;
+        if in_time {
+            matched_in_time = true;
+        }
+    }
+    if iso && seen_t && !matched_in_time {
+        return Err(format!("bad duration {t:?}"));
     }
     if !matched || !total.is_finite() || total > 9.0e15 {
         return Err(format!("bad duration {t:?}"));
@@ -840,7 +928,7 @@ pub fn datetime_report(unix: i64, now_unix: i64) -> DatetimeReport {
     } else if delta > 0 {
         format!("in {}", format_duration(delta))
     } else {
-        format!("{} ago", format_duration(-delta))
+        format!("{} ago", format_duration(delta.saturating_neg()))
     };
     DatetimeReport {
         unix,
@@ -863,7 +951,25 @@ pub fn datetime_report_for_entry(entry: &Entry, now_unix: i64) -> Result<Datetim
 
 /// Dissected URL. Userinfo is reported as present/absent
 /// only; its value is never carried into a report.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for UrlParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UrlParts")
+            .field("scheme", &self.scheme)
+            .field("host_bytes", &self.host.len())
+            .field("port", &self.port)
+            .field("path_bytes", &self.path.len())
+            .field("query_pairs", &self.query.len())
+            .field("fragment_bytes", &self.fragment.as_ref().map(|f| f.len()))
+            .field("has_userinfo", &self.has_userinfo)
+            .field("is_ip_host", &self.is_ip_host)
+            .field("is_punycode_host", &self.is_punycode_host)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct UrlParts {
     pub scheme: String,
     pub host: String,
@@ -876,6 +982,20 @@ pub struct UrlParts {
     pub is_punycode_host: bool,
 }
 
+/// A URL port: decimal digits only, in `u16` range.
+/// Empty, signed, or non-numeric ports are errors, never
+/// folded back into the host.
+fn parse_port(raw: &str, whole: &str) -> Result<u16, String> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("bad port in {whole:?}"));
+    }
+    let port: u16 = raw.parse().map_err(|_| format!("bad port in {whole:?}"))?;
+    if port == 0 {
+        return Err(format!("bad port in {whole:?}"));
+    }
+    Ok(port)
+}
+
 /// Parse an absolute URL (`scheme://authority/path?query#frag`).
 /// Deliberately small: no relative resolution, no IDNA
 /// decoding (punycode hosts are flagged, not decoded).
@@ -883,6 +1003,33 @@ pub fn parse_url(text: &str) -> Result<UrlParts, String> {
     let t = check_text(text)?;
     if t.contains(char::is_whitespace) {
         return Err("URL contains whitespace".into());
+    }
+    // Control characters and backslashes are never part of
+    // a canonical URL; browsers reinterpret both (a
+    // backslash becomes a slash, controls are stripped),
+    // which can move the authority. Refuse, never repair.
+    if t.chars().any(|c| c.is_control()) || t.contains('\\') {
+        return Err(format!(
+            "URL contains control or backslash characters: {t:?}"
+        ));
+    }
+    // Every percent escape must be well-formed.
+    {
+        let bytes = t.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let ok = i + 2 < bytes.len()
+                    && bytes[i + 1].is_ascii_hexdigit()
+                    && bytes[i + 2].is_ascii_hexdigit();
+                if !ok {
+                    return Err(format!("bad percent escape in {t:?}"));
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
     }
     let (scheme, rest) = t
         .split_once("://")
@@ -915,33 +1062,71 @@ pub fn parse_url(text: &str) -> Result<UrlParts, String> {
         None => (false, authority),
     };
     let (host, port) = if let Some(stripped) = host_port.strip_prefix('[') {
-        // IPv6 literal.
+        // IP literal: the bracketed form must actually be
+        // an IP address (`[not-an-ip]` is not a host), and
+        // a port after it must be a valid port number.
         let (host, after) = stripped
             .split_once(']')
-            .ok_or_else(|| format!("bad IPv6 host in {t:?}"))?;
+            .ok_or_else(|| format!("bad IP-literal host in {t:?}"))?;
+        if host.parse::<std::net::IpAddr>().is_err() {
+            return Err(format!("bad IP-literal host in {t:?}"));
+        }
         let port = match after.strip_prefix(':') {
-            Some(raw) => Some(
-                raw.parse::<u16>()
-                    .map_err(|_| format!("bad port in {t:?}"))?,
-            ),
+            Some(raw) => Some(parse_port(raw, t)?),
             None if after.is_empty() => None,
             None => return Err(format!("bad authority in {t:?}")),
         };
         (host.to_ascii_lowercase(), port)
     } else {
         match host_port.rsplit_once(':') {
-            Some((host, raw)) if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => (
-                host.to_ascii_lowercase(),
-                Some(
-                    raw.parse::<u16>()
-                        .map_err(|_| format!("bad port in {t:?}"))?,
-                ),
-            ),
-            _ => (host_port.to_ascii_lowercase(), None),
+            // A ':' in the authority starts a port: it
+            // must be present and numeric. `example.com:abc`
+            // and `example.com:/` are bad URLs, not hosts
+            // named `example.com:abc`.
+            Some((host, raw)) => {
+                if host.contains(':') {
+                    return Err(format!("bad authority in {t:?}"));
+                }
+                (host.to_ascii_lowercase(), Some(parse_port(raw, t)?))
+            }
+            None => (host_port.to_ascii_lowercase(), None),
         }
     };
     if host.is_empty() {
         return Err(format!("URL has no host: {t:?}"));
+    }
+    if !host.starts_with('[') && host.parse::<std::net::IpAddr>().is_err() {
+        // Numeric host spellings browsers reinterpret as
+        // IPv4 (`0x7f.1`, `0177.0.0.1`, `2130706433`) and
+        // malformed DNS labels (`example..com`,
+        // `-example.com`) are refused: the host a reader
+        // sees must be the host that is contacted. A
+        // trailing root dot stays valid.
+        let numericish = host.split('.').all(|label| {
+            !label.is_empty()
+                && (label.bytes().all(|b| b.is_ascii_digit())
+                    || label.to_ascii_lowercase().starts_with("0x"))
+        });
+        if numericish {
+            return Err(format!("non-canonical numeric host in {t:?}"));
+        }
+        let labels: Vec<&str> = host.split('.').collect();
+        for (idx, label) in labels.iter().enumerate() {
+            if label.is_empty() {
+                if idx + 1 == labels.len() && labels.len() > 1 {
+                    continue; // trailing root dot
+                }
+                return Err(format!("bad host label in {t:?}"));
+            }
+            if label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                return Err(format!("bad host label in {t:?}"));
+            }
+        }
     }
     let query = query_raw
         .map(|raw| {
@@ -1051,7 +1236,20 @@ impl UrlParts {
 }
 
 /// URL facts and warnings for a detail pane.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for UrlReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UrlReport")
+            .field("parts", &self.parts)
+            .field("tracking_params", &self.tracking_params.len())
+            .field("cleaned_url_bytes", &self.cleaned_url.len())
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct UrlReport {
     pub parts: UrlParts,
     pub tracking_params: Vec<String>,
@@ -1284,7 +1482,23 @@ fn from_base(base: f64, unit: &str, dimension: Dimension) -> f64 {
 }
 
 /// Convert a quantity to another unit of the same dimension.
+/// A hand-built quantity is re-validated: non-finite
+/// values, unknown source units, and unit/dimension
+/// mismatches refuse instead of silently converting with
+/// a factor of 1.
 pub fn convert_quantity(quantity: Quantity, to_unit: &str) -> Result<Quantity, String> {
+    if !quantity.value.is_finite() {
+        return Err("quantity value is not finite".into());
+    }
+    let (_, source_dimension, _) =
+        lookup_unit(quantity.unit).ok_or_else(|| format!("unknown unit {:?}", quantity.unit))?;
+    if source_dimension != quantity.dimension {
+        return Err(format!(
+            "unit {:?} is not a {} unit",
+            quantity.unit,
+            quantity.dimension.label()
+        ));
+    }
     let (unit, dimension, _) =
         lookup_unit(to_unit).ok_or_else(|| format!("unknown unit {to_unit:?}"))?;
     if dimension != quantity.dimension {
@@ -1294,8 +1508,12 @@ pub fn convert_quantity(quantity: Quantity, to_unit: &str) -> Result<Quantity, S
             dimension.label()
         ));
     }
+    let value = from_base(to_base(quantity), unit, dimension);
+    if !value.is_finite() {
+        return Err("converted quantity is not finite".into());
+    }
     Ok(Quantity {
-        value: from_base(to_base(quantity), unit, dimension),
+        value,
         unit,
         dimension,
     })

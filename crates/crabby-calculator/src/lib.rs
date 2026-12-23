@@ -229,6 +229,34 @@ pub mod leap8;
 pub mod leap9;
 pub mod numeric;
 pub mod persist;
+#[cfg(test)]
+mod proof10;
+#[cfg(test)]
+mod proof11;
+#[cfg(test)]
+mod proof12;
+#[cfg(test)]
+mod proof13;
+#[cfg(test)]
+mod proof14;
+#[cfg(test)]
+mod proof15;
+#[cfg(test)]
+mod proof2;
+#[cfg(test)]
+mod proof3;
+#[cfg(test)]
+mod proof4;
+#[cfg(test)]
+mod proof5;
+#[cfg(test)]
+mod proof6;
+#[cfg(test)]
+mod proof7;
+#[cfg(test)]
+mod proof8;
+#[cfg(test)]
+mod proof9;
 pub mod strings;
 pub use crabby_suite_ui::png;
 
@@ -257,8 +285,8 @@ pub use graph::{
     analysis_summary, arc_length, average_value, derivative, find_extrema, find_inflections,
     find_intersections, find_roots, integrate, intersection_summary, sample_series, sample_visible,
     second_derivative, tangent_line, trace_selected, value_table, Extremum, ExtremumKind,
-    GraphFunction, GraphState, Intersection, Sample, MAX_GRAPH_FUNCTIONS, MAX_GRAPH_SAMPLES,
-    MAX_TABLE_ROWS,
+    GraphFunction, GraphState, Intersection, Sample, MAX_GRAPH_EXPRESSION_BYTES,
+    MAX_GRAPH_FUNCTIONS, MAX_GRAPH_SAMPLES, MAX_TABLE_ROWS,
 };
 pub use numeric::{
     barycentric_weights, bisect_root, brent_maximize, brent_minimize, convolution, dft, fft,

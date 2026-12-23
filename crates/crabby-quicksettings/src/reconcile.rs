@@ -163,15 +163,23 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
         }
     }
     if let Some(actual) = probe.brightness_pct {
-        let actual = actual.max(Slider::Brightness.floor());
-        if state.brightness.abs_diff(actual) > BRIGHTNESS_TOLERANCE_PCT {
-            entries.push(DriftKind::Brightness {
-                model: state.brightness,
-                actual,
-            });
+        // Clamp the model through the slider accessor and
+        // only the top of the probe value: a forged probe
+        // over 100 would otherwise drift forever (adoption
+        // clamps to 100, the next tick still compares
+        // against 255). Actual 0 is a real dark panel, not
+        // the slider floor (proof15): clamping it up to the
+        // floor reported a model at the floor as in sync
+        // with a dark screen.
+        let actual = actual.min(100);
+        let model = state.slider(Slider::Brightness);
+        if model.abs_diff(actual) > BRIGHTNESS_TOLERANCE_PCT {
+            entries.push(DriftKind::Brightness { model, actual });
         }
     }
-    if let Some(minute) = minute_of_day {
+    // An out-of-range minute is a broken clock reading, not
+    // a time to wrap into the day and flip schedules on.
+    if let Some(minute) = minute_of_day.filter(|m| *m < 24 * 60) {
         if let Some(sched) = &state.night_schedule.filter(|s| !s.is_empty()) {
             let should_be = sched.is_active(minute);
             if state.night_light != should_be {
@@ -193,7 +201,7 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
     }
     // Battery guard: advice, never a change.
     if let Some(b) = &probe.battery {
-        if b.percent <= LOW_BATTERY_PCT
+        if b.percent.min(100) <= LOW_BATTERY_PCT
             && !b.plugged
             && state.power_profile == PowerProfile::Performance
         {
@@ -424,5 +432,132 @@ mod tests {
             .entries
             .iter()
             .any(|e| matches!(e, DriftKind::Suggestion { .. })));
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    use crate::model::DaySchedule;
+    #[test]
+    fn invalid_minute_of_day_never_flips_schedules() {
+        let mut state = QuickState::default();
+        state.night_schedule = Some(DaySchedule {
+            start_min: 0,
+            end_min: 60,
+        });
+        state.night_light = false;
+        let probe = Probe::default();
+        // 1440 would wrap to 00:00 (active) if taken modulo.
+        let report = detect_drift(&state, &probe, Some(24 * 60));
+        assert!(!report
+            .entries
+            .iter()
+            .any(|e| matches!(e, DriftKind::Schedule { .. })));
+        let report = detect_drift(&state, &probe, Some(30));
+        assert!(report
+            .entries
+            .iter()
+            .any(|e| matches!(e, DriftKind::Schedule { .. })));
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[test]
+    fn proof7_enforce_model_changes_are_plannable() {
+        let mut state = QuickState::default(); // airplane off, brightness 70
+        let p = Probe {
+            rfkill_blocked: Some(true),
+            brightness_pct: Some(30),
+            ..Default::default()
+        };
+        let out = reconcile(&mut state, &p, None, ReconcilePolicy::EnforceModel);
+        assert_eq!(out.changes_to_confirm.len(), 2);
+        // The contract is "plan + confirm these": every returned
+        // change must actually produce a plan, even though it
+        // equals the model value (hardware is what differs).
+        for change in &out.changes_to_confirm {
+            assert!(
+                state.plan_forced(change.clone()).is_some(),
+                "{change:?} unplannable"
+            );
+        }
+    }
+    #[test]
+    fn proof7_forged_brightness_over_100_does_not_drift_forever() {
+        let mut state = QuickState::default();
+        let p = Probe {
+            brightness_pct: Some(255),
+            ..Default::default()
+        };
+        let out = reconcile(&mut state, &p, None, ReconcilePolicy::AdoptActual);
+        assert_eq!(state.brightness, 100);
+        let out2 = reconcile(&mut state, &p, None, ReconcilePolicy::AdoptActual);
+        assert!(
+            out2.report.in_sync(),
+            "perpetual drift: {:?}",
+            out2.report.entries
+        );
+        assert!(!out2.model_updated);
+        let _ = out;
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_brightness_actual_zero_vs_model_floor_is_drift() {
+        // Hardware at 0% is a real readout (parse_brightness
+        // returns Some(0)), not the slider floor: a model
+        // showing the 5% floor while the panel is actually
+        // dark is drift, not in-sync.
+        assert_eq!(crate::probe::parse_brightness("0", "255"), Some(0));
+        let mut state = QuickState::default();
+        state.brightness = Slider::Brightness.floor();
+        let probe = Probe {
+            brightness_pct: Some(0),
+            ..Default::default()
+        };
+        let report = detect_drift(&state, &probe, None);
+        assert!(
+            !report.in_sync(),
+            "actual 0% vs model {}% reported in sync: {:?}",
+            state.brightness,
+            report.entries
+        );
+        assert!(
+            report.entries.iter().any(|e| matches!(
+                e,
+                DriftKind::Brightness {
+                    model,
+                    actual: 0
+                } if *model == state.brightness
+            )),
+            "no Brightness drift entry with actual 0: {:?}",
+            report.entries
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_out_of_range_probe_brightness_converges() {
+        let mut state = QuickState::default();
+        let probe = Probe {
+            brightness_pct: Some(200),
+            ..Default::default()
+        };
+        let out = reconcile(&mut state, &probe, None, ReconcilePolicy::AdoptActual);
+        assert!(out.model_updated);
+        assert_eq!(state.brightness, 100);
+        assert!(
+            detect_drift(&state, &probe, None).in_sync(),
+            "adopted state must converge, not drift forever"
+        );
     }
 }

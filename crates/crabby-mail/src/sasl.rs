@@ -199,15 +199,18 @@ pub fn oauthbearer_initial_response(
 /// Only the status string is surfaced; the rest of the
 /// challenge (which can echo request details) is dropped.
 pub fn oauth_error_status(challenge_b64: &str) -> Option<String> {
-    let decoded = base64_decode(challenge_b64.trim())?;
-    let text = String::from_utf8_lossy(&decoded);
-    let key = "\"status\"";
-    let start = text.find(key)? + key.len();
-    let rest = text[start..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    let status = &rest[..end];
+    // Canonical base64 only: padded/whitespace-bearing text is
+    // repair, not a challenge.
+    let decoded = base64_decode(challenge_b64)?;
+    if base64_encode(&decoded) != challenge_b64 {
+        return None;
+    }
+    let text = String::from_utf8(decoded).ok()?;
+    let mut parser = JsonParser {
+        chars: text.chars().collect(),
+        pos: 0,
+    };
+    let status = parser.top_level_status()?;
     if status.is_empty()
         || status.len() > 64
         || !status
@@ -216,7 +219,224 @@ pub fn oauth_error_status(challenge_b64: &str) -> Option<String> {
     {
         return None;
     }
-    Some(status.to_string())
+    Some(status)
+}
+
+/// Minimal structural JSON reader for the OAuth error object:
+/// the `status` must be a top-level string member of a single
+/// JSON object. String/nested spoofs, duplicate keys (escaped
+/// spellings included), and trailing junk mint no status.
+struct JsonParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl JsonParser {
+    fn ws(&mut self) {
+        while matches!(self.chars.get(self.pos), Some(' ' | '\t' | '\n' | '\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn eat(&mut self, want: char) -> Option<()> {
+        self.ws();
+        if self.chars.get(self.pos) == Some(&want) {
+            self.pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn string(&mut self) -> Option<String> {
+        self.ws();
+        if self.chars.get(self.pos) != Some(&'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let c = *self.chars.get(self.pos)?;
+            self.pos += 1;
+            match c {
+                '"' => return Some(out),
+                '\\' => {
+                    let esc = *self.chars.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{8}'),
+                        'f' => out.push('\u{c}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => out.push(self.unicode_escape()?),
+                        _ => return None,
+                    }
+                }
+                c if c.is_control() => return None,
+                c => out.push(c),
+            }
+            if out.len() > 4096 {
+                return None;
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..4 {
+            value = value * 16 + self.chars.get(self.pos)?.to_digit(16)?;
+            self.pos += 1;
+        }
+        Some(value)
+    }
+
+    fn unicode_escape(&mut self) -> Option<char> {
+        let first = self.hex4()?;
+        if (0xD800..0xDC00).contains(&first) {
+            // High surrogate: a low-surrogate escape must follow.
+            if self.chars.get(self.pos) != Some(&'\\') || self.chars.get(self.pos + 1) != Some(&'u')
+            {
+                return None;
+            }
+            self.pos += 2;
+            let second = self.hex4()?;
+            if !(0xDC00..0xE000).contains(&second) {
+                return None;
+            }
+            let scalar = 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
+            char::from_u32(scalar)
+        } else if (0xDC00..0xE000).contains(&first) {
+            None
+        } else {
+            char::from_u32(first)
+        }
+    }
+
+    fn literal(&mut self, word: &str) -> Option<()> {
+        self.ws();
+        for want in word.chars() {
+            if self.chars.get(self.pos) != Some(&want) {
+                return None;
+            }
+            self.pos += 1;
+        }
+        Some(())
+    }
+
+    fn number(&mut self) -> Option<()> {
+        self.ws();
+        if self.chars.get(self.pos) == Some(&'-') {
+            self.pos += 1;
+        }
+        match self.chars.get(self.pos) {
+            Some('0') => self.pos += 1,
+            Some(c) if c.is_ascii_digit() => {
+                while matches!(self.chars.get(self.pos), Some(c) if c.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.chars.get(self.pos) == Some(&'.') {
+            self.pos += 1;
+            if !matches!(self.chars.get(self.pos), Some(c) if c.is_ascii_digit()) {
+                return None;
+            }
+            while matches!(self.chars.get(self.pos), Some(c) if c.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.chars.get(self.pos), Some('e' | 'E')) {
+            self.pos += 1;
+            if matches!(self.chars.get(self.pos), Some('+' | '-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.chars.get(self.pos), Some(c) if c.is_ascii_digit()) {
+                return None;
+            }
+            while matches!(self.chars.get(self.pos), Some(c) if c.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        Some(())
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > 16 {
+            return None;
+        }
+        self.ws();
+        match self.chars.get(self.pos) {
+            Some('"') => self.string().map(|_| ()),
+            Some('{') => {
+                self.pos += 1;
+                if self.eat('}').is_some() {
+                    return Some(());
+                }
+                loop {
+                    self.string()?;
+                    self.eat(':')?;
+                    self.skip_value(depth + 1)?;
+                    if self.eat(',').is_some() {
+                        continue;
+                    }
+                    return self.eat('}');
+                }
+            }
+            Some('[') => {
+                self.pos += 1;
+                if self.eat(']').is_some() {
+                    return Some(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    if self.eat(',').is_some() {
+                        continue;
+                    }
+                    return self.eat(']');
+                }
+            }
+            Some('t') => self.literal("true"),
+            Some('f') => self.literal("false"),
+            Some('n') => self.literal("null"),
+            _ => self.number(),
+        }
+    }
+
+    fn top_level_status(&mut self) -> Option<String> {
+        self.eat('{')?;
+        let mut status: Option<String> = None;
+        let mut keys: Vec<String> = Vec::new();
+        if self.eat('}').is_none() {
+            loop {
+                let key = self.string()?;
+                if keys.contains(&key) || keys.len() >= 64 {
+                    return None;
+                }
+                keys.push(key.clone());
+                self.eat(':')?;
+                if key == "status" {
+                    status = Some(self.string()?);
+                } else {
+                    self.skip_value(0)?;
+                }
+                if self.eat(',').is_some() {
+                    continue;
+                }
+                self.eat('}')?;
+                break;
+            }
+        }
+        self.ws();
+        if self.pos != self.chars.len() {
+            return None;
+        }
+        status
+    }
 }
 
 /// RFC 2195 CRAM-MD5 response (not base64; the protocol
@@ -360,6 +580,39 @@ impl std::fmt::Debug for ScramClient {
     }
 }
 
+/// SCRAM attribute list grammar (RFC 5802): single-letter
+/// names, printable values (no space, no comma), no duplicate
+/// names. Last-wins over a duplicated attribute would validate
+/// one message while the proof binds another reading of it.
+fn parse_scram_attrs(message: &str) -> Result<Vec<(char, &str)>, String> {
+    let mut attrs: Vec<(char, &str)> = Vec::new();
+    for attr in message.split(',') {
+        let Some((name, value)) = attr.split_once('=') else {
+            return Err("malformed SCRAM attribute".into());
+        };
+        let mut name_chars = name.chars();
+        let (Some(name), None) = (name_chars.next(), name_chars.next()) else {
+            return Err("malformed SCRAM attribute name".into());
+        };
+        if !name.is_ascii_alphabetic()
+            || value.is_empty()
+            || !value.chars().all(|c| c.is_ascii_graphic() && c != ',')
+            || attrs.iter().any(|(seen, _)| *seen == name)
+        {
+            return Err("malformed SCRAM attribute".into());
+        }
+        attrs.push((name, value));
+    }
+    Ok(attrs)
+}
+
+/// Canonical base64 (exact re-encoding): unpadded or
+/// whitespace-bearing encodings are repair, not proof material.
+fn decode_canonical_base64(value: &str) -> Option<Vec<u8>> {
+    let decoded = base64_decode(value)?;
+    (base64_encode(&decoded) == value).then_some(decoded)
+}
+
 impl ScramClient {
     /// Start an exchange with an explicit client nonce
     /// (tests, RFC vectors). Production uses
@@ -427,28 +680,16 @@ impl ScramClient {
         if password.is_empty() {
             return Err("SCRAM password is empty".into());
         }
-        let mut server_nonce = None;
-        let mut salt_b64 = None;
-        let mut iterations = None;
-        for attr in server_first.split(',') {
-            let Some((name, value)) = attr.split_once('=') else {
-                return Err("malformed SCRAM server-first attribute".into());
-            };
-            match name {
-                "r" => server_nonce = Some(value),
-                "s" => salt_b64 = Some(value),
-                "i" => iterations = Some(value),
-                // Mandatory extension we do not understand:
-                // RFC 5802 says abort, never improvise.
-                "m" => {
-                    return Err("SCRAM server requires a mandatory extension this client \
-                         does not implement"
-                        .into())
-                }
-                _ => {} // unknown optional attributes are ignored
-            }
+        let attrs = parse_scram_attrs(server_first)?;
+        let get = |name: char| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+        if get('m').is_some() {
+            // Mandatory extension we do not understand:
+            // RFC 5802 says abort, never improvise.
+            return Err("SCRAM server requires a mandatory extension this client \
+                 does not implement"
+                .into());
         }
-        let server_nonce = server_nonce.ok_or("SCRAM server-first carried no nonce (r=)")?;
+        let server_nonce = get('r').ok_or("SCRAM server-first carried no nonce (r=)")?;
         if !server_nonce.starts_with(&self.client_nonce)
             || server_nonce.len() <= self.client_nonce.len()
             || server_nonce.len() > 256
@@ -458,13 +699,21 @@ impl ScramClient {
         {
             return Err("SCRAM server nonce does not extend the client nonce; refusing".into());
         }
-        let salt = base64_decode(salt_b64.ok_or("SCRAM server-first carried no salt (s=)")?)
-            .ok_or("SCRAM salt is not valid base64")?;
+        let salt =
+            decode_canonical_base64(get('s').ok_or("SCRAM server-first carried no salt (s=)")?)
+                .ok_or("SCRAM salt is not valid base64")?;
         if salt.is_empty() || salt.len() > SCRAM_MAX_SALT_BYTES {
             return Err("SCRAM salt size out of bounds".into());
         }
-        let iterations: u32 = iterations
-            .ok_or("SCRAM server-first carried no iteration count (i=)")?
+        let iterations_text =
+            get('i').ok_or("SCRAM server-first carried no iteration count (i=)")?;
+        if iterations_text.is_empty()
+            || !iterations_text.bytes().all(|b| b.is_ascii_digit())
+            || (iterations_text.len() > 1 && iterations_text.starts_with('0'))
+        {
+            return Err("SCRAM iteration count is not a number".into());
+        }
+        let iterations: u32 = iterations_text
             .parse()
             .map_err(|_| "SCRAM iteration count is not a number".to_string())?;
         if iterations == 0 || iterations > SCRAM_MAX_ITERATIONS {
@@ -512,43 +761,38 @@ impl ScramClient {
             .expected_server_signature
             .as_deref()
             .ok_or("SCRAM server-final arrived before client-final")?;
-        for attr in server_final.split(',') {
-            let Some((name, value)) = attr.split_once('=') else {
-                return Err("malformed SCRAM server-final attribute".into());
-            };
-            match name {
-                "v" => {
-                    let signature =
-                        base64_decode(value).ok_or("SCRAM server signature is not valid base64")?;
-                    if constant_time_eq(&signature, expected) {
-                        return Ok(());
-                    }
-                    return Err("SCRAM server signature mismatch; the server did not \
-                         prove it holds the account verifier"
-                        .into());
-                }
-                "e" => {
-                    // Error values are server-chosen text; keep
-                    // only a bounded token shape in our error.
-                    let token: String = value
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                        .take(64)
-                        .collect();
-                    return Err(format!(
-                        "SCRAM sign-in refused by server (e={})",
-                        if token.is_empty() { "unknown" } else { &token }
-                    ));
-                }
-                "m" => {
-                    return Err("SCRAM server requires a mandatory extension this client \
-                         does not implement"
-                        .into())
-                }
-                _ => {}
-            }
+        // The whole message is judged, never an early return on
+        // the verifier: an error, mandatory extension, duplicate,
+        // or malformed tail after a good `v=` is still a failure.
+        let attrs = parse_scram_attrs(server_final)?;
+        let get = |name: char| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+        if get('m').is_some() {
+            return Err("SCRAM server requires a mandatory extension this client \
+                 does not implement"
+                .into());
         }
-        Err("SCRAM server-final carried no verifier (v=)".into())
+        if let Some(value) = get('e') {
+            // Error values are server-chosen text; keep only a
+            // bounded token shape in our error.
+            let token: String = value
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .take(64)
+                .collect();
+            return Err(format!(
+                "SCRAM sign-in refused by server (e={})",
+                if token.is_empty() { "unknown" } else { &token }
+            ));
+        }
+        let value = get('v').ok_or("SCRAM server-final carried no verifier (v=)")?;
+        let signature =
+            decode_canonical_base64(value).ok_or("SCRAM server signature is not valid base64")?;
+        if constant_time_eq(&signature, expected) {
+            return Ok(());
+        }
+        Err("SCRAM server signature mismatch; the server did not \
+             prove it holds the account verifier"
+            .into())
     }
 
     /// True once `client_final` has run and the exchange is
@@ -895,5 +1139,73 @@ mod tests {
             SaslMechanism::from_name("scram-sha-256"),
             Some(SaslMechanism::ScramSha256)
         );
+    }
+
+    #[test]
+    fn proof133_scram_and_oauth_false_ready() {
+        let start = || {
+            ScramClient::new(SaslMechanism::ScramSha256, "user", "rOprNGfwEbeRWgbNEkqO").unwrap()
+        };
+        let good_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
+                          s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+        for bad in [
+            // Duplicate attributes: last-wins validation over a
+            // message whose proof binds the whole text.
+            "r=other,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0",
+            "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,i=4096",
+            // Non-canonical iteration counts and salt encodings.
+            "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=+4096",
+            "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=04096",
+            "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ,i=4096",
+            // Attribute grammar: single-letter names, printable
+            // values with no spaces.
+            "rr=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+            "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,x=a b",
+        ] {
+            assert!(start().client_final(bad, "pencil").is_err(), "{bad}");
+        }
+        let mut client = start();
+        client.client_final(good_first, "pencil").unwrap();
+        let good_final = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+        assert!(client.verify_server_final(good_final).is_ok());
+        // An unknown optional extension after the verifier is
+        // legal; error/mandatory/duplicate/malformed tails are not
+        // waved through by an early return on the verifier.
+        assert!(client
+            .verify_server_final(&format!("{good_final},x=ext"))
+            .is_ok());
+        for bad in [
+            format!("{good_final},e=invalid-proof"),
+            format!("{good_final},m=ext"),
+            format!("{good_final},{good_final}"),
+            format!("{good_final},junk"),
+            format!("{good_final},"),
+            "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4".to_string(),
+        ] {
+            assert!(client.verify_server_final(&bad).is_err(), "{bad}");
+        }
+        // OAuth status is structural JSON, not a substring hunt:
+        // string/nested spoofs, duplicate keys (including escaped
+        // spellings), and trailing junk mint no status.
+        for bad in [
+            br#"{"note":"\"status\":\"invalid_token\""}"#.as_slice(),
+            br#"{"outer":{"status":"invalid_token"}}"#.as_slice(),
+            br#"{"status":"invalid_token","status":"other"}"#.as_slice(),
+            br#"{"status":"invalid_token","statu\u0073":"other"}"#.as_slice(),
+            br#"{"status":"invalid_token"} trailing"#.as_slice(),
+            br#"{"status":"invalid_token",}"#.as_slice(),
+        ] {
+            assert_eq!(oauth_error_status(&base64_encode(bad)), None);
+        }
+        assert_eq!(
+            oauth_error_status(&base64_encode(
+                br#"{"schemes":"bearer","status":"invalid_token"}"#
+            ))
+            .as_deref(),
+            Some("invalid_token")
+        );
+        // Padded base64 challenge is repair, not a challenge.
+        let challenge = base64_encode(br#"{"status":"invalid_token"}"#);
+        assert_eq!(oauth_error_status(&format!(" {challenge} ")), None);
     }
 }

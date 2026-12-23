@@ -26,6 +26,9 @@ pub const MAX_FLATTENED_POINTS: usize = 65_536;
 pub const MAX_PATH_COORD: f32 = 65_536.0;
 /// Most pixels a raster boolean may evaluate.
 pub const MAX_BOOLEAN_PIXELS: u64 = 16_777_216;
+/// Edge tests one boolean mask may run
+/// (pixels x flattened points of both paths).
+pub const MAX_BOOLEAN_WORK: u64 = 16_777_216;
 
 fn finite_pt(p: (f32, f32)) -> bool {
     p.0.is_finite() && p.1.is_finite() && p.0.abs() <= MAX_PATH_COORD && p.1.abs() <= MAX_PATH_COORD
@@ -369,7 +372,14 @@ impl VectorPath {
     /// cubic (clamped 1..=256), total capped. Closed paths do
     /// not repeat the first point at the end.
     pub fn flatten(&self, segments_per_curve: u32) -> Vec<(f32, f32)> {
-        let per = segments_per_curve.clamp(1, 256) as usize;
+        // Adaptive resolution: a max-size path at the requested
+        // resolution would exceed the point cap and silently
+        // lose its tail (length/fill then describe a different
+        // shape). Scale per-curve samples so the whole path
+        // always fits.
+        let segments = self.segment_count().max(1);
+        let per = (segments_per_curve.clamp(1, 256) as usize)
+            .min((MAX_FLATTENED_POINTS / segments).max(1));
         let mut out: Vec<(f32, f32)> = Vec::new();
         if self.nodes.is_empty() || !self.is_valid() {
             return out;
@@ -601,6 +611,14 @@ pub fn clip_polygon_convex(subject: &[(f32, f32)], clip: &[(f32, f32)]) -> Vec<(
     if subject.len() < 3 || clip.len() < 3 {
         return Vec::new();
     }
+    // Charge clip x subject (proof round 8): neither
+    // length was capped, and a subject wholly inside the
+    // clip never grows the output, so the output cap
+    // never fired while ~4.3B side tests ran.
+    const MAX_CLIP_WORK: u64 = 16_777_216;
+    if (subject.len() as u64).saturating_mul(clip.len() as u64) > MAX_CLIP_WORK {
+        return Vec::new();
+    }
     if !subject.iter().chain(clip).all(|p| finite_pt(*p)) {
         return Vec::new();
     }
@@ -665,6 +683,15 @@ pub fn boolean_mask(
     if poly_a.len() < 3 || poly_b.len() < 3 {
         return None;
     }
+    // Product budget: per-pixel point-in-polygon over both
+    // flattened paths. Grid and node caps alone allowed
+    // ~10^12 edge tests.
+    let work = (width as u64 * height as u64)
+        .checked_mul((poly_a.len() + poly_b.len()) as u64)
+        .unwrap_or(u64::MAX);
+    if work > MAX_BOOLEAN_WORK {
+        return None;
+    }
     let mut coverage = vec![0u8; (width * height) as usize];
     for y in 0..height {
         for x in 0..width {
@@ -698,6 +725,14 @@ pub fn fill_path(canvas: &mut Canvas, path: &VectorPath, color: u32, rule: FillR
     let x1 = (max_x.ceil() as i32).min(canvas.width as i32 - 1);
     let y0 = (min_y.floor() as i32).max(0);
     let y1 = (max_y.ceil() as i32).min(canvas.height as i32 - 1);
+    // Bounds area x polygon length work budget, like
+    // boolean_mask: point_in_polygon is linear in the
+    // flattened polygon per pixel (~1e12 tests at caps).
+    let area =
+        (x1 as i64 - x0 as i64 + 1).max(0) as u64 * (y1 as i64 - y0 as i64 + 1).max(0) as u64;
+    if area.saturating_mul(polygon.len() as u64) > MAX_BOOLEAN_WORK {
+        return 0;
+    }
     let mut changed = 0;
     for y in y0..=y1 {
         for x in x0..=x1 {
