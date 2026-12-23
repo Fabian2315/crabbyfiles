@@ -596,7 +596,8 @@ fn derived_output_dimensions(
 /// (start, length), following item-offset construction
 /// (method 2) through the item's `iloc` references:
 /// `extent_index` is 1-based into that reference list
-/// and the extent slices the referenced item's located
+/// (implied 1 when `index_size` is 0) and the extent
+/// slices the referenced item's located
 /// payload, however that payload is itself constructed.
 /// A missing index field, an index naming no reference,
 /// a slice past the carrier, a carrier with no located
@@ -658,7 +659,10 @@ fn resolve_iloc_ranges(
                     .iter()
                     .find(|(kind, from, _)| kind == b"iloc" && *from == item_id)?
                     .2;
-                let carrier = *targets.get(usize::try_from(index?).ok()? - 1)?;
+                // index_size 0 implies extent_index 1:
+                // the first 'iloc' reference is the carrier.
+                let index = index.unwrap_or(1);
+                let carrier = *targets.get(usize::try_from(index).ok()? - 1)?;
                 let carrier_ranges = resolve_iloc_ranges(
                     iloc_items,
                     references,
@@ -1026,33 +1030,195 @@ fn parse_ipro(bytes: &[u8], payload: usize, end: usize) -> Option<()> {
                 }
                 b"schm" => {
                     schm += 1;
+                    // Scheme type is a real fourcc, and a
+                    // scheme URI, when present, is one
+                    // NUL-terminated string consumed whole
+                    // (no bytes after its NUL).
+                    let uri = &body[12.min(body.len())..];
                     if body.len() < 12
                         || body[..3] != [0, 0, 0]
                         || body[3] & !1 != 0
-                        || (body.len() > 12 && (body[12] == 0 || body[body.len() - 1] != 0))
+                        || body[4..8] == [0, 0, 0, 0]
+                        || (!uri.is_empty()
+                            && uri.iter().position(|b| *b == 0) != Some(uri.len() - 1))
+                        || uri.first() == Some(&0)
                     {
                         return None;
                     }
                 }
                 b"schi" => {
                     schi += 1;
+                    // Scheme information states something:
+                    // at least one child box, no child
+                    // type repeated (one tenc per scheme).
                     let mut inner = child_payload;
+                    let mut child_types: Vec<[u8; 4]> = Vec::new();
                     while inner < child_end {
-                        let (_, _, inner_end) = isobmff_box(bytes, inner, child_end)?;
+                        let (kind, _, inner_end) = isobmff_box(bytes, inner, child_end)?;
+                        let kind: [u8; 4] = kind.try_into().ok()?;
+                        if child_types.contains(&kind) {
+                            return None;
+                        }
+                        child_types.push(kind);
                         inner = inner_end;
                     }
+                    if child_types.is_empty() {
+                        return None;
+                    }
                 }
-                _ => {}
+                _ => return None, // sinf holds frma/schm/schi only
             }
             child = child_end;
         }
-        if frma != 1 || schm > 1 || schi > 1 {
+        if frma != 1 || schm > 1 || schi > 1 || (schi == 1 && schm == 0) {
+            // A schi with no schm names information for
+            // no stated scheme.
             return None;
         }
         entries += 1;
         at = sinf_end;
     }
     (entries == count).then_some(())
+}
+
+/// Parse a `meta` > `keys` box exactly: a version-0
+/// full box whose entry_count matches its entries,
+/// each (size, namespace fourcc, non-empty NUL-free
+/// name) consumed whole. A malformed key table names
+/// metadata keys no reader can agree on.
+fn parse_keys(bytes: &[u8], payload: usize, end: usize) -> Option<()> {
+    if end - payload < 8 || bytes[payload..payload + 4] != [0, 0, 0, 0] {
+        return None;
+    }
+    let count = u32::from_be_bytes(bytes[payload + 4..payload + 8].try_into().ok()?);
+    if count > 4096 {
+        return None;
+    }
+    let mut at = payload + 8;
+    for _ in 0..count {
+        let size = u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize;
+        if size < 9 || at + size > end {
+            return None;
+        }
+        let entry = &bytes[at..at + size];
+        if entry[4..8] == [0, 0, 0, 0] || entry[8..].contains(&0) {
+            return None; // namespace fourcc and a real name
+        }
+        at += size;
+    }
+    (at == end).then_some(())
+}
+
+/// Whether a `tmap` item body is exactly a version-0
+/// ToneMapImage wrapping an ISO 21496-1
+/// GainMapMetadata: minimum_version 0, reserved flag
+/// bits zero, base/alternate headroom rationals
+/// (nonzero denominators, unequal values — the weight
+/// formula divides by their difference), then one or
+/// three channel sets by the multi-channel flag, each
+/// gain_map_min/max, gamma, and base/alternate offset
+/// rationals with nonzero denominators, min <= max,
+/// gamma > 0, and nonnegative offsets (a negative
+/// offset puts the singularity inside the signal
+/// range). Consumed whole: 62 or 142 bytes.
+fn tmap_body_exact(body: &[u8]) -> bool {
+    if body.len() != 62 && body.len() != 142 {
+        return false;
+    }
+    let u32_at = |at: usize| u32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+    let i32_at = |at: usize| i32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+    let flags = body[5];
+    let channels = if flags & 0x80 != 0 { 3 } else { 1 };
+    if body[0] != 0
+        || body[1..3] != [0, 0] // minimum_version
+        || flags & 0x3F != 0 // reserved flag bits
+        || body.len() != 22 + channels * 40
+    {
+        return false;
+    }
+    // Headrooms at 6 and 14: unsigned rationals.
+    let (base_num, base_den) = (u32_at(6) as u128, u32_at(10) as u128);
+    let (alt_num, alt_den) = (u32_at(14) as u128, u32_at(18) as u128);
+    if base_den == 0 || alt_den == 0 || base_num * alt_den == alt_num * base_den {
+        return false;
+    }
+    for channel in 0..channels {
+        let at = 22 + channel * 40;
+        // min, max, gamma, base_offset, alternate_offset:
+        // signed numerators (gamma's read unsigned, so a
+        // set top bit is a large gamma, not a negative
+        // one), unsigned denominators.
+        let denominators = [
+            u32_at(at + 4),
+            u32_at(at + 12),
+            u32_at(at + 20),
+            u32_at(at + 28),
+            u32_at(at + 36),
+        ];
+        if denominators.contains(&0)
+            || i32_at(at) as i128 * denominators[1] as i128
+                > i32_at(at + 8) as i128 * denominators[0] as i128
+            || u32_at(at + 16) == 0 // gamma numerator
+            || i32_at(at + 24) < 0 // base_offset
+            || i32_at(at + 32) < 0
+        // alternate_offset
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a `sato` item body is exactly a
+/// SampleTransform over `inputs` dimg items: version
+/// and reserved bits zero, a nonzero token_count,
+/// token 0 a constant of 1<<(bit_depth+3) bits,
+/// tokens 1..=32 naming an input (at most the dimg
+/// reference count), 64..=67 unary and 128..=137
+/// binary operators, every other token reserved; the
+/// postfix stack never underflows, ends with exactly
+/// one value, and no byte trails the tokens.
+fn sato_body_exact(body: &[u8], inputs: usize) -> bool {
+    if body.len() < 2 || body[0] & 0xFC != 0 || body[1] == 0 {
+        return false;
+    }
+    let constant_bytes = 1usize << (body[0] & 0x03);
+    let mut at = 2usize;
+    let mut stack = 0usize;
+    for _ in 0..body[1] {
+        let Some(&token) = body.get(at) else {
+            return false;
+        };
+        at += 1;
+        match token {
+            0 => {
+                at += constant_bytes;
+                if at > body.len() {
+                    return false;
+                }
+                stack += 1;
+            }
+            1..=32 => {
+                if token as usize > inputs {
+                    return false;
+                }
+                stack += 1;
+            }
+            64..=67 => {
+                if stack < 1 {
+                    return false;
+                }
+            }
+            128..=137 => {
+                if stack < 2 {
+                    return false;
+                }
+                stack -= 1;
+            }
+            _ => return false, // reserved token
+        }
+    }
+    at == body.len() && stack == 1
 }
 
 /// ISOBMFF image (AVIF/HEIC/HEIF) dimensions from the
@@ -1105,9 +1271,13 @@ fn parse_ipro(bytes: &[u8], payload: usize, end: usize) -> Option<()> {
 /// duplicate `grpl` or a group whose ID collides with
 /// an item/another group (an entity in two `altr` or
 /// `ster` groups, a `ster` group that is not a pair of
-/// displayed images, a one-entity `altr`, a 0 or
+/// displayed images, a one-entity `altr`/`pymd`/`brst`,
+/// a metadata entity in a defined group, a 0 or
 /// self/cyclic group entity), a duplicate or malformed
-/// `ipro` protection table, and a second `ftyp`
+/// `ipro` protection table (empty or scheme-less
+/// `schi`, unknown `sinf` children), duplicate or
+/// malformed `xml `/`bxml`/`keys` meta boxes, and a
+/// second `ftyp`
 /// likewise fail closed. A grid payload is exactly its
 /// header and an overlay payload its header plus one
 /// offset pair per `dimg` input. Extents have no
@@ -1117,8 +1287,10 @@ fn parse_ipro(bytes: &[u8], payload: usize, end: usize) -> Option<()> {
 /// a carrier item's located payload. Only an identity
 /// derivation may state no extents (and it may locate
 /// no payload); a `tmap` (exactly two `dimg` inputs)
-/// or `sato` must locate its parameter payload in the
-/// defined header form. A `pitm` primary item, when present, is
+/// must locate an exact GainMapMetadata body and a
+/// `sato` an exact SampleTransform token stack over
+/// its inputs; item-offset construction with
+/// `index_size` 0 implies `extent_index` 1. A `pitm` primary item, when present, is
 /// exact and displayable: one box, a declared item that
 /// is neither hidden (the `infe` flag bit tiles and
 /// metadata carry), metadata, auxiliary, nor thumbnail,
@@ -1149,6 +1321,9 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut saw_grpl = false;
     let mut groups: Vec<([u8; 4], u32, u32, Vec<u32>)> = Vec::new();
     let mut saw_ipro = false;
+    let mut saw_xml = false;
+    let mut saw_bxml = false;
+    let mut saw_keys = false;
     let mut saw_iinf = false;
     let mut saw_hdlr = false;
     let mut idat: Option<(usize, usize)> = None;
@@ -1512,6 +1687,31 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                         saw_ipro = true;
                         parse_ipro(bytes, payload, child_end)?;
                     }
+                    b"xml " | b"bxml" => {
+                        // MPEG-7 metadata: one xml and one
+                        // bxml, each a version-0 full box
+                        // with a non-empty body.
+                        let seen = if kind == b"xml " {
+                            &mut saw_xml
+                        } else {
+                            &mut saw_bxml
+                        };
+                        if *seen {
+                            return None;
+                        }
+                        *seen = true;
+                        let body = &bytes[payload..child_end];
+                        if body.len() <= 4 || body[..4] != [0, 0, 0, 0] {
+                            return None;
+                        }
+                    }
+                    b"keys" => {
+                        if saw_keys {
+                            return None; // one metadata key table
+                        }
+                        saw_keys = true;
+                        parse_keys(bytes, payload, child_end)?;
+                    }
                     b"meta" => {
                         return None; // meta does not nest in meta
                     }
@@ -1644,13 +1844,15 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         {
             return None;
         }
-        if matches!(kind, b"altr" | b"ster") && *version_flags != 0 {
+        if matches!(kind, b"altr" | b"ster" | b"pymd" | b"brst") && *version_flags != 0 {
+            return None;
+        }
+        if matches!(kind, b"altr" | b"pymd" | b"brst") && entities.len() < 2 {
+            // Alternatives, pyramid layers, and burst
+            // captures are each a plurality by definition.
             return None;
         }
         if kind == b"altr" {
-            if entities.len() < 2 {
-                return None;
-            }
             altr_entities.extend_from_slice(entities);
         }
         if kind == b"ster" {
@@ -1659,7 +1861,7 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             }
             ster_entities.extend_from_slice(entities);
         }
-        if matches!(kind, b"altr" | b"ster") {
+        if matches!(kind, b"altr" | b"ster" | b"pymd" | b"brst") {
             for entity in entities {
                 if let Some(at) = item_at(*entity) {
                     let (_, item_type, hidden) = &items[at];
@@ -2008,11 +2210,11 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     // may locate nothing, since its data is its dimg
     // input. A tone-map/sample-transform derivation's
     // parameters are its item data, so it must locate a
-    // payload, and that payload's header must be the
-    // defined form: tmap a version-0 body, sato a
-    // version/reserved/bit-depth byte (version and
-    // reserved zero), a nonzero token_count, and at
-    // least one byte per token. (Distinct items sharing
+    // payload, and that payload must be the defined
+    // form whole: tmap a version-0 ToneMapImage
+    // wrapping an exact GainMapMetadata, sato an exact
+    // SampleTransform token stack over its dimg inputs.
+    // (Distinct items sharing
     // extents is legitimate — shared tiles/metadata —
     // and is not refused.)
     for (item_id, item_type, _) in &items {
@@ -2033,20 +2235,24 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         if matches!(item_type, b"tmap" | b"sato") {
             let ranges = resolved_of(*item_id)?;
             let total: u64 = ranges.iter().map(|(_, length)| *length).sum();
-            let mut head = [0u8; 2];
-            let mut filled = 0usize;
+            // Both bodies are small and exact (tmap 62/
+            // 142 bytes; sato at most 255 tokens of at
+            // most 9 bytes), so gather whole and parse.
+            if total > 2297 {
+                return None;
+            }
+            let mut body = Vec::with_capacity(total as usize);
             for &(start, length) in ranges {
-                if filled == 2 {
-                    break;
-                }
-                let take = (2 - filled).min(length as usize);
-                head[filled..filled + take].copy_from_slice(bytes.get(start..start + take)?);
-                filled += take;
+                body.extend_from_slice(bytes.get(start..start + length as usize)?);
             }
             let exact = if item_type == b"tmap" {
-                total >= 2 && head[0] == 0
+                tmap_body_exact(&body)
             } else {
-                total >= 2 && head[0] & 0xFC == 0 && head[1] != 0 && total >= 2 + head[1] as u64
+                let inputs = references
+                    .iter()
+                    .find(|(kind, from, _)| kind == b"dimg" && from == item_id)
+                    .map_or(0, |(_, _, to)| to.len());
+                sato_body_exact(&body, inputs)
             };
             if !exact {
                 return None;
@@ -7296,10 +7502,11 @@ mod proof223b_tests {
         // item with no named input has nothing a decoder
         // could derive it from. (An empty dimg target
         // list is already refused by parse_iref.
-        // Fixtures corrected in proof229 to the defined
-        // payload forms: iden locates no payload, tmap
-        // locates a version-0 body over exactly two
-        // inputs, sato locates its header/token payload.)
+        // Fixtures corrected in proof229/230 to the
+        // defined payload forms: iden locates no
+        // payload, tmap locates an exact GainMapMetadata
+        // body over exactly two inputs, sato locates an
+        // exact SampleTransform over its inputs.)
         for derived_type in [b"iden" as &[u8; 4], b"tmap", b"sato"] {
             // 1 coded master, 2 derived, 3 coded.
             let items = [
@@ -7307,12 +7514,23 @@ mod proof223b_tests {
                 (2, derived_type, 0),
                 (3, b"hvc1", 1),
             ];
-            let payload: &[u8] = &[0, 1, 0, 0, 0, 0, 0, 0, 0];
-            let iloc: &[(u16, u16, u16, &[(u32, u32)])] = if derived_type == b"iden" {
-                &[(1, 0, 0, &[(u32::MAX, 9)])]
-            } else {
-                &[(1, 0, 0, &[(u32::MAX, 9)]), (2, 0, 0, &[(u32::MAX, 8)])]
+            let payload: Vec<u8> = match derived_type {
+                b"tmap" => p230_tmap_payload(false),
+                b"sato" => p230_sato_payload(),
+                _ => vec![0; 9],
             };
+            let iloc_owned: Vec<(u16, u16, u16, Vec<(u32, u32)>)> = if derived_type == b"iden" {
+                vec![(1, 0, 0, vec![(u32::MAX, 9)])]
+            } else {
+                vec![
+                    (1, 0, 0, vec![(u32::MAX, 9)]),
+                    (2, 0, 0, vec![(u32::MAX, payload.len() as u32)]),
+                ]
+            };
+            let iloc: Vec<(u16, u16, u16, &[(u32, u32)])> = iloc_owned
+                .iter()
+                .map(|(id, c, d, extents)| (*id, *c, *d, &extents[..]))
+                .collect();
             let build = |iref: Option<&[u8]>| -> Vec<u8> {
                 p_heic(
                     &items,
@@ -7321,16 +7539,17 @@ mod proof223b_tests {
                     &[],
                     &ispe(640, 480),
                     &[],
-                    Some(iloc),
-                    payload,
+                    Some(&iloc),
+                    &payload,
                 )
             };
             // Valid derivation still passes (tmap names
-            // its base and gain map).
-            let ok = if derived_type == b"tmap" {
-                e_iref(0, &[(b"dimg", 2, &[1, 3])])
-            } else {
+            // its base and gain map; sato's expression
+            // names both inputs).
+            let ok = if derived_type == b"iden" {
                 e_iref(0, &[(b"dimg", 2, &[1])])
+            } else {
+                e_iref(0, &[(b"dimg", 2, &[1, 3])])
             };
             assert!(
                 cover_from("image/heic", &build(Some(&ok))).is_some(),
@@ -7361,9 +7580,9 @@ mod proof223b_tests {
             (3, b"iden", 0),
             (4, b"hvc1", 1),
         ];
-        let payload: &[u8] = &[0, 1, 0, 0, 0, 0, 0, 0, 0];
+        let payload = p230_tmap_payload(false);
         let iloc: &[(u16, u16, u16, &[(u32, u32)])] =
-            &[(1, 0, 0, &[(u32::MAX, 9)]), (2, 0, 0, &[(u32::MAX, 8)])];
+            &[(1, 0, 0, &[(u32::MAX, 9)]), (2, 0, 0, &[(u32::MAX, 62)])];
         let build = |iref: &[u8]| -> Vec<u8> {
             p_heic(
                 &items,
@@ -7373,7 +7592,7 @@ mod proof223b_tests {
                 &ispe(640, 480),
                 &[],
                 Some(iloc),
-                payload,
+                &payload,
             )
         };
         let ok = e_iref(0, &[(b"dimg", 3, &[2]), (b"dimg", 2, &[1, 4])]);
@@ -9118,8 +9337,9 @@ mod proof223b_tests {
             );
         }
         // No index field at all (index_size 0, the p_heic
-        // table): nothing names the carrier, so an
-        // item-offset extent stays unverifiable.
+        // table): extent_index 1 is implied, naming the
+        // first 'iloc' reference as carrier (corrected
+        // in proof230; this once refused the form).
         let no_index: &[(u16, u16, u16, &[(u32, u32)])] =
             &[(2, 0, 0, &[(u32::MAX, 9)]), (1, 2, 0, &[(0, 4)])];
         assert!(
@@ -9136,8 +9356,8 @@ mod proof223b_tests {
                     b"hevc-data",
                 )
             )
-            .is_none(),
-            "construction 2 with no extent_index field"
+            .is_some(),
+            "construction 2 with implied extent_index 1"
         );
     }
 
@@ -9394,9 +9614,19 @@ mod proof223b_tests {
                 mdat,
             )
         };
+        // Exact bodies (proof230 helpers): a 62-byte
+        // GainMapMetadata tmap and a 9-byte sato.
         let payload: &[u8] = &[0, 1, 0, 0, 0, 0, 0, 0, 0];
+        let tmap_payload = p230_tmap_payload(false);
+        let sato_payload = p230_sato_payload();
+        let mut bad_tmap_version = tmap_payload.clone();
+        bad_tmap_version[0] = 1;
         let with_payload: &[(u16, u16, u16, &[(u32, u32)])] =
             &[(1, 0, 0, &[(u32::MAX, 9)]), (2, 0, 0, &[(u32::MAX, 8)])];
+        let with_tmap: &[(u16, u16, u16, &[(u32, u32)])] =
+            &[(1, 0, 0, &[(u32::MAX, 9)]), (2, 0, 0, &[(u32::MAX, 62)])];
+        let with_sato: &[(u16, u16, u16, &[(u32, u32)])] =
+            &[(1, 0, 0, &[(u32::MAX, 9)]), (2, 0, 0, &[(u32::MAX, 9)])];
         let no_payload: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
         let empty_entry: &[(u16, u16, u16, &[(u32, u32)])] =
             &[(1, 0, 0, &[(u32::MAX, 9)]), (2, 0, 0, &[])];
@@ -9411,7 +9641,7 @@ mod proof223b_tests {
         assert!(
             cover_from(
                 "image/heic",
-                &build(b"tmap", &[1, 3], Some(with_payload), payload)
+                &build(b"tmap", &[1, 3], Some(with_tmap), &tmap_payload)
             )
             .is_some(),
             "tmap version-0 payload, two inputs"
@@ -9419,7 +9649,7 @@ mod proof223b_tests {
         assert!(
             cover_from(
                 "image/heic",
-                &build(b"sato", &[1, 3], Some(with_payload), payload)
+                &build(b"sato", &[1, 3], Some(with_sato), &sato_payload)
             )
             .is_some(),
             "sato header plus tokens"
@@ -9436,82 +9666,519 @@ mod proof223b_tests {
                 b"tmap",
                 &[1, 3][..],
                 Some(no_payload),
-                payload,
+                &tmap_payload[..],
                 "tmap with no payload entry",
             ),
             (
                 b"tmap",
                 &[1, 3][..],
                 Some(empty_entry),
-                payload,
+                &tmap_payload[..],
                 "tmap with an empty payload entry",
             ),
             (
                 b"tmap",
                 &[1][..],
-                Some(with_payload),
-                payload,
+                Some(with_tmap),
+                &tmap_payload[..],
                 "tmap with one dimg input",
             ),
             (
                 b"tmap",
                 &[1, 3, 4][..],
-                Some(with_payload),
-                payload,
+                Some(with_tmap),
+                &tmap_payload[..],
                 "tmap with three dimg inputs",
             ),
             (
                 b"tmap",
                 &[1, 3][..],
-                Some(with_payload),
-                &[1u8, 1, 0, 0, 0, 0, 0, 0, 0][..],
+                Some(with_tmap),
+                &bad_tmap_version[..],
                 "tmap version byte nonzero",
             ),
             (
                 b"sato",
                 &[1, 3][..],
                 Some(no_payload),
-                payload,
+                &sato_payload[..],
                 "sato with no payload entry",
             ),
             (
                 b"sato",
                 &[1, 3][..],
                 Some(empty_entry),
-                payload,
+                &sato_payload[..],
                 "sato with an empty payload entry",
             ),
             (
                 b"sato",
                 &[1, 3][..],
-                Some(with_payload),
-                &[0u8, 0, 0, 0, 0, 0, 0, 0, 0][..],
+                Some(with_sato),
+                &[1u8, 0, 0, 0, 0, 0, 0, 0, 0][..],
                 "sato token_count 0",
             ),
             (
                 b"sato",
                 &[1, 3][..],
-                Some(with_payload),
-                &[0u8, 9, 0, 0, 0, 0, 0, 0, 0][..],
+                Some(with_sato),
+                &[1u8, 9, 0, 0, 0, 0, 0, 0, 0][..],
                 "sato payload shorter than its tokens",
             ),
             (
                 b"sato",
                 &[1, 3][..],
-                Some(with_payload),
-                &[0x40u8, 1, 0, 0, 0, 0, 0, 0, 0][..],
+                Some(with_sato),
+                &[0x41u8, 5, 0, 0, 0, 0, 0, 0, 0][..],
                 "sato version bits nonzero",
             ),
             (
                 b"sato",
                 &[1, 3][..],
-                Some(with_payload),
-                &[0x04u8, 1, 0, 0, 0, 0, 0, 0, 0][..],
+                Some(with_sato),
+                &[0x05u8, 5, 0, 0, 0, 0, 0, 0, 0][..],
                 "sato reserved bits nonzero",
             ),
         ] {
             assert!(
                 cover_from("image/heic", &build(derived_type, dimg, iloc, mdat)).is_none(),
+                "{label}"
+            );
+        }
+    }
+    // ---- proof230 seeded helpers ----
+    /// A defined single-channel `tmap` body: version byte
+    /// 0, then ISO 21496-1 GainMapMetadata (minimum/
+    /// writer version, flags, base/alternate headroom
+    /// rationals, one channel of min/max/gamma/base-
+    /// offset/alternate-offset rationals). 62 bytes;
+    /// multi-channel (flags bit 7) carries three channel
+    /// sets, 142 bytes.
+    fn p230_tmap_payload(multi: bool) -> Vec<u8> {
+        let mut body = vec![0u8]; // ToneMapImage version
+        body.extend_from_slice(&0u16.to_be_bytes()); // minimum_version
+        body.extend_from_slice(&0u16.to_be_bytes()); // writer_version
+        body.push(if multi { 0xC0 } else { 0x40 }); // flags
+        let uq = |body: &mut Vec<u8>, num: u32, den: u32| {
+            body.extend_from_slice(&num.to_be_bytes());
+            body.extend_from_slice(&den.to_be_bytes());
+        };
+        let sq = |body: &mut Vec<u8>, num: i32, den: u32| {
+            body.extend_from_slice(&num.to_be_bytes());
+            body.extend_from_slice(&den.to_be_bytes());
+        };
+        uq(&mut body, 0, 1); // base_hdr_headroom
+        uq(&mut body, 1, 1); // alternate_hdr_headroom
+        for _ in 0..if multi { 3 } else { 1 } {
+            sq(&mut body, -1, 1); // gain_map_min
+            sq(&mut body, 2, 1); // gain_map_max
+            uq(&mut body, 1, 1); // gamma
+            sq(&mut body, 1, 64); // base_offset
+            sq(&mut body, 1, 64); // alternate_offset
+        }
+        body
+    }
+    /// The canonical 8b+8b `sato` expression at 16-bit
+    /// intermediate precision: 256 * in1 + in2.
+    fn p230_sato_payload() -> Vec<u8> {
+        vec![1, 5, 1, 0, 1, 0, 130, 2, 128]
+    }
+    /// HEIC whose item 2 is a derived item of the given
+    /// type over the given dimg inputs, locating exactly
+    /// `payload` at the mdat start (item 1 coded there
+    /// too; shared extents are legitimate).
+    fn p230_derived(derived_type: &[u8; 4], dimg: &[u32], payload: &[u8]) -> Vec<u8> {
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, derived_type, 0),
+            (3, b"hvc1", 1),
+            (4, b"hvc1", 1),
+        ];
+        let iref = e_iref(0, &[(b"dimg", 2, dimg)]);
+        let mut mdat = payload.to_vec();
+        mdat.resize(mdat.len().max(9), 0);
+        let iloc: &[(u16, u16, u16, &[(u32, u32)])] = &[
+            (1, 0, 0, &[(u32::MAX, 9)]),
+            (2, 0, 0, &[(u32::MAX, payload.len() as u32)]),
+        ];
+        p_heic(
+            &items,
+            None,
+            Some(&iref),
+            &[],
+            &ispe(640, 480),
+            &[],
+            Some(iloc),
+            &mdat,
+        )
+    }
+
+    #[test]
+    fn proof230_heif_tmap_gainmap_body_exact() {
+        // proof229 pinned only the version byte: a tmap
+        // body of any length/content passed. The body is
+        // exactly a version-0 ToneMapImage wrapping an
+        // ISO 21496-1 GainMapMetadata: minimum_version 0,
+        // reserved flag bits zero, headroom rationals
+        // with nonzero denominators and unequal values,
+        // and 1 or 3 channel sets (by the multi-channel
+        // flag) of min/max/gamma/offsets with nonzero
+        // denominators, min <= max, gamma > 0, offsets
+        // nonnegative, consumed whole.
+        for multi in [false, true] {
+            assert!(
+                cover_from(
+                    "image/heic",
+                    &p230_derived(b"tmap", &[1, 3], &p230_tmap_payload(multi))
+                )
+                .is_some(),
+                "exact tmap body multi={multi}"
+            );
+        }
+        let good = p230_tmap_payload(false);
+        let mut cases: Vec<(Vec<u8>, &str)> = vec![
+            (good[..61].to_vec(), "tmap body truncated"),
+            (
+                {
+                    let mut v = good.clone();
+                    v.push(0);
+                    v
+                },
+                "tmap body trailing byte",
+            ),
+            (
+                p230_tmap_payload(true)[..62].to_vec(),
+                "multi flag, one channel",
+            ),
+            (
+                {
+                    let mut v = p230_tmap_payload(true);
+                    v[5] = 0x40;
+                    v
+                },
+                "single flag, three channels",
+            ),
+        ];
+        // (offset, replacement bytes, label)
+        for (at, bytes, label) in [
+            (1usize, &[0u8, 1][..], "minimum_version nonzero"),
+            (5, &[0x41][..], "reserved flag bit set"),
+            (10, &[0, 0, 0, 0][..], "base headroom denominator 0"),
+            (14, &[0, 0, 0, 0][..], "headrooms equal"),
+            (18, &[0, 0, 0, 0][..], "alternate headroom denominator 0"),
+            (22, &[0, 0, 0, 3][..], "gain_map_min above max"),
+            (26, &[0, 0, 0, 0][..], "gain_map_min denominator 0"),
+            (38, &[0, 0, 0, 0][..], "gamma numerator 0"),
+            (42, &[0, 0, 0, 0][..], "gamma denominator 0"),
+            (46, &[0xFF, 0xFF, 0xFF, 0xFF][..], "base_offset negative"),
+            (50, &[0, 0, 0, 0][..], "base_offset denominator 0"),
+            (
+                54,
+                &[0xFF, 0xFF, 0xFF, 0xFF][..],
+                "alternate_offset negative",
+            ),
+        ] {
+            let mut v = good.clone();
+            v[at..at + bytes.len()].copy_from_slice(bytes);
+            cases.push((v, label));
+        }
+        for (payload, label) in cases {
+            assert!(
+                cover_from("image/heic", &p230_derived(b"tmap", &[1, 3], &payload)).is_none(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof230_heif_sato_token_stack_exact() {
+        // proof229 pinned only header/token_count and a
+        // minimum length. The payload is exactly a
+        // SampleTransform: token 0 is a constant of
+        // 1<<(bit_depth+3) bits, tokens 1..=32 name a
+        // dimg input (at most reference_count), 64..=67
+        // are unary and 128..=137 binary operators, all
+        // other tokens are reserved; the postfix stack
+        // never underflows and ends with exactly one
+        // value, and no byte trails the tokens.
+        assert!(
+            cover_from(
+                "image/heic",
+                &p230_derived(b"sato", &[1, 3], &p230_sato_payload())
+            )
+            .is_some(),
+            "256*in1+in2 sato"
+        );
+        for (payload, label) in [
+            (&[0u8, 2, 1, 64][..], "unary negation of in1"),
+            (
+                &[3u8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 7][..],
+                "64-bit constant alone",
+            ),
+        ] {
+            assert!(
+                cover_from("image/heic", &p230_derived(b"sato", &[1, 3], payload)).is_some(),
+                "{label}"
+            );
+        }
+        for (payload, label) in [
+            (&[0u8, 1, 33][..], "reserved token 33"),
+            (&[0u8, 2, 1, 68][..], "reserved token 68"),
+            (&[0u8, 3, 1, 2, 138][..], "reserved token 138"),
+            (&[0u8, 1, 3][..], "sample token past dimg inputs"),
+            (&[0u8, 1, 128][..], "binary operator stack underflow"),
+            (&[0u8, 2, 1, 128][..], "binary operator one operand"),
+            (&[0u8, 1, 64][..], "unary operator stack underflow"),
+            (&[0u8, 2, 1, 2][..], "final stack holds two values"),
+            (&[0u8, 1, 1, 0][..], "trailing byte after tokens"),
+            (&[1u8, 1, 0, 7][..], "16-bit constant truncated"),
+            (&[0u8, 3, 1, 2][..], "token_count past payload"),
+        ] {
+            assert!(
+                cover_from("image/heic", &p230_derived(b"sato", &[1, 3], payload)).is_none(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof230_heif_construction2_index_size_zero_default() {
+        // ISOBMFF: extent_index is 1-based into the
+        // item's 'iloc' references, and "if index_size
+        // is 0, then the value 1 is implied" — proof229
+        // refused that form as unverifiable; it names
+        // the first (here only needed) carrier exactly.
+        // No 'iloc' reference at all, or a slice past
+        // the implied carrier, still fails closed.
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"hvc1", 0),
+        ];
+        let iref = e_iref(0, &[(b"iloc", 1, &[2, 3])]);
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[
+            (2, 0, 0, &[(u32::MAX, 9)]),
+            (3, 0, 0, &[(u32::MAX, 9)]),
+            (1, 2, 0, &[(0, 4)]),
+        ];
+        assert!(
+            cover_from(
+                "image/heic",
+                &p_heic(
+                    &items,
+                    None,
+                    Some(&iref),
+                    &[],
+                    &ispe(640, 480),
+                    &[],
+                    Some(ok),
+                    b"hevc-data",
+                )
+            )
+            .is_some(),
+            "index_size 0 implies extent_index 1"
+        );
+        let past: &[(u16, u16, u16, &[(u32, u32)])] =
+            &[(2, 0, 0, &[(u32::MAX, 9)]), (1, 2, 0, &[(5, 9)])];
+        for (iref_opt, entries, label) in [
+            (None, ok, "index_size 0, no iloc reference"),
+            (Some(&iref), past, "index_size 0, slice past carrier"),
+        ] {
+            assert!(
+                cover_from(
+                    "image/heic",
+                    &p_heic(
+                        &items,
+                        None,
+                        iref_opt.map(|v| &v[..]),
+                        &[],
+                        &ispe(640, 480),
+                        &[],
+                        Some(entries),
+                        b"hevc-data",
+                    )
+                )
+                .is_none(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof230_heif_grpl_pymd_brst_entity_types() {
+        // 'pymd' (image pyramid) and 'brst' (burst) are
+        // defined grouping types like altr/ster, not
+        // unknown inert ones: version/flags zero, at
+        // least two entities (pyramid layers / burst
+        // captures), and no metadata entity filling a
+        // displayed-image role.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let group = |kind: &[u8; 4], vf: u32, entities: &[u32]| -> Vec<u8> {
+            let mut body = vf.to_be_bytes().to_vec();
+            body.extend_from_slice(&100u32.to_be_bytes());
+            body.extend_from_slice(&(entities.len() as u32).to_be_bytes());
+            for entity in entities {
+                body.extend_from_slice(&entity.to_be_bytes());
+            }
+            bx(b"grpl", &bx(kind, &body))
+        };
+        for kind in [b"pymd" as &[u8; 4], b"brst"] {
+            assert!(
+                cover_from("image/heic", &p226_heic(&group(kind, 0, &[1, 2]), ok)).is_some(),
+                "{kind:?} group of two images"
+            );
+            for (extra, label) in [
+                (group(kind, 0x0100_0000, &[1, 2]), "version nonzero"),
+                (group(kind, 1, &[1, 2]), "flags nonzero"),
+                (group(kind, 0, &[1]), "group of one"),
+                (group(kind, 0, &[1, 3]), "Exif metadata entity"),
+            ] {
+                assert!(
+                    cover_from("image/heic", &p226_heic(&extra, ok)).is_none(),
+                    "{kind:?} {label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn proof230_heif_ipro_schi_exact() {
+        // proof229 exacted ipro/sinf/frma/schm counts,
+        // but a 'schi' was any box soup: empty, present
+        // with no 'schm' naming its scheme, or holding
+        // duplicate child types, and unknown 'sinf'
+        // children rode along. A schm scheme_type of
+        // zero and a scheme URI with bytes after its
+        // NUL likewise name no scheme a reader agrees on.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let frma = bx(b"frma", b"hvc1");
+        let schm = |scheme: &[u8; 4], uri: &[u8]| -> Vec<u8> {
+            let mut body = vec![0u8, 0, 0, if uri.is_empty() { 0 } else { 1 }];
+            body.extend_from_slice(scheme);
+            body.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            body.extend_from_slice(uri);
+            bx(b"schm", &body)
+        };
+        let ipro = |sinf_children: &[u8]| -> Vec<u8> {
+            let mut body = 0u32.to_be_bytes().to_vec();
+            body.extend_from_slice(&1u16.to_be_bytes());
+            body.extend_from_slice(&bx(b"sinf", sinf_children));
+            bx(b"ipro", &body)
+        };
+        let schi = bx(b"schi", &bx(b"tenc", &[0, 0, 0, 0]));
+        let mut good = frma.clone();
+        good.extend_from_slice(&schm(b"cenc", b""));
+        good.extend_from_slice(&schi);
+        assert!(
+            cover_from("image/heic", &p226_heic(&ipro(&good), ok)).is_some(),
+            "sinf with frma/schm/schi"
+        );
+        let mut empty_schi = frma.clone();
+        empty_schi.extend_from_slice(&schm(b"cenc", b""));
+        empty_schi.extend_from_slice(&bx(b"schi", &[]));
+        let mut schi_no_schm = frma.clone();
+        schi_no_schm.extend_from_slice(&schi);
+        let mut unknown_child = good.clone();
+        unknown_child.extend_from_slice(&bx(b"free", b"planted!"));
+        let mut dup_schi_child = frma.clone();
+        dup_schi_child.extend_from_slice(&schm(b"cenc", b""));
+        let mut two_tenc = bx(b"tenc", &[0, 0, 0, 0]);
+        two_tenc.extend_from_slice(&bx(b"tenc", &[0, 0, 0, 0]));
+        dup_schi_child.extend_from_slice(&bx(b"schi", &two_tenc));
+        let mut bad_uri = frma.clone();
+        bad_uri.extend_from_slice(&schm(b"cenc", b"a\0b\0"));
+        let mut zero_scheme = frma.clone();
+        zero_scheme.extend_from_slice(&schm(&[0, 0, 0, 0], b""));
+        for (children, label) in [
+            (empty_schi, "empty schi"),
+            (schi_no_schm, "schi with no schm"),
+            (unknown_child, "unknown sinf child"),
+            (dup_schi_child, "duplicate schi child type"),
+            (bad_uri, "schm URI bytes after NUL"),
+            (zero_scheme, "schm scheme_type zero"),
+        ] {
+            assert!(
+                cover_from("image/heic", &p226_heic(&ipro(&children), ok)).is_none(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof230_heif_meta_xml_bxml_keys_singletons() {
+        // 'xml '/'bxml' (MPEG-7 metadata) and 'keys'
+        // (metadata key table) in meta were ignored
+        // entirely: duplicates, nonzero version/flags,
+        // and empty/malformed bodies rode along. Each
+        // is a singleton full box; xml/bxml carry a
+        // non-empty body, and a keys entry_count matches
+        // its exact (size, namespace, name) entries.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let keys = |vf: u32, count: u32, entries: &[u8]| -> Vec<u8> {
+            let mut body = vf.to_be_bytes().to_vec();
+            body.extend_from_slice(&count.to_be_bytes());
+            body.extend_from_slice(entries);
+            bx(b"keys", &body)
+        };
+        let entry = |namespace: &[u8; 4], name: &[u8]| -> Vec<u8> {
+            let mut entry = ((8 + name.len()) as u32).to_be_bytes().to_vec();
+            entry.extend_from_slice(namespace);
+            entry.extend_from_slice(name);
+            entry
+        };
+        let good_keys = keys(0, 1, &entry(b"mdta", b"com.example.key"));
+        for (extra, label) in [
+            (
+                bx(b"xml ", &[0, 0, 0, 0, b'<', b'x', b'/', b'>']),
+                "single xml",
+            ),
+            (bx(b"bxml", &[0, 0, 0, 0, 1, 2]), "single bxml"),
+            (good_keys.clone(), "single exact keys"),
+        ] {
+            assert!(
+                cover_from("image/heic", &p226_heic(&extra, ok)).is_some(),
+                "{label}"
+            );
+        }
+        let dup = |one: &[u8]| -> Vec<u8> {
+            let mut v = one.to_vec();
+            v.extend_from_slice(one);
+            v
+        };
+        let mut keys_trailing = entry(b"mdta", b"name");
+        keys_trailing.extend_from_slice(&[1, 2, 3]);
+        for (extra, label) in [
+            (
+                dup(&bx(b"xml ", &[0, 0, 0, 0, b'<', b'x', b'/', b'>'])),
+                "duplicate xml",
+            ),
+            (dup(&bx(b"bxml", &[0, 0, 0, 0, 1, 2])), "duplicate bxml"),
+            (dup(&good_keys), "duplicate keys"),
+            (
+                bx(b"xml ", &[1, 0, 0, 0, b'<', b'x', b'/', b'>']),
+                "xml version nonzero",
+            ),
+            (bx(b"bxml", &[0, 0, 0, 1, 1, 2]), "bxml flags nonzero"),
+            (bx(b"xml ", &[0, 0, 0, 0]), "empty xml body"),
+            (bx(b"bxml", &[0, 0, 0, 0]), "empty bxml body"),
+            (keys(1, 1, &entry(b"mdta", b"name")), "keys flags nonzero"),
+            (
+                keys(0, 2, &entry(b"mdta", b"name")),
+                "keys count past entries",
+            ),
+            (
+                keys(0, 0, &entry(b"mdta", b"name")),
+                "keys count short of entries",
+            ),
+            (
+                keys(0, 1, &entry(&[0, 0, 0, 0], b"name")),
+                "keys namespace zero",
+            ),
+            (keys(0, 1, &entry(b"mdta", b"")), "keys name empty"),
+            (keys(0, 1, &keys_trailing), "keys trailing bytes"),
+        ] {
+            assert!(
+                cover_from("image/heic", &p226_heic(&extra, ok)).is_none(),
                 "{label}"
             );
         }
