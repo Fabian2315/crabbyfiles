@@ -96,29 +96,62 @@ impl FlowField {
         })
     }
 
-    /// Flow at a pixel; `(0, 0)` outside the field.
+    /// Flow at a pixel; `(0, 0)` outside the field or for a
+    /// forged entry outside producer range (proof18:
+    /// clamping 1e30 to the magnitude cap fabricated a
+    /// max-speed vector).
     pub fn at(&self, x: u32, y: u32) -> (f32, f32) {
         if x >= self.width || y >= self.height {
             return (0.0, 0.0);
         }
         let i = y as usize * self.width as usize + x as usize;
         match (self.u.get(i), self.v.get(i)) {
-            (Some(&u), Some(&v)) => (sanitize(u), sanitize(v)),
+            (Some(&u), Some(&v)) if flow_ok(u) && flow_ok(v) => (u, v),
             _ => (0.0, 0.0),
         }
     }
 
-    /// Bilinearly sampled flow at fractional coordinates,
-    /// clamped to the field edge.
+    /// Whole-field producer invariant: dimensions in cap,
+    /// vectors exactly sized, every component finite and
+    /// within the magnitude cap.
+    fn is_valid(&self) -> bool {
+        match checked_pixels(self.width, self.height) {
+            Some(n) => {
+                self.u.len() == n
+                    && self.v.len() == n
+                    && self.u.iter().chain(&self.v).all(|&x| flow_ok(x))
+            }
+            None => false,
+        }
+    }
+
+    /// Bilinearly sampled flow at fractional coordinates.
+    /// Outside the pixel-centre hull the answer is `(0, 0)`,
+    /// not edge flow smeared arbitrarily far out (proof18).
     pub fn sample(&self, x: f32, y: f32) -> (f32, f32) {
-        if self.width == 0 || self.height == 0 || !x.is_finite() || !y.is_finite() {
+        if self.width == 0
+            || self.height == 0
+            || !x.is_finite()
+            || !y.is_finite()
+            || x < 0.0
+            || y < 0.0
+            || x > (self.width - 1) as f32
+            || y > (self.height - 1) as f32
+        {
             return (0.0, 0.0);
         }
-        let x = x.clamp(0.0, (self.width - 1) as f32);
-        let y = y.clamp(0.0, (self.height - 1) as f32);
         let (x0, y0) = (x.floor() as u32, y.floor() as u32);
         let (x1, y1) = ((x0 + 1).min(self.width - 1), (y0 + 1).min(self.height - 1));
         let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        // A forged corner voids the sample rather than
+        // mixing the surviving corners as if complete.
+        for (cx, cy) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+            let i = cy as usize * self.width as usize + cx as usize;
+            match (self.u.get(i), self.v.get(i)) {
+                (Some(&u), Some(&v)) if flow_ok(u) && flow_ok(v) => {}
+                _ => return (0.0, 0.0),
+            }
+        }
         let (a, b, c, d) = (
             self.at(x0, y0),
             self.at(x1, y0),
@@ -135,11 +168,22 @@ impl FlowField {
     /// approximation of the true backward flow, not a
     /// re-estimation.
     pub fn negated(&self) -> Self {
+        // A forged field negates to a zero field of the
+        // declared shape, not to a sanitised/truncated
+        // field that still looks estimated (proof18).
+        if !self.is_valid() {
+            return Self::zeros(self.width, self.height).unwrap_or(Self {
+                width: 0,
+                height: 0,
+                u: Vec::new(),
+                v: Vec::new(),
+            });
+        }
         Self {
             width: self.width,
             height: self.height,
-            u: self.u.iter().map(|&x| -sanitize(x)).collect(),
-            v: self.v.iter().map(|&x| -sanitize(x)).collect(),
+            u: self.u.iter().map(|&x| -x).collect(),
+            v: self.v.iter().map(|&x| -x).collect(),
         }
     }
 
@@ -148,7 +192,7 @@ impl FlowField {
         // Forged truncated vectors are not whole-field
         // statistics (proof17).
         let n = match checked_pixels(self.width, self.height) {
-            Some(n) if self.u.len() == n && self.v.len() == n => n,
+            Some(n) if self.is_valid() => n,
             _ => 0,
         };
         if n == 0 {
@@ -163,7 +207,7 @@ impl FlowField {
         let (mut su, mut sv, mut ss, mut max, mut moving) =
             (0.0f64, 0.0f64, 0.0f64, 0.0f32, 0usize);
         for i in 0..n {
-            let (u, v) = (sanitize(self.u[i]), sanitize(self.v[i]));
+            let (u, v) = (self.u[i], self.v[i]);
             let speed = u.hypot(v);
             su += u as f64;
             sv += v as f64;
@@ -181,6 +225,10 @@ impl FlowField {
             moving_fraction: moving as f32 / n as f32,
         }
     }
+}
+
+fn flow_ok(x: f32) -> bool {
+    x.is_finite() && x.abs() <= MAX_FLOW_MAGNITUDE
 }
 
 fn sanitize(x: f32) -> f32 {
@@ -480,19 +528,14 @@ pub fn block_matching(
 pub fn smooth_flow(flow: &FlowField, radius: u32, passes: u32) -> Option<FlowField> {
     let (w, h) = (flow.width as usize, flow.height as usize);
     let n = checked_pixels(flow.width, flow.height)?;
-    if flow.u.len() != n || flow.v.len() != n {
+    if flow.u.len() != n || flow.v.len() != n || !flow.is_valid() {
         return None;
     }
     if radius > MAX_FLOW_WINDOW || passes == 0 || passes > 16 {
         return None;
     }
     let r = radius as usize;
-    let mut cur = FlowField {
-        width: flow.width,
-        height: flow.height,
-        u: flow.u.iter().map(|&x| sanitize(x)).collect(),
-        v: flow.v.iter().map(|&x| sanitize(x)).collect(),
-    };
+    let mut cur = flow.clone();
     if r == 0 {
         return Some(cur);
     }
@@ -591,7 +634,7 @@ pub fn warp_by_flow(canvas: &Canvas, flow: &FlowField, scale: f32) -> Option<Can
     // A forged field with truncated vectors is corrupt, not
     // zero flow: refuse instead of returning the identity.
     let n = checked_pixels(canvas.width, canvas.height)?;
-    if flow.u.len() != n || flow.v.len() != n {
+    if flow.u.len() != n || flow.v.len() != n || !flow.is_valid() {
         return None;
     }
     let mut out = Canvas::new(canvas.width, canvas.height, 0);
@@ -619,7 +662,7 @@ pub fn interpolate_frames(a: &Canvas, b: &Canvas, flow_ab: &FlowField, t: f32) -
     if flow_ab.width != a.width || flow_ab.height != a.height {
         return None;
     }
-    if flow_ab.u.len() != n || flow_ab.v.len() != n {
+    if flow_ab.u.len() != n || flow_ab.v.len() != n || !flow_ab.is_valid() {
         return None;
     }
     let mut out = Canvas::new(a.width, a.height, 0);
@@ -653,7 +696,7 @@ pub fn interpolate_frames(a: &Canvas, b: &Canvas, flow_ab: &FlowField, t: f32) -
 /// white. This is the standard Middlebury-style view.
 pub fn flow_to_canvas(flow: &FlowField, max_speed: f32) -> Option<Canvas> {
     let n = checked_pixels(flow.width, flow.height)?;
-    if flow.u.len() != n || flow.v.len() != n {
+    if flow.u.len() != n || flow.v.len() != n || !flow.is_valid() {
         return None;
     }
     let max_speed = if max_speed.is_finite() && max_speed > 0.0 {
@@ -663,7 +706,7 @@ pub fn flow_to_canvas(flow: &FlowField, max_speed: f32) -> Option<Canvas> {
     };
     let mut out = Canvas::new(flow.width, flow.height, 0xffff_ffff);
     for i in 0..n {
-        let (u, v) = (sanitize(flow.u[i]), sanitize(flow.v[i]));
+        let (u, v) = (flow.u[i], flow.v[i]);
         let speed = u.hypot(v);
         let sat = (speed / max_speed).clamp(0.0, 1.0);
         // Screen y is down; negate v so up-motion points up
@@ -703,6 +746,8 @@ pub fn forward_backward_error(forward: &FlowField, backward: &FlowField) -> Opti
         || forward.v.len() != n
         || backward.u.len() != n
         || backward.v.len() != n
+        || !forward.is_valid()
+        || !backward.is_valid()
     {
         return None;
     }
@@ -781,7 +826,7 @@ fn derivative(field: &[f32], w: usize, h: usize, along_x: bool) -> Vec<f32> {
 pub fn divergence(flow: &FlowField) -> Option<Vec<f32>> {
     let (w, h) = (flow.width as usize, flow.height as usize);
     let n = checked_pixels(flow.width, flow.height)?;
-    if flow.u.len() != n || flow.v.len() != n {
+    if flow.u.len() != n || flow.v.len() != n || !flow.is_valid() {
         return None;
     }
     let dudx = derivative(&flow.u, w, h, true);
@@ -795,7 +840,7 @@ pub fn divergence(flow: &FlowField) -> Option<Vec<f32>> {
 pub fn curl(flow: &FlowField) -> Option<Vec<f32>> {
     let (w, h) = (flow.width as usize, flow.height as usize);
     let n = checked_pixels(flow.width, flow.height)?;
-    if flow.u.len() != n || flow.v.len() != n {
+    if flow.u.len() != n || flow.v.len() != n || !flow.is_valid() {
         return None;
     }
     let dvdx = derivative(&flow.v, w, h, true);
@@ -993,9 +1038,8 @@ mod tests {
         assert!(interpolate_frames(&a, &a, &flow, f32::INFINITY).is_none());
         let mut nan_flow = flow.clone();
         nan_flow.u[0] = f32::NAN;
-        // NaN components sanitise instead of poisoning output.
-        let warped = warp_by_flow(&a, &nan_flow, 1.0).unwrap();
-        assert_eq!(warped.pixels[0], a.pixels[0]);
-        assert!(smooth_flow(&nan_flow, 2, 1).unwrap().u[0].is_finite());
+        // NaN components refuse the forged field (proof18).
+        assert!(warp_by_flow(&a, &nan_flow, 1.0).is_none());
+        assert!(smooth_flow(&nan_flow, 2, 1).is_none());
     }
 }

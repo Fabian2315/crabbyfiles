@@ -67,7 +67,13 @@ fn advance_of(advance: &dyn Fn(char) -> f32, ch: char) -> f32 {
 /// `0.6 * font_size` wide (the usual Courier-like ratio),
 /// tabs handled by [`expand_tabs`] before measuring.
 pub fn monospace_advance(font_size: f32) -> impl Fn(char) -> f32 {
-    let size = sane(font_size, 1.0, 1024.0, 16.0);
+    // Invalid font size measures zero, not a default 16px
+    // metric reported as the caller's (proof18).
+    let size = if (1.0..=1024.0).contains(&font_size) {
+        font_size
+    } else {
+        0.0
+    };
     move |_| size * 0.6
 }
 
@@ -145,6 +151,12 @@ impl WrapOptions {
             letter_spacing: sane(self.letter_spacing, -100.0, 1000.0, 0.0),
             break_long_words: self.break_long_words,
         }
+    }
+
+    fn valid(self) -> bool {
+        (1.0..=MAX_LAYOUT_SIZE).contains(&self.max_width)
+            && (-100.0..=1000.0).contains(&self.word_spacing)
+            && (-100.0..=1000.0).contains(&self.letter_spacing)
     }
 }
 
@@ -304,7 +316,18 @@ fn join_line(words: &[Word], opts: &WrapOptions, advance: &dyn Fn(char) -> f32) 
 /// words as fit. Fast, and what most simple editors do;
 /// compare [`wrap_optimal`] for evenness.
 pub fn wrap_greedy(text: &str, opts: WrapOptions, advance: &dyn Fn(char) -> f32) -> Vec<LineBox> {
-    wrap_greedy_limit(text, opts, advance, MAX_LAYOUT_LINES)
+    // Invalid options / over-cap text / over-cap line count
+    // refuse whole (empty) instead of wrapping at sanitised
+    // defaults or returning a truncated prefix (proof18).
+    if !opts.valid() || text.chars().take(MAX_LAYOUT_CHARS + 1).count() > MAX_LAYOUT_CHARS {
+        return Vec::new();
+    }
+    let lines = wrap_greedy_limit(text, opts, advance, MAX_LAYOUT_LINES + 1);
+    if lines.len() > MAX_LAYOUT_LINES {
+        Vec::new()
+    } else {
+        lines
+    }
 }
 
 fn wrap_greedy_limit(
@@ -403,7 +426,15 @@ fn greedy_words(
 /// fall back to greedy for the overflow — documented, and
 /// the cap is generous for a paint text block).
 pub fn wrap_optimal(text: &str, opts: WrapOptions, advance: &dyn Fn(char) -> f32) -> Vec<LineBox> {
-    wrap_optimal_limit(text, opts, advance, MAX_LAYOUT_LINES)
+    if !opts.valid() || text.chars().take(MAX_LAYOUT_CHARS + 1).count() > MAX_LAYOUT_CHARS {
+        return Vec::new();
+    }
+    let lines = wrap_optimal_limit(text, opts, advance, MAX_LAYOUT_LINES + 1);
+    if lines.len() > MAX_LAYOUT_LINES {
+        Vec::new()
+    } else {
+        lines
+    }
 }
 
 fn wrap_optimal_limit(
@@ -503,10 +534,17 @@ fn wrap_optimal_limit(
 /// [`wrap_optimal`] minimises, exposed so callers can
 /// compare strategies.
 pub fn raggedness(lines: &[LineBox], max_width: f32) -> f64 {
-    let max_width = sane(max_width, 1.0, MAX_LAYOUT_SIZE, 320.0) as f64;
+    // Forged line widths / invalid measure score infinity,
+    // not a perfect 0 (f64::max swallowed NaN slack).
+    if !(1.0..=MAX_LAYOUT_SIZE).contains(&max_width)
+        || lines.len() > MAX_LAYOUT_LINES
+        || lines.iter().any(|l| !l.width.is_finite() || l.width < 0.0)
+    {
+        return f64::INFINITY;
+    }
+    let max_width = max_width as f64;
     lines
         .iter()
-        .take(MAX_LAYOUT_LINES)
         .filter(|l| !l.paragraph_end)
         .map(|l| {
             let slack = (max_width - l.width as f64).max(0.0);
@@ -553,7 +591,10 @@ impl TextAlign {
 /// gaps. Returns `(gap_count, extra_per_gap)`; paragraph-end
 /// lines and single-word lines get no stretch.
 pub fn justify_line(line: &LineBox, max_width: f32) -> (usize, f32) {
-    let max_width = sane(max_width, 1.0, MAX_LAYOUT_SIZE, 320.0);
+    if !(1.0..=MAX_LAYOUT_SIZE).contains(&max_width) || !line.width.is_finite() || line.width < 0.0
+    {
+        return (0, 0.0);
+    }
     if line.paragraph_end {
         return (0, 0.0);
     }
@@ -622,9 +663,24 @@ pub struct BlockLayout {
 /// (first baseline at 0.8 × font size, the usual ascent
 /// approximation). Deterministic given the metric.
 pub fn layout_block(text: &str, spec: BlockSpec, advance: &dyn Fn(char) -> f32) -> BlockLayout {
-    let max_width = sane(spec.max_width, 1.0, MAX_LAYOUT_SIZE, 320.0);
-    let font_size = sane(spec.font_size, 1.0, 1024.0, 16.0);
-    let factor = sane(spec.line_height_factor, 0.5, 4.0, 1.25);
+    // Invalid spec refuses as an empty, truncated layout
+    // instead of laying out at sanitised defaults (proof18).
+    if !(1.0..=MAX_LAYOUT_SIZE).contains(&spec.max_width)
+        || !(1.0..=1024.0).contains(&spec.font_size)
+        || !(0.5..=4.0).contains(&spec.line_height_factor)
+        || spec.max_lines > MAX_LAYOUT_LINES
+    {
+        return BlockLayout {
+            lines: Vec::new(),
+            width: 0.0,
+            height: 0.0,
+            line_height: 0.0,
+            truncated: true,
+        };
+    }
+    let max_width = spec.max_width;
+    let font_size = spec.font_size;
+    let factor = spec.line_height_factor;
     let line_height = font_size * factor;
     let opts = WrapOptions::new(max_width);
     // Fetch one line past the cap as a sentinel: the public
@@ -676,10 +732,14 @@ pub fn layout_block(text: &str, spec: BlockSpec, advance: &dyn Fn(char) -> f32) 
 /// (character columns, the monospace convention). Tab width
 /// clamps to `1..=32`. Newlines reset the column.
 pub fn expand_tabs(text: &str, tab_width: usize) -> String {
-    let tab_width = tab_width.clamp(1, 32);
+    if !(1..=32).contains(&tab_width)
+        || text.chars().take(MAX_LAYOUT_CHARS + 1).count() > MAX_LAYOUT_CHARS
+    {
+        return String::new();
+    }
     let mut out = String::new();
     let mut column = 0usize;
-    for ch in text.chars().take(MAX_LAYOUT_CHARS) {
+    for ch in text.chars() {
         match ch {
             '\t' => {
                 let spaces = tab_width - (column % tab_width);
@@ -710,12 +770,18 @@ pub fn truncate_to_width(
     ellipsis: &str,
     advance: &dyn Fn(char) -> f32,
 ) -> String {
-    let max_width = sane(max_width, 0.0, MAX_LAYOUT_SIZE, 0.0);
+    if !(0.0..=MAX_LAYOUT_SIZE).contains(&max_width) || ellipsis.chars().count() > 16 {
+        return String::new();
+    }
+    // Text past the char cap was dropped before the fits
+    // check, so the truncation was invisible and carried
+    // no ellipsis (proof18).
+    let over_cap = text.chars().take(MAX_LAYOUT_CHARS + 1).count() > MAX_LAYOUT_CHARS;
     let capped: String = text.chars().take(MAX_LAYOUT_CHARS).collect();
-    if measure_text(&capped, advance, 0.0) <= max_width {
+    if !over_cap && measure_text(&capped, advance, 0.0) <= max_width {
         return capped;
     }
-    let ellipsis: String = ellipsis.chars().take(16).collect();
+    let ellipsis: String = ellipsis.to_string();
     let ellipsis_width = measure_text(&ellipsis, advance, 0.0);
     if ellipsis_width > max_width {
         return String::new();
@@ -746,7 +812,10 @@ pub fn truncate_to_width(
 /// real hyphenation needs language patterns. Non-alphabetic
 /// words yield no points.
 pub fn hyphenation_points(word: &str) -> Vec<usize> {
-    let chars: Vec<char> = word.chars().take(64).collect();
+    if word.chars().take(65).count() > 64 {
+        return Vec::new();
+    }
+    let chars: Vec<char> = word.chars().collect();
     if chars.len() < 5 || !chars.iter().all(|c| c.is_alphabetic()) {
         return Vec::new();
     }

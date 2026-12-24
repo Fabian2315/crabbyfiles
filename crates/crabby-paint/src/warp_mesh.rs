@@ -56,6 +56,10 @@ fn sane_disp(v: f32) -> f32 {
     sane(v, -MAX_DISPLACEMENT, MAX_DISPLACEMENT, 0.0)
 }
 
+fn disp_ok(v: f32) -> bool {
+    v.is_finite() && v.abs() <= MAX_DISPLACEMENT
+}
+
 fn canvas_ok(canvas: &Canvas) -> bool {
     is_consistent_canvas(canvas) && canvas.width as u64 * canvas.height as u64 <= MAX_WARP_PIXELS
 }
@@ -136,25 +140,29 @@ impl MeshWarp {
         }
     }
 
-    /// Build from caller displacements; length must match the
-    /// (clamped) grid exactly, values are sanitised.
+    /// Build from caller displacements; grid must be in
+    /// range, length must match exactly, and values must
+    /// already be in displacement range. Out-of-range grids
+    /// were silently reinterpreted at the clamp and hostile
+    /// values sanitised into a different mesh (proof18).
     pub fn from_displacements(
         cols: usize,
         rows: usize,
         displacements: Vec<(f32, f32)>,
     ) -> Option<Self> {
-        let cols = cols.clamp(2, MAX_MESH_POINTS);
-        let rows = rows.clamp(2, MAX_MESH_POINTS);
-        if displacements.len() != cols * rows {
+        if !(2..=MAX_MESH_POINTS).contains(&cols)
+            || !(2..=MAX_MESH_POINTS).contains(&rows)
+            || displacements.len() != cols * rows
+            || displacements
+                .iter()
+                .any(|&(dx, dy)| !disp_ok(dx) || !disp_ok(dy))
+        {
             return None;
         }
         Some(Self {
             cols,
             rows,
-            displacements: displacements
-                .into_iter()
-                .map(|(dx, dy)| (sane_disp(dx), sane_disp(dy)))
-                .collect(),
+            displacements,
         })
     }
 
@@ -164,6 +172,16 @@ impl MeshWarp {
             && self.cols <= MAX_MESH_POINTS
             && self.rows <= MAX_MESH_POINTS
             && self.displacements.len() == self.cols * self.rows
+    }
+
+    /// Consistent shape and every displacement in producer
+    /// range (forged pub-field values are not a mesh).
+    fn valid(&self) -> bool {
+        self.consistent()
+            && self
+                .displacements
+                .iter()
+                .all(|&(dx, dy)| disp_ok(dx) && disp_ok(dy))
     }
 
     /// Displacement of one control point (zero out of range).
@@ -176,7 +194,10 @@ impl MeshWarp {
         let Some(index) = row.checked_mul(self.cols).and_then(|i| i.checked_add(col)) else {
             return (0.0, 0.0);
         };
-        self.displacements.get(index).copied().unwrap_or((0.0, 0.0))
+        match self.displacements.get(index).copied() {
+            Some((dx, dy)) if disp_ok(dx) && disp_ok(dy) => (dx, dy),
+            _ => (0.0, 0.0),
+        }
     }
 
     /// Set one control point's displacement (sanitised;
@@ -192,34 +213,37 @@ impl MeshWarp {
 
     /// True when every displacement is (near) zero.
     pub fn is_identity(&self) -> bool {
-        self.displacements
-            .iter()
-            .all(|(dx, dy)| dx.abs() < 1e-6 && dy.abs() < 1e-6)
+        // A forged empty/inconsistent mesh is not identity
+        // by vacuous truth (proof18).
+        self.valid()
+            && self
+                .displacements
+                .iter()
+                .all(|(dx, dy)| dx.abs() < 1e-6 && dy.abs() < 1e-6)
     }
 
     /// Mean squared displacement: a one-number "how warped"
     /// measure for UI/history labels.
     pub fn energy(&self) -> f32 {
-        if self.displacements.is_empty() {
+        if !self.valid() {
             return 0.0;
         }
         let sum: f32 = self
             .displacements
             .iter()
-            .map(|(dx, dy)| {
-                let dx = sane_disp(*dx);
-                let dy = sane_disp(*dy);
-                dx * dx + dy * dy
-            })
+            .map(|(dx, dy)| dx * dx + dy * dy)
             .sum();
         sum / self.displacements.len() as f32
     }
 
     /// Largest single displacement magnitude, pixels.
     pub fn max_displacement(&self) -> f32 {
+        if !self.valid() {
+            return 0.0;
+        }
         self.displacements
             .iter()
-            .map(|(dx, dy)| (sane_disp(*dx).powi(2) + sane_disp(*dy).powi(2)).sqrt())
+            .map(|(dx, dy)| (dx.powi(2) + dy.powi(2)).sqrt())
             .fold(0.0f32, f32::max)
     }
 
@@ -258,7 +282,7 @@ impl MeshWarp {
     /// the field is C1-smooth. Out-of-range positions clamp
     /// to the border cells.
     pub fn displacement_at(&self, u: f32, v: f32) -> (f32, f32) {
-        if !self.consistent() {
+        if !self.valid() {
             return (0.0, 0.0);
         }
         let gx = sane(u, 0.0, 1.0, 0.0) * (self.cols - 1) as f32;
@@ -300,7 +324,7 @@ impl MeshWarp {
     /// `width`/`height` are the canvas size the mesh spans.
     pub fn folded_cells(&self, width: u32, height: u32) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
-        if !self.consistent() || width < 2 || height < 2 {
+        if !self.valid() || width < 2 || height < 2 {
             return out;
         }
         let cell_w = (width - 1) as f32 / (self.cols - 1) as f32;
@@ -332,7 +356,7 @@ impl MeshWarp {
     /// displaced by the (negated) field, i.e. a control point
     /// dragged right pulls image content right.
     pub fn render(&self, canvas: &Canvas) -> Option<Canvas> {
-        if !self.consistent() {
+        if !self.valid() {
             return None;
         }
         let w = canvas.width.max(1) as f32;
@@ -369,11 +393,21 @@ impl MeshWarp {
         if text.len() > MAX_MESH_TEXT_BYTES {
             return None;
         }
-        let mut lines = text.lines();
-        if lines.next()?.trim() != "crabby-mesh-warp 1" {
+        // Canonical text only (proof18): no trimmed header,
+        // blank lines or padded fields — accepting those
+        // made two different texts the same mesh.
+        if text.contains('\r') {
             return None;
         }
-        let mut dims = lines.next()?.split_whitespace();
+        let mut lines = text.lines();
+        if lines.next()? != "crabby-mesh-warp 1" {
+            return None;
+        }
+        let dims_line = lines.next()?;
+        if dims_line.trim() != dims_line {
+            return None;
+        }
+        let mut dims = dims_line.split(' ');
         let cols: usize = crate::canonical::parse_canonical_u64(dims.next()?)?
             .try_into()
             .ok()?;
@@ -388,14 +422,13 @@ impl MeshWarp {
         }
         let mut displacements = Vec::with_capacity(cols * rows);
         for line in lines {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
+            if line.is_empty() || line.trim() != line {
+                return None;
             }
             if displacements.len() >= cols * rows {
                 return None;
             }
-            let mut parts = line.split_whitespace();
+            let mut parts = line.split(' ');
             let dx: i64 = crate::canonical::parse_canonical_i64(parts.next()?)?;
             let dy: i64 = crate::canonical::parse_canonical_i64(parts.next()?)?;
             if parts.next().is_some() {
@@ -409,7 +442,7 @@ impl MeshWarp {
             }
             displacements.push((dx as f32 / 1000.0, dy as f32 / 1000.0));
         }
-        if displacements.len() != cols * rows {
+        if displacements.len() != cols * rows || !text.ends_with('\n') {
             return None;
         }
         Some(MeshWarp {
@@ -454,14 +487,27 @@ pub fn liquify(
     strength: f32,
     drag: (f32, f32),
 ) -> usize {
-    if !mesh.consistent() || width < 2 || height < 2 {
+    // Refuse invalid brush parameters whole and unmutated
+    // (proof18): NaN centre/radius/strength previously
+    // invented a brush at the origin and moved points.
+    // Strength sign is direction only for Swirl.
+    let strength_ok = if brush == LiquifyBrush::Swirl {
+        (-1.0..=1.0).contains(&strength)
+    } else {
+        (0.0..=1.0).contains(&strength)
+    };
+    if !mesh.valid()
+        || width < 2
+        || height < 2
+        || !(-1.0e6..=1.0e6).contains(&cx)
+        || !(-1.0e6..=1.0e6).contains(&cy)
+        || !(radius > 0.0 && radius <= 8192.0)
+        || !strength_ok
+        || !disp_ok(drag.0)
+        || !disp_ok(drag.1)
+    {
         return 0;
     }
-    let cx = sane(cx, -1.0e6, 1.0e6, 0.0);
-    let cy = sane(cy, -1.0e6, 1.0e6, 0.0);
-    let radius = sane(radius, 1.0, 8192.0, 32.0);
-    let strength = sane(strength, -1.0, 1.0, 0.5);
-    let drag = (sane_disp(drag.0), sane_disp(drag.1));
     let cell_w = (width - 1) as f32 / (mesh.cols - 1) as f32;
     let cell_h = (height - 1) as f32 / (mesh.rows - 1) as f32;
     let mut moved = 0usize;
@@ -515,10 +561,13 @@ pub fn liquify(
 /// off smoothly to zero at `radius`. `angle` in radians at
 /// the centre (sanitised to +-4pi).
 pub fn swirl(canvas: &Canvas, cx: f32, cy: f32, radius: f32, angle: f32) -> Option<Canvas> {
-    let cx = sane(cx, -1.0e6, 1.0e6, 0.0);
-    let cy = sane(cy, -1.0e6, 1.0e6, 0.0);
-    let radius = sane(radius, 1.0, 16384.0, 64.0);
-    let angle = sane(angle, -12.57, 12.57, 0.0);
+    if !(-1.0e6..=1.0e6).contains(&cx)
+        || !(-1.0e6..=1.0e6).contains(&cy)
+        || !(radius > 0.0 && radius <= 16384.0)
+        || !(-12.57..=12.57).contains(&angle)
+    {
+        return None;
+    }
     render_inverse(canvas, |x, y| {
         let (ox, oy) = (x - cx, y - cy);
         let dist = (ox * ox + oy * oy).sqrt();
@@ -541,10 +590,13 @@ pub fn pinch_bulge(
     radius: f32,
     strength: f32,
 ) -> Option<Canvas> {
-    let cx = sane(cx, -1.0e6, 1.0e6, 0.0);
-    let cy = sane(cy, -1.0e6, 1.0e6, 0.0);
-    let radius = sane(radius, 1.0, 16384.0, 64.0);
-    let strength = sane(strength, -1.0, 1.0, 0.0);
+    if !(-1.0e6..=1.0e6).contains(&cx)
+        || !(-1.0e6..=1.0e6).contains(&cy)
+        || !(radius > 0.0 && radius <= 16384.0)
+        || !(-1.0..=1.0).contains(&strength)
+    {
+        return None;
+    }
     render_inverse(canvas, |x, y| {
         let (ox, oy) = (x - cx, y - cy);
         let dist = (ox * ox + oy * oy).sqrt();
@@ -569,10 +621,13 @@ pub fn wave(
     angle: f32,
     phase: f32,
 ) -> Option<Canvas> {
-    let amplitude = sane(amplitude, -1024.0, 1024.0, 0.0);
-    let wavelength = sane(wavelength, 2.0, 16384.0, 64.0);
-    let angle = sane(angle, -12.57, 12.57, 0.0);
-    let phase = sane(phase, -12.57, 12.57, 0.0);
+    if !(-1024.0..=1024.0).contains(&amplitude)
+        || !(2.0..=16384.0).contains(&wavelength)
+        || !(-12.57..=12.57).contains(&angle)
+        || !(-12.57..=12.57).contains(&phase)
+    {
+        return None;
+    }
     let (sin, cos) = angle.sin_cos();
     render_inverse(canvas, |x, y| {
         let along = x * cos + y * sin;
@@ -586,10 +641,13 @@ pub fn wave(
 /// if wrapped on a sphere (`strength` 0..1 blends identity
 /// to full spherical mapping); outside the disc is identity.
 pub fn spherize(canvas: &Canvas, cx: f32, cy: f32, radius: f32, strength: f32) -> Option<Canvas> {
-    let cx = sane(cx, -1.0e6, 1.0e6, 0.0);
-    let cy = sane(cy, -1.0e6, 1.0e6, 0.0);
-    let radius = sane(radius, 1.0, 16384.0, 64.0);
-    let strength = sane(strength, 0.0, 1.0, 0.5);
+    if !(-1.0e6..=1.0e6).contains(&cx)
+        || !(-1.0e6..=1.0e6).contains(&cy)
+        || !(radius > 0.0 && radius <= 16384.0)
+        || !(0.0..=1.0).contains(&strength)
+    {
+        return None;
+    }
     render_inverse(canvas, |x, y| {
         let (ox, oy) = (x - cx, y - cy);
         let dist = (ox * ox + oy * oy).sqrt();
@@ -618,8 +676,9 @@ pub fn displacement_map(
     if !canvas_ok(map) {
         return None;
     }
-    let scale_x = sane(scale_x, -1024.0, 1024.0, 0.0);
-    let scale_y = sane(scale_y, -1024.0, 1024.0, 0.0);
+    if !(-1024.0..=1024.0).contains(&scale_x) || !(-1024.0..=1024.0).contains(&scale_y) {
+        return None;
+    }
     let (cw, ch) = (canvas.width.max(1) as f32, canvas.height.max(1) as f32);
     let (mw, mh) = (map.width.max(1) as f32, map.height.max(1) as f32);
     render_inverse(canvas, |x, y| {
@@ -834,11 +893,12 @@ mod tests {
         assert!(swirl(&bad, 0.0, 0.0, 10.0, 1.0).is_none());
         assert!(MeshWarp::new(3, 3).render(&bad).is_none());
         let canvas = gradient_canvas(16, 16);
-        // NaN/inf parameters sanitise instead of panicking.
-        assert!(swirl(&canvas, f32::NAN, f32::INFINITY, f32::NAN, f32::NAN).is_some());
-        assert!(wave(&canvas, f32::INFINITY, 0.0, f32::NAN, f32::NAN).is_some());
+        // NaN/inf parameters refuse instead of sanitising
+        // into a different warp (proof18).
+        assert!(swirl(&canvas, f32::NAN, f32::INFINITY, f32::NAN, f32::NAN).is_none());
+        assert!(wave(&canvas, f32::INFINITY, 0.0, f32::NAN, f32::NAN).is_none());
         assert!(MeshWarp::from_displacements(3, 3, vec![(0.0, 0.0); 8]).is_none());
-        assert!(MeshWarp::from_displacements(3, 3, vec![(f32::NAN, 1.0); 9]).is_some());
+        assert!(MeshWarp::from_displacements(3, 3, vec![(f32::NAN, 1.0); 9]).is_none());
     }
 
     #[test]

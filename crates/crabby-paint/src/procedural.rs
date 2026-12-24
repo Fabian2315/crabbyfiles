@@ -84,6 +84,13 @@ fn wrap_lattice(v: i64, period: Option<i64>) -> i64 {
     }
 }
 
+/// A tile period must already be in range (proof18):
+/// silently dropping/clamping it reported a tileable field
+/// that does not tile at the requested period.
+fn period_ok(period: Option<i64>) -> bool {
+    period.is_none_or(|p| (1..=MAX_TILE_PERIOD).contains(&p))
+}
+
 fn smooth(t: f32) -> f32 {
     // Quintic smootherstep: zero 1st/2nd derivatives at ends.
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
@@ -97,7 +104,7 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 /// With `period = Some(p)` the lattice wraps every `p` cells
 /// on both axes, so the field tiles with period `p`.
 pub fn value_noise(seed: u64, x: f32, y: f32, period: Option<i64>) -> f32 {
-    if !x.is_finite() || !y.is_finite() {
+    if !x.is_finite() || !y.is_finite() || !period_ok(period) {
         return 0.0;
     }
     let x = x.clamp(-1.0e7, 1.0e7);
@@ -156,7 +163,7 @@ fn gradient_at(seed: u64, ix: i64, iy: i64) -> (f32, f32) {
 /// Gradient (Perlin-style) noise, output roughly `-1.0..1.0`
 /// (0 at lattice points). Tileable with an integer `period`.
 pub fn gradient_noise(seed: u64, x: f32, y: f32, period: Option<i64>) -> f32 {
-    if !x.is_finite() || !y.is_finite() {
+    if !x.is_finite() || !y.is_finite() || !period_ok(period) {
         return 0.0;
     }
     let x = x.clamp(-1.0e7, 1.0e7);
@@ -223,19 +230,12 @@ impl FbmSpec {
         }
     }
 
-    fn sanitised(&self) -> Self {
-        Self {
-            seed: self.seed,
-            kind: self.kind,
-            octaves: self.octaves.clamp(1, MAX_OCTAVES),
-            lacunarity: sane(self.lacunarity, 1.0, 8.0, 2.0),
-            gain: sane(self.gain, 0.0, 1.0, 0.5),
-            frequency: sane(self.frequency, 0.000_1, 1024.0, 1.0),
-            tile_period: self
-                .tile_period
-                .filter(|p| *p >= 1)
-                .map(|p| p.min(MAX_TILE_PERIOD)),
-        }
+    fn valid(&self) -> bool {
+        (1..=MAX_OCTAVES).contains(&self.octaves)
+            && (1.0..=8.0).contains(&self.lacunarity)
+            && (0.0..=1.0).contains(&self.gain)
+            && (0.000_1..=1024.0).contains(&self.frequency)
+            && period_ok(self.tile_period)
     }
 }
 
@@ -256,10 +256,11 @@ fn base_noise(spec: &FbmSpec, octave: u32, x: f32, y: f32, period: Option<i64>) 
 }
 
 fn fbm_inner(spec: &FbmSpec, x: f32, y: f32, ridged: bool) -> f32 {
-    if !x.is_finite() || !y.is_finite() {
+    // A forged spec is refused as 0, not sanitised into a
+    // different field (proof18).
+    if !x.is_finite() || !y.is_finite() || !spec.valid() {
         return 0.0;
     }
-    let spec = spec.sanitised();
     let mut amp = 1.0f32;
     let mut freq = spec.frequency;
     let mut sum = 0.0f32;
@@ -267,9 +268,12 @@ fn fbm_inner(spec: &FbmSpec, x: f32, y: f32, ridged: bool) -> f32 {
     for octave in 0..spec.octaves {
         let period = spec.tile_period.map(|p| {
             let scaled = p as f32 * freq / spec.frequency;
-            (scaled.round() as i64).clamp(1, MAX_TILE_PERIOD)
+            // Octave period past the cap voids tiling; the
+            // base-noise period check then refuses as 0
+            // instead of clamping to a different period.
+            scaled.round() as i64
         });
-        let mut n = base_noise(&spec, octave, x * freq, y * freq, period);
+        let mut n = base_noise(spec, octave, x * freq, y * freq, period);
         if ridged {
             n = 1.0 - n.abs();
             n *= n;
@@ -302,10 +306,9 @@ pub fn ridged_fbm(spec: &FbmSpec, x: f32, y: f32) -> f32 {
 /// further fBm fields (`strength` in input units), producing
 /// flowing, marbled structure. Output `-1.0..1.0`.
 pub fn domain_warped_fbm(spec: &FbmSpec, x: f32, y: f32, strength: f32) -> f32 {
-    if !x.is_finite() || !y.is_finite() {
+    if !x.is_finite() || !y.is_finite() || !(0.0..=64.0).contains(&strength) {
         return 0.0;
     }
-    let strength = sane(strength, 0.0, 64.0, 1.0);
     let qx = fbm(spec, x, y);
     let qy = fbm(spec, x + 5.2, y + 1.3);
     fbm(spec, x + strength * qx, y + strength * qy)
@@ -333,7 +336,7 @@ impl WorleySample {
 /// because a point is never more than one cell away from
 /// being the nearest. Tileable with an integer `period`.
 pub fn worley(seed: u64, x: f32, y: f32, period: Option<i64>) -> WorleySample {
-    if !x.is_finite() || !y.is_finite() {
+    if !x.is_finite() || !y.is_finite() || !period_ok(period) {
         return WorleySample {
             f1: 0.0,
             f2: 0.0,
@@ -466,6 +469,33 @@ pub struct PatternSpec {
 }
 
 impl PatternSpec {
+    fn valid(&self) -> bool {
+        if !(0.05..=256.0).contains(&self.scale) || !(1..=MAX_OCTAVES).contains(&self.octaves) {
+            return false;
+        }
+        if self.tileable {
+            // Only lattice-wrapped kinds tile, and only at
+            // an integer scale: marble/wood/warped sine and
+            // domain terms do not wrap, so a tileable claim
+            // for them was a seam reported as seamless
+            // (proof18).
+            let integer_scale = self.scale.fract() == 0.0;
+            let tileable_kind = matches!(
+                self.kind,
+                PatternKind::Clouds
+                    | PatternKind::Ridged
+                    | PatternKind::Checker
+                    | PatternKind::Bricks
+                    | PatternKind::Cells
+                    | PatternKind::Cracks
+            );
+            if !integer_scale || !tileable_kind {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn new(kind: PatternKind, seed: u64) -> Self {
         Self {
             kind,
@@ -483,11 +513,10 @@ impl PatternSpec {
 /// (`u`, `v` in `0..1` across the pattern; `aspect` = h/w so
 /// features stay square on non-square canvases).
 pub fn pattern_value(spec: &PatternSpec, u: f32, v: f32, aspect: f32) -> f32 {
-    if !u.is_finite() || !v.is_finite() {
+    if !u.is_finite() || !v.is_finite() || !spec.valid() || !(0.01..=100.0).contains(&aspect) {
         return 0.0;
     }
-    let scale = sane(spec.scale, 0.05, 256.0, 4.0);
-    let aspect = sane(aspect, 0.01, 100.0, 1.0);
+    let scale = spec.scale;
     let x = u.clamp(-4.0, 5.0) * scale;
     let y = v.clamp(-4.0, 5.0) * scale * aspect;
     let period = if spec.tileable {
@@ -566,7 +595,7 @@ pub fn pattern_value(spec: &PatternSpec, u: f32, v: f32, aspect: f32) -> f32 {
 /// The raw scalar field for a `width`x`height` pattern, row
 /// major, values `0.0..1.0`. `None` on hostile geometry.
 pub fn pattern_field(spec: &PatternSpec, width: u32, height: u32) -> Option<Vec<f32>> {
-    if !geometry_ok(width, height) {
+    if !geometry_ok(width, height) || !spec.valid() {
         return None;
     }
     let aspect = height as f32 / width as f32;
@@ -593,13 +622,13 @@ pub struct FieldStats {
     pub coverage: f32,
 }
 
-/// Statistics over finite samples (non-finite samples are
-/// ignored, not propagated). `None` when nothing finite, or
-/// when the field exceeds [`MAX_PROCEDURAL_PIXELS`] samples:
-/// silently summarising only a prefix would report min/max/
-/// mean for a different field than the caller handed in.
+/// Statistics over a field. `None` when any sample is
+/// non-finite or the field exceeds
+/// [`MAX_PROCEDURAL_PIXELS`] samples: silently summarising
+/// only a subset/prefix would report min/max/mean for a
+/// different field than the caller handed in (proof18).
 pub fn field_stats(field: &[f32]) -> Option<FieldStats> {
-    if field.len() as u64 > MAX_PROCEDURAL_PIXELS {
+    if field.len() as u64 > MAX_PROCEDURAL_PIXELS || field.iter().any(|v| !v.is_finite()) {
         return None;
     }
     let mut count = 0usize;
@@ -686,15 +715,11 @@ pub fn normalize_field(field: &mut [f32]) -> Option<(f32, f32)> {
     // and wrote NaN while returning Some (proof round 7).
     let span = stats.max as f64 - stats.min as f64;
     for v in field.iter_mut() {
-        if v.is_finite() {
-            *v = if span > 1.0e-9 {
-                ((*v as f64 - stats.min as f64) / span) as f32
-            } else {
-                0.5
-            };
+        *v = if span > 1.0e-9 {
+            ((*v as f64 - stats.min as f64) / span) as f32
         } else {
-            *v = 0.5;
-        }
+            0.5
+        };
     }
     Some((stats.min, stats.max))
 }
@@ -710,19 +735,21 @@ pub fn threshold_field(
     color_a: u32,
     color_b: u32,
 ) -> Option<Canvas> {
-    if !geometry_ok(width, height) || field.len() as u64 != width as u64 * height as u64 {
+    if !geometry_ok(width, height)
+        || field.len() as u64 != width as u64 * height as u64
+        || !(-1.0..=2.0).contains(&threshold)
+        || field.iter().any(|v| !v.is_finite())
+    {
         return None;
     }
-    let threshold = sane(threshold, -1.0, 2.0, 0.5);
+    // Alpha-0 colours canonicalise to transparent black;
+    // stored RGB must not be copied into the canvas
+    // (proof18).
+    let canonical = |c: u32| if c >> 24 == 0 { 0 } else { c };
+    let (color_a, color_b) = (canonical(color_a), canonical(color_b));
     let pixels: Vec<u32> = field
         .iter()
-        .map(|&v| {
-            if v.is_finite() && v >= threshold {
-                color_b
-            } else {
-                color_a
-            }
-        })
+        .map(|&v| if v >= threshold { color_b } else { color_a })
         .collect();
     Canvas::from_pixels(width, height, pixels)
 }
@@ -867,12 +894,16 @@ mod tests {
 
     #[test]
     fn normalize_and_threshold() {
+        // A non-finite sample refuses whole, untouched
+        // (proof18).
         let mut field = vec![2.0, 4.0, 6.0, f32::NAN];
+        assert!(normalize_field(&mut field).is_none());
+        assert_eq!(field[0], 2.0);
+        let mut field = vec![2.0, 4.0, 6.0];
         let (min, max) = normalize_field(&mut field).unwrap();
         assert_eq!((min, max), (2.0, 6.0));
         assert_eq!(field[0], 0.0);
         assert_eq!(field[2], 1.0);
-        assert_eq!(field[3], 0.5);
         let mut flat = vec![3.0, 3.0];
         normalize_field(&mut flat).unwrap();
         assert_eq!(flat, vec![0.5, 0.5]);
