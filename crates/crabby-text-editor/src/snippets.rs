@@ -557,6 +557,31 @@ fn parse_dollar(
 /// nested `${…}` and `\}`-style escapes. `None` if unclosed.
 fn find_construct_end(chars: &[char], i: usize) -> Option<usize> {
     let mut depth = 1usize;
+    // Regex brace quantifiers (`{2,4}`, `{3}`, `{2,}`) inside
+    // a transform — or the same shape in a placeholder
+    // default — carry their own `}` (proof23: it closed the
+    // construct early and the transform was inserted
+    // literally). A `{` only opens a quantifier when the
+    // full `{digits(,digits?)?}` shape follows.
+    let mut quantifier_depth = 0usize;
+    let is_quantifier = |at: usize| -> bool {
+        let mut k = at + 1;
+        let digits = |k: &mut usize| {
+            let start = *k;
+            while chars.get(*k).is_some_and(|c| c.is_ascii_digit()) {
+                *k += 1;
+            }
+            *k > start
+        };
+        if !digits(&mut k) {
+            return false;
+        }
+        if chars.get(k) == Some(&',') {
+            k += 1;
+            digits(&mut k);
+        }
+        chars.get(k) == Some(&'}')
+    };
     let mut j = i + 2;
     while j < chars.len() {
         match chars[j] {
@@ -564,6 +589,12 @@ fn find_construct_end(chars: &[char], i: usize) -> Option<usize> {
             '$' if chars.get(j + 1) == Some(&'{') => {
                 depth += 1;
                 j += 1;
+            }
+            '{' if is_quantifier(j) => {
+                quantifier_depth += 1;
+            }
+            '}' if quantifier_depth > 0 => {
+                quantifier_depth -= 1;
             }
             '}' => {
                 depth -= 1;
@@ -812,6 +843,10 @@ impl TabStopSession {
 /// Prefix every non-empty line after the first with `indent`,
 /// shifting tabstop offsets by the inserted amounts.
 fn reindent_expanded(mut expanded: Expanded, indent: &str) -> Expanded {
+    // Cap the indent and the total growth: a caret line
+    // indented 100k spaces times a 100k-line body multiplied
+    // into gigabytes, far past MAX_EXPANDED_BYTES.
+    let indent = &indent[..indent.len().min(256)];
     if indent.is_empty() || !expanded.text.contains('\n') {
         return expanded;
     }
@@ -825,8 +860,18 @@ fn reindent_expanded(mut expanded: Expanded, indent: &str) -> Expanded {
     if insert_points.is_empty() {
         return expanded;
     }
+    if expanded
+        .text
+        .len()
+        .saturating_add(indent.len().saturating_mul(insert_points.len()))
+        > MAX_EXPANDED_BYTES
+    {
+        // Re-indenting would breach the expansion cap; insert
+        // as authored rather than amplifying or truncating.
+        return expanded;
+    }
     let shift = |offset: usize| -> usize {
-        offset + indent.len() * insert_points.iter().filter(|&&p| p <= offset).count()
+        offset + indent.len() * insert_points.partition_point(|&p| p <= offset)
     };
     for stop in &mut expanded.tabstops {
         stop.start = shift(stop.start);
@@ -862,6 +907,7 @@ impl Document {
             .line_text(line)
             .chars()
             .take_while(|c| *c == ' ' || *c == '\t')
+            .take(256)
             .collect();
         let expanded = reindent_expanded(expanded, &indent);
         self.insert(&expanded.text);
@@ -1443,5 +1489,27 @@ mod tests {
         assert!(!session.is_empty());
         // First tabstop selected at the re-indented position.
         assert_eq!(doc.selection().0, doc.offset_of(1, 11));
+    }
+    #[test]
+    fn proof4_reindent_amplification_capped() {
+        // Caret line indented 100k spaces + 100k-line body must not
+        // multiply into gigabytes; expansion stays within the cap.
+        let mut doc = Document::untitled(1);
+        doc.text = " ".repeat(100_000);
+        doc.cursor = doc.text.len();
+        doc.anchor = doc.cursor;
+        let body: &'static str = Box::leak("a\n".repeat(100_000).into_boxed_str());
+        let snippet = Snippet {
+            name: "x",
+            prefix: "x",
+            body,
+            description: "",
+        };
+        let _session = doc.expand_snippet(&snippet);
+        assert!(
+            doc.text.len() <= 100_000 + MAX_EXPANDED_BYTES + 1024,
+            "doc grew to {}",
+            doc.text.len()
+        );
     }
 }

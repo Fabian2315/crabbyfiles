@@ -58,6 +58,9 @@ use crate::canvas::{blend_over, clamp_or, Canvas, MAX_CANVAS_DIM};
 /// 8192x8192 canvas is 67M pixels; refusing past this keeps
 /// error buffers / float work planes bounded.
 pub const MAX_PRO_PIXELS: u64 = 16_777_216;
+/// Pixels x palette budget for dithering (nearest-colour
+/// scans the whole palette per pixel).
+const MAX_DITHER_WORK: u64 = 536_870_912;
 /// Most points one path operation will read.
 pub const MAX_PATH_POINTS: usize = 100_000;
 /// Most points one path operation will emit.
@@ -66,6 +69,14 @@ pub const MAX_PATH_OUTPUT: usize = 200_000;
 pub const MAX_PATH_GLYPHS: usize = 10_000;
 /// Most frames one animation will hold.
 pub const MAX_ANIM_FRAMES: usize = 512;
+/// Most frame-pixels (frames x pixels per frame) one
+/// animation may retain. Capping frames (512) and frame
+/// size (16.7M px) separately still allowed 34 GiB of
+/// retained canvases via `duplicate_frame` alone; this
+/// aggregate cap (128 MiB of pixels) is the binding one
+/// for large frames, while small frames still reach the
+/// 512-frame cap.
+pub const MAX_ANIM_TOTAL_PIXELS: u64 = 33_554_432;
 /// Per-frame duration bounds in milliseconds.
 pub const MIN_FRAME_MS: u32 = 1;
 pub const MAX_FRAME_MS: u32 = 60_000;
@@ -223,52 +234,35 @@ impl Homography {
             }
         }
         m[8] = 1.0;
-        Some(Self { m })
+        let h = Self { m };
+        // Degenerate destination sets (three collinear /
+        // duplicate) solve to a singular matrix that
+        // does not map its own correspondences
+        // (proof round 15).
+        h.inverse()?;
+        for i in 0..4 {
+            let (u, v) = h.apply(src[i].0 as f64, src[i].1 as f64)?;
+            let tol = 1e-6 * (1.0 + dst[i].0.abs().max(dst[i].1.abs()) as f64);
+            if (u - dst[i].0 as f64).abs() > tol || (v - dst[i].1 as f64).abs() > tol {
+                return None;
+            }
+        }
+        Some(h)
     }
 
     /// Map a point; `None` on the horizon line (divide by ~0)
-    /// or for non-finite input.
+    /// or for non-finite input. Delegates to the leap14
+    /// matrix so both homography types share the
+    /// scale-relative horizon test (proof round 15).
     pub fn apply(&self, x: f64, y: f64) -> Option<(f64, f64)> {
-        if !x.is_finite() || !y.is_finite() {
-            return None;
-        }
-        let w = self.m[6] * x + self.m[7] * y + self.m[8];
-        if w.abs() < 1e-12 {
-            return None;
-        }
-        let u = (self.m[0] * x + self.m[1] * y + self.m[2]) / w;
-        let v = (self.m[3] * x + self.m[4] * y + self.m[5]) / w;
-        if u.is_finite() && v.is_finite() {
-            Some((u, v))
-        } else {
-            None
-        }
+        crate::leap14::HomographyMatrix { m: self.m }.apply(x, y)
     }
 
     /// The inverse transform, or `None` when singular.
     pub fn inverse(&self) -> Option<Self> {
-        let m = &self.m;
-        let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
-            + m[2] * (m[3] * m[7] - m[4] * m[6]);
-        if !det.is_finite() || det.abs() < 1e-18 {
-            return None;
-        }
-        let inv = [
-            (m[4] * m[8] - m[5] * m[7]) / det,
-            (m[2] * m[7] - m[1] * m[8]) / det,
-            (m[1] * m[5] - m[2] * m[4]) / det,
-            (m[5] * m[6] - m[3] * m[8]) / det,
-            (m[0] * m[8] - m[2] * m[6]) / det,
-            (m[2] * m[3] - m[0] * m[5]) / det,
-            (m[3] * m[7] - m[4] * m[6]) / det,
-            (m[1] * m[6] - m[0] * m[7]) / det,
-            (m[0] * m[4] - m[1] * m[3]) / det,
-        ];
-        if inv.iter().all(|v| v.is_finite()) {
-            Some(Self { m: inv })
-        } else {
-            None
-        }
+        crate::leap14::HomographyMatrix { m: self.m }
+            .inverse()
+            .map(|h| Self { m: h.m })
     }
 }
 
@@ -344,10 +338,10 @@ pub fn perspective_warp_to_quad(canvas: &Canvas, dst_quad: [(f32, f32); 4]) -> O
 /// `k` is refused. Same size out, transparent where the
 /// inverse map leaves the canvas.
 pub fn lens_distort(canvas: &Canvas, k: f32) -> Option<Canvas> {
-    if !consistent(canvas) || !k.is_finite() {
+    if !consistent(canvas) || !(-0.9..=2.0).contains(&k) {
         return None;
     }
-    let k = k.clamp(-0.9, 2.0) as f64;
+    let k = k as f64;
     let (w, h) = (canvas.width, canvas.height);
     let (cx, cy) = ((w - 1) as f64 / 2.0, (h - 1) as f64 / 2.0);
     let norm = cx.max(cy).max(1.0);
@@ -373,12 +367,15 @@ pub fn lens_distort(canvas: &Canvas, k: f32) -> Option<Canvas> {
 // Path geometry
 // ----------------------------------------------------------------
 
-fn clean_path(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
-    points
-        .iter()
-        .take(MAX_PATH_POINTS)
-        .filter_map(|&p| sane_point(p))
-        .collect()
+/// The path exactly as given, or `None` when it is over
+/// the point cap or any point is non-finite / past the
+/// coordinate cap: dropping or truncating points joins
+/// segments that were never in the path (proof22).
+fn clean_path(points: &[(f32, f32)]) -> Option<Vec<(f32, f32)>> {
+    if points.len() > MAX_PATH_POINTS {
+        return None;
+    }
+    points.iter().map(|&p| sane_point(p)).collect()
 }
 
 fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
@@ -386,13 +383,12 @@ fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
-/// Total polyline length. Non-finite points are skipped
-/// (the segments either side of one are not joined).
+/// Total polyline length; NaN for an invalid/over-cap path.
 pub fn path_length(points: &[(f32, f32)]) -> f32 {
-    clean_path(points)
-        .windows(2)
-        .map(|w| dist(w[0], w[1]))
-        .sum()
+    let Some(pts) = clean_path(points) else {
+        return f32::NAN;
+    };
+    pts.windows(2).map(|w| dist(w[0], w[1])).sum()
 }
 
 fn segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
@@ -407,21 +403,41 @@ fn segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
 
 /// Ramer-Douglas-Peucker simplification: drop points whose
 /// deviation from the kept polyline is at most `epsilon`
-/// pixels (clamped 0..=10000; 0 keeps every distinct point).
+/// pixels (epsilon 0..=10000; 0 keeps every distinct point).
 /// Endpoints always survive. Iterative, so a 100k-point
 /// hostile path cannot overflow the stack.
 pub fn simplify_path(points: &[(f32, f32)], epsilon: f32) -> Vec<(f32, f32)> {
-    let pts = clean_path(points);
+    if !(0.0..=10_000.0).contains(&epsilon) {
+        return Vec::new();
+    }
+    let Some(pts) = clean_path(points) else {
+        return Vec::new();
+    };
     if pts.len() <= 2 {
         return pts;
     }
-    let eps = clamp_or(epsilon, 0.0, 10_000.0, 0.0);
+    let eps = epsilon;
     let mut keep = vec![false; pts.len()];
     keep[0] = true;
     keep[pts.len() - 1] = true;
     let mut stack = vec![(0usize, pts.len() - 1)];
+    // RDP is quadratic in the worst case (a 100k zigzag at
+    // epsilon 0 splits next to an endpoint repeatedly:
+    // ~5B distance evals). Charge evals; when the budget
+    // runs out, keep every point in the unsplit segment
+    // instead of hanging or falsely simplifying it away
+    // (proof round 8).
+    let mut evals = 0u64;
+    const MAX_SIMPLIFY_EVALS: u64 = 33_554_432;
     while let Some((lo, hi)) = stack.pop() {
         if hi <= lo + 1 {
+            continue;
+        }
+        evals = evals.saturating_add((hi - lo - 1) as u64);
+        if evals > MAX_SIMPLIFY_EVALS {
+            for k in &mut keep[lo..=hi] {
+                *k = true;
+            }
             continue;
         }
         let (mut worst, mut worst_d) = (lo, -1f32);
@@ -446,21 +462,28 @@ pub fn simplify_path(points: &[(f32, f32)], epsilon: f32) -> Vec<(f32, f32)> {
 
 /// Chaikin corner-cutting smoothing. Each iteration replaces
 /// every segment with points at `ratio` and `1 - ratio`
-/// (ratio clamped 0.01..=0.5, classic value 0.25). Open paths
-/// keep their endpoints; closed paths wrap. Iterations are
-/// clamped to 6 and stop early rather than emit more than
-/// [`MAX_PATH_OUTPUT`] points.
+/// (ratio 0.01..=0.5, classic value 0.25). Open paths
+/// keep their endpoints; closed paths wrap. At most 6
+/// iterations; a result past [`MAX_PATH_OUTPUT`] points
+/// refuses whole instead of truncating.
 pub fn smooth_path(
     points: &[(f32, f32)],
     iterations: u32,
     ratio: f32,
     closed: bool,
 ) -> Vec<(f32, f32)> {
-    let mut pts = clean_path(points);
-    let ratio = clamp_or(ratio, 0.01, 0.5, 0.25);
-    for _ in 0..iterations.min(6) {
-        if pts.len() < 2 || pts.len().saturating_mul(2) > MAX_PATH_OUTPUT {
+    if iterations > 6 || !(0.01..=0.5).contains(&ratio) {
+        return Vec::new();
+    }
+    let Some(mut pts) = clean_path(points) else {
+        return Vec::new();
+    };
+    for _ in 0..iterations {
+        if pts.len() < 2 {
             break;
+        }
+        if pts.len().saturating_mul(2) > MAX_PATH_OUTPUT {
+            return Vec::new();
         }
         let mut out = Vec::with_capacity(pts.len() * 2);
         if !closed {
@@ -485,15 +508,27 @@ pub fn smooth_path(
 }
 
 /// Uniform Catmull-Rom spline through the control points,
-/// `segments_per_span` samples per span (clamped 1..=64),
-/// endpoints duplicated so the curve reaches them. Output is
-/// capped at [`MAX_PATH_OUTPUT`].
+/// `segments_per_span` samples per span (1..=64),
+/// endpoints duplicated so the curve reaches them. Output
+/// past [`MAX_PATH_OUTPUT`] refuses whole.
 pub fn catmull_rom_points(points: &[(f32, f32)], segments_per_span: u32) -> Vec<(f32, f32)> {
-    let pts = clean_path(points);
+    if !(1..=64).contains(&segments_per_span) {
+        return Vec::new();
+    }
+    let Some(pts) = clean_path(points) else {
+        return Vec::new();
+    };
     if pts.len() < 2 {
         return pts;
     }
-    let segs = segments_per_span.clamp(1, 64) as usize;
+    // Output-cap overflow refuses whole, not a prefix.
+    if (pts.len() - 1)
+        .checked_mul(segments_per_span as usize)
+        .is_none_or(|n| n + 1 > MAX_PATH_OUTPUT)
+    {
+        return Vec::new();
+    }
+    let segs = segments_per_span as usize;
     let mut out = Vec::new();
     let at = |i: i64| -> (f32, f32) { pts[i.clamp(0, pts.len() as i64 - 1) as usize] };
     for span in 0..pts.len() - 1 {
@@ -504,9 +539,6 @@ pub fn catmull_rom_points(points: &[(f32, f32)], segments_per_span: u32) -> Vec<
             at(span as i64 + 2),
         );
         for s in 0..segs {
-            if out.len() >= MAX_PATH_OUTPUT {
-                return out;
-            }
             let t = s as f32 / segs as f32;
             let (t2, t3) = (t * t, t * t * t);
             let axis = |a: f32, b: f32, c: f32, d: f32| -> f32 {
@@ -533,8 +565,8 @@ struct ArcTable {
 }
 
 impl ArcTable {
-    fn new(points: &[(f32, f32)]) -> Self {
-        let pts = clean_path(points);
+    fn new(points: &[(f32, f32)]) -> Option<Self> {
+        let pts = clean_path(points)?;
         let mut cumulative = Vec::with_capacity(pts.len());
         let mut total = 0f32;
         for (i, p) in pts.iter().enumerate() {
@@ -543,18 +575,21 @@ impl ArcTable {
             }
             cumulative.push(total);
         }
-        Self {
+        Some(Self {
             pts,
             cumulative,
             total,
-        }
+        })
     }
 
     fn point_at(&self, d: f32) -> Option<((f32, f32), f32)> {
         if self.pts.len() < 2 || self.total <= 0.0 || !d.is_finite() {
             return None;
         }
-        let target = d.clamp(0.0, self.total);
+        if d < 0.0 || d > self.total {
+            return None;
+        }
+        let target = d;
         // First segment whose cumulative end reaches target.
         let seg = self
             .cumulative
@@ -574,26 +609,34 @@ impl ArcTable {
 }
 
 /// Point and heading (degrees, atan2 convention) at arc
-/// distance `d` along the path, clamped to the ends. `None`
-/// for an empty/degenerate path or non-finite `d`.
+/// distance `d` along the path. `None` for an
+/// empty/degenerate/invalid path or `d` outside the path.
 pub fn point_at_distance(points: &[(f32, f32)], d: f32) -> Option<((f32, f32), f32)> {
-    ArcTable::new(points).point_at(d)
+    ArcTable::new(points)?.point_at(d)
 }
 
 /// Resample a path to (near-)uniform arc-length spacing:
-/// the start point, then every `spacing` pixels (clamped to
-/// at least 0.01), always ending at the exact endpoint.
-/// Output capped at [`MAX_PATH_OUTPUT`].
+/// the start point, then every `spacing` pixels
+/// (0.01..=1_000_000), always ending at the exact endpoint.
+/// Output past [`MAX_PATH_OUTPUT`] refuses whole.
 pub fn resample_path(points: &[(f32, f32)], spacing: f32) -> Vec<(f32, f32)> {
-    let table = ArcTable::new(points);
+    if !(0.01..=1_000_000.0).contains(&spacing) {
+        return Vec::new();
+    }
+    let Some(table) = ArcTable::new(points) else {
+        return Vec::new();
+    };
     if table.pts.len() < 2 {
         return table.pts;
     }
-    let spacing = clamp_or(spacing, 0.01, 1_000_000.0, 1.0);
     if table.total <= 0.0 {
         return vec![table.pts[0]];
     }
-    let steps = ((table.total / spacing).floor() as usize).min(MAX_PATH_OUTPUT - 1);
+    let steps = (table.total / spacing).floor();
+    if steps > (MAX_PATH_OUTPUT - 1) as f32 {
+        return Vec::new();
+    }
+    let steps = steps as usize;
     let mut out = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
         if let Some((p, _)) = table.point_at(i as f32 * spacing) {
@@ -609,10 +652,12 @@ pub fn resample_path(points: &[(f32, f32)], spacing: f32) -> Vec<(f32, f32)> {
 
 /// Signed polygon area (shoelace); positive for
 /// counter-clockwise winding in a y-up sense, i.e. clockwise
-/// on screen where y grows downward. Fewer than 3 sane
-/// points gives 0.
+/// on screen where y grows downward. Fewer than 3 points
+/// gives 0; an invalid/over-cap path gives NaN.
 pub fn polygon_signed_area(points: &[(f32, f32)]) -> f32 {
-    let pts = clean_path(points);
+    let Some(pts) = clean_path(points) else {
+        return f32::NAN;
+    };
     if pts.len() < 3 {
         return 0.0;
     }
@@ -626,10 +671,10 @@ pub fn polygon_signed_area(points: &[(f32, f32)]) -> f32 {
 }
 
 /// Polygon centroid (area-weighted); falls back to the vertex
-/// average for degenerate (zero-area) input. `None` when no
-/// sane points remain.
+/// average for degenerate (zero-area) input. `None` for an
+/// empty or invalid/over-cap path.
 pub fn polygon_centroid(points: &[(f32, f32)]) -> Option<(f32, f32)> {
-    let pts = clean_path(points);
+    let pts = clean_path(points)?;
     if pts.is_empty() {
         return None;
     }
@@ -654,7 +699,9 @@ pub fn polygon_centroid(points: &[(f32, f32)]) -> Option<(f32, f32)> {
 
 /// Closed perimeter of a polygon.
 pub fn polygon_perimeter(points: &[(f32, f32)]) -> f32 {
-    let pts = clean_path(points);
+    let Some(pts) = clean_path(points) else {
+        return f32::NAN;
+    };
     if pts.len() < 2 {
         return 0.0;
     }
@@ -669,7 +716,9 @@ pub fn point_in_polygon(point: (f32, f32), polygon: &[(f32, f32)]) -> bool {
     let Some(p) = sane_point(point) else {
         return false;
     };
-    let pts = clean_path(polygon);
+    let Some(pts) = clean_path(polygon) else {
+        return false;
+    };
     if pts.len() < 3 {
         return false;
     }
@@ -705,9 +754,10 @@ pub struct GlyphPlacement {
 
 /// Lay out glyphs of the given advance widths along a path,
 /// starting at arc distance `start_offset`, with `tracking`
-/// extra pixels between glyphs. Widths are clamped to
-/// 0..=10000 (non-finite becomes 0); at most
-/// [`MAX_PATH_GLYPHS`] glyphs are placed. Layout only: the
+/// extra pixels between glyphs. Widths must be
+/// 0..=10000 and at most [`MAX_PATH_GLYPHS`] glyphs are
+/// placed; anything else refuses whole (empty). Layout
+/// only: the
 /// caller rasterizes each glyph centred at `(x, y)` rotated
 /// by `angle_deg`.
 pub fn layout_text_on_path(
@@ -716,13 +766,21 @@ pub fn layout_text_on_path(
     start_offset: f32,
     tracking: f32,
 ) -> Vec<GlyphPlacement> {
-    let table = ArcTable::new(path);
+    if glyph_widths.len() > MAX_PATH_GLYPHS
+        || glyph_widths.iter().any(|w| !(0.0..=10_000.0).contains(w))
+        || !(-1_000_000.0..=1_000_000.0).contains(&start_offset)
+        || !(-100.0..=10_000.0).contains(&tracking)
+    {
+        return Vec::new();
+    }
+    let Some(table) = ArcTable::new(path) else {
+        return Vec::new();
+    };
     let total = table.total;
-    let tracking = clamp_or(tracking, -100.0, 10_000.0, 0.0);
-    let mut cursor = clamp_or(start_offset, -1_000_000.0, 1_000_000.0, 0.0);
+    let mut cursor = start_offset;
     let mut out = Vec::new();
-    for (index, &w) in glyph_widths.iter().take(MAX_PATH_GLYPHS).enumerate() {
-        let width = clamp_or(w, 0.0, 10_000.0, 0.0);
+    for (index, &w) in glyph_widths.iter().enumerate() {
+        let width = w;
         let centre = cursor + width / 2.0;
         let visible = total > 0.0 && centre >= 0.0 && centre <= total;
         let ((x, y), angle) = table
@@ -756,7 +814,18 @@ pub struct PathStats {
 
 /// [`PathStats`] at the given simplification epsilon.
 pub fn path_stats(points: &[(f32, f32)], epsilon: f32) -> PathStats {
-    let pts = clean_path(points);
+    // Invalid path/epsilon: honest input count, NaN/None
+    // measurements, never stats of a repaired path.
+    let Some(pts) = clean_path(points).filter(|_| (0.0..=10_000.0).contains(&epsilon)) else {
+        return PathStats {
+            input_points: points.len(),
+            simplified_points: 0,
+            length_px: f32::NAN,
+            bounds: None,
+            closed_area_px2: f32::NAN,
+            centroid: None,
+        };
+    };
     let bounds = if pts.is_empty() {
         None
     } else {
@@ -770,7 +839,7 @@ pub fn path_stats(points: &[(f32, f32)], epsilon: f32) -> PathStats {
         Some(b)
     };
     PathStats {
-        input_points: pts.len(),
+        input_points: points.len(),
         simplified_points: simplify_path(&pts, epsilon).len(),
         length_px: path_length(&pts),
         bounds,
@@ -1023,12 +1092,13 @@ fn nearest_in(rgb: [f32; 3], palette: &[u32]) -> u32 {
 /// Quantize to `palette` (at most 1024 colours; alpha of the
 /// palette entries is ignored, canvas alpha is preserved and
 /// fully transparent pixels are untouched) using `method`.
-/// `strength` scales the ordered threshold spread (clamped
-/// 0..=1; ignored by error diffusion, where 1 is the honest
+/// `strength` scales the ordered threshold spread (0..=1;
+/// ignored by error diffusion, where 1 is the honest
 /// kernel). `serpentine` scans alternate rows right-to-left
 /// for error diffusion, which hides directional worms.
-/// Returns pixels whose RGB changed; 0 for an empty palette
-/// or inconsistent/oversized canvas.
+/// Returns pixels whose RGB changed; 0, unmutated, for an
+/// empty/over-cap palette, out-of-range strength, or
+/// inconsistent/oversized canvas.
 pub fn quantize_dithered(
     canvas: &mut Canvas,
     palette: &[u32],
@@ -1036,12 +1106,21 @@ pub fn quantize_dithered(
     strength: f32,
     serpentine: bool,
 ) -> usize {
-    if palette.is_empty() || !consistent(canvas) {
+    if palette.is_empty()
+        || palette.len() > 1024
+        || !(0.0..=1.0).contains(&strength)
+        || !consistent(canvas)
+    {
         return 0;
     }
-    let palette = &palette[..palette.len().min(1024)];
+    // Pixels x palette product budget: nearest-colour
+    // scans the whole palette per pixel (1.7e10 distance
+    // evaluations at the separate caps, proof round 7).
+    if (canvas.pixels.len() as u64).saturating_mul(palette.len() as u64) > MAX_DITHER_WORK {
+        return 0;
+    }
     let (w, h) = (canvas.width as i32, canvas.height as i32);
-    let strength = clamp_or(strength, 0.0, 1.0, 1.0);
+    let strength = strength;
     let mut changed = 0usize;
     if method.is_ordered() {
         let matrix = ordered_matrix(method);
@@ -1101,7 +1180,16 @@ pub fn quantize_dithered(
             }
             canvas.pixels[i] = out;
             let nc = channels(nearest);
-            let residual = [rgb[0] - nc[1], rgb[1] - nc[2], rgb[2] - nc[3]];
+            // Scale the diffused residual by alpha: a nearly
+            // transparent pixel must not push an opaque
+            // neighbour across a palette boundary as if it
+            // were opaque (alpha 0 is skipped entirely above).
+            let k = a as f32 / 255.0;
+            let residual = [
+                (rgb[0] - nc[1]) * k,
+                (rgb[1] - nc[2]) * k,
+                (rgb[2] - nc[3]) * k,
+            ];
             for &(dx, dy, weight) in taps {
                 let nx = x + if reverse { -dx } else { dx };
                 let ny = y + dy;
@@ -1122,15 +1210,17 @@ pub fn quantize_dithered(
 }
 
 /// Ordered/error-diffusion dither to `levels` grey levels
-/// (clamped 2..=256): the retro-palette / e-ink export path.
-/// Returns pixels changed.
+/// (2..=256): the retro-palette / e-ink export path.
+/// Returns pixels changed; 0, unmutated, out of range.
 pub fn dither_grayscale(
     canvas: &mut Canvas,
     levels: u32,
     method: DitherMethod,
     strength: f32,
 ) -> usize {
-    let levels = levels.clamp(2, 256);
+    if !(2..=256).contains(&levels) {
+        return 0;
+    }
     let palette: Vec<u32> = (0..levels)
         .map(|i| {
             let v = (i * 255 / (levels - 1)) as u32;
@@ -1158,6 +1248,18 @@ pub fn dither_preview(
     strength: f32,
 ) -> Option<DitherPreview> {
     if palette.is_empty() || !consistent(canvas) {
+        return None;
+    }
+    // A palette past the cap would be truncated before
+    // measuring, and an over-budget quantize refuses
+    // whole — both reported a clean mean_abs_error of 0,
+    // indistinguishable from already-on-palette
+    // (proof round 11). Refuse instead of scoring work
+    // that was not done against a different palette.
+    if palette.len() > 1024
+        || !(0.0..=1.0).contains(&strength)
+        || (canvas.pixels.len() as u64).saturating_mul(palette.len() as u64) > MAX_DITHER_WORK
+    {
         return None;
     }
     let mut copy = canvas.clone();
@@ -1213,15 +1315,17 @@ pub struct AnimFrame {
 
 impl AnimFrame {
     pub fn new(canvas: Canvas, duration_ms: u32) -> Self {
+        // Stored as given: clamping here would hide an
+        // out-of-range duration from Animation's refusal.
         Self {
             canvas,
-            duration_ms: duration_ms.clamp(MIN_FRAME_MS, MAX_FRAME_MS),
+            duration_ms,
         }
     }
 }
 
 /// A bounded frame animation. Fields are private so the
-/// invariants (uniform frame size, frame cap, clamped
+/// invariants (uniform frame size, frame cap, in-range
 /// durations) cannot be broken by hand-editing; frames are
 /// full canvases, not deltas.
 #[derive(Clone, Debug, PartialEq)]
@@ -1270,13 +1374,24 @@ impl Animation {
         frame.canvas.width == self.width
             && frame.canvas.height == self.height
             && consistent(&frame.canvas)
+            && (MIN_FRAME_MS..=MAX_FRAME_MS).contains(&frame.duration_ms)
     }
 
-    /// Append a frame; false when full, mis-sized or
-    /// inconsistent. Duration is clamped on the way in.
+    /// True when one more frame stays within the aggregate
+    /// retained-pixel budget.
+    fn has_room_for_frame(&self) -> bool {
+        let frame_pixels = self.width as u64 * self.height as u64;
+        (self.frames.len() as u64 + 1).saturating_mul(frame_pixels) <= MAX_ANIM_TOTAL_PIXELS
+    }
+
+    /// Append a frame; false when full, mis-sized,
+    /// inconsistent, or the duration is out of range.
     pub fn add_frame(&mut self, canvas: Canvas, duration_ms: u32) -> bool {
         let frame = AnimFrame::new(canvas, duration_ms);
-        if self.frames.len() >= MAX_ANIM_FRAMES || !self.frame_fits(&frame) {
+        if self.frames.len() >= MAX_ANIM_FRAMES
+            || !self.frame_fits(&frame)
+            || !self.has_room_for_frame()
+        {
             return false;
         }
         self.frames.push(frame);
@@ -1288,6 +1403,7 @@ impl Animation {
         if index > self.frames.len()
             || self.frames.len() >= MAX_ANIM_FRAMES
             || !self.frame_fits(&frame)
+            || !self.has_room_for_frame()
         {
             return false;
         }
@@ -1306,7 +1422,10 @@ impl Animation {
     /// Duplicate a frame in place (inserted right after it),
     /// the standard "hold this pose" edit.
     pub fn duplicate_frame(&mut self, index: usize) -> bool {
-        if index >= self.frames.len() || self.frames.len() >= MAX_ANIM_FRAMES {
+        if index >= self.frames.len()
+            || self.frames.len() >= MAX_ANIM_FRAMES
+            || !self.has_room_for_frame()
+        {
             return false;
         }
         let copy = self.frames[index].clone();
@@ -1324,19 +1443,26 @@ impl Animation {
     }
 
     pub fn set_duration(&mut self, index: usize, duration_ms: u32) -> bool {
+        if !(MIN_FRAME_MS..=MAX_FRAME_MS).contains(&duration_ms) {
+            return false;
+        }
         match self.frames.get_mut(index) {
             Some(f) => {
-                f.duration_ms = duration_ms.clamp(MIN_FRAME_MS, MAX_FRAME_MS);
+                f.duration_ms = duration_ms;
                 true
             }
             None => false,
         }
     }
 
-    /// Set every frame to the hold for `fps` (clamped
-    /// 1..=240); returns the per-frame milliseconds used.
+    /// Set every frame to the hold for `fps` (1..=240);
+    /// returns the per-frame milliseconds used, or 0,
+    /// unmutated, for an out-of-range fps.
     pub fn retime_fps(&mut self, fps: u32) -> u32 {
-        let ms = (1000 / fps.clamp(1, 240)).clamp(MIN_FRAME_MS, MAX_FRAME_MS);
+        if !(1..=240).contains(&fps) {
+            return 0;
+        }
+        let ms = 1000 / fps;
         for f in &mut self.frames {
             f.duration_ms = ms;
         }
@@ -1414,9 +1540,9 @@ impl Animation {
 
     /// Onion-skin composite around `index`: the current frame
     /// over red-tinted previous frames and green-tinted next
-    /// frames (`before`/`after` counts clamped to 8 each),
-    /// ghosts at `opacity` (clamped 0..=1) fading with
-    /// distance. `None` for a bad index.
+    /// frames (`before`/`after` counts at most 8 each),
+    /// ghosts at `opacity` (0..=1) fading with distance.
+    /// `None` for a bad index or out-of-range parameter.
     pub fn onion_skin(
         &self,
         index: usize,
@@ -1424,8 +1550,10 @@ impl Animation {
         after: usize,
         opacity: f32,
     ) -> Option<Canvas> {
+        if before > 8 || after > 8 || !(0.0..=1.0).contains(&opacity) {
+            return None;
+        }
         let current = self.frames.get(index)?;
-        let opacity = clamp_or(opacity, 0.0, 1.0, 0.35);
         let mut out = Canvas::new(self.width, self.height, 0);
         let ghost = |out: &mut Canvas, frame: &AnimFrame, tint: [f32; 3], alpha: f32| {
             for (dst, &src) in out.pixels.iter_mut().zip(frame.canvas.pixels.iter()) {
@@ -1438,12 +1566,12 @@ impl Animation {
             }
         };
         // Farthest ghosts first so nearer ones read stronger.
-        for d in (1..=before.min(8)).rev() {
+        for d in (1..=before).rev() {
             if let Some(f) = index.checked_sub(d).and_then(|i| self.frames.get(i)) {
                 ghost(&mut out, f, [1.0, 0.25, 0.25], opacity / d as f32);
             }
         }
-        for d in (1..=after.min(8)).rev() {
+        for d in (1..=after).rev() {
             if let Some(f) = self.frames.get(index + d) {
                 ghost(&mut out, f, [0.25, 1.0, 0.35], opacity / d as f32);
             }
@@ -1473,12 +1601,19 @@ pub fn frame_diff(a: &Canvas, b: &Canvas) -> Option<FrameDiff> {
     }
     let (mut changed, mut delta_sum) = (0usize, 0f64);
     let mut bounds: Option<(u32, u32, u32, u32)> = None;
+    // Premultiplied comparison: different stored RGB under
+    // alpha 0 is not a visible change.
+    let premul = |px: u32| -> [f32; 4] {
+        let c = channels(px);
+        let k = c[0] / 255.0;
+        [c[0], c[1] * k, c[2] * k, c[3] * k]
+    };
     for (i, (pa, pb)) in a.pixels.iter().zip(b.pixels.iter()).enumerate() {
-        if pa == pb {
+        let (ca, cb) = (premul(*pa), premul(*pb));
+        if ca == cb {
             continue;
         }
         changed += 1;
-        let (ca, cb) = (channels(*pa), channels(*pb));
         delta_sum += (0..4).map(|ch| (ca[ch] - cb[ch]).abs() as f64).sum::<f64>() / 4.0;
         let (x, y) = (i as u32 % a.width, i as u32 / a.width);
         bounds = Some(match bounds {
@@ -1568,11 +1703,14 @@ pub fn seam_score(canvas: &Canvas) -> Option<SeamScore> {
 }
 
 /// True when both seams score at most `tolerance`
-/// (clamped 0..=255; non-finite means exact-only).
+/// (0..=255; outside it, false rather than a clamped/
+/// defaulted verdict, proof24).
 pub fn is_seamless(canvas: &Canvas, tolerance: f32) -> bool {
-    let tol = clamp_or(tolerance, 0.0, 255.0, 0.0);
+    if !(0.0..=255.0).contains(&tolerance) {
+        return false;
+    }
     seam_score(canvas)
-        .map(|s| s.vertical_seam <= tol && s.horizontal_seam <= tol)
+        .map(|s| s.vertical_seam <= tolerance && s.horizontal_seam <= tolerance)
         .unwrap_or(false)
 }
 
@@ -1628,8 +1766,11 @@ fn mix_px(a: u32, b: u32, t: f32) -> u32 {
 }
 
 /// Make a canvas tile seamlessly by cross-blending opposite
-/// edges over `blend` pixels (clamped to half the smaller
-/// side; 0 is a no-op). The outermost columns/rows become
+/// edges over `blend` pixels (at most half the larger side,
+/// per-axis; past it, false unmutated instead of clamped,
+/// proof24). Blend 0 is a no-op that only reports success
+/// when the canvas already tiles exactly. The outermost
+/// columns/rows become
 /// exact averages of each other, so the seam score drops to
 /// ~0; interior detail further than `blend` from an edge is
 /// untouched. Returns false for an inconsistent canvas.
@@ -1638,16 +1779,27 @@ pub fn make_seamless(canvas: &mut Canvas, blend: u32) -> bool {
         return false;
     }
     let (w, h) = (canvas.width, canvas.height);
-    let blend = blend.min(w / 2).min(h / 2);
+    if blend > w.max(h) / 2 {
+        return false;
+    }
     if blend == 0 {
-        return true;
+        return is_seamless(canvas, 0.0);
+    }
+    // Per-axis blends: a 1xN canvas can still blend its rows
+    // (and Nx1 its columns). A shared min() made blend 0 and
+    // reported seamless without touching the seam.
+    let blend_x = blend.min(w / 2);
+    let blend_y = blend.min(h / 2);
+    if blend_x == 0 && blend_y == 0 {
+        // 1x1: the single pixel tiles against itself.
+        return is_seamless(canvas, 0.0);
     }
     // Columns first, then rows on the result (corners get
     // both blends, which keeps all four edges consistent).
     let src = canvas.pixels.clone();
     for y in 0..h {
-        for i in 0..blend {
-            let t = 0.5 * (1.0 - i as f32 / blend as f32);
+        for i in 0..blend_x {
+            let t = 0.5 * (1.0 - i as f32 / blend_x as f32);
             let left = src[(y * w + i) as usize];
             let right = src[(y * w + (w - 1 - i)) as usize];
             canvas.pixels[(y * w + i) as usize] = mix_px(left, right, t);
@@ -1656,8 +1808,8 @@ pub fn make_seamless(canvas: &mut Canvas, blend: u32) -> bool {
     }
     let src = canvas.pixels.clone();
     for x in 0..w {
-        for i in 0..blend {
-            let t = 0.5 * (1.0 - i as f32 / blend as f32);
+        for i in 0..blend_y {
+            let t = 0.5 * (1.0 - i as f32 / blend_y as f32);
             let top = src[(i * w + x) as usize];
             let bottom = src[((h - 1 - i) * w + x) as usize];
             canvas.pixels[(i * w + x) as usize] = mix_px(top, bottom, t);
@@ -1667,15 +1819,16 @@ pub fn make_seamless(canvas: &mut Canvas, blend: u32) -> bool {
     true
 }
 
-/// A `cols` x `rows` tiling preview (each clamped 1..=16,
+/// A `cols` x `rows` tiling preview (each 1..=16, refused past it,
 /// output still bounded by [`MAX_PRO_PIXELS`] and
 /// [`MAX_CANVAS_DIM`]).
 pub fn tile_preview(canvas: &Canvas, cols: u32, rows: u32) -> Option<Canvas> {
     if !consistent(canvas) {
         return None;
     }
-    let cols = cols.clamp(1, 16);
-    let rows = rows.clamp(1, 16);
+    if cols == 0 || rows == 0 || cols > 16 || rows > 16 {
+        return None;
+    }
     let out_w = canvas.width.checked_mul(cols)?;
     let out_h = canvas.height.checked_mul(rows)?;
     if out_w > MAX_CANVAS_DIM
@@ -1716,6 +1869,12 @@ pub fn inpaint(canvas: &mut Canvas, mask: &[bool], iterations: u32) -> usize {
     let (w, h) = (canvas.width as i32, canvas.height as i32);
     let masked: Vec<usize> = (0..mask.len()).filter(|&i| mask[i]).collect();
     if masked.is_empty() || masked.len() == mask.len() {
+        return 0;
+    }
+    // Iteration/work budget checked up front: requests
+    // past it refuse whole instead of silently running
+    // fewer iterations (proof22).
+    if iterations > (MAX_INPAINT_WORK / masked.len() as u64).min(2_000) as u32 {
         return 0;
     }
     // Premultiplied float work plane: [a, r*a/255, g*a/255, b*a/255].
@@ -1774,8 +1933,7 @@ pub fn inpaint(canvas: &mut Canvas, mask: &[bool], iterations: u32) -> usize {
         }
     }
     // Jacobi relaxation of the masked region.
-    let budget_iters = (MAX_INPAINT_WORK / masked.len() as u64).min(2_000) as u32;
-    let iters = iterations.min(budget_iters);
+    let iters = iterations;
     let mut next = plane.clone();
     for _ in 0..iters {
         for &i in &masked {
@@ -1833,12 +1991,16 @@ pub fn inpaint_color(canvas: &mut Canvas, color: u32, tolerance: u8, iterations:
     if !consistent(canvas) {
         return 0;
     }
-    let target = channels(color);
+    // Alpha-0 stored RGB is not a colour: canonicalise
+    // both sides so transparent pixels match a transparent
+    // target regardless of stored bits (proof22).
+    let canon = |px: u32| if px >> 24 == 0 { 0 } else { px };
+    let target = channels(canon(color));
     let mask: Vec<bool> = canvas
         .pixels
         .iter()
         .map(|&px| {
-            let c = channels(px);
+            let c = channels(canon(px));
             (0..4).all(|ch| (c[ch] - target[ch]).abs() <= tolerance as f32)
         })
         .collect();
@@ -1911,15 +2073,26 @@ impl MeasureUnit {
     }
 }
 
+fn valid_dpi(dpi: f32) -> bool {
+    (1.0..=2400.0).contains(&dpi)
+}
+
 /// DPI clamp: 1..=2400, non-finite falls back to the screen
-/// standard 96.
+/// standard 96. Explicit repair opt-in; the measure/ruler/
+/// convert consumers refuse an out-of-range DPI instead of
+/// silently applying this (proof24).
 pub fn sanitize_dpi(dpi: f32) -> f32 {
     clamp_or(dpi, 1.0, 2400.0, 96.0)
 }
 
-/// Convert a length between units at `dpi`. Non-finite input
-/// converts to 0 rather than propagating NaN into a UI label.
+/// Convert a length between units at `dpi` (1..=2400;
+/// outside it, NaN rather than a sanitised conversion,
+/// proof24). Non-finite input converts to 0 rather than
+/// propagating NaN into a UI label.
 pub fn convert_length(value: f32, from: MeasureUnit, to: MeasureUnit, dpi: f32) -> f32 {
+    if !valid_dpi(dpi) {
+        return f32::NAN;
+    }
     if !value.is_finite() {
         return 0.0;
     }
@@ -1946,6 +2119,9 @@ pub fn measure_points(
     dpi: f32,
     unit: MeasureUnit,
 ) -> Option<Measurement> {
+    if !valid_dpi(dpi) {
+        return None;
+    }
     let a = sane_point(a)?;
     let b = sane_point(b)?;
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
@@ -1981,20 +2157,26 @@ fn format_tick_value(v: f32) -> String {
 
 /// Ruler ticks along an axis of `length_px` pixels: minor
 /// ticks at a nice 1/2/5 step in `unit` chosen so spacing is
-/// at least `min_spacing_px` (clamped 4..=512), majors every
-/// fifth tick. At most [`MAX_RULER_TICKS`] ticks; empty for a
-/// non-finite or non-positive length.
+/// at least `min_spacing_px` (4..=512), majors every
+/// fifth tick. At most [`MAX_RULER_TICKS`] ticks; empty for
+/// a length outside `0..=MAX_CANVAS_DIM`, a DPI outside
+/// 1..=2400, or spacing outside 4..=512 (proof24: none of
+/// these clamp/default into a different ruler).
 pub fn ruler_ticks(
     length_px: f32,
     dpi: f32,
     unit: MeasureUnit,
     min_spacing_px: f32,
 ) -> Vec<RulerTick> {
-    if !length_px.is_finite() || length_px <= 0.0 {
+    if !length_px.is_finite()
+        || length_px <= 0.0
+        || length_px > MAX_CANVAS_DIM as f32
+        || !valid_dpi(dpi)
+        || !(4.0..=512.0).contains(&min_spacing_px)
+    {
         return Vec::new();
     }
-    let length_px = length_px.min(MAX_CANVAS_DIM as f32);
-    let min_spacing = clamp_or(min_spacing_px, 4.0, 512.0, 10.0);
+    let min_spacing = min_spacing_px;
     let px_per_unit = unit.px_per_unit(dpi);
     // Smallest nice step (1/2/5 x 10^k units) whose pixel
     // spacing clears the minimum.
@@ -2070,7 +2252,13 @@ impl GuideSet {
     }
 
     fn remove_near(list: &mut Vec<f32>, pos: f32, tolerance: f32) -> Option<f32> {
-        let tol = clamp_or(tolerance, 0.0, 10_000.0, 0.0);
+        // Invalid tolerance refuses unmutated instead of
+        // clamping/defaulting to a different search radius
+        // (proof24).
+        if !(0.0..=10_000.0).contains(&tolerance) {
+            return None;
+        }
+        let tol = tolerance;
         let (index, _) = list
             .iter()
             .enumerate()
@@ -2259,8 +2447,8 @@ mod tests {
         assert_eq!(bulged.pixels.len(), 16);
         assert!(lens_distort(&c, f32::NAN).is_none());
         assert!(lens_distort(&c, f32::INFINITY).is_none());
-        // Hostile magnitude clamps instead of exploding.
-        assert!(lens_distort(&c, 1e30).is_some());
+        // Hostile magnitude refuses (proof22).
+        assert!(lens_distort(&c, 1e30).is_none());
     }
 
     #[test]
@@ -2274,9 +2462,11 @@ mod tests {
         let spike = [(0.0, 0.0), (5.0, 0.0), (5.0, 5.0), (10.0, 0.0)];
         assert_eq!(simplify_path(&spike, 0.1).len(), 4);
         assert_eq!(simplify_path(&spike, 100.0).len(), 2);
-        // Non-finite points drop out; hostile epsilon clamps.
+        // Non-finite points / hostile epsilon refuse whole
+        // (proof22), never drop-and-join or clamp.
         let dirty = [(0.0, 0.0), (f32::NAN, 1.0), (2.0, 0.0)];
-        assert_eq!(simplify_path(&dirty, f32::NAN).len(), 2);
+        assert!(simplify_path(&dirty, f32::NAN).is_empty());
+        assert!(simplify_path(&dirty, 0.5).is_empty());
         // Chaikin: open keeps endpoints, count grows ~2x.
         let square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
         let smooth = smooth_path(&square, 1, 0.25, false);
@@ -2329,10 +2519,9 @@ mod tests {
         assert!((placed[3].angle_deg - 90.0).abs() < 0.01, "turned corner");
         assert!(placed[6].visible);
         assert!(!placed[7].visible, "centre past path end");
-        // Hostile widths clamp, indices stay stable.
+        // Hostile widths/tracking refuse whole (proof22).
         let hostile = layout_text_on_path(&path, &[f32::NAN, -5.0, 1e30], 0.0, f32::INFINITY);
-        assert_eq!(hostile.len(), 3);
-        assert_eq!(hostile[2].index, 2);
+        assert!(hostile.is_empty());
         let stats = path_stats(&square, 0.1);
         assert_eq!(stats.input_points, 4);
         assert_eq!(stats.closed_area_px2, 100.0);
@@ -2444,8 +2633,10 @@ mod tests {
         assert!(anim.move_frame(3, 0));
         assert!(anim.remove_frame(0).is_some());
         assert!(anim.remove_frame(99).is_none());
-        assert!(anim.set_duration(0, 0), "clamps to minimum");
-        assert_eq!(anim.frame(0).unwrap().duration_ms, MIN_FRAME_MS);
+        // Out-of-range duration refuses unmutated (proof22).
+        let before_ms = anim.frame(0).unwrap().duration_ms;
+        assert!(!anim.set_duration(0, 0));
+        assert_eq!(anim.frame(0).unwrap().duration_ms, before_ms);
         assert_eq!(anim.retime_fps(10), 100);
         assert_eq!(anim.total_duration_ms(), 300);
         // Onion skin: current opaque over ghosts.
@@ -2564,10 +2755,12 @@ mod tests {
         assert_eq!(inpaint(&mut c, &vec![false; 16], 10), 0);
         assert_eq!(inpaint(&mut c, &vec![true; 3], 10), 0);
         assert_eq!(c.pixels[0], RED, "untouched on refusal");
-        // Hostile iteration count is work-capped, still fills.
+        // Hostile iteration count refuses whole, unmutated
+        // (proof22), instead of silently shrinking the work.
         let mut c = Canvas::new(5, 5, GREEN);
         c.pixels[12] = 0;
-        assert_eq!(inpaint_transparent(&mut c, u32::MAX), 1);
+        assert_eq!(inpaint_transparent(&mut c, u32::MAX), 0);
+        assert_eq!(c.pixels[12], 0);
     }
 
     #[test]
@@ -2651,10 +2844,11 @@ mod tests {
         // Oversized-but-consistent canvas hits the pixel cap.
         let big = Canvas::new(5000, 5000, RED);
         assert!(seam_score(&big).is_none(), "25M px over cap");
-        // Huge point lists are capped, not hung on.
+        // Huge point lists refuse whole (proof22), not
+        // truncated to a prefix and not hung on.
         let many: Vec<(f32, f32)> = (0..500_000).map(|i| (i as f32, 0.0)).collect();
-        assert_eq!(simplify_path(&many, 1.0).len(), 2);
-        assert!(resample_path(&many, 0.01).len() <= MAX_PATH_OUTPUT + 1);
-        assert!(smooth_path(&many, 6, 0.25, false).len() <= MAX_PATH_OUTPUT);
+        assert!(simplify_path(&many, 1.0).is_empty());
+        assert!(resample_path(&many, 0.01).is_empty());
+        assert!(smooth_path(&many, 6, 0.25, false).is_empty());
     }
 }

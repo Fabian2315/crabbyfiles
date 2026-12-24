@@ -113,6 +113,26 @@ fn finite_vec(v: &[f64]) -> bool {
     v.iter().all(|x| x.is_finite() && x.abs() <= MAX_ENTRY)
 }
 
+/// Finite entries without the magnitude cap, for GMM
+/// prediction: a 1e200 covariance has an ordinary log
+/// density, and the scaled quadratic form handles it.
+fn finite_vec_unbounded(v: &[f64]) -> bool {
+    v.iter().all(|x| x.is_finite())
+}
+
+fn matrix_shape_unbounded(m: &[Vec<f64>]) -> Option<(usize, usize)> {
+    let cols = m.first()?.len();
+    if cols == 0 {
+        return None;
+    }
+    for row in m {
+        if row.len() != cols || !finite_vec_unbounded(row) {
+            return None;
+        }
+    }
+    Some((m.len(), cols))
+}
+
 /// Shape `(rows, cols)` of a rectangular finite matrix with
 /// at least one row and column, else `None`.
 fn matrix_shape(m: &[Vec<f64>]) -> Option<(usize, usize)> {
@@ -235,8 +255,19 @@ fn is_symmetric(m: &[Vec<f64>]) -> bool {
             scale = scale.max(x.abs());
         }
     }
-    let tol = 1e-9 * scale.max(1.0);
-    (0..n).all(|i| (0..n).all(|j| (m[i][j] - m[j][i]).abs() <= tol))
+    // Per-pair relative: an absolute floor of 1e-9 waved
+    // through a covariance asymmetric by 9e10x its own
+    // diagonal at 1e-20 scale, and a global-scale tolerance
+    // (1e-9 * max entry) waved through asymmetry 5e8 beside
+    // a 1e18 diagonal entry; Cholesky then read only the
+    // lower triangle in both cases (proof24).
+    let _ = scale;
+    (0..n).all(|i| {
+        (0..n).all(|j| {
+            let pair_scale = m[i][j].abs().max(m[j][i].abs());
+            (m[i][j] - m[j][i]).abs() <= 1e-9 * pair_scale
+        })
+    })
 }
 
 /// Cholesky factor `L` with `L Lᵀ = m` for a symmetric
@@ -245,7 +276,8 @@ fn is_symmetric(m: &[Vec<f64>]) -> bool {
 /// refuses: callers that accept semidefinite input use
 /// [`is_psd`] instead and never divide by such a pivot.
 fn cholesky(m: &[Vec<f64>]) -> Option<(Vec<Vec<f64>>, f64)> {
-    let (n, cols) = matrix_shape(m)?;
+    use crate::numeric::ScaledFloat;
+    let (n, cols) = matrix_shape_unbounded(m)?;
     if n != cols || !is_symmetric(m) {
         return None;
     }
@@ -253,24 +285,20 @@ fn cholesky(m: &[Vec<f64>]) -> Option<(Vec<Vec<f64>>, f64)> {
     let mut log_det = 0.0;
     for i in 0..n {
         for j in 0..=i {
-            let mut s = m[i][j];
+            // Scaled pivot sum: l_ik * l_jk overflowed for
+            // 1e308-scale covariances.
+            let mut s = ScaledFloat::from_f64(m[i][j]);
             for k in 0..j {
-                s -= l[i][k] * l[j][k];
-                if !s.is_finite() {
-                    return None;
-                }
+                s = s.sub(ScaledFloat::from_f64(l[i][k]).mul(ScaledFloat::from_f64(l[j][k])));
             }
             if i == j {
-                if !(s > 0.0) || !s.is_finite() {
+                if s.is_zero() || s.is_negative() {
                     return None;
                 }
-                l[i][j] = s.sqrt();
-                log_det += s.ln();
+                l[i][j] = s.sqrt().to_f64()?;
+                log_det += s.ln_abs();
             } else {
-                l[i][j] = s / l[j][j];
-                if !l[i][j].is_finite() {
-                    return None;
-                }
+                l[i][j] = s.div_f64(l[j][j]).to_f64()?;
             }
         }
     }
@@ -295,7 +323,9 @@ fn is_psd(m: &[Vec<f64>]) -> bool {
             scale = scale.max(x.abs());
         }
     }
-    let tol = 1e-10 * scale.max(1.0);
+    // Relative to the matrix scale only: an absolute floor
+    // waved through a -1e-11 variance as PSD.
+    let tol = 1e-10 * scale;
     let mut a: Vec<Vec<f64>> = m.to_vec();
     for i in 0..n {
         let pivot = a[i][i];
@@ -303,9 +333,15 @@ fn is_psd(m: &[Vec<f64>]) -> bool {
             return false;
         }
         if pivot <= tol {
-            // Zero pivot: whole remaining column must vanish.
+            // Zero pivot: whole remaining column must vanish
+            // relative to the diagonal it pairs with
+            // (|a[r][i]| <= sqrt(a[i][i] a[r][r]) for PSD).
+            // An absolute 10*tol allowance waved through an
+            // asymmetric indefinite covariance whose
+            // symmetrisation has a negative eigenvalue.
             for r in i..n {
-                if a[r][i].abs() > 10.0 * tol {
+                let bound = pivot.max(0.0).sqrt() * a[r][r].max(0.0).sqrt();
+                if a[r][i].abs() > bound * (1.0 + 1e-6) + tol * 1e-3 {
                     return false;
                 }
             }
@@ -332,7 +368,11 @@ fn is_psd(m: &[Vec<f64>]) -> bool {
 /// non-finite systems refuse.
 fn mat_solve(a: &[Vec<f64>], b: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
     let (n, ac) = matrix_shape(a)?;
-    let (br, bc) = matrix_shape(b)?;
+    // Right-hand sides are not magnitude-capped (proof22):
+    // MDP policy evaluation solves against 1e200 rewards
+    // with a coefficient matrix bounded by 1 + gamma. The
+    // elimination below refuses on any non-finite entry.
+    let (br, bc) = matrix_shape_unbounded(b)?;
     if n != ac || br != n {
         return None;
     }
@@ -401,7 +441,7 @@ fn mat_solve(a: &[Vec<f64>], b: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
 }
 
 fn vec_solve(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
-    if !finite_vec(b) {
+    if !finite_vec_unbounded(b) {
         return None;
     }
     let rhs: Vec<Vec<f64>> = b.iter().map(|&x| vec![x]).collect();
@@ -430,17 +470,73 @@ impl SplitMix64 {
     }
 }
 
-fn log_sum_exp(xs: &[f64]) -> Option<f64> {
-    let max = xs.iter().fold(f64::NEG_INFINITY, |a, &x| a.max(x));
-    if !max.is_finite() {
+/// Ordering for scaled floats (sign, then magnitude).
+fn scaled_cmp(
+    a: crate::numeric::ScaledFloat,
+    b: crate::numeric::ScaledFloat,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a.is_negative(), b.is_negative()) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => a.cmp_abs(b),
+        (true, true) => b.cmp_abs(a),
+    }
+}
+
+/// exp of a scaled log-difference, 0 when it underflows.
+fn scaled_exp_diff(d: crate::numeric::ScaledFloat) -> f64 {
+    match d.to_f64() {
+        Some(v) => v.exp(),
+        None => {
+            if d.is_negative() {
+                0.0
+            } else {
+                f64::INFINITY
+            }
+        }
+    }
+}
+
+fn log_sum_exp_scaled(xs: &[crate::numeric::ScaledFloat]) -> Option<crate::numeric::ScaledFloat> {
+    use crate::numeric::ScaledFloat;
+    let max = xs.iter().copied().max_by(|a, b| scaled_cmp(*a, *b))?;
+    let s: f64 = xs.iter().map(|x| scaled_exp_diff(x.sub(max))).sum();
+    if !(s > 0.0) || !s.is_finite() {
         return None;
     }
-    let mut s = 0.0;
-    for &x in xs {
-        s += (x - max).exp();
+    Some(max.add(ScaledFloat::from_f64(s.ln())))
+}
+
+/// exp of a BigFloat log-difference, 0 when it underflows.
+fn big_exp_diff(d: &crate::leap14::BigFloat) -> f64 {
+    match d.to_f64() {
+        Some(v) => v.exp(),
+        None => {
+            if d.signum() < 0 {
+                0.0
+            } else {
+                f64::INFINITY
+            }
+        }
     }
-    let out = max + s.ln();
-    out.is_finite().then_some(out)
+}
+
+/// Log-sum-exp over BigFloat log pdfs: differences between
+/// components can be O(1) against log pdfs of magnitude
+/// 1e24, which a 53-bit scaled mantissa cannot represent
+/// (proof24 far-point posterior).
+fn log_sum_exp_big(xs: &[crate::leap14::BigFloat]) -> Option<crate::leap14::BigFloat> {
+    use crate::leap14::BigFloat;
+    let max = xs.iter().max_by(|a, b| a.cmp_total(b))?;
+    let mut s = 0.0f64;
+    for x in xs {
+        s += big_exp_diff(&x.sub(max)?);
+    }
+    if !(s > 0.0) || !s.is_finite() {
+        return None;
+    }
+    max.add(&BigFloat::from_f64(s.ln(), max.precision())?)
 }
 
 // ----------------------------------------------------------------
@@ -741,7 +837,7 @@ impl Mdp {
         for state in 0..s {
             if self.transitions[state].len() != a
                 || self.rewards[state].len() != a
-                || !finite_vec(&self.rewards[state])
+                || !finite_vec_unbounded(&self.rewards[state])
             {
                 return None;
             }
@@ -774,34 +870,286 @@ fn valid_policy(mdp: &Mdp, policy: &[usize]) -> bool {
     policy.len() == mdp.num_states && policy.iter().all(|&a| a < mdp.num_actions)
 }
 
-fn q_values_unchecked(mdp: &Mdp, values: &[f64]) -> Option<Vec<Vec<f64>>> {
-    let mut out = vec![vec![0.0; mdp.num_actions]; mdp.num_states];
+/// Row sum for renormalised transition probabilities.
+/// Rows are accepted within 1e-9 of stochastic; using them
+/// raw let the effective discount factor exceed 1
+/// (discount 1 - 1e-12 with rows summing to 1 + 8e-10),
+/// flipping the sign of every value. Renormalising makes
+/// the operator a true contraction again.
+///
+/// The sum is hoisted out of the per-entry probability:
+/// recomputing it per entry made every solver quadratic
+/// in the state count at the admitted cap shape (S = 256,
+/// A = 15: ~252M row-sum operations for one `mdp_q_values`
+/// whose work cap charges ~1M entries). Callers compute it
+/// once per (state, action) row they walk and pass it to
+/// [`transition_prob`]; the summation order is unchanged,
+/// so the renormalised probabilities are bit-identical.
+fn transition_row_sum(row: &[f64]) -> f64 {
+    row.iter().map(|p| p.max(0.0)).sum()
+}
+
+/// Renormalised probability of `row[next]`, given the row
+/// sum from [`transition_row_sum`].
+fn transition_prob(row: &[f64], row_sum: f64, next: usize) -> f64 {
+    if row_sum > 0.0 {
+        row[next].max(0.0) / row_sum
+    } else {
+        0.0
+    }
+}
+
+/// Exact action values in BigFloat at the represented
+/// inputs. Plain f64 Q cancelled catastrophically when
+/// gamma * V rounded against the reward (exact Q = 50.28
+/// read 0), tied distinct actions at V ~ 1e16 (finite
+/// horizon picked a zero-reward action for 10000 stages;
+/// value iteration certified the worse action converged),
+/// proof24. Precision covers the exponent spread of
+/// rewards/values plus guard bits.
+fn q_values_exact(mdp: &Mdp, values: &[f64]) -> Option<Vec<Vec<crate::leap14::BigFloat>>> {
+    use crate::leap14::BigFloat;
+    // Double-double (~106-bit) fast path: BigFloat per
+    // transition entry made one cap-shape (S = 256,
+    // A = 15) `mdp_q_values` take ~182s in debug against
+    // main's 2s row-sum-hoist bound, while plain f64 is
+    // what proof24 showed cancelling/tying. DD resolves
+    // cancellation and action gaps down to ~1e-30 of the
+    // term scale; any entry whose |Q| or gap to the best
+    // action is within 1e-24 of its term scale (deep
+    // cancellation / near-tie), or whose scale is extreme
+    // enough for DD overflow/underflow, is recomputed
+    // below in full BigFloat, so the exact semantics
+    // above are preserved where DD cannot certify them.
+    type Dd = (f64, f64);
+    fn dd_norm(hi: f64, lo: f64) -> Dd {
+        let s = hi + lo;
+        (s, lo - (s - hi))
+    }
+    fn dd_add_f64((hi, lo): Dd, x: f64) -> Dd {
+        let s = hi + x;
+        let bb = s - hi;
+        let err = (hi - (s - bb)) + (x - bb);
+        dd_norm(s, lo + err)
+    }
+    fn dd_add_dd(a: Dd, b: Dd) -> Dd {
+        let (hi, lo) = dd_add_f64(a, b.0);
+        dd_add_f64((hi, lo), b.1)
+    }
+    fn dd_mul_f64((hi, lo): Dd, x: f64) -> Dd {
+        let p = hi * x;
+        let err = hi.mul_add(x, -p) + lo * x;
+        dd_norm(p, err)
+    }
+    fn dd_div_dd(num: Dd, den: Dd) -> Dd {
+        let q1 = num.0 / den.0;
+        let prod = dd_mul_f64(den, q1);
+        let rem = dd_add_dd(num, (-prod.0, -prod.1));
+        dd_norm(q1, rem.0 / den.0)
+    }
+    // Term-scale bound per entry: |r| + gamma * max|V|
+    // (expectation of |V| under a renormalised row cannot
+    // exceed max|V|); an overestimate only widens the
+    // exact-fallback gate, never narrows it.
+    let max_abs_value = values.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    let mut dd_out: Vec<Vec<Dd>> = Vec::with_capacity(mdp.num_states);
+    let mut risky: Vec<Vec<bool>> = Vec::with_capacity(mdp.num_states);
     for s in 0..mdp.num_states {
+        let mut dd_row = Vec::with_capacity(mdp.num_actions);
+        let mut scale_row = Vec::with_capacity(mdp.num_actions);
+        let mut risky_row = Vec::with_capacity(mdp.num_actions);
         for a in 0..mdp.num_actions {
-            let mut expect = 0.0;
-            for (next, &p) in mdp.transitions[s][a].iter().enumerate() {
-                if p != 0.0 {
-                    expect += p.max(0.0) * values[next];
-                    if !expect.is_finite() {
-                        return None;
+            let row = &mdp.transitions[s][a];
+            // Sloppy DD accumulation: hi parts via two-sum,
+            // error terms collected in lo without per-entry
+            // renormalisation (lo rounding is ~eps^2 of the
+            // term scale); normalised once per row below.
+            let (mut rs_hi, mut rs_lo) = (0.0f64, 0.0f64);
+            let (mut dot_hi, mut dot_lo) = (0.0f64, 0.0f64);
+            for next in 0..mdp.num_states {
+                let p = row[next].max(0.0);
+                let s = rs_hi + p;
+                let bb = s - rs_hi;
+                rs_lo += (rs_hi - (s - bb)) + (p - bb);
+                rs_hi = s;
+                if p > 0.0 && values[next] != 0.0 {
+                    let prod = p * values[next];
+                    let prod_err = p.mul_add(values[next], -prod);
+                    let s = dot_hi + prod;
+                    let bb = s - dot_hi;
+                    dot_lo += (dot_hi - (s - bb)) + (prod - bb) + prod_err;
+                    dot_hi = s;
+                }
+            }
+            let row_sum = dd_norm(rs_hi, rs_lo);
+            let dot = dd_norm(dot_hi, dot_lo);
+            let reward = mdp.rewards[s][a];
+            let scale = reward.abs() + mdp.discount * max_abs_value;
+            let q = if row_sum.0 > 0.0 {
+                dd_add_f64(dd_mul_f64(dd_div_dd(dot, row_sum), mdp.discount), reward)
+            } else {
+                (f64::NAN, 0.0)
+            };
+            let is_risky = !(row_sum.0 > 0.0)
+                || !q.0.is_finite()
+                || !scale.is_finite()
+                || scale > 1e280
+                || (scale > 0.0 && scale < 1e-280)
+                || (scale > 0.0 && q.0.abs() <= scale * 1e-24);
+            dd_row.push(q);
+            scale_row.push(scale);
+            risky_row.push(is_risky);
+        }
+        // Near-tie for the greedy choice: recompute every
+        // action within DD-certification distance of the
+        // best in BigFloat so policy ties stay exact.
+        if mdp.num_actions > 1 {
+            let mut sorted: Vec<f64> = dd_row.iter().map(|q| q.0).collect();
+            sorted.sort_by(|x, y| y.partial_cmp(x).unwrap_or(std::cmp::Ordering::Equal));
+            let max_scale = scale_row.iter().copied().fold(0.0f64, f64::max);
+            if max_scale > 0.0 && sorted[0] - sorted[1] <= max_scale * 1e-24 {
+                for a in 0..mdp.num_actions {
+                    if sorted[0] - dd_row[a].0 <= max_scale * 1e-24 {
+                        risky_row[a] = true;
                     }
                 }
             }
-            out[s][a] = mdp.rewards[s][a] + mdp.discount * expect;
-            if !out[s][a].is_finite() {
-                return None;
+        }
+        dd_out.push(dd_row);
+        risky.push(risky_row);
+    }
+    let mut out: Vec<Vec<BigFloat>> = Vec::with_capacity(mdp.num_states);
+    let mut exact_ctx: Option<(Vec<BigFloat>, usize, BigFloat)> = None;
+    for s in 0..mdp.num_states {
+        let mut row_out = Vec::with_capacity(mdp.num_actions);
+        for a in 0..mdp.num_actions {
+            if risky[s][a] {
+                if exact_ctx.is_none() {
+                    use crate::numeric::ScaledFloat;
+                    let values_bf: Vec<BigFloat> = values
+                        .iter()
+                        .map(|v| BigFloat::from_f64(*v, 2048))
+                        .collect::<Option<Vec<_>>>()?;
+                    let mut exps: Vec<i64> = Vec::new();
+                    for rrow in &mdp.rewards {
+                        for &r in rrow {
+                            if r != 0.0 {
+                                exps.push(ScaledFloat::from_f64(r).exponent());
+                            }
+                        }
+                    }
+                    for v in &values_bf {
+                        if !v.is_zero() {
+                            exps.push(v.frexp_pair().1 as i64);
+                        }
+                    }
+                    let spread = if exps.is_empty() {
+                        0
+                    } else {
+                        exps.iter().max().unwrap() - exps.iter().min().unwrap()
+                    };
+                    let prec = (spread + 320).clamp(320, 2048) as usize;
+                    let gamma = BigFloat::from_f64(mdp.discount, prec)?;
+                    exact_ctx = Some((values_bf, prec, gamma));
+                }
+                let (values_bf, prec, gamma) = exact_ctx.as_ref().unwrap();
+                row_out.push(q_entry_exact_bf(mdp, s, a, values_bf, *prec, gamma)?);
+            } else {
+                let (hi, lo) = dd_out[s][a];
+                row_out.push(BigFloat::from_f64(hi, 384)?.add(&BigFloat::from_f64(lo, 384)?)?);
             }
         }
+        out.push(row_out);
     }
     Some(out)
 }
 
-fn greedy_from_q(q: &[Vec<f64>]) -> Vec<usize> {
+/// One exact BigFloat Q entry; shared by the full
+/// BigFloat path and the DD fast path's risky entries.
+fn q_entry_exact_bf(
+    mdp: &Mdp,
+    s: usize,
+    a: usize,
+    values: &[crate::leap14::BigFloat],
+    prec: usize,
+    gamma: &crate::leap14::BigFloat,
+) -> Option<crate::leap14::BigFloat> {
+    use crate::leap14::BigFloat;
+    let bf = |v: f64| BigFloat::from_f64(v, prec);
+    let row = &mdp.transitions[s][a];
+    let mut row_sum = BigFloat::zero(prec)?;
+    let mut dot = BigFloat::zero(prec)?;
+    for next in 0..mdp.num_states {
+        row_sum = row_sum.add(&bf(row[next].max(0.0))?)?;
+        if row[next] > 0.0 && !values[next].is_zero() {
+            // Values may carry more precision than
+            // this call's prec (finite-horizon stage
+            // carry); operations take the larger.
+            dot = dot.add(&bf(row[next])?.mul(&values[next])?)?;
+        }
+    }
+    if row_sum.is_zero() {
+        return None;
+    }
+    bf(mdp.rewards[s][a])?.add(&gamma.mul(&dot.div(&row_sum)?)?)
+}
+
+fn q_values_exact_bf(
+    mdp: &Mdp,
+    values: &[crate::leap14::BigFloat],
+) -> Option<Vec<Vec<crate::leap14::BigFloat>>> {
+    use crate::leap14::BigFloat;
+    use crate::numeric::ScaledFloat;
+    let mut exps: Vec<i64> = Vec::new();
+    for row in &mdp.rewards {
+        for &r in row {
+            if r != 0.0 {
+                exps.push(ScaledFloat::from_f64(r).exponent());
+            }
+        }
+    }
+    for v in values {
+        if !v.is_zero() {
+            exps.push(v.frexp_pair().1 as i64);
+        }
+    }
+    let spread = if exps.is_empty() {
+        0
+    } else {
+        exps.iter().max().unwrap() - exps.iter().min().unwrap()
+    };
+    let prec = (spread + 320).clamp(320, 2048) as usize;
+    let gamma = BigFloat::from_f64(mdp.discount, prec)?;
+    let mut out = Vec::with_capacity(mdp.num_states);
+    for s in 0..mdp.num_states {
+        let mut row_out = Vec::with_capacity(mdp.num_actions);
+        for a in 0..mdp.num_actions {
+            row_out.push(q_entry_exact_bf(mdp, s, a, values, prec, &gamma)?);
+        }
+        out.push(row_out);
+    }
+    Some(out)
+}
+
+fn q_values_unchecked(mdp: &Mdp, values: &[f64]) -> Option<Vec<Vec<f64>>> {
+    q_values_exact(mdp, values)?
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|q| q.to_f64().filter(|v| v.is_finite()))
+                .collect::<Option<Vec<f64>>>()
+        })
+        .collect()
+}
+
+/// Greedy policy from exact Q values (smallest index on
+/// exact ties).
+fn greedy_from_q_exact(q: &[Vec<crate::leap14::BigFloat>]) -> Vec<usize> {
     q.iter()
         .map(|row| {
             let mut best = 0;
             for a in 1..row.len() {
-                if row[a] > row[best] {
+                if row[a].cmp_total(&row[best]) == std::cmp::Ordering::Greater {
                     best = a;
                 }
             }
@@ -816,7 +1164,10 @@ fn greedy_from_q(q: &[Vec<f64>]) -> Vec<usize> {
 /// deterministically.
 pub fn mdp_q_values(mdp: &Mdp, values: &[f64]) -> Option<Vec<Vec<f64>>> {
     mdp.validate(true)?;
-    if values.len() != mdp.num_states || !finite_vec(values) {
+    // No magnitude cap on values (proof22): a 1e200 reward
+    // has an ordinary 2e200 value function; q arithmetic
+    // refuses only when the true Q overflows.
+    if values.len() != mdp.num_states || !finite_vec_unbounded(values) {
         return None;
     }
     q_values_unchecked(mdp, values)
@@ -827,13 +1178,363 @@ pub fn mdp_q_values(mdp: &Mdp, values: &[f64]) -> Option<Vec<Vec<f64>>> {
 /// standard a-posteriori error certificate
 /// (`‖V − V*‖ ≤ residual / (1 − γ)`) elsewhere.
 pub fn mdp_bellman_residual(mdp: &Mdp, values: &[f64]) -> Option<f64> {
-    let q = mdp_q_values(mdp, values)?;
-    let mut residual = 0.0f64;
-    for (s, row) in q.iter().enumerate() {
-        let best = row.iter().fold(f64::NEG_INFINITY, |a, &x| a.max(x));
-        residual = residual.max((values[s] - best).abs());
+    mdp.validate(true)?;
+    if values.len() != mdp.num_states || !finite_vec_unbounded(values) {
+        return None;
     }
-    residual.is_finite().then_some(residual)
+    // Form Q and the residual in BigFloat at the represented
+    // inputs (proof22): in f64 the residual at the fixed
+    // point V = 1e100 for reward 9e99, gamma = 0.1 read
+    // exactly 0.0 although the exact residual is 1.39e83 --
+    // the certificate itself was false-ready, and value
+    // iteration claimed convergence on it.
+    use crate::leap14::BigFloat;
+    let prec = 320usize;
+    let bf = |v: f64| BigFloat::from_f64(v, prec);
+    let gamma = bf(mdp.discount)?;
+    let mut residual = BigFloat::zero(prec)?;
+    for s in 0..mdp.num_states {
+        let mut best: Option<BigFloat> = None;
+        for a in 0..mdp.num_actions {
+            let row = &mdp.transitions[s][a];
+            let mut row_sum = BigFloat::zero(prec)?;
+            for &p in row {
+                row_sum = row_sum.add(&bf(p.max(0.0))?)?;
+            }
+            if row_sum.is_zero() {
+                return None;
+            }
+            let mut expect = BigFloat::zero(prec)?;
+            for next in 0..mdp.num_states {
+                let p = bf(row[next].max(0.0))?.div(&row_sum)?;
+                if !p.is_zero() {
+                    expect = expect.add(&p.mul(&bf(values[next])?)?)?;
+                }
+            }
+            let q = bf(mdp.rewards[s][a])?.add(&gamma.mul(&expect)?)?;
+            best = Some(match best {
+                None => q,
+                Some(b) => {
+                    if q.cmp_total(&b) == std::cmp::Ordering::Greater {
+                        q
+                    } else {
+                        b
+                    }
+                }
+            });
+        }
+        let diff = bf(values[s])?.sub(&best?)?.abs();
+        if diff.cmp_total(&residual) == std::cmp::Ordering::Greater {
+            residual = diff;
+        }
+    }
+    residual.to_f64()
+}
+
+/// LU factorisation with scaled partial pivoting and no
+/// absolute pivot floor: for `A = I - gamma P` the last
+/// pivot is legitimately ~`1 - gamma`, and the shared
+/// solver's 1e-14 floor refused `gamma >= 1 - 1e-15`
+/// outright (proof23). Singularity is judged by the
+/// exact-residual refinement / BigFloat fallback in
+/// [`mdp_solve`], not by pivot magnitude here.
+struct LuFactor {
+    lu: Vec<Vec<f64>>,
+    perm: Vec<usize>,
+}
+
+fn lu_factor(a: &[Vec<f64>]) -> Option<LuFactor> {
+    let n = a.len();
+    let mut lu = a.to_vec();
+    let mut perm: Vec<usize> = (0..n).collect();
+    let mut row_scale: Vec<f64> = a
+        .iter()
+        .map(|r| r.iter().fold(0.0f64, |s, &x| s.max(x.abs())))
+        .collect();
+    if row_scale.iter().any(|&v| v == 0.0 || !v.is_finite()) {
+        return None;
+    }
+    for col in 0..n {
+        let mut pivot = col;
+        let mut best = lu[col][col].abs() / row_scale[col];
+        for r in (col + 1)..n {
+            let cand = lu[r][col].abs() / row_scale[r];
+            if cand > best {
+                best = cand;
+                pivot = r;
+            }
+        }
+        if !(best > 0.0) || !best.is_finite() {
+            return None;
+        }
+        if pivot != col {
+            lu.swap(pivot, col);
+            row_scale.swap(pivot, col);
+            perm.swap(pivot, col);
+        }
+        let piv = lu[col][col];
+        for r in (col + 1)..n {
+            let f = lu[r][col] / piv;
+            lu[r][col] = f;
+            if f != 0.0 {
+                for c in (col + 1)..n {
+                    lu[r][c] -= f * lu[col][c];
+                    if !lu[r][c].is_finite() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(LuFactor { lu, perm })
+}
+
+fn lu_solve(factor: &LuFactor, b: &[f64]) -> Option<Vec<f64>> {
+    let n = b.len();
+    let mut x: Vec<f64> = factor.perm.iter().map(|&i| b[i]).collect();
+    for i in 0..n {
+        for j in 0..i {
+            x[i] -= factor.lu[i][j] * x[j];
+        }
+        if !x[i].is_finite() {
+            return None;
+        }
+    }
+    for i in (0..n).rev() {
+        for j in (i + 1)..n {
+            x[i] -= factor.lu[i][j] * x[j];
+        }
+        x[i] /= factor.lu[i][i];
+        if !x[i].is_finite() {
+            return None;
+        }
+    }
+    Some(x)
+}
+
+/// Exact residual `rhs - A x` in BigFloat at the
+/// represented inputs, where `A = I - gamma P_pi`
+/// (`transpose = false`, policy evaluation) or its
+/// transpose (discounted occupancy). Rows are clamped /
+/// renormalised exactly as [`transition_prob`] does.
+fn mdp_exact_residual(
+    mdp: &Mdp,
+    policy: &[usize],
+    transpose: bool,
+    rhs: &[crate::leap14::BigFloat],
+    x: &[f64],
+) -> Option<Vec<crate::leap14::BigFloat>> {
+    use crate::leap14::BigFloat;
+    let prec = 320usize;
+    let bf = |v: f64| BigFloat::from_f64(v, prec);
+    let gamma = bf(mdp.discount)?;
+    let n = mdp.num_states;
+    let row_sums: Vec<BigFloat> = (0..n)
+        .map(|s| {
+            let mut sum = BigFloat::zero(prec)?;
+            for &p in &mdp.transitions[s][policy[s]] {
+                sum = sum.add(&bf(p.max(0.0))?)?;
+            }
+            Some(sum)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if row_sums.iter().any(|v| v.is_zero()) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    if !transpose {
+        for s in 0..n {
+            let row = &mdp.transitions[s][policy[s]];
+            let mut dot = BigFloat::zero(prec)?;
+            for next in 0..n {
+                if row[next] > 0.0 && x[next] != 0.0 {
+                    dot = dot.add(&bf(row[next])?.mul(&bf(x[next])?)?)?;
+                }
+            }
+            out.push(
+                rhs[s]
+                    .sub(&bf(x[s])?)?
+                    .add(&gamma.mul(&dot.div(&row_sums[s])?)?)?,
+            );
+        }
+    } else {
+        // w_s = x_s / row_sum_s, then (P^T x)_i =
+        // sum_s row_s[i] w_s.
+        let w: Vec<BigFloat> = (0..n)
+            .map(|s| bf(x[s])?.div(&row_sums[s]))
+            .collect::<Option<Vec<_>>>()?;
+        for i in 0..n {
+            let mut dot = BigFloat::zero(prec)?;
+            for s in 0..n {
+                let p = mdp.transitions[s][policy[s]][i];
+                if p > 0.0 && x[s] != 0.0 {
+                    dot = dot.add(&bf(p)?.mul(&w[s])?)?;
+                }
+            }
+            out.push(rhs[i].sub(&bf(x[i])?)?.add(&gamma.mul(&dot)?)?);
+        }
+    }
+    Some(out)
+}
+
+/// BigFloat Gaussian elimination for the MDP system,
+/// used when iterative refinement cannot converge
+/// (`gamma` within a few ulps of 1, where the f64 LU
+/// factors of the rounded `A` are too wrong to correct
+/// from). Bounded to `n <= 80`; larger systems that
+/// cannot refine refuse rather than report values with
+/// uncontrolled `1 / (1 - gamma)`-amplified error.
+fn mdp_solve_bigfloat(
+    mdp: &Mdp,
+    policy: &[usize],
+    transpose: bool,
+    rhs: &[crate::leap14::BigFloat],
+) -> Option<Vec<f64>> {
+    use crate::leap14::BigFloat;
+    let n = mdp.num_states;
+    if n > 80 {
+        return None;
+    }
+    let prec = 256usize;
+    let bf = |v: f64| BigFloat::from_f64(v, prec);
+    let gamma = bf(mdp.discount)?;
+    let mut a: Vec<Vec<BigFloat>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut row = Vec::with_capacity(n);
+        for j in 0..n {
+            // Entry (i, j) of I - gamma P (or its transpose).
+            let (s, next) = if transpose { (j, i) } else { (i, j) };
+            let trans = &mdp.transitions[s][policy[s]];
+            let mut row_sum = BigFloat::zero(prec)?;
+            for &p in trans {
+                row_sum = row_sum.add(&bf(p.max(0.0))?)?;
+            }
+            if row_sum.is_zero() {
+                return None;
+            }
+            let p = bf(trans[next].max(0.0))?.div(&row_sum)?;
+            let mut entry = gamma.mul(&p)?.neg();
+            if i == j {
+                entry = entry.add(&BigFloat::one(prec)?)?;
+            }
+            row.push(entry);
+        }
+        a.push(row);
+    }
+    let mut b: Vec<BigFloat> = rhs
+        .iter()
+        .map(|v| v.round_to(prec, crate::leap14::FloatRounding::NearestEven))
+        .collect::<Option<Vec<_>>>()?;
+    for col in 0..n {
+        let mut pivot = col;
+        for r in (col + 1)..n {
+            if a[r][col].abs().cmp_total(&a[pivot][col].abs()) == std::cmp::Ordering::Greater {
+                pivot = r;
+            }
+        }
+        if a[pivot][col].is_zero() {
+            return None;
+        }
+        if pivot != col {
+            a.swap(pivot, col);
+            b.swap(pivot, col);
+        }
+        for r in (col + 1)..n {
+            if a[r][col].is_zero() {
+                continue;
+            }
+            let f = a[r][col].div(&a[col][col])?;
+            for c in col..n {
+                let term = f.mul(&a[col][c])?;
+                a[r][c] = a[r][c].sub(&term)?;
+            }
+            let term = f.mul(&b[col])?;
+            b[r] = b[r].sub(&term)?;
+        }
+    }
+    let mut x = vec![0.0; n];
+    let mut x_bf: Vec<BigFloat> = (0..n)
+        .map(|_| BigFloat::zero(prec))
+        .collect::<Option<Vec<_>>>()?;
+    for i in (0..n).rev() {
+        let mut acc = b[i].clone();
+        for j in (i + 1)..n {
+            acc = acc.sub(&a[i][j].mul(&x_bf[j])?)?;
+        }
+        x_bf[i] = acc.div(&a[i][i])?;
+        x[i] = x_bf[i].to_f64()?;
+    }
+    Some(x)
+}
+
+/// Solve an MDP linear system `(I - gamma P) x = rhs`
+/// (or transposed) accurately as `gamma -> 1`: f64 LU
+/// plus iterative refinement against the exact BigFloat
+/// residual. Forming `A` in f64 alone amplified entry
+/// rounding by `1 / (1 - gamma)` (5.5e-8 relative value
+/// error at `gamma = 1 - 1e-12`, proof23).
+fn mdp_solve(
+    mdp: &Mdp,
+    policy: &[usize],
+    transpose: bool,
+    rhs: &[f64],
+    rhs_exact: &[crate::leap14::BigFloat],
+) -> Option<Vec<f64>> {
+    let n = mdp.num_states;
+    let mut a = identity(n);
+    for s in 0..n {
+        let row = &mdp.transitions[s][policy[s]];
+        let row_sum = transition_row_sum(row);
+        for next in 0..n {
+            let v = mdp.discount * transition_prob(row, row_sum, next);
+            if transpose {
+                a[next][s] -= v;
+            } else {
+                a[s][next] -= v;
+            }
+        }
+    }
+    let factor = match lu_factor(&a) {
+        Some(f) => f,
+        None => return mdp_solve_bigfloat(mdp, policy, transpose, rhs_exact),
+    };
+    let mut x = match lu_solve(&factor, rhs) {
+        Some(v) => v,
+        None => return mdp_solve_bigfloat(mdp, policy, transpose, rhs_exact),
+    };
+    let mut prev_dx = f64::INFINITY;
+    for iter in 0..100 {
+        let residual = mdp_exact_residual(mdp, policy, transpose, rhs_exact, &x)?;
+        if residual.iter().all(|r| r.is_zero()) {
+            return Some(x);
+        }
+        let residual_f64: Vec<f64> = match residual.iter().map(|r| r.to_f64()).collect() {
+            Some(v) => v,
+            None => break,
+        };
+        let dx = match lu_solve(&factor, &residual_f64) {
+            Some(v) => v,
+            None => break,
+        };
+        let dx_max = dx.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        for i in 0..n {
+            x[i] += dx[i];
+            if !x[i].is_finite() {
+                return mdp_solve_bigfloat(mdp, policy, transpose, rhs_exact);
+            }
+        }
+        let x_max = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        if dx_max == 0.0 || dx_max <= 4.0 * f64::EPSILON * x_max {
+            return Some(x);
+        }
+        // Refinement stagnating: the f64 factors are too
+        // wrong at this gamma; fall through to BigFloat.
+        if iter >= 8 && dx_max > 0.9 * prev_dx {
+            break;
+        }
+        prev_dx = dx_max;
+    }
+    mdp_solve_bigfloat(mdp, policy, transpose, rhs_exact)
 }
 
 /// Exact value of a deterministic policy, solving
@@ -844,16 +1545,14 @@ pub fn mdp_policy_evaluation(mdp: &Mdp, policy: &[usize]) -> Option<Vec<f64>> {
     if !valid_policy(mdp, policy) {
         return None;
     }
-    let n = mdp.num_states;
-    let mut a = identity(n);
-    let mut rhs = vec![0.0; n];
-    for s in 0..n {
-        rhs[s] = mdp.rewards[s][policy[s]];
-        for next in 0..n {
-            a[s][next] -= mdp.discount * mdp.transitions[s][policy[s]][next].max(0.0);
-        }
-    }
-    vec_solve(&a, &rhs)
+    let rhs: Vec<f64> = (0..mdp.num_states)
+        .map(|s| mdp.rewards[s][policy[s]])
+        .collect();
+    let rhs_exact: Vec<crate::leap14::BigFloat> = rhs
+        .iter()
+        .map(|v| crate::leap14::BigFloat::from_f64(*v, 320))
+        .collect::<Option<Vec<_>>>()?;
+    mdp_solve(mdp, policy, false, &rhs, &rhs_exact)
 }
 
 /// Outcome of an infinite-horizon MDP solver.
@@ -893,27 +1592,35 @@ pub fn mdp_value_iteration(
     }
     let mut values = vec![0.0; mdp.num_states];
     let mut iterations = 0;
-    let mut converged = false;
+    let converged;
     for _ in 0..max_iterations {
-        let q = q_values_unchecked(mdp, &values)?;
+        let q = q_values_exact(mdp, &values)?;
         let mut delta = 0.0f64;
         for s in 0..mdp.num_states {
-            let best = q[s].iter().fold(f64::NEG_INFINITY, |a, &x| a.max(x));
+            let best_q = q[s]
+                .iter()
+                .max_by(|a, b| a.cmp_total(b))
+                .expect("at least one action");
+            let best = best_q.to_f64().filter(|v| v.is_finite())?;
             delta = delta.max((best - values[s]).abs());
             values[s] = best;
         }
         iterations += 1;
         // Contraction: residual of the new iterate is at
-        // most γ·delta, and ‖V − V*‖ ≤ γ·delta/(1−γ).
-        if mdp.discount * delta <= tolerance {
-            converged = true;
+        // most γ·delta, and ‖V − V*‖ ≤ γ·delta/(1−γ). Stop
+        // there, or at an f64 fixed point (delta = 0) whose
+        // exact residual may still exceed tolerance.
+        if mdp.discount * delta <= tolerance || delta == 0.0 {
             break;
         }
     }
-    let q = q_values_unchecked(mdp, &values)?;
+    let q = q_values_exact(mdp, &values)?;
     let residual = mdp_bellman_residual(mdp, &values)?;
+    // Convergence is judged on the exact residual, not the
+    // contraction bound alone (proof22).
+    converged = residual <= tolerance;
     Some(MdpSolution {
-        policy: greedy_from_q(&q),
+        policy: greedy_from_q_exact(&q),
         values,
         iterations,
         residual,
@@ -940,23 +1647,75 @@ pub fn mdp_policy_iteration(mdp: &Mdp, max_iterations: usize) -> Option<MdpSolut
     let mut values = mdp_policy_evaluation(mdp, &policy)?;
     let mut iterations = 0;
     let mut converged = false;
+    let mut visited: Vec<Vec<usize>> = vec![policy.clone()];
     for _ in 0..max_iterations {
         iterations += 1;
-        let q = q_values_unchecked(mdp, &values)?;
-        let mut changed = false;
+        // Exact Q values in BigFloat at the represented
+        // inputs: f64 Q rounding at V ~ 1e12 hid a 0.0071
+        // action gap entirely (proof23).
+        use crate::leap14::BigFloat;
+        let prec = 320usize;
+        let bf = |v: f64| BigFloat::from_f64(v, prec);
+        let gamma = bf(mdp.discount)?;
+        let mut candidate = policy.clone();
         for s in 0..mdp.num_states {
-            let best = q[s].iter().fold(f64::NEG_INFINITY, |a, &x| a.max(x));
+            let mut best_action = policy[s];
+            let mut best_q: Option<BigFloat> = None;
+            let mut q_scale = values[s].abs();
+            for a in 0..mdp.num_actions {
+                let row = &mdp.transitions[s][a];
+                let mut row_sum = BigFloat::zero(prec)?;
+                let mut dot = BigFloat::zero(prec)?;
+                for next in 0..mdp.num_states {
+                    row_sum = row_sum.add(&bf(row[next].max(0.0))?)?;
+                    if row[next] > 0.0 && values[next] != 0.0 {
+                        dot = dot.add(&bf(row[next])?.mul(&bf(values[next])?)?)?;
+                    }
+                }
+                if row_sum.is_zero() {
+                    return None;
+                }
+                let q = bf(mdp.rewards[s][a])?.add(&gamma.mul(&dot.div(&row_sum)?)?)?;
+                if let Some(qf) = q.to_f64() {
+                    q_scale = q_scale.max(qf.abs());
+                }
+                if best_q
+                    .as_ref()
+                    .is_none_or(|b| q.cmp_total(b) == std::cmp::Ordering::Greater)
+                {
+                    best_q = Some(q);
+                    best_action = a;
+                }
+            }
             // Switch only on a strict improvement over the
-            // incumbent's value; ties keep the incumbent.
-            if best > values[s] + 1e-12 * (1.0 + values[s].abs()) {
-                policy[s] = greedy_from_q(&q[s..=s])[0];
-                changed = true;
+            // incumbent's value. The threshold is 64 ulps
+            // of Q scale times (1 - gamma) (proof23): a
+            // Q-gap left unswitched amplifies by
+            // 1/(1-gamma) into value error, so at
+            // gamma = 1 - 1e-12 the old unscaled threshold
+            // kept a worse action with a 0.7% value error
+            // and reported convergence. An absolute floor
+            // is equally wrong when rewards are ~1e-13.
+            let gap = best_q?.sub(&bf(values[s])?)?;
+            let threshold =
+                bf(64.0 * f64::EPSILON * q_scale)?.mul(&BigFloat::one(prec)?.sub(&gamma)?)?;
+            if best_action != policy[s] && gap.cmp_total(&threshold) == std::cmp::Ordering::Greater
+            {
+                candidate[s] = best_action;
             }
         }
-        if !changed {
+        if candidate == policy {
             converged = true;
             break;
         }
+        if visited.contains(&candidate) {
+            // Improvement cycled at rounding scale: report
+            // honestly instead of looping or claiming a
+            // stable policy.
+            break;
+        }
+        visited.push(candidate.clone());
+        policy = candidate;
         values = mdp_policy_evaluation(mdp, &policy)?;
     }
     let residual = mdp_bellman_residual(mdp, &values)?;
@@ -990,7 +1749,7 @@ pub fn mdp_finite_horizon(
     if horizon == 0
         || horizon > MAX_MDP_HORIZON
         || terminal_values.len() != mdp.num_states
-        || !finite_vec(terminal_values)
+        || !finite_vec_unbounded(terminal_values)
         || (horizon as u64).checked_mul(mdp.transition_entries())? > MAX_MDP_WORK
     {
         return None;
@@ -998,14 +1757,32 @@ pub fn mdp_finite_horizon(
     let mut stage_values = vec![Vec::new(); horizon + 1];
     let mut stage_policies = vec![Vec::new(); horizon];
     stage_values[horizon] = terminal_values.to_vec();
+    // Stage values are carried in BigFloat internally and
+    // rounded only for output: f64 stage storage rounded
+    // 1e16 + 1 back to 1e16 at every stage, losing the
+    // accumulated reward entirely (proof24).
+    let prec = 2048usize;
+    let mut next_values: Vec<crate::leap14::BigFloat> = terminal_values
+        .iter()
+        .map(|v| crate::leap14::BigFloat::from_f64(*v, prec))
+        .collect::<Option<Vec<_>>>()?;
     for t in (0..horizon).rev() {
-        let q = q_values_unchecked(mdp, &stage_values[t + 1].clone())?;
-        stage_policies[t] = greedy_from_q(&q);
-        stage_values[t] = q
+        let q = q_values_exact_bf(mdp, &next_values)?;
+        stage_policies[t] = greedy_from_q_exact(&q);
+        next_values = q
             .iter()
-            .map(|row| row.iter().fold(f64::NEG_INFINITY, |a, &x| a.max(x)))
+            .map(|row| {
+                row.iter()
+                    .max_by(|a, b| a.cmp_total(b))
+                    .expect("at least one action")
+                    .clone()
+            })
             .collect();
-        if !finite_vec(&stage_values[t]) {
+        stage_values[t] = next_values
+            .iter()
+            .map(|v| v.to_f64().filter(|x| x.is_finite()))
+            .collect::<Option<Vec<f64>>>()?;
+        if !finite_vec_unbounded(&stage_values[t]) {
             return None;
         }
     }
@@ -1040,15 +1817,25 @@ pub fn mdp_discounted_occupancy(
     if (sum - 1.0).abs() > 1e-9 {
         return None;
     }
-    let n = mdp.num_states;
-    let mut a = identity(n);
-    for s in 0..n {
-        for next in 0..n {
-            a[next][s] -= mdp.discount * mdp.transitions[s][policy[s]][next].max(0.0);
+    let rhs: Vec<f64> = initial_distribution
+        .iter()
+        .map(|p| p.max(0.0) / sum)
+        .collect();
+    // Exact rhs mu_i / sum(mu) in BigFloat for the
+    // refinement residual (proof23, gamma -> 1).
+    let rhs_exact: Vec<crate::leap14::BigFloat> = {
+        use crate::leap14::BigFloat;
+        let prec = 320usize;
+        let mut sum_exact = BigFloat::zero(prec)?;
+        for &p in initial_distribution {
+            sum_exact = sum_exact.add(&BigFloat::from_f64(p.max(0.0), prec)?)?;
         }
-    }
-    let rhs: Vec<f64> = initial_distribution.iter().map(|p| p.max(0.0)).collect();
-    let d = vec_solve(&a, &rhs)?;
+        initial_distribution
+            .iter()
+            .map(|p| BigFloat::from_f64(p.max(0.0), prec)?.div(&sum_exact))
+            .collect::<Option<Vec<_>>>()?
+    };
+    let d = mdp_solve(mdp, policy, true, &rhs, &rhs_exact)?;
     if d.iter().any(|&x| x < -1e-9) {
         return None;
     }
@@ -1088,24 +1875,30 @@ pub fn mdp_simulate(
     let mut states = Vec::with_capacity(steps + 1);
     let mut rewards = Vec::with_capacity(steps);
     let mut state = start;
-    let mut discount_pow = 1.0;
-    let mut discounted_return = 0.0;
+    // Discounted return accumulated in BigFloat: sequential
+    // f64 summation lost 9999 beside a 1e16 first reward
+    // (1e16 + 1 rounds to 1e16 every step, proof24), and
+    // the discount power itself is exact-rounded per step.
+    use crate::leap14::BigFloat;
+    let prec = 640usize;
+    let gamma = BigFloat::from_f64(mdp.discount, prec)?;
+    let mut discount_pow = BigFloat::one(prec)?;
+    let mut discounted_return = BigFloat::zero(prec)?;
     states.push(state);
     for _ in 0..steps {
         let action = policy[state];
         let reward = mdp.rewards[state][action];
         rewards.push(reward);
-        discounted_return += discount_pow * reward;
-        if !discounted_return.is_finite() {
-            return None;
-        }
-        discount_pow *= mdp.discount;
+        discounted_return =
+            discounted_return.add(&discount_pow.mul(&BigFloat::from_f64(reward, prec)?)?)?;
+        discount_pow = discount_pow.mul(&gamma)?;
         let u = rng.next_f64();
         let row = &mdp.transitions[state][action];
+        let row_sum = transition_row_sum(row);
         let mut cumulative = 0.0;
         let mut next = mdp.num_states - 1;
-        for (candidate, &p) in row.iter().enumerate() {
-            cumulative += p.max(0.0);
+        for candidate in 0..mdp.num_states {
+            cumulative += transition_prob(row, row_sum, candidate);
             if u < cumulative {
                 next = candidate;
                 break;
@@ -1117,7 +1910,7 @@ pub fn mdp_simulate(
     Some(MdpSimulation {
         states,
         rewards,
-        discounted_return,
+        discounted_return: discounted_return.to_f64().filter(|v| v.is_finite())?,
     })
 }
 
@@ -1174,8 +1967,8 @@ impl GmmModel {
         }
         for c in 0..k {
             if self.means[c].len() != dim
-                || !finite_vec(&self.means[c])
-                || matrix_shape(&self.covariances[c])? != (dim, dim)
+                || !finite_vec_unbounded(&self.means[c])
+                || matrix_shape_unbounded(&self.covariances[c])? != (dim, dim)
             {
                 return None;
             }
@@ -1186,6 +1979,16 @@ impl GmmModel {
 }
 
 fn validate_dataset(data: &[Vec<f64>]) -> Option<(usize, usize)> {
+    validate_dataset_capped(data, true)
+}
+
+/// Dataset shape/finiteness; `cap_entries` applies the
+/// 1e100 magnitude cap. K-means and GMM fitting lift the
+/// cap (they centre/scale first): the cap made k-means'
+/// own magnitude scaling unreachable for large data and
+/// refused representable fits at a huge common offset,
+/// although GMM prediction was already uncapped.
+fn validate_dataset_capped(data: &[Vec<f64>], cap_entries: bool) -> Option<(usize, usize)> {
     if data.is_empty() || data.len() > MAX_GMM_POINTS {
         return None;
     }
@@ -1194,7 +1997,13 @@ fn validate_dataset(data: &[Vec<f64>]) -> Option<(usize, usize)> {
         return None;
     }
     for row in data {
-        if row.len() != dim || !finite_vec(row) {
+        if row.len() != dim
+            || !(if cap_entries {
+                finite_vec(row)
+            } else {
+                finite_vec_unbounded(row)
+            })
+        {
             return None;
         }
     }
@@ -1275,7 +2084,7 @@ pub fn kmeans(
     max_iterations: usize,
     seed: u64,
 ) -> Option<KMeansResult> {
-    let (n, dim) = validate_dataset(data)?;
+    let (n, dim) = validate_dataset_capped(data, false)?;
     if clusters == 0
         || clusters > MAX_GMM_COMPONENTS
         || clusters > n
@@ -1291,6 +2100,72 @@ pub fn kmeans(
     if work > MAX_GMM_WORK {
         return None;
     }
+    // Centre and scale extreme-magnitude data into a
+    // unit-ish range: squared distances underflowed to 0
+    // at 1e-200 scale and overflowed at 1e200 scale.
+    // Scaling by max_abs without centring also flushed a
+    // spread of 10 beside a 1e200 common offset (every
+    // point tied into one cluster, the other empty,
+    // proof23), and a tiny spread beside a huge offset
+    // never triggered scaling at all. Translation plus
+    // uniform scaling leaves labels invariant;
+    // centroids/inertia are recomputed in original units
+    // at the end. (Per-dimension scaling would change
+    // the Euclidean objective, so it is not used here.)
+    use crate::numeric::ScaledFloat;
+    let center = data[0].clone();
+    let max_abs = data.iter().flatten().fold(0.0f64, |s, v| s.max(v.abs()));
+    let mut max_dev = ScaledFloat::zero();
+    for row in data {
+        for j in 0..dim {
+            let dev = ScaledFloat::from_f64(row[j])
+                .sub(ScaledFloat::from_f64(center[j]))
+                .abs();
+            if dev.cmp_abs(max_dev) == std::cmp::Ordering::Greater {
+                max_dev = dev;
+            }
+        }
+    }
+    // Also transform when a common offset dwarfs the
+    // spread at moderate magnitude: data alternating
+    // 1e15 / 1e15+1 took the plain path, whose sequential
+    // centroid sum read 1e15 for 1e15 + 0.5 and inertia
+    // 2500 for 1250 (proof24).
+    let offset_dominated = !max_dev.is_zero()
+        && ScaledFloat::from_f64(max_abs).cmp_abs(max_dev.mul_f64(1e6))
+            == std::cmp::Ordering::Greater;
+    let transformed = offset_dominated
+        || max_abs > 1e100
+        || (max_abs > 0.0 && max_abs < 1e-100)
+        || (!max_dev.is_zero()
+            && max_dev.cmp_abs(ScaledFloat::from_f64(1e-100)) == std::cmp::Ordering::Less)
+        || max_dev.cmp_abs(ScaledFloat::from_f64(1e100)) == std::cmp::Ordering::Greater;
+    let scale = if max_dev.is_zero() {
+        ScaledFloat::from_f64(1.0)
+    } else {
+        max_dev
+    };
+    let data_original = data;
+    let scaled_data: Vec<Vec<f64>>;
+    let data: &[Vec<f64>] = if !transformed {
+        data
+    } else {
+        scaled_data = data
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .enumerate()
+                    .map(|(j, v)| {
+                        ScaledFloat::from_f64(*v)
+                            .sub(ScaledFloat::from_f64(center[j]))
+                            .div(scale)
+                            .to_f64()
+                    })
+                    .collect::<Option<Vec<f64>>>()
+            })
+            .collect::<Option<Vec<Vec<f64>>>>()?;
+        &scaled_data
+    };
     let mut centroids = kmeans_plus_plus(data, clusters, seed)?;
     let mut labels = vec![usize::MAX; n];
     let mut iterations = 0;
@@ -1368,6 +2243,56 @@ pub fn kmeans(
             return None;
         }
     }
+    if transformed {
+        // Recompute centroids and inertia in original units
+        // from the labels: scaling by max_abs flushes small
+        // coordinates (a y-spread of 1 beside x = +-1e200),
+        // so the scaled-back centroid read y = 0 and the
+        // inertia 0 instead of 0.5 and 1. Divide-first
+        // means and scaled squared differences keep every
+        // representable value; a truly overflowing inertia
+        // still refuses.
+        let original = data_original;
+        for c in 0..clusters {
+            if cluster_sizes[c] == 0 {
+                for j in 0..dim {
+                    centroids[c][j] = ScaledFloat::from_f64(center[j])
+                        .add(scale.mul_f64(centroids[c][j]))
+                        .to_f64()?;
+                }
+                continue;
+            }
+            for j in 0..dim {
+                let mut sum = 0.0;
+                let mut compensation = 0.0;
+                for i in 0..n {
+                    if labels[i] == c {
+                        let term = original[i][j] / cluster_sizes[c] as f64;
+                        let next = sum + term;
+                        if sum.abs() >= term.abs() {
+                            compensation += (sum - next) + term;
+                        } else {
+                            compensation += (term - next) + sum;
+                        }
+                        sum = next;
+                    }
+                }
+                centroids[c][j] = sum + compensation;
+                if !centroids[c][j].is_finite() {
+                    return None;
+                }
+            }
+        }
+        let mut total = ScaledFloat::zero();
+        for i in 0..n {
+            for j in 0..dim {
+                let d = ScaledFloat::from_f64(original[i][j])
+                    .sub(ScaledFloat::from_f64(centroids[labels[i]][j]));
+                total = total.add(d.mul(d));
+            }
+        }
+        inertia = total.to_f64()?;
+    }
     Some(KMeansResult {
         centroids,
         labels,
@@ -1384,56 +2309,164 @@ pub fn kmeans(
 /// subnormal-scale covariances and far-away points finite
 /// where a density-space computation would underflow to a
 /// spurious zero responsibility for every component.
-fn component_log_pdf(mean: &[f64], cov: &[Vec<f64>], point: &[f64]) -> Option<f64> {
+fn component_log_pdf(
+    mean: &[f64],
+    cov: &[Vec<f64>],
+    point: &[f64],
+) -> Option<crate::leap14::BigFloat> {
+    use crate::numeric::ScaledFloat;
     let dim = mean.len();
     let (l, log_det) = cholesky(cov)?;
-    // Forward-solve L y = (x − μ); quadratic form is ‖y‖².
-    let mut y = vec![0.0; dim];
-    for i in 0..dim {
-        let mut s = point[i] - mean[i];
-        for k in 0..i {
-            s -= l[i][k] * y[k];
+    // Cancellation risk: point/mean magnitudes dwarf their
+    // difference (means 0 and 2e-12 at point 1e12: the
+    // ScaledFloat difference rounded both to 1e12 and the
+    // posterior read [0.5, 0.5] for [0.119, 0.881],
+    // proof24). Form diff/forward-solve/quad in BigFloat
+    // then; the ordinary path stays scaled-f64 for EM
+    // speed.
+    let cancellation = (0..dim).any(|i| {
+        let big = ScaledFloat::from_f64(point[i].abs().max(mean[i].abs()));
+        let diff = ScaledFloat::from_f64(point[i]).sub(ScaledFloat::from_f64(mean[i]));
+        // Also when the quadratic form itself is huge:
+        // log-pdf differences between components are O(1)
+        // against quad ~1e24, far below ScaledFloat's
+        // 53-bit mantissa there.
+        big.exponent() > 32
+            || (!big.is_zero() && (diff.is_zero() || big.exponent() - diff.exponent() > 32))
+    });
+    if cancellation {
+        use crate::leap14::BigFloat;
+        let mut exps: Vec<i64> = Vec::new();
+        for i in 0..dim {
+            for v in [point[i], mean[i], l[i][i]] {
+                if v != 0.0 {
+                    exps.push(ScaledFloat::from_f64(v).exponent());
+                }
+            }
         }
-        y[i] = s / l[i][i];
-        if !y[i].is_finite() {
-            return None;
+        let spread = if exps.is_empty() {
+            0
+        } else {
+            exps.iter().max().unwrap() - exps.iter().min().unwrap()
+        };
+        let prec = (spread + 384).clamp(384, 2048) as usize;
+        let bf = |v: f64| BigFloat::from_f64(v, prec);
+        let mut y: Vec<BigFloat> = Vec::with_capacity(dim);
+        for i in 0..dim {
+            let mut s = bf(point[i])?.sub(&bf(mean[i])?)?;
+            for k in 0..i {
+                s = s.sub(&bf(l[i][k])?.mul(&y[k])?)?;
+            }
+            y.push(s.div(&bf(l[i][i])?)?);
         }
+        let mut quad = BigFloat::zero(prec)?;
+        for v in &y {
+            quad = quad.add(&v.mul(v)?)?;
+        }
+        let total = bf(dim as f64 * std::f64::consts::TAU.ln() + log_det)?
+            .add(&quad)?
+            .mul(&bf(-0.5)?)?;
+        return Some(total);
     }
-    let quad: f64 = y.iter().map(|v| v * v).sum();
-    let out = -0.5 * (dim as f64 * std::f64::consts::TAU.ln() + log_det + quad);
-    out.is_finite().then_some(out)
+    // Forward-solve L y = (x - mu) in scaled arithmetic;
+    // quadratic form is ||y||^2. In f64 the quad overflowed
+    // (y = 1e160 for a 1e-320 covariance) and poisoned the
+    // whole mixture, although that component's contribution
+    // is exactly 0 and the posterior is ordinary.
+    let mut y: Vec<ScaledFloat> = Vec::with_capacity(dim);
+    for i in 0..dim {
+        let mut s = ScaledFloat::from_f64(point[i]).sub(ScaledFloat::from_f64(mean[i]));
+        for k in 0..i {
+            s = s.sub(ScaledFloat::from_f64(l[i][k]).mul(y[k]));
+        }
+        y.push(s.div_f64(l[i][i]));
+    }
+    let quad = y
+        .iter()
+        .fold(ScaledFloat::zero(), |acc, v| acc.add(v.mul(*v)));
+    let scaled = ScaledFloat::from_f64(dim as f64 * std::f64::consts::TAU.ln() + log_det)
+        .add(quad)
+        .mul_f64(-0.5);
+    // Convert to BigFloat exactly (mantissa * 2^exponent)
+    // so posterior differences keep full precision.
+    use crate::leap14::BigFloat;
+    let prec = 384usize;
+    if scaled.is_zero() {
+        return BigFloat::zero(prec);
+    }
+    let (mantissa, exponent) = scaled.frexp_pair();
+    BigFloat::from_f64(mantissa, prec)?.mul(&BigFloat::from_i64(2, prec)?.pow_int(exponent)?)
 }
 
-fn weighted_log_pdfs(model: &GmmModel, point: &[f64]) -> Option<Vec<f64>> {
+fn weighted_log_pdfs(model: &GmmModel, point: &[f64]) -> Option<Vec<crate::leap14::BigFloat>> {
+    use crate::leap14::BigFloat;
     let mut out = Vec::with_capacity(model.weights.len());
     for c in 0..model.weights.len() {
-        out.push(
-            model.weights[c].ln()
-                + component_log_pdf(&model.means[c], &model.covariances[c], point)?,
-        );
+        let component = component_log_pdf(&model.means[c], &model.covariances[c], point)?;
+        out.push(component.add(&BigFloat::from_f64(
+            model.weights[c].ln(),
+            component.precision(),
+        )?)?);
     }
     Some(out)
+}
+
+/// ScaledFloat log pdfs for the EM core: EM responsibilities
+/// only need relative log pdfs at ordinary scales, and the
+/// 53-bit rounding there is the behaviour the EM
+/// convergence/best-iterate logic was tuned against
+/// (BigFloat responsibilities made a reg = 1e-14 EM cycle
+/// instead of converging, proof24). Prediction entry
+/// points use the BigFloat form above.
+fn weighted_log_pdfs_scaled(
+    model: &GmmModel,
+    point: &[f64],
+) -> Option<Vec<crate::numeric::ScaledFloat>> {
+    use crate::numeric::ScaledFloat;
+    let logs = weighted_log_pdfs(model, point)?;
+    Some(
+        logs.iter()
+            .map(|v| {
+                let (mantissa, exponent) = v.frexp_pair();
+                ScaledFloat::from_f64(mantissa).shifted(exponent as i64)
+            })
+            .collect(),
+    )
 }
 
 /// Mixture log density at a point under a (revalidated)
 /// model.
 pub fn gmm_log_pdf(model: &GmmModel, point: &[f64]) -> Option<f64> {
     let (_, dim) = model.validate()?;
-    if point.len() != dim || !finite_vec(point) {
+    if point.len() != dim || !finite_vec_unbounded(point) {
         return None;
     }
-    log_sum_exp(&weighted_log_pdfs(model, point)?)
+    // None when the log density itself is past f64 range
+    // (e.g. every component ~-5e319); the posterior below
+    // still answers from the scaled differences.
+    log_sum_exp_big(&weighted_log_pdfs(model, point)?)?.to_f64()
 }
 
 /// Posterior component probabilities at a point; sums to 1.
 pub fn gmm_predict_proba(model: &GmmModel, point: &[f64]) -> Option<Vec<f64>> {
     let (_, dim) = model.validate()?;
-    if point.len() != dim || !finite_vec(point) {
+    if point.len() != dim || !finite_vec_unbounded(point) {
         return None;
     }
     let logs = weighted_log_pdfs(model, point)?;
-    let total = log_sum_exp(&logs)?;
-    let out: Vec<f64> = logs.iter().map(|x| (x - total).exp()).collect();
+    // Max-shifted normalisation on scaled differences:
+    // identical far-away components have log pdfs ~-5e319
+    // (unrepresentable) but posterior exactly [0.5, 0.5].
+    let m = logs.iter().max_by(|a, b| a.cmp_total(b))?.clone();
+    let mut exps: Vec<f64> = Vec::with_capacity(logs.len());
+    for x in &logs {
+        exps.push(big_exp_diff(&x.sub(&m)?));
+    }
+    let s: f64 = exps.iter().sum();
+    if !(s > 0.0) || !s.is_finite() {
+        return None;
+    }
+    let out: Vec<f64> = exps.iter().map(|e| e / s).collect();
     out.iter().all(|x| x.is_finite()).then_some(out)
 }
 
@@ -1468,7 +2501,7 @@ pub struct GmmResult {
     pub aic: f64,
 }
 
-fn shape_covariance(full: &[Vec<f64>], kind: GmmCovariance, reg: f64) -> Option<Vec<Vec<f64>>> {
+fn shape_covariance(full: &[Vec<f64>], kind: GmmCovariance, reg: &[f64]) -> Option<Vec<Vec<f64>>> {
     let dim = full.len();
     let mut out = vec![vec![0.0; dim]; dim];
     match kind {
@@ -1477,17 +2510,17 @@ fn shape_covariance(full: &[Vec<f64>], kind: GmmCovariance, reg: f64) -> Option<
                 for j in 0..dim {
                     out[i][j] = full[i][j];
                 }
-                out[i][i] += reg;
+                out[i][i] += reg[i];
             }
         }
         GmmCovariance::Diagonal => {
             for i in 0..dim {
-                out[i][i] = full[i][i] + reg;
+                out[i][i] = full[i][i] + reg[i];
             }
         }
         GmmCovariance::Spherical => {
             let trace: f64 = (0..dim).map(|i| full[i][i]).sum();
-            let var = trace / dim as f64 + reg;
+            let var = trace / dim as f64 + reg[0];
             for i in 0..dim {
                 out[i][i] = var;
             }
@@ -1518,6 +2551,197 @@ pub fn gaussian_mixture_em(
     reg_covar: f64,
     seed: u64,
 ) -> Option<GmmResult> {
+    let (n, dim) = validate_dataset_capped(data, false)?;
+    if !reg_covar.is_finite() || reg_covar <= 0.0 {
+        return None;
+    }
+    let max_abs = data.iter().flatten().fold(0.0f64, |s, v| s.max(v.abs()));
+    // Moderate common offset beside tiny spread also needs
+    // centring: data alternating 1e15 / 1e15+1 ran the
+    // uncentred core, whose mean read 1e15 for 1e15 + 0.5
+    // with variance and log-likelihood 2x/1733 off
+    // (proof24). Route those through the transform below.
+    let offset_dominated = {
+        use crate::numeric::ScaledFloat;
+        (0..dim).any(|j| {
+            let center = data[0][j];
+            let mut spread = ScaledFloat::zero();
+            for row in data {
+                let dev = ScaledFloat::from_f64(row[j])
+                    .sub(ScaledFloat::from_f64(center))
+                    .abs();
+                if dev.cmp_abs(spread) == std::cmp::Ordering::Greater {
+                    spread = dev;
+                }
+            }
+            !spread.is_zero()
+                && ScaledFloat::from_f64(center.abs()).cmp_abs(spread.mul_f64(1e6))
+                    == std::cmp::Ordering::Greater
+        })
+    };
+    if max_abs <= MAX_ENTRY && reg_covar <= MAX_ENTRY && !offset_dominated {
+        return gaussian_mixture_em_core(
+            data,
+            components,
+            kind,
+            max_iterations,
+            tolerance,
+            &vec![reg_covar; dim],
+            seed,
+        );
+    }
+    // Huge common offset / spread / regularisation: centre
+    // on the first point and scale deviations into a
+    // unit-ish range, fit there, and map the model back
+    // (means centre + scale_j * mean, covariances
+    // scale_i scale_j cov_ij, log-likelihood shifted by
+    // -n * sum_j ln scale_j). Full/Diagonal mixtures are
+    // affine-equivariant, so scaling is per-dimension
+    // (proof23): one scalar scale cannot cover x-spread
+    // 1e150 beside y-spread 1e-150 with reg 1e-320,
+    // although cov diag(1e300, 1e-300) is representable.
+    // Spherical mixtures are only uniform-scale
+    // equivariant, so they keep one scalar scale.
+    //
+    // Each scale is at least sqrt(reg_covar) so the scaled
+    // regularisation reg/scale_j^2 stays <= 1. Two attempts:
+    // uncapped scales (reg_scaled may underflow to 0 in a
+    // dimension whose within-component variance dwarfs
+    // reg, which is then negligible), then scales capped
+    // at sqrt(reg) * 1e140 so reg_scaled >= 1e-280 stays
+    // representable for tight clusters whose covariance
+    // is reg itself (scaling those by the full spread
+    // underflowed reg_scaled and the collapsed component
+    // was singular). The capped attempt is only usable
+    // while transformed deviations stay within the core
+    // entry cap; past that the fit still refuses rather
+    // than reporting a floored covariance.
+    use crate::numeric::ScaledFloat;
+    let center = data[0].clone();
+    let sqrt_reg = ScaledFloat::from_f64(reg_covar).sqrt();
+    let mut spreads = vec![sqrt_reg; dim];
+    for row in data {
+        for j in 0..dim {
+            let dev = ScaledFloat::from_f64(row[j])
+                .sub(ScaledFloat::from_f64(center[j]))
+                .abs();
+            if dev.cmp_abs(spreads[j]) == std::cmp::Ordering::Greater {
+                spreads[j] = dev;
+            }
+        }
+    }
+    if kind == GmmCovariance::Spherical {
+        let scale = spreads
+            .iter()
+            .copied()
+            .max_by(|a, b| a.cmp_abs(*b))
+            .unwrap_or(sqrt_reg);
+        spreads = vec![scale; dim];
+    }
+    let scale_cap = sqrt_reg.mul_f64(1e140);
+    let capped: Vec<ScaledFloat> = spreads
+        .iter()
+        .map(|sc| {
+            if sc.cmp_abs(scale_cap) == std::cmp::Ordering::Greater {
+                scale_cap
+            } else {
+                *sc
+            }
+        })
+        .collect();
+    for scales in [spreads, capped] {
+        let reg_scaled: Vec<f64> = scales
+            .iter()
+            .map(|sc| {
+                ScaledFloat::from_f64(reg_covar)
+                    .div(sc.mul(*sc))
+                    .to_f64()
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        let transformed: Option<Vec<Vec<f64>>> = data
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .enumerate()
+                    .map(|(j, v)| {
+                        ScaledFloat::from_f64(*v)
+                            .sub(ScaledFloat::from_f64(center[j]))
+                            .div(scales[j])
+                            .to_f64()
+                    })
+                    .collect::<Option<Vec<f64>>>()
+            })
+            .collect();
+        let Some(transformed) = transformed else {
+            continue;
+        };
+        let Some(mut result) = gaussian_mixture_em_core(
+            &transformed,
+            components,
+            kind,
+            max_iterations,
+            tolerance,
+            &reg_scaled,
+            seed,
+        ) else {
+            continue;
+        };
+        // Map back; an overflowing covariance/mean here is
+        // a truly unrepresentable model, so refuse rather
+        // than trying the other attempt's different fit.
+        for mean in result.model.means.iter_mut() {
+            for j in 0..dim {
+                mean[j] = ScaledFloat::from_f64(center[j])
+                    .add(scales[j].mul_f64(mean[j]))
+                    .to_f64()?;
+            }
+        }
+        for cov in result.model.covariances.iter_mut() {
+            for i in 0..dim {
+                for j in 0..dim {
+                    cov[i][j] = scales[i].mul(scales[j]).mul_f64(cov[i][j]).to_f64()?;
+                }
+            }
+        }
+        let shift = n as f64 * scales.iter().map(|sc| sc.ln_abs()).sum::<f64>();
+        result.log_likelihood -= shift;
+        for ll in result.log_likelihood_history.iter_mut() {
+            *ll -= shift;
+        }
+        let cov_params = match kind {
+            GmmCovariance::Full => components * dim * (dim + 1) / 2,
+            GmmCovariance::Diagonal => components * dim,
+            GmmCovariance::Spherical => components,
+        };
+        let params = (components - 1 + components * dim + cov_params) as f64;
+        result.bic = params * (n as f64).ln() - 2.0 * result.log_likelihood;
+        result.aic = 2.0 * params - 2.0 * result.log_likelihood;
+        if !result.log_likelihood.is_finite()
+            || !result.bic.is_finite()
+            || !result.aic.is_finite()
+            || result
+                .log_likelihood_history
+                .iter()
+                .any(|ll| !ll.is_finite())
+        {
+            return None;
+        }
+        result.model.validate()?;
+        return Some(result);
+    }
+    None
+}
+
+fn gaussian_mixture_em_core(
+    data: &[Vec<f64>],
+    components: usize,
+    kind: GmmCovariance,
+    max_iterations: usize,
+    tolerance: f64,
+    reg_covar: &[f64],
+    seed: u64,
+) -> Option<GmmResult> {
     let (n, dim) = validate_dataset(data)?;
     if components == 0
         || components > MAX_GMM_COMPONENTS
@@ -1526,9 +2750,10 @@ pub fn gaussian_mixture_em(
         || max_iterations > MAX_GMM_ITERATIONS
         || !tolerance.is_finite()
         || tolerance <= 0.0
-        || !reg_covar.is_finite()
-        || reg_covar <= 0.0
-        || reg_covar > MAX_ENTRY
+        || reg_covar.len() != dim
+        || reg_covar
+            .iter()
+            .any(|r| !r.is_finite() || *r < 0.0 || *r > MAX_ENTRY)
     {
         return None;
     }
@@ -1571,6 +2796,10 @@ pub fn gaussian_mixture_em(
     };
     let mut history: Vec<f64> = Vec::new();
     let mut responsibilities = vec![vec![0.0; components]; n];
+    // Best model seen (proof22): regularised EM can peak
+    // then decline, and the returned model must not be
+    // worse than an earlier iterate.
+    let mut best: Option<(f64, GmmModel, Vec<Vec<f64>>)> = None;
     let mut converged = false;
     let mut iterations = 0;
     for _ in 0..max_iterations {
@@ -1578,20 +2807,28 @@ pub fn gaussian_mixture_em(
         // E-step.
         let mut log_likelihood = 0.0;
         for i in 0..n {
-            let logs = weighted_log_pdfs(&model, &data[i])?;
-            let total = log_sum_exp(&logs)?;
-            log_likelihood += total;
+            let logs = weighted_log_pdfs_scaled(&model, &data[i])?;
+            let total = log_sum_exp_scaled(&logs)?;
+            log_likelihood += total.to_f64()?;
             if !log_likelihood.is_finite() {
                 return None;
             }
             for c in 0..components {
-                responsibilities[i][c] = (logs[c] - total).exp();
+                responsibilities[i][c] = scaled_exp_diff(logs[c].sub(total));
             }
         }
         let previous = history.last().copied();
         history.push(log_likelihood);
+        if best.as_ref().is_none_or(|(b, _, _)| log_likelihood > *b) {
+            best = Some((log_likelihood, model.clone(), responsibilities.clone()));
+        }
         if let Some(prev) = previous {
-            if log_likelihood - prev <= tolerance * (1.0 + log_likelihood.abs()) {
+            // Absolute gain (proof22): the signed test declared
+            // convergence on a material log-likelihood
+            // *decrease* (regularised near-singular covariances
+            // make EM non-monotonic), returning a worse model
+            // than the previous iterate.
+            if (log_likelihood - prev).abs() <= tolerance * (1.0 + log_likelihood.abs()) {
                 converged = true;
                 break;
             }
@@ -1660,11 +2897,11 @@ pub fn gaussian_mixture_em(
     if !converged {
         let mut total_ll = 0.0;
         for i in 0..n {
-            let logs = weighted_log_pdfs(&model, &data[i])?;
-            let total = log_sum_exp(&logs)?;
-            total_ll += total;
+            let logs = weighted_log_pdfs_scaled(&model, &data[i])?;
+            let total = log_sum_exp_scaled(&logs)?;
+            total_ll += total.to_f64()?;
             for c in 0..components {
-                responsibilities[i][c] = (logs[c] - total).exp();
+                responsibilities[i][c] = scaled_exp_diff(logs[c].sub(total));
             }
         }
         if !total_ll.is_finite() {
@@ -1673,6 +2910,16 @@ pub fn gaussian_mixture_em(
         history.push(total_ll);
     }
     let log_likelihood = *history.last().unwrap_or(&log_likelihood);
+    // Restore the best iterate if EM declined past it.
+    let (model, responsibilities, log_likelihood) = match best {
+        Some((best_ll, best_model, best_resp))
+            if best_ll > log_likelihood + tolerance * (1.0 + best_ll.abs()) =>
+        {
+            history.push(best_ll);
+            (best_model, best_resp, best_ll)
+        }
+        _ => (model, responsibilities, log_likelihood),
+    };
     let labels: Vec<usize> = responsibilities
         .iter()
         .map(|row| {
@@ -2033,15 +3280,24 @@ impl Counter<'_> {
             // Every completion of the free variables is a
             // model: add 2^free, saturating at the cap.
             let free = assignment.iter().filter(|v| v.is_none()).count();
-            let add = if free >= 64 { u64::MAX } else { 1u64 << free };
             let room = self.cap.saturating_sub(self.count);
-            if add >= room {
+            if free >= 64 {
+                // True addend 2^free exceeds u64::MAX >= room:
+                // saturating it at u64::MAX made it equal the
+                // room exactly and reported a false exact
+                // count.
                 self.count = self.cap;
-                if add > room {
-                    self.stopped = true;
-                }
+                self.stopped = true;
             } else {
-                self.count += add;
+                let add = 1u64 << free;
+                if add >= room {
+                    self.count = self.cap;
+                    if add > room {
+                        self.stopped = true;
+                    }
+                } else {
+                    self.count += add;
+                }
             }
             return;
         }
@@ -2390,13 +3646,22 @@ pub fn cnf_from_dimacs(text: &str) -> Option<Cnf> {
     let mut current: Vec<i32> = Vec::new();
     let mut ended = false;
     for line in text.lines() {
-        let line = line.trim();
-        if ended || line.is_empty() {
+        // ASCII whitespace only: Unicode spaces (NBSP,
+        // ideographic space, ...) are not DIMACS separators
+        // and must not be trimmed/split away as if they were.
+        let line = line.trim_ascii();
+        if line.is_empty() {
             continue;
         }
-        if line.starts_with('c') && (line.len() == 1 || line[1..].starts_with(char::is_whitespace))
+        if line.starts_with('c')
+            && (line.len() == 1 || line[1..].starts_with(|c: char| c.is_ascii_whitespace()))
         {
             continue;
+        }
+        // Strict: anything but blanks/comments after the `%`
+        // end marker is garbage, not silently skipped.
+        if ended {
+            return None;
         }
         if line == "%" {
             ended = true;
@@ -2406,8 +3671,14 @@ pub fn cnf_from_dimacs(text: &str) -> Option<Cnf> {
             if header.is_some() || !clauses.is_empty() || !current.is_empty() {
                 return None;
             }
-            let parts: Vec<&str> = line.split_whitespace().collect();
+            let parts: Vec<&str> = line.split_ascii_whitespace().collect();
             if parts.len() != 4 || parts[0] != "p" || parts[1] != "cnf" {
+                return None;
+            }
+            // Digits only: usize parsing accepts a leading '+'.
+            if !parts[2].bytes().all(|b| b.is_ascii_digit())
+                || !parts[3].bytes().all(|b| b.is_ascii_digit())
+            {
                 return None;
             }
             let vars: usize = parts[2].parse().ok()?;
@@ -2419,10 +3690,21 @@ pub fn cnf_from_dimacs(text: &str) -> Option<Cnf> {
             continue;
         }
         let (vars, _) = header?;
-        for token in line.split_whitespace() {
+        let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
+        for (idx, token) in tokens.iter().enumerate() {
+            let token = *token;
             if token == "%" {
+                if idx + 1 != tokens.len() {
+                    return None; // trailing garbage after %
+                }
                 ended = true;
                 break;
+            }
+            if token.starts_with('+') || token == "-0" {
+                // "-0" is not a clause terminator in canonical
+                // DIMACS; it parsed as 0 and silently ended
+                // the clause.
+                return None;
             }
             // Parse as i64 so -2147483648 is a range refusal,
             // not a parse wrap.
@@ -2485,8 +3767,17 @@ pub struct PersistenceBar {
 
 impl PersistenceBar {
     /// `death − birth`, or `None` for an essential bar.
+    /// Public fields, so a forged bar (death before birth,
+    /// non-finite endpoints) is refused here too, matching
+    /// every other entry point's bar validation.
     pub fn persistence(&self) -> Option<f64> {
-        self.death.map(|d| d - self.birth)
+        let death = self.death?;
+        if !self.birth.is_finite() || self.birth < 0.0 || !death.is_finite() || death <= self.birth
+        {
+            return None;
+        }
+        let length = death - self.birth;
+        length.is_finite().then_some(length)
     }
 }
 
@@ -2831,14 +4122,27 @@ pub fn persistence_entropy(bars: &[PersistenceBar], dimension: usize) -> Option<
         .filter(|b| b.dimension == dimension)
         .filter_map(|b| b.persistence())
         .collect();
-    let total: f64 = lengths.iter().sum();
-    if lengths.is_empty() || !(total > 0.0) || !total.is_finite() {
+    if lengths.is_empty() {
+        return None;
+    }
+    // Scale by the longest bar: the raw total overflowed to
+    // inf for two 1e308 bars, refusing an entropy of ln 2.
+    // Shares are scale-invariant.
+    let max_length = lengths.iter().copied().fold(0.0f64, f64::max);
+    if !(max_length > 0.0) || !max_length.is_finite() {
+        return None;
+    }
+    let scaled: Vec<f64> = lengths.iter().map(|l| l / max_length).collect();
+    let total: f64 = scaled.iter().sum();
+    if !(total > 0.0) || !total.is_finite() {
         return None;
     }
     let mut entropy = 0.0;
-    for length in lengths {
+    for length in scaled {
         let p = length / total;
-        entropy -= p * p.ln();
+        if p > 0.0 {
+            entropy -= p * p.ln();
+        }
     }
     entropy.is_finite().then_some(entropy)
 }

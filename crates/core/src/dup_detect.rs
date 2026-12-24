@@ -637,19 +637,70 @@ fn path_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
-/// Characters that must never reach a rendered name: C0/C1
-/// controls, DEL, bidi overrides/embeddings/isolates, directional
-/// marks, zero-width and BOM characters.
-fn is_hostile_char(c: char) -> bool {
-    matches!(c,
-        '\u{0000}'..='\u{001f}'
-        | '\u{007f}'..='\u{009f}'
-        | '\u{061c}'
-        | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{2069}'
-        | '\u{feff}')
+/// Characters that must never reach a rendered name or a newly
+/// created one: C0/C1 controls, DEL, and the canonical
+/// format/bidi/invisible set (soft hyphen, combining grapheme
+/// joiner, Arabic letter mark, Hangul fillers, Khmer inherent
+/// vowels, Mongolian free variation selectors, zero-width and
+/// directional marks, line/paragraph separators and bidi
+/// overrides, word joiner and invisible operators, braille
+/// blank, Hangul filler, variation selectors, BOM, halfwidth
+/// filler, interlinear annotation anchors, object replacement,
+/// shorthand/musical format controls, language tags and tag
+/// characters, Egyptian format controls, noncharacters, and
+/// specials). This is the one canonical definition for
+/// crabby-core; validators and report renderers in sibling
+/// modules call it instead of keeping hand lists that drift.
+pub(crate) fn is_hostile_char(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+            '\u{0000}'..='\u{001f}'
+            | '\u{007f}'..='\u{009f}'
+            | '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}'
+            | '\u{fff0}'..='\u{fff8}')
+}
+
+/// Render-safe text for reports and plan serialization: hostile
+/// characters are escaped as `\u{XXXX}` instead of replaced, so
+/// two paths differing only by an invisible character stay
+/// distinct in the text (and in any fingerprint hashed from it),
+/// and a newline in a name cannot forge a report line. A literal
+/// backslash starting a `\u{...}` sequence is doubled so it
+/// cannot collide with an escaped character; ordinary Windows
+/// path separators pass through unchanged.
+pub(crate) fn escape_display_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if is_hostile_char(c) {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else if c == '\\' && chars.peek() == Some(&'u') {
+            out.push_str("\\\\");
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Whether a name carries control/bidi characters.
@@ -766,11 +817,25 @@ const SYSTEM_PREFIXES: &[&[&str]] = &[
 ];
 
 fn path_components_lower(path: &Path) -> Vec<String> {
-    path.to_string_lossy()
+    let mut components: Vec<String> = path
+        .to_string_lossy()
         .split(['/', '\\'])
         .filter(|part| !part.is_empty() && *part != ".")
         .map(|part| part.to_lowercase())
-        .collect()
+        .collect();
+    // Extended-length / device spellings (chief1641):
+    // `\\?\C:\Windows` and `\\.\C:\Windows` are the same tree
+    // as `C:\Windows`; drop the marker so prefix checks judge
+    // the real path. UNC extended form (`\\?\UNC\server\...`)
+    // keeps its server component and is not a local system tree.
+    if components.len() >= 2
+        && (components[0] == "?" || components[0] == ".")
+        && components[1].len() == 2
+        && components[1].ends_with(':')
+    {
+        components.remove(0);
+    }
+    components
 }
 
 /// Whether `path` sits under a built-in system prefix. The first
@@ -870,10 +935,25 @@ pub fn plan_duplicate_detection(
     // Deterministic consideration order, independent of input
     // order, so caps cut the same candidates every time.
     let mut order: Vec<usize> = (0..candidates.len()).collect();
+    // Total order over every field (chief1641): duplicate-path
+    // entries that differ only in hash/kind/mtime must resolve
+    // identically under any input permutation.
     order.sort_by(|&a, &b| {
-        path_bytes(&candidates[a].path)
-            .cmp(&path_bytes(&candidates[b].path))
-            .then_with(|| candidates[a].size.cmp(&candidates[b].size))
+        let (x, y) = (&candidates[a], &candidates[b]);
+        let kind_rank = |c: &DetectCandidate| match c.kind {
+            CandidateKind::Regular => 0u8,
+            CandidateKind::Symlink => 1,
+            CandidateKind::Other => 2,
+        };
+        path_bytes(&x.path)
+            .cmp(&path_bytes(&y.path))
+            .then_with(|| x.size.cmp(&y.size))
+            .then_with(|| kind_rank(x).cmp(&kind_rank(y)))
+            .then_with(|| x.modified_unix.cmp(&y.modified_unix))
+            .then_with(|| x.hardlink_id.cmp(&y.hardlink_id))
+            .then_with(|| x.link_count.cmp(&y.link_count))
+            .then_with(|| x.partial_hash_hex.cmp(&y.partial_hash_hex))
+            .then_with(|| x.full_hash_hex.cmp(&y.full_hash_hex))
     });
 
     let mut accepted: Vec<Accepted> = Vec::new();
@@ -907,7 +987,10 @@ pub fn plan_duplicate_detection(
             continue;
         }
         let bytes = path_bytes(&candidate.path);
-        let reason = if bytes.contains(&0) {
+        // Not bytes.contains(&0): on Windows path_bytes is
+        // UTF-16LE, where every ASCII char carries a zero high
+        // byte and that check excluded every candidate.
+        let reason = if candidate.path.to_string_lossy().contains('\0') {
             Some(ExcludeReason::NulInPath)
         } else if bytes.len() > MAX_DETECT_PATH_BYTES {
             Some(ExcludeReason::PathTooLong)
@@ -1209,7 +1292,7 @@ fn keeper_rank(
     idx: usize,
     policy: KeeperPolicy,
     preferred_roots: &[PathBuf],
-) -> (usize, bool, i64, usize, Vec<u8>) {
+) -> (usize, bool, (bool, i128), usize, Vec<u8>) {
     let item = &accepted[idx];
     let preferred_tier = match policy {
         KeeperPolicy::PreferredRoot => preferred_roots
@@ -1222,14 +1305,19 @@ fn keeper_rank(
     // policy: they are retained anyway, so keeping one maximizes
     // honest reclaim and never proposes deleting a pinned copy.
     let retained_tier = !item.retained();
+    // i128 keys (chief1641): i64::MIN negates without
+    // saturation, and unknown mtime ranks after every known
+    // one under both policies instead of tying i64::MAX.
     let time_key = match policy {
-        KeeperPolicy::Newest => item
-            .candidate
-            .modified_unix
-            .map(|m| m.saturating_neg())
-            .unwrap_or(i64::MAX),
-        KeeperPolicy::Oldest => item.candidate.modified_unix.unwrap_or(i64::MAX),
-        _ => 0,
+        KeeperPolicy::Newest => match item.candidate.modified_unix {
+            Some(m) => (false, -(m as i128)),
+            None => (true, 0),
+        },
+        KeeperPolicy::Oldest => match item.candidate.modified_unix {
+            Some(m) => (false, m as i128),
+            None => (true, 0),
+        },
+        _ => (false, 0),
     };
     (
         preferred_tier,
@@ -1253,15 +1341,79 @@ fn build_group(
     let mut reference_idx = cluster.references.clone();
     reference_idx.sort_by_key(|&idx| path_bytes(&accepted[idx].candidate.path));
 
+    // Two pending copies can still be duplicates unless a known
+    // hash proves them distinct (chief1641).
+    let possibly_same = |a: usize, b: usize| -> bool {
+        let (x, y) = (&accepted[a].candidate, &accepted[b].candidate);
+        let full_distinct = match (&x.full_hash_hex, &y.full_hash_hex) {
+            (Some(h1), Some(h2)) => h1 != h2,
+            _ => false,
+        };
+        let partial_distinct = match (&x.partial_hash_hex, &y.partial_hash_hex) {
+            (Some(h1), Some(h2)) => h1 != h2,
+            _ => false,
+        };
+        !full_distinct && !partial_distinct
+    };
     let keeper_idx = if cluster.stage == GroupStage::NeedsHashAgainstConfirmed {
         None
     } else {
-        member_idx
-            .iter()
-            .copied()
-            .min_by_key(|&idx| keeper_rank(accepted, idx, policy, preferred_roots))
+        member_idx.iter().copied().min_by_key(|&idx| {
+            // Provisional keeper first prefers a copy that can
+            // actually duplicate another member: keeping a
+            // proven-distinct singleton would strand the real
+            // duplicate pair with no keeper and inflate the
+            // provisional accounting (chief1641). Confirmed
+            // groups all match, so policy decides there.
+            let partners = member_idx
+                .iter()
+                .filter(|&&other| other != idx && possibly_same(idx, other))
+                .count();
+            // A known-hash anchor beats an unhashed copy: an
+            // unhashed keeper is individually compatible with
+            // mutually-distinct copies, which inflates the
+            // provisional accounting beyond any joint outcome.
+            let unhashed = accepted[idx].candidate.full_hash_hex.is_none()
+                && accepted[idx].candidate.partial_hash_hex.is_none();
+            (
+                unhashed,
+                std::cmp::Reverse(partners),
+                keeper_rank(accepted, idx, policy, preferred_roots),
+            )
+        })
     };
     let keeper_inode = keeper_idx.map(|idx| accepted[idx].inode_key());
+
+    // Provisional deletes must be jointly possibly-identical
+    // with the keeper, not just pairwise (chief1641): greedy
+    // in known-hash-first, path order; a copy proven distinct
+    // from any already-selected copy waits as NeedsHash.
+    let mut provisional_selected: HashSet<usize> = HashSet::new();
+    if cluster.stage == GroupStage::NeedsHash {
+        if let Some(keeper) = keeper_idx {
+            let mut selected = vec![keeper];
+            let mut eligible: Vec<usize> = member_idx
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    idx != keeper
+                        && !accepted[idx].retained()
+                        && keeper_inode.as_ref() != Some(&accepted[idx].inode_key())
+                })
+                .collect();
+            eligible.sort_by_key(|&idx| {
+                let unhashed = accepted[idx].candidate.full_hash_hex.is_none()
+                    && accepted[idx].candidate.partial_hash_hex.is_none();
+                (unhashed, path_bytes(&accepted[idx].candidate.path))
+            });
+            for idx in eligible {
+                if selected.iter().all(|&other| possibly_same(other, idx)) {
+                    selected.push(idx);
+                    provisional_selected.insert(idx);
+                }
+            }
+        }
+    }
 
     // Disposition per member, before output capping.
     let mut dispositions: HashMap<usize, Disposition> = HashMap::new();
@@ -1276,6 +1428,13 @@ fn build_group(
             Disposition::HardlinkAlias
         } else if item.retained() {
             Disposition::Protected
+        } else if cluster.stage == GroupStage::NeedsHash && !provisional_selected.contains(&idx) {
+            // Proven distinct from the provisional keeper by a
+            // known hash: it may duplicate somebody else, but
+            // it is not a provisional delete against this
+            // keeper, and potential reclaim must not count it
+            // (chief1641).
+            Disposition::NeedsHash
         } else {
             match cluster.stage {
                 GroupStage::Confirmed => Disposition::DeleteCandidate,
@@ -2120,5 +2279,410 @@ mod tests {
         );
         assert_eq!(ExcludeReason::Symlink.label(), "symlink");
         assert!(format!("{result:?}").len() < 100_000);
+    }
+}
+
+#[cfg(test)]
+mod proof112_tests {
+    use super::*;
+    #[test]
+    fn proof112_canonical_format_set() {
+        for c in [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{115f}',
+            '\u{17b4}',
+            '\u{180e}',
+            '\u{206a}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0041}',
+            '\u{e0100}',
+            '\u{13430}',
+            '\u{fdd0}',
+            '\u{fff0}',
+            '\u{fffe}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(has_hostile_chars(&format!("a{c}b")), "{c:?}");
+            assert_eq!(
+                sanitize_display_name(&format!("a{c}b")),
+                "a\u{fffd}b",
+                "{c:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod chief1725_tests {
+    use super::*;
+    #[test]
+    fn chief1725_canonical_format_set_sanitized() {
+        for c in [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{061c}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{200b}',
+            '\u{2028}',
+            '\u{202e}',
+            '\u{2065}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0001}',
+            '\u{e0100}',
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(has_hostile_chars(&format!("a{c}b")), "{c:?} not hostile");
+            assert_eq!(
+                sanitize_display_name(&format!("a{c}b")),
+                "a\u{fffd}b",
+                "{c:?}"
+            );
+            assert_eq!(
+                normalize_name(&format!("report{c}.txt")),
+                "report.txt",
+                "{c:?}"
+            );
+        }
+    }
+}
+
+/// Chief 1641 lane 1, seed issue #826: duplicate grouping vs a
+/// naive content model over generated candidate sets, plus the
+/// gaps it exposed (proven-distinct copies in a pending group
+/// counted as provisional deletes, duplicate-path tie order,
+/// extended-length system paths, extreme keeper mtimes).
+#[cfg(test)]
+mod chief1641_model_tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn cand(path: &str, size: u64) -> DetectCandidate {
+        DetectCandidate::new(PathBuf::from(path), size)
+    }
+    fn hash(byte: &str) -> String {
+        byte.repeat(64)
+    }
+    fn plan(candidates: &[DetectCandidate]) -> DuplicateDetectPlan {
+        plan_duplicate_detection(candidates, &DetectOptions::default())
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn digest(tag: &str) -> String {
+        to_hex(&sha256(tag.as_bytes()))
+    }
+
+    #[test]
+    fn chief1641_generated_candidates_match_naive_content_model() {
+        // Content pool: several same-size distinct contents, an
+        // empty content, and distinct sizes.
+        let contents: Vec<(u64, &str)> = vec![
+            (100, "alpha"),
+            (100, "beta!"),
+            (100, "gamma"),
+            (50, "delta"),
+            (50, "epsil"),
+            (7, "zeta"),
+            (0, "empty"),
+            (4096, "theta"),
+        ];
+        let mut rng = Rng(0x8260_1641_0002);
+        for iter in 0..150 {
+            let n = 2 + rng.below(14) as usize;
+            let mut candidates = Vec::new();
+            // Naive model: content -> paths (empty excluded by
+            // default options, matching the finder).
+            let mut model: BTreeMap<&str, (u64, BTreeSet<PathBuf>)> = BTreeMap::new();
+            for i in 0..n {
+                let (size, content) = contents[rng.below(contents.len() as u64) as usize];
+                let path = PathBuf::from(format!("/home/u/dir{}/file{i}.bin", rng.below(4)));
+                let mut cand = DetectCandidate::new(path.clone(), size)
+                    .with_modified(rng.below(10_000) as i64);
+                // Most copies arrive full-hashed; some only
+                // partial-hashed (partial = content prefix class,
+                // here the content itself), some unhashed.
+                match rng.below(4) {
+                    0 | 1 => cand = cand.with_full_hash(digest(content)),
+                    2 => cand = cand.with_partial_hash(digest(&format!("p:{content}"))),
+                    _ => {}
+                }
+                if size > 0 && cand.full_hash_hex.is_some() {
+                    model
+                        .entry(content)
+                        .or_insert((size, BTreeSet::new()))
+                        .1
+                        .insert(path);
+                }
+                candidates.push(cand);
+            }
+            let result = plan_duplicate_detection(&candidates, &DetectOptions::default());
+            // Confirmed groups are exactly the naive full-hash
+            // content groups of >= 2; same-size different content
+            // never shares a confirmed group.
+            let mut want: BTreeSet<(u64, BTreeSet<PathBuf>)> = BTreeSet::new();
+            for (_, (size, paths)) in &model {
+                if paths.len() >= 2 {
+                    want.insert((*size, paths.clone()));
+                }
+            }
+            let mut got: BTreeSet<(u64, BTreeSet<PathBuf>)> = BTreeSet::new();
+            for group in &result.groups {
+                if group.stage != GroupStage::Confirmed {
+                    // Pending groups release nothing, ever.
+                    assert_eq!(group.delete_candidates, 0, "iter {iter}");
+                    assert_eq!(group.reclaimable_bytes, 0, "iter {iter}");
+                    continue;
+                }
+                let paths: BTreeSet<PathBuf> =
+                    group.members.iter().map(|m| m.path.clone()).collect();
+                assert_eq!(paths.len(), group.total_members, "iter {iter}");
+                // One content only: every member full hash equal.
+                let hashes: BTreeSet<&str> = group
+                    .members
+                    .iter()
+                    .map(|m| m.full_hash_hex.as_deref().unwrap())
+                    .collect();
+                assert_eq!(hashes.len(), 1, "iter {iter}: mixed content confirmed");
+                let keeper = group.keeper.as_ref().unwrap();
+                assert!(paths.contains(keeper), "iter {iter}: keeper outside group");
+                assert_eq!(group.delete_candidates, paths.len() - 1, "iter {iter}");
+                assert_eq!(
+                    group.reclaimable_bytes,
+                    group.size * (paths.len() as u64 - 1),
+                    "iter {iter}"
+                );
+                got.insert((group.size, paths));
+            }
+            assert_eq!(got, want, "iter {iter}");
+            // Released deletes: exactly confirmed non-keepers.
+            let deletes = result
+                .confirmed_delete_candidates(&result.confirmation_token())
+                .unwrap();
+            let want_deletes: BTreeSet<PathBuf> = result
+                .groups
+                .iter()
+                .filter(|g| g.stage == GroupStage::Confirmed)
+                .flat_map(|g| {
+                    g.members
+                        .iter()
+                        .filter(|m| m.disposition == Disposition::DeleteCandidate)
+                        .map(|m| m.path.clone())
+                })
+                .collect();
+            assert_eq!(
+                deletes.iter().cloned().collect::<BTreeSet<_>>(),
+                want_deletes,
+                "iter {iter}"
+            );
+            // Deterministic regardless of input order.
+            let mut shuffled = candidates.clone();
+            for i in (1..shuffled.len()).rev() {
+                let j = rng.below(i as u64 + 1) as usize;
+                shuffled.swap(i, j);
+            }
+            let again = plan_duplicate_detection(&shuffled, &DetectOptions::default());
+            assert_eq!(result, again, "iter {iter}: input order changed the plan");
+            assert_eq!(result.confirmation_token(), again.confirmation_token());
+        }
+    }
+
+    #[test]
+    fn chief1641_proven_distinct_pending_copies_are_not_provisional_deletes() {
+        // A/B partial-collide, C is partial-distinct, D unhashed.
+        // C can never duplicate A or B, so whichever provisional
+        // keeper is chosen, no member proven distinct from that
+        // keeper may be a provisional delete, and potential
+        // reclaim cannot exceed the true maximum (2 copies: one
+        // of A/B, plus D matching somebody).
+        let big = 5 * 1024 * 1024;
+        let result = plan(&[
+            cand("/a/x.bin", big)
+                .with_partial_hash(hash("a"))
+                .with_modified(10),
+            cand("/b/x.bin", big)
+                .with_partial_hash(hash("a"))
+                .with_modified(20),
+            cand("/c/x.bin", big)
+                .with_partial_hash(hash("b"))
+                .with_modified(9_999),
+            cand("/d/x.bin", big).with_modified(30),
+        ]);
+        assert_eq!(result.groups.len(), 1);
+        let group = &result.groups[0];
+        assert_eq!(group.stage, GroupStage::NeedsHash);
+        assert_ne!(
+            group.keeper.as_deref(),
+            Some(Path::new("/c/x.bin")),
+            "provisional keeper must be a copy that can duplicate another member"
+        );
+        for member in &group.members {
+            if member.path == Path::new("/c/x.bin") {
+                assert_eq!(
+                    member.disposition,
+                    Disposition::NeedsHash,
+                    "partial-distinct copy is not a provisional delete"
+                );
+            }
+        }
+        assert!(group.provisional_delete_candidates <= 2);
+        assert!(group.potential_reclaimable_bytes <= 2 * big);
+        assert_eq!(group.delete_candidates, 0);
+        assert_eq!(group.reclaimable_bytes, 0);
+
+        // Full-hash singletons proven distinct from each other,
+        // plus one unhashed copy that may match either.
+        let result = plan(&[
+            cand("/a/y.bin", 100)
+                .with_full_hash(hash("a"))
+                .with_modified(10),
+            cand("/b/y.bin", 100)
+                .with_full_hash(hash("b"))
+                .with_modified(9_999),
+            cand("/c/y.bin", 100).with_modified(20),
+        ]);
+        assert_eq!(result.groups.len(), 1);
+        let group = &result.groups[0];
+        let by_path: BTreeMap<&Path, Disposition> = group
+            .members
+            .iter()
+            .map(|m| (m.path.as_path(), m.disposition))
+            .collect();
+        let keeper = group.keeper.as_deref().unwrap();
+        for (path, disposition) in &by_path {
+            if *path != keeper && *path != Path::new("/c/y.bin") {
+                assert_eq!(
+                    *disposition,
+                    Disposition::NeedsHash,
+                    "full-hash-distinct copy {path:?} must not be a provisional delete"
+                );
+            }
+        }
+        assert_eq!(group.provisional_delete_candidates, 1);
+        assert_eq!(group.potential_reclaimable_bytes, 100);
+    }
+
+    #[test]
+    fn chief1641_duplicate_path_ties_are_input_order_independent() {
+        // Same path, same size, different hashes/kinds: which
+        // entry is accepted must not depend on input order.
+        let mut link = cand("/a/x.txt", 10).with_full_hash(hash("c"));
+        link.kind = CandidateKind::Symlink;
+        let base = vec![
+            cand("/a/x.txt", 10).with_full_hash(hash("a")),
+            cand("/a/x.txt", 10).with_full_hash(hash("b")),
+            link,
+            cand("/b/x.txt", 10).with_full_hash(hash("a")),
+            cand("/c/x.txt", 10).with_full_hash(hash("b")),
+        ];
+        let mut reversed = base.clone();
+        reversed.reverse();
+        let first = plan(&base);
+        let second = plan(&reversed);
+        assert_eq!(first, second);
+        assert_eq!(first.confirmation_token(), second.confirmation_token());
+    }
+
+    #[test]
+    fn chief1641_extended_length_system_paths_are_system() {
+        assert!(is_system_path(Path::new(
+            "\\\\?\\C:\\Windows\\System32\\x.dll"
+        )));
+        assert!(is_system_path(Path::new("\\\\.\\C:\\Windows\\x.dll")));
+        assert!(is_system_path(Path::new("\\\\?\\D:\\Program Files\\x.exe")));
+        assert!(!is_system_path(Path::new("\\\\?\\C:\\Users\\u\\x.txt")));
+        assert!(!is_system_path(Path::new(
+            "\\\\server\\share\\Windows\\x.dll"
+        )));
+        // A protected prefix spelled plainly still protects the
+        // extended-length spelling of the same tree.
+        let result = plan_duplicate_detection(
+            &[
+                cand("\\\\?\\C:\\Backup\\x.txt", 10).with_full_hash(hash("a")),
+                cand("/home/u/x.txt", 10).with_full_hash(hash("a")),
+            ],
+            &DetectOptions {
+                protected_prefixes: vec![PathBuf::from("C:\\Backup")],
+                ..DetectOptions::default()
+            },
+        );
+        let group = &result.groups[0];
+        assert_eq!(group.delete_candidates, 1);
+        let deletes = result
+            .confirmed_delete_candidates(&result.confirmation_token())
+            .unwrap();
+        assert_eq!(deletes, vec![PathBuf::from("/home/u/x.txt")]);
+    }
+
+    #[test]
+    fn chief1641_keeper_extreme_mtimes() {
+        let mk = |policy: KeeperPolicy| {
+            plan_duplicate_detection(
+                &[
+                    cand("/a/x.txt", 10)
+                        .with_full_hash(hash("a"))
+                        .with_modified(i64::MIN),
+                    cand("/b/x.txt", 10)
+                        .with_full_hash(hash("a"))
+                        .with_modified(-i64::MAX),
+                    cand("/c/x.txt", 10)
+                        .with_full_hash(hash("a"))
+                        .with_modified(i64::MAX),
+                    cand("/d/x.txt", 10).with_full_hash(hash("a")),
+                ],
+                &DetectOptions {
+                    keeper: policy,
+                    ..DetectOptions::default()
+                },
+            )
+            .groups[0]
+                .keeper
+                .clone()
+                .unwrap()
+        };
+        assert_eq!(mk(KeeperPolicy::Newest), PathBuf::from("/c/x.txt"));
+        assert_eq!(mk(KeeperPolicy::Oldest), PathBuf::from("/a/x.txt"));
     }
 }

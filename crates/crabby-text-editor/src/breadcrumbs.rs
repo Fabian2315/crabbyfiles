@@ -61,7 +61,10 @@ pub fn breadcrumb_trail(items: &[OutlineItem], line: usize) -> Vec<Crumb> {
         let mut found = None;
         while at > 0 {
             at -= 1;
-            if items[at].depth < depth {
+            // An ancestor must govern this line: in an
+            // unsorted outline a preceding item can start
+            // after the caret and is not on its path.
+            if items[at].depth < depth && items[at].line <= line {
                 found = Some(at);
                 break;
             }
@@ -79,7 +82,13 @@ fn crumb(items: &[OutlineItem], index: usize) -> Crumb {
     let item = &items[index];
     Crumb {
         index,
-        name: item.name.clone(),
+        // Cap forged names at the outline's own cap instead
+        // of cloning them whole (proof18).
+        name: item
+            .name
+            .chars()
+            .take(crate::outline::MAX_SYMBOL_NAME_CHARS)
+            .collect(),
         badge: item.kind.badge(),
         line: item.line,
         depth: item.depth,
@@ -90,17 +99,27 @@ fn crumb(items: &[OutlineItem], index: usize) -> Crumb {
 /// Names are already sanitised by the outline; the result is
 /// capped so a deep trail cannot flood the bar.
 pub fn trail_label(trail: &[Crumb]) -> String {
+    // Bound the work by the 200-char cap itself: a forged
+    // crumb name can be arbitrarily long, so never copy or
+    // count past the remaining budget.
     let mut out = String::new();
+    let mut used = 0usize;
     for (i, crumb) in trail.iter().enumerate() {
         if i > 0 {
+            if used + 3 >= 200 {
+                break;
+            }
             out.push_str(" › ");
+            used += 3;
         }
-        out.push_str(&crumb.name);
-        if out.chars().count() > 200 {
+        let part: String = crumb.name.chars().take(200 - used).collect();
+        used += part.chars().count();
+        out.push_str(&part);
+        if used >= 200 {
             break;
         }
     }
-    out.chars().take(200).collect()
+    out
 }
 
 /// (start, end) lines a symbol governs: from its line to just
@@ -118,7 +137,12 @@ pub fn symbol_range(
         .find(|next| next.depth <= item.depth)
         .map(|next| next.line)
         .unwrap_or(total_lines);
-    Some((item.line, end.max(item.line)))
+    // Clamp to the document: a next symbol past EOF (stale
+    // outline) must not extend the range past total_lines.
+    Some((
+        item.line,
+        end.min(total_lines.max(item.line)).max(item.line),
+    ))
 }
 
 /// Direct children of a symbol: following items one depth
@@ -132,7 +156,7 @@ pub fn children_of(items: &[OutlineItem], index: usize) -> Vec<Crumb> {
         if next.depth <= item.depth {
             break;
         }
-        if next.depth == item.depth + 1 {
+        if next.depth == item.depth.saturating_add(1) {
             out.push(crumb(items, i));
             if out.len() >= MAX_RELATIVES {
                 break;
@@ -364,5 +388,42 @@ mod tests {
         assert_eq!(sticky_budget(30, 8), 8);
         assert_eq!(sticky_budget(9, 8), 3);
         assert_eq!(sticky_budget(2, 8), 0);
+    }
+
+    #[test]
+    fn proof5_children_of_max_depth_does_not_overflow() {
+        // Hostile outline depth at usize::MAX: no children,
+        // no overflow (saturating child-depth check).
+        let items = vec![item("a", 0, usize::MAX), item("b", 1, usize::MAX)];
+        assert!(children_of(&items, 0).is_empty());
+        // Huge names must not make the label quadratic / unbounded.
+        let trail: Vec<Crumb> = (0..MAX_TRAIL)
+            .map(|i| Crumb {
+                index: i,
+                name: "x".repeat(200_000),
+                badge: "fn",
+                line: i,
+                depth: i,
+            })
+            .collect();
+        assert!(trail_label(&trail).chars().count() <= 200);
+    }
+    #[test]
+    fn proof12_trail_skips_future_ancestor() {
+        let items = vec![
+            item("mod", 0, 0),
+            item("fn later", 10, 1),
+            item("inner", 5, 2),
+        ];
+        let names: Vec<String> = breadcrumb_trail(&items, 6)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(names, vec!["mod".to_string(), "inner".to_string()]);
+    }
+    #[test]
+    fn proof12_symbol_range_clamped_to_total_lines() {
+        let items = vec![item("a", 0, 0), item("b", 100, 0)];
+        assert_eq!(symbol_range(&items, 0, 5), Some((0, 5)));
     }
 }

@@ -16,8 +16,13 @@
 //!   One side changed -> take it. Both changed identically ->
 //!   converged. Both changed differently -> conflict, resolved by
 //!   keeping both (deterministic conflict-copy name), never by
-//!   last-writer-wins on timestamps (clocks lie; vector clocks only
-//!   order causality, they do not pick winners).
+//!   last-writer-wins on timestamps (clocks lie). One exception,
+//!   still causal, not temporal: when one side's vector clock
+//!   strictly dominates the other's, the dominated side is an
+//!   ancestor of the dominating edit (propagated via a third
+//!   device), so the dominating side wins outright instead of
+//!   manufacturing a conflict copy of already-seen content.
+//!   Concurrent or equal clocks always conflict.
 //! - **Deletes** are tombstone records retained for
 //!   [`TOMBSTONE_RETENTION_DAYS`]; delete-vs-edit is a conflict.
 //! - **Encryption** is a transport-layer option (seal blobs +
@@ -636,6 +641,34 @@ pub fn plan_merge(
             }
             (Some(_), None) if !rc => MergeAction::Push(id.clone()),
             (None, Some(_)) if !lc => MergeAction::Pull(id.clone()),
+            // Causal dominance: both changed vs base, but one
+            // clock strictly dominates, so the dominated record
+            // is an ancestor the winner already incorporated.
+            // Both clocks must be present: an empty clock is a
+            // pre-clock/corrupt manifest, and dominance over it
+            // is unverifiable, so it conflicts instead.
+            (Some(l), Some(r))
+                if !l.clock.is_empty()
+                    && !r.clock.is_empty()
+                    && compare_clocks(&l.clock, &r.clock) == ClockOrder::After =>
+            {
+                if l.deleted {
+                    MergeAction::PushDelete(id.clone())
+                } else {
+                    MergeAction::Push(id.clone())
+                }
+            }
+            (Some(l), Some(r))
+                if !l.clock.is_empty()
+                    && !r.clock.is_empty()
+                    && compare_clocks(&l.clock, &r.clock) == ClockOrder::Before =>
+            {
+                if r.deleted {
+                    MergeAction::PullDelete(id.clone())
+                } else {
+                    MergeAction::Pull(id.clone())
+                }
+            }
             _ => MergeAction::Conflict {
                 sync_id: id.clone(),
                 conflict_copy_name: conflict_copy_name(
@@ -952,16 +985,31 @@ pub fn apply_merge_plan(
                 let remote = &remote;
                 // Idempotent re-apply: the same Conflict plan
                 // applied twice must not insert a second copy.
-                // An existing conflict copy for this sync_id with
-                // the same name and body is that copy.
+                // Identity is the full content hash (title
+                // normalised back from the conflict-copy name,
+                // notebook by name): same name+body with
+                // different tags/pin/reminder/attachments is a
+                // different remote version and must insert, not
+                // dedupe away.
                 let prefix = format!("{sync_id}-conflict-");
+                let remote_hash =
+                    note_content_hash(remote, remote_notebooks.get(sync_id).map(String::as_str));
                 let existing = known_ids
                     .iter()
                     .filter(|(_, v)| v.starts_with(&prefix))
                     .map(|(k, _)| *k)
                     .find(|id| {
                         store.note(*id).is_some_and(|n| {
-                            n.title == *conflict_copy_name && n.body == remote.body
+                            if n.title != *conflict_copy_name {
+                                return false;
+                            }
+                            let mut normalised = n.clone();
+                            normalised.title = remote.title.clone();
+                            let notebook_name = normalised
+                                .notebook_id
+                                .and_then(|nb| store.notebooks.iter().find(|b| b.id == nb))
+                                .map(|b| b.name.as_str());
+                            note_content_hash(&normalised, notebook_name) == remote_hash
                         })
                     });
                 if let Some(existing_id) = existing {
@@ -1372,5 +1420,152 @@ mod tests {
         assert!(
             conflict_copy_name("  ", "laptop", "2026-12-18").starts_with("Untitled note (conflict")
         );
+    }
+
+    #[test]
+    fn chief1741_causal_dominance_is_not_a_conflict() {
+        // Both sides changed vs base, but one vector clock dominates:
+        // the dominated side is an ancestor (edit propagated via a
+        // third device), so the dominating side wins outright.
+        // Concurrent or equal clocks with different content still
+        // conflict; clocks never pick a winner by timestamp.
+        let rec = |hash: &str, deleted: bool, clock: &[(&str, u64)]| SyncRecord {
+            sync_id: "a".into(),
+            content_hash: format!("{hash:0>64}"),
+            updated_at: 100,
+            deleted,
+            clock: clock.iter().map(|(d, n)| (d.to_string(), *n)).collect(),
+            attachment_hashes: Vec::new(),
+        };
+        let man = |device: &str, r: SyncRecord| SyncManifest {
+            device_id: device.into(),
+            generated_at: 100,
+            records: [("a".to_string(), r)].into(),
+        };
+        let base = man("laptop", rec("aa", false, &[("laptop", 1)]));
+        // Remote dominates local (saw laptop:2, then phone edited).
+        let local = man("laptop", rec("a1", false, &[("laptop", 2)]));
+        let remote = man("phone", rec("a2", false, &[("laptop", 2), ("phone", 1)]));
+        assert_eq!(
+            plan_merge(&base, &local, &remote, &BTreeMap::new(), "2026-12-21"),
+            vec![MergeAction::Pull("a".into())]
+        );
+        // Local dominates remote.
+        assert_eq!(
+            plan_merge(&base, &remote, &local, &BTreeMap::new(), "2026-12-21"),
+            vec![MergeAction::Push("a".into())]
+        );
+        // Dominating delete vs dominated edit: delete wins, no copy.
+        let local_del = man("laptop", rec("a1", true, &[("laptop", 2), ("phone", 1)]));
+        let remote_edit = man("phone", rec("a2", false, &[("phone", 1)]));
+        assert_eq!(
+            plan_merge(
+                &base,
+                &local_del,
+                &remote_edit,
+                &BTreeMap::new(),
+                "2026-12-21"
+            ),
+            vec![MergeAction::PushDelete("a".into())]
+        );
+        let remote_del = man("phone", rec("a2", true, &[("laptop", 2), ("phone", 1)]));
+        assert_eq!(
+            plan_merge(&base, &local, &remote_del, &BTreeMap::new(), "2026-12-21"),
+            vec![MergeAction::PullDelete("a".into())]
+        );
+        // Concurrent clocks: still a conflict.
+        let conc_local = man("laptop", rec("a1", false, &[("laptop", 2)]));
+        let conc_remote = man("phone", rec("a2", false, &[("laptop", 1), ("phone", 1)]));
+        assert!(matches!(
+            plan_merge(
+                &base,
+                &conc_local,
+                &conc_remote,
+                &BTreeMap::new(),
+                "2026-12-21"
+            )[..],
+            [MergeAction::Conflict { .. }]
+        ));
+        // Equal clocks, different content (fork/corruption): conflict.
+        let eq_remote = man("phone", rec("a2", false, &[("laptop", 2)]));
+        assert!(matches!(
+            plan_merge(
+                &base,
+                &conc_local,
+                &eq_remote,
+                &BTreeMap::new(),
+                "2026-12-21"
+            )[..],
+            [MergeAction::Conflict { .. }]
+        ));
+        // Empty clocks (pre-clock manifests): conflict, never a guess.
+        let empty_local = man("laptop", rec("a1", false, &[]));
+        let empty_remote = man("phone", rec("a2", false, &[]));
+        assert!(matches!(
+            plan_merge(
+                &base,
+                &empty_local,
+                &empty_remote,
+                &BTreeMap::new(),
+                "2026-12-21"
+            )[..],
+            [MergeAction::Conflict { .. }]
+        ));
+    }
+
+    #[test]
+    fn chief1741_conflict_copy_dedupe_compares_full_content() {
+        // Same conflict-copy name + body but different tags is a
+        // different remote version: it must insert, not dedupe away.
+        // A truly identical re-apply still dedupes.
+        let mut store = Store::new();
+        let local = store.create_note("Trip plan", "local edit", None, 100);
+        let mut known: BTreeMap<u64, String> = [(local, "a".into())].into();
+        let mut remote_store = Store::new();
+        let r1 = remote_store.create_note("Trip plan", "remote edit", None, 200);
+        remote_store.add_tag(r1, "work", 200);
+        let plan = vec![MergeAction::Conflict {
+            sync_id: "a".into(),
+            conflict_copy_name: "Trip plan (conflict from phone 2026-12-21)".into(),
+        }];
+        let notes1: BTreeMap<String, Note> =
+            [("a".into(), remote_store.note(r1).unwrap().clone())].into();
+        let rep1 = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &plan,
+            &notes1,
+            &BTreeMap::new(),
+            300,
+        );
+        assert_eq!(rep1.conflicts.len(), 1);
+        // Identical re-apply: deduped.
+        let rep2 = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &plan,
+            &notes1,
+            &BTreeMap::new(),
+            400,
+        );
+        assert_eq!(rep2.conflicts, rep1.conflicts);
+        // Same name/body, extra tag + pinned: new copy, nothing lost.
+        let mut changed = remote_store.note(r1).unwrap().clone();
+        changed.tags = vec!["personal".into(), "work".into()];
+        changed.pinned = true;
+        let notes2: BTreeMap<String, Note> = [("a".into(), changed)].into();
+        let rep3 = apply_merge_plan(
+            &mut store,
+            &mut known,
+            &plan,
+            &notes2,
+            &BTreeMap::new(),
+            500,
+        );
+        assert_eq!(rep3.conflicts.len(), 1);
+        assert_ne!(rep3.conflicts[0].1, rep1.conflicts[0].1);
+        let copy = store.note(rep3.conflicts[0].1).unwrap();
+        assert_eq!(copy.tags, vec!["personal".to_string(), "work".to_string()]);
+        assert!(copy.pinned);
     }
 }

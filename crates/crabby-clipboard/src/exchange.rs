@@ -58,6 +58,14 @@ pub const MAX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
 /// candidates are counted in [`ImportReport::truncated`]
 /// instead of being applied.
 pub const MAX_IMPORT_ENTRIES: usize = 5_000;
+/// Byte budget for one export: entry text charged before
+/// the sensitivity scan (flag-set sensitive entries are
+/// O(1) and charged nothing), so a forged history cannot
+/// make export scan or materialise unbounded text. Equal
+/// to the import cap so a genuine export round-trips;
+/// entries past the budget are counted in
+/// [`ExportOutcome::truncated`], never silently dropped.
+pub const MAX_EXPORT_BYTES: usize = MAX_IMPORT_BYTES;
 /// JSON nesting cap for import parsing (exports nest 3 deep).
 const JSON_MAX_DEPTH: usize = 64;
 /// Total JSON values accepted in one import, so a small file
@@ -99,13 +107,20 @@ impl ExportFormat {
         if trimmed.starts_with('{') || trimmed.starts_with('[') {
             return ExportFormat::Json;
         }
+        // Stream the cells: a hostile first line of a
+        // million commas must not allocate a String per
+        // comma just to sniff the format.
         let first_line = trimmed.lines().next().unwrap_or("");
-        let cells: Vec<String> = first_line
-            .split(',')
-            .map(|c| c.trim().trim_matches('"').to_ascii_lowercase())
-            .collect();
-        if cells.iter().any(|c| c == "text") && cells.len() > 1 {
-            return ExportFormat::Csv;
+        let mut cells = 0usize;
+        let mut has_text = false;
+        for cell in first_line.split(',') {
+            cells += 1;
+            if cell.trim().trim_matches('"').eq_ignore_ascii_case("text") {
+                has_text = true;
+            }
+            if has_text && cells > 1 {
+                return ExportFormat::Csv;
+            }
         }
         ExportFormat::Text
     }
@@ -113,25 +128,114 @@ impl ExportFormat {
 
 /// Result of an export: the serialised text plus exactly
 /// what was included and what privacy withheld.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExportOutcome {
     pub text: String,
     pub exported: usize,
     /// Sensitive entries withheld (never exported).
     pub withheld_sensitive: usize,
+    /// Entries not exported for non-privacy reasons:
+    /// past the examined cap or the scan/output byte
+    /// budget (the export is then a prefix of the
+    /// history), or empty/whitespace/duplicate-text
+    /// entries import could never round-trip. Never
+    /// silently partial: exported + withheld_sensitive
+    /// + truncated accounts for every entry examined
+    /// or skipped by a cap.
+    pub truncated: usize,
+}
+
+/// Hand-written `Debug`: export text is clipboard content
+/// and must not ride a `{:?}` into logs.
+impl std::fmt::Debug for ExportOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportOutcome")
+            .field("text_bytes", &self.text.len())
+            .field("exported", &self.exported)
+            .field("withheld_sensitive", &self.withheld_sensitive)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
 }
 
 /// Export history newest-first. Sensitive entries are
-/// withheld in every format; see module docs.
+/// withheld in every format, as are empty/whitespace
+/// and duplicate-text entries (counted in `truncated`),
+/// so `exported` is exactly what an import round-trip
+/// adds; see module docs.
 pub fn export_history(history: &History, format: ExportFormat) -> ExportOutcome {
     let mut exported = 0usize;
     let mut withheld_sensitive = 0usize;
+    let mut truncated = 0usize;
+    // Framing is output too: JSON field names/numbers,
+    // CSV columns and text separators were uncharged, so
+    // a full-budget export exceeded the import cap while
+    // reporting truncated=0 and could not round-trip.
+    // Charge a worst-case per-entry framing plus the
+    // format header up front.
+    let (mut charged, framing) = match format {
+        ExportFormat::Json => (128usize, 192usize),
+        ExportFormat::Csv => (64usize, 96usize),
+        ExportFormat::Text => (0usize, 8usize),
+    };
     let mut visible = Vec::new();
-    for entry in &history.entries {
+    // Texts already exported: a duplicate-text entry
+    // would import as a duplicate, not a new entry, so
+    // exporting it would overstate the round-trip count.
+    let mut exported_texts: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Examined cap: flagged-sensitive entries skip the
+    // byte charge, so a forged history of them must
+    // still stop somewhere and report truncation.
+    const MAX_EXPORT_EXAMINED: usize = 10_000;
+    for (index, entry) in history.entries.iter().enumerate() {
+        if index >= MAX_EXPORT_EXAMINED {
+            truncated += history.entries.len() - index;
+            break;
+        }
+        if entry.sensitive {
+            withheld_sensitive += 1;
+            continue;
+        }
+        // Length first: an over-cap hand-built entry is
+        // truncated from its size alone, never scanned.
+        if entry.text.len() > MAX_ENTRY_BYTES {
+            truncated += history.entries.len() - index;
+            break;
+        }
+        // Empty/whitespace and duplicate-text entries
+        // cannot round-trip (import refuses the first,
+        // dedupes the second), so they are withheld and
+        // counted in `truncated`, not `exported` — and
+        // charged no output budget. A duplicate of an
+        // exported text is non-sensitive by construction.
+        if entry.text.trim().is_empty() || exported_texts.contains(entry.text.as_str()) {
+            truncated += 1;
+            continue;
+        }
+        // The charge estimates escaped output size so a
+        // history of control characters cannot amplify
+        // past the budget in JSON/CSV form.
+        let escape_extra = entry
+            .text
+            .bytes()
+            .filter(|b| *b < 0x20 || matches!(b, b'"' | b'\\'))
+            .count()
+            .saturating_mul(5);
+        let cost = entry
+            .text
+            .len()
+            .saturating_add(escape_extra)
+            .saturating_add(framing);
+        if charged.saturating_add(cost) > MAX_EXPORT_BYTES {
+            truncated += history.entries.len() - index;
+            break;
+        }
+        charged = charged.saturating_add(cost);
         if entry.is_sensitive() {
             withheld_sensitive += 1;
         } else {
             exported += 1;
+            exported_texts.insert(entry.text.as_str());
             visible.push(entry);
         }
     }
@@ -148,6 +252,7 @@ pub fn export_history(history: &History, format: ExportFormat) -> ExportOutcome 
         text,
         exported,
         withheld_sensitive,
+        truncated,
     }
 }
 
@@ -213,14 +318,21 @@ fn export_csv(entries: &[&crate::model::Entry]) -> String {
 /// Prefix a leading `'` when a spreadsheet would treat the
 /// cell as a formula (or when it already looks like a
 /// guarded formula, so unguarding on import stays exact).
+/// Would a spreadsheet evaluate this cell? Padding a
+/// spreadsheet strips (space/tab/CR/VT/FF/BOM) before the
+/// formula sigil does not make it text (` =cmd`,
+/// `\u{feff}=cmd` still evaluate in some importers).
+fn formula_dangerous(text: &str) -> bool {
+    text.trim_start_matches([' ', '\t', '\r', '\u{b}', '\u{c}', '\u{feff}'])
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'))
+}
+
 fn formula_guard(text: &str) -> String {
-    let dangerous = |c: char| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r');
-    let mut chars = text.chars();
-    let needs = match chars.next() {
-        Some(c) if dangerous(c) => true,
-        Some('\'') => chars.next().map(dangerous).unwrap_or(false),
-        _ => false,
-    };
+    // Also guard an already-guarded cell so unguarding on
+    // import stays exact.
+    let needs = formula_dangerous(text) || text.strip_prefix('\'').is_some_and(formula_dangerous);
     if needs {
         format!("'{text}")
     } else {
@@ -230,17 +342,15 @@ fn formula_guard(text: &str) -> String {
 
 fn formula_unguard(text: &str) -> &str {
     // Inverse of `formula_guard`: strip one leading `'`
-    // when what follows is formula-dangerous, or is itself
-    // a guarded formula (`''=...` was an original `'=...`).
-    let dangerous = |c: char| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r');
-    let mut chars = text.chars();
-    if chars.next() != Some('\'') {
+    // when what follows is formula-dangerous (padding
+    // included), or is itself a guarded formula.
+    let Some(rest) = text.strip_prefix('\'') else {
         return text;
-    }
-    match chars.next() {
-        Some(c) if dangerous(c) => &text[1..],
-        Some('\'') if chars.next().map(dangerous).unwrap_or(false) => &text[1..],
-        _ => text,
+    };
+    if formula_dangerous(rest) || rest.strip_prefix('\'').is_some_and(formula_dangerous) {
+        rest
+    } else {
+        text
     }
 }
 
@@ -274,17 +384,22 @@ pub struct ImportReport {
     pub skipped_invalid: usize,
     /// Candidates past [`MAX_IMPORT_ENTRIES`], not applied.
     pub truncated: usize,
+    /// Pre-existing entries the history cap evicted during
+    /// the import. Importing into a full history is not
+    /// free, and the report must say so.
+    pub evicted_existing: usize,
 }
 
 impl ImportReport {
     pub fn summary(&self) -> String {
         format!(
-            "imported {} new, {} duplicate, {} sensitive refused, {} invalid, {} over the import limit",
+            "imported {} new, {} duplicate, {} sensitive refused, {} invalid, {} over the import limit, {} existing evicted",
             self.added,
             self.duplicates,
             self.skipped_sensitive,
             self.skipped_invalid,
-            self.truncated
+            self.truncated,
+            self.evicted_existing
         )
     }
 }
@@ -314,16 +429,24 @@ pub fn import_into(
         ));
     }
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut candidates = match format {
+    // Parsers materialise at most the entry cap and
+    // count the rest: a 16 MiB file of separators or
+    // commas must not allocate millions of candidates
+    // before the cap is applied.
+    let (mut candidates, counted_truncated) = match format {
         ExportFormat::Json => parse_json_candidates(text)?,
-        ExportFormat::Csv => parse_csv_candidates(text),
+        ExportFormat::Csv => parse_csv_candidates(text)?,
         ExportFormat::Text => parse_text_candidates(text),
     };
     let mut report = ImportReport::default();
+    report.truncated = counted_truncated;
     if candidates.len() > MAX_IMPORT_ENTRIES {
-        report.truncated = candidates.len() - MAX_IMPORT_ENTRIES;
+        report.truncated += candidates.len() - MAX_IMPORT_ENTRIES;
         candidates.truncate(MAX_IMPORT_ENTRIES);
     }
+    let pre_existing_ids: std::collections::HashSet<u64> =
+        history.entries.iter().map(|e| e.id).collect();
+    let mut added_ids: Vec<u64> = Vec::new();
     // Candidates arrive newest-first (export order); apply
     // oldest-first so `add` leaves the newest at the front.
     for candidate in candidates.into_iter().rev() {
@@ -371,21 +494,42 @@ pub fn import_into(
                     e.pinned = candidate.pinned;
                     e.copy_count = candidate.copy_count;
                 }
+                added_ids.push(id);
                 report.added += 1;
             }
             AddOutcome::Deduped(_) => report.duplicates += 1,
             AddOutcome::Rejected(_) => report.skipped_invalid += 1,
         }
     }
+    // Later imports can evict earlier ones (and
+    // pre-existing entries) under the cap: `added` counts
+    // only what is still retained at the end.
+    let retained = added_ids
+        .iter()
+        .filter(|id| history.get(**id).is_some())
+        .count();
+    report.skipped_invalid += report.added - retained;
+    report.added = retained;
+    report.evicted_existing = pre_existing_ids
+        .iter()
+        .filter(|id| history.get(**id).is_none())
+        .count();
     Ok(report)
 }
 
-fn parse_text_candidates(text: &str) -> Vec<Candidate> {
+fn parse_text_candidates(text: &str) -> (Vec<Candidate>, usize) {
     let mut blocks: Vec<String> = vec![String::new()];
+    let mut truncated = 0usize;
     for line in text.lines() {
         if line.trim() == "---" {
-            blocks.push(String::new());
-        } else {
+            if blocks.len() < MAX_IMPORT_ENTRIES {
+                blocks.push(String::new());
+            } else {
+                // Past the cap: count the block, do not
+                // materialise it or its lines.
+                truncated += 1;
+            }
+        } else if truncated == 0 {
             let block = blocks.last_mut().expect("blocks never empty");
             if !block.is_empty() {
                 block.push('\n');
@@ -393,39 +537,90 @@ fn parse_text_candidates(text: &str) -> Vec<Candidate> {
             block.push_str(line);
         }
     }
-    blocks
-        .into_iter()
-        .map(|text| Candidate {
-            text,
-            pinned: false,
-            created_unix: None,
-            copy_count: 0,
-            source: Source::Manual,
-        })
-        .collect()
+    (
+        blocks
+            .into_iter()
+            .map(|text| Candidate {
+                text,
+                pinned: false,
+                created_unix: None,
+                copy_count: 0,
+                source: Source::Manual,
+            })
+            .collect(),
+        truncated,
+    )
 }
+
+/// Total CSV fields materialised across the whole file.
+/// Rows are capped by the entry limit, but one row of
+/// millions of commas previously allocated a `String`
+/// per field before any cap applied.
+const MAX_CSV_FIELDS: usize = 200_000;
+/// Fields stored per row; later columns are scanned and
+/// discarded (import columns sit at the front).
+const MAX_CSV_FIELDS_PER_ROW: usize = 1_024;
 
 /// RFC 4180 rows: quoted fields may contain commas, quotes
 /// (doubled) and newlines; both LF and CRLF end a row. A
 /// quote only opens a quoted field at the field start, as
 /// spreadsheets write it; elsewhere it is literal text.
-fn parse_csv_rows(text: &str) -> Vec<Vec<String>> {
+/// Returns the stored rows plus the count of rows past the
+/// entry cap (counted, not materialised).
+// The final `push_field!` increment of the field budget
+// is accounting only; earlier increments gate storage.
+#[allow(unused_assignments)]
+fn parse_csv_rows(text: &str) -> Result<(Vec<Vec<String>>, usize), String> {
     let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut extra_rows = 0usize;
+    let mut stored_fields = 0usize;
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
     let mut chars = text.chars().peekable();
     let mut in_quotes = false;
     let mut field_started = false;
+    // Store a finished field if budgets allow; otherwise
+    // discard its contents (the scan continues so row
+    // boundaries and quoting stay exact).
+    macro_rules! push_field {
+        () => {
+            if row.len() < MAX_CSV_FIELDS_PER_ROW && stored_fields < MAX_CSV_FIELDS {
+                row.push(std::mem::take(&mut field));
+                stored_fields += 1;
+            } else {
+                field.clear();
+            }
+        };
+    }
+    macro_rules! push_row {
+        () => {
+            if row.is_empty() {
+                // No field could be stored: the global
+                // field budget was already spent when this
+                // row began. It is truncated by the budget,
+                // not an invalid (empty) candidate.
+                extra_rows += 1;
+            } else if rows.len() <= MAX_IMPORT_ENTRIES {
+                rows.push(std::mem::take(&mut row));
+            } else {
+                extra_rows += 1;
+                row.clear();
+            }
+        };
+    }
     while let Some(c) = chars.next() {
         if in_quotes {
             if c == '"' {
                 if chars.peek() == Some(&'"') {
                     chars.next();
-                    field.push('"');
+                    if row.len() < MAX_CSV_FIELDS_PER_ROW && stored_fields < MAX_CSV_FIELDS {
+                        field.push('"');
+                    }
                 } else {
                     in_quotes = false;
                 }
-            } else {
+            } else if row.len() < MAX_CSV_FIELDS_PER_ROW && stored_fields < MAX_CSV_FIELDS {
+                // Discarded fields are scanned, not stored.
                 field.push(c);
             }
             continue;
@@ -436,46 +631,52 @@ fn parse_csv_rows(text: &str) -> Vec<Vec<String>> {
                 field_started = true;
             }
             ',' => {
-                row.push(std::mem::take(&mut field));
+                push_field!();
                 field_started = false;
             }
             '\r' => {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
                 }
-                row.push(std::mem::take(&mut field));
+                push_field!();
                 field_started = false;
-                rows.push(std::mem::take(&mut row));
+                push_row!();
             }
             '\n' => {
-                row.push(std::mem::take(&mut field));
+                push_field!();
                 field_started = false;
-                rows.push(std::mem::take(&mut row));
+                push_row!();
             }
             c => {
-                field.push(c);
+                // Once field budgets are exhausted the
+                // contents are discarded anyway; do not
+                // accumulate a giant field either. A
+                // single field is still bounded by the
+                // import byte cap when budgets allow it.
+                if stored_fields < MAX_CSV_FIELDS {
+                    field.push(c);
+                }
                 field_started = true;
             }
         }
-        // Bound total work on a hostile file: rows past the
-        // entry cap are counted as truncated by the caller,
-        // but do not materialise unboundedly many.
-        if rows.len() > MAX_IMPORT_ENTRIES + 1 {
-            break;
-        }
+    }
+    if in_quotes {
+        // EOF inside a quoted field: the file is truncated,
+        // not a candidate with a short tail.
+        return Err("CSV import ends inside a quoted field".into());
     }
     if field_started || !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        rows.push(row);
+        push_field!();
+        push_row!();
     }
-    rows
+    Ok((rows, extra_rows))
 }
 
-fn parse_csv_candidates(text: &str) -> Vec<Candidate> {
-    let rows = parse_csv_rows(text);
+fn parse_csv_candidates(text: &str) -> Result<(Vec<Candidate>, usize), String> {
+    let (rows, extra_rows) = parse_csv_rows(text)?;
     let mut rows = rows.into_iter();
     let Some(first) = rows.next() else {
-        return Vec::new();
+        return Ok((Vec::new(), extra_rows));
     };
     let header: Vec<String> = first
         .iter()
@@ -494,7 +695,8 @@ fn parse_csv_candidates(text: &str) -> Vec<Candidate> {
     let created_col = column("created_unix");
     let copies_col = column("copy_count");
     let source_col = column("source");
-    rest.into_iter()
+    let candidates = rest
+        .into_iter()
         .map(|row| {
             let get = |col: Option<usize>| col.and_then(|c| row.get(c)).map(|s| s.as_str());
             Candidate {
@@ -515,7 +717,8 @@ fn parse_csv_candidates(text: &str) -> Vec<Candidate> {
                     .unwrap_or(Source::Manual),
             }
         })
-        .collect()
+        .collect();
+    Ok((candidates, extra_rows))
 }
 
 // ---------- minimal bounded JSON value parser ----------
@@ -577,6 +780,8 @@ impl<'a> JsonParser<'a> {
             b'{' => {
                 self.pos += 1;
                 let mut pairs = Vec::new();
+                let mut seen_keys: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 self.skip_ws();
                 if self.peek()? == b'}' {
                     self.pos += 1;
@@ -588,6 +793,12 @@ impl<'a> JsonParser<'a> {
                         return Err("JSON object key must be a string".into());
                     }
                     let key = self.string()?;
+                    // Duplicate keys are ambiguous (first-
+                    // vs last-wins differs across parsers);
+                    // refuse rather than pick one.
+                    if !seen_keys.insert(key.clone()) {
+                        return Err("duplicate key in JSON import object".into());
+                    }
                     self.skip_ws();
                     if self.peek()? != b':' {
                         return Err("expected ':' in JSON object".into());
@@ -818,7 +1029,7 @@ pub(crate) fn json_string_array(text: &str) -> Result<Vec<String>, String> {
     }
 }
 
-fn parse_json_candidates(text: &str) -> Result<Vec<Candidate>, String> {
+fn parse_json_candidates(text: &str) -> Result<(Vec<Candidate>, usize), String> {
     let mut parser = JsonParser {
         bytes: text.as_bytes(),
         pos: 0,
@@ -829,6 +1040,23 @@ fn parse_json_candidates(text: &str) -> Result<Vec<Candidate>, String> {
     if parser.pos != parser.bytes.len() {
         return Err("trailing content after JSON import".into());
     }
+    if let Json::Obj(_) = &root {
+        // A declared format/version that is not ours is a
+        // different file wearing our shape; refuse it
+        // rather than importing its entries under our
+        // rules. Absent fields stay lenient (bare
+        // `{"entries": [...]}` from other tools).
+        if let Some(format) = root.get("format") {
+            if format.as_str() != Some("crabby-clipboard-export") {
+                return Err("JSON import format is not crabby-clipboard-export".into());
+            }
+        }
+        if let Some(version) = root.get("version") {
+            if !matches!(version, Json::Num(1)) {
+                return Err("unsupported JSON import version".into());
+            }
+        }
+    }
     let items = match &root {
         Json::Arr(items) => items,
         Json::Obj(_) => match root.get("entries") {
@@ -838,7 +1066,16 @@ fn parse_json_candidates(text: &str) -> Result<Vec<Candidate>, String> {
         _ => return Err("JSON import must be an array or an export object".into()),
     };
     let mut candidates = Vec::new();
+    let mut truncated = 0usize;
     for item in items {
+        if candidates.len() >= MAX_IMPORT_ENTRIES {
+            // Count the excess exactly without cloning
+            // candidate text past the cap (the report
+            // previously claimed a single truncated entry
+            // however many were dropped).
+            truncated += 1;
+            continue;
+        }
         match item {
             Json::Str(text) => candidates.push(Candidate {
                 text: text.clone(),
@@ -886,13 +1123,8 @@ fn parse_json_candidates(text: &str) -> Result<Vec<Candidate>, String> {
                 source: Source::Manual,
             }),
         }
-        if candidates.len() > MAX_IMPORT_ENTRIES {
-            // Keep one past the cap so the caller can report
-            // truncation; the rest need not materialise.
-            break;
-        }
     }
-    Ok(candidates)
+    Ok((candidates, truncated))
 }
 
 #[cfg(test)]

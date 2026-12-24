@@ -60,7 +60,7 @@ use crate::apps_p1::{
 };
 use crate::bus::{BusError, Registry};
 use crate::host::{ApprovalDecision, ApprovalRequest, Host, HostError, SessionId};
-use crate::json::{read_frame_line, Json};
+use crate::json::{frame_trim, read_frame_line, Json};
 
 /// Store locations for the persisted live apps.
 #[derive(Clone, Debug)]
@@ -231,6 +231,82 @@ fn load_or_fresh<T>(
     }
 }
 
+/// Lexically normalized absolute form of a store path for
+/// alias comparison: `.`/`..` segments resolved without
+/// touching the filesystem (the file may not exist yet), a
+/// relative path anchored at the cwd. Symlink aliases of an
+/// existing store are caught by canonicalizing when possible.
+fn normalized_store_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    // Resolve `.`/`..` lexically first (a `sub/../` alias of a
+    // missing store must compare equal even when `sub` exists),
+    // then canonicalize the parent: a symlinked parent
+    // directory aliases a missing store just as surely as a
+    // symlinked store file.
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    match (out.parent(), out.file_name()) {
+        (Some(parent), Some(name)) => match std::fs::canonicalize(parent) {
+            Ok(canonical_parent) => canonical_parent.join(name),
+            Err(_) => out,
+        },
+        _ => out,
+    }
+}
+
+/// Two live stores at one path (env overrides pointing clock
+/// and notes at the same file, a `./` or `sub/../` alias, a
+/// symlinked directory) would load as two stores and then
+/// persist over each other in different formats. Refuse
+/// before anything is registered or loaded.
+fn refuse_store_aliases(
+    paths: &LivePaths,
+    store_home_override: Option<&Path>,
+) -> Result<(), BusError> {
+    // The store app reads the P1 override when present; the
+    // paths.store_home it replaces is not a live store then
+    // and must not false-refuse startup.
+    let mut stores = paths.stores();
+    if let Some(home) = store_home_override {
+        for (app, path) in &mut stores {
+            if *app == "store" {
+                *path = home.to_path_buf();
+            }
+        }
+    }
+    for (i, (app_a, path_a)) in stores.iter().enumerate() {
+        for (app_b, path_b) in &stores[i + 1..] {
+            if normalized_store_path(path_a) == normalized_store_path(path_b) {
+                return Err(BusError::Failed {
+                    reason: format!(
+                        "live {app_a} store {} and live {app_b} store {} are the same                          path; refusing to start rather than let two stores persist                          over each other",
+                        path_a.display(),
+                        path_b.display()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Register the full suite with live state. Same action
 /// surface and grants model as
 /// [`crate::apps::register_suite`]; only the backing state
@@ -240,6 +316,7 @@ pub fn register_live_suite(
     options: SuiteHostOptions,
     paths: &LivePaths,
 ) -> Result<LiveReport, BusError> {
+    refuse_store_aliases(paths, options.p1.store_home.as_deref())?;
     let mut report = LiveReport::default();
 
     // Search scope from the same policy, before it moves into
@@ -599,15 +676,23 @@ impl SharedHost {
         }
     }
 
+    fn lock_host(&self) -> std::sync::MutexGuard<'_, Host> {
+        // Recover a poisoned lock instead of cascading one
+        // panic (e.g. in a facade) into every later GUI and
+        // transport call. Host state is plain data (sessions,
+        // pending tokens, audit ring); the alternative --
+        // permanent denial of the approval window -- is worse.
+        self.host
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn open_session(
         &self,
         actor: impl Into<String>,
         grants: Vec<String>,
     ) -> Result<SessionId, HostError> {
-        self.host
-            .lock()
-            .expect("host mutex poisoned")
-            .open_session(actor, grants)
+        self.lock_host().open_session(actor, grants)
     }
 
     /// Confirmations awaiting a GUI decision, oldest first.
@@ -630,26 +715,18 @@ impl SharedHost {
     /// still has to re-present the token to execute, exactly
     /// once, before expiry.
     pub fn approve(&self, token: &str, now_unix: i64) -> Result<(), HostError> {
-        let result = self
-            .host
-            .lock()
-            .expect("host mutex poisoned")
-            .approve(token, now_unix);
-        if result.is_ok() {
-            self.drop_from_inbox(token);
-        }
+        let result = self.lock_host().approve(token, now_unix);
+        // Drop even on failure: an expired/unknown entry is
+        // dead weight the GUI would keep showing.
+        self.drop_from_inbox(token);
         result
     }
 
     pub fn deny(&self, token: &str, now_unix: i64) -> Result<(), HostError> {
-        let result = self
-            .host
-            .lock()
-            .expect("host mutex poisoned")
-            .deny(token, now_unix);
-        if result.is_ok() {
-            self.drop_from_inbox(token);
-        }
+        let result = self.lock_host().deny(token, now_unix);
+        // Drop even on failure: an expired/unknown entry is
+        // dead weight the GUI would keep showing.
+        self.drop_from_inbox(token);
         result
     }
 
@@ -671,7 +748,7 @@ impl SharedHost {
         msg: &Json,
         now_unix: i64,
     ) -> Option<Json> {
-        let mut host = self.host.lock().expect("host mutex poisoned");
+        let mut host = self.lock_host();
         crate::mcp::handle_message(&mut host, session, msg, now_unix)
     }
 
@@ -692,7 +769,7 @@ impl SharedHost {
             if !read_frame_line(&mut input, &mut line)? {
                 return Ok(());
             }
-            let trimmed = line.trim();
+            let trimmed = frame_trim(&line);
             if trimmed.is_empty() {
                 continue;
             }
@@ -719,18 +796,32 @@ impl SharedHost {
 
     /// Audit trail + descriptors for the GUI status pane.
     pub fn audit_tail(&self, max: usize) -> Vec<String> {
-        let host = self.host.lock().expect("host mutex poisoned");
+        let host = self.lock_host();
         let log = host.registry().audit_log();
         log.iter()
             .rev()
             .take(max)
             .map(|e| {
+                // Actor/detail are agent-influenced: escape
+                // controls/format chars so one entry cannot
+                // forge extra GUI/log lines.
+                let clean = |text: &str| {
+                    text.chars()
+                        .flat_map(|c| {
+                            if c.is_control() || crabby_agent_types::is_invisible_format_char(c) {
+                                format!("\\u{{{:x}}}", c as u32).chars().collect::<Vec<_>>()
+                            } else {
+                                vec![c]
+                            }
+                        })
+                        .collect::<String>()
+                };
                 format!(
                     "{} {} {} {}",
-                    e.actor,
-                    e.action_id,
+                    clean(&e.actor),
+                    clean(&e.action_id),
                     e.outcome.label(),
-                    e.detail
+                    clean(&e.detail)
                 )
             })
             .collect()
@@ -740,19 +831,12 @@ impl SharedHost {
     /// viewer / export. Read-only; exporting never mutates
     /// the log and redaction happens in `audit_export`.
     pub fn audit_snapshot(&self) -> Vec<crate::bus::AuditEntry> {
-        self.host
-            .lock()
-            .expect("host mutex poisoned")
-            .registry()
-            .audit_log()
-            .to_vec()
+        self.lock_host().registry().audit_log().to_vec()
     }
 
     /// Descriptor snapshot for the GUI policy simulator.
     pub fn descriptors_snapshot(&self) -> Vec<crate::bus::ActionDescriptor> {
-        self.host
-            .lock()
-            .expect("host mutex poisoned")
+        self.lock_host()
             .registry()
             .descriptors()
             .into_iter()
@@ -763,21 +847,11 @@ impl SharedHost {
     /// Registry grants snapshot (host launch grants) for the
     /// policy simulator's what-if defaults.
     pub fn registry_grants(&self) -> Vec<String> {
-        self.host
-            .lock()
-            .expect("host mutex poisoned")
-            .registry()
-            .grants()
-            .to_vec()
+        self.lock_host().registry().grants().to_vec()
     }
 
     pub fn action_count(&self) -> usize {
-        self.host
-            .lock()
-            .expect("host mutex poisoned")
-            .registry()
-            .descriptors()
-            .len()
+        self.lock_host().registry().descriptors().len()
     }
 }
 
@@ -1149,27 +1223,29 @@ mod tests {
         let listed = call(&mut r, "widgets.list_widgets", Json::obj(vec![]));
         assert!(!listed.to_string_compact().contains("clock"), "{listed:?}");
         // Quick settings: token restores the captured value even
-        // after a later change to a different toggle.
+        // after a later change to a different toggle. Use the
+        // local-preference toggles (dnd/dark-mode): wifi and
+        // bluetooth go through host backends (nmcli/rfkill/
+        // bluetoothctl) that a CI runner may not have installed,
+        // and this test must not depend on host tools or touch
+        // real radios.
         let toggled = call(
             &mut r,
             "quicksettings.set_toggle",
-            Json::obj(vec![("id", Json::s("wifi")), ("on", Json::Bool(false))]),
+            Json::obj(vec![("id", Json::s("dnd")), ("on", Json::Bool(true))]),
         );
         call(
             &mut r,
             "quicksettings.set_toggle",
-            Json::obj(vec![
-                ("id", Json::s("bluetooth")),
-                ("on", Json::Bool(false)),
-            ]),
+            Json::obj(vec![("id", Json::s("dark-mode")), ("on", Json::Bool(true))]),
         );
         undo(&mut r, &toggled);
         let state = call(&mut r, "quicksettings.get_state", Json::obj(vec![]));
-        assert_eq!(state.get("wifi").and_then(Json::as_bool), Some(true));
+        assert_eq!(state.get("dnd").and_then(Json::as_bool), Some(false));
         assert_eq!(
-            state.get("bluetooth").and_then(Json::as_bool),
-            Some(false),
-            "undo must not revert the later bluetooth change"
+            state.get("dark_mode").and_then(Json::as_bool),
+            Some(true),
+            "undo must not revert the later dark_mode change"
         );
         // Launcher pin toggle restores previous state.
         let pinned = call(

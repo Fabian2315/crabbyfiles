@@ -26,7 +26,7 @@ default_for = []  # owner decision per platform; empty = claim nothing
 
 [platforms]
 targets = ["windows", "linux", "macos"]
-status = "not-yet-standalone-released"
+status = "released-prerelease-unsigned"
 
 [listing]
 short_description = "Month, week, day and agenda views with recurrence, reminders and ICS import/export."

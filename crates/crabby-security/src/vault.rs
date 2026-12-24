@@ -154,6 +154,10 @@ impl Argon2Params {
     /// sanity caps in `validate`): below-floor parameters are
     /// refused honestly instead of derived at weak strength.
     pub fn validate_policy(&self) -> VaultResult<()> {
+        // Policy is a range, not just a floor: parameters above
+        // the structural caps are a hostile-header DoS, and a
+        // policy check that blessed them would be false-ready.
+        self.validate()?;
         if self.m_cost_kib < MIN_ARGON2_M_COST_KIB
             || self.t_cost < MIN_ARGON2_T_COST
             || self.p_cost < MIN_ARGON2_P_COST
@@ -202,6 +206,11 @@ impl KdfParams {
     pub fn validate_policy(&self) -> VaultResult<()> {
         match self {
             KdfParams::Pbkdf2 { iterations } => {
+                if *iterations > MAX_ITERATIONS {
+                    return Err(VaultError::Malformed(format!(
+                        "PBKDF2 iteration count {iterations} exceeds the maximum KDF policy ({MAX_ITERATIONS}); refusing unbounded derivation work"
+                    )));
+                }
                 if *iterations < MIN_PBKDF2_ITERATIONS {
                     return Err(VaultError::Malformed(format!(
                         "PBKDF2 iteration count {iterations} is below the minimum KDF policy ({MIN_PBKDF2_ITERATIONS}); refusing to derive at weakened strength"
@@ -642,6 +651,15 @@ impl VaultEntry {
         if self.title.trim().is_empty() {
             return Err(VaultError::Validation("title must not be empty".into()));
         }
+        // Title/username are display + TOTP binding identity.
+        // Padding mints a look-alike twin ("Bank " vs "Bank")
+        // and an entry TOTP enrollment then refuses; refuse
+        // the padding at validation instead.
+        if self.title.trim() != self.title || self.username.trim() != self.username {
+            return Err(VaultError::Validation(
+                "title/username must not have leading or trailing whitespace".into(),
+            ));
+        }
         for (name, value) in [
             ("title", &self.title),
             ("username", &self.username),
@@ -665,10 +683,10 @@ impl VaultEntry {
             ("username", &self.username),
             ("url", &self.url),
         ] {
-            if value.chars().any(|c| {
-                c.is_control()
-                    || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{feff}')
-            }) {
+            if value
+                .chars()
+                .any(|c| c.is_control() || crate::is_invisible_format_char(c))
+            {
                 return Err(VaultError::Validation(format!(
                     "{name} contains control/format characters"
                 )));
@@ -688,6 +706,82 @@ impl VaultEntry {
                 return Err(VaultError::Validation(
                     "url must not contain whitespace".into(),
                 ));
+            }
+            // Authority must be a real host[:port]: an empty
+            // host, userinfo (https://bank@evil — the displayed
+            // name is not the host), a backslash (browsers treat
+            // it as '/' for special schemes, shifting the host),
+            // or a bogus port are phishing shapes, not logins.
+            let scheme_len = if lower.starts_with("https://") { 8 } else { 7 };
+            let rest = &self.url[scheme_len..];
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            let bad_authority =
+                |why: &str| VaultError::Validation(format!("url authority is invalid: {why}"));
+            if self.url.contains('\\') {
+                return Err(bad_authority("backslash in url"));
+            }
+            if authority.is_empty() || authority.contains('@') {
+                return Err(bad_authority("empty host or userinfo present"));
+            }
+            let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+                match v6.split_once(']') {
+                    Some((host, "")) => (host, None),
+                    Some((host, rest)) => match rest.strip_prefix(':') {
+                        Some(port) => (host, Some(port)),
+                        None => return Err(bad_authority("trailing data after IPv6 host")),
+                    },
+                    None => return Err(bad_authority("unterminated IPv6 host")),
+                }
+            } else {
+                match authority.rsplit_once(':') {
+                    Some((host, port)) if !host.contains(':') => (host, Some(port)),
+                    Some(_) => return Err(bad_authority("multiple colons outside IPv6 host")),
+                    None => (authority, None),
+                }
+            };
+            if authority.starts_with('[') && host.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(bad_authority("bracketed host is not an IPv6 literal"));
+            }
+            // Canonical host only: ASCII labels (no underscore or
+            // unicode homoglyphs a browser would resolve
+            // differently from the displayed name), each label
+            // hyphen-clean, and numeric hosts must be canonical
+            // dotted-quad IPv4 — "127.1", "0177.0.0.1", "0x7f.1"
+            // and "2130706433" are loopback spellings browsers
+            // accept while the entry reads as a public site.
+            let labels: Vec<&str> = host.split('.').collect();
+            let numeric_host = host.chars().all(|c| c.is_ascii_digit() || c == '.');
+            let canonical_ipv4 = labels.len() == 4
+                && labels.iter().all(|label| {
+                    !label.is_empty()
+                        && label.bytes().all(|b| b.is_ascii_digit())
+                        && (label.len() == 1 || !label.starts_with('0'))
+                        && label.parse::<u32>().is_ok_and(|v| v <= 255)
+                });
+            if host.is_empty()
+                || (numeric_host && !canonical_ipv4)
+                || labels.iter().any(|label| {
+                    label.is_empty()
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || (label.len() > 2
+                            && label.as_bytes()[..2].eq_ignore_ascii_case(b"0x")
+                            && label.as_bytes()[2..].iter().all(|b| b.is_ascii_hexdigit()))
+                        || !label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b':')
+                })
+            {
+                return Err(bad_authority("host is empty or malformed"));
+            }
+            if let Some(port) = port {
+                match port.parse::<u32>() {
+                    Ok(p)
+                        if (1..=65_535).contains(&p)
+                            && !port.starts_with('0')
+                            && port.bytes().all(|b| b.is_ascii_digit()) => {}
+                    _ => return Err(bad_authority("port is not 1..=65535")),
+                }
             }
         }
         if let Some(totp) = &self.totp_secret_base32 {
@@ -723,10 +817,20 @@ impl VaultEntry {
                 "passkey references must not carry a secret; the private key stays on the authenticator".into(),
             ));
         }
+        // Kind coherence: a TOTP secret on a passkey reference or
+        // secure note is dead state the verifier would treat as
+        // an enrolled second factor for a non-login entry.
+        if self.kind != EntryKind::Login && self.totp_secret_base32.is_some() {
+            return Err(VaultError::Validation(
+                "only login entries may carry a TOTP secret".into(),
+            ));
+        }
         Ok(())
     }
     fn wipe_secrets(&mut self) {
         wipe_string(&mut self.secret);
+        // Notes routinely hold recovery codes / answers.
+        wipe_string(&mut self.notes);
         if let Some(totp) = &mut self.totp_secret_base32 {
             wipe_string(totp);
         }
@@ -886,6 +990,14 @@ pub fn parse_header(bytes: &[u8]) -> VaultResult<VaultHeader> {
     salt.copy_from_slice(&bytes[salt_len_at + 1..salt_len_at + 1 + SALT_LEN]);
     let mut nonce = [0u8; NONCE_LEN];
     nonce.copy_from_slice(&bytes[header_len - NONCE_LEN..header_len]);
+    // fill_nonzero guarantees sealed vaults never carry an
+    // all-zero salt or nonce; either one marks a forged or
+    // broken-RNG header, not a vault ready to unlock.
+    if salt.iter().all(|b| *b == 0) || nonce.iter().all(|b| *b == 0) {
+        return Err(VaultError::Malformed(
+            "vault header salt/nonce is all zero".into(),
+        ));
+    }
     Ok(VaultHeader {
         format_version,
         kdf_id,
@@ -1435,9 +1547,9 @@ impl UnlockedVault {
         rng: &mut dyn RandomSource,
         now_unix: u64,
     ) -> VaultResult<bool> {
-        if !self.needs_rehash() {
-            return Ok(false);
-        }
+        // Verify first, even when already current: returning
+        // Ok(false) for a wrong password would let a caller
+        // believe the password was checked when it was not.
         if password.is_empty() || password.len() > MAX_MASTER_PASSWORD_LEN {
             return Err(VaultError::WrongPasswordOrCorrupt);
         }
@@ -1446,6 +1558,9 @@ impl UnlockedVault {
         wipe(&mut candidate);
         if !matches {
             return Err(VaultError::WrongPasswordOrCorrupt);
+        }
+        if !self.needs_rehash() {
+            return Ok(false);
         }
         let params = match self.kdf {
             KdfParams::Argon2id(p) => p.raised_to_default(),
@@ -1509,6 +1624,13 @@ impl UnlockedVault {
     pub fn auto_lock_remaining(&self, now_unix: u64) -> Option<u64> {
         if self.auto_lock_secs == 0 {
             return None;
+        }
+        // A future-dated activity stamp (clock jumped forward,
+        // then corrected) must not disable auto-lock until that
+        // date. It is indistinguishable from a rollback, so
+        // fail closed: already due.
+        if self.last_activity_unix > now_unix {
+            return Some(0);
         }
         let idle = now_unix.saturating_sub(self.last_activity_unix);
         Some(self.auto_lock_secs.saturating_sub(idle))
@@ -1651,7 +1773,10 @@ impl UnlockedVault {
             .iter()
             .filter(|e| {
                 e.kind == EntryKind::Login
-                    && now_unix.saturating_sub(e.modified_unix) > 365 * 24 * 3600
+                    && (now_unix.saturating_sub(e.modified_unix) > 365 * 24 * 3600
+                        // Future-dated beyond clock skew evades
+                        // staleness forever; fail closed.
+                        || e.modified_unix > now_unix.saturating_add(24 * 3600))
             })
             .count();
         let logins_without_totp = self
@@ -2498,7 +2623,10 @@ pub fn generate_password(
 pub fn generator_entropy_bits(opts: &GeneratorOptions) -> f64 {
     let cls = classes(opts);
     let alphabet_len: usize = cls.iter().map(|c| c.len()).sum();
-    if alphabet_len <= 1 || opts.length > 256 || opts.length < cls.len() {
+    // Same floor generate_password enforces: entropy for a
+    // length the generator refuses would label a 4-digit PIN
+    // as a generated password.
+    if alphabet_len <= 1 || opts.length > 256 || opts.length < cls.len().max(8) {
         return 0.0;
     }
     opts.length as f64 * (alphabet_len as f64).log2()
@@ -2601,6 +2729,61 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
     if classes_present >= 3 {
         points += 1;
     }
+    // Keyboard walks (qwerty rows, 1qaz columns) span classes
+    // and length without entropy: measure how much of the
+    // password is contiguous runs on a keyboard.
+    let keyboard_walk = {
+        let lower_chars: Vec<char> = lower.chars().collect();
+        let mut covered = vec![false; lower_chars.len()];
+        for seq in [
+            "`1234567890-=",
+            "qwertyuiop[]",
+            "asdfghjkl;'",
+            "zxcvbnm,./",
+            "1qaz",
+            "2wsx",
+            "3edc",
+            "4rfv",
+            "5tgb",
+            "6yhn",
+            "7ujm",
+            "8ik,",
+            "9ol.",
+            "0p;/",
+        ] {
+            let pos = |c: char| seq.chars().position(|s| s == c);
+            let mut run_start = 0usize;
+            let mut run_dir: i32 = 0;
+            for i in 1..=lower_chars.len() {
+                let step = if i < lower_chars.len() {
+                    match (pos(lower_chars[i - 1]), pos(lower_chars[i])) {
+                        (Some(a), Some(b)) => b as i32 - a as i32,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                if step != 0 && (run_dir == 0 || step == run_dir) && step.abs() == 1 {
+                    if run_dir == 0 {
+                        run_dir = step;
+                    }
+                    continue;
+                }
+                if i - run_start >= 3 {
+                    for slot in &mut covered[run_start..i] {
+                        *slot = true;
+                    }
+                }
+                run_start = i.saturating_sub(1);
+                run_dir = if step.abs() == 1 { step } else { 0 };
+                if step == 0 {
+                    run_start = i;
+                }
+            }
+        }
+        let coverage = covered.iter().filter(|c| **c).count();
+        coverage >= 8 || (coverage >= 5 && coverage * 5 >= lower_chars.len() * 4)
+    };
     // Repetition / sequence penalties.
     let mut chars: Vec<char> = password.chars().collect();
     wipe_string(&mut lower);
@@ -2613,7 +2796,7 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
     });
     // A short pattern repeated to length is not strong:
     // "abcabcabcabc" has length points but ~3 chars of entropy.
-    let repeated_pattern = (1..=8).any(|period| {
+    let repeated_pattern = (1..=64).any(|period| {
         chars.len() >= period * 3
             && chars
                 .iter()
@@ -2635,6 +2818,10 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
     if repeated || sequential {
         points -= 1;
         suggestions.push("Avoid repeated or sequential characters (aaa, abcd).");
+    }
+    if keyboard_walk {
+        points = points.min(1);
+        suggestions.push("Avoid keyboard walks (qwerty, 1qaz2wsx); they are guessed early.");
     }
     if len < 12 {
         suggestions.push("Use at least 12 characters; 16+ is better.");
@@ -2805,6 +2992,57 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
             unterminated_pending = true;
         }
     }
+    // Credential columns we cannot import must not be silently
+    // dropped: a user whose TOTP secrets vanished in migration
+    // believes 2FA moved when it did not. Refuse the file so
+    // they can re-export or enroll explicitly.
+    if columns.iter().any(|c| {
+        // Normalize separators/case so "totp secret",
+        // "2fa_secret", "authenticator-key" cannot slip past
+        // an exact-name list and vanish silently.
+        let norm: String = c
+            .chars()
+            .map(|ch| if ch.is_alphanumeric() { ch } else { '_' })
+            .collect();
+        let tokens: Vec<&str> = norm.split('_').filter(|t| !t.is_empty()).collect();
+        tokens.iter().any(|t| {
+            matches!(
+                *t,
+                "totp"
+                    | "otp"
+                    | "2fa"
+                    | "mfa"
+                    | "authenticator"
+                    | "seed"
+                    | "passkey"
+                    | "api"
+                    | "token"
+                    | "ssh"
+                    | "credit"
+                    | "card"
+                    | "ssn"
+                    | "pin"
+                    | "key"
+                    | "certificate"
+                    | "cert"
+                    | "recovery"
+            )
+        }) || matches!(
+            norm.as_str(),
+            "one_time_password"
+                | "recovery_codes"
+                | "recovery_code"
+                | "backup_codes"
+                | "backup_code"
+                | "private_key"
+                | "seed_phrase"
+        )
+    }) {
+        return Err(VaultError::Validation(
+            "CSV contains a TOTP/OTP column this import cannot carry; refusing to silently drop it"
+                .into(),
+        ));
+    }
     let find = |names: &[&str]| columns.iter().position(|c| names.contains(&c.as_str()));
     let title_col = find(&["name", "title", "account"])
         .ok_or_else(|| VaultError::Validation("CSV has no name/title column".into()))?;
@@ -2819,6 +3057,8 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
             .unwrap_or_default()
     };
     let mut report = CsvImportReport::default();
+    let mut seen_identities: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
     for line in lines {
         if report.entries.len() + report.skipped_rows >= MAX_ENTRIES {
             return Err(VaultError::Validation(
@@ -2861,6 +3101,19 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
             wipe_string(f);
         }
         if entry.validate().is_err() {
+            entry.wipe_secrets();
+            report.skipped_rows += 1;
+            continue;
+        }
+        // A second row for the same title+username+url is an
+        // ambiguous twin (which password is current?); skip
+        // and count it instead of importing both silently.
+        let identity = (
+            entry.title.to_lowercase(),
+            entry.username.to_lowercase(),
+            entry.url.to_lowercase(),
+        );
+        if !seen_identities.insert(identity) {
             entry.wipe_secrets();
             report.skipped_rows += 1;
             continue;
@@ -3978,5 +4231,325 @@ mod tests {
         assert!(vault.entries().is_empty());
         drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof25_kdf_policy_rejects_above_caps_and_zero_header_material() {
+        assert!(KdfParams::Pbkdf2 {
+            iterations: MAX_ITERATIONS + 1
+        }
+        .validate_policy()
+        .is_err());
+        for params in [
+            Argon2Params {
+                m_cost_kib: MAX_ARGON2_M_COST_KIB + 1,
+                t_cost: 2,
+                p_cost: 1,
+            },
+            Argon2Params {
+                m_cost_kib: DEFAULT_ARGON2_M_COST_KIB,
+                t_cost: MAX_ARGON2_T_COST + 1,
+                p_cost: 1,
+            },
+            Argon2Params {
+                m_cost_kib: DEFAULT_ARGON2_M_COST_KIB,
+                t_cost: 2,
+                p_cost: MAX_ARGON2_P_COST + 1,
+            },
+        ] {
+            assert!(params.validate_policy().is_err(), "{params:?}");
+            assert!(KdfParams::Argon2id(params).validate_policy().is_err());
+        }
+        // All-zero salt/nonce can never come from fill_nonzero;
+        // a header carrying them is forged/broken, not ready.
+        let header = |salt: [u8; SALT_LEN], nonce: [u8; NONCE_LEN]| {
+            let mut b = Vec::new();
+            b.extend_from_slice(VAULT_MAGIC);
+            b.push(VAULT_FORMAT_VERSION);
+            b.push(KDF_ARGON2ID);
+            b.extend_from_slice(&DEFAULT_ARGON2_M_COST_KIB.to_be_bytes());
+            b.extend_from_slice(&DEFAULT_ARGON2_T_COST.to_be_bytes());
+            b.extend_from_slice(&DEFAULT_ARGON2_P_COST.to_be_bytes());
+            b.push(SALT_LEN as u8);
+            b.extend_from_slice(&salt);
+            b.extend_from_slice(&nonce);
+            b.extend_from_slice(&[7u8; 16]);
+            b
+        };
+        assert!(parse_header(&header([0; SALT_LEN], [1; NONCE_LEN])).is_err());
+        assert!(parse_header(&header([1; SALT_LEN], [0; NONCE_LEN])).is_err());
+        assert!(parse_header(&header([1; SALT_LEN], [1; NONCE_LEN])).is_ok());
+    }
+
+    #[test]
+    fn proof25_entry_url_and_invisible_title_rejected() {
+        for url in [
+            "https://",
+            "https:///path",
+            "https://?x=1",
+            "https://#frag",
+            "https://bank.example@evil.example/",
+            "https://evil.example\\@bank.example/",
+            "https://evil.example:99999/",
+            "https://evil.example:abc/",
+            "https://evil.example:/",
+        ] {
+            let mut e = VaultEntry::new_login("Bank", "user", "secret", 100);
+            e.url = url.into();
+            assert!(e.validate().is_err(), "url {url:?} must be rejected");
+        }
+        for url in [
+            "https://example.com/path?next=@bank",
+            "https://example.com:8443/login",
+            "http://localhost:8080/",
+            "https://sub.example.co.uk",
+        ] {
+            let mut e = VaultEntry::new_login("Bank", "user", "secret", 100);
+            e.url = url.into();
+            assert!(e.validate().is_ok(), "url {url:?} must stay valid");
+        }
+        for (title, username) in [
+            ("Bank\u{2066}", "user"),
+            ("Bank", "user\u{00ad}"),
+            ("Bank\u{e0062}", "user"),
+            ("Bank", "user\u{061c}"),
+        ] {
+            let e = VaultEntry::new_login(title, username, "secret", 100);
+            assert!(e.validate().is_err(), "{title:?}/{username:?}");
+        }
+    }
+
+    #[test]
+    fn proof26_future_touch_and_keyboard_walk_and_migrate_wrong_password() {
+        // A future-dated activity stamp (clock jumped forward,
+        // then corrected) must not disable auto-lock until that
+        // future date: fail closed instead.
+        let mut vault = sample_vault();
+        vault.auto_lock_secs = 60;
+        vault.touch(1_000);
+        vault.touch(9_999_999);
+        assert_eq!(vault.auto_lock_remaining(1_030), Some(0));
+        assert!(vault.should_auto_lock(1_030));
+        // Keyboard walks are not strong however many classes
+        // they span.
+        for pw in [
+            "1Qaz2Wsx3Edc!",
+            "zxcvbnm12345",
+            "asdfghjkl123",
+            "Qazwsxedcrfv1!",
+        ] {
+            assert!(estimate_strength(pw).score <= 1, "{pw}");
+        }
+        assert!(estimate_strength("correct horse battery staple").score >= 2);
+        // Migration on an already-current vault still verifies
+        // the password: Ok(false) must not bless a wrong one.
+        let mut rng = SeqRandom(21);
+        let mut current = UnlockedVault::create(b"master pw", &mut rng, 0).unwrap();
+        assert!(!current.needs_rehash());
+        assert_eq!(
+            current.migrate_to_argon2id(b"wrong", &mut rng, 0),
+            Err(VaultError::WrongPasswordOrCorrupt)
+        );
+        assert!(!current
+            .migrate_to_argon2id(b"master pw", &mut rng, 0)
+            .unwrap());
+    }
+
+    #[test]
+    fn proof25_generator_entropy_and_csv_totp_column_not_false_ready() {
+        let pin = GeneratorOptions {
+            length: 4,
+            lowercase: false,
+            uppercase: false,
+            digits: true,
+            symbols: false,
+            avoid_ambiguous: false,
+        };
+        assert_eq!(generator_entropy_bits(&pin), 0.0);
+        let short = GeneratorOptions {
+            length: 7,
+            ..GeneratorOptions::default()
+        };
+        assert_eq!(generator_entropy_bits(&short), 0.0);
+        let ok = GeneratorOptions {
+            length: 8,
+            ..GeneratorOptions::default()
+        };
+        assert!(generator_entropy_bits(&ok) > 0.0);
+        // A TOTP column must not be silently dropped on import:
+        // the user would believe 2FA migrated when it did not.
+        for col in ["totp", "otp", "2fa", "one_time_password"] {
+            let csv = format!("name,username,password,{col}\nBank,user,pw,GEZDGNBV\n");
+            assert!(import_csv(&csv, 100).is_err(), "column {col}");
+        }
+        assert!(import_csv("name,username,password\nBank,user,pw\n", 100).is_ok());
+    }
+
+    #[test]
+    fn proof29_url_identity_csv_strength_health_wipe() {
+        // Bracketed host must be a real IPv6 literal; port canonical.
+        for url in [
+            "https://[not-an-ip]/",
+            "https://[:::]/",
+            "https://[999.999.999.999]/",
+            "https://[::1%25eth0]/",
+            "https://bank.example:+443/",
+            "https://bank.example:443x/",
+        ] {
+            let mut e = VaultEntry::new_login("Bank", "alice", "pw", 100);
+            e.url = url.into();
+            assert!(e.validate().is_err(), "{url}");
+        }
+        let mut e = VaultEntry::new_login("Bank", "alice", "pw", 100);
+        e.url = "https://[::1]:8443/".into();
+        assert!(e.validate().is_ok());
+        // Title/username are TOTP binding identity: padding must not
+        // mint a look-alike entry that later fails enrollment.
+        for (t, u) in [
+            (" Bank", "alice"),
+            ("Bank ", "alice"),
+            ("Bank", " alice"),
+            ("Bank", "alice "),
+            ("Bank\u{00a0}", "alice"),
+            ("Bank", "\u{00a0}alice"),
+        ] {
+            assert!(
+                VaultEntry::new_login(t, u, "pw", 100).validate().is_err(),
+                "{t:?}/{u:?}"
+            );
+        }
+        // Credential columns under variant names must not vanish.
+        for col in [
+            "totp secret",
+            "2fa_secret",
+            "authenticator_key",
+            "recovery_codes",
+            "backup codes",
+            "private_key",
+            "seed_phrase",
+            "otp seed",
+        ] {
+            let csv = format!("name,username,password,{col}\nBank,user,pw,GEZDGNBV\n");
+            assert!(import_csv(&csv, 100).is_err(), "column {col}");
+        }
+        // Duplicate identity rows: second must be skipped, not imported
+        // as an ambiguous twin.
+        let report = import_csv(
+            "name,username,password,url\nBank,alice,pw1,https://bank.example\nBank,alice,pw2,https://bank.example\nMail,alice,pw3,\n", 100).unwrap();
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.skipped_rows, 1);
+        // Repeated pattern with period > 8 is still a pattern.
+        assert!(estimate_strength("abcdefghijabcdefghijabcdefghij").score <= 1);
+        assert!(estimate_strength("Xk9!mQ2$vL8#Xk9!mQ2$vL8#Xk9!mQ2$vL8#").score <= 1);
+        // Future-dated modified must not evade stale forever.
+        let mut vault = sample_vault();
+        vault.entries[0].modified_unix = 9_999_999_999;
+        vault.entries[1].modified_unix = 1_700_000_000;
+        assert_eq!(vault.health(1_700_000_000).stale_entries, 1);
+        // Notes can hold secrets; wipe must clear them too.
+        let mut e = VaultEntry::new_login("Bank", "alice", "pw", 100);
+        e.notes = "recovery code 1234".into();
+        e.wipe_secrets();
+        assert!(e.notes.is_empty());
+        assert!(e.secret.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof87_tests {
+    use super::*;
+
+    #[test]
+    fn proof87_entry_extended_format_and_kind_coherence() {
+        for bad in [
+            "Ba\u{034f}nk",
+            "Bank\u{3164}",
+            "Bank\u{2800}",
+            "Bank\u{ffa0}",
+        ] {
+            let entry = VaultEntry::new_login(bad, "alice", "pw", 100);
+            assert!(entry.validate().is_err(), "{bad:?}");
+        }
+        // Passkey references carry no secret/TOTP/URL login state.
+        let mut passkey = VaultEntry::new_login("Bank", "alice", "", 100);
+        passkey.kind = EntryKind::PasskeyReference;
+        passkey.totp_secret_base32 = Some(crate::totp::base32_encode(b"12345678901234567890"));
+        assert!(passkey.validate().is_err());
+        // Secure notes are not login/TOTP carriers either.
+        let mut note = VaultEntry::new_login("Note", "", "body", 100);
+        note.kind = EntryKind::SecureNote;
+        note.totp_secret_base32 = Some(crate::totp::base32_encode(b"12345678901234567890"));
+        assert!(note.validate().is_err());
+    }
+
+    #[test]
+    fn proof87_url_host_spoof_shapes_refused() {
+        for url in [
+            "https://bank_example.com/",
+            "https://b\u{0430}nk.example/",
+            "https://0x7f.1/",
+            "https://0177.0.0.1/",
+            "https://127.1/",
+            "https://2130706433/",
+        ] {
+            let mut entry = VaultEntry::new_login("Bank", "alice", "pw", 100);
+            entry.url = url.into();
+            assert!(entry.validate().is_err(), "{url}");
+        }
+        let mut entry = VaultEntry::new_login("Bank", "alice", "pw", 100);
+        entry.url = "https://bank.example:8443/login".into();
+        assert!(entry.validate().is_ok());
+    }
+
+    #[test]
+    fn proof87_csv_credential_columns_not_silently_dropped() {
+        for header in [
+            "name,password,api_key",
+            "name,password,access_token",
+            "name,password,ssh_key",
+            "name,password,credit_card",
+            "name,password,private_notes_key",
+        ] {
+            let text = format!("{header}\nBank,pw,fixture-value\n");
+            assert!(import_csv(&text, 100).is_err(), "{header}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof111_tests {
+    use super::*;
+
+    #[test]
+    fn proof111_entry_canonical_extra_format_set_pin() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            let bad = format!("Ba{c}nk");
+            assert!(
+                VaultEntry::new_login(&bad, "alice", "pw", 100)
+                    .validate()
+                    .is_err(),
+                "title {c:?}"
+            );
+            assert!(
+                VaultEntry::new_login("Bank", &bad, "pw", 100)
+                    .validate()
+                    .is_err(),
+                "username {c:?}"
+            );
+            let mut entry = VaultEntry::new_login("Bank", "alice", "pw", 100);
+            entry.url = format!("https://example.com/{c}");
+            assert!(entry.validate().is_err(), "url {c:?}");
+        }
     }
 }

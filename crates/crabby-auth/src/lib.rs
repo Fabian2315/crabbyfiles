@@ -40,6 +40,7 @@
 pub mod family_gate;
 #[cfg(feature = "greetd-ipc")]
 pub mod greetd;
+pub mod lock_policy;
 pub mod passkey;
 pub mod session_lock;
 pub mod time;
@@ -53,9 +54,19 @@ pub mod time;
 /// zero-width, BOM) never belong in names, credentials or prompts
 /// shown on a login/lock surface.
 pub fn is_format_spoof(c: char) -> bool {
-    matches!(c,
-        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+        '\u{00a0}' | '\u{00ad}' | '\u{1680}' | '\u{034f}' | '\u{061c}'
+        | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{2000}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}'
+        | '\u{202a}'..='\u{202e}' | '\u{202f}' | '\u{205f}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3000}'
+        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{ffa0}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
 }
 
 pub fn initials_for(display_name: &str, fallback: &str) -> String {
@@ -64,7 +75,7 @@ pub fn initials_for(display_name: &str, fallback: &str) -> String {
     // into the avatar, and uppercase expansion is capped at one
     // scalar so initials stay at most two characters wide.
     let mut out = String::new();
-    for word in display_name.split_whitespace().take(4) {
+    for word in display_name.split_whitespace().take(64) {
         if out.chars().count() >= 2 {
             break;
         }
@@ -388,15 +399,18 @@ impl DemoAuthenticator {
 
 impl Authenticator for DemoAuthenticator {
     fn verify(&mut self, ctx: &AuthContext<'_>) -> AuthOutcome {
+        // Identities are exact: a padded or space-bearing
+        // user/session id is a different identity, not one to
+        // trim into acceptance on a login surface.
+        let identity_ok = |s: &str| {
+            !s.is_empty()
+                && !s
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || is_format_spoof(c))
+        };
         if self.reject_all
-            || ctx.user_id.trim().is_empty()
-            || ctx
-                .user_id
-                .chars()
-                .any(|c| c.is_control() || is_format_spoof(c))
-            || ctx.session_id.is_some_and(|s| {
-                s.trim().is_empty() || s.chars().any(|c| c.is_control() || is_format_spoof(c))
-            })
+            || !identity_ok(ctx.user_id)
+            || ctx.session_id.is_some_and(|s| !identity_ok(s))
             || ctx.entry_len < ctx.kind.min_len()
             || ctx.entry_len > ctx.kind.max_len()
         {
@@ -596,5 +610,118 @@ mod tests {
         assert_eq!(initials_for("Roshan Kumar Singh", "roshan"), "RK");
         assert_eq!(initials_for("", "roshan"), "R");
         assert_eq!(initials_for("", ""), "?");
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_invisible_spoof_set_and_initials_scan() {
+        for c in [
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{2061}',
+            '\u{2064}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{2800}',
+            '\u{fe0f}',
+            '\u{e0100}',
+            '\u{e0041}',
+        ] {
+            assert!(is_format_spoof(c), "{c:?} must be spoof kit");
+            let mut e = CredentialEntry::new(CredentialKind::Password);
+            assert!(!e.push(c), "{c:?} not credential input");
+        }
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        assert_eq!(
+            demo.verify(&AuthContext {
+                user_id: "user\u{2800}",
+                session_id: None,
+                kind: CredentialKind::Password,
+                entry_len: 8
+            }),
+            AuthOutcome::Rejected
+        );
+        assert_eq!(initials_for("!!! ??? ### $$$ Roshan Kumar", ""), "RK");
+    }
+    #[test]
+    fn proof93_format_spoof_extended_set() {
+        for c in [
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+        ] {
+            assert!(is_format_spoof(c), "{c:?} must be spoof kit");
+            let mut e = CredentialEntry::new(CredentialKind::Password);
+            assert!(!e.push(c), "{c:?} accepted as password char");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof106_tests {
+    use super::*;
+    #[test]
+    fn proof106_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters render as nothing/replacement and must not
+        // split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_format_spoof(c), "{c:?} must be format-spoof");
+        }
+        assert!(!(is_format_spoof('a')));
+    }
+    #[test]
+    fn proof140_demo_identity_is_exact_not_padded() {
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        let base = AuthContext {
+            user_id: "alice",
+            session_id: Some("crabby-shell"),
+            kind: CredentialKind::Password,
+            entry_len: 8,
+        };
+        assert_eq!(demo.verify(&base), AuthOutcome::Accepted);
+        for user_id in [" alice", "alice ", "al ice", "\talice"] {
+            assert_eq!(
+                demo.verify(&AuthContext { user_id, ..base }),
+                AuthOutcome::Rejected,
+                "{user_id:?}"
+            );
+        }
+        for session_id in [
+            Some(" crabby-shell"),
+            Some("crabby shell"),
+            Some("crabby-shell "),
+        ] {
+            assert_eq!(
+                demo.verify(&AuthContext { session_id, ..base }),
+                AuthOutcome::Rejected,
+                "{session_id:?}"
+            );
+        }
     }
 }

@@ -70,6 +70,7 @@ pub enum SecretKind {
     GitlabToken,
     SlackToken,
     Jwt,
+    PrefixedToken,
     Authorization,
     UrlPassword,
     EnvAssignment,
@@ -86,6 +87,7 @@ impl SecretKind {
             SecretKind::GitlabToken => "gitlab-token",
             SecretKind::SlackToken => "slack-token",
             SecretKind::Jwt => "jwt",
+            SecretKind::PrefixedToken => "prefixed-token",
             SecretKind::Authorization => "authorization",
             SecretKind::UrlPassword => "url-password",
             SecretKind::EnvAssignment => "env-assignment",
@@ -150,11 +152,46 @@ const SECRET_KEYWORDS: &[&str] = &[
     "session_key",
     "encryption_key",
     "signing_key",
+    "passphrase",
+    "passcode",
+    "cookie",
+    "database_url",
+    // No-underscore spellings and signed-URL names (proof
+    // 17): `PrivateKey=`/`AccountKey=` contain neither a
+    // keyword above nor an `_key` suffix, and a signature
+    // query parameter is a bearer credential.
+    "privatekey",
+    "accountkey",
+    "signature",
 ];
 
 fn is_secret_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    SECRET_KEYWORDS.iter().any(|k| lower.contains(k)) || lower.ends_with("_key") || lower == "key"
+    if SECRET_KEYWORDS.iter().any(|k| lower.contains(k))
+        || lower.ends_with("_key")
+        || lower == "key"
+    {
+        return true;
+    }
+    // Short names match as whole segments only, so
+    // `auth=`/`session=`/`dsn=` redact but `author=` and
+    // `session_count=`-style neighbours are judged by
+    // their other segments (proof 14).
+    lower.split(['_', '-', '.']).any(|segment| {
+        matches!(
+            segment,
+            "auth"
+                | "authorization"
+                | "bearer"
+                | "session"
+                | "dsn"
+                | "passwd"
+                | "pwd"
+                | "pass"
+                | "sig"
+                | "key"
+        )
+    })
 }
 
 /// A candidate span found by a detector: char range + kind.
@@ -235,9 +272,7 @@ pub fn redact(input: &str) -> RedactionReport {
 
 fn push_clean(out: &mut String, chars: &[char], stripped: &mut usize) {
     for &c in chars {
-        if (c.is_control() && c != '\n' && c != '\t')
-            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{feff}')
-        {
+        if (c.is_control() && c != '\n' && c != '\t') || crate::proof3::is_spoof_format(c) {
             *stripped = stripped.saturating_add(1);
         } else {
             out.push(c);
@@ -357,6 +392,18 @@ fn detect_prefixed_tokens(chars: &[char], out: &mut Vec<Candidate>) {
         ("xoxa-", SecretKind::SlackToken, 20),
         ("xoxr-", SecretKind::SlackToken, 20),
         ("xoxs-", SecretKind::SlackToken, 20),
+        // Modern provider prefixes env_model already knew
+        // (proof24): bare values leaked verbatim without an
+        // assignment keyword nearby.
+        ("sk_live_", SecretKind::PrefixedToken, 24),
+        ("rk_live_", SecretKind::PrefixedToken, 24),
+        ("sk-", SecretKind::PrefixedToken, 24),
+        ("hf_", SecretKind::PrefixedToken, 24),
+        ("npm_", SecretKind::PrefixedToken, 24),
+        ("pypi-", SecretKind::PrefixedToken, 24),
+        ("dop_v1_", SecretKind::PrefixedToken, 24),
+        ("shpat_", SecretKind::PrefixedToken, 24),
+        ("AIza", SecretKind::PrefixedToken, 30),
     ];
     let mut i = 0;
     while i < chars.len() {
@@ -431,24 +478,73 @@ fn detect_jwt(chars: &[char], out: &mut Vec<Candidate>) {
     }
 }
 
-/// `Authorization: Bearer <v>` / `Basic <v>`, and bare
-/// `Bearer <v>` (common in curl -v output).
+/// `Authorization: Bearer <v>` / `Basic <v>`, bare
+/// `Bearer <v>` (common in curl -v output), and whole
+/// credential headers. Proof 17: a cookie header's later
+/// pairs, a non-Bearer/Basic scheme (`Token <v>`), a tab or
+/// doubled space after the scheme, and a quoted bearer
+/// value all leaked, so header values redact to end of
+/// line and scheme whitespace/quotes are flexible.
 fn detect_authorization(chars: &[char], out: &mut Vec<Candidate>) {
     let mut i = 0;
     while i < chars.len() {
-        for scheme in ["Bearer ", "Basic "] {
-            if starts_with_ci_at(chars, i, scheme) && word_boundary_before(chars, i) {
-                let value_start = i + scheme.len();
-                let end = take_token(chars, value_start);
-                if end - value_start >= 8 {
-                    out.push(Candidate {
-                        start: value_start,
-                        end,
-                        kind: SecretKind::Authorization,
-                    });
-                    i = end;
+        if word_boundary_before(chars, i) {
+            for header in [
+                "authorization",
+                "proxy-authorization",
+                "cookie",
+                "set-cookie",
+            ] {
+                if starts_with_ci_at(chars, i, header) {
+                    let mut j = i + header.len();
+                    while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+                        j += 1;
+                    }
+                    if j < chars.len() && chars[j] == ':' {
+                        j += 1;
+                        while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+                            j += 1;
+                        }
+                        let mut end = j;
+                        while end < chars.len() && chars[end] != '\n' && chars[end] != '\r' {
+                            end += 1;
+                        }
+                        if end - j >= MIN_SECRET_CHARS {
+                            out.push(Candidate {
+                                start: j,
+                                end,
+                                kind: SecretKind::Authorization,
+                            });
+                            i = end;
+                        }
+                    }
+                    break;
                 }
-                break;
+            }
+            for scheme in ["Bearer", "Basic"] {
+                if starts_with_ci_at(chars, i, scheme) {
+                    let mut value_start = i + scheme.len();
+                    let mut spaces = 0usize;
+                    while value_start < chars.len()
+                        && (chars[value_start] == ' ' || chars[value_start] == '\t')
+                    {
+                        value_start += 1;
+                        spaces += 1;
+                    }
+                    if spaces > 0 {
+                        if let Some((start, end)) = value_span_quoted(chars, value_start) {
+                            if end - start >= MIN_SECRET_CHARS {
+                                out.push(Candidate {
+                                    start,
+                                    end,
+                                    kind: SecretKind::Authorization,
+                                });
+                                i = end;
+                            }
+                        }
+                    }
+                    break;
+                }
             }
         }
         i += 1;
@@ -463,30 +559,49 @@ fn detect_url_passwords(chars: &[char], out: &mut Vec<Candidate>) {
             let authority_start = i + 3;
             let mut j = authority_start;
             let mut colon = None;
+            let mut last_at = None;
             // No authority-length cap: giving up mid-password
-            // would emit it in clear. The scan stops at the
-            // first authority terminator, so it stays linear.
+            // would emit it in clear. The password runs to
+            // the *last* '@' in the authority (proof 19: a
+            // password containing '@' leaked its tail), and
+            // a '/' inside the password does not end it when
+            // a later '@' in the token confirms userinfo
+            // (a numeric port segment is not a password).
             while j < chars.len() {
                 match chars[j] {
-                    '@' => break,
-                    ':' if colon.is_none() => colon = Some(j),
-                    '/' | '?' | '#' | ' ' | '\n' | '\t' | '"' | '\'' => {
-                        colon = None;
-                        break;
+                    '@' => last_at = Some(j),
+                    ':' if colon.is_none() && last_at.is_none() => colon = Some(j),
+                    '/' | '?' | '#' => {
+                        if last_at.is_some() {
+                            break;
+                        }
+                        match colon {
+                            Some(c)
+                                if c + 1 < j
+                                    && !chars[c + 1..j].iter().all(|ch| ch.is_ascii_digit()) =>
+                            {
+                                // Possible slash-in-password:
+                                // keep scanning the token for
+                                // the userinfo '@'.
+                            }
+                            _ => {
+                                colon = None;
+                                break;
+                            }
+                        }
                     }
+                    ' ' | '\n' | '\t' | '"' | '\'' | '<' | '>' => break,
                     _ => {}
                 }
                 j += 1;
             }
-            if j < chars.len() && chars[j] == '@' {
-                if let Some(colon) = colon {
-                    if j - colon - 1 >= 1 {
-                        out.push(Candidate {
-                            start: colon + 1,
-                            end: j,
-                            kind: SecretKind::UrlPassword,
-                        });
-                    }
+            if let (Some(colon), Some(at)) = (colon, last_at) {
+                if at > colon + 1 {
+                    out.push(Candidate {
+                        start: colon + 1,
+                        end: at,
+                        kind: SecretKind::UrlPassword,
+                    });
                 }
             }
             i = j.max(i + 3);
@@ -506,24 +621,26 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
         if starts_with_at(chars, i, "--") && word_boundary_before(chars, i) {
             let name_start = i + 2;
             let mut j = name_start;
-            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '-') {
+            // Underscore flag names (--api_key) are one
+            // name (proof 19: stopping at '_' judged "api").
+            while j < chars.len()
+                && (chars[j].is_ascii_alphanumeric() || chars[j] == '-' || chars[j] == '_')
+            {
                 j += 1;
             }
             let name: String = chars[name_start..j].iter().collect();
             if is_secret_name(&name) {
                 let mut value_start = j;
                 if value_start < chars.len() && chars[value_start] == '=' {
-                    value_start += 1;
+                    // --token= value: whitespace after '='
+                    // is spelling, not an empty value.
+                    value_start = skip_value_ws(chars, value_start + 1);
                 } else {
-                    while value_start < chars.len()
-                        && (chars[value_start] == ' ' || chars[value_start] == '\t')
-                    {
-                        value_start += 1;
-                    }
+                    value_start = skip_value_ws(chars, value_start);
                 }
-                if let Some(end) = value_span(chars, value_start) {
+                if let Some((start, end)) = value_span_quoted(chars, value_start) {
                     out.push(Candidate {
-                        start: value_start,
+                        start,
                         end,
                         kind: SecretKind::CliFlag,
                     });
@@ -543,35 +660,56 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
                 j += 1;
             }
             let name: String = chars[i..j].iter().collect();
-            // JSON-quoted name: "api_key": value
-            let j = if j + 1 < chars.len() && chars[j] == '"' && chars[j + 1] == ':' {
+            // JSON-quoted name: "api_key": value (single
+            // quotes too, proof 19).
+            let j = if j + 1 < chars.len()
+                && (chars[j] == '"' || chars[j] == '\'')
+                && chars[j + 1] == ':'
+            {
                 j + 1
             } else {
                 j
             };
             if is_secret_name(&name) && j < chars.len() {
-                let mut value_start = None;
-                if chars[j] == '=' {
-                    value_start = Some(j + 1);
-                } else if chars[j] == ':' {
-                    let mut k = j + 1;
-                    while k < chars.len() && (chars[k] == ' ' || chars[k] == '\t') {
-                        k += 1;
+                // `NAME = value`, `NAME= value` and compact
+                // `name:value` leaked whole (proof 17): the
+                // name is already judged secret-y, so
+                // whitespace around the separator and a
+                // colon with no following space still count.
+                let mut sep = j;
+                while sep < chars.len() && (chars[sep] == ' ' || chars[sep] == '\t') {
+                    sep += 1;
+                }
+                // XML element form <password>value</...>
+                // (proof24): '>' after a secret-y tag name
+                // introduces the value, which runs to '<'.
+                if i > 0 && chars[i - 1] == '<' && sep < chars.len() && chars[sep] == '>' {
+                    let start = sep + 1;
+                    let mut end = start;
+                    while end < chars.len() && chars[end] != '<' {
+                        end += 1;
                     }
-                    // `password: hunter2` yes; `password:` alone no.
-                    if k > j + 1 || (k < chars.len() && chars[k] == '"') {
+                    if end - start >= MIN_SECRET_CHARS {
+                        out.push(Candidate {
+                            start,
+                            end,
+                            kind: SecretKind::KeywordValue,
+                        });
+                        i = end;
+                        continue;
+                    }
+                }
+                let mut value_start = None;
+                if sep < chars.len() && (chars[sep] == '=' || chars[sep] == ':') {
+                    let k = skip_value_ws(chars, sep + 1);
+                    if k < chars.len() {
                         value_start = Some(k);
                     }
                 }
-                if let Some(mut vs) = value_start {
-                    // Skip an opening quote; redact inside it.
-                    let quoted = vs < chars.len() && (chars[vs] == '"' || chars[vs] == '\'');
-                    if quoted {
-                        vs += 1;
-                    }
-                    if let Some(end) = value_span(chars, vs) {
+                if let Some(vs) = value_start {
+                    if let Some((start, end)) = value_span_quoted(chars, vs) {
                         out.push(Candidate {
-                            start: vs,
+                            start,
                             end,
                             kind: if name.chars().all(|c| !c.is_ascii_lowercase()) {
                                 SecretKind::EnvAssignment
@@ -591,6 +729,102 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
     }
 }
 
+/// Whitespace between a secret name/flag and its value,
+/// including one newline + indentation (YAML block form,
+/// flag value on the next line; proof 19).
+fn skip_value_ws(chars: &[char], mut at: usize) -> usize {
+    while at < chars.len() && (chars[at] == ' ' || chars[at] == '\t' || chars[at] == '\r') {
+        at += 1;
+    }
+    if at < chars.len() && chars[at] == '\n' {
+        at += 1;
+        while at < chars.len() && (chars[at] == ' ' || chars[at] == '\t') {
+            at += 1;
+        }
+    }
+    at
+}
+
+/// Value span honouring quotes: `"correct horse battery"`
+/// is one value, spaces included (proof round 11: the
+/// unquoted span stopped at the first space, leaking the
+/// rest of a quoted secret). Returns the span *inside*
+/// the quotes so the quotes themselves survive. An
+/// unterminated quote runs to end of input — over-redact
+/// rather than leak.
+fn value_span_quoted(chars: &[char], at: usize) -> Option<(usize, usize)> {
+    // JSON array value: {"api_key": ["..."]} — the secret
+    // is the quoted element, not the bracket (proof23).
+    if at < chars.len() && chars[at] == '[' {
+        // Every quoted element, not just the first
+        // (proof24): the span runs first-element-start to
+        // last-element-end so later elements cannot leak.
+        let mut i = at + 1;
+        let mut span: Option<(usize, usize)> = None;
+        while i < chars.len() && chars[i] != ']' {
+            if chars[i] == '"' || chars[i] == '\'' {
+                match value_span_quoted(chars, i) {
+                    Some((start, end)) => {
+                        span = Some(match span {
+                            None => (start, end),
+                            Some((first, _)) => (first, end),
+                        });
+                        i = end + 1;
+                        continue;
+                    }
+                    None => {
+                        let quote = chars[i];
+                        i += 1;
+                        while i < chars.len() && chars[i] != quote && chars[i] != ']' {
+                            i += 1;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+            if !chars[i].is_whitespace() && chars[i] != ',' {
+                break;
+            }
+            i += 1;
+        }
+        return span;
+    }
+    if at < chars.len() && (chars[at] == '"' || chars[at] == '\'') {
+        let quote = chars[at];
+        let start = at + 1;
+        let mut end = start;
+        // A quoted value is one value across newlines
+        // (proof 19: stopping at '\n' leaked line two).
+        while end < chars.len() && chars[end] != quote {
+            // Backslash escapes the next char inside double
+            // quotes; it does not end the value.
+            if quote == '"' && chars[end] == '\\' && end + 1 < chars.len() {
+                end += 1;
+            }
+            end += 1;
+        }
+        if end - start < MIN_SECRET_CHARS {
+            return None;
+        }
+        let lower: String = chars[start..end]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if matches!(
+            lower.trim(),
+            "null" | "true" | "false" | "none" | "undefined" | "changeme" | "example"
+        ) || starts_with_at(chars, start, "[REDACTED")
+            || starts_with_at(chars, start, "${")
+        {
+            return None;
+        }
+        Some((start, end))
+    } else {
+        value_span(chars, at).map(|end| (at, end))
+    }
+}
+
 /// Span of a value starting at `at`: up to whitespace/quote/
 /// delimiter, at least [`MIN_SECRET_CHARS`], not a placeholder
 /// or obvious non-secret (`null`, `true`, `${VAR}`, `***`).
@@ -606,7 +840,11 @@ fn value_span(chars: &[char], at: usize) -> Option<usize> {
     let mut end = at;
     while end < chars.len() {
         let c = chars[end];
-        if c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>') {
+        // ',' and ';' are value characters, not terminators:
+        // stopping there emitted the tail in clear (proof
+        // 14). Over-redacting a trailing delimiter is the
+        // safe direction.
+        if c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | '<' | '>') {
             break;
         }
         end += 1;
@@ -647,10 +885,13 @@ pub fn summary(report: &RedactionReport) -> String {
             report.input_chars
         );
     }
+    // Forged by_kind labels sanitised/bounded and the
+    // list capped (proof16 supplement).
     let kinds: Vec<String> = report
         .by_kind
         .iter()
-        .map(|(name, n)| format!("{name}×{n}"))
+        .take(16)
+        .map(|(name, n)| format!("{}×{n}", crate::host_osc::sanitize_host_text(name, 32)))
         .collect();
     format!(
         "redaction: {} secret(s) removed from {} char(s) [{}], {} control(s) stripped{}",

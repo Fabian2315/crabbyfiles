@@ -38,6 +38,7 @@
 //! directory, so a failed or interrupted save never truncates
 //! the previous project.
 
+use crate::canonical::{is_format_control, is_invisible_name_char};
 use crate::canvas::{Canvas, MAX_CANVAS_DIM};
 use crate::document::{sanitize_layer_name, Adjustment, BlendMode, Document, Layer, TextObject};
 use crate::text_tool::{clamp_text_size, TEXT_MAX_CHARS};
@@ -81,6 +82,12 @@ fn magic_version(bytes: &[u8]) -> Option<(u32, usize)> {
     let rest = bytes.strip_prefix(b"CRABBYPAINT")?;
     let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
     if digits == 0 || rest.get(digits) != Some(&b'\n') {
+        return None;
+    }
+    // Canonical spelling only (proof round 10):
+    // `CRABBYPAINT03` is not a version any encoder wrote,
+    // and must not be reinterpreted as v3.
+    if digits > 1 && rest[0] == b'0' {
         return None;
     }
     // Saturate instead of failing: a version with more
@@ -143,59 +150,123 @@ fn adjustment_to_tag(adjustment: Option<Adjustment>) -> (u8, f32, f32) {
 }
 
 fn adjustment_from_tag(tag: u8, p1: f32, p2: f32) -> Result<Option<Adjustment>, String> {
+    // Refuse, never repair (proof round 14): the encoder
+    // stores sanitized parameters with unused slots exactly
+    // 0.0, so a file carrying NaN/out-of-range/fractional
+    // counts or nonzero unused params was not written by
+    // this format — clamping it would silently load a
+    // different adjustment than the file claims.
+    let count = |v: f32, lo: u32, hi: u32| -> Result<u32, String> {
+        if v.is_finite() && v.fract() == 0.0 && v >= lo as f32 && v <= hi as f32 {
+            Ok(v as u32)
+        } else {
+            Err(format!(
+                "project adjustment kind {tag} count {v} is not an integer in {lo}..={hi}"
+            ))
+        }
+    };
+    let unused = |v: f32| -> Result<(), String> {
+        if v.to_bits() == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "project adjustment kind {tag} carries a nonzero unused parameter"
+            ))
+        }
+    };
     let adjustment = match tag {
-        0 => None,
-        1 => Some(Adjustment::Invert),
-        2 => Some(Adjustment::Grayscale),
-        3 => Some(Adjustment::Sepia),
+        0 => {
+            unused(p1)?;
+            unused(p2)?;
+            None
+        }
+        1 => {
+            unused(p1)?;
+            unused(p2)?;
+            Some(Adjustment::Invert)
+        }
+        2 => {
+            unused(p1)?;
+            unused(p2)?;
+            Some(Adjustment::Grayscale)
+        }
+        3 => {
+            unused(p1)?;
+            unused(p2)?;
+            Some(Adjustment::Sepia)
+        }
         4 => Some(Adjustment::BrightnessContrast {
             brightness: p1,
             contrast: p2,
         }),
-        5 => Some(Adjustment::Saturation { scale: p1 }),
-        6 => Some(Adjustment::HueShift { degrees: p1 }),
+        5 => {
+            unused(p2)?;
+            Some(Adjustment::Saturation { scale: p1 })
+        }
+        6 => {
+            unused(p2)?;
+            Some(Adjustment::HueShift { degrees: p1 })
+        }
         7 => Some(Adjustment::Levels {
             black: p1,
             white: p2,
         }),
-        8 => Some(Adjustment::Gamma { gamma: p1 }),
-        // Non-finite counts fall back via sanitized() clamps
-        // only after a finite cast; guard NaN/inf here so a
-        // crafted file cannot smuggle them into the cast.
-        9 => Some(Adjustment::Posterize {
-            levels: if p1.is_finite() {
-                p1.round().clamp(0.0, 1_000_000.0) as u32
-            } else {
-                2
-            },
-        }),
-        10 => Some(Adjustment::Threshold {
-            level: if p1.is_finite() {
-                p1.round().clamp(0.0, 1_000_000.0) as u32
-            } else {
-                128
-            },
-        }),
-        11 => Some(Adjustment::Blur),
-        12 => Some(Adjustment::Sharpen),
-        13 => Some(Adjustment::Emboss),
-        14 => Some(Adjustment::EdgeDetect),
-        15 => Some(Adjustment::Pixelate {
-            block: if p1.is_finite() {
-                p1.round().clamp(0.0, 1_000_000.0) as u32
-            } else {
-                8
-            },
-        }),
-        16 => Some(Adjustment::AutoLevels { clip_fraction: p1 }),
-        17 => Some(Adjustment::GaussianBlur { sigma: p1 }),
-        18 => Some(Adjustment::Median {
-            radius: if p1.is_finite() {
-                p1.round().clamp(0.0, 1_000_000.0) as u32
-            } else {
-                1
-            },
-        }),
+        8 => {
+            unused(p2)?;
+            Some(Adjustment::Gamma { gamma: p1 })
+        }
+        9 => {
+            unused(p2)?;
+            Some(Adjustment::Posterize {
+                levels: count(p1, 2, 255)?,
+            })
+        }
+        10 => {
+            unused(p2)?;
+            Some(Adjustment::Threshold {
+                level: count(p1, 0, 255)?,
+            })
+        }
+        11 => {
+            unused(p1)?;
+            unused(p2)?;
+            Some(Adjustment::Blur)
+        }
+        12 => {
+            unused(p1)?;
+            unused(p2)?;
+            Some(Adjustment::Sharpen)
+        }
+        13 => {
+            unused(p1)?;
+            unused(p2)?;
+            Some(Adjustment::Emboss)
+        }
+        14 => {
+            unused(p1)?;
+            unused(p2)?;
+            Some(Adjustment::EdgeDetect)
+        }
+        15 => {
+            unused(p2)?;
+            Some(Adjustment::Pixelate {
+                block: count(p1, 2, 256)?,
+            })
+        }
+        16 => {
+            unused(p2)?;
+            Some(Adjustment::AutoLevels { clip_fraction: p1 })
+        }
+        17 => {
+            unused(p2)?;
+            Some(Adjustment::GaussianBlur { sigma: p1 })
+        }
+        18 => {
+            unused(p2)?;
+            Some(Adjustment::Median {
+                radius: count(p1, 1, 3)?,
+            })
+        }
         19 => Some(Adjustment::Vignette {
             strength: p1,
             feather: p2,
@@ -206,9 +277,17 @@ fn adjustment_from_tag(tag: u8, p1: f32, p2: f32) -> Result<Option<Adjustment>, 
             ))
         }
     };
-    // Sanitized on load: out-of-range / non-finite parameters
-    // in a hand-crafted file clamp instead of poisoning flatten.
-    Ok(adjustment.map(|a| a.sanitized()))
+    // Float parameters must already be in sanitized form:
+    // anything sanitized() would move (NaN, out of range,
+    // hue past a full turn, levels black >= white) refuses.
+    if let Some(a) = adjustment {
+        if a.sanitized() != a {
+            return Err(format!(
+                "project adjustment kind {tag} parameters are not in canonical form"
+            ));
+        }
+    }
+    Ok(adjustment)
 }
 
 /// Checked encoder: refuse a document that [`decode_project`]
@@ -218,10 +297,13 @@ fn adjustment_from_tag(tag: u8, p1: f32, p2: f32) -> Result<Option<Adjustment>, 
 /// could report success for a project that never opens again
 /// — e.g. more than 512 text objects on one layer, which the
 /// GUI happily accumulates. Values the format stores in a
-/// narrower form (long names/families, opacity milli-units,
-/// clamped text size, sanitized adjustment parameters, an
-/// out-of-range active index) are normalized by the encoder
-/// and are not errors here.
+/// narrower form (opacity milli-units) is normalized by
+/// the encoder and is not an error here; values it would
+/// clamp, truncate or sanitise into a different document
+/// (opacity outside 0..=1, over-long or unsanitised
+/// names/families, invalid adjustment parameters,
+/// adjustment-layer or alpha-0 stored pixels) are refused
+/// (proof rounds 10 and 24).
 pub fn try_encode_project(doc: &Document) -> Result<Vec<u8>, String> {
     validate_document(doc)?;
     Ok(encode_project(doc))
@@ -233,9 +315,13 @@ pub fn try_encode_project(doc: &Document) -> Result<Vec<u8>, String> {
 /// checked encoder reject them. Newline is allowed in text
 /// content only.
 fn has_forbidden_chars(s: &str, allow_newline: bool) -> bool {
+    // Text content: canonical format set. Names/families
+    // (allow_newline == false): also variation selectors
+    // and fillers, like every other name sanitizer.
     s.chars().any(|c| {
         (c.is_control() && !(allow_newline && c == '\n'))
-            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            || is_format_control(c)
+            || (!allow_newline && is_invisible_name_char(c))
     })
 }
 
@@ -249,6 +335,13 @@ fn validate_document(doc: &Document) -> Result<(), String> {
     if doc.layers.is_empty() || doc.layers.len() > MAX_LAYERS as usize {
         return Err(format!(
             "document layer count {} cannot be saved as a project (limit {MAX_LAYERS})",
+            doc.layers.len()
+        ));
+    }
+    if doc.active >= doc.layers.len() {
+        return Err(format!(
+            "document active layer {} is out of range for {} layers",
+            doc.active,
             doc.layers.len()
         ));
     }
@@ -269,6 +362,19 @@ fn validate_document(doc: &Document) -> Result<(), String> {
                 layer.name
             ));
         }
+        // The decoder refuses names it would rewrite, and
+        // the encoder truncates past MAX_NAME: refuse here
+        // instead of saving a document that reopens with a
+        // different layer name (proof round 10).
+        if layer.name.is_empty()
+            || layer.name.len() > MAX_NAME
+            || sanitize_layer_name(&layer.name) != layer.name
+        {
+            return Err(format!(
+                "layer name {:?} cannot be saved as a project name",
+                layer.name
+            ));
+        }
         if layer.canvas.width != doc.width
             || layer.canvas.height != doc.height
             || layer.canvas.pixels.len() as u64 != pixels_per_layer
@@ -278,8 +384,11 @@ fn validate_document(doc: &Document) -> Result<(), String> {
                 layer.name
             ));
         }
-        if !layer.opacity.is_finite() {
-            return Err(format!("layer {:?} opacity is not finite", layer.name));
+        if !layer.opacity.is_finite() || !(0.0..=1.0).contains(&layer.opacity) {
+            return Err(format!(
+                "layer {:?} opacity {} is outside 0..=1 and cannot be saved",
+                layer.name, layer.opacity
+            ));
         }
         if let Some(mask) = &layer.mask {
             if mask.len() as u64 != pixels_per_layer {
@@ -292,6 +401,39 @@ fn validate_document(doc: &Document) -> Result<(), String> {
         if layer.adjustment.is_some() && !layer.text_objects.is_empty() {
             return Err(format!(
                 "adjustment layer {:?} carries text objects, which the format cannot store",
+                layer.name
+            ));
+        }
+        // The checked encoder must not sanitise an invalid
+        // adjustment into a different effect (proof24; the
+        // decoder already refuses non-canonical parameters,
+        // and flatten refuses a visible invalid adjustment).
+        if layer.adjustment.is_some_and(|a| !a.is_valid()) {
+            return Err(format!(
+                "adjustment layer {:?} parameters are outside their documented ranges",
+                layer.name
+            ));
+        }
+        // An adjustment layer holds no pixels: stored ones
+        // are invisible in every export and would resurface
+        // on conversion (proof24).
+        if layer.adjustment.is_some() && layer.canvas.pixels.iter().any(|&px| px != 0) {
+            return Err(format!(
+                "adjustment layer {:?} carries canvas pixels",
+                layer.name
+            ));
+        }
+        // Alpha-0 stored RGB is not a colour; saving it
+        // verbatim preserved invisible data every other
+        // boundary canonicalises (proof24).
+        if layer
+            .canvas
+            .pixels
+            .iter()
+            .any(|&px| px >> 24 == 0 && px != 0)
+        {
+            return Err(format!(
+                "layer {:?} carries alpha-0 stored RGB pixels",
                 layer.name
             ));
         }
@@ -313,11 +455,19 @@ fn validate_document(doc: &Document) -> Result<(), String> {
             if has_forbidden_chars(&obj.text, true) || has_forbidden_chars(&obj.family, false) {
                 return Err("a text object carries control characters and cannot be saved".into());
             }
+            if obj.family.len() > MAX_FAMILY_BYTES {
+                return Err(
+                    "a text object family name is too long to save without truncation".into(),
+                );
+            }
             if !obj.size.is_finite() || obj.size != clamp_text_size(obj.size) {
                 return Err("a text object size is out of range".into());
             }
             if obj.is_blank() {
                 return Err("a blank text object cannot be saved in a project".into());
+            }
+            if obj.color >> 24 == 0 && obj.color != 0 {
+                return Err("a text object colour carries alpha-0 stored RGB".into());
             }
             if obj.text.chars().count() > TEXT_MAX_CHARS {
                 return Err(format!(
@@ -352,6 +502,9 @@ fn validate_document(doc: &Document) -> Result<(), String> {
             if obj.raster.pixels.len() as u64 != raster_pixels {
                 return Err("a text object raster size does not match its dimensions".into());
             }
+            if obj.raster.pixels.iter().any(|&px| px >> 24 == 0 && px != 0) {
+                return Err("a text object raster carries alpha-0 stored RGB".into());
+            }
             total_pixels += raster_pixels;
             if total_pixels > MAX_TOTAL_PIXELS {
                 return Err("document text rasters are too large to save safely".into());
@@ -378,7 +531,11 @@ pub fn encode_project(doc: &Document) -> Vec<u8> {
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&doc.width.to_le_bytes());
     out.extend_from_slice(&doc.height.to_le_bytes());
-    out.extend_from_slice(&(doc.active as u32).to_le_bytes());
+    // Clamp, never wrap: `active as u32` turned 1<<32
+    // into layer 0, silently reselecting a different
+    // layer on decode (proof round 7).
+    let active = doc.active.min(doc.layers.len().saturating_sub(1));
+    out.extend_from_slice(&(active as u32).to_le_bytes());
     out.extend_from_slice(&(doc.layers.len() as u32).to_le_bytes());
     out.extend_from_slice(&doc.next_text_id.to_le_bytes());
     for layer in &doc.layers {
@@ -625,14 +782,16 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
         }
         let raw_name = String::from_utf8(r.take(name_len)?.to_vec())
             .map_err(|_| "project layer name is not UTF-8".to_string())?;
-        // Same sanitization as rename: control/bidi chars
-        // never reach the GUI status line.
+        // Refuse, never repair (proof round 10): a name
+        // the sanitizer would rewrite (control/bidi chars,
+        // padding, empty) is not a name any encoder wrote;
+        // silently renaming can collide two layers into
+        // one identity, exactly as family names are
+        // already refused below.
         let name = sanitize_layer_name(&raw_name);
-        let name = if name.is_empty() {
-            "Layer".to_string()
-        } else {
-            name
-        };
+        if name.is_empty() || name != raw_name {
+            return Err("project layer name is not in sanitised form".into());
+        }
         let visible = r.bool("layer visibility")?;
         let opacity_milli = r.u16()?;
         if opacity_milli > 1000 {
@@ -682,7 +841,13 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
                     ));
                 }
                 let (x, y) = (r.f32()?, r.f32()?);
-                let size = clamp_text_size(r.f32()?);
+                // Refuse a size the clamp would move, as
+                // the checked encoder does; NaN used to
+                // decode as a plausible 32px.
+                let size = r.f32()?;
+                if !size.is_finite() || size != clamp_text_size(size) {
+                    return Err("project text object size is out of range".into());
+                }
                 let (bw, bh) = (r.f32()?, r.f32()?);
                 if ![x, y, bw, bh]
                     .iter()
@@ -694,6 +859,9 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
                 }
                 let bold = r.bool("text bold")?;
                 let color = r.u32()?;
+                if color >> 24 == 0 && color != 0 {
+                    return Err("project text colour carries alpha-0 stored RGB".into());
+                }
                 let family_len = r.u16()? as usize;
                 if family_len > MAX_FAMILY_BYTES {
                     return Err("project text family name too long".into());
@@ -744,6 +912,9 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
                         raw[i * 4..i * 4 + 4].try_into().unwrap(),
                     ));
                 }
+                if rpixels.iter().any(|&px| px >> 24 == 0 && px != 0) {
+                    return Err("project text raster carries alpha-0 stored RGB".into());
+                }
                 let near = (raster_origin_x as f32) < x + bw + 4096.0
                     && (raster_origin_x as f32 + rw as f32) > x - 4096.0
                     && (raster_origin_y as f32) < y + bh + 4096.0
@@ -780,6 +951,12 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
         if adjustment.is_some() && !text_objects.is_empty() {
             return Err("project adjustment layer carries text objects".into());
         }
+        if adjustment.is_some() && canvas.pixels.iter().any(|&px| px != 0) {
+            return Err("project adjustment layer carries canvas pixels".into());
+        }
+        if canvas.pixels.iter().any(|&px| px >> 24 == 0 && px != 0) {
+            return Err("project layer carries alpha-0 stored RGB pixels".into());
+        }
         layers.push(Layer {
             name,
             canvas,
@@ -807,10 +984,16 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
         // that can never save or take new text.
         return Err("project text-object id counter is exhausted".into());
     }
+    if active >= layers.len() {
+        return Err(format!(
+            "project active layer {active} is out of range for {} layers",
+            layers.len()
+        ));
+    }
     Ok(Document {
         width,
         height,
-        active: active.min(layers.len() - 1),
+        active,
         layers,
         next_text_id: next_text_id.max(max_id + 1).max(1),
     })
@@ -993,13 +1176,10 @@ mod tests {
             let (tag, p1, p2) = adjustment_to_tag(Some(adjustment));
             assert_eq!(adjustment_from_tag(tag, p1, p2).unwrap(), Some(adjustment));
         }
-        // Unknown kinds and poisoned parameters are handled
-        // honestly: error for the kind, clamp for the params.
+        // Unknown kinds and poisoned parameters refuse
+        // (proof round 14: refuse, never repair).
         assert!(adjustment_from_tag(99, 0.0, 0.0).is_err());
-        assert_eq!(
-            adjustment_from_tag(5, f32::NAN, 0.0).unwrap(),
-            Some(Adjustment::Saturation { scale: 1.0 })
-        );
+        assert!(adjustment_from_tag(5, f32::NAN, 0.0).is_err());
     }
 
     #[test]
@@ -1066,7 +1246,11 @@ mod tests {
         // 255 ASCII bytes + a 3-byte character straddling the
         // 256-byte cap: a byte-wise cut would split it.
         doc.layers[0].name = format!("{}\u{2014}tail", "a".repeat(255));
-        let back = decode_project(&try_encode_project(&doc).unwrap()).unwrap();
+        // Checked encoder refuses (proof round 10: no
+        // silent truncation); the unchecked encoder still
+        // truncates on a char boundary.
+        assert!(try_encode_project(&doc).is_err());
+        let back = decode_project(&encode_project(&doc)).unwrap();
         assert_eq!(back.layers[0].name, "a".repeat(255));
     }
 
@@ -1226,7 +1410,8 @@ mod tests {
             .unwrap_err()
             .contains("dimensions"));
         // Bidi override in a layer name: encoder refuses,
-        // decoder sanitizes a crafted file.
+        // and so does the decoder for a crafted file
+        // (proof round 10: refuse, never repair).
         let mut doc = sample();
         doc.layers[0].name = "Sky\u{202e}line".into();
         assert!(try_encode_project(&doc).is_err());
@@ -1237,8 +1422,7 @@ mod tests {
         // Replace "12" with U+202E (3 bytes) is length-changing;
         // instead patch first char to a control byte.
         let patched = patched(bytes, at, &[0x07]);
-        let back = decode_project(&patched).unwrap();
-        assert_eq!(back.layers[0].name, "kyline12");
+        assert!(decode_project(&patched).is_err());
         // Text size NaN / out of range refused at save.
         let mut doc = Document::new(8, 6, 0xffff_ffff);
         let mut obj = text_object(1);
@@ -1298,7 +1482,7 @@ mod tests {
     }
 
     #[test]
-    fn proof_adjustment_tag_corpus_sanitizes_and_roundtrips() {
+    fn proof_adjustment_tag_corpus_refuses_or_roundtrips() {
         let params = [
             0.0f32,
             -0.0,
@@ -1335,7 +1519,9 @@ mod tests {
                             );
                         }
                         Ok(None) => assert_eq!(tag, 0),
-                        Err(_) => assert!(tag > 19, "tag {tag} refused"),
+                        // Non-canonical parameters refuse
+                        // (proof round 14).
+                        Err(_) => {}
                     }
                 }
             }
@@ -1397,6 +1583,9 @@ mod tests {
             let mut doc = Document::new(w, h, 0);
             for p in &mut doc.layers[0].canvas.pixels {
                 *p = proof_rng(&mut state) as u32;
+                if *p >> 24 == 0 {
+                    *p = 0; // canonical transparent (proof24)
+                }
             }
             let extra = (proof_rng(&mut state) % 4) as usize;
             for i in 0..extra {
@@ -1404,6 +1593,9 @@ mod tests {
                     doc.add_layer();
                     for p in &mut doc.layers.last_mut().unwrap().canvas.pixels {
                         *p = proof_rng(&mut state) as u32;
+                        if *p >> 24 == 0 {
+                            *p = 0; // canonical transparent (proof24)
+                        }
                     }
                 } else {
                     let adjustment =

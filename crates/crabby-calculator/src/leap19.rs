@@ -68,7 +68,7 @@ pub const MAX_EXACT_NODES: usize = 2_000_000;
 /// Largest item/job count for packing and scheduling routines.
 pub const MAX_SCHEDULE_ITEMS: usize = 4_096;
 /// Largest order for spherical Bessel functions.
-pub const MAX_BESSEL_ORDER: usize = 128;
+pub const MAX_BESSEL_ORDER: usize = 65_536;
 
 fn finite(x: f64) -> bool {
     x.is_finite()
@@ -272,20 +272,54 @@ pub fn min_cost_flow(
         if u >= n
             || v >= n
             || !(0..=MAX_FLOW_MAGNITUDE).contains(&cap)
-            || cost.abs() > MAX_FLOW_MAGNITUDE
+            || !(-MAX_FLOW_MAGNITUDE..=MAX_FLOW_MAGNITUDE).contains(&cost)
         {
             return None;
         }
         net.add_edge(u, v, cap, cost);
     }
+    // Nodes that can lie on a source->sink residual path.
+    // A negative cycle outside this set cannot affect the
+    // flow; Bellman-Ford from a virtual source refused a
+    // trivial flow because of a disconnected cycle.
+    let relevant = {
+        let mut forward = vec![false; n];
+        let mut stack = vec![source];
+        forward[source] = true;
+        while let Some(u) = stack.pop() {
+            for e in &net.graph[u] {
+                if e.cap > 0 && !forward[e.to] {
+                    forward[e.to] = true;
+                    stack.push(e.to);
+                }
+            }
+        }
+        let mut backward = vec![false; n];
+        let mut stack = vec![sink];
+        backward[sink] = true;
+        while let Some(v) = stack.pop() {
+            for u in 0..n {
+                if !backward[u] && net.graph[u].iter().any(|e| e.to == v && e.cap > 0) {
+                    backward[u] = true;
+                    stack.push(u);
+                }
+            }
+        }
+        (0..n)
+            .map(|i| forward[i] && backward[i])
+            .collect::<Vec<_>>()
+    };
     // Initial potentials by Bellman–Ford (handles negative edges);
     // a still-relaxable edge afterwards means a negative cycle.
     let mut potential = vec![0i128; n];
     for i in 0..n {
         let mut updated = false;
         for u in 0..n {
+            if !relevant[u] {
+                continue;
+            }
             for e in &net.graph[u] {
-                if e.cap > 0 && potential[e.to] > potential[u] + e.cost as i128 {
+                if e.cap > 0 && relevant[e.to] && potential[e.to] > potential[u] + e.cost as i128 {
                     if i == n - 1 {
                         return None; // negative cycle
                     }
@@ -319,7 +353,7 @@ pub fn min_cost_flow(
                 continue;
             }
             for (idx, e) in net.graph[u].iter().enumerate() {
-                if e.cap <= 0 {
+                if e.cap <= 0 || !relevant[e.to] {
                     continue;
                 }
                 let reduced = e.cost as i128 + potential[u] - potential[e.to];
@@ -613,7 +647,6 @@ pub fn a_star_search(
     let adj = weighted_adjacency(n, edges, false)?;
     let mut g = vec![f64::INFINITY; n];
     let mut prev: Vec<Option<usize>> = vec![None; n];
-    let mut closed = vec![false; n];
     g[start] = 0.0;
     // (f, g, node); Reverse for min-heap behaviour.
     let mut heap: BinaryHeap<(
@@ -627,14 +660,19 @@ pub fn a_star_search(
         start,
     ));
     while let Some((_, std::cmp::Reverse(HeapF64(gu)), u)) = heap.pop() {
-        if closed[u] || gu.total_cmp(&g[u]) != Ordering::Equal {
+        // No closed set: with an admissible but inconsistent
+        // heuristic a node can be reached cheaper after first
+        // expansion, and it must be reopened — otherwise prev
+        // updates without re-expansion and the reported cost
+        // disagrees with the returned path. Stale heap
+        // entries are filtered by the g comparison.
+        if gu.total_cmp(&g[u]) != Ordering::Equal {
             continue;
         }
         if u == goal {
             let path = reconstruct_path(&prev, start, goal)?;
             return Some((g[goal], path));
         }
-        closed[u] = true;
         for &(v, w) in &adj[u] {
             let ng = gu + w;
             if ng < g[v] && ng.is_finite() {
@@ -835,11 +873,24 @@ pub fn boruvka_mst(n: usize, edges: &[(usize, usize, f64)]) -> Option<(f64, Vec<
         x
     }
     let mut chosen: Vec<usize> = Vec::new();
-    let mut total = 0.0f64;
     let mut components = n;
     // Borůvka at least halves the component count per phase.
     for _phase in 0..64 {
         if components == 1 {
+            // Sum in units of a power of two near the
+            // largest chosen weight: merge order added
+            // 1e308 + 1e308 before a -1.7e308 edge and
+            // refused a representable total of 3e307.
+            // A power-of-two scale is exact, so ordinary
+            // totals are unchanged.
+            let max_abs = chosen
+                .iter()
+                .fold(0.0f64, |acc, &i| acc.max(edges[i].2.abs()));
+            if max_abs == 0.0 {
+                return Some((0.0, chosen));
+            }
+            let scale = max_abs.log2().floor().exp2();
+            let total = chosen.iter().map(|&i| edges[i].2 / scale).sum::<f64>() * scale;
             return if total.is_finite() {
                 Some((total, chosen))
             } else {
@@ -872,12 +923,11 @@ pub fn boruvka_mst(n: usize, edges: &[(usize, usize, f64)]) -> Option<(f64, Vec<
         let mut merged_any = false;
         for r in 0..n {
             if let Some(i) = best[r] {
-                let (u, v, w) = edges[i];
+                let (u, v, _) = edges[i];
                 let (ru, rv) = (find(&mut parent, u), find(&mut parent, v));
                 if ru != rv {
                     parent[ru] = rv;
                     chosen.push(i);
-                    total += w;
                     components -= 1;
                     merged_any = true;
                 }
@@ -894,41 +944,95 @@ pub fn boruvka_mst(n: usize, edges: &[(usize, usize, f64)]) -> Option<(f64, Vec<
 // Special functions: Airy, Fresnel, elliptic, Hurwitz/eta, spherical Bessel
 // ---------------------------------------------------------------------------
 
-/// Airy function Ai(x) and derivative, for `|x| <= 12`, by the
-/// power series of `y'' = x y` about 0.
+/// Airy function Ai(x) for any finite x: power series of
+/// `y'' = x y` about 0 on [-12, 9), asymptotic expansions
+/// outside (proof22: the series' double-double cancellation
+/// already cost Ai(12) 1.6e-8 relative, and past the old
+/// |x| <= 12 cap Ai/Bi are ordinary or O(1)-oscillatory).
+/// Ai underflows to signed zero for large positive x.
 pub fn airy_ai(x: f64) -> Option<f64> {
-    Some(airy_pair(x)?.0)
+    airy_pair(x)?.0
 }
 
-/// Derivative Ai'(x), for `|x| <= 12`.
+/// Derivative Ai'(x), any finite x (see [`airy_ai`]).
 pub fn airy_ai_prime(x: f64) -> Option<f64> {
-    Some(airy_pair(x)?.1)
+    airy_pair(x)?.1
 }
 
-/// Airy function Bi(x), for `|x| <= 12`.
+/// Airy function Bi(x), any finite x; `None` only where Bi
+/// itself overflows f64 (x >~ 104.5). Each entry point
+/// refuses only on its own value: Bi(104.3) is finite
+/// although Bi'(104.3) overflows (proof24).
 pub fn airy_bi(x: f64) -> Option<f64> {
-    Some(airy_bi_pair(x)?.0)
+    airy_bi_pair(x)?.0
 }
 
-/// Derivative Bi'(x), for `|x| <= 12`.
+/// Derivative Bi'(x) (see [`airy_bi`]).
 pub fn airy_bi_prime(x: f64) -> Option<f64> {
-    Some(airy_bi_pair(x)?.1)
+    airy_bi_pair(x)?.1
 }
 
-fn airy_series(x: f64, a0: f64, a1: f64) -> Option<(f64, f64)> {
+/// Double-double (two-f64) arithmetic for the Airy series:
+/// at |x| = 12 the series terms peak near 1e10 while Ai is
+/// ~1e-13, so plain f64 summation cancels to noise. DD
+/// keeps ~32 digits, enough for the cancellation. The
+/// initial constants are supplied in DD too, since their
+/// f64 rounding alone would swamp Ai(12).
+#[derive(Clone, Copy)]
+struct Dd {
+    hi: f64,
+    lo: f64,
+}
+
+impl Dd {
+    fn norm(hi: f64, lo: f64) -> Dd {
+        let s = hi + lo;
+        Dd {
+            hi: s,
+            lo: lo - (s - hi),
+        }
+    }
+    fn add(self, other: Dd) -> Dd {
+        let s = self.hi + other.hi;
+        let bb = s - self.hi;
+        let err = (self.hi - (s - bb)) + (other.hi - bb) + self.lo + other.lo;
+        Dd::norm(s, err)
+    }
+    fn mul_f64(self, b: f64) -> Dd {
+        let p = self.hi * b;
+        let err = self.hi.mul_add(b, -p) + self.lo * b;
+        Dd::norm(p, err)
+    }
+    fn div_f64(self, b: f64) -> Dd {
+        let q1 = self.hi / b;
+        let r = (-q1).mul_add(b, self.hi) + self.lo;
+        Dd::norm(q1, r / b)
+    }
+    fn mul(self, other: Dd) -> Dd {
+        let p = self.hi * other.hi;
+        let err = self.hi.mul_add(other.hi, -p) + self.hi * other.lo + self.lo * other.hi;
+        Dd::norm(p, err)
+    }
+    fn value(self) -> f64 {
+        self.hi + self.lo
+    }
+}
+
+fn airy_series(x: f64, a0: Dd, a1: Dd) -> Option<(f64, f64)> {
     // y = sum a_n x^n, a_{n+2} = a_{n-1} / ((n+2)(n+1)) for
-    // n >= 1, with a_2 = 0. Terms are generated in three
-    // interleaved subsequences (n mod 3); iterate n upward and
-    // stop when both the value and derivative tails are below
-    // 1e-17 relative to the running sums.
-    let mut coeffs = vec![a0, a1, 0.0];
-    let mut y = a0 + a1 * x;
+    // n >= 1, with a_2 = 0, summed in double-double.
+    let zero = Dd { hi: 0.0, lo: 0.0 };
+    let mut coeffs = vec![a0, a1, zero];
+    let mut y = a0.add(a1.mul_f64(x));
     let mut dy = a1;
-    let mut x_pow = x * x; // x^n for n = 2
+    let mut x_pow = Dd {
+        hi: x * x,
+        lo: x.mul_add(x, -(x * x)),
+    };
     let mut tiny_streak = 0usize;
     for n in 2..600usize {
         if n >= 3 {
-            let a = coeffs[n - 3] / ((n * (n - 1)) as f64);
+            let a = coeffs[n - 3].div_f64((n * (n - 1)) as f64);
             if n == coeffs.len() {
                 coeffs.push(a);
             } else {
@@ -936,19 +1040,15 @@ fn airy_series(x: f64, a0: f64, a1: f64) -> Option<(f64, f64)> {
             }
         }
         let a = coeffs[n];
-        let term = a * x_pow;
-        // Derivative term a_n * n * x^(n-1); x_pow currently x^n.
+        let term = a.mul(x_pow);
         let dterm = if x == 0.0 {
-            0.0
+            zero
         } else {
-            a * (n as f64) * x_pow / x
+            a.mul_f64(n as f64).mul(x_pow).div_f64(x)
         };
-        y += term;
-        dy += dterm;
-        // Every third coefficient is exactly zero, so require
-        // three consecutive tiny terms before stopping.
-        if n > 12 && term.abs() < 1e-18 * (1.0 + y.abs()) && dterm.abs() < 1e-18 * (1.0 + dy.abs())
-        {
+        y = y.add(term);
+        dy = dy.add(dterm);
+        if n > 12 && term.hi.abs() < 1e-35 && dterm.hi.abs() < 1e-35 {
             tiny_streak += 1;
             if tiny_streak >= 3 {
                 break;
@@ -956,11 +1056,12 @@ fn airy_series(x: f64, a0: f64, a1: f64) -> Option<(f64, f64)> {
         } else {
             tiny_streak = 0;
         }
-        x_pow *= x;
-        if !y.is_finite() || !dy.is_finite() {
+        x_pow = x_pow.mul_f64(x);
+        if !y.hi.is_finite() || !dy.hi.is_finite() {
             return None;
         }
     }
+    let (y, dy) = (y.value(), dy.value());
     if y.is_finite() && dy.is_finite() {
         Some((y, dy))
     } else {
@@ -968,36 +1069,248 @@ fn airy_series(x: f64, a0: f64, a1: f64) -> Option<(f64, f64)> {
     }
 }
 
-fn airy_pair(x: f64) -> Option<(f64, f64)> {
-    if !finite(x) || x.abs() > 12.0 {
+fn airy_pair(x: f64) -> Option<(Option<f64>, Option<f64>)> {
+    if !finite(x) {
         return None;
+    }
+    if x >= 9.0 {
+        return airy_positive(x, true);
+    }
+    if x < -12.0 {
+        return airy_negative(x, true);
     }
     // Ai(0) = 1 / (3^(2/3) Gamma(2/3)), Ai'(0) = -1 / (3^(1/3) Gamma(1/3)).
-    airy_series(x, 0.355_028_053_887_817_24, -0.258_819_403_792_806_8)
+    airy_series(
+        x,
+        Dd {
+            hi: 0.355_028_053_887_817_2,
+            lo: 2.052_336_324_362_12e-17,
+        },
+        Dd {
+            hi: -0.258_819_403_792_806_8,
+            lo: 2.522_243_111_610_832e-17,
+        },
+    )
+    .map(|(y, dy)| (Some(y), Some(dy)))
 }
 
-fn airy_bi_pair(x: f64) -> Option<(f64, f64)> {
-    if !finite(x) || x.abs() > 12.0 {
+fn airy_bi_pair(x: f64) -> Option<(Option<f64>, Option<f64>)> {
+    if !finite(x) {
         return None;
     }
+    if x >= 9.0 {
+        return airy_positive(x, false);
+    }
+    if x < -12.0 {
+        return airy_negative(x, false);
+    }
     // Bi(0) = 1 / (3^(1/6) Gamma(2/3)), Bi'(0) = 3^(1/6) / Gamma(1/3).
-    airy_series(x, 0.614_926_627_446_000_7, 0.448_288_357_353_826_36)
+    airy_series(
+        x,
+        Dd {
+            hi: 0.614_926_627_446_000_7,
+            lo: 5.089_920_779_489_141_6e-17,
+        },
+        Dd {
+            hi: 0.448_288_357_353_826_4,
+            lo: -2.536_323_777_441_730_5e-17,
+        },
+    )
+    .map(|(y, dy)| (Some(y), Some(dy)))
 }
 
-/// Fresnel integral C(x) = ∫₀ˣ cos(π t²/2) dt, `|x| <= 20`,
-/// by composite 5-point Gauss–Legendre panels whose width
-/// shrinks as the integrand oscillates faster.
+/// Asymptotic coefficient sums at `zeta = (2/3) |x|^(3/2)`
+/// (DLMF 9.7): with u_0 = 1,
+/// u_{k+1} = u_k (6k+1)(6k+5) / (72 (k+1)) and
+/// v_0 = 1, v_k = -(6k+1)/(6k-1) u_k, returns
+/// (sum (-1)^k u_k/zeta^k, sum u_k/zeta^k,
+///  sum (-1)^k v_k/zeta^k, sum v_k/zeta^k,
+///  E_u, O_u, E_v, O_v) where E/O split even/odd k for the
+/// oscillatory side. Optimally truncated: terms decrease
+/// until k ~ zeta, and at the switch points (zeta >= 18)
+/// the smallest term is far below f64 epsilon.
+fn airy_uv_sums(zeta: f64) -> [f64; 8] {
+    let mut sums = [0.0f64; 8];
+    let mut u = 1.0f64; // u_k
+    let mut pow = 1.0f64; // zeta^-k
+    let mut prev = f64::INFINITY;
+    for k in 0..400usize {
+        let term_u = u * pow;
+        if term_u.abs() > prev {
+            break;
+        }
+        prev = term_u.abs();
+        let v = if k == 0 {
+            1.0
+        } else {
+            -((6 * k + 1) as f64 / (6 * k - 1) as f64) * u
+        };
+        let term_v = v * pow;
+        let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+        sums[0] += sign * term_u;
+        sums[1] += term_u;
+        sums[2] += sign * term_v;
+        sums[3] += term_v;
+        // E = sum_j (-1)^j c_{2j} / zeta^{2j},
+        // O = sum_j (-1)^j c_{2j+1} / zeta^{2j+1}.
+        let eo_sign = if (k / 2) % 2 == 0 { 1.0 } else { -1.0 };
+        if k % 2 == 0 {
+            sums[4] += eo_sign * term_u;
+            sums[6] += eo_sign * term_v;
+        } else {
+            sums[5] += eo_sign * term_u;
+            sums[7] += eo_sign * term_v;
+        }
+        if term_u.abs() < 1e-19 && k > 4 {
+            break;
+        }
+        u *= ((6 * k + 1) * (6 * k + 5)) as f64 / (72 * (k + 1)) as f64;
+        pow /= zeta;
+    }
+    sums
+}
+
+/// Ai/Bi and derivatives for x >= 9 by the DLMF 9.7
+/// asymptotic expansions. zeta and exp(+-zeta) are formed
+/// in BigFloat: at x = 100 the f64 zeta rounding alone
+/// (absolute ~5e-14) would cost that much relative error,
+/// and exp(zeta) overflows f64 before Bi does near
+/// x = 104. Past x = 110 Ai is below the subnormal floor
+/// and Bi is past the overflow ceiling, so neither zeta
+/// (which overflows f64 near x = 1e205) nor the exponential
+/// is formed.
+fn airy_positive(x: f64, ai: bool) -> Option<(Option<f64>, Option<f64>)> {
+    if x > 110.0 {
+        return if ai {
+            Some((Some(0.0), Some(-0.0)))
+        } else {
+            Some((None, None))
+        };
+    }
+    use crate::leap14::{bigfloat_exp, BigFloat};
+    let prec = 256usize;
+    let x_bf = BigFloat::from_f64(x, prec)?;
+    let zeta_bf = x_bf
+        .mul(&x_bf.sqrt()?)?
+        .mul(&BigFloat::from_i64(2, prec)?)?
+        .div(&BigFloat::from_i64(3, prec)?)?;
+    let zeta = zeta_bf.to_f64()?;
+    let sums = airy_uv_sums(zeta);
+    let sqrt_pi = std::f64::consts::PI.sqrt();
+    let x_quarter = x.sqrt().sqrt();
+    if ai {
+        let exp_neg = bigfloat_exp(&zeta_bf.neg())?;
+        let y = exp_neg
+            .mul(&BigFloat::from_f64(
+                sums[0] / (2.0 * sqrt_pi * x_quarter),
+                prec,
+            )?)?
+            .to_f64();
+        let dy = exp_neg
+            .mul(&BigFloat::from_f64(
+                -x_quarter * sums[2] / (2.0 * sqrt_pi),
+                prec,
+            )?)?
+            .to_f64();
+        Some((y, dy))
+    } else {
+        let exp_pos = bigfloat_exp(&zeta_bf)?;
+        let y = exp_pos
+            .mul(&BigFloat::from_f64(sums[1] / (sqrt_pi * x_quarter), prec)?)?
+            .to_f64();
+        let dy = exp_pos
+            .mul(&BigFloat::from_f64(x_quarter * sums[3] / sqrt_pi, prec)?)?
+            .to_f64();
+        Some((y, dy))
+    }
+}
+
+/// Ai/Bi and derivatives for x < -12: oscillatory DLMF 9.7
+/// expansions in theta = zeta + pi/4. The phase is reduced
+/// modulo 2pi in BigFloat (zeta/(2pi) fractional part, as
+/// in the Fresnel tail): the f64 phase spacing at
+/// |x| = 1e6 is ~1.2e-7 rad against O(1) amplitudes, and
+/// at |x| = 1e308 zeta needs ~1700 bits before its
+/// fractional part means anything. Amplitudes |x|^(+-1/4)
+/// are safe in f64 (derivatives grow only as |x|^(1/4)).
+fn airy_negative(x: f64, ai: bool) -> Option<(Option<f64>, Option<f64>)> {
+    use crate::leap14::{bigfloat_pi, BigFloat, FloatRounding};
+    let a = -x;
+    let e = a.log2().ceil() as i32;
+    let prec = ((3 * e) / 2 + 220).clamp(320, 2048) as usize;
+    let a_bf = BigFloat::from_f64(a, prec)?;
+    let zeta_bf = a_bf
+        .mul(&a_bf.sqrt()?)?
+        .mul(&BigFloat::from_i64(2, prec)?)?
+        .div(&BigFloat::from_i64(3, prec)?)?;
+    let pi_bf = bigfloat_pi(prec)?;
+    let q = zeta_bf.div(&pi_bf.mul(&BigFloat::from_i64(2, prec)?)?)?;
+    // Mantissa bits of the integer part of q exactly
+    // (floor(log2 q) + 1 = exponent + precision for a
+    // normalised BigFloat), so rounding to that many bits
+    // truncates exactly the fractional part. Any larger
+    // count keeps fractional bits and shifts the phase by
+    // a multiple of pi/2 (see fresnel_tail, proof22).
+    let int_bits = q.exponent() + q.precision() as i32;
+    // Below 54 integer bits the truncation is exact in f64
+    // (and round_to refuses precisions under 8, which would
+    // keep fractional bits at a just past 12).
+    let q_int = if int_bits < 54 {
+        BigFloat::from_f64(q.to_f64()?.trunc(), prec)?
+    } else {
+        q.round_to(int_bits as usize, FloatRounding::TowardZero)?
+    };
+    let frac = q.sub(&q_int)?;
+    let theta = pi_bf
+        .mul(&BigFloat::from_i64(2, prec)?)?
+        .mul(&frac)?
+        .add(&pi_bf.div(&BigFloat::from_i64(4, prec)?)?)?
+        .to_f64()?;
+    let zeta = (2.0 / 3.0) * a * a.sqrt();
+    // zeta may overflow f64 for huge a; the sums are then
+    // exactly their k = 0 terms (corrections ~1/zeta).
+    let sums = if zeta.is_finite() {
+        airy_uv_sums(zeta)
+    } else {
+        [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0]
+    };
+    let (sin_t, cos_t) = theta.sin_cos();
+    let sqrt_pi = std::f64::consts::PI.sqrt();
+    let a_quarter = a.sqrt().sqrt();
+    let amp = 1.0 / (sqrt_pi * a_quarter);
+    let damp = a_quarter / sqrt_pi;
+    let (y, dy) = if ai {
+        (
+            amp * (sin_t * sums[4] - cos_t * sums[5]),
+            -damp * (cos_t * sums[6] + sin_t * sums[7]),
+        )
+    } else {
+        (
+            amp * (cos_t * sums[4] + sin_t * sums[5]),
+            damp * (sin_t * sums[6] - cos_t * sums[7]),
+        )
+    };
+    Some((y.is_finite().then_some(y), dy.is_finite().then_some(dy)))
+}
+
+/// Fresnel integral C(x) = ∫₀ˣ cos(π t²/2) dt: composite
+/// 5-point Gauss–Legendre panels to |x| = 50, then the
+/// asymptotic tail series (proof21: the old |x| <= 20 cap
+/// refused ordinary values; the tail phase πx²/2 is reduced
+/// in BigFloat, since the f64 phase spacing at x = 1e6 is
+/// ~2e-4 rad against a 3e-7 tail).
 pub fn fresnel_c(x: f64) -> Option<f64> {
     fresnel(x, true)
 }
 
-/// Fresnel integral S(x) = ∫₀ˣ sin(π t²/2) dt, `|x| <= 20`.
+/// Fresnel integral S(x) = ∫₀ˣ sin(π t²/2) dt (see
+/// [`fresnel_c`] for the regimes).
 pub fn fresnel_s(x: f64) -> Option<f64> {
     fresnel(x, false)
 }
 
 fn fresnel(x: f64, cosine: bool) -> Option<f64> {
-    if !finite(x) || x.abs() > 20.0 {
+    if !finite(x) {
         return None;
     }
     if x == 0.0 {
@@ -1005,10 +1318,29 @@ fn fresnel(x: f64, cosine: bool) -> Option<f64> {
     }
     let sign = x.signum();
     let a = x.abs();
+    if a < 1e-3 {
+        // Series regime (proof22): the quadrature panel width
+        // h = a/16 underflows for subnormal a, flushing C(x)
+        // to 0 although C(x) = x - pi^2 x^5/40 + ... there.
+        // S(x) = pi x^3/6 - ... is formed in scaled
+        // arithmetic so its subnormal boundary rounds right.
+        let pi = std::f64::consts::PI;
+        let v = if cosine {
+            a * (1.0 - pi * pi * a.powi(4) / 40.0)
+        } else {
+            use crate::numeric::ScaledFloat;
+            let a_sf = ScaledFloat::from_f64(a);
+            a_sf.mul(a_sf).mul(a_sf).mul_f64(pi / 6.0).to_f64()?
+        };
+        return Some(sign * v);
+    }
+    if a > 50.0 {
+        return fresnel_tail(a, cosine).map(|v| sign * v);
+    }
     // Phase derivative is pi*t; panels of width ~1/(8a) keep the
-    // phase change per panel under ~pi/8 near t = a. Cap total
-    // panels (a <= 20 needs at most ~20 * 160 = 3200).
-    let panels = ((a * a * 24.0).ceil() as usize).clamp(16, 20_000);
+    // phase change per panel under ~pi/8 near t = a (a <= 50
+    // needs at most 60k panels).
+    let panels = ((a * a * 24.0).ceil() as usize).clamp(16, 60_000);
     // 5-point Gauss–Legendre nodes/weights on [-1, 1].
     const NODES: [f64; 5] = [
         -0.906_179_845_938_664,
@@ -1044,171 +1376,432 @@ fn fresnel(x: f64, cosine: bool) -> Option<f64> {
     }
 }
 
+/// Fresnel tail for `a > 50`: with theta = pi a^2 / 2,
+/// C = 1/2 + f sin(theta) - g cos(theta),
+/// S = 1/2 - f cos(theta) - g sin(theta), where
+/// f ~ 1/(pi a) - 3/(pi^3 a^5) + 105/(pi^5 a^9) and
+/// g ~ 1/(pi^2 a^3) - 15/(pi^4 a^7) + 10395/(pi^6 a^11)
+/// (first omitted term ~2e-18 at a = 50). Past a ~ 1e17 the
+/// whole tail is below half an ulp of 1/2 and the answer is
+/// exactly 1/2 whatever the phase; below that the phase is
+/// reduced modulo 2pi in BigFloat (theta/(2pi) = a^2/4
+/// exactly, fractional part times 2pi).
+fn fresnel_tail(a: f64, cosine: bool) -> Option<f64> {
+    if a > 1e17 {
+        return Some(0.5);
+    }
+    use crate::leap14::{bigfloat_pi, BigFloat, FloatRounding};
+    let e = a.log2().ceil() as i32;
+    let prec = (2 * e + 240).clamp(320, 2048) as usize;
+    let a_bf = BigFloat::from_f64(a, prec)?;
+    let q = a_bf.mul(&a_bf)?.div(&BigFloat::from_i64(4, prec)?)?;
+    // Integer-part mantissa bits exactly (proof22): 2e kept
+    // fractional bits when a sat just above a power of two,
+    // shifting the tail phase by a multiple of pi/2 (C(51)
+    // returned S(51)'s value).
+    let int_bits = (q.exponent() + q.precision() as i32).max(8) as usize;
+    let q_int = q.round_to(int_bits, FloatRounding::TowardZero)?;
+    let frac = q.sub(&q_int)?;
+    let theta = bigfloat_pi(prec)?
+        .mul(&BigFloat::from_i64(2, prec)?)?
+        .mul(&frac)?
+        .to_f64()?;
+    let (sin_t, cos_t) = theta.sin_cos();
+    let pi = std::f64::consts::PI;
+    let inv_a = 1.0 / a;
+    let inv_a2 = inv_a * inv_a;
+    let f = inv_a / pi
+        * (1.0 - 3.0 * inv_a2 * inv_a2 / (pi * pi) + 105.0 * inv_a2.powi(4) / pi.powi(4));
+    let g = inv_a * inv_a2 / (pi * pi)
+        * (1.0 - 15.0 * inv_a2 * inv_a2 / (pi * pi) + 10_395.0 * inv_a2.powi(4) / pi.powi(4));
+    let v = if cosine {
+        0.5 + f * sin_t - g * cos_t
+    } else {
+        0.5 - f * cos_t - g * sin_t
+    };
+    v.is_finite().then_some(v)
+}
+
 /// Carlson symmetric elliptic integral RF(x, y, z), x,y,z >= 0
 /// with at most one zero, by the duplication algorithm.
+/// The iteration runs in scaled arithmetic: a single
+/// power-of-two prescale cannot keep arguments whose
+/// exponent spread exceeds the f64 range (5e-324 next to
+/// 1e308) both alive, and the flushed argument changed the
+/// answer.
 pub fn carlson_rf(x: f64, y: f64, z: f64) -> Option<f64> {
+    use crate::numeric::ScaledFloat;
     if !finite(x) || !finite(y) || !finite(z) || x < 0.0 || y < 0.0 || z < 0.0 {
         return None;
     }
-    let zeros = [x, y, z].iter().filter(|v| **v == 0.0).count();
+    carlson_rf_scaled(
+        ScaledFloat::from_f64(x),
+        ScaledFloat::from_f64(y),
+        ScaledFloat::from_f64(z),
+    )?
+    .to_f64()
+}
+
+/// Scaled-argument RF: elliptic integrals at negative `m`
+/// need arguments like `1 - m = 1e308 + 1` and products
+/// that overflow/underflow f64 while the result is
+/// ordinary (proof23).
+fn carlson_rf_scaled(
+    x: crate::numeric::ScaledFloat,
+    y: crate::numeric::ScaledFloat,
+    z: crate::numeric::ScaledFloat,
+) -> Option<crate::numeric::ScaledFloat> {
+    use crate::numeric::ScaledFloat;
+    if x.is_negative() || y.is_negative() || z.is_negative() {
+        return None;
+    }
+    let zeros = [x, y, z].iter().filter(|v| v.is_zero()).count();
     if zeros > 1 {
         return None;
     }
     let (mut x, mut y, mut z) = (x, y, z);
     for _ in 0..200 {
-        let sx = x.sqrt();
-        let sy = y.sqrt();
-        let sz = z.sqrt();
-        let lambda = sx * sy + sy * sz + sz * sx;
-        x = (x + lambda) / 4.0;
-        y = (y + lambda) / 4.0;
-        z = (z + lambda) / 4.0;
-        let mu = (x + y + z) / 3.0;
-        if mu == 0.0 {
+        let (sx, sy, sz) = (x.sqrt(), y.sqrt(), z.sqrt());
+        let lambda = sx.mul(sy).add(sy.mul(sz)).add(sz.mul(sx));
+        x = x.add(lambda).shifted(-2);
+        y = y.add(lambda).shifted(-2);
+        z = z.add(lambda).shifted(-2);
+        let mu = x.add(y).add(z).div_f64(3.0);
+        if mu.is_zero() {
             return None;
         }
-        let dev = ((mu - x) / mu)
-            .abs()
-            .max(((mu - y) / mu).abs())
-            .max(((mu - z) / mu).abs());
-        if dev < 1e-16 {
-            let result = 1.0 / mu.sqrt();
-            return if result.is_finite() {
-                Some(result)
-            } else {
-                None
-            };
+        let dev = [x, y, z]
+            .iter()
+            .map(|v| mu.sub(*v).div(mu).to_f64().map_or(f64::INFINITY, f64::abs))
+            .fold(0.0f64, f64::max);
+        if dev < 1e-15 {
+            return Some(ScaledFloat::from_f64(1.0).div(mu.sqrt()));
         }
     }
     None
 }
 
 /// Carlson symmetric elliptic integral RD(x, y, z), x,y >= 0,
-/// z > 0, by the duplication algorithm.
+/// z > 0, by the duplication algorithm (scaled arithmetic,
+/// as in [`carlson_rf`]).
 pub fn carlson_rd(x: f64, y: f64, z: f64) -> Option<f64> {
+    use crate::numeric::ScaledFloat;
     if !finite(x) || !finite(y) || !finite(z) || x < 0.0 || y < 0.0 || z <= 0.0 {
         return None;
     }
-    if x == 0.0 && y == 0.0 {
+    carlson_rd_scaled(
+        ScaledFloat::from_f64(x),
+        ScaledFloat::from_f64(y),
+        ScaledFloat::from_f64(z),
+    )?
+    .to_f64()
+}
+
+fn carlson_rd_scaled(
+    x: crate::numeric::ScaledFloat,
+    y: crate::numeric::ScaledFloat,
+    z: crate::numeric::ScaledFloat,
+) -> Option<crate::numeric::ScaledFloat> {
+    use crate::numeric::ScaledFloat;
+    if x.is_negative() || y.is_negative() || z.is_negative() || z.is_zero() {
+        return None;
+    }
+    if x.is_zero() && y.is_zero() {
         return None;
     }
     let (mut x, mut y, mut z) = (x, y, z);
-    let mut sum = 0.0;
-    let mut factor = 1.0;
+    let mut sum = ScaledFloat::zero();
+    let mut factor = ScaledFloat::from_f64(1.0);
     for _ in 0..200 {
-        let sx = x.sqrt();
-        let sy = y.sqrt();
-        let sz = z.sqrt();
-        let lambda = sx * sy + sy * sz + sz * sx;
-        sum += factor / (sz * (z + lambda));
-        factor /= 4.0;
-        x = (x + lambda) / 4.0;
-        y = (y + lambda) / 4.0;
-        z = (z + lambda) / 4.0;
-        let mu = (x + y + 3.0 * z) / 5.0;
-        if mu == 0.0 {
+        let (sx, sy, sz) = (x.sqrt(), y.sqrt(), z.sqrt());
+        let lambda = sx.mul(sy).add(sy.mul(sz)).add(sz.mul(sx));
+        sum = sum.add(factor.div(sz.mul(z.add(lambda))));
+        factor = factor.shifted(-2);
+        x = x.add(lambda).shifted(-2);
+        y = y.add(lambda).shifted(-2);
+        z = z.add(lambda).shifted(-2);
+        let mu = x.add(y).add(z.mul_f64(3.0)).div_f64(5.0);
+        if mu.is_zero() {
             return None;
         }
-        let dev = ((mu - x) / mu)
-            .abs()
-            .max(((mu - y) / mu).abs())
-            .max(((mu - z) / mu).abs());
-        if dev < 1e-16 {
-            let result = 3.0 * sum + factor / (mu * mu.sqrt());
-            return if result.is_finite() {
-                Some(result)
-            } else {
-                None
-            };
+        let dev = [x, y, z]
+            .iter()
+            .map(|v| mu.sub(*v).div(mu).to_f64().map_or(f64::INFINITY, f64::abs))
+            .fold(0.0f64, f64::max);
+        if dev < 1e-15 {
+            return Some(sum.mul_f64(3.0).add(factor.div(mu.mul(mu.sqrt()))));
         }
     }
     None
 }
 
-/// Complete elliptic integral of the first kind K(m), parameter
-/// `m = k²` in `[0, 1)`, via Carlson RF: K(m) = RF(0, 1-m, 1).
+/// RF and RD together in BigFloat, for the `E(m -> 1)`
+/// cancellation `RF - (m/3) RD` (~19.75 against ~18.75
+/// leaving `1 + 1e-15`): f64 Carlson values each carry
+/// ~1e-15 absolute error there, so the difference read
+/// the wrong side of 1 (proof23). Arguments are the
+/// represented f64 values; only used for `0.9 < m <= 1`,
+/// where every argument is in `[0, 1]`.
+fn carlson_rf_rd_big(
+    x: f64,
+    y: f64,
+    z: f64,
+) -> Option<(crate::leap14::BigFloat, crate::leap14::BigFloat)> {
+    use crate::leap14::BigFloat;
+    let prec = 256usize;
+    let bf = |v: f64| BigFloat::from_f64(v, prec);
+    let (mut x, mut y, mut z) = (bf(x)?, bf(y)?, bf(z)?);
+    let mut sum = BigFloat::zero(prec)?;
+    let mut factor = BigFloat::one(prec)?;
+    let quarter = bf(0.25)?;
+    for _ in 0..200 {
+        let (sx, sy, sz) = (x.sqrt()?, y.sqrt()?, z.sqrt()?);
+        let lambda = sx.mul(&sy)?.add(&sy.mul(&sz)?)?.add(&sz.mul(&sx)?)?;
+        sum = sum.add(&factor.div(&sz.mul(&z.add(&lambda)?)?)?)?;
+        factor = factor.mul(&quarter)?;
+        x = x.add(&lambda)?.mul(&quarter)?;
+        y = y.add(&lambda)?.mul(&quarter)?;
+        z = z.add(&lambda)?.mul(&quarter)?;
+        let mu_rf = x.add(&y)?.add(&z)?.div(&bf(3.0)?)?;
+        let mu_rd = x.add(&y)?.add(&z.mul(&bf(3.0)?)?)?.div(&bf(5.0)?)?;
+        if mu_rf.is_zero() || mu_rd.is_zero() {
+            return None;
+        }
+        let dev = [&x, &y, &z]
+            .iter()
+            .map(|v| {
+                mu_rf
+                    .sub(v)
+                    .and_then(|d| d.div(&mu_rf))
+                    .and_then(|d| d.to_f64())
+                    .map_or(f64::INFINITY, f64::abs)
+            })
+            .fold(0.0f64, f64::max);
+        if dev < 1e-30 {
+            let rf = BigFloat::one(prec)?.div(&mu_rf.sqrt()?)?;
+            let rd = sum
+                .mul(&bf(3.0)?)?
+                .add(&factor.div(&mu_rd.mul(&mu_rd.sqrt()?)?)?)?;
+            return Some((rf, rd));
+        }
+    }
+    None
+}
+
+/// Complete elliptic integral of the first kind K(m),
+/// parameter `m = k² < 1` (negative `m` included, proof23:
+/// K(-1) = 1.311..., K(-1e308) = 3.56e-152), via Carlson
+/// RF: K(m) = RF(0, 1-m, 1) in scaled arithmetic.
 pub fn elliptic_k(m: f64) -> Option<f64> {
-    if !finite(m) || !(0.0..1.0).contains(&m) {
+    use crate::numeric::ScaledFloat;
+    if !finite(m) || m >= 1.0 {
         return None;
     }
-    carlson_rf(0.0, 1.0 - m, 1.0)
+    carlson_rf_scaled(
+        ScaledFloat::zero(),
+        ScaledFloat::from_f64(1.0).sub(ScaledFloat::from_f64(m)),
+        ScaledFloat::from_f64(1.0),
+    )?
+    .to_f64()
 }
 
 /// Complete elliptic integral of the second kind E(m),
-/// `m` in `[0, 1]`, via Carlson RF/RD.
+/// `m <= 1` (negative `m` included: E(-1e308) = 1e154),
+/// via Carlson RF/RD; BigFloat near `m = 1`, where the
+/// RF/RD difference cancels (proof23).
 pub fn elliptic_e(m: f64) -> Option<f64> {
-    if !finite(m) || !(0.0..=1.0).contains(&m) {
+    use crate::numeric::ScaledFloat;
+    if !finite(m) || m > 1.0 {
         return None;
     }
     if m == 1.0 {
         return Some(1.0);
     }
-    let rf = carlson_rf(0.0, 1.0 - m, 1.0)?;
-    let rd = carlson_rd(0.0, 1.0 - m, 1.0)?;
-    let result = rf - (m / 3.0) * rd;
-    if result.is_finite() {
-        Some(result)
-    } else {
-        None
+    if m > 0.9 {
+        use crate::leap14::BigFloat;
+        let prec = 256usize;
+        let (rf, rd) = carlson_rf_rd_big(0.0, 1.0 - m, 1.0)?;
+        return rf
+            .sub(
+                &BigFloat::from_f64(m, prec)?
+                    .div(&BigFloat::from_i64(3, prec)?)?
+                    .mul(&rd)?,
+            )?
+            .to_f64();
     }
+    let y = ScaledFloat::from_f64(1.0).sub(ScaledFloat::from_f64(m));
+    let rf = carlson_rf_scaled(ScaledFloat::zero(), y, ScaledFloat::from_f64(1.0))?;
+    let rd = carlson_rd_scaled(ScaledFloat::zero(), y, ScaledFloat::from_f64(1.0))?;
+    rf.sub(ScaledFloat::from_f64(m).div_f64(3.0).mul(rd))
+        .to_f64()
+}
+
+/// Reduce `phi` by whole periods of pi in BigFloat,
+/// returning `(periods, sin(reduced), cos(reduced)^2)`.
+/// The f64 reduction `phi - round(phi/pi) * pi` carries
+/// ~1e-8 of angle error at `phi ~ 3e8`, which the F
+/// integrand `1/sqrt(1-m)` amplifies into whole units as
+/// `m -> 1` (proof23). Near `|reduced| = pi/2` the cosine
+/// comes from `delta = pi/2 - |reduced|` formed in
+/// BigFloat, so `cos^2` keeps relative accuracy where
+/// `(1-m) + m cos^2` is dominated by it.
+fn elliptic_reduce(phi: f64) -> Option<(crate::leap14::BigFloat, usize, f64, f64)> {
+    use crate::leap14::{bigfloat_pi, BigFloat, FloatRounding};
+    let e = phi.abs().log2().ceil() as i32;
+    let prec = (e + 220).clamp(320, 2048) as usize;
+    let pi = bigfloat_pi(prec)?;
+    let phi_bf = BigFloat::from_f64(phi, prec)?;
+    let q = phi_bf.div(&pi)?;
+    let int_bits = q.exponent() + q.precision() as i32;
+    let periods = if int_bits < 8 {
+        BigFloat::from_f64(q.to_f64()?.round(), prec)?
+    } else {
+        q.round_to(int_bits as usize, FloatRounding::NearestEven)?
+    };
+    let reduced_bf = phi_bf.sub(&periods.mul(&pi)?)?;
+    let reduced = reduced_bf.to_f64()?;
+    let (s, c2) = if reduced.abs() > 0.7 {
+        // delta = pi/2 - |reduced| in [0, pi/4].
+        let delta = pi
+            .div(&BigFloat::from_i64(2, prec)?)?
+            .sub(&reduced_bf.abs())?
+            .to_f64()?;
+        let sign = if reduced < 0.0 { -1.0 } else { 1.0 };
+        (sign * delta.cos(), delta.sin().powi(2))
+    } else {
+        (reduced.sin(), reduced.cos().powi(2))
+    };
+    Some((periods, prec, s, c2))
+}
+
+/// Assemble `reduced_part + periods * 2 * complete` in
+/// BigFloat so the period term does not round before the
+/// (possibly cancelling) reduced part is added.
+fn elliptic_assemble(
+    periods: &crate::leap14::BigFloat,
+    prec: usize,
+    reduced_part: f64,
+    complete: f64,
+) -> Option<f64> {
+    use crate::leap14::BigFloat;
+    if periods.is_zero() {
+        return finite(reduced_part).then_some(reduced_part);
+    }
+    periods
+        .mul(&BigFloat::from_i64(2, prec)?)?
+        .mul(&BigFloat::from_f64(complete, prec)?)?
+        .add(&BigFloat::from_f64(reduced_part, prec)?)?
+        .to_f64()
 }
 
 /// Incomplete elliptic integral of the first kind F(φ | m),
-/// `m` in `[0, 1]`, any finite φ (reduced by periodicity).
+/// `m < 1` (negative `m` included) or `m = 1` on
+/// `|φ| <= pi/2`, any finite φ (reduced by periodicity
+/// in BigFloat, proof23).
 pub fn elliptic_f(phi: f64, m: f64) -> Option<f64> {
-    if !finite(phi) || !finite(m) || !(0.0..=1.0).contains(&m) {
+    use crate::numeric::ScaledFloat;
+    if !finite(phi) || !finite(m) || m > 1.0 {
         return None;
     }
-    // Reduce phi modulo pi using F(phi + pi) = F(phi) + 2K(m)
-    // (for m = 1, K diverges; restrict to |phi| < pi/2 there).
+    if m == 0.0 {
+        return Some(phi);
+    }
     if m == 1.0 {
-        if phi.abs() >= std::f64::consts::FRAC_PI_2 {
+        // F(phi | 1) = atanh(sin phi), divergent only at true
+        // |phi| = pi/2. Represented pi/2 lies below true pi/2,
+        // so F(pi/2, 1) = 38.025... is finite (proof22); one
+        // ulp above represented pi/2 the integral diverges.
+        if phi.abs() > std::f64::consts::FRAC_PI_2 {
             return None;
         }
-        let result = (phi.sin()).atanh();
-        return if result.is_finite() {
-            Some(result)
-        } else {
-            None
-        };
+        let s = phi.sin();
+        let result = s.signum() * (s.abs().ln_1p() - phi.cos().abs().ln());
+        return finite(result).then_some(result);
     }
-    let periods = (phi / std::f64::consts::PI).round();
-    let reduced = phi - periods * std::f64::consts::PI;
-    let s = reduced.sin();
-    let c2 = reduced.cos().powi(2);
-    let rf = carlson_rf(c2, 1.0 - m * s * s, 1.0)?;
-    let result = s * rf + periods * 2.0 * elliptic_k(m)?;
-    if result.is_finite() {
-        Some(result)
+    let (periods, prec, s, c2) = elliptic_reduce(phi)?;
+    // 1 - m sin^2: for m in [0, 1) the (1 - m) + m cos^2
+    // form avoids cancellation; for m < 0 that form loses
+    // sin^2 entirely when cos^2 rounds to 1 (small phi)
+    // while |m| sin^2 >> 1, cancelling y to 0 in
+    // ScaledFloat (F(1e-8, -1e308) read 1.57e-8 for
+    // 3.37e-152, proof24), so form 1 - m s^2 directly.
+    let y = if m < 0.0 {
+        ScaledFloat::from_f64(1.0).sub(ScaledFloat::from_f64(m).mul_f64(s).mul_f64(s))
     } else {
-        None
-    }
+        ScaledFloat::from_f64(1.0)
+            .sub(ScaledFloat::from_f64(m))
+            .add(ScaledFloat::from_f64(m).mul_f64(c2))
+    };
+    let rf = carlson_rf_scaled(ScaledFloat::from_f64(c2), y, ScaledFloat::from_f64(1.0))?;
+    let reduced_part = ScaledFloat::from_f64(s).mul(rf).to_f64()?;
+    elliptic_assemble(&periods, prec, reduced_part, elliptic_k(m)?)
 }
 
-/// Incomplete elliptic integral of the second kind E(φ | m),
-/// `m` in `[0, 1]`, any finite φ (reduced by periodicity).
+/// Incomplete elliptic integral of the second kind
+/// E(φ | m), `m <= 1` (negative `m` included), any finite
+/// φ (reduced by periodicity in BigFloat, proof23).
 pub fn elliptic_e_incomplete(phi: f64, m: f64) -> Option<f64> {
-    if !finite(phi) || !finite(m) || !(0.0..=1.0).contains(&m) {
+    use crate::numeric::ScaledFloat;
+    if !finite(phi) || !finite(m) || m > 1.0 {
         return None;
     }
-    let periods = (phi / std::f64::consts::PI).round();
-    let reduced = phi - periods * std::f64::consts::PI;
-    let s = reduced.sin();
-    let c2 = reduced.cos().powi(2);
-    let rf = carlson_rf(c2, 1.0 - m * s * s, 1.0)?;
-    let rd = carlson_rd(c2, 1.0 - m * s * s, 1.0)?;
-    let result = s * rf - (m * s * s * s / 3.0) * rd + periods * 2.0 * elliptic_e(m)?;
-    if result.is_finite() {
-        Some(result)
-    } else {
-        None
+    if m == 0.0 {
+        return Some(phi);
     }
+    let (periods, prec, s, c2) = elliptic_reduce(phi)?;
+    let reduced_part = if m == 1.0 {
+        // Integral of |cos| over the reduced interval.
+        s
+    } else if m > 0.9 {
+        // Same RF/RD cancellation as elliptic_e.
+        use crate::leap14::BigFloat;
+        let bprec = 256usize;
+        let y = (1.0 - m) + m * c2;
+        let (rf, rd) = carlson_rf_rd_big(c2, y, 1.0)?;
+        let s_bf = BigFloat::from_f64(s, bprec)?;
+        s_bf.mul(&rf)?
+            .sub(
+                &BigFloat::from_f64(m, bprec)?
+                    .mul(&s_bf)?
+                    .mul(&s_bf)?
+                    .mul(&s_bf)?
+                    .div(&BigFloat::from_i64(3, bprec)?)?
+                    .mul(&rd)?,
+            )?
+            .to_f64()?
+    } else {
+        // y as in elliptic_f (proof24 small-phi negative-m).
+        let y = if m < 0.0 {
+            ScaledFloat::from_f64(1.0).sub(ScaledFloat::from_f64(m).mul_f64(s).mul_f64(s))
+        } else {
+            ScaledFloat::from_f64(1.0)
+                .sub(ScaledFloat::from_f64(m))
+                .add(ScaledFloat::from_f64(m).mul_f64(c2))
+        };
+        let rf = carlson_rf_scaled(ScaledFloat::from_f64(c2), y, ScaledFloat::from_f64(1.0))?;
+        let rd = carlson_rd_scaled(ScaledFloat::from_f64(c2), y, ScaledFloat::from_f64(1.0))?;
+        ScaledFloat::from_f64(s)
+            .mul(rf)
+            .sub(
+                ScaledFloat::from_f64(m)
+                    .mul_f64(s)
+                    .mul_f64(s)
+                    .mul_f64(s)
+                    .div_f64(3.0)
+                    .mul(rd),
+            )
+            .to_f64()?
+    };
+    elliptic_assemble(&periods, prec, reduced_part, elliptic_e(m)?)
 }
 
 /// Hurwitz zeta ζ(s, a) for `s > 1`, `a > 0`, by Euler–Maclaurin
-/// summation with Bernoulli corrections through B₁₀.
+/// summation with Bernoulli corrections through B₁₀. No
+/// magnitude caps (proof22: zeta(201, 1) = 1, zeta(2, 1e7)
+/// and zeta(1.5, 1e308) are ordinary; overflow of the true
+/// value still refuses via the finiteness check).
 pub fn hurwitz_zeta(s: f64, a: f64) -> Option<f64> {
-    if !finite(s) || !finite(a) || s <= 1.0 || s > 200.0 || a <= 0.0 || a > 1e6 {
+    if !finite(s) || !finite(a) || s <= 1.0 || a <= 0.0 {
         return None;
     }
     const N: usize = 64;
@@ -1230,7 +1823,13 @@ pub fn hurwitz_zeta(s: f64, a: f64) -> Option<f64> {
             rising *= (s + (2 * k - 3) as f64) * (s + (2 * k - 2) as f64);
         }
         factorial *= ((2 * k - 1) * (2 * k)) as f64;
-        total += b / factorial * rising * t.powf(-s - (2 * k - 1) as f64);
+        // At huge s the rising product overflows while the
+        // t^(-s-...) factor underflows to 0; skip the term
+        // instead of forming inf * 0 = NaN (proof22).
+        let tail = t.powf(-s - (2 * k - 1) as f64);
+        if tail != 0.0 {
+            total += b / factorial * rising * tail;
+        }
     }
     if total.is_finite() {
         Some(total)
@@ -1241,14 +1840,17 @@ pub fn hurwitz_zeta(s: f64, a: f64) -> Option<f64> {
 
 /// Dirichlet eta η(s) = Σ (-1)^(n-1) n^(-s) for `s > 0`
 /// (η(1) = ln 2), by Borwein's accelerated alternating series.
+/// No upper cap: eta(s) -> 1 as s -> infinity (proof22).
 pub fn dirichlet_eta(s: f64) -> Option<f64> {
-    if !finite(s) || s <= 0.0 || s > 200.0 {
+    if !finite(s) || s <= 0.0 {
         return None;
     }
     if s > 1.0 {
         // η(s) = (1 - 2^(1-s)) ζ(s), with ζ = Hurwitz at a = 1.
         let zeta = hurwitz_zeta(s, 1.0)?;
-        let result = (1.0 - 2f64.powf(1.0 - s)) * zeta;
+        // -expm1((1-s) ln 2): 1 - 2^(1-s) cancelled just
+        // above s = 1 (~2e-5 relative error at s-1 = 1e-12).
+        let result = (-((1.0 - s) * std::f64::consts::LN_2).exp_m1()) * zeta;
         return if result.is_finite() {
             Some(result)
         } else {
@@ -1288,11 +1890,20 @@ pub fn dirichlet_eta(s: f64) -> Option<f64> {
 }
 
 /// Spherical Bessel function of the first kind j_n(x),
-/// `n <= 128`, by downward (Miller) recurrence normalised
-/// against j_0(x) = sin(x)/x, which is stable where upward
-/// recurrence is not.
+/// `n <= 65536` (any finite x; proof21 lifted the |x| <= 1e4,
+/// proof23 the order cap 128 -> 4096, proof24 4096 ->
+/// 65536: j_65536(65536) is an ordinary O(1/x) value and
+/// every regime below is O(n), at most ~131k recurrence
+/// steps)
+/// cap — past it n << x and upward recurrence from the
+/// closed forms is stable, down to subnormal results at
+/// x ~ 1e308), by downward (Miller) recurrence normalised
+/// against whichever of j_0(x) = sin(x)/x and the j_1 closed
+/// form is larger (normalising against j_0 alone inherited
+/// its cancellation near sin x = 0: j_2(pi) read 0.210
+/// against the true 0.304).
 pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
-    if n > MAX_BESSEL_ORDER || !finite(x) || x.abs() > 1e4 {
+    if n > MAX_BESSEL_ORDER || !finite(x) {
         return None;
     }
     if x == 0.0 {
@@ -1300,19 +1911,75 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
     }
     let sign = if x < 0.0 && n % 2 == 1 { -1.0 } else { 1.0 };
     let x = x.abs();
+    if x <= 1.0 {
+        // Power series j_n = x^n/(2n+1)!! * (1 - x^2/(2(2n+3))
+        // + ...): the closed forms cancel/overflow at tiny x
+        // (j_1(5e-324) was NaN, not ~0).
+        let mut lead = if n == 0 { 1.0 } else { x / 3.0 };
+        for k in 2..=n {
+            lead *= x / (2 * k + 1) as f64;
+        }
+        let mut factor = 1.0;
+        let mut term = 1.0;
+        for m in 1..100usize {
+            term *= -x * x / (2.0 * m as f64 * (2 * n + 2 * m + 1) as f64);
+            factor += term;
+            if term.abs() < 1e-18 {
+                break;
+            }
+        }
+        let result = sign * lead * factor;
+        return if result.is_finite() {
+            Some(result)
+        } else {
+            None
+        };
+    }
     if n == 0 {
         return Some(sign * x.sin() / x);
     }
+    if n == 1 {
+        // Closed form; Miller normalisation loses ~1e-8
+        // absolute at large x.
+        return Some(sign * (x.sin() / (x * x) - x.cos() / x));
+    }
+    if (n as f64) <= x {
+        // Upward recurrence from the j0/j1 closed forms is
+        // stable in this regime and avoids the Miller
+        // recurrence's ~x-step rounding accumulation
+        // (j_2(100 pi) was 7e-8 off after 346 steps).
+        let mut j_prev = x.sin() / x;
+        let mut j_cur = x.sin() / (x * x) - x.cos() / x;
+        for k in 1..n {
+            let j_next = (2 * k + 1) as f64 / x * j_cur - j_prev;
+            j_prev = j_cur;
+            j_cur = j_next;
+        }
+        let result = sign * j_cur;
+        return if result.is_finite() {
+            Some(result)
+        } else {
+            None
+        };
+    }
     // Start well above n and x so the downward recurrence has
     // converged by the time it reaches n.
-    let start = n + 30 + (x as usize).min(200);
+    // Start above both n and x: capping the x term at 200
+    // left the recurrence unconverged for large x
+    // (j_5(500) had the wrong sign). This branch has
+    // n > x, so x < 65536 here and this is ~131k cheap steps.
+    let start = n + 30 + x as usize;
     let mut j_next = 0.0; // j_{k+1}
     let mut j_cur = 1.0; // j_k (unnormalised)
     let mut j_n = 0.0;
     let mut j_0 = 0.0;
+    let mut j_1 = 0.0;
     for k in (0..=start).rev() {
         if k == n {
             j_n = j_cur;
+        }
+        if k == 1 {
+            j_1 = j_cur;
         }
         if k == 0 {
             j_0 = j_cur;
@@ -1326,12 +1993,20 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
             j_cur *= 1e-200;
             j_next *= 1e-200;
             j_n *= 1e-200;
+            j_1 *= 1e-200;
         }
     }
-    if j_0 == 0.0 || !j_0.is_finite() {
+    let j0_true = x.sin() / x;
+    let j1_true = x.sin() / (x * x) - x.cos() / x;
+    let (ref_unnorm, ref_true) = if j0_true.abs() >= j1_true.abs() {
+        (j_0, j0_true)
+    } else {
+        (j_1, j1_true)
+    };
+    if ref_unnorm == 0.0 || !ref_unnorm.is_finite() {
         return None;
     }
-    let result = sign * j_n / j_0 * (x.sin() / x);
+    let result = sign * j_n * (ref_true / ref_unnorm);
     if result.is_finite() {
         Some(result)
     } else {
@@ -1339,10 +2014,11 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
     }
 }
 
-/// Spherical Bessel function of the second kind y_n(x), x ≠ 0,
-/// by upward recurrence (stable for y).
+/// Spherical Bessel function of the second kind y_n(x), x ≠ 0
+/// (any finite x, proof21), by upward recurrence (stable
+/// for y).
 pub fn spherical_bessel_y(n: usize, x: f64) -> Option<f64> {
-    if n > MAX_BESSEL_ORDER || !finite(x) || x == 0.0 || x.abs() > 1e4 {
+    if n > MAX_BESSEL_ORDER || !finite(x) || x == 0.0 {
         return None;
     }
     let sign = if x < 0.0 {
@@ -1357,7 +2033,9 @@ pub fn spherical_bessel_y(n: usize, x: f64) -> Option<f64> {
     let x = x.abs();
     let mut y_prev = -x.cos() / x; // y_0
     if n == 0 {
-        return Some(sign * y_prev);
+        // y_0(5e-324) overflows: None, not Some(-inf).
+        let r = sign * y_prev;
+        return if r.is_finite() { Some(r) } else { None };
     }
     let mut y_cur = -x.cos() / (x * x) - x.sin() / x; // y_1
     if n == 1 {
@@ -1659,6 +2337,24 @@ pub fn nnls(a: &[Vec<f64>], b: &[f64]) -> Option<(Vec<f64>, f64)> {
         return None;
     }
     charge(MAX_IP_WORK, m * n, n)?;
+    // Scale A and b by a common factor (x is unchanged,
+    // the residual norm scales back): the absolute gradient
+    // threshold and Gram squares otherwise refuse or
+    // overflow at tiny/huge scales.
+    let scale = a
+        .iter()
+        .flatten()
+        .chain(b.iter())
+        .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+    if scale == 0.0 {
+        return Some((vec![0.0; n], 0.0));
+    }
+    let a_owned: Vec<Vec<f64>> = a
+        .iter()
+        .map(|row| row.iter().map(|v| v / scale).collect())
+        .collect();
+    let b_owned: Vec<f64> = b.iter().map(|v| v / scale).collect();
+    let (a, b) = (&a_owned[..], &b_owned[..]);
     let column = |j: usize| -> Vec<f64> { a.iter().map(|row| row[j]).collect() };
     let solve_passive = |passive: &[bool]| -> Option<Vec<f64>> {
         // Least squares on passive columns via normal equations.
@@ -1694,7 +2390,10 @@ pub fn nnls(a: &[Vec<f64>], b: &[f64]) -> Option<(Vec<f64>, f64)> {
             .map(|i| b[i] - a[i].iter().zip(&x).map(|(aij, xj)| aij * xj).sum::<f64>())
             .collect();
         let mut best_j: Option<usize> = None;
-        let mut best_w = 1e-12;
+        let w_scale = (0..n)
+            .map(|j| (0..m).map(|i| a[i][j] * b[i]).sum::<f64>().abs())
+            .fold(0.0_f64, f64::max);
+        let mut best_w = 1e-12 * w_scale;
         for j in 0..n {
             if passive[j] {
                 continue;
@@ -1706,8 +2405,8 @@ pub fn nnls(a: &[Vec<f64>], b: &[f64]) -> Option<(Vec<f64>, f64)> {
             }
         }
         let Some(j) = best_j else {
-            let norm = residual.iter().map(|r| r * r).sum::<f64>().sqrt();
-            return if norm.is_finite() {
+            let norm = residual.iter().fold(0.0_f64, |acc, r| acc.hypot(*r)) * scale;
+            return if norm.is_finite() && x.iter().all(|v| v.is_finite()) {
                 Some((x, norm))
             } else {
                 None
@@ -1728,9 +2427,10 @@ pub fn nnls(a: &[Vec<f64>], b: &[f64]) -> Option<(Vec<f64>, f64)> {
                     alpha = alpha.min(x[k] / (x[k] - z[k]));
                 }
             }
+            let x_scale = x.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
             for k in 0..n {
                 x[k] += alpha * (z[k] - x[k]);
-                if passive[k] && x[k] <= 1e-14 {
+                if passive[k] && x[k] <= 1e-14 * x_scale {
                     x[k] = 0.0;
                     passive[k] = false;
                 }
@@ -1773,7 +2473,8 @@ fn bitset_contains(set: &[u64], v: usize) -> bool {
 /// than returning a suboptimal clique.
 pub fn maximum_clique(n: usize, edges: &[(usize, usize)]) -> Option<Vec<usize>> {
     if n == 0 {
-        return Some(Vec::new());
+        // Edges on an empty vertex set are invalid, not ignored.
+        return edges.is_empty().then_some(Vec::new());
     }
     let adj = adjacency_bitsets(n, edges)?;
     // Greedy colouring of a candidate list gives per-vertex
@@ -1855,26 +2556,45 @@ pub fn maximum_clique(n: usize, edges: &[(usize, usize)]) -> Option<Vec<usize>> 
 /// Returns the cover vertices (sorted).
 pub fn minimum_vertex_cover(n: usize, edges: &[(usize, usize)]) -> Option<Vec<usize>> {
     if n == 0 {
-        return Some(Vec::new());
+        return edges.is_empty().then_some(Vec::new());
     }
     let adj = adjacency_bitsets(n, edges)?;
+    // A self-loop forces its vertex into every cover; the
+    // adjacency bitsets drop self-loops, so handle them
+    // explicitly instead of reporting a cover that leaves
+    // the loop uncovered.
+    let mut forced = vec![false; n];
+    for &(u, v) in edges {
+        if u == v {
+            forced[u] = true;
+        }
+    }
+    let remaining: Vec<usize> = (0..n).filter(|v| !forced[*v]).collect();
+    let mut remap = vec![usize::MAX; n];
+    for (new, &old) in remaining.iter().enumerate() {
+        remap[old] = new;
+    }
     let mut complement_edges = Vec::new();
-    for u in 0..n {
-        for v in (u + 1)..n {
+    for (i, &u) in remaining.iter().enumerate() {
+        for (j, &v) in remaining.iter().enumerate().skip(i + 1) {
             if !bitset_contains(&adj[u], v) {
-                complement_edges.push((u, v));
+                complement_edges.push((i, j));
             }
         }
     }
-    let independent = maximum_clique(n, &complement_edges)?;
-    let in_set: Vec<bool> = {
-        let mut flags = vec![false; n];
-        for v in independent {
-            flags[v] = true;
+    let independent = maximum_clique(remaining.len(), &complement_edges)?;
+    let mut in_independent = vec![false; remaining.len()];
+    for v in independent {
+        in_independent[v] = true;
+    }
+    let mut cover: Vec<usize> = (0..n).filter(|v| forced[*v]).collect();
+    for (i, &old) in remaining.iter().enumerate() {
+        if !in_independent[i] {
+            cover.push(old);
         }
-        flags
-    };
-    Some((0..n).filter(|v| !in_set[*v]).collect())
+    }
+    cover.sort_unstable();
+    Some(cover)
 }
 
 /// Exact chromatic number and a witnessing colouring, by DSATUR
@@ -1882,7 +2602,12 @@ pub fn minimum_vertex_cover(n: usize, edges: &[(usize, usize)]) -> Option<Vec<us
 /// `(chromatic_number, colours)` with colours in `0..chi`.
 pub fn chromatic_number(n: usize, edges: &[(usize, usize)]) -> Option<(usize, Vec<usize>)> {
     if n == 0 {
-        return Some((0, Vec::new()));
+        return edges.is_empty().then_some((0, Vec::new()));
+    }
+    // A self-loop is uncolourable; dropping it reported a
+    // colouring of a graph that has none.
+    if edges.iter().any(|&(u, v)| u == v) {
+        return None;
     }
     if n > 64 {
         return None; // exact colouring budget guard
@@ -2014,6 +2739,14 @@ pub fn minimum_set_cover(universe: usize, sets: &[Vec<usize>]) -> Option<Vec<usi
     if universe > MAX_EXACT_VERTICES || sets.len() > 256 {
         return None;
     }
+    // Charge every listed element, duplicates included: a
+    // single set repeating one element millions of times
+    // otherwise scans unboundedly under a universe*sets
+    // charge of almost nothing.
+    let listed: usize = sets.iter().map(|set| set.len()).sum();
+    if listed > MAX_GRAPH_WORK {
+        return None;
+    }
     charge(MAX_GRAPH_WORK, universe.max(1), sets.len().max(1))?;
     let words = universe.div_ceil(64).max(1);
     let mut bitsets: Vec<Vec<u64>> = Vec::with_capacity(sets.len());
@@ -2143,13 +2876,17 @@ fn bin_packing(items: &[f64], capacity: f64, first_fit: bool) -> Option<Vec<Vec<
     }
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| items[b].total_cmp(&items[a]));
+    // Slack for subtraction rounding in `remaining`, a few
+    // ulps per item: a flat 1e-12 relative slack packed
+    // items totalling 1 + 5e-13 into a unit bin.
+    let slack = (items.len() + 2) as f64 * f64::EPSILON * capacity;
     let mut bins: Vec<Vec<usize>> = Vec::new();
     let mut remaining: Vec<f64> = Vec::new();
     for item in order {
         let size = items[item];
         let mut target: Option<usize> = None;
         for (i, &rem) in remaining.iter().enumerate() {
-            if rem + 1e-12 >= size {
+            if rem + slack >= size {
                 if first_fit {
                     target = Some(i);
                     break;
@@ -2192,8 +2929,14 @@ pub fn bin_packing_exact(items: &[f64], capacity: f64) -> Option<usize> {
     }
     let mut sizes: Vec<f64> = items.to_vec();
     sizes.sort_by(|a, b| b.total_cmp(a));
-    let total: f64 = sizes.iter().sum();
-    let lower = (total / capacity).ceil() as usize;
+    // Total in units of capacity: the raw sum overflowed
+    // to inf, the lower bound became usize::MAX, and the
+    // FFD upper bound was returned as "exact". The small
+    // subtraction keeps rounding in the scaled sum from
+    // raising the bound past a feasible packing (an
+    // underestimated bound only costs a search round).
+    let total_scaled: f64 = sizes.iter().map(|size| size / capacity).sum();
+    let lower = ((total_scaled - (sizes.len() + 2) as f64 * f64::EPSILON).ceil() as usize).max(1);
     let upper = bin_packing_ffd(items, capacity)?.len();
     // Decision problem: can `k` bins hold everything?
     fn search(
@@ -2201,6 +2944,7 @@ pub fn bin_packing_exact(items: &[f64], capacity: f64) -> Option<usize> {
         idx: usize,
         remaining: &mut [f64],
         capacity: f64,
+        slack: f64,
         nodes: &mut usize,
     ) -> Option<bool> {
         if idx == sizes.len() {
@@ -2213,16 +2957,16 @@ pub fn bin_packing_exact(items: &[f64], capacity: f64) -> Option<usize> {
         let size = sizes[idx];
         let mut tried: Vec<f64> = Vec::new();
         for i in 0..remaining.len() {
-            if remaining[i] + 1e-12 < size {
+            if remaining[i] + slack < size {
                 continue;
             }
-            if tried.iter().any(|&r| (r - remaining[i]).abs() < 1e-12) {
+            if tried.iter().any(|&r| (r - remaining[i]).abs() <= slack) {
                 continue;
             }
             tried.push(remaining[i]);
-            let was_empty = (remaining[i] - capacity).abs() < 1e-12;
+            let was_empty = remaining[i] == capacity;
             remaining[i] -= size;
-            if search(sizes, idx + 1, remaining, capacity, nodes)? {
+            if search(sizes, idx + 1, remaining, capacity, slack, nodes)? {
                 return Some(true);
             }
             remaining[i] += size;
@@ -2232,10 +2976,11 @@ pub fn bin_packing_exact(items: &[f64], capacity: f64) -> Option<usize> {
         }
         Some(false)
     }
+    let slack = (sizes.len() + 2) as f64 * f64::EPSILON * capacity;
     for k in lower..=upper {
         let mut remaining = vec![capacity; k];
         let mut nodes = 0usize;
-        if search(&sizes, 0, &mut remaining, capacity, &mut nodes)? {
+        if search(&sizes, 0, &mut remaining, capacity, slack, &mut nodes)? {
             return Some(k);
         }
     }
@@ -2259,12 +3004,40 @@ pub fn moore_hodgson(jobs: &[(f64, f64)]) -> Option<(Vec<usize>, usize)> {
     order.sort_by(|&a, &b| jobs[a].1.total_cmp(&jobs[b].1));
     // Max-heap of processing times of scheduled jobs.
     let mut scheduled: Vec<usize> = Vec::new();
-    let mut total = 0.0;
     let mut late = 0usize;
+    // Recompute the total from the scheduled set (sorted,
+    // compensated) each step: a running total stuck at
+    // inf after a drop (inf - 1e308 = inf), judging even
+    // zero-time jobs late.
+    let total_of = |scheduled: &[usize]| -> f64 {
+        let mut times: Vec<f64> = scheduled.iter().map(|&j| jobs[j].0).collect();
+        times.sort_by(|a, b| a.total_cmp(b));
+        let (mut total, mut comp) = (0.0f64, 0.0f64);
+        for w in times {
+            let sum = total + w;
+            if !sum.is_finite() {
+                // All times are non-negative, so an infinite
+                // partial sum is a genuinely infinite total
+                // (compensation would turn it into NaN, and
+                // NaN > deadline is false: nothing dropped).
+                return f64::INFINITY;
+            }
+            if total.abs() >= w.abs() {
+                comp += (total - sum) + w;
+            } else {
+                comp += (w - sum) + total;
+            }
+            total = sum;
+        }
+        total + comp
+    };
     for job in order {
         scheduled.push(job);
-        total += jobs[job].0;
-        if total > jobs[job].1 + 1e-12 {
+        let total = total_of(&scheduled);
+        // Slack relative to the deadline: an absolute
+        // 1e-12 declared a 6e-13 job with a 5e-13
+        // deadline on-time.
+        if total > jobs[job].1 + 1e-12 * jobs[job].1 {
             // Drop the longest job scheduled so far.
             let mut worst = 0usize;
             for (i, &j) in scheduled.iter().enumerate() {
@@ -2272,7 +3045,6 @@ pub fn moore_hodgson(jobs: &[(f64, f64)]) -> Option<(Vec<usize>, usize)> {
                     worst = i;
                 }
             }
-            total -= jobs[scheduled[worst]].0;
             scheduled.remove(worst);
             late += 1;
         }
@@ -2407,7 +3179,10 @@ pub fn critical_path(
     // Walk one critical path: start at a zero-slack source, then
     // follow zero-slack successors that start exactly when this
     // task finishes.
-    let eps = 1e-9 * (1.0 + project);
+    // Relative to the project duration: the absolute
+    // floor read a task with slack equal to half a
+    // 1e-12 project as critical.
+    let eps = 1e-9 * project;
     let mut path: Vec<usize> = Vec::new();
     if let Some(start) = (0..n).find(|&u| slack[u].abs() <= eps && earliest[u].abs() <= eps) {
         let mut cur = start;
@@ -2581,9 +3356,10 @@ pub fn minimum_mean_weight_cycle(n: usize, edges: &[(usize, usize, f64)]) -> Opt
 
 /// Exponential integral E1(x) = ∫ₓ^∞ e⁻ᵗ/t dt for x > 0, by
 /// series for small x and a continued fraction (Lentz) for
-/// large x.
+/// large x. No upper cap (proof22: E1(701) is an ordinary
+/// 5.17e-308, E1(720) subnormal, past ~739 correctly 0).
 pub fn expint_e1(x: f64) -> Option<f64> {
-    if !finite(x) || x <= 0.0 || x > 700.0 {
+    if !finite(x) || x <= 0.0 {
         return None;
     }
     const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
@@ -2630,10 +3406,43 @@ pub fn expint_e1(x: f64) -> Option<f64> {
     }
 }
 
+/// Adaptive Simpson integral of `f` on `[0, x]` (x <= 40),
+/// absolute tolerance ~1e-14. Used for Si/Ci between the
+/// series and asymptotic regimes.
+fn adaptive_simpson_0(f: &dyn Fn(f64) -> f64, x: f64) -> f64 {
+    fn simpson(f: &dyn Fn(f64) -> f64, lo: f64, hi: f64) -> f64 {
+        (hi - lo) / 6.0 * (f(lo) + 4.0 * f(0.5 * (lo + hi)) + f(hi))
+    }
+    fn adapt(f: &dyn Fn(f64) -> f64, lo: f64, hi: f64, whole: f64, tol: f64, depth: u32) -> f64 {
+        let mid = 0.5 * (lo + hi);
+        let left = simpson(f, lo, mid);
+        let right = simpson(f, mid, hi);
+        if depth == 0 || (left + right - whole).abs() <= 15.0 * tol {
+            left + right + (left + right - whole) / 15.0
+        } else {
+            adapt(f, lo, mid, left, tol / 2.0, depth - 1)
+                + adapt(f, mid, hi, right, tol / 2.0, depth - 1)
+        }
+    }
+    // Split at period boundaries so each piece is a single
+    // hump; adaptivity then only resolves the 1/t envelope.
+    let mut total = 0.0;
+    let mut lo = 0.0;
+    while lo < x {
+        let hi = (lo + std::f64::consts::PI).min(x);
+        total += adapt(f, lo, hi, simpson(f, lo, hi), 1e-15, 24);
+        lo = hi;
+    }
+    total
+}
+
 /// Sine integral Si(x) = ∫₀ˣ sin(t)/t dt, by series for
-/// `|x| <= 8` and asymptotic auxiliary functions beyond.
+/// `|x| <= 8`, quadrature to 40, asymptotic auxiliary
+/// functions beyond. No magnitude cap (proof22: Si(1e308)
+/// is exactly pi/2; libm reduces the phase, which is x
+/// itself, accurately at represented inputs).
 pub fn sine_integral(x: f64) -> Option<f64> {
-    if !finite(x) || x.abs() > 1e4 {
+    if !finite(x) {
         return None;
     }
     let sign = x.signum();
@@ -2655,6 +3464,14 @@ pub fn sine_integral(x: f64) -> Option<f64> {
             term *= a * a / ((2 * k + 2) * (2 * k + 3)) as f64;
         }
         sum
+    } else if a < 40.0 {
+        // The asymptotic series' smallest term at a = 8 is
+        // ~3e-4, so switching there jumped by ~1e-4 relative;
+        // at a = 30 it was still ~5e-13 off (proof22). It
+        // reaches f64 accuracy near a = 40 (smallest term
+        // ~e^-a). In between, integrate sin(t)/t directly
+        // (proof20, same pattern as Dawson above).
+        adaptive_simpson_0(&|t: f64| if t == 0.0 { 1.0 } else { t.sin() / t }, a)
     } else {
         // Si(x) = π/2 - f(x)cos x - g(x)sin x with asymptotic
         // f ~ Σ (-1)^k (2k)!/x^(2k+1), g ~ Σ (-1)^k (2k+1)!/x^(2k+2),
@@ -2700,9 +3517,10 @@ pub fn sine_integral(x: f64) -> Option<f64> {
 }
 
 /// Cosine integral Ci(x) = γ + ln x + ∫₀ˣ (cos t - 1)/t dt
-/// for x > 0, series / asymptotic as in [`sine_integral`].
+/// for x > 0, series / quadrature / asymptotic as in
+/// [`sine_integral`] (no magnitude cap, proof22).
 pub fn cosine_integral(x: f64) -> Option<f64> {
-    if !finite(x) || x <= 0.0 || x > 1e4 {
+    if !finite(x) || x <= 0.0 {
         return None;
     }
     const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
@@ -2723,6 +3541,23 @@ pub fn cosine_integral(x: f64) -> Option<f64> {
             }
         }
         EULER_GAMMA + x.ln() + sum
+    } else if x < 40.0 {
+        // As in Si: integrate (cos t - 1)/t in the gap
+        // between series and asymptotic accuracy (proof20).
+        EULER_GAMMA
+            + x.ln()
+            + adaptive_simpson_0(
+                &|t: f64| {
+                    if t == 0.0 {
+                        0.0
+                    } else {
+                        // (cos t - 1)/t = -2 sin^2(t/2)/t, no
+                        // cancellation near t = 0.
+                        -2.0 * (0.5 * t).sin().powi(2) / t
+                    }
+                },
+                x,
+            )
     } else {
         // Ci(x) = f(x) sin x - g(x) cos x, f/g as in Si.
         let mut f = 0.0;
@@ -2765,14 +3600,18 @@ pub fn cosine_integral(x: f64) -> Option<f64> {
 }
 
 /// Dawson's integral F(x) = e^(-x²) ∫₀ˣ e^(t²) dt, by series
-/// for `|x| <= 3` and asymptotic expansion beyond.
+/// for `|x| <= 2`, quadrature to 6, asymptotic expansion
+/// beyond. No magnitude cap (proof22: F(1e308) = 5e-309).
 pub fn dawson_integral(x: f64) -> Option<f64> {
-    if !finite(x) || x.abs() > 1e4 {
+    if !finite(x) {
         return None;
     }
     let sign = x.signum();
     let a = x.abs();
-    let result = if a <= 3.0 {
+    let result = if a <= 2.0 {
+        // Series rel error is 1.8e-16 at a = 2 but 1.6e-13
+        // at the old a = 3 switch, where quadrature just
+        // above was exact: the function jumped (proof22).
         // F(x) = Σ (-1)^k 2^k x^(2k+1) / (1·3·5···(2k+1))
         let mut sum = 0.0;
         let mut term = a;
@@ -2788,10 +3627,42 @@ pub fn dawson_integral(x: f64) -> Option<f64> {
             term *= 2.0 * a * a / (2 * k + 3) as f64;
         }
         sum
+    } else if a < 6.0 {
+        // The asymptotic series' smallest term at a = 2 is
+        // ~1e-3, so switching there jumped by that much;
+        // it only reaches f64 accuracy near a = 6. In
+        // between, integrate F(a) = ∫₀ᵃ e^(u²-2au) du
+        // (substituting u = a - t) by adaptive Simpson:
+        // the integrand is smooth and decays from 1.
+        fn simpson(f: &dyn Fn(f64) -> f64, lo: f64, hi: f64) -> f64 {
+            (hi - lo) / 6.0 * (f(lo) + 4.0 * f(0.5 * (lo + hi)) + f(hi))
+        }
+        fn adapt(
+            f: &dyn Fn(f64) -> f64,
+            lo: f64,
+            hi: f64,
+            whole: f64,
+            tol: f64,
+            depth: u32,
+        ) -> f64 {
+            let mid = 0.5 * (lo + hi);
+            let left = simpson(f, lo, mid);
+            let right = simpson(f, mid, hi);
+            if depth == 0 || (left + right - whole).abs() <= 15.0 * tol {
+                left + right + (left + right - whole) / 15.0
+            } else {
+                adapt(f, lo, mid, left, tol / 2.0, depth - 1)
+                    + adapt(f, mid, hi, right, tol / 2.0, depth - 1)
+            }
+        }
+        let f = |u: f64| (u * u - 2.0 * a * u).exp();
+        adapt(&f, 0.0, a, simpson(&f, 0.0, a), 1e-15, 24)
     } else {
         // F(x) ~ 1/(2x) + 1/(4x³) + 3/(8x⁵) + 15/(16x⁷) + ...
         let mut sum = 0.0;
-        let mut term = 1.0 / (2.0 * a);
+        // 0.5/a, not 1/(2a): 2a overflows at a = 1e308 and
+        // flushed the subnormal answer to 0 (proof22).
+        let mut term = 0.5 / a;
         let mut prev = f64::INFINITY;
         for k in 0..100usize {
             if term.abs() > prev {
@@ -3050,7 +3921,8 @@ mod tests {
             // Series cancellation at |x| = 5..6 limits this to ~1e-9.
             close(w, 1.0 / std::f64::consts::PI, 5e-9);
         }
-        assert!(airy_ai(13.0).is_none());
+        // Past the old |x| <= 12 cap (proof22).
+        assert!(airy_ai(13.0).is_some());
         assert!(airy_ai(f64::NAN).is_none());
     }
 
@@ -3063,7 +3935,7 @@ mod tests {
         close(fresnel_c(-1.0).unwrap(), -fresnel_c(1.0).unwrap(), 1e-12);
         close(fresnel_c(20.0).unwrap(), 0.5, 0.02);
         close(fresnel_s(20.0).unwrap(), 0.5, 0.02);
-        assert!(fresnel_c(21.0).is_none());
+        close(fresnel_c(21.0).unwrap(), 0.515_157_589_937_680_5, 1e-12);
     }
 
     #[test]
@@ -3074,7 +3946,8 @@ mod tests {
         close(elliptic_e(0.5).unwrap(), 1.350_643_881_047_676, 1e-12);
         close(elliptic_e(1.0).unwrap(), 1.0, 0.0);
         assert!(elliptic_k(1.0).is_none());
-        assert!(elliptic_k(-0.1).is_none());
+        // Negative m is in domain since proof23.
+        close(elliptic_k(-0.1).unwrap(), 1.533_592_819_713_456_9, 1e-12);
         // Incomplete at pi/2 equals complete; at 0 is 0.
         let half_pi = std::f64::consts::FRAC_PI_2;
         close(

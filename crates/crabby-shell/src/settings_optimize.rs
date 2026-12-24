@@ -186,7 +186,24 @@ pub enum DueDecision {
 
 /// Scheduled-optimization decision for one drive on `today`
 /// (days since epoch).
+fn drive_valid(drive: &Drive) -> bool {
+    valid_drive_id(&drive.id)
+        && valid_drive_label(&drive.label)
+        && drive.size_bytes > 0
+        && drive.fragmentation_pct.is_none_or(|p| p <= 100)
+        && drive
+            .last_optimized_day
+            .is_none_or(|d| (-1_000_000..=1_000_000).contains(&d))
+}
+
 pub fn due_decision(drive: &Drive, schedule: &OptimizeSchedule, today: i64) -> DueDecision {
+    // Revalidate forged public fields (proof24).
+    if !drive_valid(drive)
+        || schedule.defrag_min_fragmentation_pct > 100
+        || !(-1_000_000..=1_000_000).contains(&today)
+    {
+        return DueDecision::NotDue("drive or schedule data is invalid");
+    }
     if !schedule.enabled {
         return DueDecision::NotDue("scheduled optimization is off");
     }
@@ -241,8 +258,18 @@ impl OptimizeSettings {
     /// The scheduled plan for `today`: only drives that are due,
     /// with the action each would get.
     pub fn plan(&self, today: i64) -> Vec<(&Drive, OptimizeAction)> {
+        let mut seen: Vec<&str> = Vec::new();
         self.drives
             .iter()
+            .filter(|d| {
+                // Duplicate ids plan once, first wins.
+                if seen.contains(&d.id.as_str()) {
+                    false
+                } else {
+                    seen.push(&d.id);
+                    true
+                }
+            })
             .filter_map(|d| match due_decision(d, &self.schedule, today) {
                 DueDecision::Due(action) => Some((d, action)),
                 DueDecision::NotDue(_) => None,
@@ -254,14 +281,23 @@ impl OptimizeSettings {
         // Entries with an invalid drive id are dropped, not
         // stored: they could never match a drive and would
         // poison the serialized history.
-        if !valid_drive_id(&entry.drive_id) {
+        if !valid_drive_id(&entry.drive_id) || !(-1_000_000..=1_000_000).contains(&entry.day) {
             return;
         }
         if entry.success {
-            if let Some(d) = self.drives.iter_mut().find(|d| d.id == entry.drive_id) {
-                d.last_optimized_day = Some(entry.day);
-                if entry.action == OptimizeAction::Defrag {
-                    d.fragmentation_pct = Some(0);
+            // All duplicate twins update (proof24).
+            for d in self.drives.iter_mut().filter(|d| d.id == entry.drive_id) {
+                // Only the media-appropriate action, not stale
+                // (proof14): a Defrag/None success on an SSD, or
+                // an older entry, rewrote readiness/fragmentation.
+                let appropriate =
+                    entry.action == d.action() && !matches!(entry.action, OptimizeAction::None(_));
+                let fresh = d.last_optimized_day.is_none_or(|last| entry.day >= last);
+                if appropriate && fresh {
+                    d.last_optimized_day = Some(entry.day);
+                    if entry.action == OptimizeAction::Defrag {
+                        d.fragmentation_pct = Some(0);
+                    }
                 }
             }
         }
@@ -276,6 +312,12 @@ impl OptimizeSettings {
         if !valid_drive_id(&drive.id)
             || !valid_drive_label(&drive.label)
             || drive.fragmentation_pct.is_some_and(|p| p > 100)
+            // Zero-size is not a drive (proof21): from_text
+            // already refused it, upsert/plan did not.
+            || drive.size_bytes == 0
+            || drive
+                .last_optimized_day
+                .is_some_and(|d| !(-1_000_000..=1_000_000).contains(&d))
         {
             return false;
         }
@@ -354,6 +396,7 @@ impl OptimizeSettings {
         }
         let mut s = OptimizeSettings::default();
         let mut skipped = 0usize;
+        let mut seen_scalars: Vec<&str> = Vec::new();
         let mut order: Vec<String> = Vec::new();
         let mut fields: Vec<(String, String, String)> = Vec::new();
         let mut history: Vec<(usize, HistoryEntry)> = Vec::new();
@@ -367,16 +410,26 @@ impl OptimizeSettings {
                 continue;
             };
             match key {
+                // Duplicate schedule scalars: first valid
+                // wins and duplicates are counted (proof16),
+                // like drive/history fields already were.
                 "optimize.enabled" => match parse_bool(value.trim()) {
-                    Some(b) => s.schedule.enabled = b,
-                    None => skipped += 1,
+                    Some(b) if !seen_scalars.contains(&"enabled") => {
+                        seen_scalars.push("enabled");
+                        s.schedule.enabled = b;
+                    }
+                    _ => skipped += 1,
                 },
                 "optimize.cadence" => match Cadence::from_slug(value.trim()) {
-                    Some(c) => s.schedule.cadence = c,
-                    None => skipped += 1,
+                    Some(c) if !seen_scalars.contains(&"cadence") => {
+                        seen_scalars.push("cadence");
+                        s.schedule.cadence = c;
+                    }
+                    _ => skipped += 1,
                 },
                 "optimize.defrag_min_fragmentation_pct" => match value.trim().parse::<u8>() {
-                    Ok(n) if n <= 100 => {
+                    Ok(n) if n <= 100 && !seen_scalars.contains(&"defrag") => {
+                        seen_scalars.push("defrag");
                         s.schedule.defrag_min_fragmentation_pct = n;
                     }
                     _ => skipped += 1,
@@ -421,19 +474,18 @@ impl OptimizeSettings {
             };
             let drive = (|| {
                 let media = MediaKind::from_slug(&get("media")?)?;
-                let label = get("label").unwrap_or_else(|| {
-                    // Long mount paths still need a bounded
-                    // display label when none was recorded.
-                    let mut end = id.len().min(MAX_DRIVE_LABEL_LEN);
-                    while end > 0 && !id.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    id[..end].to_string()
-                });
-                let size_bytes = match get("size_bytes") {
-                    Some(v) => v.parse::<u64>().ok()?,
-                    None => 0,
-                };
+                // media+label+size_bytes+excluded are the
+                // record: a partial drive must not be guessed
+                // into a due TRIM/defrag target with invented
+                // label/size/exclusion.
+                let label = get("label")?;
+                if label.is_empty() || label.chars().count() > MAX_DRIVE_LABEL_LEN {
+                    return None;
+                }
+                let size_bytes: u64 = get("size_bytes")?.parse().ok()?;
+                if size_bytes == 0 {
+                    return None;
+                }
                 let last_optimized_day = match get("last_optimized_day") {
                     Some(v) => Some(v.parse::<i64>().ok()?),
                     None => None,
@@ -448,10 +500,7 @@ impl OptimizeSettings {
                     }
                     None => None,
                 };
-                let excluded = match get("excluded") {
-                    Some(v) => parse_bool(&v)?,
-                    None => false,
-                };
+                let excluded = parse_bool(&get("excluded")?)?;
                 Some(Drive {
                     label,
                     id: id.clone(),
@@ -845,5 +894,166 @@ mod integrity_tests {
             due_decision(&future, &OptimizeSchedule::default(), 20_000),
             DueDecision::NotDue("last optimized day is in the future; check the clock or record")
         );
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_incomplete_drive_not_planned() {
+        let (s, skipped) =
+            OptimizeSettings::from_text_counted("drive./dev/sda.media=ssd\n").unwrap();
+        assert!(
+            s.drives.is_empty(),
+            "incomplete drive guessed into plan: {:?}",
+            s.drives
+        );
+        assert!(skipped >= 1);
+        let (s, _) = OptimizeSettings::from_text_counted("drive./dev/sda.media=ssd\ndrive./dev/sda.label=SSD\ndrive./dev/sda.size_bytes=0\ndrive./dev/sda.excluded=false\n").unwrap();
+        assert!(s.drives.is_empty(), "zero-size drive accepted");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_wrong_or_stale_success_does_not_rewrite_readiness() {
+        let mut s = OptimizeSettings::default();
+        assert!(s.upsert_drive(Drive {
+            id: "/dev/sda".into(),
+            label: "SSD".into(),
+            media: MediaKind::Ssd,
+            size_bytes: 1 << 30,
+            last_optimized_day: Some(100),
+            fragmentation_pct: Some(80),
+            excluded: false
+        }));
+        for (day, action) in [
+            (10, OptimizeAction::Defrag),
+            (200, OptimizeAction::None("nope")),
+            (50, OptimizeAction::Trim),
+        ] {
+            s.record(HistoryEntry {
+                drive_id: "/dev/sda".into(),
+                day,
+                action,
+                success: true,
+                bytes_affected: None,
+            });
+        }
+        let d = &s.drives[0];
+        assert_eq!(
+            d.last_optimized_day,
+            Some(100),
+            "wrong/stale success rewrote day"
+        );
+        assert_eq!(
+            d.fragmentation_pct,
+            Some(80),
+            "defrag-on-SSD zeroed fragmentation"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_optimize_duplicate_scalars_first_wins() {
+        let (s, skipped) = OptimizeSettings::from_text_counted(
+            "optimize.enabled=true\noptimize.enabled=false\n\
+             optimize.defrag_min_fragmentation_pct=5\n\
+             optimize.defrag_min_fragmentation_pct=100\n",
+        )
+        .unwrap();
+        assert!(s.schedule.enabled, "duplicate enabled last-won");
+        assert_eq!(s.schedule.defrag_min_fragmentation_pct, 5);
+        assert_eq!(skipped, 2, "duplicates not counted");
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_zero_size_drive_not_upserted_or_planned() {
+        let mut s = OptimizeSettings::default();
+        let d = Drive {
+            id: "/".into(),
+            label: "root".into(),
+            media: MediaKind::Ssd,
+            size_bytes: 0,
+            last_optimized_day: None,
+            fragmentation_pct: None,
+            excluded: false,
+        };
+        assert!(!s.upsert_drive(d), "zero-size drive accepted");
+        assert!(s.plan(20_000).is_empty());
+    }
+    #[test]
+    fn proof21_absurd_last_optimized_day_drops_drive() {
+        let text = "optimize.enabled=true\ndrive./.media=ssd\ndrive./.label=root\ndrive./.size_bytes=1000\ndrive./.excluded=false\ndrive./.last_optimized_day=-999999999\n";
+        let (s, skipped) = OptimizeSettings::from_text_counted(text).unwrap();
+        assert!(
+            s.drives.is_empty() && skipped > 0,
+            "absurd day kept: {:?} skipped={skipped}",
+            s.drives
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    fn proof24_drive(id: &str) -> Drive {
+        Drive {
+            id: id.into(),
+            label: id.into(),
+            media: MediaKind::Ssd,
+            size_bytes: 1 << 40,
+            last_optimized_day: None,
+            fragmentation_pct: None,
+            excluded: false,
+        }
+    }
+    #[test]
+    fn proof24_plan_revalidates_and_record_bounds_and_twins() {
+        let mut s = OptimizeSettings::default();
+        let mut bad = proof24_drive("bad");
+        bad.size_bytes = 0;
+        bad.fragmentation_pct = Some(255);
+        s.drives.push(bad);
+        assert!(s.plan(20_000).is_empty(), "forged drive planned");
+        // Duplicate twins: record applies to both; future day refused.
+        let mut s = OptimizeSettings::default();
+        s.drives = vec![proof24_drive("d0"), proof24_drive("d0")];
+        s.record(HistoryEntry {
+            drive_id: "d0".into(),
+            day: i64::MAX,
+            action: OptimizeAction::Trim,
+            success: true,
+            bytes_affected: None,
+        });
+        assert!(
+            s.drives.iter().all(|d| d.last_optimized_day.is_none()),
+            "future day recorded"
+        );
+        s.record(HistoryEntry {
+            drive_id: "d0".into(),
+            day: 20_000,
+            action: OptimizeAction::Trim,
+            success: true,
+            bytes_affected: None,
+        });
+        assert!(
+            s.drives
+                .iter()
+                .all(|d| d.last_optimized_day == Some(20_000)),
+            "twin left due after record"
+        );
+        assert_eq!(s.plan(20_000).len(), 0, "duplicate drive still planned");
     }
 }

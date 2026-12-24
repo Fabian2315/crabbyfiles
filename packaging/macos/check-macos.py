@@ -30,6 +30,17 @@ Pins the macOS bundle surface against drift:
 - INSTALL-MACOS.md keeps the unsigned/Gatekeeper and checksum
   guidance users rely on.
 
+Round-26 depth: suite template values are parsed, not just
+token-searched (a hardcoded com.evil bundle id with the token
+parked in an extra key passed); core/suite top-level key sets
+are exact (extra usage-description/LSUIElement keys and a
+second document type claiming public.data passed); shell
+pins run on comment-stripped text (bundle_id/arch patterns
+left in comments masked the drifted code); a quoted or
+defaulted VERSION="0.2.0" fallback is refused, not just
+VERSION=0...; package-zip's arch case is exact; and the
+INSTALL minimum is macOS 11, not a substring of macOS 110.
+
 What this cannot prove: Gatekeeper behaviour, notarization, or
 that the app launches on a real Mac -- manual smoke owed
 (packaging/macos-notes.md). Stdlib only; exit 1 on any drift.
@@ -128,7 +139,28 @@ def main():
     check(re.fullmatch(r"\d+\.\d+\.\d+", version) is not None,
           "crates/app version is plain X.Y.Z")
 
+    def strip_shell_comments(text):
+        # Full-line comments only: inline # can sit inside a
+        # quoted string, but a pinned pattern on its own
+        # comment line must not mask drifted code.
+        return "\n".join(
+            line for line in text.splitlines()
+            if not line.lstrip().startswith("#"))
+
     core = load_plist(macos / "Info.plist")
+    check(set(core) == {
+        "CFBundleName", "CFBundleDisplayName",
+        "CFBundleIdentifier", "CFBundleVersion",
+        "CFBundleShortVersionString",
+        "CFBundleInfoDictionaryVersion",
+        "LSApplicationCategoryType", "CFBundlePackageType",
+        "CFBundleExecutable", "CFBundleIconFile",
+        "LSMinimumSystemVersion", "NSPrincipalClass",
+        "NSHighResolutionCapable", "CFBundleDocumentTypes",
+        "CFBundleURLTypes", "NSLocalNetworkUsageDescription",
+        "NSBonjourServices"},
+        "core plist top-level keys are exactly the shipped set "
+        f"(got {sorted(core)})")
     check(core.get("CFBundleVersion") == "__VERSION__"
           and core.get("CFBundleShortVersionString") == "__VERSION__",
           "core Info.plist version is the __VERSION__ token, "
@@ -146,23 +178,37 @@ def main():
     doc_types = core.get("CFBundleDocumentTypes", [])
     if not isinstance(doc_types, list):
         doc_types = []
-    check(any(isinstance(d, dict)
-              and isinstance(d.get("LSItemContentTypes"), list)
-              and "public.folder" in d["LSItemContentTypes"]
-              for d in doc_types),
-          "core plist declares the folder document type")
+    check(doc_types == [{
+              "CFBundleTypeName": "Folder",
+              "CFBundleTypeRole": "Viewer",
+              "LSItemContentTypes": ["public.folder"]}],
+          "core plist declares exactly the folder document "
+          f"type (got {doc_types})")
     url_types = core.get("CFBundleURLTypes", [])
     if not isinstance(url_types, list):
         url_types = []
-    check(any(isinstance(u, dict)
-              and isinstance(u.get("CFBundleURLSchemes"), list)
-              and "crabby-share" in u["CFBundleURLSchemes"]
-              for u in url_types),
-          "core plist declares the crabby-share:// URL scheme")
+    # Exact sets, not any(): adding https to the scheme array
+    # (claiming every https link) or a second Bonjour service
+    # passed the membership checks.
+    schemes = [s for u in url_types if isinstance(u, dict)
+               and isinstance(u.get("CFBundleURLSchemes"), list)
+               for s in u["CFBundleURLSchemes"]]
+    check(schemes == ["crabby-share"]
+          and url_types == [{
+              "CFBundleURLName": "CrabbyFiles pairing",
+              "CFBundleURLSchemes": ["crabby-share"]}],
+          "core plist declares exactly the crabby-share:// "
+          f"URL scheme (got {url_types})")
+    check(core.get("LSApplicationCategoryType")
+          == "public.app-category.utilities",
+          "core app category is utilities")
+    check("NSAppTransportSecurity" not in core,
+          "core plist declares no NSAppTransportSecurity "
+          "exception (no arbitrary loads)")
     bonjour = core.get("NSBonjourServices", [])
-    check(isinstance(bonjour, list)
-          and "_crabby-share._tcp" in bonjour,
-          "core plist declares the _crabby-share._tcp Bonjour service")
+    check(bonjour == ["_crabby-share._tcp"],
+          "core plist declares exactly the _crabby-share._tcp "
+          f"Bonjour service (got {bonjour})")
     check(isinstance(core.get("NSLocalNetworkUsageDescription"), str)
           and bool(core["NSLocalNetworkUsageDescription"].strip()),
           "core plist explains local-network use")
@@ -177,15 +223,47 @@ def main():
     check(suite.get("CFBundleVersion") == "__VERSION__"
           and suite.get("CFBundleShortVersionString") == "__VERSION__",
           "suite plist version is the __VERSION__ token")
+    # Parsed values, not token presence: parking the tokens
+    # in an extra key while hardcoding a foreign bundle id /
+    # executable used to pass every token search above.
+    check(suite.get("CFBundleName") == "__DISPLAY__"
+          and suite.get("CFBundleDisplayName") == "__DISPLAY__"
+          and suite.get("CFBundleIdentifier") == "__BUNDLE_ID__"
+          and suite.get("CFBundleExecutable") == "__BINARY__"
+          and suite.get("LSApplicationCategoryType")
+          == "__CATEGORY__"
+          and suite.get("CFBundlePackageType") == "APPL",
+          "suite plist name/id/executable/category are the "
+          "substitution tokens")
+    check(set(suite) == {
+        "CFBundleName", "CFBundleDisplayName",
+        "CFBundleIdentifier", "CFBundleVersion",
+        "CFBundleShortVersionString",
+        "CFBundleInfoDictionaryVersion",
+        "LSApplicationCategoryType", "CFBundlePackageType",
+        "CFBundleExecutable", "CFBundleIconFile",
+        "LSMinimumSystemVersion", "NSPrincipalClass",
+        "NSHighResolutionCapable"},
+        "suite plist top-level keys are exactly the template "
+        f"set (got {sorted(suite)})")
+    check(re.search(r"^__HANDLER_TYPES__$", suite_text, re.M)
+          is not None,
+          "suite handler-types token is its own template line")
     check(suite.get("CFBundleIconFile") == core.get("CFBundleIconFile")
           and suite.get("LSMinimumSystemVersion")
           == core.get("LSMinimumSystemVersion"),
           "suite plist agrees with core on icon/minimum version")
 
-    make_app = read_text_bounded((macos / "make-app.sh"))
+    make_app = strip_shell_comments(
+        read_text_bounded((macos / "make-app.sh")))
     check("crates/app/Cargo.toml" in make_app,
           "make-app.sh reads the version from crates/app/Cargo.toml")
-    check(not re.search(r'VERSION=[0-9]', make_app)
+    # Quoted/defaulted fallbacks too: VERSION="0.2.0" and
+    # ${VERSION:-0.2.0} slipped past the VERSION=[0-9] pin.
+    check(not re.search(
+              r'VERSION=["\']?[0-9]'
+              r'|VERSION:[-=]["\']?[0-9]'
+              r'|VERSION=\$\{[^}]*[-=]["\']?[0-9]', make_app)
           and "refusing to guess" in make_app,
           "make-app.sh has no hardcoded version fallback; an "
           "unparseable Cargo version refuses")
@@ -209,11 +287,15 @@ def main():
           "catalog Categories")
     check('bundle_id="com.crabbyfiles.' in make_app,
           "suite bundle ids derive under com.crabbyfiles.")
-    check("NOT Developer ID signed or notarized" in make_app,
-          "make-app.sh keeps the unsigned/unnotarized honesty note")
+    check("note: unsigned/unnotarized" in make_app,
+          "make-app.sh prints the unsigned/unnotarized "
+          "honesty note (not just a comment)")
 
-    package_zip = read_text_bounded((macos / "package-zip.sh"))
-    check("arm64|x86_64" in package_zip,
+    package_zip = strip_shell_comments(
+        read_text_bounded((macos / "package-zip.sh")))
+    check(re.search(r"(?m)^\s*arm64\|x86_64\)", package_zip)
+          is not None
+          and not re.search(r"arm64\|x86_64\|", package_zip),
           "package-zip.sh only accepts arm64/x86_64")
     check("INSTALL-MACOS.md" in package_zip
           and "LICENSE" in package_zip
@@ -226,7 +308,9 @@ def main():
           and "Gatekeeper" in install
           and "SHA256SUMS.txt" in install,
           "INSTALL-MACOS.md keeps unsigned/Gatekeeper/checksum guidance")
-    check("macOS 11" in install,
+    check(re.search(r"macOS 11(?![0-9])", install) is not None
+          and not re.search(r"macOS (?:1[2-9]|[2-9][0-9])"
+                            r"(?![0-9])", install),
           "INSTALL-MACOS.md minimum version matches the plist")
 
     if FAILURES:

@@ -100,10 +100,17 @@ fn read_bounded(path: &Path) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // A world-writable prefs file can preselect the
-        // user/session (login) or weaken lock policy (lock);
-        // treat it as absent and load safe defaults.
-        if meta.mode() & 0o002 != 0 {
+        // A group/world-writable or foreign-owned prefs file
+        // can preselect the user/session or weaken lock policy
+        // (idle never + privacy show-all); treat it as absent
+        // and load safe defaults. Save writes 0600 owner-only,
+        // so anything looser was not written by us.
+        extern "C" {
+            fn getuid() -> u32;
+        }
+        // SAFETY: getuid takes no arguments and cannot fail.
+        let euid = unsafe { getuid() };
+        if meta.mode() & 0o022 != 0 || meta.uid() != euid {
             return None;
         }
     }
@@ -245,6 +252,20 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// Strict flag parse: only `0`/`1` count. Garbage keeps the
 /// current (safe default) value instead of silently turning a
 /// lock protection off.
+/// Canonical unsigned decimal as `serialize` emits: digits
+/// only, no sign, no leading zeros except `0` itself.
+/// `+1`/`01`/`-5` keep the safe default instead of being
+/// reinterpreted (or clamped) into a different policy.
+fn parse_canonical_u32(raw: &str) -> Option<u32> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse().ok()
+}
+
 fn parse_flag(raw: &str) -> Option<bool> {
     match raw {
         "1" => Some(true),
@@ -324,87 +345,74 @@ impl LockPrefs {
         )
     }
 
-    /// Tolerant parse, fail-safe: a hand-edited or corrupt file
-    /// cannot weaken locking. A 0-minute idle clamps up, a huge
-    /// grace clamps down, and — critically — an unparseable
-    /// idle/flag value keeps the safe default instead of
-    /// becoming "never auto-lock" / "do not lock on suspend".
-    /// Unknown privacy keeps HideBody. First value wins per key.
+    /// Exact writer grammar, fail-safe: the file must be
+    /// exactly the nine LF-terminated rows `serialize` emits,
+    /// in order, with writer-range values. Anything else —
+    /// partial, CRLF, duplicated, reordered, padded or
+    /// junk-tailed — loads safe defaults whole, so weakening
+    /// values (idle never, suspend/lid off, show-all) in a
+    /// hand-edited or forged file never apply piecemeal.
     pub fn deserialize(text: &str) -> LockPrefs {
-        let mut prefs = LockPrefs::default();
-        if text.len() as u64 > MAX_PREFS_BYTES {
+        let prefs = LockPrefs::default();
+        if text.len() as u64 > MAX_PREFS_BYTES || !text.ends_with('\n') || text.contains('\r') {
             return prefs;
         }
-        let mut lines = text.lines();
-        match lines.next() {
-            Some("crabby-lock\t1") => {}
-            _ => return prefs,
+        let lines: Vec<&str> = text[..text.len() - 1].split('\n').collect();
+        if lines.len() != 9 || lines[0] != "crabby-lock\t1" {
+            return prefs;
         }
-        let mut seen: Vec<&str> = Vec::new();
-        for line in lines.take(64) {
-            let parts: Vec<&str> = line.split('\t').collect();
-            let Some(key) = parts.first().copied() else {
-                continue;
-            };
-            if seen.contains(&key) {
-                continue;
-            }
-            seen.push(key);
-            match key {
-                "idle" if parts.len() == 2 => {
-                    if parts[1] == "never" {
-                        prefs.policy.idle_minutes = None;
-                    } else if let Ok(m) = parts[1].parse::<u32>() {
-                        prefs.policy.idle_minutes = Some(m.clamp(1, 480));
-                    }
-                    // Unparseable: keep the default timeout.
-                }
-                "suspend" if parts.len() == 2 => {
-                    if let Some(v) = parse_flag(parts[1]) {
-                        prefs.policy.lock_on_suspend = v;
-                    }
-                }
-                "lid" if parts.len() == 2 => {
-                    if let Some(v) = parse_flag(parts[1]) {
-                        prefs.policy.lock_on_lid_close = v;
-                    }
-                }
-                "grace" if parts.len() == 2 => {
-                    if let Ok(g) = parts[1].parse::<i64>() {
-                        prefs.policy.grace_secs = g.clamp(0, 300);
-                    }
-                }
-                "privacy" if parts.len() == 2 => {
-                    if let Some(p) = parse_privacy(parts[1]) {
-                        prefs.policy.privacy = p;
-                    }
-                }
-                "media" if parts.len() == 2 => {
-                    if let Some(v) = parse_flag(parts[1]) {
-                        prefs.policy.show_media_controls = v;
-                    }
-                }
-                "switching" if parts.len() == 2 => {
-                    if let Some(v) = parse_flag(parts[1]) {
-                        prefs.policy.allow_user_switching = v;
-                    }
-                }
-                "a11y" if parts.len() == 6 => {
-                    if parts[1..].iter().all(|p| parse_flag(p).is_some()) {
-                        let b = |i: usize| parts[i] == "1";
-                        prefs.accessibility = AccessibilitySettings {
-                            large_text: b(1),
-                            high_contrast: b(2),
-                            reduce_motion: b(3),
-                            announcements: b(4),
-                            focus_credential_first: b(5),
-                        };
-                    }
-                }
-                _ => continue,
-            }
+        let row = |i: usize, key: &str| -> Option<&str> {
+            lines[i].strip_prefix(key)?.strip_prefix('\t')
+        };
+        let flag_row = |i: usize, key: &str| row(i, key).and_then(parse_flag);
+        let idle = match row(1, "idle") {
+            Some("never") => None,
+            Some(raw) => match parse_canonical_u32(raw) {
+                Some(m @ 1..=480) => Some(m),
+                _ => return prefs,
+            },
+            None => return prefs,
+        };
+        let (Some(suspend), Some(lid)) = (flag_row(2, "suspend"), flag_row(3, "lid")) else {
+            return prefs;
+        };
+        let Some(grace) = row(4, "grace")
+            .and_then(parse_canonical_u32)
+            .filter(|g| *g <= 300)
+        else {
+            return prefs;
+        };
+        let Some(privacy) = row(5, "privacy").and_then(parse_privacy) else {
+            return prefs;
+        };
+        let (Some(media), Some(switching)) = (flag_row(6, "media"), flag_row(7, "switching"))
+        else {
+            return prefs;
+        };
+        let a11y: Vec<&str> = lines[8].split('\t').collect();
+        if a11y.len() != 6 || a11y[0] != "a11y" || a11y[1..].iter().any(|f| parse_flag(f).is_none())
+        {
+            return prefs;
         }
-        prefs
+        let b = |i: usize| a11y[i] == "1";
+        LockPrefs {
+            policy: crate::model::AutoLockPolicy {
+                idle_minutes: idle,
+                lock_on_suspend: suspend,
+                lock_on_lid_close: lid,
+                grace_secs: i64::from(grace),
+                privacy,
+                show_media_controls: media,
+                allow_user_switching: switching,
+            },
+            accessibility: AccessibilitySettings {
+                large_text: b(1),
+                high_contrast: b(2),
+                reduce_motion: b(3),
+                announcements: b(4),
+                focus_credential_first: b(5),
+            },
+        }
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
@@ -412,6 +420,14 @@ impl LockPrefs {
     }
 
     pub fn load_from(path: &Path) -> LockPrefs {
+        // Same parent discipline as save: a symlinked parent
+        // component means the file read is not where the
+        // spelled path says, so defaults win.
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if check_parent_components(parent).is_err() {
+                return LockPrefs::default();
+            }
+        }
         read_bounded(path)
             .map(|t| LockPrefs::deserialize(&t))
             .unwrap_or_default()
@@ -514,8 +530,20 @@ impl IdleTracker {
         let reason = crate::shell::sanitize_display_text(reason, 128);
         let expires_at = now.saturating_add(secs.min(MAX_INHIBITOR_SECS));
         if let Some(existing) = self.inhibitors.iter_mut().find(|i| i.holder == holder) {
+            let old_expiry = existing.expires_at;
             existing.reason = reason;
             existing.expires_at = expires_at;
+            if expires_at < old_expiry && self.inhibited_until == old_expiry {
+                // Shortened renewal: idle credit must not extend
+                // to the old, longer expiry.
+                self.inhibited_until = self
+                    .inhibitors
+                    .iter()
+                    .map(|i| i.expires_at)
+                    .max()
+                    .unwrap_or(self.last_input_at)
+                    .max(self.last_input_at);
+            }
         } else {
             // Prune expired holders before enforcing the cap.
             self.inhibitors.retain(|i| i.expires_at > now);
@@ -538,12 +566,28 @@ impl IdleTracker {
         };
         let before = self.inhibitors.len();
         self.inhibitors.retain(|i| i.holder != holder);
-        if self.inhibitors.is_empty() {
-            // No idle credit beyond the release: without a
-            // timestamp, credit stops at the last known input.
-            self.inhibited_until = self.last_input_at;
+        let released = self.inhibitors.len() != before;
+        if released {
+            if self.inhibitors.is_empty() {
+                // No idle credit beyond the release: without a
+                // timestamp, credit stops at the last known input.
+                self.inhibited_until = self.last_input_at;
+            } else {
+                // Credit extends only to the remaining holders'
+                // latest expiry, not the released holder's.
+                self.inhibited_until = self
+                    .inhibitors
+                    .iter()
+                    .map(|i| i.expires_at)
+                    .max()
+                    .unwrap_or(self.last_input_at)
+                    .max(self.last_input_at);
+            }
         }
-        self.inhibitors.len() != before
+        // Releasing a holder that was not present changes
+        // nothing — in particular it must not erase expiry
+        // credit and cause an instant lock.
+        released
     }
 
     /// Release with a timestamp: idle time counts from `now`,
@@ -551,7 +595,11 @@ impl IdleTracker {
     /// and does not grant credit past the release either.
     pub fn release_at(&mut self, holder: &str, now: i64) -> bool {
         let released = self.release(holder);
-        if released && self.inhibitors.is_empty() {
+        // Credit the release time when no LIVE inhibitor
+        // remains: expired-but-unpruned holders must not make
+        // idle count from their old expiry and lock instantly.
+        if released && self.inhibitors.iter().all(|i| i.expires_at <= now) {
+            self.inhibitors.retain(|i| i.expires_at > now);
             self.last_input_at = self.last_input_at.max(now);
             self.inhibited_until = self.last_input_at;
         }
@@ -565,9 +613,33 @@ impl IdleTracker {
     }
 
     pub fn decide(&mut self, policy: &AutoLockPolicy, now: i64) -> IdleDecision {
+        // A directly-constructed policy bypasses prefs
+        // deserialisation: sanitise here so u32::MAX minutes
+        // is not "never lock" and 0 is not "lock instantly".
+        let policy = &policy.sanitized();
         let Some(mins) = policy.idle_minutes else {
             return IdleDecision::KeepUnlocked;
         };
+        // Future-poisoned timestamps (forward clock step then
+        // correction, or a forged note_input/inhibit time) must
+        // not keep the session unlocked until wall time catches
+        // up — with i64::MAX, forever. Beyond a small skew the
+        // idle state is unknowable; fail secure and lock.
+        const MAX_CLOCK_SKEW_SECS: i64 = 300;
+        if self.last_input_at.saturating_sub(now) > MAX_CLOCK_SKEW_SECS
+            || self.woke_at.saturating_sub(now) > MAX_CLOCK_SKEW_SECS
+        {
+            return IdleDecision::LockNow;
+        }
+        // An inhibitor expiring further out than the maximum
+        // grant (+ skew) was taken under a future clock or
+        // forged; it cannot legitimately still be live.
+        self.inhibitors.retain(|i| {
+            i.expires_at.saturating_sub(now) <= MAX_INHIBITOR_SECS + MAX_CLOCK_SKEW_SECS
+        });
+        if self.inhibited_until.saturating_sub(now) > MAX_INHIBITOR_SECS + MAX_CLOCK_SKEW_SECS {
+            self.inhibited_until = self.last_input_at;
+        }
         if !self.active_inhibitors(now).is_empty() {
             // Inhibited time does not count as idle: pushing
             // last_input forward prevents an instant lock the
@@ -586,10 +658,14 @@ impl IdleTracker {
         if should_lock(policy, LockTrigger::IdleTimeout, idle, since_wake) {
             return IdleDecision::LockNow;
         }
-        let remaining = limit - idle;
-        if remaining <= WARN_BEFORE_LOCK_SECS && since_wake > policy.grace_secs.clamp(0, 300) {
+        // Effective lock time is max(idle limit, grace end):
+        // warn 30s before that, so a long grace cannot skip
+        // the warning entirely.
+        let grace = policy.grace_secs.clamp(0, 300);
+        let lock_in = (limit - idle).max(grace - since_wake);
+        if lock_in <= WARN_BEFORE_LOCK_SECS {
             IdleDecision::Warn {
-                in_secs: remaining.max(0),
+                in_secs: lock_in.max(0),
             }
         } else {
             IdleDecision::KeepUnlocked
@@ -599,6 +675,45 @@ impl IdleTracker {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_prefs_first_valid_wins_and_junk_prefix() {
+        // Union with main's exact writer grammar (chief-call:
+        // refuse-never-repair wins over proof8 first-valid):
+        // a malformed-first / junk-prefixed file is not the
+        // writer grammar, so safe defaults load whole and
+        // neither the malformed nor the later value applies
+        // piecemeal.
+        let prefs = LockPrefs::deserialize(
+            "crabby-lock\t1\nidle\tgarbage\nidle\t1\nprivacy\tgarbage\nprivacy\thide-all\n",
+        );
+        assert_eq!(prefs, LockPrefs::default());
+        let mut text = String::from("crabby-lock\t1\n");
+        for i in 0..200 {
+            text.push_str(&format!("junk{i}\tx\n"));
+        }
+        text.push_str("idle\t2\n");
+        assert_eq!(LockPrefs::deserialize(&text), LockPrefs::default());
+    }
+
+    #[test]
+    fn proof8_grace_window_still_warns_before_lock() {
+        let policy = AutoLockPolicy {
+            idle_minutes: Some(1),
+            grace_secs: 300,
+            ..AutoLockPolicy::default()
+        };
+        let mut tracker = IdleTracker::new(0);
+        assert_eq!(
+            tracker.decide(&policy, 270),
+            IdleDecision::Warn { in_secs: 30 }
+        );
+        assert_eq!(
+            tracker.decide(&policy, 271),
+            IdleDecision::Warn { in_secs: 29 }
+        );
+        assert_eq!(tracker.decide(&policy, 301), IdleDecision::LockNow);
+    }
     use super::*;
 
     #[test]
@@ -608,11 +723,11 @@ mod tests {
         prefs.policy.privacy = NotificationPrivacy::HideAll;
         prefs.accessibility.large_text = true;
         assert_eq!(LockPrefs::deserialize(&prefs.serialize()), prefs);
+        // Out-of-writer-range values in a partial file are not
+        // clamped into a policy: defaults whole (proof154).
         let forged =
             LockPrefs::deserialize("crabby-lock\t1\nidle\t0\ngrace\t99999\nprivacy\tbogus\n");
-        assert_eq!(forged.policy.idle_minutes, Some(1));
-        assert_eq!(forged.policy.grace_secs, 300);
-        assert_eq!(forged.policy.privacy, NotificationPrivacy::HideBody);
+        assert_eq!(forged, LockPrefs::default());
         assert_eq!(LockPrefs::deserialize("junk"), LockPrefs::default());
     }
 
@@ -676,12 +791,12 @@ mod hostile_tests {
         assert!(prefs.policy.lock_on_suspend);
         assert!(prefs.policy.lock_on_lid_close);
         assert_eq!(prefs.policy.grace_secs, 0);
-        // Explicit values still apply; first value wins.
+        // Duplicated keys in a partial file apply nothing:
+        // exact writer grammar or defaults whole (proof154).
         let prefs = LockPrefs::deserialize(
             "crabby-lock\t1\nidle\tnever\nidle\t1\nsuspend\t0\nsuspend\t1\n",
         );
-        assert_eq!(prefs.policy.idle_minutes, None);
-        assert!(!prefs.policy.lock_on_suspend);
+        assert_eq!(prefs, LockPrefs::default());
         // Garbage a11y keeps defaults whole.
         let prefs = LockPrefs::deserialize("crabby-lock\t1\na11y\t1\t1\t1\tgarbage\t1\n");
         assert_eq!(prefs.accessibility, AccessibilitySettings::default());
@@ -796,16 +911,20 @@ mod hostile_tests {
             assert_eq!(LockPrefs::load_from(&fifo), LockPrefs::default());
         }
         // An oversized prefs file loads as defaults whole,
-        // never truncated into a parseable prefix; exactly at
-        // the cap still loads.
+        // never truncated into a parseable prefix; padding to
+        // exactly the cap is not writer grammar either.
         let big = base.join("big-prefs.txt");
         let mut text = marked.serialize();
         text.push_str(&"#".repeat(MAX_PREFS_BYTES as usize + 1 - text.len()));
         std::fs::write(&big, &text).unwrap();
+        // Owner-only like save writes: a group-writable file
+        // would load as defaults for that reason alone.
+        std::fs::set_permissions(&big, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
         assert_eq!(LockPrefs::load_from(&big), LockPrefs::default());
         text.truncate(MAX_PREFS_BYTES as usize);
         std::fs::write(&big, &text).unwrap();
-        assert_eq!(LockPrefs::load_from(&big), marked);
+        assert_eq!(LockPrefs::load_from(&big), LockPrefs::default());
         // Plain parent still saves and loads.
         let plain = base.join("plain").join("prefs.txt");
         prefs.save_to(&plain).unwrap();
@@ -909,5 +1028,273 @@ mod hostile_tests {
         assert_eq!(loaded.policy.privacy, NotificationPrivacy::HideBody);
         assert_eq!(loaded.policy.idle_minutes, Some(5));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    use crate::model::NotificationPrivacy;
+
+    #[test]
+    fn group_writable_prefs_load_as_defaults() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-prefs-proof2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock-prefs.txt");
+        let mut prefs = LockPrefs::default();
+        prefs.policy.idle_minutes = None;
+        prefs.policy.privacy = NotificationPrivacy::ShowAll;
+        prefs.save_to(&path).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+            assert_eq!(
+                LockPrefs::load_from(&path),
+                LockPrefs::default(),
+                "group-writable prefs must not weaken lock policy"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_release_and_shortened_renewal_keep_credit_honest() {
+        let policy = AutoLockPolicy {
+            idle_minutes: Some(1),
+            grace_secs: 0,
+            ..AutoLockPolicy::default()
+        };
+        let mut tracker = IdleTracker::new(0);
+        tracker.inhibit("video", "film", 0, 600);
+        // Releasing a non-holder erases nothing: after expiry
+        // at 600, idle counts from 600, so at 630 only the
+        // 30 s warning remains (erased credit would lock).
+        assert!(!tracker.release("stale-holder"));
+        assert_eq!(
+            tracker.decide(&policy, 630),
+            IdleDecision::Warn { in_secs: 30 }
+        );
+        // Shortened renewal: credit ends at the new expiry.
+        let mut tracker = IdleTracker::new(0);
+        tracker.inhibit("video", "film", 0, 3600);
+        tracker.inhibit("video", "film", 0, 60);
+        assert_eq!(
+            tracker.decide(&policy, 119),
+            IdleDecision::Warn { in_secs: 1 }
+        );
+        assert_eq!(tracker.decide(&policy, 120), IdleDecision::LockNow);
+    }
+
+    #[test]
+    fn decide_sanitises_direct_policy() {
+        let mut tracker = IdleTracker::new(0);
+        let instant = AutoLockPolicy {
+            idle_minutes: Some(0),
+            grace_secs: 0,
+            ..AutoLockPolicy::default()
+        };
+        assert_eq!(tracker.decide(&instant, 0), IdleDecision::KeepUnlocked);
+        let never = AutoLockPolicy {
+            idle_minutes: Some(u32::MAX),
+            grace_secs: 0,
+            ..AutoLockPolicy::default()
+        };
+        assert_eq!(tracker.decide(&never, 481 * 60), IdleDecision::LockNow);
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    fn policy() -> AutoLockPolicy {
+        AutoLockPolicy {
+            idle_minutes: Some(1),
+            grace_secs: 0,
+            ..AutoLockPolicy::default()
+        }
+    }
+    #[test]
+    fn proof7_future_timestamp_does_not_poison_idle_lock() {
+        let mut t = IdleTracker::new(1_000);
+        t.note_input(1_000_000); // forward clock step / forged input time
+                                 // Clock corrected back: must fail secure, not stay
+                                 // unlocked until wall time catches up to 1_000_000.
+        assert_eq!(t.decide(&policy(), 2_000), IdleDecision::LockNow);
+        let mut t2 = IdleTracker::new(1_000);
+        t2.note_input(i64::MAX);
+        assert_eq!(t2.decide(&policy(), 2_000), IdleDecision::LockNow);
+    }
+    #[test]
+    fn proof7_release_at_credits_when_rest_expired() {
+        let mut t = IdleTracker::new(0);
+        assert!(t.inhibit("a", "film", 0, 60));
+        assert!(t.inhibit("b", "film", 0, 3600));
+        // At t=1000, a has expired; releasing b ends inhibition
+        // now, so idle counts from 1000, not from a's expiry (60).
+        assert!(t.release_at("b", 1_000));
+        assert_ne!(t.decide(&policy(), 1_000), IdleDecision::LockNow);
+        assert_eq!(t.decide(&policy(), 1_060), IdleDecision::LockNow);
+    }
+    #[test]
+    fn proof7_future_inhibitor_does_not_block_lock_forever() {
+        let mut t = IdleTracker::new(1_000);
+        assert!(t.inhibit("film", "film", 1_000_000, 3600));
+        assert_eq!(t.decide(&policy(), 2_000), IdleDecision::LockNow);
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+    #[test]
+    fn proof10_lock_prefs_canonical_numbers_only() {
+        // Signed / leading-zero spellings are not what serialize
+        // writes; they must not weaken idle/grace. (Exact writer
+        // grammar: only a complete writer-shaped file applies.)
+        let full = |idle: &str, grace: &str| {
+            format!(
+                "crabby-lock\t1\nidle\t{idle}\nsuspend\t1\nlid\t1\ngrace\t{grace}\nprivacy\thide-all\nmedia\t0\nswitching\t0\na11y\t0\t0\t0\t0\t0\n"
+            )
+        };
+        let p = LockPrefs::deserialize(&full("+480", "+300"));
+        assert_eq!(p.policy.idle_minutes, Some(5));
+        assert_eq!(p.policy.grace_secs, 0);
+        let p = LockPrefs::deserialize(&full("0480", "0300"));
+        assert_eq!(p.policy.idle_minutes, Some(5));
+        assert_eq!(p.policy.grace_secs, 0);
+        let p = LockPrefs::deserialize(&full("30", "10"));
+        assert_eq!(p.policy.idle_minutes, Some(30));
+        assert_eq!(p.policy.grace_secs, 10);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_conflicting_duplicate_prefs_fall_back_to_safe_defaults() {
+        let prefs = LockPrefs::deserialize("crabby-lock\t1\nidle\tnever\nidle\t1\nprivacy\tshow-all\nprivacy\thide-all\nsuspend\t0\nsuspend\t1\n");
+        let d = LockPrefs::default();
+        // Main's exact writer grammar (proof154) supersedes
+        // proof24's stricter-duplicate rule: conflicting
+        // duplicates are not writer shape, defaults stand.
+        assert_eq!(
+            prefs.policy.idle_minutes, d.policy.idle_minutes,
+            "weaker idle won"
+        );
+        assert_eq!(prefs.policy.privacy, d.policy.privacy, "weaker privacy won");
+        assert_eq!(
+            prefs.policy.lock_on_suspend, d.policy.lock_on_suspend,
+            "weaker suspend won"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof37_tests {
+    use super::*;
+    #[test]
+    fn proof37_noncanonical_numerics_keep_defaults() {
+        for bad in ["+1", "01", "-5", " 5"] {
+            let prefs =
+                LockPrefs::deserialize(&format!("crabby-lock\t1\nidle\t{bad}\ngrace\t{bad}\n"));
+            assert_eq!(prefs, LockPrefs::default(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_malformed_duplicate_keeps_strict_first_value() {
+        // Adapted to main's exact writer grammar (proof154),
+        // which supersedes proof14/15 per-key fallback: a
+        // garbage duplicate makes the file non-canonical, so
+        // safe defaults load whole. The proof15 invariant
+        // retained is that a malformed duplicate never lets a
+        // weaker-than-default value apply.
+        let strict = "crabby-lock\t1\nidle\t1\nsuspend\t1\nlid\t1\ngrace\t0\nprivacy\thide-all\nmedia\t0\nswitching\t0\na11y\t0\t0\t0\t0\t0\n";
+        let prefs = LockPrefs::deserialize(strict);
+        assert_eq!(prefs.policy.idle_minutes, Some(1));
+        assert_eq!(prefs.policy.privacy, NotificationPrivacy::HideAll);
+        for bad in [
+            format!("{strict}idle\tgarbage\n"),
+            strict.replace("privacy\thide-all\n", "privacy\thide-all\nprivacy\tgarbage\n"),
+            "crabby-lock\t1\nidle\t1\nidle\tgarbage\nprivacy\thide-all\nprivacy\tgarbage\nmedia\t0\nmedia\tgarbage\nswitching\t0\nswitching\tgarbage\n".to_string(),
+        ] {
+            assert_eq!(LockPrefs::deserialize(&bad), LockPrefs::default(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof154_tests {
+    use super::*;
+
+    fn weakened() -> String {
+        // A complete writer-shaped file whose values weaken
+        // locking: never idle, no suspend/lid lock, show-all.
+        "crabby-lock\t1\nidle\tnever\nsuspend\t0\nlid\t0\ngrace\t300\nprivacy\tshow-all\nmedia\t1\nswitching\t1\na11y\t0\t0\t0\t0\t0\n".into()
+    }
+
+    #[test]
+    fn proof154_lock_prefs_exact_writer_grammar() {
+        // The canonical file itself still applies.
+        let prefs = LockPrefs::deserialize(&weakened());
+        assert_eq!(prefs.policy.idle_minutes, None);
+        assert!(!prefs.policy.lock_on_suspend);
+        // Any deviation from the writer grammar loads safe
+        // defaults whole: weakening values in a partial,
+        // CRLF, duplicated, reordered, padded or junk-tailed
+        // file must not apply.
+        let good = weakened();
+        for bad in [
+            good.replace('\n', "\r\n"),
+            good.trim_end_matches('\n').to_string(),
+            format!("{good}\n"),
+            format!("{good}idle\t1\n"),
+            format!("{good}junk\n"),
+            good.replace("idle\tnever\n", "idle\tnever\nidle\t1\n"),
+            good.replace("suspend\t0\nlid\t0\n", "lid\t0\nsuspend\t0\n"),
+            good.replace("media\t1\n", ""),
+            good.replace("idle\tnever", "idle\t never"),
+            good.replace("idle\tnever", "idle\tnever\t"),
+            good.replace("grace\t300", "grace\t301"),
+            good.replace("idle\tnever", "idle\t0"),
+            good.replace("idle\tnever", "idle\t481"),
+            good.replace("privacy\tshow-all", "privacy\tSHOW-ALL"),
+            "crabby-lock\t1\nidle\tnever\nsuspend\t0\n".into(),
+        ] {
+            assert_eq!(
+                LockPrefs::deserialize(&bad),
+                LockPrefs::default(),
+                "{bad:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_conflicting_duplicate_never_weakens_strict_first() {
+        // Main's exact-writer-grammar contract (proof154) is
+        // stricter than proof24's stricter-duplicate rule and
+        // supersedes it: a file with conflicting duplicates is
+        // not writer shape, so nothing in it applies and the
+        // defaults stand whole -- a duplicate can never weaken
+        // (or strengthen) any field piecemeal.
+        let text = "crabby-lock\t1\nmedia\t0\nmedia\t1\nswitching\t0\nswitching\t1\
+                    privacy\thide-all\nprivacy\tshow-all\nidle\t1\nidle\tnever\
+                    suspend\t1\nsuspend\t0\ngrace\t0\ngrace\t60\n";
+        assert_eq!(LockPrefs::deserialize(text), LockPrefs::default());
+        let text = "crabby-lock\t1\nmedia\t1\nmedia\t0\nidle\tnever\nidle\t2\n";
+        assert_eq!(LockPrefs::deserialize(text), LockPrefs::default());
     }
 }

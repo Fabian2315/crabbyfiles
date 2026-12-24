@@ -33,16 +33,12 @@ pub fn sanitize_tab_title(title: &str, fallback: &str) -> String {
         let mut chars = 0usize;
         let mut pending_space = false;
         let mut truncated = false;
-        for ch in s.chars() {
-            let drop = ch.is_control()
-                || matches!(ch,
-                    '\u{061c}'                 // arabic letter mark
-                    | '\u{180e}'               // mongolian vowel separator
-                    | '\u{200b}'..='\u{200f}' // zero-width + directional marks
-                    | '\u{202a}'..='\u{202e}' // bidi embeddings/overrides
-                    | '\u{2060}'               // word joiner
-                    | '\u{2066}'..='\u{2069}' // bidi isolates
-                    | '\u{feff}'); // BOM / zero-width no-break space
+        // Bounded examined input (proof14 late audit).
+        for ch in s.chars().take(4096) {
+            // Shared spoof-format set: the narrow copy kept
+            // tag/deprecated format controls and stripped
+            // legitimate ZWJ/ZWNJ from titles.
+            let drop = ch.is_control() || crate::proof3::is_spoof_format(ch);
             if drop {
                 continue;
             }
@@ -72,12 +68,16 @@ pub fn sanitize_tab_title(title: &str, fallback: &str) -> String {
         }
         out
     }
+    // Invisible-only titles (ZWJ/VS/combining marks are
+    // legitimate in real titles, so they survive clean)
+    // must not defeat the fallback (proof22).
+    let visible = |s: &str| crate::width::str_width(s, crate::width::Ambiguous::Narrow) > 0;
     let cleaned = clean(title);
-    if !cleaned.is_empty() {
+    if visible(&cleaned) {
         return cleaned;
     }
     let fb = clean(fallback);
-    if fb.is_empty() {
+    if !visible(&fb) {
         "Terminal".to_string()
     } else {
         fb

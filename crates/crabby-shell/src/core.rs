@@ -243,19 +243,50 @@ impl TaskbarItem {
 
 /// Merge pinned and running lists into taskbar order: pinned
 /// order first (running state folded in), then unpinned
-/// running apps in the order given. Duplicate ids fold into
-/// the first occurrence; urgent/focused/badge take the max.
+/// running apps in the order given. Ids canonicalize by
+/// trimming (matching the pin store), so a padded running
+/// report folds into its pin instead of a second button;
+/// items with no id are dropped rather than merging every
+/// orphan into one button. Duplicate ids fold into the
+/// first occurrence (its label wins unless empty);
+/// urgent/badge take the
+/// max. Exactly one button can be focused: the first
+/// focused report wins, and the focused button is never
+/// also urgent.
 pub fn merge_taskbar(pinned: &[TaskbarItem], running: &[TaskbarItem]) -> Vec<TaskbarItem> {
     let mut out: Vec<TaskbarItem> = Vec::new();
+    let mut focused_claimed = false;
     for item in pinned.iter().chain(running.iter()) {
-        if let Some(existing) = out.iter_mut().find(|e| e.id == item.id) {
+        let id = item.id.trim();
+        if id.is_empty() || id.chars().any(|c| c.is_control()) {
+            continue;
+        }
+        let focused = item.focused && !focused_claimed;
+        if focused {
+            focused_claimed = true;
+        }
+        if let Some(existing) = out.iter_mut().find(|e| e.id == id) {
             existing.pinned |= item.pinned;
             existing.running |= item.running;
-            existing.focused |= item.focused;
-            existing.urgent |= item.urgent;
+            existing.focused |= focused;
+            existing.urgent |= item.urgent && !item.focused;
             existing.badge = existing.badge.max(item.badge);
+            if existing.label.trim().is_empty() && !item.label.trim().is_empty() {
+                existing.label = item.label.clone();
+            }
         } else {
-            out.push(item.clone());
+            let mut item = item.clone();
+            item.id = id.to_string();
+            item.focused = focused;
+            if focused {
+                item.urgent = false;
+            }
+            out.push(item);
+        }
+    }
+    for item in &mut out {
+        if item.focused {
+            item.urgent = false;
         }
     }
     out
@@ -479,11 +510,14 @@ fn unescape_field(s: &str) -> String {
             // arbitrary %XX would let a planted file inject NUL /
             // control / Latin-1 mojibake into ids and summaries
             // the human is asked to approve.
-            let decoded = match &s[i + 1..i + 3] {
-                "25" => Some('%'),
-                "09" => Some('\t'),
-                "0A" | "0a" => Some('\n'),
-                "0D" | "0d" => Some('\r'),
+            // Match on bytes: slicing `s[i+1..i+3]` panics when
+            // the bytes after `%` end inside a multi-byte char
+            // (e.g. "%a\u{e9}" in a planted layout file).
+            let decoded = match &bytes[i + 1..i + 3] {
+                b"25" => Some('%'),
+                b"09" => Some('\t'),
+                b"0A" | b"0a" => Some('\n'),
+                b"0D" | b"0d" => Some('\r'),
                 _ => None,
             };
             if let Some(c) = decoded {
@@ -507,30 +541,58 @@ pub const MAX_DESKTOP_LAYOUT_ENTRIES: usize = 4096;
 pub const MAX_PERSISTED_BYTES: u64 = 1024 * 1024;
 const MAX_FIELD_CHARS: usize = 512;
 
+fn spoof_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{00ad}' | '\u{034f}' | '\u{180e}' | '\u{061c}'
+            | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
 fn field_ok(s: &str) -> bool {
     !s.trim().is_empty()
         && s.chars().count() <= MAX_FIELD_CHARS
         && s.chars()
-            .all(|c| !c.is_control() || matches!(c, '\t' | '\n'))
+            .all(|c| (!c.is_control() || matches!(c, '\t' | '\n')) && !spoof_char(c))
+}
+
+/// Approval fields are rendered to a human deciding whether
+/// to approve: no controls at all (tab/newline included, so
+/// a summary cannot forge an extra approval line) and no
+/// bidi/format spoofing kit (identity confusion).
+fn approval_field_ok(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.chars().count() <= MAX_FIELD_CHARS
+        && s.chars().all(|c| !c.is_control() && !spoof_char(c))
 }
 
 /// Bounded read: oversized/non-UTF8/missing all read as empty
 /// (callers fall back to defaults; never a startup failure).
-fn read_persisted_bounded(path: &Path) -> String {
+/// The cap is enforced while reading, so a hostile huge file
+/// (or /dev/zero symlink) is never slurped whole first.
+pub(crate) fn read_text_bounded(path: &Path, max_bytes: u64) -> String {
     use std::io::Read;
     let Ok(mut f) = std::fs::File::open(path) else {
         return String::new();
     };
     let mut buf = Vec::new();
     if f.by_ref()
-        .take(MAX_PERSISTED_BYTES + 1)
+        .take(max_bytes + 1)
         .read_to_end(&mut buf)
         .is_err()
-        || buf.len() as u64 > MAX_PERSISTED_BYTES
+        || buf.len() as u64 > max_bytes
     {
         return String::new();
     }
     String::from_utf8(buf).unwrap_or_default()
+}
+
+fn read_persisted_bounded(path: &Path) -> String {
+    read_text_bounded(path, MAX_PERSISTED_BYTES)
 }
 
 /// Atomic owner-only write via a unique `create_new` temp beside
@@ -967,7 +1029,7 @@ impl ApprovalInbox {
         }
         if ![&req.id, &req.actor, &req.action, &req.summary]
             .iter()
-            .all(|f| field_ok(f))
+            .all(|f| approval_field_ok(f))
         {
             return Err(
                 "approval request fields must be non-empty, bounded, and control-free".into(),
@@ -1143,7 +1205,7 @@ impl ApprovalInbox {
                     if inbox.pending.len() < MAX_PENDING_APPROVALS
                         && [&req.id, &req.actor, &req.action, &req.summary]
                             .iter()
-                            .all(|f| field_ok(f))
+                            .all(|f| approval_field_ok(f))
                         && req.expires_at > req.requested_at
                         && req.expires_at <= req.requested_at.saturating_add(24 * 3600)
                         && !inbox.pending.iter().any(|p| p.id == req.id)
@@ -1170,7 +1232,7 @@ impl ApprovalInbox {
                     };
                     if [&entry.request_id, &entry.actor, &entry.action]
                         .iter()
-                        .all(|f| field_ok(f))
+                        .all(|f| approval_field_ok(f))
                     {
                         inbox.audit.push(entry);
                         // Trim during parse, not only after: the
@@ -1389,6 +1451,161 @@ pub const CHROME_KEYS: &[&str] = &[
     "did_you_mean",
     "back",
     "forward",
+    "settings_history",
+    "undo",
+    "redo",
+    "no_changes",
+    "workspace_layouts",
+    "session_restore",
+    "capture_layout",
+    "restore",
+    "duplicate",
+    "delete",
+    "rename",
+    "no_layouts",
+    "save_snapshot",
+    "clear_snapshot",
+    "window_switcher",
+    "idle_timeouts",
+    "policy_audit",
+    "family_safety",
+    "group_policy",
+    "search_privacy",
+    "applet_plans",
+    "sound_mic",
+    "power_battery",
+    "notifications_focus",
+    "devices_autoplay",
+    "update_recovery",
+    "apps_defaults",
+    "display_graphics",
+    "accounts_signin",
+    "personalization_theme",
+    "network_internet",
+    "time_language",
+    "privacy_security",
+    "gaming_captures",
+    "accessibility_vision",
+    "multitasking_windows",
+    "input_devices",
+    "fonts_text",
+    "colour_effects",
+    "speech_typing",
+    "remote_casting",
+    "storage_maintenance",
+    "advanced_system",
+    "widgets_board",
+    "clipboard_history",
+    "emoji_picker",
+    "snipping_tool",
+    "task_view_overview",
+    "quick_tile_edit",
+    "share_sheet",
+    "lock_greeter",
+    "print_queue_depth",
+    "flyout_depth",
+    "desktop_menu_depth",
+    "oobe_depth",
+    "start_recommendations_depth",
+    "taskbar_overflow_depth",
+    "notification_grouping_depth",
+    "search_provider_depth",
+    "session_power_depth",
+    "window_rules_depth",
+    "input_method_depth",
+    "shell_layout_backup",
+    "kiosk_assigned_access",
+    "shell_diagnostics_depth",
+    "accessibility_shortcuts_depth",
+    "shell_extension_host",
+    "host_leg_executor",
+    "shell_state_repair",
+    "shell_consistency_audit",
+    "shell_perf_budget",
+    "guest_session_depth",
+    "host_executor",
+    "run_scan",
+    "run_probes",
+    "measure_perf",
+    "verify_extension",
+    "layout_diff",
+    "guest_proof",
+    "probe_session",
+    "probe_cups",
+    "build_index",
+    "probe_ime",
+    "probe_compositor",
+    "kiosk_proof",
+    "sandbox_proof",
+    "deep_index",
+    "probe_dbus",
+    "probe_ipp",
+    "runtime_gate",
+    "deep_compositor",
+    "deep_session",
+    "deep_a11y",
+    "watch_index",
+    "props_dbus",
+    "proto_wayland",
+    "wasm_deep",
+    "hardened_ipp",
+    "inhibit_session",
+    "tree_a11y",
+    "inotify_index",
+    "signals_dbus",
+    "xdg_wayland",
+    "wasm_interp",
+    "localhost_ipp",
+    "lockseat_session",
+    "events_a11y",
+    "gate_kiosk",
+    "recursive_index",
+    "live_dbus",
+    "live_wayland",
+    "control_wasm",
+    "attrs_ipp",
+    "logind_session",
+    "registry_a11y",
+    "ime_kiosk",
+    "persist_index",
+    "introspect_dbus",
+    "surface_wayland",
+    "bulk_wasm",
+    "jobs_ipp",
+    "inhibit_logind",
+    "component_a11y",
+    "policy_kiosk",
+    "query_index",
+    "signal_dbus",
+    "dnd_wayland",
+    "simd_wasm",
+    "template_ipp",
+    "class_logind",
+    "hyperlink_a11y",
+    "multi_kiosk",
+    "scale_index",
+    "fd_dbus",
+    "output_wayland",
+    "vector_wasm",
+    "progress_ipp",
+    "users_logind",
+    "action_a11y",
+    "watchdog_kiosk",
+    "rank_index",
+    "variant_dbus",
+    "input_wayland",
+    "global_wasm",
+    "finish_ipp",
+    "schedule_logind",
+    "collection_a11y",
+    "allowlist_kiosk",
+    "add_tile",
+    "remove_tile",
+    "reset",
+    "grouping",
+    "scope",
+    "order",
+    "refresh",
 ];
 
 const EN: &[(&str, &str)] = &[
@@ -1429,6 +1646,161 @@ const EN: &[(&str, &str)] = &[
     ("did_you_mean", "Did you mean"),
     ("back", "Back"),
     ("forward", "Forward"),
+    ("settings_history", "Settings change history"),
+    ("undo", "Undo"),
+    ("redo", "Redo"),
+    ("no_changes", "No settings changes recorded yet"),
+    ("workspace_layouts", "Workspace layouts"),
+    ("session_restore", "Session restore"),
+    ("capture_layout", "Capture current"),
+    ("restore", "Restore"),
+    ("duplicate", "Duplicate"),
+    ("delete", "Delete"),
+    ("rename", "Rename"),
+    ("no_layouts", "No workspace layouts yet"),
+    ("save_snapshot", "Save snapshot now"),
+    ("clear_snapshot", "Clear snapshot"),
+    ("window_switcher", "Window switcher"),
+    ("idle_timeouts", "Idle timeouts"),
+    ("policy_audit", "Policy audit"),
+    ("family_safety", "Family safety"),
+    ("group_policy", "Group policy"),
+    ("search_privacy", "Search privacy"),
+    ("applet_plans", "Applet plans"),
+    ("sound_mic", "Sound & microphone"),
+    ("power_battery", "Power & battery"),
+    ("notifications_focus", "Notifications & focus"),
+    ("devices_autoplay", "Devices & autoplay"),
+    ("update_recovery", "Update & recovery"),
+    ("apps_defaults", "Apps & default apps"),
+    ("display_graphics", "Display & graphics"),
+    ("accounts_signin", "Accounts & sign-in"),
+    ("personalization_theme", "Personalization & theme"),
+    ("network_internet", "Network & internet"),
+    ("time_language", "Time & language"),
+    ("privacy_security", "Privacy & security"),
+    ("gaming_captures", "Gaming & captures"),
+    ("accessibility_vision", "Accessibility & vision"),
+    ("multitasking_windows", "Multitasking & windows"),
+    ("input_devices", "Input & devices"),
+    ("fonts_text", "Fonts & text"),
+    ("colour_effects", "Colour & effects"),
+    ("speech_typing", "Speech & typing"),
+    ("remote_casting", "Remote & casting"),
+    ("storage_maintenance", "Storage & maintenance"),
+    ("advanced_system", "Advanced & system"),
+    ("widgets_board", "Widgets board"),
+    ("clipboard_history", "Clipboard history"),
+    ("emoji_picker", "Emoji picker"),
+    ("snipping_tool", "Snipping tool"),
+    ("task_view_overview", "Task view overview"),
+    ("quick_tile_edit", "Quick settings tiles"),
+    ("share_sheet", "Share sheet"),
+    ("lock_greeter", "Lock screen"),
+    ("print_queue_depth", "Print queue"),
+    ("flyout_depth", "Battery, network and volume"),
+    ("desktop_menu_depth", "Desktop icons and menu"),
+    ("oobe_depth", "First-run setup"),
+    ("start_recommendations_depth", "Start recommendations"),
+    ("taskbar_overflow_depth", "Taskbar overflow"),
+    ("notification_grouping_depth", "Notification grouping"),
+    ("search_provider_depth", "Search providers"),
+    ("session_power_depth", "Session and power"),
+    ("window_rules_depth", "Window rules"),
+    ("input_method_depth", "Input methods"),
+    ("shell_layout_backup", "Shell layout backup"),
+    ("kiosk_assigned_access", "Kiosk and assigned access"),
+    ("shell_diagnostics_depth", "Shell diagnostics"),
+    ("accessibility_shortcuts_depth", "Accessibility shortcuts"),
+    ("shell_extension_host", "Extension host"),
+    ("host_leg_executor", "Host-leg executor"),
+    ("shell_state_repair", "State repair"),
+    ("shell_consistency_audit", "Consistency audit"),
+    ("shell_perf_budget", "Performance budgets"),
+    ("guest_session_depth", "Guest and multi-user"),
+    ("host_executor", "Host executor"),
+    ("run_scan", "Run scan"),
+    ("run_probes", "Run probes"),
+    ("measure_perf", "Measure"),
+    ("verify_extension", "Verify"),
+    ("layout_diff", "Layout diff"),
+    ("guest_proof", "Isolation proof"),
+    ("add_tile", "Add tile"),
+    ("remove_tile", "Remove tile"),
+    ("reset", "Reset"),
+    ("grouping", "Grouping"),
+    ("scope", "Scope"),
+    ("order", "Order"),
+    ("refresh", "Refresh"),
+    ("probe_session", "Probe session"),
+    ("probe_cups", "Probe CUPS"),
+    ("build_index", "Build index"),
+    ("probe_ime", "Probe IME"),
+    ("probe_compositor", "Probe display"),
+    ("kiosk_proof", "Kiosk proof"),
+    ("sandbox_proof", "Sandbox proof"),
+    ("deep_index", "Deep index"),
+    ("probe_dbus", "Probe D-Bus"),
+    ("probe_ipp", "Probe IPP"),
+    ("runtime_gate", "Runtime gate"),
+    ("deep_compositor", "Deep compositor"),
+    ("deep_session", "Deep session"),
+    ("deep_a11y", "Deep access"),
+    ("watch_index", "Watch index"),
+    ("props_dbus", "D-Bus props"),
+    ("proto_wayland", "Wayland proto"),
+    ("wasm_deep", "WASM deep"),
+    ("hardened_ipp", "IPP hardened"),
+    ("inhibit_session", "Inhibitors"),
+    ("tree_a11y", "A11y tree"),
+    ("inotify_index", "Inotify watch"),
+    ("signals_dbus", "D-Bus signals"),
+    ("xdg_wayland", "Wayland xdg"),
+    ("wasm_interp", "WASM interp"),
+    ("localhost_ipp", "IPP localhost"),
+    ("lockseat_session", "Lock + seats"),
+    ("events_a11y", "A11y events"),
+    ("gate_kiosk", "Kiosk gate"),
+    ("recursive_index", "Recursive"),
+    ("live_dbus", "D-Bus live"),
+    ("live_wayland", "Wayland live"),
+    ("control_wasm", "WASM control"),
+    ("attrs_ipp", "IPP attrs"),
+    ("logind_session", "Logind"),
+    ("registry_a11y", "A11y registry"),
+    ("ime_kiosk", "Kiosk IME"),
+    ("persist_index", "Persist"),
+    ("introspect_dbus", "D-Bus introspect"),
+    ("surface_wayland", "Wayland surface"),
+    ("bulk_wasm", "WASM bulk"),
+    ("jobs_ipp", "IPP jobs"),
+    ("inhibit_logind", "Inhibitors"),
+    ("component_a11y", "A11y component"),
+    ("policy_kiosk", "Kiosk policy"),
+    ("query_index", "Query"),
+    ("signal_dbus", "D-Bus signal"),
+    ("dnd_wayland", "Wayland DnD"),
+    ("simd_wasm", "WASM SIMD"),
+    ("template_ipp", "IPP template"),
+    ("class_logind", "Session class"),
+    ("hyperlink_a11y", "A11y links"),
+    ("multi_kiosk", "Kiosk multi"),
+    ("scale_index", "Scale"),
+    ("fd_dbus", "D-Bus FD"),
+    ("output_wayland", "Wayland output"),
+    ("vector_wasm", "WASM vector"),
+    ("progress_ipp", "IPP progress"),
+    ("users_logind", "Users/seat"),
+    ("action_a11y", "A11y actions"),
+    ("watchdog_kiosk", "Kiosk watchdog"),
+    ("rank_index", "Rank"),
+    ("variant_dbus", "D-Bus variant"),
+    ("input_wayland", "Wayland input"),
+    ("global_wasm", "WASM globals"),
+    ("finish_ipp", "IPP finishing"),
+    ("schedule_logind", "Inhibit/schedule"),
+    ("collection_a11y", "A11y collection"),
+    ("allowlist_kiosk", "Kiosk allowlist"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1478,6 +1850,173 @@ const FR: &[(&str, &str)] = &[
     ("did_you_mean", "Vouliez-vous dire"),
     ("back", "Retour"),
     ("forward", "Suivant"),
+    ("settings_history", "Historique des paramètres"),
+    ("undo", "Annuler"),
+    ("redo", "Rétablir"),
+    ("no_changes", "Aucun changement de paramètres enregistré"),
+    ("workspace_layouts", "Dispositions d'espace de travail"),
+    ("session_restore", "Restauration de session"),
+    ("capture_layout", "Capturer l'actuelle"),
+    ("restore", "Restaurer"),
+    ("duplicate", "Dupliquer"),
+    ("delete", "Supprimer"),
+    ("rename", "Renommer"),
+    ("no_layouts", "Aucune disposition pour le moment"),
+    ("save_snapshot", "Enregistrer un instantané"),
+    ("clear_snapshot", "Effacer l'instantané"),
+    ("window_switcher", "Sélecteur de fenêtres"),
+    ("idle_timeouts", "Délais d'inactivité"),
+    ("policy_audit", "Audit des politiques"),
+    ("family_safety", "Sécurité familiale"),
+    ("group_policy", "Stratégie de groupe"),
+    ("search_privacy", "Confidentialité de recherche"),
+    ("applet_plans", "Plans d'applets"),
+    ("sound_mic", "Son et microphone"),
+    ("power_battery", "Alimentation et batterie"),
+    ("notifications_focus", "Notifications et concentration"),
+    ("devices_autoplay", "Appareils et lecture automatique"),
+    ("update_recovery", "Mises à jour et récupération"),
+    ("apps_defaults", "Applications et applications par défaut"),
+    ("display_graphics", "Affichage et graphiques"),
+    ("accounts_signin", "Comptes et connexion"),
+    ("personalization_theme", "Personnalisation et thème"),
+    ("network_internet", "Réseau et Internet"),
+    ("time_language", "Heure et langue"),
+    ("privacy_security", "Confidentialité et sécurité"),
+    ("gaming_captures", "Jeux et captures"),
+    ("accessibility_vision", "Accessibilité et vision"),
+    ("multitasking_windows", "Multitâche et fenêtres"),
+    ("input_devices", "Saisie et périphériques"),
+    ("fonts_text", "Polices et texte"),
+    ("colour_effects", "Couleur et effets"),
+    ("speech_typing", "Voix et saisie"),
+    ("remote_casting", "Accès distant et diffusion"),
+    ("storage_maintenance", "Stockage et maintenance"),
+    ("advanced_system", "Avancé et système"),
+    ("widgets_board", "Panneau de widgets"),
+    ("clipboard_history", "Historique du presse-papiers"),
+    ("emoji_picker", "Sélecteur d’émojis"),
+    ("snipping_tool", "Outil Capture"),
+    ("task_view_overview", "Vue des tâches"),
+    ("quick_tile_edit", "Tuiles des paramètres rapides"),
+    ("share_sheet", "Feuille de partage"),
+    ("lock_greeter", "Écran de verrouillage"),
+    ("print_queue_depth", "File d’impression"),
+    ("flyout_depth", "Batterie, réseau et volume"),
+    ("desktop_menu_depth", "Icônes et menu du bureau"),
+    ("oobe_depth", "Configuration initiale"),
+    (
+        "start_recommendations_depth",
+        "Recommandations du menu Démarrer",
+    ),
+    (
+        "taskbar_overflow_depth",
+        "Débordement de la barre des tâches",
+    ),
+    (
+        "notification_grouping_depth",
+        "Regroupement des notifications",
+    ),
+    ("search_provider_depth", "Fournisseurs de recherche"),
+    ("session_power_depth", "Session et alimentation"),
+    ("window_rules_depth", "Règles de fenêtres"),
+    ("input_method_depth", "Méthodes de saisie"),
+    ("shell_layout_backup", "Sauvegarde de disposition"),
+    ("kiosk_assigned_access", "Kiosque et accès attribué"),
+    ("shell_diagnostics_depth", "Diagnostic du shell"),
+    (
+        "accessibility_shortcuts_depth",
+        "Raccourcis d'accessibilité",
+    ),
+    ("shell_extension_host", "Extensions du shell"),
+    ("host_leg_executor", "Exécuteur système"),
+    ("shell_state_repair", "Réparation d'état"),
+    ("shell_consistency_audit", "Audit de cohérence"),
+    ("shell_perf_budget", "Budgets de performance"),
+    ("guest_session_depth", "Invité et multi-utilisateur"),
+    ("host_executor", "Exécuteur hôte"),
+    ("run_scan", "Analyser"),
+    ("run_probes", "Sonder"),
+    ("measure_perf", "Mesurer"),
+    ("verify_extension", "Vérifier"),
+    ("layout_diff", "Diff. disposition"),
+    ("guest_proof", "Preuve d'isolation"),
+    ("add_tile", "Ajouter"),
+    ("remove_tile", "Retirer"),
+    ("reset", "Réinitialiser"),
+    ("grouping", "Regroupement"),
+    ("scope", "Portée"),
+    ("order", "Ordre"),
+    ("refresh", "Actualiser"),
+    ("probe_session", "Sonder session"),
+    ("probe_cups", "Sonder CUPS"),
+    ("build_index", "Indexer"),
+    ("probe_ime", "Sonder IME"),
+    ("probe_compositor", "Sonder écran"),
+    ("kiosk_proof", "Preuve kiosque"),
+    ("sandbox_proof", "Preuve bac à sable"),
+    ("deep_index", "Index profond"),
+    ("probe_dbus", "Sonder D-Bus"),
+    ("probe_ipp", "Sonder IPP"),
+    ("runtime_gate", "Porte runtime"),
+    ("deep_compositor", "Compositeur profond"),
+    ("deep_session", "Session profonde"),
+    ("deep_a11y", "Accès profond"),
+    ("watch_index", "Index surveillé"),
+    ("props_dbus", "Props D-Bus"),
+    ("proto_wayland", "Proto Wayland"),
+    ("wasm_deep", "WASM profond"),
+    ("hardened_ipp", "IPP durci"),
+    ("inhibit_session", "Inhibiteurs"),
+    ("tree_a11y", "Arbre accès"),
+    ("inotify_index", "Veille inotify"),
+    ("signals_dbus", "Signaux D-Bus"),
+    ("xdg_wayland", "Wayland xdg"),
+    ("wasm_interp", "Interp WASM"),
+    ("localhost_ipp", "IPP local"),
+    ("lockseat_session", "Verrou + sièges"),
+    ("events_a11y", "Évén. accès"),
+    ("gate_kiosk", "Porte kiosque"),
+    ("recursive_index", "Récursive"),
+    ("live_dbus", "D-Bus direct"),
+    ("live_wayland", "Wayland direct"),
+    ("control_wasm", "WASM contrôle"),
+    ("attrs_ipp", "IPP attributs"),
+    ("logind_session", "Logind"),
+    ("registry_a11y", "Registre accès"),
+    ("ime_kiosk", "Kiosque IME"),
+    ("persist_index", "Persistance"),
+    ("introspect_dbus", "D-Bus introspection"),
+    ("surface_wayland", "Wayland surface"),
+    ("bulk_wasm", "WASM masse"),
+    ("jobs_ipp", "IPP tâches"),
+    ("inhibit_logind", "Inhibiteurs"),
+    ("component_a11y", "Composant accès"),
+    ("policy_kiosk", "Politique kiosque"),
+    ("query_index", "Requête"),
+    ("signal_dbus", "D-Bus signal"),
+    ("dnd_wayland", "Wayland DnD"),
+    ("simd_wasm", "WASM SIMD"),
+    ("template_ipp", "IPP modèle"),
+    ("class_logind", "Classe session"),
+    ("hyperlink_a11y", "Liens accès"),
+    ("multi_kiosk", "Kiosque multi"),
+    ("scale_index", "Échelle"),
+    ("fd_dbus", "D-Bus FD"),
+    ("output_wayland", "Wayland sortie"),
+    ("vector_wasm", "WASM vecteur"),
+    ("progress_ipp", "IPP progression"),
+    ("users_logind", "Utilisateurs"),
+    ("action_a11y", "Actions accès"),
+    ("watchdog_kiosk", "Kiosque surveillance"),
+    ("rank_index", "Classement"),
+    ("variant_dbus", "D-Bus variante"),
+    ("input_wayland", "Wayland entrée"),
+    ("global_wasm", "WASM globales"),
+    ("finish_ipp", "IPP finition"),
+    ("schedule_logind", "Inhibition/planif."),
+    ("collection_a11y", "Collection accès"),
+    ("allowlist_kiosk", "Kiosque liste"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -1527,6 +2066,170 @@ const ES: &[(&str, &str)] = &[
     ("did_you_mean", "Quisiste decir"),
     ("back", "Atrás"),
     ("forward", "Adelante"),
+    ("settings_history", "Historial de configuración"),
+    ("undo", "Deshacer"),
+    ("redo", "Rehacer"),
+    ("no_changes", "Aún no hay cambios de configuración"),
+    ("workspace_layouts", "Diseños de espacio de trabajo"),
+    ("session_restore", "Restauración de sesión"),
+    ("capture_layout", "Capturar actual"),
+    ("restore", "Restaurar"),
+    ("duplicate", "Duplicar"),
+    ("delete", "Eliminar"),
+    ("rename", "Renombrar"),
+    ("no_layouts", "Aún no hay diseños"),
+    ("save_snapshot", "Guardar instantánea"),
+    ("clear_snapshot", "Borrar instantánea"),
+    ("window_switcher", "Selector de ventanas"),
+    ("idle_timeouts", "Tiempos de inactividad"),
+    ("policy_audit", "Auditoría de políticas"),
+    ("family_safety", "Seguridad familiar"),
+    ("group_policy", "Directiva de grupo"),
+    ("search_privacy", "Privacidad de búsqueda"),
+    ("applet_plans", "Planes de applets"),
+    ("sound_mic", "Sonido y micrófono"),
+    ("power_battery", "Energía y batería"),
+    ("notifications_focus", "Notificaciones y concentración"),
+    ("devices_autoplay", "Dispositivos y reproducción automática"),
+    ("update_recovery", "Actualización y recuperación"),
+    (
+        "apps_defaults",
+        "Aplicaciones y aplicaciones predeterminadas",
+    ),
+    ("display_graphics", "Pantalla y gráficos"),
+    ("accounts_signin", "Cuentas e inicio de sesión"),
+    ("personalization_theme", "Personalización y tema"),
+    ("network_internet", "Red e Internet"),
+    ("time_language", "Hora e idioma"),
+    ("privacy_security", "Privacidad y seguridad"),
+    ("gaming_captures", "Juegos y capturas"),
+    ("accessibility_vision", "Accesibilidad y visión"),
+    ("multitasking_windows", "Multitarea y ventanas"),
+    ("input_devices", "Entrada y dispositivos"),
+    ("fonts_text", "Fuentes y texto"),
+    ("colour_effects", "Color y efectos"),
+    ("speech_typing", "Voz y escritura"),
+    ("remote_casting", "Remoto y transmisión"),
+    ("storage_maintenance", "Almacenamiento y mantenimiento"),
+    ("advanced_system", "Avanzado y sistema"),
+    ("widgets_board", "Panel de widgets"),
+    ("clipboard_history", "Historial del portapapeles"),
+    ("emoji_picker", "Selector de emojis"),
+    ("snipping_tool", "Herramienta Recortes"),
+    ("task_view_overview", "Vista de tareas"),
+    ("quick_tile_edit", "Mosaicos de ajustes rápidos"),
+    ("share_sheet", "Hoja para compartir"),
+    ("lock_greeter", "Pantalla de bloqueo"),
+    ("print_queue_depth", "Cola de impresión"),
+    ("flyout_depth", "Batería, red y volumen"),
+    ("desktop_menu_depth", "Iconos y menú del escritorio"),
+    ("oobe_depth", "Configuración inicial"),
+    ("start_recommendations_depth", "Recomendaciones de Inicio"),
+    (
+        "taskbar_overflow_depth",
+        "Desbordamiento de la barra de tareas",
+    ),
+    (
+        "notification_grouping_depth",
+        "Agrupación de notificaciones",
+    ),
+    ("search_provider_depth", "Proveedores de búsqueda"),
+    ("session_power_depth", "Sesión y energía"),
+    ("window_rules_depth", "Reglas de ventana"),
+    ("input_method_depth", "Métodos de entrada"),
+    ("shell_layout_backup", "Copia de disposición"),
+    ("kiosk_assigned_access", "Quiosco y acceso asignado"),
+    ("shell_diagnostics_depth", "Diagnóstico del shell"),
+    ("accessibility_shortcuts_depth", "Atajos de accesibilidad"),
+    ("shell_extension_host", "Extensiones del shell"),
+    ("host_leg_executor", "Ejecutor del sistema"),
+    ("shell_state_repair", "Reparación de estado"),
+    ("shell_consistency_audit", "Auditoría de coherencia"),
+    ("shell_perf_budget", "Presupuestos de rendimiento"),
+    ("guest_session_depth", "Invitado y multiusuario"),
+    ("host_executor", "Ejecutor anfitrión"),
+    ("run_scan", "Escanear"),
+    ("run_probes", "Sondear"),
+    ("measure_perf", "Medir"),
+    ("verify_extension", "Verificar"),
+    ("layout_diff", "Dif. disposición"),
+    ("guest_proof", "Prueba de aislamiento"),
+    ("add_tile", "Añadir"),
+    ("remove_tile", "Quitar"),
+    ("reset", "Restablecer"),
+    ("grouping", "Agrupación"),
+    ("scope", "Alcance"),
+    ("order", "Orden"),
+    ("refresh", "Actualizar"),
+    ("probe_session", "Sondear sesión"),
+    ("probe_cups", "Sondear CUPS"),
+    ("build_index", "Indexar"),
+    ("probe_ime", "Sondear IME"),
+    ("probe_compositor", "Sondear pantalla"),
+    ("kiosk_proof", "Prueba kiosco"),
+    ("sandbox_proof", "Prueba sandbox"),
+    ("deep_index", "Índice profundo"),
+    ("probe_dbus", "Sondear D-Bus"),
+    ("probe_ipp", "Sondear IPP"),
+    ("runtime_gate", "Puerta runtime"),
+    ("deep_compositor", "Compositor profundo"),
+    ("deep_session", "Sesión profunda"),
+    ("deep_a11y", "Acceso profundo"),
+    ("watch_index", "Índice vigilado"),
+    ("props_dbus", "Props D-Bus"),
+    ("proto_wayland", "Proto Wayland"),
+    ("wasm_deep", "WASM profundo"),
+    ("hardened_ipp", "IPP reforzado"),
+    ("inhibit_session", "Inhibidores"),
+    ("tree_a11y", "Árbol acceso"),
+    ("inotify_index", "Vigía inotify"),
+    ("signals_dbus", "Señales D-Bus"),
+    ("xdg_wayland", "Wayland xdg"),
+    ("wasm_interp", "Interp WASM"),
+    ("localhost_ipp", "IPP local"),
+    ("lockseat_session", "Bloqueo + asientos"),
+    ("events_a11y", "Eventos acceso"),
+    ("gate_kiosk", "Puerta quiosco"),
+    ("recursive_index", "Recursivo"),
+    ("live_dbus", "D-Bus en vivo"),
+    ("live_wayland", "Wayland en vivo"),
+    ("control_wasm", "WASM control"),
+    ("attrs_ipp", "IPP atributos"),
+    ("logind_session", "Logind"),
+    ("registry_a11y", "Registro acceso"),
+    ("ime_kiosk", "Quiosco IME"),
+    ("persist_index", "Persistencia"),
+    ("introspect_dbus", "D-Bus introspección"),
+    ("surface_wayland", "Wayland superficie"),
+    ("bulk_wasm", "WASM masivo"),
+    ("jobs_ipp", "IPP trabajos"),
+    ("inhibit_logind", "Inhibidores"),
+    ("component_a11y", "Componente acceso"),
+    ("policy_kiosk", "Política quiosco"),
+    ("query_index", "Consulta"),
+    ("signal_dbus", "D-Bus señal"),
+    ("dnd_wayland", "Wayland DnD"),
+    ("simd_wasm", "WASM SIMD"),
+    ("template_ipp", "IPP plantilla"),
+    ("class_logind", "Clase sesión"),
+    ("hyperlink_a11y", "Enlaces acceso"),
+    ("multi_kiosk", "Quiosco multi"),
+    ("scale_index", "Escala"),
+    ("fd_dbus", "D-Bus FD"),
+    ("output_wayland", "Wayland salida"),
+    ("vector_wasm", "WASM vector"),
+    ("progress_ipp", "IPP progreso"),
+    ("users_logind", "Usuarios"),
+    ("action_a11y", "Acciones acceso"),
+    ("watchdog_kiosk", "Quiosco vigilancia"),
+    ("rank_index", "Clasificación"),
+    ("variant_dbus", "D-Bus variante"),
+    ("input_wayland", "Wayland entrada"),
+    ("global_wasm", "WASM globales"),
+    ("finish_ipp", "IPP acabado"),
+    ("schedule_logind", "Inhibir/programar"),
+    ("collection_a11y", "Colección acceso"),
+    ("allowlist_kiosk", "Quiosco lista"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -1573,6 +2276,174 @@ const DE: &[(&str, &str)] = &[
     ("did_you_mean", "Meinten Sie"),
     ("back", "Zurück"),
     ("forward", "Vorwärts"),
+    ("settings_history", "Einstellungsverlauf"),
+    ("undo", "Rückgängig"),
+    ("redo", "Wiederholen"),
+    ("no_changes", "Noch keine Einstellungsänderungen"),
+    ("workspace_layouts", "Arbeitsbereich-Layouts"),
+    ("session_restore", "Sitzungswiederherstellung"),
+    ("capture_layout", "Aktuelles erfassen"),
+    ("restore", "Wiederherstellen"),
+    ("duplicate", "Duplizieren"),
+    ("delete", "Löschen"),
+    ("rename", "Umbenennen"),
+    ("no_layouts", "Noch keine Layouts"),
+    ("save_snapshot", "Momentaufnahme speichern"),
+    ("clear_snapshot", "Momentaufnahme löschen"),
+    ("window_switcher", "Fensterwechsler"),
+    ("idle_timeouts", "Leerlaufzeiten"),
+    ("policy_audit", "Richtlinienprüfung"),
+    ("family_safety", "Familiensicherheit"),
+    ("group_policy", "Gruppenrichtlinie"),
+    ("search_privacy", "Suchdatenschutz"),
+    ("applet_plans", "Applet-Pläne"),
+    ("sound_mic", "Sound & Mikrofon"),
+    ("power_battery", "Energie & Akku"),
+    ("notifications_focus", "Benachrichtigungen & Fokus"),
+    ("devices_autoplay", "Geräte & Autoplay"),
+    ("update_recovery", "Update & Wiederherstellung"),
+    ("apps_defaults", "Apps & Standard-Apps"),
+    ("display_graphics", "Anzeige & Grafik"),
+    ("accounts_signin", "Konten & Anmeldung"),
+    ("personalization_theme", "Personalisierung & Design"),
+    ("network_internet", "Netzwerk & Internet"),
+    ("time_language", "Zeit & Sprache"),
+    ("privacy_security", "Datenschutz & Sicherheit"),
+    ("gaming_captures", "Gaming & Aufnahmen"),
+    ("accessibility_vision", "Barrierefreiheit & Sehen"),
+    ("multitasking_windows", "Multitasking & Fenster"),
+    ("input_devices", "Eingabe & Geräte"),
+    ("fonts_text", "Schriftarten & Text"),
+    ("colour_effects", "Farbe & Effekte"),
+    ("speech_typing", "Sprache & Tippen"),
+    ("remote_casting", "Remote & Casting"),
+    ("storage_maintenance", "Speicher & Wartung"),
+    ("advanced_system", "Erweitert & System"),
+    ("widgets_board", "Widget-Board"),
+    ("clipboard_history", "Zwischenablageverlauf"),
+    ("emoji_picker", "Emoji-Auswahl"),
+    ("snipping_tool", "Snipping-Tool"),
+    ("task_view_overview", "Aufgabenansicht"),
+    ("quick_tile_edit", "Schnelleinstellungs-Kacheln"),
+    ("share_sheet", "Freigabeblatt"),
+    ("lock_greeter", "Sperrbildschirm"),
+    ("print_queue_depth", "Druckwarteschlange"),
+    ("flyout_depth", "Akku, Netzwerk und Lautstärke"),
+    ("desktop_menu_depth", "Desktopsymbole und Menü"),
+    ("oobe_depth", "Ersteinrichtung"),
+    ("start_recommendations_depth", "Startempfehlungen"),
+    ("taskbar_overflow_depth", "Taskleisten-Überlauf"),
+    (
+        "notification_grouping_depth",
+        "Benachrichtigungsgruppierung",
+    ),
+    ("search_provider_depth", "Suchanbieter"),
+    ("session_power_depth", "Sitzung und Energie"),
+    ("window_rules_depth", "Fensterregeln"),
+    ("input_method_depth", "Eingabemethoden"),
+    ("shell_layout_backup", "Layout-Sicherung"),
+    ("kiosk_assigned_access", "Kiosk und zugewiesener Zugriff"),
+    ("shell_diagnostics_depth", "Shell-Diagnose"),
+    (
+        "accessibility_shortcuts_depth",
+        "Barrierefreiheit-Kurzbefehle",
+    ),
+    ("shell_extension_host", "مضيف الإضافات"),
+    ("host_leg_executor", "منفذ النظام"),
+    ("shell_state_repair", "إصلاح الحالة"),
+    ("shell_consistency_audit", "تدقيق الاتساق"),
+    ("shell_perf_budget", "ميزانيات الأداء"),
+    ("guest_session_depth", "الضيف وتعدد المستخدمين"),
+    ("host_executor", "منفذ المضيف"),
+    ("run_scan", "تشغيل الفحص"),
+    ("run_probes", "تشغيل المجسات"),
+    ("measure_perf", "قياس"),
+    ("verify_extension", "تحقق"),
+    ("layout_diff", "فرق التخطيط"),
+    ("guest_proof", "إثبات العزل"),
+    ("host_executor", "Host-Executor"),
+    ("run_scan", "Scan ausführen"),
+    ("run_probes", "Sonden ausführen"),
+    ("measure_perf", "Messen"),
+    ("verify_extension", "Prüfen"),
+    ("layout_diff", "Layout-Diff"),
+    ("guest_proof", "Isolationsnachweis"),
+    ("add_tile", "Kachel hinzufügen"),
+    ("remove_tile", "Kachel entfernen"),
+    ("reset", "Zurücksetzen"),
+    ("grouping", "Gruppierung"),
+    ("scope", "Bereich"),
+    ("order", "Reihenfolge"),
+    ("refresh", "Aktualisieren"),
+    ("probe_session", "Sitzung prüfen"),
+    ("probe_cups", "CUPS prüfen"),
+    ("build_index", "Index bauen"),
+    ("probe_ime", "IME prüfen"),
+    ("probe_compositor", "Anzeige prüfen"),
+    ("kiosk_proof", "Kiosk-Nachweis"),
+    ("sandbox_proof", "Sandbox-Nachweis"),
+    ("deep_index", "Tiefer Index"),
+    ("probe_dbus", "D-Bus prüfen"),
+    ("probe_ipp", "IPP prüfen"),
+    ("runtime_gate", "Runtime-Gate"),
+    ("deep_compositor", "Tiefer Compositor"),
+    ("deep_session", "Tiefe Sitzung"),
+    ("deep_a11y", "Tiefer Zugang"),
+    ("watch_index", "Index-Wache"),
+    ("props_dbus", "D-Bus-Props"),
+    ("proto_wayland", "Wayland-Protokoll"),
+    ("wasm_deep", "WASM tief"),
+    ("hardened_ipp", "IPP gehärtet"),
+    ("inhibit_session", "Inhibitoren"),
+    ("tree_a11y", "A11y-Baum"),
+    ("inotify_index", "Inotify-Wache"),
+    ("signals_dbus", "D-Bus-Signale"),
+    ("xdg_wayland", "Wayland xdg"),
+    ("wasm_interp", "WASM-Interp"),
+    ("localhost_ipp", "IPP lokal"),
+    ("lockseat_session", "Sperre + Sitze"),
+    ("events_a11y", "A11y-Ereignisse"),
+    ("gate_kiosk", "Kiosk-Gate"),
+    ("recursive_index", "Rekursiv"),
+    ("live_dbus", "D-Bus live"),
+    ("live_wayland", "Wayland live"),
+    ("control_wasm", "WASM-Steuerung"),
+    ("attrs_ipp", "IPP-Attribute"),
+    ("logind_session", "Logind"),
+    ("registry_a11y", "A11y-Register"),
+    ("ime_kiosk", "Kiosk-IME"),
+    ("persist_index", "Persistenz"),
+    ("introspect_dbus", "D-Bus-Introspektion"),
+    ("surface_wayland", "Wayland-Oberfläche"),
+    ("bulk_wasm", "WASM-Bulk"),
+    ("jobs_ipp", "IPP-Aufträge"),
+    ("inhibit_logind", "Inhibitoren"),
+    ("component_a11y", "A11y-Komponente"),
+    ("policy_kiosk", "Kiosk-Richtlinie"),
+    ("query_index", "Abfrage"),
+    ("signal_dbus", "D-Bus-Signal"),
+    ("dnd_wayland", "Wayland-DnD"),
+    ("simd_wasm", "WASM-SIMD"),
+    ("template_ipp", "IPP-Vorlage"),
+    ("class_logind", "Sitzungsklasse"),
+    ("hyperlink_a11y", "A11y-Links"),
+    ("multi_kiosk", "Kiosk-Multi"),
+    ("scale_index", "Skalierung"),
+    ("fd_dbus", "D-Bus-FD"),
+    ("output_wayland", "Wayland-Ausgabe"),
+    ("vector_wasm", "WASM-Vektor"),
+    ("progress_ipp", "IPP-Fortschritt"),
+    ("users_logind", "Benutzer/Sitz"),
+    ("action_a11y", "A11y-Aktionen"),
+    ("watchdog_kiosk", "Kiosk-Watchdog"),
+    ("rank_index", "Rangfolge"),
+    ("variant_dbus", "D-Bus-Variante"),
+    ("input_wayland", "Wayland-Eingabe"),
+    ("global_wasm", "WASM-Globale"),
+    ("finish_ipp", "IPP-Finishing"),
+    ("schedule_logind", "Inhibit/Zeitplan"),
+    ("collection_a11y", "A11y-Sammlung"),
+    ("allowlist_kiosk", "Kiosk-Allowlist"),
 ];
 
 const AR: &[(&str, &str)] = &[
@@ -1613,6 +2484,154 @@ const AR: &[(&str, &str)] = &[
     ("did_you_mean", "هل تقصد"),
     ("back", "رجوع"),
     ("forward", "تقدم"),
+    ("settings_history", "سجل تغييرات الإعدادات"),
+    ("undo", "تراجع"),
+    ("redo", "إعادة"),
+    ("no_changes", "لا تغييرات إعدادات مسجلة بعد"),
+    ("workspace_layouts", "تخطيطات مساحة العمل"),
+    ("session_restore", "استعادة الجلسة"),
+    ("capture_layout", "التقاط الحالي"),
+    ("restore", "استعادة"),
+    ("duplicate", "تكرار"),
+    ("delete", "حذف"),
+    ("rename", "إعادة تسمية"),
+    ("no_layouts", "لا تخطيطات بعد"),
+    ("save_snapshot", "حفظ لقطة الآن"),
+    ("clear_snapshot", "مسح اللقطة"),
+    ("window_switcher", "مبدّل النوافذ"),
+    ("idle_timeouts", "مهلات الخمول"),
+    ("policy_audit", "تدقيق السياسات"),
+    ("family_safety", "سلامة العائلة"),
+    ("group_policy", "نهج المجموعة"),
+    ("search_privacy", "خصوصية البحث"),
+    ("applet_plans", "خطط التطبيقات المصغرة"),
+    ("sound_mic", "الصوت والميكروفون"),
+    ("power_battery", "الطاقة والبطارية"),
+    ("notifications_focus", "الإشعارات والتركيز"),
+    ("devices_autoplay", "الأجهزة والتشغيل التلقائي"),
+    ("update_recovery", "التحديث والاسترداد"),
+    ("apps_defaults", "التطبيقات والتطبيقات الافتراضية"),
+    ("display_graphics", "العرض والرسومات"),
+    ("accounts_signin", "الحسابات وتسجيل الدخول"),
+    ("personalization_theme", "التخصيص والمظهر"),
+    ("network_internet", "الشبكة والإنترنت"),
+    ("time_language", "الوقت واللغة"),
+    ("privacy_security", "الخصوصية والأمان"),
+    ("gaming_captures", "الألعاب والالتقاط"),
+    ("accessibility_vision", "إمكانية الوصول والرؤية"),
+    ("multitasking_windows", "تعدد المهام والنوافذ"),
+    ("input_devices", "الإدخال والأجهزة"),
+    ("fonts_text", "الخطوط والنص"),
+    ("colour_effects", "اللون والتأثيرات"),
+    ("speech_typing", "الكلام والكتابة"),
+    ("remote_casting", "البعيد والبث"),
+    ("storage_maintenance", "التخزين والصيانة"),
+    ("advanced_system", "المتقدم والنظام"),
+    ("widgets_board", "لوحة الأدوات"),
+    ("clipboard_history", "سجل الحافظة"),
+    ("emoji_picker", "منتقي الرموز التعبيرية"),
+    ("snipping_tool", "أداة القصاصة"),
+    ("task_view_overview", "نظرة عامة على المهام"),
+    ("quick_tile_edit", "مربعات الإعدادات السريعة"),
+    ("share_sheet", "ورقة المشاركة"),
+    ("lock_greeter", "شاشة القفل"),
+    ("print_queue_depth", "قائمة انتظار الطباعة"),
+    ("flyout_depth", "البطارية والشبكة ومستوى الصوت"),
+    ("desktop_menu_depth", "أيقونات سطح المكتب والقائمة"),
+    ("oobe_depth", "الإعداد الأول"),
+    ("start_recommendations_depth", "توصيات البدء"),
+    ("taskbar_overflow_depth", "تجاوز شريط المهام"),
+    ("notification_grouping_depth", "تجميع الإشعارات"),
+    ("search_provider_depth", "موفرو البحث"),
+    ("session_power_depth", "الجلسة والطاقة"),
+    ("window_rules_depth", "قواعد النوافذ"),
+    ("input_method_depth", "طرق الإدخال"),
+    ("shell_layout_backup", "نسخ التخطيط احتياطيًا"),
+    ("kiosk_assigned_access", "الكشك والوصول المخصص"),
+    ("shell_diagnostics_depth", "تشخيصات الواجهة"),
+    ("accessibility_shortcuts_depth", "اختصارات إمكانية الوصول"),
+    ("shell_extension_host", "Shell-Erweiterungen"),
+    ("host_leg_executor", "Host-Ausführung"),
+    ("shell_state_repair", "Zustandsreparatur"),
+    ("shell_consistency_audit", "Konsistenzprüfung"),
+    ("shell_perf_budget", "Leistungsbudgets"),
+    ("guest_session_depth", "Gast und Mehrbenutzer"),
+    ("add_tile", "إضافة مربع"),
+    ("remove_tile", "إزالة مربع"),
+    ("reset", "إعادة تعيين"),
+    ("grouping", "التجميع"),
+    ("scope", "النطاق"),
+    ("order", "الترتيب"),
+    ("refresh", "تحديث"),
+    ("probe_session", "فحص الجلسة"),
+    ("probe_cups", "فحص CUPS"),
+    ("build_index", "بناء الفهرس"),
+    ("probe_ime", "فحص الإدخال"),
+    ("probe_compositor", "فحص الشاشة"),
+    ("kiosk_proof", "إثبات الكشك"),
+    ("sandbox_proof", "إثبات العزل"),
+    ("deep_index", "فهرس عميق"),
+    ("probe_dbus", "فحص D-Bus"),
+    ("probe_ipp", "فحص IPP"),
+    ("runtime_gate", "بوابة التشغيل"),
+    ("deep_compositor", "مؤلف عميق"),
+    ("deep_session", "جلسة عميقة"),
+    ("deep_a11y", "وصول عميق"),
+    ("watch_index", "مراقبة الفهرس"),
+    ("props_dbus", "خصائص D-Bus"),
+    ("proto_wayland", "بروتوكول Wayland"),
+    ("wasm_deep", "WASM عميق"),
+    ("hardened_ipp", "IPP محصّن"),
+    ("inhibit_session", "المثبطات"),
+    ("tree_a11y", "شجرة الوصول"),
+    ("inotify_index", "مراقبة inotify"),
+    ("signals_dbus", "إشارات D-Bus"),
+    ("xdg_wayland", "Wayland xdg"),
+    ("wasm_interp", "مفسر WASM"),
+    ("localhost_ipp", "IPP محلي"),
+    ("lockseat_session", "قفل ومقاعد"),
+    ("events_a11y", "أحداث الوصول"),
+    ("gate_kiosk", "بوابة الكشك"),
+    ("recursive_index", "مراقبة متكررة"),
+    ("live_dbus", "D-Bus مباشر"),
+    ("live_wayland", "Wayland مباشر"),
+    ("control_wasm", "تحكم WASM"),
+    ("attrs_ipp", "سمات IPP"),
+    ("logind_session", "Logind"),
+    ("registry_a11y", "سجل الوصول"),
+    ("ime_kiosk", "كشك IME"),
+    ("persist_index", "الثبات"),
+    ("introspect_dbus", "استبطان D-Bus"),
+    ("surface_wayland", "سطح Wayland"),
+    ("bulk_wasm", "WASM الجماعي"),
+    ("jobs_ipp", "مهام IPP"),
+    ("inhibit_logind", "المثبطات العميقة"),
+    ("component_a11y", "مكون الوصول"),
+    ("policy_kiosk", "سياسة الكشك"),
+    ("query_index", "استعلام"),
+    ("signal_dbus", "إشارة D-Bus"),
+    ("dnd_wayland", "سحب Wayland"),
+    ("simd_wasm", "WASM SIMD"),
+    ("template_ipp", "قالب IPP"),
+    ("class_logind", "فئة الجلسة"),
+    ("hyperlink_a11y", "روابط الوصول"),
+    ("multi_kiosk", "كشك متعدد"),
+    ("scale_index", "المقياس"),
+    ("fd_dbus", "واصفات D-Bus"),
+    ("output_wayland", "إخراج Wayland"),
+    ("vector_wasm", "متجه WASM"),
+    ("progress_ipp", "تقدم IPP"),
+    ("users_logind", "المستخدمون"),
+    ("action_a11y", "إجراءات الوصول"),
+    ("watchdog_kiosk", "مراقبة الكشك"),
+    ("rank_index", "الترتيب"),
+    ("variant_dbus", "متغير D-Bus"),
+    ("input_wayland", "إدخال Wayland"),
+    ("global_wasm", "عموميات WASM"),
+    ("finish_ipp", "إنهاء IPP"),
+    ("schedule_logind", "المنع/الجدولة"),
+    ("collection_a11y", "مجموعة الوصول"),
+    ("allowlist_kiosk", "قائمة الكشك"),
 ];
 
 // ---------- shell accessibility tree ----------
@@ -2571,6 +3590,29 @@ mod tests {
     }
 
     #[test]
+    fn lane5_taskbar_merge_hostile_ids_single_focus() {
+        let mut pin = item("files");
+        pin.pinned = true;
+        pin.label = String::new();
+        let mut run = item(" files ");
+        run.label = "Files".into();
+        run.running = true;
+        run.focused = true;
+        run.urgent = true;
+        let mut other = item("mail");
+        other.focused = true;
+        let merged = merge_taskbar(&[pin, item(""), item("  ")], &[run, other]);
+        assert_eq!(merged.len(), 2, "padded folds, id-less dropped");
+        assert_eq!(merged[0].id, "files");
+        assert_eq!(
+            merged[0].label, "Files",
+            "empty pin label fills from running"
+        );
+        assert!(merged[0].focused && !merged[0].urgent);
+        assert!(!merged[1].focused, "exactly one focused button");
+    }
+
+    #[test]
     fn overflow_keeps_focused_and_urgent_visible() {
         let mut items: Vec<TaskbarItem> = (0..6).map(|i| item(&format!("app{i}"))).collect();
         items[5].focused = true;
@@ -2742,7 +3784,7 @@ mod tests {
     fn approval_serialize_round_trip() {
         let mut inbox = ApprovalInbox::new();
         inbox
-            .enqueue(req("r\t1", ApprovalRisk::High, 500), 100)
+            .enqueue(req("r-1", ApprovalRisk::High, 500), 100)
             .unwrap();
         inbox
             .enqueue(req("r2", ApprovalRisk::Low, 500), 100)
@@ -3128,5 +4170,55 @@ mod leap3_tests {
         h.record("crabby-mail", 200);
         h.clear();
         assert!(h.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn unescape_percent_before_multibyte_never_panics() {
+        // "%a\u{e9}": the two bytes after % end inside the
+        // multi-byte char; slicing there panicked.
+        assert_eq!(unescape_field("%a\u{e9}"), "%a\u{e9}");
+        assert_eq!(unescape_field("%2\u{e9}x"), "%2\u{e9}x");
+        assert_eq!(unescape_field("a%09b%25c"), "a\tb%c");
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::*;
+
+    fn req(summary: &str, actor: &str) -> ApprovalRequest {
+        ApprovalRequest {
+            id: "r1".into(),
+            actor: actor.into(),
+            action: "delete".into(),
+            summary: summary.into(),
+            risk: ApprovalRisk::High,
+            requested_at: 1000,
+            expires_at: 2000,
+        }
+    }
+
+    #[test]
+    fn proof6_approval_text_cannot_forge_lines_or_identity() {
+        for (summary, actor) in [
+            ("Read files\nAPPROVED BY ADMIN: delete everything", "agent"),
+            ("Read\tfiles", "agent"),
+            ("Read files", "agent\u{202e}nimda"),
+            ("Read\u{200b}files", "agent"),
+        ] {
+            let mut inbox = ApprovalInbox::new();
+            assert!(
+                inbox.enqueue(req(summary, actor), 1000).is_err(),
+                "spoof accepted: {summary:?} {actor:?}"
+            );
+        }
+        let mut inbox = ApprovalInbox::new();
+        assert!(inbox
+            .enqueue(req("Read project files", "agent"), 1000)
+            .is_ok());
     }
 }

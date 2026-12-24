@@ -751,7 +751,7 @@ pub mod telnet {
         info: bool,
     ) -> (Vec<u8>, usize) {
         let mut out = vec![if info { environ::INFO } else { environ::IS }];
-        let mut dropped = 0usize;
+        let mut dropped = vars.len().saturating_sub(64);
         for (name, value) in vars.iter().take(64) {
             let valid_name = !name.is_empty()
                 && name.len() <= 64
@@ -764,14 +764,19 @@ pub mod telnet {
                 dropped += 1;
                 continue;
             }
+            // Fit-check whole before appending (proof23):
+            // truncating mid-variable reports a cut value
+            // as complete and hides the dropped rest.
+            let escaped = |b: &[u8]| b.len() + b.iter().filter(|x| matches!(x, 0..=3)).count();
+            let need = 2 + escaped(name.as_bytes()) + escaped(value.as_bytes());
+            if out.len() + need > MAX_SB_PAYLOAD {
+                dropped += 1;
+                continue;
+            }
             out.push(environ::VAR);
             push_environ_escaped(&mut out, name.as_bytes());
             out.push(environ::VALUE);
             push_environ_escaped(&mut out, value.as_bytes());
-            if out.len() > MAX_SB_PAYLOAD {
-                out.truncate(MAX_SB_PAYLOAD);
-                break;
-            }
         }
         (out, dropped)
     }
@@ -1172,7 +1177,13 @@ pub mod ls_colors {
         let mut count = 0usize;
         while let Some(part) = parts.next() {
             count += 1;
-            if count > 24 || part.is_empty() || part.len() > 3 {
+            // Canonical digits only: "+31" parses as u32
+            // but ESC[+31m is not SGR (proof23).
+            if count > 24
+                || part.is_empty()
+                || part.len() > 3
+                || !part.bytes().all(|b| b.is_ascii_digit())
+            {
                 return false;
             }
             let Ok(n) = part.parse::<u32>() else {
@@ -1190,17 +1201,24 @@ pub mod ls_colors {
                 | 73..=75
                 | 90..=97
                 | 100..=107 => {}
+                // Sub-parameters are canonical digits too
+                // (proof24): "+5" parses as u32 but
+                // ESC[38;5;+5m is not SGR.
                 38 | 48 | 58 => match parts.next() {
                     Some("5") => match parts.next() {
-                        Some(p) if p.len() <= 3 && p.parse::<u32>().is_ok_and(|v| v <= 255) => {}
+                        Some(p)
+                            if p.len() <= 3
+                                && p.bytes().all(|b| b.is_ascii_digit())
+                                && p.parse::<u32>().is_ok_and(|v| v <= 255) => {}
                         _ => return false,
                     },
                     Some("2") => {
                         for _ in 0..3 {
                             match parts.next() {
                                 Some(p)
-                                    if p.len() <= 3 && p.parse::<u32>().is_ok_and(|v| v <= 255) => {
-                                }
+                                    if p.len() <= 3
+                                        && p.bytes().all(|b| b.is_ascii_digit())
+                                        && p.parse::<u32>().is_ok_and(|v| v <= 255) => {}
                                 _ => return false,
                             }
                         }
@@ -1247,18 +1265,24 @@ pub mod ls_colors {
                 if let Some(ind) = Indicator::from_key(key) {
                     let ok = if ind == Indicator::Symlink {
                         value == "target" || valid_sgr(value)
-                    } else if matches!(
-                        ind,
-                        Indicator::LeftCode | Indicator::RightCode | Indicator::EndCode
-                    ) {
+                    } else if ind == Indicator::LeftCode {
                         // lc/rc/ec wrap the SGR; GNU allows raw
-                        // escape text there. We accept only the
-                        // conventional forms: an optional ESC and
-                        // bracket/letter bytes, no other controls.
-                        value.len() <= 16
-                            && value
-                                .bytes()
-                                .all(|b| b == 0x1b || (0x20..=0x7e).contains(&b))
+                        // escape text there, which is an
+                        // injection channel (`lc=ESC]52;c;?ESC\\`
+                        // emits a clipboard query around every
+                        // filename). Only the conventional forms
+                        // survive: lc is ESC or ESC[, rc one
+                        // final byte, ec a whole SGR sequence
+                        // (proof round 6).
+                        matches!(value, "\u{1b}" | "\u{1b}[")
+                    } else if ind == Indicator::RightCode {
+                        value.len() == 1 && value.bytes().all(|b| (0x40..=0x7e).contains(&b))
+                    } else if ind == Indicator::EndCode {
+                        value.is_empty()
+                            || value
+                                .strip_prefix("\u{1b}[")
+                                .and_then(|rest| rest.strip_suffix('m'))
+                                .is_some_and(valid_sgr)
                     } else {
                         valid_sgr(value)
                     };
@@ -1342,6 +1366,9 @@ pub mod ls_colors {
 
         /// Wrap an SGR value in the left/right codes (`lc`/`rc`, default `ESC[` … `m`).
         pub fn escape(&self, sgr: &str) -> String {
+            // Never wrap unvalidated caller text (proof23):
+            // a non-SGR value falls back to reset.
+            let sgr = if valid_sgr(sgr) { sgr } else { "0" };
             let lc = self.indicator(Indicator::LeftCode).unwrap_or("\x1b[");
             let rc = self.indicator(Indicator::RightCode).unwrap_or("m");
             format!("{lc}{sgr}{rc}")
@@ -2368,7 +2395,7 @@ pub mod shell_expand {
         ] {
             if let Some(pat) = rest.strip_prefix(prefix) {
                 let pat = expand_rec(pat, env, specials, depth + 1)?;
-                return Ok(trim_pattern(&value, &pat, longest, from_start));
+                return trim_pattern(&value, &pat, longest, from_start);
             }
         }
 
@@ -2424,7 +2451,67 @@ pub mod shell_expand {
         Err(ExpandError::BadSubstitution)
     }
 
-    fn trim_pattern(value: &str, pat: &str, longest: bool, from_start: bool) -> String {
+    /// True when `pat` has no unescaped glob metacharacters, so
+    /// it can be matched literally in linear time.
+    fn glob_is_literal(pat: &str) -> bool {
+        let mut escaped = false;
+        for c in pat.chars() {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if matches!(c, '*' | '?' | '[') {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn unescape_glob(pat: &str) -> String {
+        let mut out = String::with_capacity(pat.len());
+        let mut escaped = false;
+        for c in pat.chars() {
+            if escaped {
+                out.push(c);
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else {
+                out.push(c);
+            }
+        }
+        if escaped {
+            out.push('\\');
+        }
+        out
+    }
+
+    /// Longest value a glob (non-literal) trim/substitute will
+    /// scan. The naive piece-by-piece glob_match is O(n^2) or
+    /// worse in copied substrings; past this the expansion is
+    /// refused rather than burning unbounded work (the module
+    /// promises capped work). Literal patterns stay linear and
+    /// are not subject to this cap.
+    const MAX_GLOB_PATTERN_VALUE: usize = 2048;
+
+    fn trim_pattern(
+        value: &str,
+        pat: &str,
+        longest: bool,
+        from_start: bool,
+    ) -> Result<String, ExpandError> {
+        if glob_is_literal(pat) {
+            let lit = unescape_glob(pat);
+            let out = if from_start {
+                value.strip_prefix(&lit).unwrap_or(value)
+            } else {
+                value.strip_suffix(&lit).unwrap_or(value)
+            };
+            return Ok(out.to_string());
+        }
+        if value.chars().count() > MAX_GLOB_PATTERN_VALUE {
+            return Err(ExpandError::OutputTooLarge);
+        }
         let chars: Vec<char> = value.chars().collect();
         let opts = GlobOptions {
             escape: true,
@@ -2444,11 +2531,11 @@ pub mod shell_expand {
                 }
             }
         }
-        match best {
+        Ok(match best {
             None => value.to_string(),
             Some(cut) if from_start => chars[cut..].iter().collect(),
             Some(cut) => chars[..chars.len() - cut].iter().collect(),
-        }
+        })
     }
 
     fn substring(
@@ -2467,7 +2554,7 @@ pub mod shell_expand {
         let chars: Vec<char> = value.chars().collect();
         let len = chars.len() as i64;
         let start = if offset < 0 {
-            (len + offset).max(0)
+            len.saturating_add(offset).max(0)
         } else {
             offset.min(len)
         };
@@ -2476,9 +2563,9 @@ pub mod shell_expand {
             Some(l) => {
                 let l = eval_arithmetic(l.trim(), env, depth + 1)?;
                 if l < 0 {
-                    (len + l).max(start)
+                    len.saturating_add(l).max(start)
                 } else {
-                    (start + l).min(len)
+                    start.saturating_add(l).min(len)
                 }
             }
         };
@@ -2519,6 +2606,34 @@ pub mod shell_expand {
         let rep = expand_rec(rep_raw, env, specials, depth + 1)?;
         if pat.is_empty() {
             return Err(ExpandError::BadSubstitution);
+        }
+        if glob_is_literal(&pat) {
+            let lit = unescape_glob(&pat);
+            if lit.is_empty() {
+                return Err(ExpandError::BadSubstitution);
+            }
+            let out = if anchor_start {
+                match value.strip_prefix(&lit) {
+                    Some(rest) => format!("{rep}{rest}"),
+                    None => value.to_string(),
+                }
+            } else if anchor_end {
+                match value.strip_suffix(&lit) {
+                    Some(rest) => format!("{rest}{rep}"),
+                    None => value.to_string(),
+                }
+            } else if global {
+                value.replace(&lit, &rep)
+            } else {
+                value.replacen(&lit, &rep, 1)
+            };
+            if out.len() > MAX_OUTPUT {
+                return Err(ExpandError::OutputTooLarge);
+            }
+            return Ok(out);
+        }
+        if value.chars().count() > MAX_GLOB_PATTERN_VALUE {
+            return Err(ExpandError::OutputTooLarge);
         }
         let opts = GlobOptions {
             escape: true,
@@ -2915,7 +3030,12 @@ pub mod shell_expand {
     }
 
     fn eval_expr(expr: &Expr, env: &mut Env, depth: usize) -> Result<i64, ExpandError> {
-        if depth > MAX_DEPTH + 8 {
+        // Depth budget tied to the AST node cap (proof24):
+        // left-associative parsing makes a flat 1+1+… chain
+        // a left-deep AST, and MAX_DEPTH+8 refused ordinary
+        // 25+-term expressions. Variable re-entry is capped
+        // separately in eval_arithmetic.
+        if depth > MAX_DEPTH + MAX_ARITH_NODES {
             return Err(ExpandError::TooDeep);
         }
         let arith = |msg: &str| ExpandError::Arithmetic(msg.to_string());
@@ -3026,7 +3146,13 @@ pub mod shell_expand {
                 if !(0..64).contains(&b) {
                     return Err(arith("bad shift"));
                 }
-                checked(a.checked_shl(b as u32))?
+                // checked_shl only bounds the amount; bits
+                // shifted out are overflow like * (proof23).
+                let v = a << b;
+                if v >> b != a {
+                    return Err(arith("overflow"));
+                }
+                v
             }
             ">>" => {
                 if !(0..64).contains(&b) {
@@ -3760,9 +3886,26 @@ pub mod inputrc {
                 _ => return None,
             }]);
         }
-        if let Some(rest) = name.strip_prefix("Meta-") {
-            let mut out = vec![0x1b];
-            out.extend(decode_key_name(rest)?);
+        // Iterative, capped (proof24): recursive Meta-
+        // decoding had no depth cap (40k repetitions =
+        // stack-overflow abort) and bypassed MAX_KEY_BYTES,
+        // which only the quoted form enforced.
+        let mut metas = 0usize;
+        let mut rest = name;
+        while let Some(r) = rest.strip_prefix("Meta-") {
+            metas += 1;
+            if metas > MAX_KEY_BYTES {
+                return None;
+            }
+            rest = r;
+        }
+        if metas > 0 {
+            let tail = decode_key_name(rest)?;
+            if metas + tail.len() > MAX_KEY_BYTES {
+                return None;
+            }
+            let mut out = vec![0x1b; metas];
+            out.extend(tail);
             return Some(out);
         }
         Some(match name {
@@ -3799,7 +3942,10 @@ pub mod inputrc {
             Some(("mode", v)) => ctx.mode == v.trim(),
             Some(("term", v)) => ctx.term == v.trim(),
             Some(("application", v)) => ctx.application == v.trim(),
-            _ => false,
+            // Unknown/malformed is false even negated: a
+            // condition we cannot evaluate must not activate
+            // its branch by negation (proof23, fail-closed).
+            _ => return false,
         };
         result != negate
     }
@@ -4073,21 +4219,24 @@ pub mod bdf_font {
                     }
                     "DWIDTH" => {
                         let v = ints(&rest, 2).ok_or("bad DWIDTH")?;
-                        if v.iter().any(|d| d.abs() > MAX_DIM) {
+                        if v.iter().any(|d| d.unsigned_abs() > MAX_DIM as u32) {
                             return Err("DWIDTH out of range".into());
                         }
                         glyph.dwidth = (v[0], v[1]);
                     }
                     "SWIDTH" => {
                         let v = ints(&rest, 2).ok_or("bad SWIDTH")?;
+                        if v.iter().any(|d| d.unsigned_abs() > 100_000) {
+                            return Err("SWIDTH out of range".into());
+                        }
                         glyph.swidth = Some((v[0], v[1]));
                     }
                     "BBX" => {
                         let v = ints(&rest, 4).ok_or("bad BBX")?;
                         if !(0..=MAX_DIM).contains(&v[0])
                             || !(0..=MAX_DIM).contains(&v[1])
-                            || v[2].abs() > MAX_DIM
-                            || v[3].abs() > MAX_DIM
+                            || v[2].unsigned_abs() > MAX_DIM as u32
+                            || v[3].unsigned_abs() > MAX_DIM as u32
                         {
                             return Err("BBX out of range".into());
                         }

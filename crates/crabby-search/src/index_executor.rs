@@ -70,6 +70,22 @@ pub const MAX_SCAN_DEPTH: usize = 24;
 pub const MAX_REL_PATH_CHARS: usize = 1024;
 pub const MAX_QUERY_RESULTS: usize = 200;
 
+fn valid_rel_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && rel.chars().count() <= MAX_REL_PATH_CHARS
+        && !rel.starts_with('/')
+        // Backslash is a separator on Windows: `a\..\evil`
+        // and drive-spelled `C:/evil` are not relative paths.
+        && !rel.contains('\\')
+        && !(rel.len() >= 2 && rel.as_bytes()[1] == b':' && rel.as_bytes()[0].is_ascii_alphabetic())
+        && !rel
+            .chars()
+            .any(|c| c.is_control() || crate::model::is_format_char(c))
+        && rel
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestEntry {
     /// Root-relative path, `/`-separated on every OS.
@@ -99,38 +115,82 @@ impl Manifest {
         }
     }
     pub fn to_text(&self) -> String {
+        // Label/path text can never forge manifest lines:
+        // separators and controls are replaced, and entries
+        // whose path is not a usable relative path are omitted
+        // rather than written as evidence a load would trust.
+        let clean = |v: &str| -> String {
+            v.chars()
+                .map(|c| {
+                    if c.is_control() || crate::model::is_format_char(c) {
+                        '\u{fffd}'
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        };
+        let label: String = clean(&self.root_label).chars().take(512).collect();
+        let label = if label.trim().is_empty() {
+            "root"
+        } else {
+            &label
+        };
         let mut s = format!(
             "crabby-index-manifest\t{}\t{}\t{}\n",
-            self.schema_version, self.built_at_unix, self.root_label
+            MANIFEST_VERSION,
+            self.built_at_unix.max(0),
+            label
         );
-        for e in self.entries.values() {
-            s.push_str(&format!("{}\t{}\t{}\n", e.size, e.mtime_unix, e.rel_path));
+        for e in self.entries.values().take(MAX_SCAN_ENTRIES) {
+            if valid_rel_path(&e.rel_path) && e.mtime_unix >= 0 {
+                s.push_str(&format!("{}\t{}\t{}\n", e.size, e.mtime_unix, e.rel_path));
+            }
         }
         s
     }
     pub fn from_text(text: &str) -> Manifest {
         let mut m = Manifest::default();
         let mut lines = text.lines();
-        match lines.next() {
+        // Exact v1 header or nothing is trusted: entries under
+        // a foreign/future/malformed header are not an index
+        // this build can claim to have read.
+        let header_ok = match lines.next() {
             Some(header) => {
                 let parts: Vec<&str> = header.split('\t').collect();
-                if parts.first() == Some(&"crabby-index-manifest") && parts.len() >= 4 {
-                    m.schema_version = parts[1].parse().unwrap_or(0);
-                    m.built_at_unix = parts[2].parse().unwrap_or(0);
-                    m.root_label = parts[3].to_string();
-                } else {
-                    m.skipped_lines += 1;
+                match parts.as_slice() {
+                    ["crabby-index-manifest", schema, built, label]
+                        if crate::model::canonical_u64(schema)
+                            == Some(u64::from(MANIFEST_VERSION))
+                            && crate::model::canonical_i64(built).is_some_and(|t| t >= 0)
+                            && !label.trim().is_empty()
+                            && !label
+                                .chars()
+                                .any(|c| c.is_control() || crate::model::is_format_char(c)) =>
+                    {
+                        m.schema_version = MANIFEST_VERSION;
+                        m.built_at_unix = crate::model::canonical_i64(built).unwrap_or(0);
+                        m.root_label = label.to_string();
+                        true
+                    }
+                    _ => false,
                 }
             }
             None => return m,
+        };
+        if !header_ok {
+            m.skipped_lines = 1 + lines.count();
+            return m;
         }
         for line in lines {
-            let mut parts = line.splitn(3, '\t');
+            let parts: Vec<&str> = line.splitn(3, '\t').collect();
             let parsed = (|| {
-                let size: u64 = parts.next()?.parse().ok()?;
-                let mtime: i64 = parts.next()?.parse().ok()?;
-                let rel = parts.next()?;
-                if rel.is_empty() || rel.chars().count() > MAX_REL_PATH_CHARS {
+                let [size, mtime, rel] = parts.as_slice() else {
+                    return None;
+                };
+                let size = crate::model::canonical_u64(size)?;
+                let mtime = crate::model::canonical_i64(mtime).filter(|t| *t >= 0)?;
+                if !valid_rel_path(rel) {
                     return None;
                 }
                 Some(ManifestEntry {
@@ -140,10 +200,15 @@ impl Manifest {
                 })
             })();
             match parsed {
-                Some(e) => {
+                // First duplicate wins; a later line for the
+                // same path is skipped evidence, not an update.
+                Some(e)
+                    if !m.entries.contains_key(&e.rel_path)
+                        && m.entries.len() < MAX_SCAN_ENTRIES =>
+                {
                     m.entries.insert(e.rel_path.clone(), e);
                 }
-                None => m.skipped_lines += 1,
+                _ => m.skipped_lines += 1,
             }
         }
         m
@@ -154,15 +219,64 @@ impl Manifest {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("manifest.tmp");
-        std::fs::write(&tmp, self.to_text())?;
-        std::fs::rename(&tmp, path)
+        // Unique create_new temp: a planted symlink at a
+        // predictable temp name is never written through.
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "manifest".into());
+        let mut attempt = 0u32;
+        let (tmp, mut file) = loop {
+            let cand = path.with_file_name(format!(
+                ".{file_name}.tmp-{}-{}-{attempt}",
+                std::process::id(),
+                COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&cand)
+            {
+                Ok(f) => break (cand, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        use std::io::Write;
+        let result = file
+            .write_all(self.to_text().as_bytes())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                drop(file);
+                std::fs::rename(&tmp, path)
+            });
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
     pub fn load(path: &Path) -> std::io::Result<Manifest> {
-        Ok(Manifest::from_text(&std::fs::read_to_string(path)?))
+        use std::io::Read;
+        // Bounded read: the entry cap bounds a real manifest
+        // far below this; a runaway file is truncated and its
+        // partial tail fails validation line by line.
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(256 * 1024 * 1024)
+            .read_to_end(&mut bytes)?;
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(t) => t.to_string(),
+            Err(e) => String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned(),
+        };
+        Ok(Manifest::from_text(&text))
     }
     pub fn total_bytes(&self) -> u64 {
-        self.entries.values().map(|e| e.size).sum()
+        self.entries
+            .values()
+            .fold(0u64, |acc, e| acc.saturating_add(e.size))
     }
 }
 
@@ -185,6 +299,12 @@ pub fn scan_root(root: &Path, exclusion_patterns: &[String]) -> ScanReport {
     let mut report = ScanReport::default();
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
     while let Some((dir, rel, depth)) = stack.pop() {
+        // Breadth bound: millions of empty dirs must not keep
+        // the walk (and stack) growing past the entry cap.
+        if report.dirs_visited >= 50_000 {
+            report.truncated = true;
+            break;
+        }
         report.dirs_visited += 1;
         let read = match std::fs::read_dir(&dir) {
             Ok(r) => r,
@@ -193,7 +313,14 @@ pub fn scan_root(root: &Path, exclusion_patterns: &[String]) -> ScanReport {
                 continue;
             }
         };
-        let mut children: Vec<_> = read.collect();
+        let mut children: Vec<_> = Vec::new();
+        for child in read {
+            if children.len() >= MAX_SCAN_ENTRIES + 1024 {
+                report.truncated = true;
+                break;
+            }
+            children.push(child);
+        }
         // Deterministic order regardless of FS enumeration.
         children.sort_by_key(|c| c.as_ref().map(|e| e.file_name()).unwrap_or_default());
         for child in children {
@@ -431,10 +558,22 @@ pub fn run_maintenance(
     let plan = plan_index_maintenance(&states, &conditions, policy);
     let mut report = ExecutionReport::default();
 
+    let mut used = vec![false; roots.len()];
     for root_plan in &plan.roots {
-        let Some(idx) = roots.iter().position(|r| r.label == root_plan.label) else {
+        // Plan labels are truncated to MAX_LABEL_CHARS; match
+        // on the truncated form (first unused) so a long-label
+        // root is executed, not silently skipped.
+        let Some(idx) = roots.iter().enumerate().position(|(i, r)| {
+            !used[i]
+                && r.label
+                    .chars()
+                    .take(crate::index_maintenance::MAX_LABEL_CHARS)
+                    .collect::<String>()
+                    == root_plan.label
+        }) else {
             continue;
         };
+        used[idx] = true;
         let (_, scan, diff) = &measured[idx];
         let root = &mut roots[idx];
         let mut exec = RootExecution {
@@ -519,9 +658,23 @@ pub fn query_manifests(roots: &[ManagedRoot], query: &str, limit: usize) -> Vec<
     let limit = limit.clamp(1, MAX_QUERY_RESULTS);
     let mut terms: Vec<String> = Vec::new();
     let mut ext: Option<String> = None;
-    for tok in query.split_whitespace().take(16) {
+    // Strict: extra tokens and empty/invalid ext are not
+    // silently dropped — dropping a constraint widens results.
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    if tokens.len() > 16 {
+        return Vec::new();
+    }
+    for tok in tokens {
         if let Some(e) = tok.strip_prefix("ext:") {
-            ext = Some(e.trim_start_matches('.').to_lowercase());
+            let e = e.trim_start_matches('.').to_lowercase();
+            if e.is_empty()
+                || e.chars().count() > 16
+                || !e.chars().all(|c| c.is_ascii_alphanumeric())
+                || ext.is_some()
+            {
+                return Vec::new();
+            }
+            ext = Some(e);
         } else {
             terms.push(tok.to_lowercase());
         }
@@ -1117,7 +1270,7 @@ impl IndexHost {
     /// Seconds until the armed run (None = nothing armed,
     /// 0 = due now). The host loop can sleep this long.
     pub fn arm_in_secs(&self, now: i64) -> Option<i64> {
-        self.next_run_at.map(|at| (at - now).max(0))
+        self.next_run_at.map(|at| at.saturating_sub(now).max(0))
     }
     pub fn dirty(&self) -> bool {
         self.dirty_since.is_some()
@@ -1155,7 +1308,7 @@ impl IndexHost {
             self.dirty_since = Some(now);
             if first {
                 return HostTick::ChangeDetected {
-                    run_at: now + WATCH_DEBOUNCE_SECS,
+                    run_at: now.saturating_add(WATCH_DEBOUNCE_SECS),
                 };
             }
         }
@@ -1167,9 +1320,11 @@ impl IndexHost {
         if !change_due && !timer_due {
             return HostTick::Armed {
                 next_run_at: match (self.next_run_at, self.dirty_since) {
-                    (Some(at), Some(since)) => Some(at.min(since + WATCH_DEBOUNCE_SECS)),
+                    (Some(at), Some(since)) => {
+                        Some(at.min(since.saturating_add(WATCH_DEBOUNCE_SECS)))
+                    }
                     (Some(at), None) => Some(at),
-                    (None, Some(since)) => Some(since + WATCH_DEBOUNCE_SECS),
+                    (None, Some(since)) => Some(since.saturating_add(WATCH_DEBOUNCE_SECS)),
                     (None, None) => None,
                 },
             };
@@ -1188,7 +1343,7 @@ impl IndexHost {
         // Re-arm: the plan's next stale time when it has one,
         // else the stale cadence from now (floored so a
         // pathological policy cannot busy-loop the host).
-        let fallback = now + self.policy.stale_after_secs.max(MIN_REARM_SECS);
+        let fallback = now.saturating_add(self.policy.stale_after_secs.max(MIN_REARM_SECS));
         self.next_run_at = Some(match plan.next_run_at {
             Some(at) if at > now => at,
             _ => fallback,
@@ -1241,7 +1396,18 @@ pub fn manifest_path_for(state_dir: &Path, label: &str) -> PathBuf {
     } else {
         safe
     };
-    state_dir.join(format!("{safe}.manifest"))
+    // Sanitizing/truncating alone collides (`a/b` vs `a-b`,
+    // long labels sharing a prefix): distinct roots sharing
+    // one manifest overwrite each other. A deterministic
+    // FNV-1a suffix over the full label keeps them apart.
+    // (Existing manifests under the old name are simply
+    // rebuilt on next run; nothing is trusted from them.)
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in label.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    state_dir.join(format!("{safe}-{hash:016x}.manifest"))
 }
 
 #[cfg(test)]
@@ -1471,8 +1637,28 @@ mod tests {
             HostTick::Armed { .. }
         ));
         // After the quiet period the run lands and indexes b.txt.
-        let due = poll_at + WATCH_DEBOUNCE_SECS + 1;
-        assert!(matches!(host.tick(due, cond(due)), HostTick::Ran { .. }));
+        // Native backends (ReadDirectoryChangesW) deliver the
+        // subdir/file events asynchronously, so a late event can
+        // legitimately extend the quiet period past `due`;
+        // advance the fake clock until the run lands instead of
+        // assuming every event arrived in the first drain.
+        let mut due = poll_at + WATCH_DEBOUNCE_SECS + 1;
+        loop {
+            match host.tick(due, cond(due)) {
+                HostTick::Ran { .. } => break,
+                HostTick::Armed { .. } | HostTick::ChangeDetected { .. } => {
+                    due += WATCH_DEBOUNCE_SECS + 1;
+                    assert!(
+                        due <= poll_at + 10 * (WATCH_DEBOUNCE_SECS + 1),
+                        "debounced run never landed"
+                    );
+                    // Give async delivery a real moment to land
+                    // before the next fake-clock tick.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                other => panic!("expected Ran/Armed, got {other:?}"),
+            }
+        }
         assert!(!host.dirty());
         assert!(host.roots[0].manifest.entries.contains_key("sub/b.txt"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1623,12 +1809,23 @@ mod tests {
         // Excluded subtree: the kernel watch sees it, the
         // host must not dirty the index for it.
         std::fs::write(dir.join("node_modules/pkg/index.js"), "x").unwrap();
+        // Native delivery is asynchronous on Windows/macOS:
+        // give the excluded event time to arrive, then it must
+        // still not dirty the index.
+        std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!host.drain_watcher(), "excluded write dirtied the index");
         // Included edit, including in a brand-new nested
         // directory the recursive watch covers natively.
         std::fs::create_dir_all(dir.join("fresh/deep")).unwrap();
         std::fs::write(dir.join("fresh/deep/b.txt"), "two").unwrap();
-        assert!(host.drain_watcher(), "recursive watch missed a change");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !host.drain_watcher() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "recursive watch missed a change"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&state);
     }
@@ -1655,9 +1852,146 @@ mod tests {
         let p = manifest_path_for(Path::new("/state"), "../etc/passwd");
         assert_eq!(p.parent(), Some(Path::new("/state")));
         assert!(!p.to_string_lossy().contains(".."));
+        let fallback = manifest_path_for(Path::new("/state"), "///");
+        assert_eq!(fallback.parent(), Some(Path::new("/state")));
+        assert!(fallback
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("root-"));
+    }
+}
+
+#[cfg(test)]
+mod proof65_tests {
+    use super::*;
+    #[test]
+    fn proof65_manifest_strict_header_entries_and_total() {
+        for text in [
+            "crabby-index-manifest\t2\t9\thome\n1\t2\tok.txt\n",
+            "crabby-index-manifest\t01\t9\thome\n1\t2\tok.txt\n",
+            "crabby-index-manifest\t1\t+9\thome\n1\t2\tok.txt\n",
+            "crabby-index-manifest\t1\t9\thome\textra\n1\t2\tok.txt\n",
+            "wrong\t1\t9\thome\n1\t2\tok.txt\n",
+        ] {
+            let m = Manifest::from_text(text);
+            assert!(m.entries.is_empty(), "{text}");
+            assert!(m.skipped_lines >= 1, "{text}");
+        }
+        let m = Manifest::from_text(
+            "crabby-index-manifest\t1\t9\thome\n\
+             1\t2\tok.txt\n\
+             9\t9\tok.txt\n\
+             1\t2\t../escape.txt\n\
+             1\t2\t/abs.txt\n\
+             01\t2\tlead.txt\n\
+             1\t+2\tplus.txt\n\
+             1\t2\tbad\u{202e}name.txt\n",
+        );
+        assert_eq!(m.entries.len(), 1);
+        assert_eq!(m.entries["ok.txt"].size, 1, "first duplicate wins");
+        assert_eq!(m.skipped_lines, 6);
+        let mut big = Manifest::new("home");
+        for name in ["a", "b"] {
+            big.entries.insert(
+                name.into(),
+                ManifestEntry {
+                    rel_path: name.into(),
+                    size: u64::MAX,
+                    mtime_unix: 0,
+                },
+            );
+        }
+        assert_eq!(big.total_bytes(), u64::MAX);
+        // Forged tab/newline in label/path cannot create entries.
+        let mut forged = Manifest::new("home\n1\t2\tforged.txt");
+        forged.entries.insert(
+            "x".into(),
+            ManifestEntry {
+                rel_path: "x\n1\t2\tforged2.txt".into(),
+                size: 1,
+                mtime_unix: 2,
+            },
+        );
+        let back = Manifest::from_text(&forged.to_text());
+        assert!(!back.entries.contains_key("forged.txt"));
+        assert!(!back.entries.contains_key("forged2.txt"));
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_manifest_strictness_query_and_path_collisions() {
+        // Negative mtimes and backslash traversal are not
+        // manifest evidence.
+        let text = "crabby-index-manifest\t1\t100\troot\n\
+                    10\t-5\tneg.txt\n\
+                    10\t5\ta\\..\\..\\evil.txt\n\
+                    10\t5\tC:/evil.txt\n\
+                    10\t5\tgood.txt\n";
+        let m = Manifest::from_text(text);
         assert_eq!(
-            manifest_path_for(Path::new("/state"), "///"),
-            Path::new("/state/root.manifest")
+            m.entries.len(),
+            1,
+            "{:?}",
+            m.entries.keys().collect::<Vec<_>>()
+        );
+        assert!(m.entries.contains_key("good.txt"));
+        // Query: empty ext and >16 tokens must not silently
+        // widen into matches.
+        let mut root = ManagedRoot::open(
+            "r",
+            RootKind::Documents,
+            PathBuf::from("/nonexistent-proof82"),
+            PathBuf::from("/nonexistent-proof82/manifest"),
+        );
+        root.manifest.entries.insert(
+            "report.".into(),
+            ManifestEntry {
+                rel_path: "report.".into(),
+                size: 1,
+                mtime_unix: 1,
+            },
+        );
+        root.manifest.entries.insert(
+            "report.pdf".into(),
+            ManifestEntry {
+                rel_path: "report.pdf".into(),
+                size: 1,
+                mtime_unix: 1,
+            },
+        );
+        assert!(query_manifests(&[root], "ext:", 10).is_empty());
+        let mut root2 = ManagedRoot::open(
+            "r",
+            RootKind::Documents,
+            PathBuf::from("/nonexistent-proof82"),
+            PathBuf::from("/nonexistent-proof82/manifest"),
+        );
+        root2.manifest.entries.insert(
+            "a b c d e f g h i j k l m n o p.pdf".into(),
+            ManifestEntry {
+                rel_path: "a b c d e f g h i j k l m n o p.pdf".into(),
+                size: 1,
+                mtime_unix: 1,
+            },
+        );
+        // 17th token is a real constraint, not dropped.
+        assert!(
+            query_manifests(&[root2], "a b c d e f g h i j k l m n o p zzzmissing", 10).is_empty()
+        );
+        // Distinct labels must not share one manifest file.
+        assert_ne!(
+            manifest_path_for(Path::new("/state"), "a/b"),
+            manifest_path_for(Path::new("/state"), "a-b")
+        );
+        let long_a = format!("{}a", "x".repeat(100));
+        let long_b = format!("{}b", "x".repeat(100));
+        assert_ne!(
+            manifest_path_for(Path::new("/state"), &long_a),
+            manifest_path_for(Path::new("/state"), &long_b)
         );
     }
 }
