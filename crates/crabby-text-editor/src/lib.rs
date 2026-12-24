@@ -93,6 +93,8 @@ mod proof22;
 mod proof23;
 #[cfg(test)]
 mod proof24;
+#[cfg(test)]
+mod proof25;
 pub mod prose;
 pub mod quickfix;
 pub mod references;
