@@ -165,7 +165,8 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
     // Bounded read: the size check must not come after reading
     // a hostile/runaway file whole into memory.
     let mut bytes = Vec::new();
-    match fs::File::open(&path) {
+    // Symlinked state would let an outside file reset backoff.
+    match crate::open_regular_no_follow(&path) {
         Ok(f) => {
             f.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
         }
@@ -177,12 +178,17 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
     }
     let text = String::from_utf8(bytes)
         .map_err(|_| BackupError::Invalid(format!("{} is not valid UTF-8", path.display())))?;
+    // Writer shape is exact: LF-terminated, no blank lines, no
+    // CR, no trailing space (proof79).
+    if !text.ends_with('\n') || text.contains('\r') {
+        return crate::invalid(format!("{}: not writer-shaped", path.display()));
+    }
     let mut state = DaemonJobState::default();
     let mut seen_header = false;
     let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
     for line in text.lines() {
-        if line.is_empty() {
-            continue;
+        if line.is_empty() || line.ends_with(' ') {
+            return crate::invalid(format!("{}: bad line {line:?}", path.display()));
         }
         if !seen_header {
             if line != "crabby-backup-daemon-state v1" {
@@ -201,22 +207,26 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
         }
         match key {
             "failures" => {
-                state.consecutive_failures = value.parse().map_err(|_| {
-                    BackupError::Invalid(format!("{}: bad failures", path.display()))
-                })?
+                state.consecutive_failures = crate::parse_canonical_u64(value)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        BackupError::Invalid(format!("{}: bad failures", path.display()))
+                    })?
             }
             "last-failure" => {
-                state.last_failure_unix = Some(value.parse().map_err(|_| {
-                    BackupError::Invalid(format!("{}: bad last-failure", path.display()))
-                })?)
+                state.last_failure_unix =
+                    Some(crate::parse_canonical_u64(value).ok_or_else(|| {
+                        BackupError::Invalid(format!("{}: bad last-failure", path.display()))
+                    })?)
             }
             "next-retry" => {
-                state.next_retry_unix = Some(value.parse().map_err(|_| {
-                    BackupError::Invalid(format!("{}: bad next-retry", path.display()))
-                })?)
+                state.next_retry_unix =
+                    Some(crate::parse_canonical_u64(value).ok_or_else(|| {
+                        BackupError::Invalid(format!("{}: bad next-retry", path.display()))
+                    })?)
             }
             "error" => {
-                if value.chars().any(|c| c.is_control()) {
+                if value.chars().any(|c| c.is_control()) || crate::has_invisible_format(value) {
                     return crate::invalid(format!(
                         "{}: error contains a control character",
                         path.display()
@@ -227,8 +237,22 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
             other => return crate::invalid(format!("{}: unknown key {other:?}", path.display())),
         }
     }
-    if !seen_header {
+    if !seen_header || !seen_keys.contains("failures") {
         return crate::invalid(format!("{}: empty state file", path.display()));
+    }
+    // Coherence: failure stamps exist only with failures, and
+    // a retry is never scheduled before the failure it follows.
+    if state.consecutive_failures == 0
+        && (state.last_failure_unix.is_some()
+            || state.next_retry_unix.is_some()
+            || !state.last_error.is_empty())
+    {
+        return crate::invalid(format!("{}: incoherent clean state", path.display()));
+    }
+    if let (Some(last), Some(next)) = (state.last_failure_unix, state.next_retry_unix) {
+        if next < last {
+            return crate::invalid(format!("{}: retry before failure", path.display()));
+        }
     }
     Ok(state)
 }
@@ -241,7 +265,7 @@ fn save_daemon_state(job: &BackupJob, state: &DaemonJobState) -> Result<()> {
     let error: String = state
         .last_error
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::is_invisible_format_char(*c))
         .take(512)
         .collect();
     let mut text = format!(
@@ -365,7 +389,7 @@ fn classify(
 /// Run one due candidate: `run_backup` (which takes the
 /// per-job lock) plus backoff bookkeeping. A lock held by
 /// another run is not a failure and records no backoff.
-fn run_candidate(job: &BackupJob, now_unix: u64, state: &DaemonJobState) -> JobOutcome {
+pub(crate) fn run_candidate(job: &BackupJob, now_unix: u64, state: &DaemonJobState) -> JobOutcome {
     match run_backup(job, now_unix) {
         Ok(report) => {
             clear_daemon_state(job);
@@ -990,10 +1014,18 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
             return Err(err(&format!("duplicate key {key:?}")));
         }
         match key {
-            "name" => job.name = value.to_string(),
+            "name" => {
+                if value.is_empty() || crate::has_invisible_format(value) {
+                    return Err(err("name is empty or holds format characters"));
+                }
+                job.name = value.to_string()
+            }
             "source" => {
                 if value.is_empty() {
                     return Err(err("source needs a path"));
+                }
+                if job.sources.iter().any(|s| s.as_os_str() == value) {
+                    return Err(err("duplicate source path"));
                 }
                 job.sources.push(PathBuf::from(value));
             }
@@ -1016,10 +1048,13 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 let mut parts = value.split_whitespace();
                 let keep_last: usize = parts
                     .next()
-                    .and_then(|s| s.parse().ok())
-                    .ok_or_else(|| err("retention needs keep_last"))?;
+                    .and_then(crate::parse_canonical_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| err("retention needs canonical keep_last"))?;
                 let keep_days = match parts.next() {
-                    Some(s) => Some(s.parse().map_err(|_| err("bad keep_days"))?),
+                    Some(s) => {
+                        Some(crate::parse_canonical_u64(s).ok_or_else(|| err("bad keep_days"))?)
+                    }
                     None => None,
                 };
                 if parts.next().is_some() {
@@ -1034,6 +1069,9 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 if value.is_empty() {
                     return Err(err("exclude needs a pattern"));
                 }
+                if job.excludes.iter().any(|e| e == value) {
+                    return Err(err("duplicate exclude pattern"));
+                }
                 job.excludes.push(value.to_string());
             }
             "signing-key-file" => {
@@ -1046,11 +1084,15 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 };
             }
             "priority" => {
-                job.orchestration.priority = value.parse().map_err(|_| err("bad priority"))?;
+                job.orchestration.priority =
+                    crate::parse_canonical_i32(value).ok_or_else(|| err("bad priority"))?;
             }
             "depends" => {
                 if value.is_empty() || value.contains(char::is_whitespace) {
                     return Err(err("depends needs one job id"));
+                }
+                if job.orchestration.depends_on.iter().any(|d| d == value) {
+                    return Err(err("duplicate depends entry"));
                 }
                 job.orchestration.depends_on.push(value.to_string());
             }
@@ -1064,16 +1106,22 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 };
             }
             "cpu-units" => {
-                job.orchestration.cpu_units = value.parse().map_err(|_| err("bad cpu-units"))?;
+                job.orchestration.cpu_units = crate::parse_canonical_u64(value)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| err("bad cpu-units"))?;
             }
             "io-units" => {
-                job.orchestration.io_units = value.parse().map_err(|_| err("bad io-units"))?;
+                job.orchestration.io_units = crate::parse_canonical_u64(value)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| err("bad io-units"))?;
             }
             "est-bytes" => {
-                job.orchestration.est_bytes = value.parse().map_err(|_| err("bad est-bytes"))?;
+                job.orchestration.est_bytes =
+                    crate::parse_canonical_u64(value).ok_or_else(|| err("bad est-bytes"))?;
             }
             "est-secs" => {
-                job.orchestration.est_secs = value.parse().map_err(|_| err("bad est-secs"))?;
+                job.orchestration.est_secs =
+                    crate::parse_canonical_u64(value).ok_or_else(|| err("bad est-secs"))?;
             }
             other => return Err(err(&format!("unknown key {other:?}"))),
         }
@@ -1093,9 +1141,24 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
 }
 
 fn parse_schedule(value: &str) -> std::result::Result<Schedule, ()> {
+    // Canonical HH:MM and canonical day numbers only: `1:5`,
+    // `+01:05` and `weekly 01` are second spellings of a
+    // schedule the writer never emits.
     let hm = |s: &str| -> std::result::Result<(u8, u8), ()> {
         let (h, m) = s.split_once(':').ok_or(())?;
+        if h.len() != 2
+            || m.len() != 2
+            || !h.bytes().all(|b| b.is_ascii_digit())
+            || !m.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(());
+        }
         Ok((h.parse().map_err(|_| ())?, m.parse().map_err(|_| ())?))
+    };
+    let day = |s: &str| -> std::result::Result<u8, ()> {
+        crate::parse_canonical_u64(s)
+            .and_then(|v| u8::try_from(v).ok())
+            .ok_or(())
     };
     let parts: Vec<&str> = value.split_whitespace().collect();
     let schedule = match parts.as_slice() {
@@ -1108,7 +1171,7 @@ fn parse_schedule(value: &str) -> std::result::Result<Schedule, ()> {
         ["weekly", d, t] => {
             let (hour, minute) = hm(t)?;
             Schedule::Weekly {
-                weekday: d.parse().map_err(|_| ())?,
+                weekday: day(d)?,
                 hour,
                 minute,
             }
@@ -1116,7 +1179,7 @@ fn parse_schedule(value: &str) -> std::result::Result<Schedule, ()> {
         ["monthly", d, t] => {
             let (hour, minute) = hm(t)?;
             Schedule::Monthly {
-                day: d.parse().map_err(|_| ())?,
+                day: day(d)?,
                 hour,
                 minute,
             }
@@ -1160,7 +1223,7 @@ pub fn load_jobs_file(path: &Path) -> Result<Vec<BackupJob>> {
 /// than a silently corrupted config.
 pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
     fn clean(what: &str, value: &str) -> Result<()> {
-        if value.chars().any(|c| c.is_control()) {
+        if value.chars().any(|c| c.is_control()) || crate::has_invisible_format(value) {
             return crate::invalid(format!("{what} contains a control character"));
         }
         Ok(())
@@ -1600,6 +1663,51 @@ enabled false
     }
 
     #[test]
+    fn proof79_daemon_state_canonical_coherent_no_follow() {
+        let dir = temp_dir("proof79");
+        let job = BackupJob {
+            id: "j".into(),
+            name: "j".into(),
+            sources: vec![dir.join("src")],
+            destination: dir.join("dest"),
+            schedule: Schedule::Hourly,
+            retention: Retention::default(),
+            enabled: true,
+            excludes: Vec::new(),
+            orchestration: Default::default(),
+            signing_key_file: None,
+        };
+        fs::create_dir_all(job.job_dir()).unwrap();
+        let path = daemon_state_path(&job);
+        for bad in [
+            "crabby-backup-daemon-state v1\nfailures 00\n",
+            "crabby-backup-daemon-state v1\nfailures +1\n",
+            "crabby-backup-daemon-state v1\nfailures 0\nlast-failure 10\n",
+            "crabby-backup-daemon-state v1\nfailures 1\nnext-retry 5\nlast-failure 10\n",
+            "crabby-backup-daemon-state v1\nfailures 1\nerror boom\u{061c}\n",
+            "crabby-backup-daemon-state v1\n\nfailures 1\n",
+            "crabby-backup-daemon-state v1\r\nfailures 1\r\n",
+            "crabby-backup-daemon-state v1\nfailures 1 \n",
+            "crabby-backup-daemon-state v1\nfailures 1",
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert!(load_daemon_state(&job).is_err(), "{bad:?}");
+        }
+        fs::write(&path, "crabby-backup-daemon-state v1\nfailures 1\nlast-failure 10\nnext-retry 20\nerror boom\n").unwrap();
+        assert_eq!(load_daemon_state(&job).unwrap().consecutive_failures, 1);
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside-state");
+            fs::write(&outside, "crabby-backup-daemon-state v1\nfailures 0\n").unwrap();
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&outside, &path).unwrap();
+            assert!(
+                load_daemon_state(&job).is_err(),
+                "symlinked daemon state followed"
+            );
+        }
+    }
+    #[test]
     fn failure_backoff_persists_and_clears_on_success() {
         let dir = temp_dir("backoff");
         let missing = dir.join("no-such-source");
@@ -2035,6 +2143,59 @@ enabled false
         }
         fs::write(daemon_state_path(&job), vec![b'x'; 64 * 1024 + 1]).unwrap();
         assert!(load_daemon_state(&job).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof54_jobs_canonical_numbers_schedule_and_duplicates() {
+        let ok = "job a\nsource /x\ndestination /y\n";
+        for bad in [
+            format!("{ok}retention 07\n"),
+            format!("{ok}retention +7\n"),
+            format!("{ok}priority +1\n"),
+            format!("{ok}priority 01\n"),
+            format!("{ok}cpu-units 01\n"),
+            format!("{ok}est-bytes +9\n"),
+            format!("{ok}schedule daily 1:5\n"),
+            format!("{ok}schedule daily +01:05\n"),
+            format!("{ok}schedule weekly 01 01:05\n"),
+            format!("{ok}schedule monthly +1 01:05\n"),
+            "job a\nsource /x\nsource /x\ndestination /y\n".to_string(),
+            "job a\nsource /x\ndestination /y\nexclude *.tmp\nexclude *.tmp\n".to_string(),
+            "job a\nsource /x\ndestination /y\ndepends a\ndepends a\n".to_string(),
+            format!("{ok}name bad\u{202e}name\n"),
+        ] {
+            assert!(parse_jobs_file(&bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_jobs_file(&format!(
+            "{ok}schedule daily 01:05\nretention 7 30\npriority -1\n"
+        ))
+        .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof100_tests {
+    use super::*;
+
+    #[test]
+    fn proof100_daemon_state_error_sanitizer_strips_format() {
+        // save_daemon_state filtered only is_control, so a
+        // format-spoofed error was written into a state file
+        // load_daemon_state then refused: false-ready save.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-proof100-daemon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let job = BackupJob::new("Docs", vec![dir.join("src")], dir.join("dst"));
+        let state = DaemonJobState {
+            consecutive_failures: 1,
+            last_failure_unix: Some(10),
+            next_retry_unix: Some(20),
+            last_error: "fail\u{202e}ed\u{e0100} now".into(),
+        };
+        save_daemon_state(&job, &state).unwrap();
+        let loaded = load_daemon_state(&job).unwrap();
+        assert_eq!(loaded.last_error, "failed now");
         let _ = fs::remove_dir_all(&dir);
     }
 }

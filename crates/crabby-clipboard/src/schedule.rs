@@ -74,9 +74,9 @@ impl Default for SchedulePolicy {
 }
 
 impl SchedulePolicy {
-    /// Validate + normalise: clamp grace/offset, cap
-    /// rules, reject negative TTLs and malformed quiet
-    /// windows. Returns the normalised policy.
+    /// Validate + normalise: cap rules, reject negative
+    /// TTLs, out-of-range grace/offset and malformed
+    /// quiet windows. Returns the normalised policy.
     pub fn validated(mut self) -> Result<SchedulePolicy, String> {
         if self.rules.len() > MAX_SCHEDULE_RULES {
             return Err(format!(
@@ -98,8 +98,12 @@ impl SchedulePolicy {
         if self.grace_secs < 0 {
             return Err("grace must not be negative".into());
         }
-        self.grace_secs = self.grace_secs.min(365 * DAY_SECS);
-        self.utc_offset_secs = self.utc_offset_secs.clamp(-14 * 3600, 14 * 3600);
+        if self.grace_secs > 365 * DAY_SECS {
+            return Err("grace exceeds one year".into());
+        }
+        if !(-14 * 3600..=14 * 3600).contains(&self.utc_offset_secs) {
+            return Err("UTC offset out of range".into());
+        }
         if let Some((start, end)) = self.quiet {
             if start >= 24 * 60 || end >= 24 * 60 {
                 return Err("quiet window minutes out of range".into());
@@ -208,6 +212,13 @@ pub struct EntrySchedule {
 
 /// Is `unix` inside the quiet window (local time)?
 pub fn in_quiet_hours(policy: &SchedulePolicy, unix: i64) -> bool {
+    // Validate like the report paths: a degenerate
+    // window (start == end) is disabled, and an extreme
+    // UTC offset clamps instead of saturating into a
+    // wrong minute.
+    let Ok(policy) = policy.clone().validated() else {
+        return false;
+    };
     let Some((start, end)) = policy.quiet else {
         return false;
     };
@@ -223,6 +234,10 @@ pub fn in_quiet_hours(policy: &SchedulePolicy, unix: i64) -> bool {
 /// Defer an instant out of quiet hours: the end of the
 /// current quiet window (same or next local day).
 pub fn defer_out_of_quiet(policy: &SchedulePolicy, unix: i64) -> i64 {
+    let Ok(validated) = policy.clone().validated() else {
+        return unix;
+    };
+    let policy = &validated;
     let Some((_, end)) = policy.quiet else {
         return unix;
     };
@@ -249,7 +264,8 @@ pub fn schedule_entry(
     if entry.is_sensitive() {
         return Err("sensitive entry refused".into());
     }
-    Ok(schedule_entry_inner(policy, entry, now_unix))
+    let policy = policy.clone().validated()?;
+    Ok(schedule_entry_inner(&policy, entry, now_unix))
 }
 
 fn schedule_entry_inner(
@@ -357,7 +373,12 @@ pub fn schedule_report(
     projection_days: usize,
 ) -> Result<ScheduleReport, String> {
     let policy = policy.clone().validated()?;
-    let days = projection_days.clamp(1, MAX_PROJECTION_DAYS);
+    if !(1..=MAX_PROJECTION_DAYS).contains(&projection_days) {
+        return Err(format!(
+            "projection days must be within 1..={MAX_PROJECTION_DAYS}"
+        ));
+    }
+    let days = projection_days;
     let today_start = now_unix - now_unix.rem_euclid(DAY_SECS);
     let mut report = ScheduleReport {
         projection: (0..days)
@@ -489,9 +510,23 @@ pub fn compare_schedules(
     now_unix: i64,
     horizon_days: usize,
 ) -> Result<ScheduleComparison, String> {
+    // No truncation channel in the result: an over-cap
+    // history refuses whole instead of comparing a
+    // silent prefix.
+    if history.entries.len() > MAX_SCHEDULE_ENTRIES {
+        return Err(format!(
+            "history holds {} entries; the limit is {MAX_SCHEDULE_ENTRIES}",
+            history.entries.len()
+        ));
+    }
     let a = a.clone().validated()?;
     let b = b.clone().validated()?;
-    let horizon = now_unix.saturating_add(horizon_days.min(MAX_PROJECTION_DAYS) as i64 * DAY_SECS);
+    if horizon_days > MAX_PROJECTION_DAYS {
+        return Err(format!(
+            "horizon days must be within 0..={MAX_PROJECTION_DAYS}"
+        ));
+    }
+    let horizon = now_unix.saturating_add(horizon_days as i64 * DAY_SECS);
     let (outcome_a, pruned_a) = outcome_at(history, &a, horizon);
     let (outcome_b, pruned_b) = outcome_at(history, &b, horizon);
     let only_a = pruned_a.iter().filter(|id| !pruned_b.contains(id)).count();
@@ -513,8 +548,16 @@ pub fn next_prune_instants(
     now_unix: i64,
     count: usize,
 ) -> Result<Vec<i64>, String> {
+    if history.entries.len() > MAX_SCHEDULE_ENTRIES {
+        return Err(format!(
+            "history holds {} entries; the limit is {MAX_SCHEDULE_ENTRIES}",
+            history.entries.len()
+        ));
+    }
     let policy = policy.clone().validated()?;
-    let count = count.clamp(1, 64);
+    if !(1..=64).contains(&count) {
+        return Err("prune instant count must be within 1..=64".into());
+    }
     let mut instants: Vec<i64> = Vec::new();
     for entry in history.entries.iter().take(MAX_SCHEDULE_ENTRIES) {
         if entry.is_sensitive() {

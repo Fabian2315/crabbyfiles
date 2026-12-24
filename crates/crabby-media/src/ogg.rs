@@ -165,6 +165,14 @@ struct LogicalStream {
     discarding: bool,
     /// Sequence number of the last accepted page.
     last_seq: Option<u32>,
+    /// Last granule claim accepted as monotonic and well-formed.
+    last_granule_seen: Option<i64>,
+    /// A granule claim was forged/missing where it matters
+    /// (regression, BOS nonzero, claim with no packet ending,
+    /// EOS without a usable granule, EOS mid-packet): packet
+    /// delivery continues, but no total/seek claim past the
+    /// taint is trusted.
+    granule_invalid: bool,
 }
 
 impl LogicalStream {
@@ -178,10 +186,19 @@ impl LogicalStream {
             pending: Vec::new(),
             discarding: false,
             last_seq: None,
+            last_granule_seen: None,
+            granule_invalid: false,
         }
     }
     fn last_granule(&self) -> Option<i64> {
-        self.granule_pages.iter().map(|(g, _)| *g).max()
+        // The final accepted claim, never the maximum: a
+        // regressed EOS granule must not be masked by an
+        // earlier larger one.
+        if self.granule_invalid {
+            None
+        } else {
+            self.granule_pages.last().map(|(g, _)| *g)
+        }
     }
 }
 
@@ -278,6 +295,13 @@ fn parse_pages(data: &[u8]) -> ParsedOgg {
         let continued = flags & 0x01 != 0;
         let bos = flags & 0x02 != 0;
         let eos = flags & 0x04 != 0;
+        // Reserved header-type bits must be zero, and a stream
+        // cannot begin with the tail of a packet.
+        if flags & !0x07 != 0 || (bos && continued) {
+            bad_pages += 1;
+            pos += page_len;
+            continue;
+        }
 
         // Find or start the logical stream for this serial. A BOS
         // after EOS (chained stream, possibly reusing the serial)
@@ -293,6 +317,16 @@ fn parse_pages(data: &[u8]) -> ParsedOgg {
                 i
             }
             None => {
+                // Only a BOS page starts a logical stream. A
+                // non-BOS page for an unknown serial is a lost
+                // head or a post-EOS leftover, not a new stream
+                // (chained streams re-BOS, possibly reusing the
+                // serial).
+                if !bos {
+                    bad_pages += 1;
+                    pos += page_len;
+                    continue;
+                }
                 if streams.len() >= MAX_OGG_STREAMS {
                     bad_pages += 1;
                     pos += page_len;
@@ -324,9 +358,6 @@ fn parse_pages(data: &[u8]) -> ParsedOgg {
         streams[idx].last_seq = Some(seq);
         let stream = &mut streams[idx];
         stream.pages += 1;
-        if eos {
-            stream.eos = true;
-        }
         if continued && stream.pending.is_empty() && !stream.discarding {
             // Head of this packet was on a page we never saw.
             stream.discarding = true;
@@ -371,13 +402,59 @@ fn parse_pages(data: &[u8]) -> ParsedOgg {
                 }
             }
         }
-        if granule >= 0 {
+        // Granule policing (RFC 3533): the granule is the
+        // position of the last packet ending on the page, or
+        // -1 when no packet ends there; BOS carries 0; claims
+        // never regress within a stream. A forged or missing
+        // claim taints the duration/seek claims (counted in
+        // bad_pages) without discarding the packets. An empty
+        // EOS page may carry the final granule with no packet
+        // ending on it.
+        let packet_ends = segments.iter().any(|&seg| seg < 255);
+        let empty_eos = eos && segments.is_empty();
+        let mut granule_ok = false;
+        if granule < -1 || (bos && granule != 0) {
+            stream.granule_invalid = true;
+            bad_pages += 1;
+        } else if granule >= 0 && !packet_ends && !empty_eos {
+            stream.granule_invalid = true;
+            bad_pages += 1;
+        } else if granule == -1 && packet_ends {
+            bad_pages += 1;
+            if eos {
+                // The final position is unclaimed; an earlier
+                // granule is not the track length.
+                stream.granule_invalid = true;
+            }
+        } else if granule >= 0 {
+            if stream.last_granule_seen.is_some_and(|prev| granule < prev) {
+                stream.granule_invalid = true;
+                bad_pages += 1;
+            } else {
+                granule_ok = !stream.granule_invalid;
+                stream.last_granule_seen = Some(granule);
+            }
+        }
+        if granule_ok {
             if let Some(&last) = completed.last() {
                 stream.packets[last].granule = Some(granule);
+            }
+            if packet_ends || empty_eos {
                 stream.granule_pages.push((granule, pos as u64));
             }
         }
-        if stream.eos {
+        if eos {
+            // EOS is clean only when no packet is left
+            // incomplete; a mid-packet EOS is truncation, not
+            // a finished stream, and its total is unknown.
+            // Either way the serial is retired: a chained
+            // stream must re-BOS.
+            if stream.pending.is_empty() && !stream.discarding {
+                stream.eos = true;
+            } else {
+                stream.granule_invalid = true;
+                bad_pages += 1;
+            }
             active.remove(&serial);
         }
         pos += page_len;
@@ -955,6 +1032,12 @@ pub fn demux_ogg(data: &[u8]) -> DecodeResult<OggDemux> {
     // (gap, bad CRC, oversize): it must not be delivered as a
     // fresh packet when its final segment arrives.
     let mut discarding = false;
+    // Granule/EOS policing parity with parse_pages: a tainted
+    // granule claim voids last_granule, EOS retires the serial,
+    // and only a BOS page claims the stream.
+    let mut granule_invalid = false;
+    let mut last_granule_seen: Option<i64> = None;
+    let mut ended = false;
     while pos + 27 <= data.len() {
         if &data[pos..pos + 4] != b"OggS" {
             // Resync to next capture pattern.
@@ -1009,7 +1092,29 @@ pub fn demux_ogg(data: &[u8]) -> DecodeResult<OggDemux> {
             }
             continue;
         }
+        let bos = header_type & 0x02 != 0;
+        if header_type & !0x07 != 0 || (bos && header_type & 0x01 != 0) {
+            // Reserved bits / BOS+continued: not a valid page;
+            // it neither claims nor extends the stream.
+            if saw_page {
+                stream.pages += 1;
+                stream.crc_errors += 1;
+                partial.clear();
+                discarding = true;
+                expected_seq = Some(seq.wrapping_add(1));
+            }
+            continue;
+        }
+        if ended {
+            // Pages after EOS (including a chained re-BOS of
+            // the same serial) are not part of this stream.
+            stream.crc_errors += 1;
+            continue;
+        }
         if !saw_page {
+            if !bos {
+                continue;
+            }
             stream.serial = serial;
             saw_page = true;
         }
@@ -1035,14 +1140,38 @@ pub fn demux_ogg(data: &[u8]) -> DecodeResult<OggDemux> {
             // Continued packet whose head page never arrived.
             discarding = true;
         }
-        if header_type & 0x04 != 0 {
-            stream.eos = true;
+        let eos_page = header_type & 0x04 != 0;
+        let packet_ends = segments.iter().any(|&seg| seg < 255);
+        let empty_eos = eos_page && segments.is_empty();
+        let mut granule_ok = false;
+        if granule < -1 || (bos && granule != 0) {
+            granule_invalid = true;
+            stream.crc_errors += 1;
+        } else if granule >= 0 && !packet_ends && !empty_eos {
+            granule_invalid = true;
+            stream.crc_errors += 1;
+        } else if granule == -1 && packet_ends {
+            stream.crc_errors += 1;
+            if eos_page {
+                granule_invalid = true;
+            }
+        } else if granule >= 0 {
+            if last_granule_seen.is_some_and(|prev| granule < prev) {
+                granule_invalid = true;
+                stream.crc_errors += 1;
+            } else {
+                granule_ok = !granule_invalid;
+                last_granule_seen = Some(granule);
+            }
         }
-        if granule >= 0 {
+        if granule_invalid {
+            stream.last_granule = None;
+        } else if granule_ok {
             stream.last_granule = Some(granule);
         }
         let mut body_at = 27 + nseg;
-        for (i, &seg) in segments.iter().enumerate() {
+        let mut completed: Vec<usize> = Vec::new();
+        for &seg in segments.iter() {
             let seg = seg as usize;
             if discarding {
                 // Tail of a lost packet: skip to its end.
@@ -1056,22 +1185,39 @@ pub fn demux_ogg(data: &[u8]) -> DecodeResult<OggDemux> {
             body_at += seg;
             if seg < 255 {
                 if discarding {
+                    // A discarded tail completes nothing; it
+                    // must not deliver an empty packet.
                     discarding = false;
                     partial.clear();
                 } else if packets.len() >= MAX_OGG_PACKETS {
                     partial.clear();
                     stream.crc_errors += 1;
-                    continue;
+                } else {
+                    packets.push(OggPacket {
+                        data: std::mem::take(&mut partial),
+                        granule: None,
+                    });
+                    completed.push(packets.len() - 1);
                 }
-                let is_last = i + 1 == segments.len();
-                packets.push(OggPacket {
-                    data: std::mem::take(&mut partial),
-                    granule: if is_last && granule >= 0 {
-                        Some(granule)
-                    } else {
-                        None
-                    },
-                });
+            }
+        }
+        // The granule belongs to the last packet ending on
+        // the page, even if a new packet starts after it.
+        if granule_ok {
+            if let Some(&last) = completed.last() {
+                packets[last].granule = Some(granule);
+            }
+        }
+        if eos_page {
+            ended = true;
+            if partial.is_empty() && !discarding {
+                stream.eos = true;
+            } else {
+                // Mid-packet EOS is truncation, not a clean
+                // end, and the total is unknown.
+                granule_invalid = true;
+                stream.last_granule = None;
+                stream.crc_errors += 1;
             }
         }
     }
@@ -2287,5 +2433,134 @@ mod proof5_tests {
         let demux = demux_ogg(&data).unwrap();
         let bodies: Vec<&[u8]> = demux.packets.iter().map(|p| p.data.as_slice()).collect();
         assert_eq!(bodies, vec![&b"a"[..], &b"b"[..], &b"c"[..]]);
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::test_fixtures::*;
+    use super::*;
+
+    fn vorbis_head() -> Vec<u8> {
+        packet_page(7, 0, BOS, 0, &[&vorbis_id(2, 44_100)])
+    }
+
+    #[test]
+    fn proof6_granule_regression_does_not_mask_as_max() {
+        let mut data = vorbis_head();
+        data.extend(packet_page(7, 1, 0, 44_100, &[&[0xAA; 10]]));
+        // EOS granule regresses: total is unknown, not the
+        // earlier maximum presented as the track length.
+        data.extend(packet_page(7, 2, EOS, 100, &[&[0xBB; 10]]));
+        let file = parse_ogg(&data).unwrap();
+        let info = file.audio_stream().unwrap();
+        assert_eq!(info.total_frames, None, "regressed granule masked by max");
+        assert!(file.bad_pages >= 1);
+        // Demux/index path agrees.
+        let demux = demux_ogg(&data).unwrap();
+        assert_eq!(demux.stream.last_granule, None);
+    }
+
+    #[test]
+    fn proof6_eos_without_granule_or_with_bad_granule_is_unknown_total() {
+        for eos_granule in [-1i64, -2] {
+            let mut data = vorbis_head();
+            data.extend(packet_page(7, 1, 0, 44_100, &[&[0xAA; 10]]));
+            data.extend(packet_page(7, 2, EOS, eos_granule, &[&[0xBB; 10]]));
+            let file = parse_ogg(&data).unwrap();
+            assert_eq!(
+                file.audio_stream().unwrap().total_frames,
+                None,
+                "EOS granule {eos_granule} fell back to an earlier granule as total"
+            );
+            assert!(file.bad_pages >= 1);
+        }
+    }
+
+    #[test]
+    fn proof6_granule_claims_without_packet_completion_taint_total() {
+        // Granule on a page where no packet ends (all-255
+        // lacing) must be -1; a claim there is forged.
+        let mut data = vorbis_head();
+        data.extend(page(7, 1, 0, 100, &[&[0xAA; 255]]));
+        data.extend(page(7, 2, CONTINUED | EOS, 200, &[&[0xBB; 10]]));
+        let file = parse_ogg(&data).unwrap();
+        assert_eq!(file.audio_stream().unwrap().total_frames, None);
+        assert!(file.bad_pages >= 1);
+        // BOS granule must be 0.
+        let mut data = packet_page(7, 0, BOS, 44_100, &[&vorbis_id(2, 44_100)]);
+        data.extend(packet_page(7, 1, EOS, 88_200, &[&[0xBB; 10]]));
+        let file = parse_ogg(&data).unwrap();
+        assert_eq!(file.audio_stream().unwrap().total_frames, None);
+        assert!(file.bad_pages >= 1);
+    }
+
+    #[test]
+    fn proof6_eos_with_incomplete_packet_is_not_clean_eos() {
+        let mut data = vorbis_head();
+        // EOS page ends mid-packet (255 lacing, never completed).
+        data.extend(page(7, 1, EOS, -1, &[&[0xAA; 255]]));
+        let file = parse_ogg(&data).unwrap();
+        let info = file.audio_stream().unwrap();
+        assert!(!info.eos, "truncated packet reported as clean EOS");
+        assert_eq!(info.total_frames, None);
+        assert_eq!(info.packets, 1);
+        assert!(file.bad_pages >= 1);
+        let demux = demux_ogg(&data).unwrap();
+        assert!(!demux.stream.eos);
+        assert_eq!(demux.packets.len(), 1);
+    }
+
+    #[test]
+    fn proof6_pages_after_eos_and_without_bos_are_dropped() {
+        // Post-EOS page reusing the serial without BOS must not
+        // become a second stream or extend the first.
+        let mut data = vorbis_file();
+        let before = parse_ogg(&data).unwrap();
+        data.extend(packet_page(7, 4, 0, 999_999, &[&[0xCC; 10]]));
+        let file = parse_ogg(&data).unwrap();
+        assert_eq!(file.streams.len(), before.streams.len());
+        assert_eq!(file.audio_stream().unwrap().total_frames, Some(88_200));
+        assert!(file.bad_pages >= 1);
+        // Demux: packets after EOS are not appended.
+        let demux = demux_ogg(&data).unwrap();
+        assert_eq!(demux.packets.len(), 5);
+        assert_eq!(demux.stream.last_granule, Some(88_200));
+        // A stream whose first page lacks BOS is not a stream.
+        let mut data = packet_page(7, 0, 0, 0, &[&vorbis_id(2, 44_100)]);
+        data.extend(packet_page(7, 1, EOS, 44_100, &[&[0xBB; 10]]));
+        assert!(
+            parse_ogg(&data).is_err(),
+            "non-BOS first page created a stream"
+        );
+        assert!(demux_ogg(&data).is_err());
+        // BOS+CONTINUED and reserved flag bits are invalid.
+        let data = packet_page(7, 0, BOS | CONTINUED, 0, &[&vorbis_id(2, 44_100)]);
+        assert!(parse_ogg(&data).is_err());
+        let data = packet_page(7, 0, BOS | 0x08, 0, &[&vorbis_id(2, 44_100)]);
+        assert!(parse_ogg(&data).is_err(), "reserved header flag accepted");
+        assert!(demux_ogg(&data).is_err());
+    }
+
+    #[test]
+    fn proof6_demux_discarded_tail_emits_no_empty_packet() {
+        // Seq gap: page 2 is the continued tail of a packet
+        // whose head page was lost. Its completion must not
+        // deliver an empty packet.
+        let mut data = packet_page(7, 0, BOS, 0, &[b"head"]);
+        data.extend(page(7, 2, CONTINUED, 100, &[b"tail"]));
+        data.extend(packet_page(7, 3, EOS, 200, &[b"audio"]));
+        let demux = demux_ogg(&data).unwrap();
+        let bodies: Vec<&[u8]> = demux.packets.iter().map(|p| p.data.as_slice()).collect();
+        assert_eq!(bodies, vec![&b"head"[..], &b"audio"[..]]);
+        // Granule belongs to the last packet completing on a
+        // page even when a new packet starts (255 lacing) after
+        // it on the same page.
+        let mut data = packet_page(7, 0, BOS, 0, &[b"head"]);
+        data.extend(page(7, 1, 0, 100, &[b"done", &[0xAA; 255]]));
+        data.extend(page(7, 2, CONTINUED | EOS, 200, &[b"end"]));
+        let demux = demux_ogg(&data).unwrap();
+        assert_eq!(demux.packets[1].data, b"done");
+        assert_eq!(demux.packets[1].granule, Some(100));
     }
 }

@@ -231,7 +231,9 @@ impl App {
             return;
         }
         let plan = report.plan_for(dlg.checked.iter().map(|p| p.as_path()));
-        let execution = crabby_core::cleanup::execute_cleanup(&plan, &crabby_core::Trash::home());
+        // Per-volume: items on other volumes land in that
+        // volume's trash, not the home trash.
+        let execution = crabby_core::cleanup::execute_cleanup_per_volume(&plan);
         let summary = i18n::tf(
             "cleanui.done",
             &[

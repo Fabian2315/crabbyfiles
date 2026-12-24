@@ -40,8 +40,9 @@
 //! but keep glyphs upright/readable rather than mirroring/rotating
 //! them; brush/eraser paint the layer beneath text objects.
 
+use crate::canonical::is_invisible_name_char;
 use crate::canvas::{
-    blend_over, hsv_to_argb, lerp_color, rgb_to_hsv, sanitize_gamma, sanitize_levels,
+    blend_over, hsv_to_argb, rgb_to_hsv, sanitize_gamma, sanitize_levels,
     sanitize_posterize_levels, Canvas, SelectionTransform,
 };
 
@@ -98,15 +99,19 @@ impl BlendMode {
         Self::ALL[(i + 1) % Self::ALL.len()]
     }
     fn channel(self, dst: u32, src: u32) -> u32 {
+        // Rounded division by 255 throughout: truncating made
+        // neutral elements one step off (Overlay/HardLight
+        // with mid-grey over mid-grey gave 129, not 128).
+        let div255 = |n: u32| (n + 127) / 255;
         match self {
             BlendMode::Normal => src,
-            BlendMode::Multiply => dst * src / 255,
-            BlendMode::Screen => 255 - (255 - dst) * (255 - src) / 255,
+            BlendMode::Multiply => div255(dst * src),
+            BlendMode::Screen => 255 - div255((255 - dst) * (255 - src)),
             BlendMode::Overlay => {
                 if dst < 128 {
-                    2 * dst * src / 255
+                    div255(2 * dst * src)
                 } else {
-                    255 - 2 * (255 - dst) * (255 - src) / 255
+                    255 - div255(2 * (255 - dst) * (255 - src))
                 }
             }
             BlendMode::Darken => dst.min(src),
@@ -114,13 +119,13 @@ impl BlendMode {
             BlendMode::Difference => dst.abs_diff(src),
             BlendMode::Exclusion => {
                 // dst + src - 2*dst*src/255, in u32 (max 510 fits).
-                (dst + src).saturating_sub(2 * dst * src / 255).min(255)
+                (dst + src).saturating_sub(div255(2 * dst * src)).min(255)
             }
             BlendMode::HardLight => {
                 if src < 128 {
-                    2 * dst * src / 255
+                    div255(2 * dst * src)
                 } else {
-                    255 - 2 * (255 - dst) * (255 - src) / 255
+                    255 - div255(2 * (255 - dst) * (255 - src))
                 }
             }
             BlendMode::SoftLight => {
@@ -142,14 +147,15 @@ impl BlendMode {
                 if src >= 255 {
                     255
                 } else {
-                    (dst * 255 / (255 - src)).min(255)
+                    let denom = 255 - src;
+                    ((dst * 255 + denom / 2) / denom).min(255)
                 }
             }
             BlendMode::ColorBurn => {
                 if src == 0 {
                     0
                 } else {
-                    255 - ((255 - dst) * 255 / src).min(255)
+                    255 - (((255 - dst) * 255 + src / 2) / src).min(255)
                 }
             }
         }
@@ -335,7 +341,19 @@ impl Adjustment {
                 scale: finite(scale, 1.0).clamp(0.0, 4.0),
             },
             Adjustment::HueShift { degrees } => Adjustment::HueShift {
-                degrees: finite(degrees, 0.0).rem_euclid(360.0),
+                // rem_euclid of a tiny negative rounds to
+                // exactly 360.0, which is not in [0, 360):
+                // the project encoder stored it and the
+                // strict decoder then refused its own file
+                // (proof round 14).
+                degrees: {
+                    let d = finite(degrees, 0.0).rem_euclid(360.0);
+                    if d >= 360.0 {
+                        0.0
+                    } else {
+                        d
+                    }
+                },
             },
             Adjustment::Levels { black, white } => {
                 let (black, white) = sanitize_levels(finite(black, 0.0), finite(white, 1.0));
@@ -396,6 +414,12 @@ impl Adjustment {
     /// flattens to the same pixels the destructive button
     /// would have produced.
     pub fn apply_pixel(self, px: u32) -> u32 {
+        // Fully transparent stays canonical transparent
+        // black, matching the destructive Canvas ops
+        // (proof round 5).
+        if px >> 24 == 0 {
+            return 0;
+        }
         let alpha = px & 0xff00_0000;
         let (r, g, b) = (
             ((px >> 16) & 0xff) as f32,
@@ -483,9 +507,33 @@ impl Adjustment {
     /// the destructive result. An inconsistent canvas (pixel
     /// buffer not matching its declared size, e.g. hand-built
     /// hostile input) is left untouched rather than indexed.
+    /// True when the sanitized adjustment is the identity
+    /// transform, so compositing it can skip the clone and
+    /// filter entirely (a visible identity adjustment layer
+    /// used to clone and re-filter the whole composite on
+    /// every flatten).
+    fn is_identity(self) -> bool {
+        matches!(
+            self.sanitized(),
+            Adjustment::Saturation { scale: 1.0 }
+                | Adjustment::HueShift { degrees: 0.0 }
+                | Adjustment::Gamma { gamma: 1.0 }
+                | Adjustment::Levels {
+                    black: 0.0,
+                    white: 1.0
+                }
+                | Adjustment::BrightnessContrast {
+                    brightness: 0.0,
+                    contrast: 1.0
+                }
+                | Adjustment::Posterize { levels: 255 }
+                | Adjustment::Vignette { strength: 0.0, .. }
+        )
+    }
+
     pub fn apply_to_canvas(self, canvas: &mut Canvas) {
         let expected = (canvas.width as u64).checked_mul(canvas.height as u64);
-        if expected != Some(canvas.pixels.len() as u64) {
+        if expected != Some(canvas.pixels.len() as u64) || self.is_identity() {
             return;
         }
         match self.sanitized() {
@@ -510,29 +558,99 @@ impl Adjustment {
     }
 
     /// Composite this adjustment over `dst` (the composite
-    /// beneath) in place: the adjusted copy is blended with
-    /// `dst` by `mode`, gated per pixel by `gate(i)` =
-    /// opacity x mask. Normal is the plain lerp (alpha
-    /// included); other modes treat the adjusted pixel as a
-    /// layer pixel over the backdrop, exactly like a pixel
-    /// layer with that blend mode and opacity.
-    fn composite_over(self, dst: &mut Canvas, mode: BlendMode, gate: impl Fn(usize) -> f32) {
+    /// beneath) in place, gated per pixel by the adjustment
+    /// layer's opacity x mask (mask sampled by coordinates,
+    /// so a mask narrower than the composite still gates the
+    /// right rows; outside the layer's bounds is unmasked).
+    ///
+    /// The interpolation is premultiplied: output alpha is
+    /// the gate-lerp of backdrop and adjusted alpha, and
+    /// colour is the gate-lerp of premultiplied colours, so
+    /// a partial gate over a neighbourhood adjustment that
+    /// spreads alpha (blur) yields half-strength colour
+    /// rather than darkened grey, and inverting
+    /// transparency stays canonical transparent black. For
+    /// non-Normal modes the adjusted colour is first blended
+    /// with the backdrop colour by the mode; that blend is
+    /// faded in by backdrop share of the adjusted coverage,
+    /// so over transparency
+    /// the adjusted colour shows as-is instead of blending
+    /// against meaningless stored RGB. An adjustment is a
+    /// transform of what is beneath, not new paint: per-
+    /// pixel kinds therefore preserve backdrop alpha exactly
+    /// at every gate and mode (treating the adjusted pixel
+    /// as a layer pixel used to inflate alpha 128 -> 192
+    /// under Multiply).
+    fn composite_over(self, dst: &mut Canvas, layer: &Layer) {
+        let opacity = sanitized_opacity(layer.opacity);
+        if opacity <= 0.0 {
+            return;
+        }
+        if layer.blend == BlendMode::Normal && self.is_identity() {
+            return;
+        }
+        if layer.has_mask()
+            && layer
+                .mask
+                .as_ref()
+                .is_some_and(|m| m.iter().all(|&v| v == 0))
+        {
+            return;
+        }
         let mut adjusted = dst.clone();
         self.apply_to_canvas(&mut adjusted);
+        let mask = if layer.has_mask() {
+            layer.mask.as_deref()
+        } else {
+            None
+        };
+        let (lw, lh) = (layer.canvas.width, layer.canvas.height);
+        let width = dst.width.max(1);
         for (i, (d, a)) in dst
             .pixels
             .iter_mut()
             .zip(adjusted.pixels.iter())
             .enumerate()
         {
-            let t = gate(i);
-            if t > 0.0 {
-                *d = if mode == BlendMode::Normal {
-                    lerp_color(*d, *a, t)
-                } else {
-                    blend_layer_pixel(*d, *a, t, mode)
-                };
+            let (x, y) = ((i as u32) % width, (i as u32) / width);
+            let gate = match mask {
+                Some(m) if x < lw && y < lh => {
+                    opacity * m.get((y * lw + x) as usize).copied().unwrap_or(255) as f32 / 255.0
+                }
+                _ => opacity,
+            };
+            if gate <= 0.0 {
+                continue;
             }
+            let (dst_px, adj_px) = (*d, *a);
+            let a_b = (dst_px >> 24) as f32 / 255.0;
+            let a_adj = (adj_px >> 24) as f32 / 255.0;
+            let out_alpha = (1.0 - gate) * a_b + gate * a_adj;
+            if out_alpha <= 0.0 {
+                *d = 0;
+                continue;
+            }
+            let mut out = ((out_alpha * 255.0).round() as u32) << 24;
+            for shift in [16u32, 8, 0] {
+                let dst_c = ((dst_px >> shift) & 0xff) as f32;
+                let adj_c = ((adj_px >> shift) & 0xff) as f32;
+                let blended = layer.blend.channel(dst_c as u32, adj_c as u32) as f32;
+                // Fade the mode blend in by how much of the
+                // adjusted coverage the backdrop accounts for:
+                // per-pixel kinds (a_adj == a_b) blend fully,
+                // alpha spread into transparency (a_b == 0)
+                // shows the adjusted colour as-is.
+                let coverage = if a_adj > 0.0 {
+                    (a_b / a_adj).min(1.0)
+                } else {
+                    0.0
+                };
+                let target = adj_c + (blended - adj_c) * coverage;
+                let premul = (1.0 - gate) * a_b * dst_c + gate * a_adj * target;
+                let chan = (premul / out_alpha).round().clamp(0.0, 255.0) as u32;
+                out |= chan << shift;
+            }
+            *d = out;
         }
     }
 }
@@ -605,24 +723,47 @@ impl TextObject {
         // raster/canvas whose pixel buffer does not match its
         // declared size instead of panicking on the index.
         let (ox, oy) = (self.raster_origin_x as i64, self.raster_origin_y as i64);
+        // Bound iteration by the buffers that actually
+        // exist, not just declared dims: forged
+        // u32::MAX x u32::MAX dims over empty buffers
+        // otherwise iterate ~1e19 empty cells.
+        let eff_rows = |c: &Canvas| -> i64 {
+            if c.width == 0 {
+                0
+            } else {
+                (c.pixels.len() as i64 + c.width as i64 - 1) / c.width as i64
+            }
+        };
         let rx0 = (-ox).max(0);
         let ry0 = (-oy).max(0);
         let rx1 = (canvas.width as i64 - ox).min(self.raster.width as i64);
-        let ry1 = (canvas.height as i64 - oy).min(self.raster.height as i64);
+        let ry1 = (canvas.height as i64 - oy)
+            .min(self.raster.height as i64)
+            .min(eff_rows(&self.raster))
+            .min(eff_rows(canvas) - oy);
         let mut touched = 0;
         for ry in ry0..ry1 {
             for rx in rx0..rx1 {
-                let Some(&px) = self
-                    .raster
-                    .pixels
-                    .get((ry * self.raster.width as i64 + rx) as usize)
+                let Some(&px) = ry
+                    .checked_mul(self.raster.width as i64)
+                    .and_then(|i| i.checked_add(rx))
+                    .and_then(|i| usize::try_from(i).ok())
+                    .and_then(|i| self.raster.pixels.get(i))
                 else {
                     continue;
                 };
                 if (px >> 24) == 0 {
                     continue;
                 }
-                let idx = ((oy + ry) * canvas.width as i64 + (ox + rx)) as usize;
+                // Checked: forged canvas dims (u32::MAX x
+                // u32::MAX) overflowed this i64 product.
+                let Some(idx) = (oy + ry)
+                    .checked_mul(canvas.width as i64)
+                    .and_then(|i| i.checked_add(ox + rx))
+                    .and_then(|i| usize::try_from(i).ok())
+                else {
+                    continue;
+                };
                 if let Some(dst) = canvas.pixels.get_mut(idx) {
                     *dst = blend_over(*dst, px);
                     touched += 1;
@@ -744,7 +885,10 @@ impl Layer {
             return 0;
         }
         let (w, h) = (self.canvas.width as i64, self.canvas.height as i64);
-        if w == 0 || h == 0 {
+        // A buffer that disagrees with the declared size
+        // would make the fresh mask shorter than the stamp
+        // indices below.
+        if w == 0 || h == 0 || !self.canvas.buffer_matches() {
             return 0;
         }
         let r = (radius.max(0.5)) as f64;
@@ -897,8 +1041,8 @@ impl Layer {
             }
             let (rx, ry) = (obj.x - clipped.x as f32, obj.y - clipped.y as f32);
             let (orx, ory) = (
-                obj.raster_origin_x - clipped.x,
-                obj.raster_origin_y - clipped.y,
+                obj.raster_origin_x.saturating_sub(clipped.x),
+                obj.raster_origin_y.saturating_sub(clipped.y),
             );
             let (sw, sh) = (clipped.width as f32, clipped.height as f32);
             let (rw, rh) = (obj.raster.width as i32, obj.raster.height as i32);
@@ -906,28 +1050,44 @@ impl Layer {
                 SelectionTransform::Move(dx, dy) => {
                     obj.x += dx as f32;
                     obj.y += dy as f32;
-                    obj.raster_origin_x += dx;
-                    obj.raster_origin_y += dy;
+                    obj.raster_origin_x = obj.raster_origin_x.saturating_add(dx);
+                    obj.raster_origin_y = obj.raster_origin_y.saturating_add(dy);
                 }
                 SelectionTransform::FlipHorizontal => {
                     obj.x = clipped.x as f32 + (sw - rx - obj.width);
-                    obj.raster_origin_x = clipped.x + (clipped.width as i32 - orx - rw);
+                    obj.raster_origin_x = clipped.x.saturating_add(
+                        (clipped.width as i32)
+                            .saturating_sub(orx)
+                            .saturating_sub(rw),
+                    );
                 }
                 SelectionTransform::FlipVertical => {
                     obj.y = clipped.y as f32 + (sh - ry - obj.height);
-                    obj.raster_origin_y = clipped.y + (clipped.height as i32 - ory - rh);
+                    obj.raster_origin_y = clipped.y.saturating_add(
+                        (clipped.height as i32)
+                            .saturating_sub(ory)
+                            .saturating_sub(rh),
+                    );
                 }
                 SelectionTransform::Rotate90Cw => {
                     obj.x = dest.x as f32 + (sh - ry - obj.height);
                     obj.y = dest.y as f32 + rx;
-                    obj.raster_origin_x = dest.x + (clipped.height as i32 - ory - rh);
-                    obj.raster_origin_y = dest.y + orx;
+                    obj.raster_origin_x = dest.x.saturating_add(
+                        (clipped.height as i32)
+                            .saturating_sub(ory)
+                            .saturating_sub(rh),
+                    );
+                    obj.raster_origin_y = dest.y.saturating_add(orx);
                 }
                 SelectionTransform::Rotate90Ccw => {
                     obj.x = dest.x as f32 + ry;
                     obj.y = dest.y as f32 + (sw - rx - obj.width);
-                    obj.raster_origin_x = dest.x + ory;
-                    obj.raster_origin_y = dest.y + (clipped.width as i32 - orx - rw);
+                    obj.raster_origin_x = dest.x.saturating_add(ory);
+                    obj.raster_origin_y = dest.y.saturating_add(
+                        (clipped.width as i32)
+                            .saturating_sub(orx)
+                            .saturating_sub(rw),
+                    );
                 }
                 SelectionTransform::Rotate(degrees) => {
                     // The object's centre orbits the selection
@@ -937,7 +1097,7 @@ impl Layer {
                     // keeps text aligned with the rotated
                     // fragment when its bounding box parity
                     // shifts the centre by half a pixel.
-                    let rad = degrees.to_radians();
+                    let rad = degrees.rem_euclid(360.0).to_radians();
                     let (sin, cos) = rad.sin_cos();
                     let sc = (
                         clipped.x as f32 + (sw - 1.0) / 2.0,
@@ -1030,6 +1190,12 @@ impl Layer {
             }
         }
         Some(dest)
+    }
+
+    /// Effective opacity at canvas coordinates (mask sampled
+    /// by position; outside the layer is unmasked).
+    fn effective_opacity_at(&self, x: u32, y: u32) -> f32 {
+        sanitized_opacity(self.opacity) * self.mask_at(x, y) as f32 / 255.0
     }
 
     /// Effective opacity of one pixel: layer opacity x mask.
@@ -1452,6 +1618,14 @@ impl SelectionHandle {
 
 pub const MAX_LAYERS: usize = 24;
 
+/// Total layer-pixel budget shared by every growth path
+/// (resize, resize_canvas, add/duplicate layer), matching
+/// the project format's save cap: a document that cannot
+/// be saved must not be buildable into an OOM either
+/// (proof round 7 — `resize`/`add_layer` used to bypass
+/// the budget `resize_canvas` enforced).
+pub const MAX_TOTAL_LAYER_PIXELS: u64 = 256_000_000;
+
 /// Retained text objects per layer, matching the project
 /// format's decode cap so a document built through the model
 /// always round-trips through save/reopen.
@@ -1474,9 +1648,7 @@ const MAX_LAYER_NAME_BYTES: usize = 256;
 pub fn sanitize_layer_name(name: &str) -> String {
     let mut out = String::new();
     for ch in name.chars() {
-        if ch.is_control()
-            || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-        {
+        if ch.is_control() || is_invisible_name_char(ch) {
             continue;
         }
         if out.len() + ch.len_utf8() > MAX_LAYER_NAME_BYTES {
@@ -1547,10 +1719,35 @@ impl Document {
         true
     }
 
+    /// Would `layers` layers at the document size stay
+    /// within the total-pixel budget?
+    fn within_pixel_budget(&self, layers: usize, width: u32, height: u32) -> bool {
+        width as u64 * height as u64 * layers.max(1) as u64 <= MAX_TOTAL_LAYER_PIXELS
+    }
+
     pub fn active_layer(&self) -> &Layer {
+        // An empty layer list is only reachable through
+        // the pub fields; `layers.len() - 1` underflowed
+        // and panicked. Return a shared empty layer
+        // instead (the &mut accessor materialises a real
+        // one). Callers that must distinguish check
+        // `layers.is_empty()` first.
+        static EMPTY: std::sync::OnceLock<Layer> = std::sync::OnceLock::new();
+        if self.layers.is_empty() {
+            return EMPTY.get_or_init(|| Layer::new("", Canvas::new(1, 1, 0)));
+        }
         &self.layers[self.active.min(self.layers.len() - 1)]
     }
     pub fn active_layer_mut(&mut self) -> &mut Layer {
+        if self.layers.is_empty() {
+            // Materialise the background layer, as
+            // add_layer does for an empty document.
+            self.layers.push(Layer::new(
+                "Background",
+                Canvas::new(self.width, self.height, 0),
+            ));
+            self.active = 0;
+        }
         let i = self.active.min(self.layers.len() - 1);
         &mut self.layers[i]
     }
@@ -1564,7 +1761,9 @@ impl Document {
     /// Add a transparent layer above the active one and select it.
     /// Returns false at the layer cap.
     pub fn add_layer(&mut self) -> bool {
-        if self.layers.len() >= MAX_LAYERS {
+        if self.layers.len() >= MAX_LAYERS
+            || !self.within_pixel_budget(self.layers.len() + 1, self.width, self.height)
+        {
             return false;
         }
         let n = self.layers.len() + 1;
@@ -1589,7 +1788,9 @@ impl Document {
     /// and can be hidden, masked, reordered or deleted without
     /// touching the layers below. False at the layer cap.
     pub fn add_adjustment_layer(&mut self, adjustment: Adjustment) -> bool {
-        if self.layers.len() >= MAX_LAYERS {
+        if self.layers.len() >= MAX_LAYERS
+            || !self.within_pixel_budget(self.layers.len() + 1, self.width, self.height)
+        {
             return false;
         }
         let layer = Layer::adjustment_layer(self.width, self.height, adjustment);
@@ -1610,6 +1811,9 @@ impl Document {
     /// default "<kind> adjustment" name, so a user-renamed
     /// layer (project files can carry any name) keeps its name.
     pub fn set_active_adjustment(&mut self, adjustment: Adjustment) -> bool {
+        if !self.normalize_active() {
+            return false;
+        }
         let layer = self.active_layer_mut();
         let Some(old) = layer.adjustment else {
             return false;
@@ -1622,7 +1826,10 @@ impl Document {
     }
 
     pub fn duplicate_active(&mut self) -> bool {
-        if self.layers.len() >= MAX_LAYERS || !self.normalize_active() {
+        if self.layers.len() >= MAX_LAYERS
+            || !self.within_pixel_budget(self.layers.len() + 1, self.width, self.height)
+            || !self.normalize_active()
+        {
             return false;
         }
         let mut copy = self.active_layer().clone();
@@ -1662,6 +1869,15 @@ impl Document {
         for _ in 0..count {
             while used.contains(&candidate) {
                 candidate = candidate.checked_add(1)?;
+            }
+            // The last assignable id is u64::MAX - 2: the
+            // counter left behind (id + 1) must stay savable
+            // (project encode/decode refuse a counter of
+            // u64::MAX and ids >= u64::MAX - 1). Assigning
+            // MAX - 1 succeeded into a document that could
+            // never save or reopen.
+            if candidate >= u64::MAX - 1 {
+                return None;
             }
             ids.push(candidate);
             used.push(candidate);
@@ -1727,6 +1943,9 @@ impl Document {
         }
         let top = &self.layers[self.active];
         let below = &self.layers[self.active - 1];
+        if !top.canvas.buffer_matches() || !below.canvas.buffer_matches() {
+            return Some("Cannot merge layers whose pixels do not match their size.");
+        }
         if below.is_adjustment() {
             return Some(
                 "Cannot merge into an adjustment layer. Merge the adjustment down, or delete/reorder it first.",
@@ -1792,7 +2011,7 @@ impl Document {
                 // borrow `top` while we mutate the pixels.
                 let mut canvas =
                     std::mem::replace(&mut below.canvas, Canvas::new(0, 0, 0x0000_0000));
-                adjustment.composite_over(&mut canvas, top.blend, |i| top.effective_opacity(i));
+                adjustment.composite_over(&mut canvas, &top);
                 below.canvas = canvas;
                 return true;
             }
@@ -1815,6 +2034,9 @@ impl Document {
     /// Bake the active layer's mask into its alpha and drop the
     /// mask (mainstream "Apply Layer Mask"). False without a mask.
     pub fn apply_active_mask(&mut self) -> bool {
+        if !self.normalize_active() {
+            return false;
+        }
         let layer = self.active_layer_mut();
         if layer.is_adjustment() {
             // The mask gates the effect itself; there is no
@@ -1831,8 +2053,12 @@ impl Document {
         layer.bake_text_objects();
         let mask = layer.mask.take().unwrap();
         for (px, m) in layer.canvas.pixels.iter_mut().zip(mask.iter()) {
-            let a = ((*px >> 24) & 0xff) * *m as u32 / 255;
-            *px = (*px & 0x00ff_ffff) | (a << 24);
+            let a = (((*px >> 24) & 0xff) * *m as u32 + 127) / 255;
+            *px = if a == 0 {
+                0
+            } else {
+                (*px & 0x00ff_ffff) | (a << 24)
+            };
         }
         true
     }
@@ -1859,7 +2085,7 @@ impl Document {
                 // by the layer's blend mode and gated by
                 // opacity x mask, so a masked/half-opacity
                 // adjustment is a partial effect.
-                adjustment.composite_over(&mut out, layer.blend, |i| layer.effective_opacity(i));
+                adjustment.composite_over(&mut out, layer);
                 continue;
             }
             let combined;
@@ -1871,8 +2097,24 @@ impl Document {
                 // SAFETY of lifetimes: `combined` outlives the loop below.
                 &combined.pixels
             };
-            for (i, (dst, src)) in out.pixels.iter_mut().zip(pixels.iter()).enumerate() {
-                *dst = blend_layer_pixel(*dst, *src, layer.effective_opacity(i), layer.blend);
+            // Composite by coordinates over the intersection:
+            // a layer whose size disagrees with the document
+            // (hand-built hostile input) must land in its own
+            // rows, not smear across the output through a
+            // flat zip, and its mask gates by position.
+            let copy_w = out.width.min(layer.canvas.width);
+            let copy_h = out.height.min(layer.canvas.height);
+            for y in 0..copy_h {
+                for x in 0..copy_w {
+                    let Some(&src) =
+                        pixels.get((y as u64 * layer.canvas.width as u64 + x as u64) as usize)
+                    else {
+                        continue;
+                    };
+                    let dst = &mut out.pixels[(y * out.width + x) as usize];
+                    *dst =
+                        blend_layer_pixel(*dst, src, layer.effective_opacity_at(x, y), layer.blend);
+                }
             }
         }
         out
@@ -1946,7 +2188,7 @@ impl Document {
         else {
             return false;
         };
-        if !x.is_finite() || !y.is_finite() {
+        if !x.is_finite() || !y.is_finite() || !obj.x.is_finite() || !obj.y.is_finite() {
             return false;
         }
         // Clamp near the canvas so a drag cannot move the
@@ -1990,6 +2232,12 @@ impl Document {
         // allocation size and desynced every layer).
         let width = width.clamp(1, 8192);
         let height = height.clamp(1, 8192);
+        // Same total-pixel budget resize_canvas enforces:
+        // past it, resizing is a no-op rather than a
+        // multi-gigabyte allocation (proof round 7).
+        if !self.within_pixel_budget(self.layers.len(), width, height) {
+            return;
+        }
         for (i, layer) in self.layers.iter_mut().enumerate() {
             let fill = if i == 0 { background } else { 0 };
             if layer.has_mask() {
@@ -2016,8 +2264,9 @@ impl Document {
         for layer in &mut self.layers {
             for obj in &mut layer.text_objects {
                 obj.x = w - obj.x - obj.width;
-                obj.raster_origin_x =
-                    self.width as i32 - obj.raster_origin_x - obj.raster.width as i32;
+                obj.raster_origin_x = (self.width as i32)
+                    .saturating_sub(obj.raster_origin_x)
+                    .saturating_sub(obj.raster.width as i32);
             }
             layer.canvas.flip_horizontal();
             if layer.has_mask() {
@@ -2033,8 +2282,9 @@ impl Document {
         for layer in &mut self.layers {
             for obj in &mut layer.text_objects {
                 obj.y = h - obj.y - obj.height;
-                obj.raster_origin_y =
-                    self.height as i32 - obj.raster_origin_y - obj.raster.height as i32;
+                obj.raster_origin_y = (self.height as i32)
+                    .saturating_sub(obj.raster_origin_y)
+                    .saturating_sub(obj.raster.height as i32);
             }
             layer.canvas.flip_vertical();
             if layer.has_mask() {
@@ -2055,7 +2305,9 @@ impl Document {
                 obj.x = old_h as f32 - y - obj.height;
                 obj.y = x;
                 let (ox, oy) = (obj.raster_origin_x, obj.raster_origin_y);
-                obj.raster_origin_x = old_h as i32 - oy - obj.raster.height as i32;
+                obj.raster_origin_x = (old_h as i32)
+                    .saturating_sub(oy)
+                    .saturating_sub(obj.raster.height as i32);
                 obj.raster_origin_y = ox;
             }
             if layer.has_mask() {
@@ -2110,8 +2362,8 @@ impl Document {
             for obj in &mut layer.text_objects {
                 obj.x -= clipped.x as f32;
                 obj.y -= clipped.y as f32;
-                obj.raster_origin_x -= clipped.x;
-                obj.raster_origin_y -= clipped.y;
+                obj.raster_origin_x = obj.raster_origin_x.saturating_sub(clipped.x);
+                obj.raster_origin_y = obj.raster_origin_y.saturating_sub(clipped.y);
             }
         }
         self.width = clipped.width;
@@ -2139,8 +2391,7 @@ impl Document {
         if width == 0 || height == 0 || width > 8192 || height > 8192 {
             return false;
         }
-        let total = width as u64 * height as u64 * self.layers.len().max(1) as u64;
-        if total > 256_000_000 {
+        if !self.within_pixel_budget(self.layers.len(), width, height) {
             return false;
         }
         if width == self.width && height == self.height && offset_x == 0 && offset_y == 0 {
@@ -3633,5 +3884,532 @@ mod tests {
             assert!(!doc.merge_down(), "case {mutate}");
             assert_eq!(doc.layers.len(), 2);
         }
+    }
+
+    // ---- proof/depth round: seeded + hostile-input tests ----
+
+    fn proof_rng(state: &mut u64) -> u64 {
+        let mut s = *state;
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        *state = s;
+        s
+    }
+
+    fn proof_adjustments() -> Vec<Adjustment> {
+        vec![
+            Adjustment::Invert,
+            Adjustment::Grayscale,
+            Adjustment::Sepia,
+            Adjustment::BrightnessContrast {
+                brightness: 0.2,
+                contrast: 1.4,
+            },
+            Adjustment::Saturation { scale: 1.8 },
+            Adjustment::HueShift { degrees: 75.0 },
+            Adjustment::Levels {
+                black: 0.1,
+                white: 0.9,
+            },
+            Adjustment::Gamma { gamma: 1.8 },
+            Adjustment::Posterize { levels: 4 },
+            Adjustment::Threshold { level: 100 },
+            Adjustment::Blur,
+            Adjustment::Sharpen,
+            Adjustment::Emboss,
+            Adjustment::EdgeDetect,
+            Adjustment::Pixelate { block: 3 },
+            Adjustment::AutoLevels {
+                clip_fraction: 0.05,
+            },
+            Adjustment::GaussianBlur { sigma: 1.6 },
+            Adjustment::Median { radius: 2 },
+            Adjustment::Vignette {
+                strength: 0.7,
+                feather: 0.6,
+            },
+        ]
+    }
+
+    #[test]
+    fn proof_adjustment_blend_preserves_backdrop_alpha() {
+        // An adjustment transforms the composite beneath; it
+        // is not a new layer of paint, so a non-Normal blend
+        // mode must not inflate semi-transparent coverage.
+        for mode in BlendMode::ALL {
+            for adjustment in proof_adjustments() {
+                let mut doc = Document::new(3, 3, 0x8080_8080);
+                doc.add_adjustment_layer(adjustment);
+                doc.layers[1].blend = mode;
+                let flat = doc.flatten();
+                if !adjustment.is_neighbourhood() {
+                    assert!(
+                        flat.pixels.iter().all(|p| p >> 24 == 0x80),
+                        "{adjustment:?} {mode:?} changed alpha: {:08x}",
+                        flat.pixels[0]
+                    );
+                }
+            }
+        }
+        // Exact colour: Invert over alpha-128 mid-grey with
+        // Multiply blends 128 with 127 -> 64 (rounded), alpha
+        // stays 128.
+        let mut doc = Document::new(1, 1, 0x8080_8080);
+        doc.add_adjustment_layer(Adjustment::Invert);
+        doc.layers[1].blend = BlendMode::Multiply;
+        assert_eq!(doc.flatten().pixels, vec![0x8040_4040]);
+        // Half gate interpolates colour, not coverage.
+        doc.layers[1].opacity = 0.5;
+        let px = doc.flatten().pixels[0];
+        assert_eq!(px >> 24, 0x80);
+        assert!(((px & 0xff) as i32 - 96).abs() <= 1, "{px:08x}");
+    }
+
+    #[test]
+    fn proof_adjustment_partial_gate_is_premultiplied() {
+        // Blur spreads white alpha into the transparent
+        // middle pixel; at half opacity that pixel is
+        // half-strength white, not dark grey. A straight
+        // (non-premultiplied) lerp darkens it to 128.
+        let mut doc = Document::new(3, 1, WHITE);
+        doc.layers[0].canvas.pixels = vec![WHITE, 0, 0];
+        doc.add_adjustment_layer(Adjustment::Blur);
+        doc.layers[1].opacity = 0.5;
+        let mid = doc.flatten().pixels[1];
+        assert!((42..=43).contains(&(mid >> 24)), "{mid:08x}");
+        assert_eq!(mid & 0x00ff_ffff, 0x00ff_ffff, "{mid:08x}");
+        // Inverting transparency stays canonical transparent
+        // black at any gate/mode, never stored RGB.
+        for mode in BlendMode::ALL {
+            let mut doc = Document::new(2, 2, 0);
+            doc.add_adjustment_layer(Adjustment::Invert);
+            doc.layers[1].blend = mode;
+            doc.layers[1].opacity = 0.5;
+            assert!(
+                doc.flatten().pixels.iter().all(|&p| p == 0),
+                "{mode:?} tinted transparency"
+            );
+        }
+    }
+
+    #[test]
+    fn proof_flatten_mismatched_layer_geometry_is_coordinate_true() {
+        // Layer wider than the document: only the intersecting
+        // columns show; row 2 must not inherit row 1's tail
+        // through a flat zip.
+        let mut doc = Document::new(2, 2, 0);
+        doc.layers[0].canvas =
+            Canvas::from_pixels(4, 1, vec![RED, 0xff00_ff00, BLUE, WHITE]).unwrap();
+        let flat = doc.flatten();
+        assert_eq!(flat.pixels, vec![RED, 0xff00_ff00, 0, 0]);
+        // Layer narrower than the document, with a mask: the
+        // mask gates by (x, y), and pixels land in their own
+        // rows.
+        let mut doc = Document::new(4, 2, WHITE);
+        doc.add_layer();
+        doc.layers[1].canvas = Canvas::new(2, 2, RED);
+        doc.layers[1].mask = Some(vec![0, 255, 255, 255]);
+        let flat = doc.flatten();
+        assert_eq!(flat.get(0, 0), Some(WHITE), "masked out");
+        assert_eq!(flat.get(1, 0), Some(RED));
+        assert_eq!(flat.get(0, 1), Some(RED));
+        assert_eq!(flat.get(1, 1), Some(RED));
+        assert_eq!(flat.get(2, 0), Some(WHITE), "outside layer");
+        assert_eq!(flat.get(3, 1), Some(WHITE), "outside layer");
+        // Adjustment mask narrower than the document gates by
+        // coordinates too; outside its bounds is unmasked.
+        let mut doc = Document::new(2, 2, WHITE);
+        doc.add_adjustment_layer(Adjustment::Invert);
+        doc.layers[1].canvas = Canvas::new(1, 2, 0);
+        doc.layers[1].mask = Some(vec![255, 0]);
+        let flat = doc.flatten();
+        assert_eq!(flat.get(0, 0), Some(BLACK));
+        assert_eq!(flat.get(1, 0), Some(BLACK), "unmasked outside");
+        assert_eq!(flat.get(0, 1), Some(WHITE), "masked out");
+        assert_eq!(flat.get(1, 1), Some(BLACK), "unmasked outside");
+    }
+
+    #[test]
+    fn proof_merge_down_refuses_truncated_buffers() {
+        // Same declared size, short pixel buffer: merging must
+        // refuse without deleting the top layer (a flat zip
+        // used to merge a prefix and drop the rest silently).
+        let mut doc = Document::new(2, 2, WHITE);
+        doc.add_layer();
+        doc.layers[1].canvas.pixels.truncate(1);
+        let before = doc.clone();
+        assert!(!doc.merge_down());
+        assert_eq!(doc, before);
+        // Truncated below layer.
+        let mut doc = Document::new(2, 2, WHITE);
+        doc.add_layer();
+        doc.layers[0].canvas.pixels.truncate(2);
+        let before = doc.clone();
+        assert!(!doc.merge_down());
+        assert_eq!(doc, before);
+        // Adjustment bake into a truncated below layer must
+        // not report success while changing nothing.
+        let mut doc = Document::new(2, 2, WHITE);
+        doc.add_adjustment_layer(Adjustment::Blur);
+        doc.layers[0].canvas.pixels.truncate(1);
+        let before = doc.clone();
+        assert!(!doc.merge_down());
+        assert_eq!(doc, before);
+    }
+
+    #[test]
+    fn proof_empty_document_and_inconsistent_layer_do_not_panic() {
+        let mut doc = Document {
+            width: 2,
+            height: 2,
+            layers: Vec::new(),
+            active: 5,
+            next_text_id: 1,
+        };
+        assert!(!doc.set_active_adjustment(Adjustment::Invert));
+        assert!(!doc.apply_active_mask());
+        assert!(!doc.delete_active());
+        assert!(!doc.duplicate_active());
+        assert!(!doc.move_active_up());
+        assert!(!doc.move_active_down());
+        assert!(!doc.merge_down());
+        assert_eq!(doc.flatten().pixels, vec![0; 4]);
+        assert!(doc.add_layer());
+        assert_eq!(doc.layers.len(), 1);
+        // Mask painting on a layer whose buffer disagrees with
+        // its declared size refuses instead of indexing a
+        // short mask.
+        let mut layer = Layer::new(
+            "bad",
+            Canvas {
+                width: 4,
+                height: 4,
+                pixels: vec![RED; 3],
+            },
+        );
+        assert_eq!(layer.paint_mask_stamp(2.0, 2.0, 2.0, 0, 1.0), 0);
+        assert!(layer.mask.is_none());
+    }
+
+    #[test]
+    fn proof_adjustment_seeded_gate_and_identity_invariants() {
+        let mut state = 0x0bad_c0de_1234_5678u64;
+        let base_pixels: Vec<u32> = (0..8 * 6).map(|_| proof_rng(&mut state) as u32).collect();
+        for adjustment in proof_adjustments() {
+            for mode in BlendMode::ALL {
+                // Zero opacity and zero mask are exact no-ops
+                // versus the document without the adjustment.
+                for gate in 0..2 {
+                    let mut doc = Document::new(8, 6, 0);
+                    doc.layers[0].canvas.pixels = base_pixels.clone();
+                    let plain = doc.flatten().pixels;
+                    doc.add_adjustment_layer(adjustment);
+                    doc.layers[1].blend = mode;
+                    if gate == 0 {
+                        doc.layers[1].opacity = 0.0;
+                    } else {
+                        doc.layers[1].add_mask(0);
+                    }
+                    assert_eq!(
+                        doc.flatten().pixels,
+                        plain,
+                        "{adjustment:?} {mode:?} gate {gate} leaked"
+                    );
+                }
+            }
+        }
+        // Identity adjustments at full Normal gate reproduce
+        // the base exactly, semi-transparent pixels included.
+        for adjustment in [
+            Adjustment::Saturation { scale: 1.0 },
+            Adjustment::Gamma { gamma: 1.0 },
+            Adjustment::Levels {
+                black: 0.0,
+                white: 1.0,
+            },
+            Adjustment::BrightnessContrast {
+                brightness: 0.0,
+                contrast: 1.0,
+            },
+            Adjustment::Posterize { levels: 255 },
+            Adjustment::Vignette {
+                strength: 0.0,
+                feather: 0.9,
+            },
+        ] {
+            let mut doc = Document::new(8, 6, 0);
+            doc.layers[0].canvas.pixels = base_pixels.clone();
+            let plain = doc.flatten().pixels;
+            doc.add_adjustment_layer(adjustment);
+            assert_eq!(doc.flatten().pixels, plain, "{adjustment:?} not identity");
+        }
+        // Hue shift by whole turns is identity within the
+        // HSV round-trip's one-step quantization.
+        for degrees in [0.0, 360.0, 720.0, -360.0] {
+            let mut doc = Document::new(8, 6, 0);
+            doc.layers[0].canvas.pixels = base_pixels.clone();
+            let plain = doc.flatten().pixels;
+            doc.add_adjustment_layer(Adjustment::HueShift { degrees });
+            for (want, got) in plain.iter().zip(&doc.flatten().pixels) {
+                assert_eq!(want >> 24, got >> 24);
+                for shift in [16u32, 8, 0] {
+                    let d = ((want >> shift) & 0xff) as i32 - ((got >> shift) & 0xff) as i32;
+                    assert!(d.abs() <= 1, "hue {degrees} shifted by {d}");
+                }
+            }
+        }
+        // Hostile parameters sanitize to a stable form.
+        for adjustment in [
+            Adjustment::BrightnessContrast {
+                brightness: f32::NAN,
+                contrast: f32::INFINITY,
+            },
+            Adjustment::Saturation { scale: f32::NAN },
+            Adjustment::HueShift {
+                degrees: f32::INFINITY,
+            },
+            Adjustment::Levels {
+                black: 9.0,
+                white: -9.0,
+            },
+            Adjustment::Gamma { gamma: 0.0 },
+            Adjustment::Posterize { levels: 0 },
+            Adjustment::Threshold { level: u32::MAX },
+            Adjustment::Pixelate { block: 0 },
+            Adjustment::AutoLevels {
+                clip_fraction: f32::NAN,
+            },
+            Adjustment::GaussianBlur { sigma: f32::NAN },
+            Adjustment::Median { radius: u32::MAX },
+            Adjustment::Vignette {
+                strength: f32::INFINITY,
+                feather: f32::NAN,
+            },
+        ] {
+            let once = adjustment.sanitized();
+            assert_eq!(once.sanitized(), once, "{adjustment:?} unstable");
+            let mut doc = Document::new(4, 3, 0x8080_8080);
+            doc.add_adjustment_layer(adjustment);
+            let _ = doc.flatten();
+        }
+    }
+
+    #[test]
+    fn proof_blend_channel_identities() {
+        // Neutral-element identities of each blend mode over
+        // an opaque backdrop, for every backdrop value.
+        for d in 0..=255u32 {
+            let dst = 0xff00_0000 | (d << 16) | (d << 8) | d;
+            let chan = |px: u32| px & 0xff;
+            assert_eq!(
+                chan(blend_layer_pixel(dst, WHITE, 1.0, BlendMode::Multiply)),
+                d
+            );
+            assert_eq!(
+                chan(blend_layer_pixel(dst, BLACK, 1.0, BlendMode::Screen)),
+                d
+            );
+            assert_eq!(
+                chan(blend_layer_pixel(dst, BLACK, 1.0, BlendMode::ColorDodge)),
+                d
+            );
+            assert_eq!(
+                chan(blend_layer_pixel(dst, WHITE, 1.0, BlendMode::ColorBurn)),
+                d
+            );
+            assert_eq!(
+                chan(blend_layer_pixel(dst, dst, 1.0, BlendMode::Difference)),
+                0
+            );
+            assert_eq!(chan(blend_layer_pixel(dst, dst, 1.0, BlendMode::Darken)), d);
+            assert_eq!(
+                chan(blend_layer_pixel(dst, dst, 1.0, BlendMode::Lighten)),
+                d
+            );
+            // Mid-grey is the neutral element of Overlay and
+            // Hard Light (within the 127.5 rounding step).
+            for mode in [BlendMode::Overlay, BlendMode::HardLight] {
+                let out = chan(blend_layer_pixel(dst, 0xff80_8080, 1.0, mode)) as i32;
+                assert!((out - d as i32).abs() <= 1, "{mode:?} d={d} -> {out}");
+            }
+            // Zero / hostile opacity never changes dst.
+            for opacity in [0.0, f32::NAN, f32::INFINITY, -1.0] {
+                assert_eq!(
+                    blend_layer_pixel(dst, RED, opacity, BlendMode::Multiply),
+                    dst
+                );
+            }
+        }
+        // Overlay/HardLight neutral grey is exact at the
+        // midpoint backdrop, not one step bright.
+        assert_eq!(
+            blend_layer_pixel(0xff80_8080, 0xff80_8080, 1.0, BlendMode::Overlay),
+            0xff80_8080
+        );
+        assert_eq!(
+            blend_layer_pixel(0xff80_8080, 0xff80_8080, 1.0, BlendMode::HardLight),
+            0xff80_8080
+        );
+    }
+
+    #[test]
+    fn proof_merge_down_flatten_equivalence_seeded() {
+        let mut state = 0x1357_9bdf_2468_ace0u64;
+        for round in 0..40 {
+            let (w, h) = (6, 5);
+            let mut doc = Document::new(w, h, 0);
+            for p in &mut doc.layers[0].canvas.pixels {
+                *p = (proof_rng(&mut state) as u32) | 0xff00_0000;
+            }
+            if round % 2 == 0 {
+                doc.add_layer();
+                for p in &mut doc.layers[1].canvas.pixels {
+                    *p = proof_rng(&mut state) as u32;
+                }
+            } else {
+                let adjustments = proof_adjustments();
+                let adjustment = adjustments[(proof_rng(&mut state) as usize) % adjustments.len()];
+                doc.add_adjustment_layer(adjustment);
+            }
+            doc.layers[1].blend = BlendMode::ALL[(proof_rng(&mut state) % 12) as usize];
+            doc.layers[1].opacity = (proof_rng(&mut state) % 101) as f32 / 100.0;
+            if round % 3 == 0 {
+                doc.layers[1].mask =
+                    Some((0..w * h).map(|_| proof_rng(&mut state) as u8).collect());
+            }
+            let before = doc.flatten().pixels;
+            assert!(doc.merge_down(), "round {round}");
+            assert_eq!(doc.layers.len(), 1);
+            assert_eq!(doc.flatten().pixels, before, "round {round} changed image");
+        }
+    }
+
+    #[test]
+    fn proof_document_transforms_and_layer_ops_seeded() {
+        let mut state = 0x2468_ace0_1357_9bdfu64;
+        let mut doc = Document::new(7, 5, 0);
+        for p in &mut doc.layers[0].canvas.pixels {
+            *p = (proof_rng(&mut state) as u32) | 0xff00_0000;
+        }
+        doc.add_layer();
+        for p in &mut doc.layers[1].canvas.pixels {
+            *p = proof_rng(&mut state) as u32;
+        }
+        doc.layers[1].mask = Some((0..35).map(|_| proof_rng(&mut state) as u8).collect());
+        doc.add_adjustment_layer(Adjustment::GaussianBlur { sigma: 1.2 });
+        let original = doc.flatten().pixels;
+        doc.flip_horizontal();
+        doc.flip_horizontal();
+        assert_eq!(doc.flatten().pixels, original);
+        doc.flip_vertical();
+        doc.flip_vertical();
+        assert_eq!(doc.flatten().pixels, original);
+        for _ in 0..4 {
+            doc.rotate_90_cw();
+        }
+        assert_eq!((doc.width, doc.height), (7, 5));
+        assert_eq!(doc.flatten().pixels, original);
+        // Random layer ops keep the model invariants.
+        for _ in 0..300 {
+            match proof_rng(&mut state) % 6 {
+                0 => {
+                    doc.add_layer();
+                }
+                1 => {
+                    doc.add_adjustment_layer(Adjustment::Invert);
+                }
+                2 => {
+                    doc.duplicate_active();
+                }
+                3 => {
+                    doc.delete_active();
+                }
+                4 => {
+                    doc.move_active_up();
+                }
+                _ => {
+                    doc.move_active_down();
+                }
+            }
+            assert!(!doc.layers.is_empty() && doc.layers.len() <= MAX_LAYERS);
+            assert!(doc.active < doc.layers.len());
+            let flat = doc.flatten();
+            assert_eq!((flat.width, flat.height), (doc.width, doc.height));
+            assert_eq!(flat.pixels.len(), (doc.width * doc.height) as usize);
+        }
+    }
+
+    #[test]
+    fn proof_selection_handle_drag_seeded_stays_inside() {
+        let mut state = 0x1111_2222_3333_4444u64;
+        for _ in 0..2000 {
+            let canvas_w = (proof_rng(&mut state) % 64 + 1) as u32;
+            let canvas_h = (proof_rng(&mut state) % 64 + 1) as u32;
+            let sel = Selection {
+                x: (proof_rng(&mut state) % 80) as i32 - 10,
+                y: (proof_rng(&mut state) % 80) as i32 - 10,
+                width: (proof_rng(&mut state) % 80) as u32,
+                height: (proof_rng(&mut state) % 80) as u32,
+            };
+            let handle = SelectionHandle::ALL[(proof_rng(&mut state) % 8) as usize];
+            let px = (proof_rng(&mut state) % 200) as i32 - 50;
+            let py = (proof_rng(&mut state) % 200) as i32 - 50;
+            for keep_aspect in [false, true] {
+                let out = handle.drag_target(sel, px, py, canvas_w, canvas_h, keep_aspect);
+                assert!(out.x >= 0 && out.y >= 0, "{out:?}");
+                assert!(out.width >= 1 && out.height >= 1, "{out:?}");
+                assert!(
+                    out.x as u32 + out.width <= canvas_w,
+                    "{out:?} vs {canvas_w}"
+                );
+                assert!(
+                    out.y as u32 + out.height <= canvas_h,
+                    "{out:?} vs {canvas_h}"
+                );
+            }
+            // Extreme selections never overflow position/hit.
+            let extreme = Selection {
+                x: i32::MAX - 1,
+                y: i32::MIN + 1,
+                width: u32::MAX,
+                height: u32::MAX,
+            };
+            let (hx, hy) = handle.position(extreme);
+            assert!(SelectionHandle::hit_test(extreme, hx, hy, 0).is_some());
+            assert!(!extreme.contains(i32::MIN, i32::MAX));
+            assert!(Selection::from_corners(i32::MIN, i32::MIN, i32::MAX, i32::MAX).contains(0, 0));
+        }
+    }
+
+    #[test]
+    fn proof_adjustment_at_bottom_and_hostile_text_move() {
+        // Adjustment with nothing beneath it: every kind and
+        // mode flattens to canonical transparency.
+        for adjustment in proof_adjustments() {
+            for mode in BlendMode::ALL {
+                let mut doc = Document::new(4, 3, 0);
+                doc.layers[0] = Layer::adjustment_layer(4, 3, adjustment);
+                doc.layers[0].blend = mode;
+                assert!(
+                    doc.flatten().pixels.iter().all(|&p| p == 0),
+                    "{adjustment:?} {mode:?} over nothing"
+                );
+            }
+        }
+        // Identity adjustment under a non-Normal blend is not
+        // identity: the blend still applies to the backdrop.
+        let mut doc = Document::new(1, 1, 0xff80_8080);
+        doc.add_adjustment_layer(Adjustment::Saturation { scale: 1.0 });
+        doc.layers[1].blend = BlendMode::Multiply;
+        assert_eq!(doc.flatten().pixels, vec![0xff40_4040]);
+        // Moving a text object whose stored geometry is
+        // hostile refuses instead of writing NaN-derived
+        // raster origins.
+        let mut doc = Document::new(8, 8, WHITE);
+        let id = doc.add_text_object(text_obj(1.0, 1.0, 4.0, 4.0)).unwrap();
+        doc.layers[0].text_objects[0].x = f32::NAN;
+        assert!(!doc.move_text_object(0, id, 2.0, 2.0));
+        assert!(!doc.move_text_object(0, id, f32::INFINITY, 2.0));
     }
 }

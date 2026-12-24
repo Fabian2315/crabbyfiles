@@ -1638,7 +1638,10 @@ pub fn bode_mag_first_order22(tau_secs: f64, w_rad_s: f64) -> Option<f64> {
         return None;
     }
     let x = w_rad_s * tau_secs;
-    ok22b(1.0 / (1.0 + x * x).sqrt())
+    // hypot, not sqrt(1 + x^2): x can reach 1e27 inside the
+    // input caps, where squaring overflowed and reported a
+    // false exact 0 instead of ~1e-27.
+    ok22b(1.0 / 1.0f64.hypot(x))
 }
 
 /// Bode phase (degrees) of a first-order low-pass:
@@ -1661,6 +1664,17 @@ pub fn bode_mag_second_order22(zeta: f64, wn_rad_s: f64, w_rad_s: f64) -> Option
         return None;
     }
     let r = w_rad_s / wn_rad_s;
+    if r > 1.0 {
+        // Scale by 1/r^2 (as the phase below scales by
+        // 1/r): at r = 1e160 (wn = 1e-145, w = 1e15, both
+        // inside the caps) r*r overflowed inside hypot's
+        // argument and reported a false exact 0, where the
+        // true magnitude ~1/r^2 = 1e-320 is a representable
+        // subnormal. inv*inv, not 1/(r*r), for the same
+        // reason.
+        let inv = 1.0 / r;
+        return ok22b(inv * inv / (1.0 - inv * inv).hypot(2.0 * zeta * inv));
+    }
     let real = 1.0 - r * r;
     let imag = 2.0 * zeta * r;
     // hypot, not sqrt(real^2 + imag^2): squaring overflowed

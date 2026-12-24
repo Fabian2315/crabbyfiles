@@ -461,9 +461,12 @@ impl Recurrence {
         Ok(out)
     }
 
-    /// Occurrences in `[from, to]` (both inclusive), capped at
-    /// [`MAX_RECURRENCE_OCCURRENCES`]. An inverted window is
-    /// an empty list, not an error.
+    /// Occurrences in `[from, to]` (both inclusive). A
+    /// range holding more than [`MAX_RECURRENCE_OCCURRENCES`]
+    /// occurrences is an error, never a silently truncated
+    /// list presented as the whole range; exactly the cap
+    /// is a complete answer. An inverted window is an
+    /// empty list, not an error.
     pub fn occurrences_between(
         &self,
         start: CivilDate,
@@ -1686,9 +1689,15 @@ pub struct DstYearSummary {
     pub standard_seconds: i64,
     pub min_offset_min: i32,
     pub max_offset_min: i32,
-    /// First spring-forward (standard -> DST) instant, if any.
+    /// First spring-forward instant, if any: the first
+    /// transition where the offset increases (clocks jump
+    /// ahead), whether into DST or, as in Paraguay's 2024
+    /// permanent-offset adoption, into a new standard
+    /// offset. Direction, not the DST flag, decides.
     pub spring_forward: Option<i64>,
-    /// First fall-back (DST -> standard) instant, if any.
+    /// First fall-back instant, if any: the first
+    /// transition where the offset decreases, likewise by
+    /// direction rather than the DST flag.
     pub fall_back: Option<i64>,
 }
 

@@ -1,21 +1,20 @@
-//! Sunrise/sunset estimate for world-clock cities, from the
-//! standard NOAA solar-position approximation (fractional
-//! year, equation of time, declination, hour angle at the
-//! conventional 90.833-degree zenith that accounts for
-//! refraction and the solar disc).
+//! Sunrise and sunset estimates using the equation of time and
+//! declination from the NOAA Solar Calculator's Meeus model.
+//! The apparent horizon is at a 90.833-degree zenith to account
+//! for refraction and the solar disc.
 //!
 //! Accuracy is a few minutes for the listed city-centre
 //! coordinates; the UI labels the times as approximate.
 //! [`daylight_summary`] adds civil dawn/dusk and solar noon
-//! from the same approximation. Polar day/night (the sun
-//! never crosses the horizon that
-//! day) is reported honestly instead of a fake time. No
-//! listed city is inside the polar circles, but Reykjavik
-//! in midsummer has no true night and the estimate still
-//! returns a (very late/early) crossing.
+//! from the same solar position. The day model distinguishes
+//! polar day, polar night, and paired horizon crossings. It
+//! approximates the transition at latitudes and dates with
+//! only one horizon crossing.
 
 use crate::model::WorldCity;
 use crate::time::days_from_civil;
+
+const APPARENT_HORIZON_DEG: f64 = 90.833;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SunTimes {
@@ -97,7 +96,7 @@ pub fn sun_times(city: &WorldCity, year: i64, month: u32, day: u32, offset_min: 
     sun_times_at(city.lat_deg, city.lon_deg, year, month, day, offset_min)
 }
 
-/// Shared NOAA fractional-year terms for one date: solar noon
+/// Shared solar transit terms for one date: solar noon
 /// (minutes after local midnight, unwrapped) and declination
 /// (radians). Callers wrap minutes into the day.
 pub(crate) fn solar_terms(
@@ -107,25 +106,89 @@ pub(crate) fn solar_terms(
     day: u32,
     offset_min: i32,
 ) -> (f64, f64) {
-    let doy = (days_from_civil(year, month, day) - days_from_civil(year, 1, 1) + 1) as f64;
-    // Fractional year at local noon, radians.
-    let gamma = 2.0 * std::f64::consts::PI / 365.0 * (doy - 1.0 + 0.5);
-    // Equation of time, minutes.
-    let eqtime = 229.18
-        * (0.000075 + 0.001868 * gamma.cos()
-            - 0.032077 * gamma.sin()
-            - 0.014615 * (2.0 * gamma).cos()
-            - 0.040849 * (2.0 * gamma).sin());
-    // Solar declination, radians.
-    let decl = 0.006918 - 0.399912 * gamma.cos() + 0.070257 * gamma.sin()
-        - 0.006758 * (2.0 * gamma).cos()
-        + 0.000907 * (2.0 * gamma).sin()
-        - 0.002697 * (3.0 * gamma).cos()
-        + 0.00148 * (3.0 * gamma).sin();
-    // Solar noon in minutes after local midnight; longitude
-    // east positive, offset east positive.
-    let noon_min = 720.0 - 4.0 * lon_deg - eqtime + offset_min as f64;
-    (noon_min, decl)
+    SolarDay::new(lon_deg, year, month, day, offset_min).transit()
+}
+
+struct SolarDay {
+    j2000_days_at_midnight: f64,
+    mean_noon_min: f64,
+}
+
+impl SolarDay {
+    fn new(lon_deg: f64, year: i64, month: u32, day: u32, offset_min: i32) -> Self {
+        let offset_min = f64::from(offset_min);
+        Self {
+            // J2000 is 2000-01-01 at 12:00 UTC, 10957.5 days after Unix midnight.
+            j2000_days_at_midnight: days_from_civil(year, month, day) as f64
+                - 10_957.5
+                - offset_min / 1440.0,
+            // Normalize before evaluating the ephemeris. A western longitude
+            // with UTC+14 has its local noon on the preceding UTC date.
+            mean_noon_min: (720.0 - 4.0 * lon_deg + offset_min).rem_euclid(1440.0),
+        }
+    }
+
+    fn transit(&self) -> (f64, f64) {
+        let (eqtime, _) = self.terms_at(self.mean_noon_min);
+        let (eqtime, decl) = self.terms_at(self.mean_noon_min - eqtime);
+        (self.mean_noon_min - eqtime, decl)
+    }
+
+    /// Equation of time (minutes) and solar declination (radians) for a
+    /// candidate event, using Julian centuries of elapsed time.
+    /// https://gml.noaa.gov/grad/solcalc/calcdetails.html
+    fn terms_at(&self, minute: f64) -> (f64, f64) {
+        let t = (self.j2000_days_at_midnight + minute / 1440.0) / 36_525.0;
+        let mean_longitude = (280.46646 + t * (36000.76983 + t * 0.0003032)).to_radians();
+        let mean_anomaly = (357.52911 + t * (35999.05029 - t * 0.0001537)).to_radians();
+        let eccentricity = 0.016708634 - t * (0.000042037 + t * 0.0000001267);
+        let node = (125.04 - 1934.136 * t).to_radians();
+        let obliquity_seconds = 21.448 - t * (46.815 + t * (0.00059 - t * 0.001813));
+        let obliquity =
+            (23.0 + (26.0 + obliquity_seconds / 60.0) / 60.0 + 0.00256 * node.cos()).to_radians();
+        let sin_anomaly = mean_anomaly.sin();
+        let sin_double_anomaly = (2.0 * mean_anomaly).sin();
+        let center = (1.914602 - t * (0.004817 + t * 0.000014)) * sin_anomaly
+            + (0.019993 - t * 0.000101) * sin_double_anomaly
+            + 0.000289 * (3.0 * mean_anomaly).sin();
+        let apparent_longitude =
+            mean_longitude + (center - 0.00569 - 0.00478 * node.sin()).to_radians();
+        let declination = (obliquity.sin() * apparent_longitude.sin()).asin();
+        let y = (obliquity / 2.0).tan().powi(2);
+        let (sin_double_longitude, cos_double_longitude) = (2.0 * mean_longitude).sin_cos();
+        let equation = y * sin_double_longitude - 2.0 * eccentricity * sin_anomaly
+            + 4.0 * eccentricity * y * sin_anomaly * cos_double_longitude
+            - y * y * sin_double_longitude * cos_double_longitude
+            - 1.25 * eccentricity * eccentricity * sin_double_anomaly;
+        (4.0 * equation.to_degrees(), declination)
+    }
+
+    fn horizon_times(&self, lat_deg: f64, noon_min: f64, noon_decl: f64) -> SunTimes {
+        match zenith_crossing(lat_deg, noon_decl, APPARENT_HORIZON_DEG) {
+            ZenithCrossing::AlwaysAbove => SunTimes::PolarDay,
+            ZenithCrossing::AlwaysBelow => SunTimes::PolarNight,
+            ZenithCrossing::Twice(half_day) => {
+                let crossing = |direction: f64| {
+                    let estimate = noon_min + direction * half_day;
+                    let (eqtime, decl) = self.terms_at(estimate);
+                    // Re-evaluate the solar position at each crossing. Near a
+                    // polar transition the paired model can lose a crossing;
+                    // retain the transit-based estimate in that case.
+                    let minute = match zenith_crossing(lat_deg, decl, APPARENT_HORIZON_DEG) {
+                        ZenithCrossing::Twice(half) => {
+                            self.mean_noon_min - eqtime + direction * half
+                        }
+                        _ => estimate,
+                    };
+                    minute.rem_euclid(1440.0)
+                };
+                SunTimes::RiseSet {
+                    sunrise_min: crossing(-1.0),
+                    sunset_min: crossing(1.0),
+                }
+            }
+        }
+    }
 }
 
 /// Where the sun sits relative to a zenith angle all day.
@@ -174,16 +237,9 @@ pub fn sun_times_at(
     {
         return SunTimes::PolarNight;
     }
-    let (noon_min, decl) = solar_terms(lon_deg, year, month, day, offset_min);
-    // Hour angle at sunrise/sunset (zenith 90.833 degrees).
-    match zenith_crossing(lat_deg, decl, 90.833) {
-        ZenithCrossing::AlwaysAbove => SunTimes::PolarDay,
-        ZenithCrossing::AlwaysBelow => SunTimes::PolarNight,
-        ZenithCrossing::Twice(half_day_min) => SunTimes::RiseSet {
-            sunrise_min: (noon_min - half_day_min).rem_euclid(1440.0),
-            sunset_min: (noon_min + half_day_min).rem_euclid(1440.0),
-        },
-    }
+    let solar_day = SolarDay::new(lon_deg, year, month, day, offset_min);
+    let (noon_min, decl) = solar_day.transit();
+    solar_day.horizon_times(lat_deg, noon_min, decl)
 }
 
 /// Full daylight picture for one local date: civil dawn/dusk
@@ -239,25 +295,30 @@ pub fn daylight_summary_at(
     {
         return None;
     }
-    let (noon_min, decl) = solar_terms(lon_deg, year, month, day, offset_min);
-    let pair = |zenith_deg: f64| match zenith_crossing(lat_deg, decl, zenith_deg) {
+    let solar_day = SolarDay::new(lon_deg, year, month, day, offset_min);
+    let (noon_min, decl) = solar_day.transit();
+    let times = solar_day.horizon_times(lat_deg, noon_min, decl);
+    let (sunrise_min, sunset_min) = match times {
+        SunTimes::RiseSet {
+            sunrise_min,
+            sunset_min,
+        } => (Some(sunrise_min), Some(sunset_min)),
+        _ => (None, None),
+    };
+    let (dawn_min, dusk_min) = match zenith_crossing(lat_deg, decl, 96.0) {
         ZenithCrossing::Twice(half) => (
             Some((noon_min - half).rem_euclid(1440.0)),
             Some((noon_min + half).rem_euclid(1440.0)),
-            Some(half * 2.0),
         ),
-        ZenithCrossing::AlwaysAbove => (None, None, Some(1440.0)),
-        ZenithCrossing::AlwaysBelow => (None, None, Some(0.0)),
+        _ => (None, None),
     };
-    let (sunrise_min, sunset_min, day_length_min) = pair(90.833);
-    let (dawn_min, dusk_min, _) = pair(96.0);
     Some(DaylightSummary {
         dawn_min,
         sunrise_min,
         solar_noon_min: noon_min.rem_euclid(1440.0),
         sunset_min,
         dusk_min,
-        day_length_min,
+        day_length_min: times.day_length_min(),
     })
 }
 
@@ -279,6 +340,271 @@ pub fn format_sun_minute(minute: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Reference accessed 2026-12-23. The NOAA web calculator is documented at
+    // https://gml.noaa.gov/grad/solcalc/calcdetails.html. Its interactive script
+    // was inaccessible from the test environment. These are NOAA-based estimates
+    // from the independent Sming C++ port of the calculator, not browser output:
+    // https://github.com/mikee47/SolarCalculator/tree/942afd61d6ad7da40c03bca691b108fe0eedec32
+    // Run the port's Julian-day and two-pass crossing terms in double precision.
+    // Use its equation of time for solar noon and its declination to classify
+    // absent crossings. Select the transit on the given civil date before
+    // applying the fixed UTC offset and wrapping the times. Longitudes and
+    // offsets are east-positive; each offset already includes any DST.
+    // Times are rounded to the nearest second, in sunrise/noon/sunset order.
+    struct NoaaSite {
+        name: &'static str,
+        coordinates: (f64, f64),
+        cases: &'static [NoaaCase],
+    }
+
+    struct NoaaCase {
+        date: (i64, u32, u32),
+        offset_min: i32,
+        noon_sec: u32,
+        daylight: NoaaDaylight,
+    }
+
+    enum NoaaDaylight {
+        Crossings {
+            sunrise_sec: u32,
+            sunset_sec: u32,
+        },
+        Polar {
+            state: SunTimes,
+            has_civil_twilight: bool,
+        },
+    }
+
+    const fn noaa_crossings(
+        date: (i64, u32, u32),
+        offset_min: i32,
+        sunrise_sec: u32,
+        noon_sec: u32,
+        sunset_sec: u32,
+    ) -> NoaaCase {
+        NoaaCase {
+            date,
+            offset_min,
+            noon_sec,
+            daylight: NoaaDaylight::Crossings {
+                sunrise_sec,
+                sunset_sec,
+            },
+        }
+    }
+
+    const fn noaa_polar(
+        date: (i64, u32, u32),
+        offset_min: i32,
+        noon_sec: u32,
+        state: SunTimes,
+        has_civil_twilight: bool,
+    ) -> NoaaCase {
+        NoaaCase {
+            date,
+            offset_min,
+            noon_sec,
+            daylight: NoaaDaylight::Polar {
+                state,
+                has_civil_twilight,
+            },
+        }
+    }
+
+    const NOAA_SITES: &[NoaaSite] = &[
+        NoaaSite {
+            name: "London",
+            coordinates: (51.5074, -0.1278),
+            cases: &[
+                noaa_crossings((2024, 2, 29), 0, 24416, 43976, 63588),
+                noaa_crossings((2026, 3, 20), 0, 21802, 43677, 65611),
+                noaa_crossings((2026, 6, 21), 60, 16985, 46940, 76895),
+                noaa_crossings((2026, 12, 21), 0, 29025, 43115, 57205),
+            ],
+        },
+        NoaaSite {
+            name: "Singapore",
+            coordinates: (1.3521, 103.8198),
+            cases: &[
+                noaa_crossings((2024, 2, 29), 480, 26077, 47831, 69587),
+                noaa_crossings((2026, 3, 20), 480, 25740, 47534, 69329),
+                noaa_crossings((2026, 9, 23), 480, 24838, 46633, 68426),
+            ],
+        },
+        NoaaSite {
+            name: "Sydney",
+            coordinates: (-33.8688, 151.2093),
+            cases: &[
+                noaa_crossings((2026, 3, 20), 660, 25077, 46963, 68817),
+                noaa_crossings((2026, 6, 21), 600, 25197, 43014, 60830),
+                noaa_crossings((2026, 12, 21), 660, 20439, 46382, 72326),
+            ],
+        },
+        NoaaSite {
+            name: "Reykjavik",
+            coordinates: (64.1466, -21.9426),
+            cases: &[
+                noaa_crossings((2024, 3, 20), 0, 26813, 48902, 71092),
+                noaa_crossings((2026, 6, 21), 0, 10509, 48576, 242),
+                noaa_crossings((2026, 9, 23), 0, 26012, 48008, 69906),
+                noaa_crossings((2026, 12, 21), 0, 40940, 48353, 55765),
+            ],
+        },
+        NoaaSite {
+            name: "Tromsø",
+            coordinates: (69.6492, 18.9553),
+            cases: &[
+                noaa_crossings((2026, 3, 20), 60, 20632, 42698, 64893),
+                noaa_crossings((2026, 5, 15), 120, 6190, 45633, 85705),
+                noaa_polar((2026, 6, 21), 120, 45960, SunTimes::PolarDay, false),
+                noaa_polar((2026, 12, 21), 60, 42134, SunTimes::PolarNight, true),
+            ],
+        },
+        NoaaSite {
+            name: "Cape Town",
+            coordinates: (-33.9249, 18.4241),
+            cases: &[
+                noaa_crossings((2026, 6, 21), 120, 28279, 46087, 63895),
+                noaa_crossings((2026, 9, 23), 120, 23675, 45523, 67402),
+            ],
+        },
+        NoaaSite {
+            name: "Quito",
+            coordinates: (-0.1807, -78.4678),
+            cases: &[
+                noaa_crossings((2026, 3, 20), -300, 22679, 44474, 66270),
+                noaa_crossings((2026, 12, 21), -300, 22079, 43923, 65768),
+            ],
+        },
+        NoaaSite {
+            name: "New York",
+            coordinates: (40.7128, -74.0060),
+            cases: &[
+                noaa_crossings((2024, 11, 3), -300, 23358, 41972, 60556),
+                noaa_crossings((2026, 6, 21), -240, 19501, 46674, 73846),
+                noaa_crossings((2026, 9, 23), -240, 24277, 46100, 67883),
+            ],
+        },
+        NoaaSite {
+            name: "Kathmandu",
+            coordinates: (27.7172, 85.3240),
+            cases: &[
+                noaa_crossings((2024, 2, 29), 345, 23341, 44170, 65022),
+                noaa_crossings((2026, 9, 23), 345, 21150, 42971, 64766),
+            ],
+        },
+        NoaaSite {
+            name: "Kiritimati",
+            coordinates: (1.8721, -157.4278),
+            cases: &[
+                noaa_crossings((2026, 3, 20), 840, 23646, 45439, 67233),
+                noaa_crossings((2026, 12, 21), 840, 23220, 44851, 66481),
+            ],
+        },
+        NoaaSite {
+            name: "Waitangi (Chatham Islands)",
+            coordinates: (-43.9510, -176.5570),
+            cases: &[
+                noaa_crossings((2026, 6, 21), 765, 29172, 45176, 61181),
+                noaa_crossings((2026, 12, 21), 825, 20671, 48543, 76416),
+            ],
+        },
+        NoaaSite {
+            name: "Pago Pago",
+            coordinates: (-14.2756, -170.7020),
+            cases: &[noaa_crossings((2026, 9, 23), -660, 22284, 44102, 65932)],
+        },
+        NoaaSite {
+            name: "McMurdo Station",
+            coordinates: (-77.8419, 166.6863),
+            cases: &[
+                noaa_polar((2026, 6, 21), 720, 46499, SunTimes::PolarNight, false),
+                noaa_polar((2026, 12, 21), 780, 49866, SunTimes::PolarDay, false),
+            ],
+        },
+    ];
+
+    fn close_to_noaa(actual_min: f64, expected_sec: u32, context: &str, event: &str) {
+        const TOLERANCE_MIN: f64 = 2.0;
+        let expected_min = f64::from(expected_sec) / 60.0;
+        let forward = (actual_min - expected_min).rem_euclid(1440.0);
+        let deviation = forward.min(1440.0 - forward);
+        assert!(
+            (0.0..1440.0).contains(&actual_min) && deviation <= TOLERANCE_MIN,
+            "{context} {event}: expected {expected_min:.3} min, got {actual_min:.3} min, \
+             deviation {deviation:.3} min (tolerance {TOLERANCE_MIN:.1} min)"
+        );
+    }
+
+    #[test]
+    fn solar_times_match_noaa_reference() {
+        for site in NOAA_SITES {
+            let (lat, lon) = site.coordinates;
+            for case in site.cases {
+                let (year, month, day) = case.date;
+                let context = format!("{} {year:04}-{month:02}-{day:02}", site.name);
+                let times = sun_times_at(lat, lon, year, month, day, case.offset_min);
+                let summary = daylight_summary_at(lat, lon, year, month, day, case.offset_min)
+                    .unwrap_or_else(|| panic!("{context}: expected daylight summary"));
+                close_to_noaa(
+                    summary.solar_noon_min,
+                    case.noon_sec,
+                    &context,
+                    "solar noon",
+                );
+                match case.daylight {
+                    NoaaDaylight::Crossings {
+                        sunrise_sec,
+                        sunset_sec,
+                    } => {
+                        let SunTimes::RiseSet {
+                            sunrise_min,
+                            sunset_min,
+                        } = times
+                        else {
+                            panic!("{context}: expected sunrise and sunset, got {times:?}");
+                        };
+                        close_to_noaa(sunrise_min, sunrise_sec, &context, "sunrise");
+                        close_to_noaa(sunset_min, sunset_sec, &context, "sunset");
+                        assert_eq!(
+                            summary.sunrise_min,
+                            Some(sunrise_min),
+                            "{context} summary sunrise"
+                        );
+                        assert_eq!(
+                            summary.sunset_min,
+                            Some(sunset_min),
+                            "{context} summary sunset"
+                        );
+                    }
+                    NoaaDaylight::Polar {
+                        state,
+                        has_civil_twilight,
+                    } => {
+                        assert_eq!(times, state, "{context} polar state");
+                        assert_eq!(summary.sunrise_min, None, "{context} polar sunrise");
+                        assert_eq!(summary.sunset_min, None, "{context} polar sunset");
+                        assert_eq!(
+                            summary.day_length_min,
+                            state.day_length_min(),
+                            "{context} polar day length"
+                        );
+                        assert_eq!(
+                            summary.dawn_min.is_some(),
+                            has_civil_twilight,
+                            "{context} civil dawn"
+                        );
+                        assert_eq!(
+                            summary.dusk_min.is_some(),
+                            has_civil_twilight,
+                            "{context} civil dusk"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn daylight_summary_dawn_noon_dusk() {

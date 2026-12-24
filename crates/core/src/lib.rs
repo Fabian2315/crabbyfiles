@@ -11,11 +11,20 @@
 //! - [`grouping`]: Explorer group-by buckets (name/type/size/date/extension),
 //!   collapsed-group state, multi-key sort specs, structured filter queries,
 //!   selection summaries
-//! - [`checksum`]: SHA-256 manifest (`SHA256SUMS`) create/verify,
-//!   GNU/BSD format interop, traversal/symlink-safe verification
+//! - [`folder_custom`]: folder customization interop (Windows
+//!   `desktop.ini` + KDE `.directory` parse/merge/write, icon
+//!   reference classification, symlink refusal)
+//! - [`folder_icon`]: folder custom-icon loading (relative-inside
+//!   trust rule, ICO/CUR entry selection, BMP/DIB decode with AND
+//!   mask, encoded PNG/GIF/JPEG/WebP/SVG passthrough)
+//! - [`checksum`]: checksum manifest create/verify (SHA-256
+//!   default; SHA-512/384 and legacy SHA-1/MD5/SFV CRC-32
+//!   verify), GNU/BSD/SFV/sidecar interop, weak-algorithm
+//!   accounting, traversal/symlink-safe verification
 //! - [`namecheck`]: filename portability audit (Windows reserved
-//!   names, invalid chars, trailing dots/spaces, case collisions,
-//!   component/path length) with safe-rename suggestions
+//!   names, invalid chars, trailing dots/spaces, case and
+//!   canonical-normalization sibling collisions, component/path
+//!   length) with safe-rename suggestions
 //! - [`ops`]: copy/move/delete with progress, cancellation, conflicts, undo
 //! - [`permissions`]: Unix mode (chmod) read/write with validation + readback
 //! - [`ntfs_acl`]: Windows NTFS DACL model (allow/deny, inheritance,
@@ -150,6 +159,7 @@
 
 pub mod agent;
 pub mod archive;
+pub mod archive_browse;
 pub mod bzip2;
 pub mod cab;
 pub mod checksum;
@@ -165,6 +175,8 @@ pub mod duplicates;
 pub mod entry;
 pub mod file_tools;
 pub mod folder_compare;
+pub mod folder_custom;
+pub mod folder_icon;
 pub mod grouping;
 pub mod index;
 pub mod library;
@@ -204,6 +216,7 @@ pub mod thumb_cache;
 pub mod transfer_plan;
 pub mod trash;
 pub mod trash_service;
+pub mod unicode_norm;
 pub mod update;
 pub mod viewport;
 pub mod volumes;
@@ -218,8 +231,9 @@ pub mod zstd;
 
 pub use agent::{
     validate_audit_file_outside_roots, Access, Agent, AgentConflict, AgentDuplicateGroup,
-    AgentEntry, AgentError, AgentFolderUsage, AgentHealth, AgentPlan, AgentPolicy, AgentRequest,
-    AgentResponse, AgentResult, AgentStorageFile, AuditEntry, AuditOutcome, RootGrant,
+    AgentEntry, AgentError, AgentFolderUsage, AgentHealth, AgentJournalTransaction, AgentPlan,
+    AgentPolicy, AgentRequest, AgentResponse, AgentResult, AgentSavedSearch, AgentStorageFile,
+    AuditEntry, AuditOutcome, RootGrant,
 };
 pub use archive::{
     contained_join, crc32, create_contained_dir, deflate, detect_format, extract_archive,
@@ -233,17 +247,19 @@ pub use archive::{
 pub use bzip2::{decode_bzip2, is_bzip2};
 pub use cab::{is_cab, list_cab, read_cab_entry, CabCompression, CabEntry};
 pub use checksum::{
-    build_manifest, find_manifest, format_manifest, is_manifest_name, parse_manifest,
-    verify_manifest, ManifestBuild, ManifestEntry, ManifestError, ManifestOptions, ManifestParse,
-    SkipReason, SkippedEntry, VerifyEntry, VerifyOptions, VerifyReport, VerifyStatus,
-    MANIFEST_CANDIDATES, MANIFEST_NAME,
+    build_manifest, create_manifest, find_manifest, format_manifest, is_manifest_name,
+    is_root_manifest_name, parse_manifest, parse_manifest_named, verify_manifest, ChecksumAlg,
+    ManifestBuild, ManifestCreate, ManifestCreateError, ManifestEntry, ManifestError,
+    ManifestOptions, ManifestParse, SkipReason, SkippedEntry, VerifyEntry, VerifyOptions,
+    VerifyReport, VerifyStatus, MANIFEST_CANDIDATES, MANIFEST_NAME,
 };
 pub use cleanup::{
-    classify_file as cleanup_classify_file, execute_cleanup, format_cleanup_report,
-    is_protected_path as cleanup_is_protected_path, scan_cleanup, scan_cleanup_filtered,
-    scan_cleanup_with, CategoryTotal as CleanupCategoryTotal, CleanupCandidate, CleanupCategory,
-    CleanupEntryError, CleanupEntryKind, CleanupError, CleanupExecution, CleanupOptions,
-    CleanupOutcome, CleanupPlan, CleanupReport, DEFAULT_LARGE_BYTES as CLEANUP_DEFAULT_LARGE_BYTES,
+    classify_file as cleanup_classify_file, execute_cleanup, execute_cleanup_per_volume,
+    execute_cleanup_routed, format_cleanup_report, is_protected_path as cleanup_is_protected_path,
+    scan_cleanup, scan_cleanup_filtered, scan_cleanup_with, CategoryTotal as CleanupCategoryTotal,
+    CleanupCandidate, CleanupCategory, CleanupEntryError, CleanupEntryKind, CleanupError,
+    CleanupExecution, CleanupOptions, CleanupOutcome, CleanupPlan, CleanupReport,
+    DEFAULT_LARGE_BYTES as CLEANUP_DEFAULT_LARGE_BYTES,
     DEFAULT_LOG_AFTER_SECS as CLEANUP_DEFAULT_LOG_AFTER_SECS,
     DEFAULT_MAX_DEPTH as CLEANUP_DEFAULT_MAX_DEPTH,
     DEFAULT_MAX_ENTRIES as CLEANUP_DEFAULT_MAX_ENTRIES,
@@ -260,9 +276,9 @@ pub use dup_detect::{
     PARTIAL_HASH_COVER_BYTES, PARTIAL_HASH_EDGE_BYTES,
 };
 pub use dup_plan::{
-    build_plan, execute_plan, format_plan_text, reclaimable_report, set_modified_unix,
-    validate_plan, DuplicatePlan, ExecutionReport, KeepRule, PlanGroup, PlanOptions, PlanProblem,
-    ReclaimableReport, RemovalOutcome,
+    build_plan, execute_plan, execute_plan_per_volume, execute_plan_routed, format_plan_text,
+    reclaimable_report, set_modified_unix, validate_plan, DuplicatePlan, ExecutionReport, KeepRule,
+    PlanGroup, PlanOptions, PlanProblem, ReclaimableReport, RemovalOutcome,
 };
 pub use duplicates::{
     find_duplicates, find_duplicates_with, DuplicateGroup, DuplicateOptions, DuplicateReport,
@@ -272,22 +288,24 @@ pub use entry::{
     Kind, Listing, Place, SortKey, UsageReport,
 };
 pub use folder_compare::{
-    apply_folder_sync_plan, compare_folders, format_folder_compare_report, plan_folder_sync,
-    sync_folders, FolderCompareEntry, FolderCompareFailure, FolderCompareKind,
-    FolderCompareOptions, FolderCompareReport, FolderCompareStatus, FolderCompareSummary,
-    FolderHashMode, FolderSideInfo, FolderSyncAction, FolderSyncActionKind, FolderSyncApplyOptions,
-    FolderSyncApplyReport, FolderSyncMode, FolderSyncPlan, FolderSyncSummary,
-    DEFAULT_COMPARE_MAX_DEPTH, DEFAULT_COMPARE_MAX_ENTRIES, MAX_COMPARE_FAILURES,
+    apply_folder_sync_plan, compare_folders, compare_rel_has_non_utf8, decode_compare_rel,
+    encode_compare_name, format_folder_compare_report, plan_folder_sync, sync_folders,
+    FolderCompareEntry, FolderCompareFailure, FolderCompareKind, FolderCompareOptions,
+    FolderCompareReport, FolderCompareStatus, FolderCompareSummary, FolderHashMode,
+    FolderNameCollision, FolderNameCollisionKind, FolderRenameCandidate, FolderSideInfo,
+    FolderSyncAction, FolderSyncActionKind, FolderSyncApplyOptions, FolderSyncApplyReport,
+    FolderSyncMode, FolderSyncPlan, FolderSyncSummary, DEFAULT_COMPARE_MAX_DEPTH,
+    DEFAULT_COMPARE_MAX_ENTRIES, MAX_COMPARE_FAILURES,
 };
 pub use grouping::{
     civil_from_days, date_bucket, days_from_civil, group_entries, grouped_content_height,
     grouped_grid_cell_top, grouped_grid_cell_top_with_tops, grouped_grid_col,
     grouped_grid_content_height, grouped_grid_header_top, grouped_grid_header_tops,
     grouped_grid_hit, grouped_header_top, grouped_hit, grouped_row_top, grouped_visible_order,
-    is_structured_filter_query, local_day, name_bucket, parse_date, parse_filter_query, parse_size,
-    posix_tz_utc_offset_minutes, size_bucket, sort_entries_spec, summarize_selection,
-    tzif_utc_offset_minutes, weekday_mon0, wildcard_match, CollapsedGroups, EntryFilter,
-    EntryGroup, FilterParseError, FolderPlacement, GroupHeader, GroupKey, GroupedHit,
+    is_structured_filter_query, local_day, local_utc_offset_minutes, name_bucket, parse_date,
+    parse_filter_query, parse_size, posix_tz_utc_offset_minutes, size_bucket, sort_entries_spec,
+    summarize_selection, tzif_utc_offset_minutes, weekday_mon0, wildcard_match, CollapsedGroups,
+    EntryFilter, EntryGroup, FilterParseError, FolderPlacement, GroupHeader, GroupKey, GroupedHit,
     GroupedVisible, SelectionSummary, SortLevel, SortSpec,
 };
 pub use index::{
@@ -302,7 +320,8 @@ pub use lzma::{
     encode_lzma_alone, lzma2_dict_size, LzmaProps,
 };
 pub use namecheck::{
-    audit_name, audit_names, audit_tree, suggest_safe_name, windows_equivalence_key, NameAudit,
+    audit_name, audit_names, audit_tree, decode_os_name, names_collide,
+    normalization_equivalence_key, suggest_safe_name, windows_equivalence_key, NameAudit,
     NameAuditOptions, NameIssue, NameIssueKind, MAX_COMPONENT, MAX_PATH_CHARS,
 };
 pub use nearby::{
@@ -323,13 +342,14 @@ pub use ntfs_acl::{
 };
 pub use opjournal::{
     assess_step, decode_journal, decode_journal_recover, encode_journal, execute_batch_rename_plan,
-    execute_recovery_actions, execute_redo, execute_undo, plan_batch_renames,
-    plan_batch_renames_fs, plan_recovery, plan_redo, plan_undo, probe_existence,
-    requests_from_spec, BatchExecutionReport, BatchRenameOptions, BatchRenamePlan,
+    execute_recovery, execute_recovery_actions, execute_recovery_actions_routed,
+    execute_recovery_routed, execute_redo, execute_redo_routed, execute_undo, execute_undo_routed,
+    plan_batch_renames, plan_batch_renames_fs, plan_recovery, plan_redo, plan_undo,
+    probe_existence, requests_from_spec, BatchExecutionReport, BatchRenameOptions, BatchRenamePlan,
     BatchRenameSummary, CaseMode, CollisionPolicy, ExecutionStep, Existence, Journal, JournalError,
-    JournalStep, JournalStepKind, JournalStore, JournalTransaction, PlanError, PlannedRename,
-    RecoveryAction, RecoveryDirection, RecoveryPlan, RecoveryReport, RenameIssue, RenameRequest,
-    StepAssessment, StepKind, StepState, StepVerdict, TransactionState, UndoPlan,
+    JournalStep, JournalStepKind, JournalStore, JournalSummary, JournalTransaction, PlanError,
+    PlannedRename, RecoveryAction, RecoveryDirection, RecoveryPlan, RecoveryReport, RenameIssue,
+    RenameRequest, StepAssessment, StepKind, StepState, StepVerdict, TransactionState, UndoPlan,
     MAX_BATCH_RENAMES, MAX_JOURNAL_BYTES, MAX_JOURNAL_STEPS, MAX_JOURNAL_TRANSACTIONS,
 };
 pub use opqueue::{
@@ -337,9 +357,9 @@ pub use opqueue::{
     OpJob, OpQueue, SMALL_FILE_THRESHOLD,
 };
 pub use ops::{
-    copy_path, copy_path_report, delete_path, delete_path_report, move_path, ConflictPolicy,
-    CopyReport, DeleteReport, OpError, OpFailure, OpProgress, OpResult, UndoAction, UndoStack,
-    MAX_RECORDED_FAILURES, MAX_TREE_DEPTH, MAX_UNDO_ACTIONS,
+    copy_path, copy_path_report, delete_path, delete_path_report, delete_path_report_progress,
+    move_path, ConflictPolicy, CopyReport, DeleteReport, OpError, OpFailure, OpProgress, OpResult,
+    UndoAction, UndoStack, MAX_RECORDED_FAILURES, MAX_TREE_DEPTH, MAX_UNDO_ACTIONS,
 };
 pub use organize_plan::{
     format_organize_plan_text, organize_category_for_extension, organize_extension_of,
@@ -383,8 +403,9 @@ pub use rename::{
     RenamePlan, RenamePreview, RenameSpec, RenameStatus, RenameSummary,
 };
 pub use search::{
-    make_snippet, parse_query, KindFilter, ModifiedBucket, Query, SearchFilters, SearchIndex,
-    SizeBucket, Snippet, TypeFilter, MAX_CONTENT_BYTES,
+    make_snippet, parse_query, KindFilter, ModifiedBucket, Query, RefreshStats, SearchFilters,
+    SearchIndex, SizeBucket, Snippet, TypeFilter, MAX_CONTENT_BYTES, MAX_CONTENT_PHRASE_TOKENS,
+    MAX_QUERY_TERMS, MAX_QUERY_TERM_CHARS,
 };
 pub use sevenzip::{
     extract_7z, extract_7z_with_password, extract_7z_with_password_with_report,
@@ -434,15 +455,19 @@ pub use transfer_plan::{
     MAX_TRANSFER_LISTED, MAX_TRANSFER_PATH_BYTES, MAX_TRANSFER_RENAME_SUFFIX, MAX_TRANSFER_WORKERS,
     MIN_TRANSFER_CHUNK_BYTES, TRANSFER_SAMPLE_RANGE_BYTES,
 };
-pub use trash::{Trash, TrashItem};
+pub use trash::{format_local_datetime, Trash, TrashItem};
 pub use trash_service::{
-    choose_trash_root, directorysizes_stamp, encode_recycle_info_v2, filetime_to_unix,
-    format_directorysizes, parse_deletion_date, parse_directorysizes, parse_recycle_info,
-    scan_macos_trash, scan_recycle_bin, stats_of as trash_stats_of, trash_age_days,
-    trash_payload_size, volume_trash_candidates, DirectorySize, MacTrashEntry, OrphanPurge,
-    PruneCandidate, PrunePlan, PruneReason, RecycleBinEntry, RecycleInfo, RestorePolicy,
-    RetentionPolicy, TrashBatchReport, TrashEntry, TrashHealth, TrashSize, TrashSort, TrashStats,
-    TRASH_SIZE_MAX_ENTRIES,
+    choose_trash_root, current_uid, decide_volume_trash_root, directorysizes_stamp,
+    discover_trash_roots, encode_recycle_info_v2, filetime_to_unix, format_directorysizes,
+    mount_point_for_path, parse_deletion_date, parse_deletion_date_at, parse_directorysizes,
+    parse_proc_status_uid, parse_recycle_info, probe_volume_trash, scan_macos_trash,
+    scan_recycle_bin, stats_of as trash_stats_of, stats_of_rooted as trash_stats_of_rooted,
+    trash_age_days, trash_payload_size, volume_trash_candidates, DirectorySize, MacTrashEntry,
+    MultiTrash, MultiTrashHealth, MultiTrashListing, OrphanPurge, PruneCandidate, PrunePlan,
+    PruneReason, RecycleBinEntry, RecycleInfo, RestorePolicy, RetentionPolicy, RootedTrashEntry,
+    TrashBatchReport, TrashEntry, TrashEntryKey, TrashHealth, TrashRootProblem, TrashRootRef,
+    TrashRouter, TrashSize, TrashSort, TrashStats, VolumeTrashProbe, TRASH_MAX_ROOTS,
+    TRASH_ROUTER_CACHE_CAP, TRASH_SIZE_MAX_ENTRIES,
 };
 pub use watch::{
     native_backend, RecursiveWatch, WatchBackend, WatchError, WatchEvent, WatchKind, Watcher,
@@ -473,11 +498,13 @@ pub use net::{
 };
 
 pub use library::{
-    compare_trees, parse_sections, plan_organize, plan_sync, quote, unique_path, unquote,
-    unquote_array, Collection, CompareOptions, DiffEntry, DiffKind, Favorites, FolderViewState,
-    FolderViewStore, ItemMeta, LibraryStore, OrganizeMove, OrganizePlan, OrganizeRule, PaneState,
-    Recents, Section, Session, SyncAction, SyncActionKind, SyncDirection, SyncPlan, TabState,
-    ViewMode, FOLDER_VIEW_CAP, SESSION_CLOSED_CAP, SESSION_HISTORY_CAP,
+    compare_trees, history_navigate, history_step, parse_sections, plan_organize, plan_sync, quote,
+    unique_path, unquote, unquote_array, Collection, CompareOptions, DiffEntry, DiffKind,
+    Favorites, FolderViewState, FolderViewStore, ItemMeta, LibraryStore, OrganizeMove,
+    OrganizePlan, OrganizeRule, PaneState, Recents, Section, Session, SyncAction, SyncActionKind,
+    SyncDirection, SyncPlan, TabState, TabViewState, ViewMode, FOLDER_VIEW_CAP, SESSION_CLOSED_CAP,
+    SESSION_FORMAT_VERSION, SESSION_HISTORY_CAP, SESSION_MAX_TABS, SESSION_PATH_MAX_BYTES,
+    SESSION_TAB_SELECTION_CAP,
 };
 
 pub use sftp::{

@@ -141,7 +141,7 @@ impl WindowProgress {
         if rate <= 0.0 || self.fraction >= 1.0 {
             return None;
         }
-        if (now_unix - self.first_sample_unix) as f64 <= MIN_ETA_SPAN_SECS {
+        if now_unix.saturating_sub(self.first_sample_unix) as f64 <= MIN_ETA_SPAN_SECS {
             return None;
         }
         Some((1.0 - self.fraction as f64) / rate)
@@ -167,7 +167,13 @@ impl WindowProgress {
         } else {
             STALE_AFTER_SECS
         };
+        // A stamp implausibly far in the future (forged or a
+        // broken clock, e.g. i64::MAX) is stale too: without
+        // this it would pin a phantom bar until wall time
+        // caught up. Small clock skew within the limit is
+        // tolerated.
         now_unix.saturating_sub(self.updated_unix) > limit
+            || self.updated_unix > now_unix.saturating_add(limit)
     }
 }
 
@@ -221,6 +227,10 @@ pub enum ReportError {
     InvalidAppId,
     /// Model at [`MAX_TRACKED_WINDOWS`]; new window refused.
     CapacityFull,
+    /// The window already has a live report from a different
+    /// app; another app cannot clear or hijack it. (A stale
+    /// report may be taken over: window ids get reused.)
+    WindowOwnedByOtherApp,
 }
 
 /// Bound and clean a caption: control characters stripped,
@@ -293,12 +303,22 @@ impl TaskbarProgress {
         caption: Option<&str>,
         now_unix: i64,
     ) -> Result<(), ReportError> {
+        // Identity first, even for a clearing report: an
+        // empty or foreign app id must not clear (or, below,
+        // replace) another app's live report for this window.
+        if !valid_app_id(app_id) {
+            return Err(ReportError::InvalidAppId);
+        }
+        if let Some(existing) = self.windows.get(&window_id) {
+            if existing.app_id != app_id
+                && (state == ProgressState::None || !existing.is_stale(now_unix))
+            {
+                return Err(ReportError::WindowOwnedByOtherApp);
+            }
+        }
         if state == ProgressState::None {
             self.windows.remove(&window_id);
             return Ok(());
-        }
-        if !valid_app_id(app_id) {
-            return Err(ReportError::InvalidAppId);
         }
         if state.is_determinate() && !fraction.is_finite() {
             return Err(ReportError::InvalidFraction);
@@ -322,7 +342,7 @@ impl TaskbarProgress {
                     && fraction >= existing.fraction
                     && now_unix > existing.updated_unix
                 {
-                    let dt = (now_unix - existing.updated_unix) as f64;
+                    let dt = now_unix.saturating_sub(existing.updated_unix) as f64;
                     let inst = (fraction - existing.fraction) as f64 / dt;
                     existing.rate_per_sec = Some(match existing.rate_per_sec {
                         Some(prev) => prev * 0.7 + inst * 0.3,
@@ -622,9 +642,19 @@ mod tests {
 
     #[test]
     fn window_reassigned_to_another_app_replaces_report() {
+        // Reassignment only once the previous report is stale
+        // (window-id reuse); a live report cannot be hijacked
+        // (see proof5_progress_identity_and_future_stamp).
         let mut m = TaskbarProgress::new();
         report(&mut m, 1, "files", ProgressState::Normal, 0.5, 0);
-        report(&mut m, 1, "mail", ProgressState::Normal, 0.1, 1);
+        report(
+            &mut m,
+            1,
+            "mail",
+            ProgressState::Normal,
+            0.1,
+            STALE_AFTER_SECS + 1,
+        );
         assert!(m.app_progress("files").is_none());
         assert_eq!(m.app_progress("mail").unwrap().fraction, 0.1);
     }
@@ -643,5 +673,33 @@ mod tests {
         assert_eq!(format_eta(180.0), "about 3 minutes");
         assert_eq!(format_eta(7200.0), "about 2 hours");
         assert_eq!(format_eta(f64::NAN), "unknown");
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_progress_identity_and_future_stamp() {
+        let mut m = TaskbarProgress::new();
+        m.report(1, "app-a", ProgressState::Normal, 0.5, None, 1_000)
+            .unwrap();
+        // Another app (or an empty id) cannot clear/hijack it.
+        assert!(m
+            .report(1, "", ProgressState::None, 0.0, None, 1_001)
+            .is_err());
+        assert!(m
+            .report(1, "app-b", ProgressState::None, 0.0, None, 1_001)
+            .is_err());
+        assert!(m
+            .report(1, "app-b", ProgressState::Normal, 0.9, None, 1_001)
+            .is_err());
+        assert_eq!(m.window(1).unwrap().app_id, "app-a");
+        // Future-dated report does not pin forever.
+        let mut m = TaskbarProgress::new();
+        m.report(2, "app-a", ProgressState::Normal, 0.5, None, i64::MAX)
+            .unwrap();
+        assert_eq!(m.expire_stale(1_700_000_000), 1);
+        assert!(m.is_empty());
     }
 }
