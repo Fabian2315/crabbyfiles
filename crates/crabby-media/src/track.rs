@@ -34381,4 +34381,214 @@ mod proof223b_tests {
             "PNG eXIf GrayResponseCurve cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof277_heif_icc_transform_lut_class_gating() {
+        // The gamut/preview tags state an output
+        // profile only (proof250); likewise the
+        // transform LUTs state the class whose
+        // transform they are: a device link and an
+        // abstract profile state their one A2B0
+        // transform (link device-to-device, abstract
+        // PCS-to-PCS), and a named-colour profile
+        // states its colour list, so no B2A tag
+        // states in link/abst/nmcl, no A2B tag in
+        // nmcl, and no intent A2B1/A2B2 beside the
+        // one A2B0 in link/abst. Device/space
+        // classes state the intent LUTs as before.
+        // resp/devs/bfd internals, the meas/view
+        // illuminant enum against its XYZ, and a
+        // chromaticity x of zero stay unpinned
+        // (proof264/267/269).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let lut = || p236_mft2(3, 3);
+        let link = |extra: &[(&'static [u8; 4], Vec<u8>)]| {
+            let mut tags = vec![
+                (b"desc" as &'static [u8; 4], p234_mluc()),
+                (b"cprt", p234_mluc()),
+                (b"A2B0", lut()),
+                (b"pseq", p236_pseq()),
+            ];
+            tags.extend_from_slice(extra);
+            p236_profile(b"link", b"RGB ", &tags)
+        };
+        let abst = |extra: &[(&'static [u8; 4], Vec<u8>)]| {
+            let mut tags = vec![
+                (b"desc" as &'static [u8; 4], p234_mluc()),
+                (b"wtpt", p234_d50()),
+                (b"cprt", p234_mluc()),
+                (b"A2B0", lut()),
+            ];
+            tags.extend_from_slice(extra);
+            let mut p = p236_profile(b"abst", b"Lab ", &tags);
+            p[20..24].copy_from_slice(b"Lab ");
+            p
+        };
+        let nmcl = |extra: &[(&'static [u8; 4], Vec<u8>)]| {
+            let mut tags = vec![
+                (b"desc" as &'static [u8; 4], p234_mluc()),
+                (b"wtpt", p234_d50()),
+                (b"cprt", p234_mluc()),
+                (b"ncl2", p236_ncl2()),
+            ];
+            tags.extend_from_slice(extra);
+            p236_profile(b"nmcl", b"RGB ", &tags)
+        };
+        add(&link(&[]), true, "pin: link A2B0");
+        add(&abst(&[]), true, "pin: abst A2B0");
+        add(&nmcl(&[]), true, "pin: nmcl ncl2, no LUT");
+        let mut mntr = p236_joined(&[p236_base(), p236_matrix()]);
+        mntr.push((b"A2B1", lut()));
+        mntr.push((b"B2A1", lut()));
+        add(
+            &p236_profile(b"mntr", b"RGB ", &mntr),
+            true,
+            "pin: mntr intent LUTs beside matrix",
+        );
+        for (profile, label) in [
+            (link(&[(b"B2A0", lut())]), "link B2A0"),
+            (link(&[(b"B2A1", lut())]), "link B2A1"),
+            (link(&[(b"A2B1", lut())]), "link A2B1 beside A2B0"),
+            (link(&[(b"A2B2", lut())]), "link A2B2 beside A2B0"),
+            (abst(&[(b"B2A0", lut())]), "abst B2A0"),
+            (abst(&[(b"B2A2", lut())]), "abst B2A2"),
+            (abst(&[(b"A2B1", lut())]), "abst A2B1 beside A2B0"),
+            (abst(&[(b"A2B2", lut())]), "abst A2B2 beside A2B0"),
+            (nmcl(&[(b"A2B0", lut())]), "nmcl A2B0"),
+            (nmcl(&[(b"A2B1", lut())]), "nmcl A2B1"),
+            (nmcl(&[(b"B2A0", lut())]), "nmcl B2A0"),
+            (nmcl(&[(b"B2A2", lut())]), "nmcl B2A2"),
+        ] {
+            add(&profile, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC transform LUT class-gating cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof277_png_exif_gray_response_photometric_gating() {
+        // GrayResponseCurve states the optical
+        // density of each possible grayscale pixel
+        // value and GrayResponseUnit the unit of
+        // that gray response (proof276): both state
+        // a grayscale image, as ColorMap states a
+        // palette image and the YCbCr tags a YCbCr
+        // image (proof258). With no photometric
+        // stated they state alone. Whether the
+        // curve requires the unit (or the reverse)
+        // stays unpinned, as do the density values.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>]| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d
+        };
+        let exif = |entries: &[Vec<u8>]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd(entries));
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        // A two-value curve and a unit, each inline.
+        let curve = entry(0x0123, 3, 2, [0; 4]);
+        let unit = entry(0x0122, 3, 1, sh(3));
+        let case = |photo: Option<u16>, gated: &Vec<u8>| {
+            let mut entries = Vec::new();
+            if let Some(photo) = photo {
+                entries.push(entry(0x0106, 3, 1, sh(photo)));
+            }
+            entries.push(gated.clone());
+            rgb(exif(&entries))
+        };
+        for (photo, gated, label) in [
+            (Some(0u16), &curve, "pin: GrayResponseCurve white-is-zero"),
+            (Some(1), &curve, "pin: GrayResponseCurve black-is-zero"),
+            (None, &curve, "pin: GrayResponseCurve no photometric"),
+            (Some(0), &unit, "pin: GrayResponseUnit white-is-zero"),
+            (Some(1), &unit, "pin: GrayResponseUnit black-is-zero"),
+            (None, &unit, "pin: GrayResponseUnit no photometric"),
+        ] {
+            add(&case(photo, gated), true, label);
+        }
+        for (photo, gated, label) in [
+            (2u16, &curve, "GrayResponseCurve RGB"),
+            (3, &curve, "GrayResponseCurve palette"),
+            (6, &curve, "GrayResponseCurve YCbCr"),
+            (2, &unit, "GrayResponseUnit RGB"),
+            (3, &unit, "GrayResponseUnit palette"),
+            (6, &unit, "GrayResponseUnit YCbCr"),
+        ] {
+            add(&case(Some(photo), gated), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf gray-response photometric-gating cases wrong: {bad:?}"
+        );
+    }
 }
