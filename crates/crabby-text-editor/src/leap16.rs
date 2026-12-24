@@ -84,6 +84,14 @@ pub const MAX_IGNORE_RULES: usize = 4_096;
 pub const MAX_IGNORE_PATTERN_BYTES: usize = 1_024;
 /// Cap on paths one gitignore audit will decide.
 pub const MAX_IGNORE_AUDIT_PATHS: usize = 4_096;
+/// Cap on path segments one gitignore decision will walk
+/// (proof17: uncapped depth was quadratic and recursed per
+/// segment, overflowing the stack). Past it the decision
+/// fails closed (`ignored`, `truncated`).
+pub const MAX_IGNORE_PATH_SEGMENTS: usize = 512;
+/// Work budget (segment-DP cells) for one gitignore
+/// decision; past it the decision fails closed.
+pub const MAX_IGNORE_WORK: u64 = 2_000_000;
 /// Cap on one version / range string, in bytes.
 pub const MAX_VERSION_BYTES: usize = 1_024;
 /// Cap on comparator sets (`||` branches) in one range.
@@ -372,6 +380,11 @@ const DECISION_KEYWORDS: &[&str] = &[
 fn decision_points(code: &str) -> usize {
     let mut count = 0usize;
     let bytes = code.as_bytes();
+    // proof17: rescanning the suffix for ':' per bare '?'
+    // was quadratic on one long line. A bare '?' counts
+    // only when a ':' follows it on the line, i.e. when it
+    // sits before the last colon.
+    let last_colon = bytes.iter().rposition(|&b| b == b':');
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -404,7 +417,7 @@ fn decision_points(code: &str) -> usize {
                     i += 2;
                 }
                 _ => {
-                    if code[i..].contains(':') {
+                    if last_colon.is_some_and(|c| c > i) {
                         count += 1;
                     }
                     i += 1;
@@ -1217,6 +1230,9 @@ pub struct IgnoreDecision {
     /// directory is excluded (git cannot re-include below an
     /// excluded directory).
     pub via_parent: bool,
+    /// True when the path/work caps stopped evaluation and
+    /// the decision failed closed (proof17).
+    pub truncated: bool,
 }
 
 /// Audit of a path list against an [`IgnoreSet`].
@@ -1429,9 +1445,16 @@ fn glob_tokens(segment: &str) -> Vec<GlobToken> {
 /// (token, char) so star-heavy hostile patterns stay
 /// polynomial; `*`/`?`/classes never match `/` (segments
 /// contain none by construction).
-fn segment_matches(pattern: &str, text: &str) -> bool {
+fn segment_matches(pattern: &str, text: &str, budget: &mut u64) -> Option<bool> {
     let tokens = glob_tokens(pattern);
     let chars: Vec<char> = text.chars().collect();
+    // Charge DP cells before running them (proof17: rules
+    // x tokens x chars escaped every cap).
+    let cells = (tokens.len() as u64).saturating_mul(chars.len() as u64 + 1);
+    if cells > *budget {
+        return None;
+    }
+    *budget -= cells;
     // dp[t] = tokens[..t] matches chars[..c] for current c.
     let mut dp: Vec<bool> = vec![false; tokens.len() + 1];
     dp[0] = true;
@@ -1484,26 +1507,27 @@ fn segment_matches(pattern: &str, text: &str) -> bool {
         }
         dp = next;
     }
-    dp[tokens.len()]
+    Some(dp[tokens.len()])
 }
 
 /// Match pattern segments against path segments, with `**`
 /// (a whole segment) matching zero or more path segments.
 /// Memoised recursion; segment counts are capped by the
 /// pattern/path caps, so the table stays small.
-fn segments_match(pattern: &[String], path: &[&str]) -> bool {
+fn segments_match(pattern: &[String], path: &[&str], budget: &mut u64) -> Option<bool> {
     fn go(
         pattern: &[String],
         path: &[&str],
         trailing_globstar: bool,
         memo: &mut HashMap<(usize, usize), bool>,
-    ) -> bool {
+        budget: &mut u64,
+    ) -> Option<bool> {
         if pattern.is_empty() {
-            return path.is_empty();
+            return Some(path.is_empty());
         }
         let key = (pattern.len(), path.len());
         if let Some(&hit) = memo.get(&key) {
-            return hit;
+            return Some(hit);
         }
         let result = if pattern[0] == "**" {
             if pattern.len() == 1 && trailing_globstar {
@@ -1512,20 +1536,29 @@ fn segments_match(pattern: &[String], path: &[&str]) -> bool {
                 !path.is_empty()
             } else {
                 // Zero segments, or consume one and stay.
-                go(&pattern[1..], path, trailing_globstar, memo)
-                    || (!path.is_empty() && go(pattern, &path[1..], trailing_globstar, memo))
+                if go(&pattern[1..], path, trailing_globstar, memo, budget)? {
+                    true
+                } else {
+                    !path.is_empty() && go(pattern, &path[1..], trailing_globstar, memo, budget)?
+                }
             }
         } else if path.is_empty() {
             false
         } else {
-            segment_matches(&pattern[0], path[0])
-                && go(&pattern[1..], &path[1..], trailing_globstar, memo)
+            segment_matches(&pattern[0], path[0], budget)?
+                && go(&pattern[1..], &path[1..], trailing_globstar, memo, budget)?
         };
         memo.insert(key, result);
-        result
+        Some(result)
     }
     let trailing_globstar = pattern.len() > 1 && pattern[pattern.len() - 1] == "**";
-    go(pattern, path, trailing_globstar, &mut HashMap::new())
+    go(
+        pattern,
+        path,
+        trailing_globstar,
+        &mut HashMap::new(),
+        budget,
+    )
 }
 
 /// Normalise a query path into segments: `\` becomes `/`,
@@ -1542,21 +1575,21 @@ fn path_segments(path: &str) -> Vec<String> {
 
 impl IgnoreRule {
     /// Does this rule match exactly this path (not a parent)?
-    fn matches_path(&self, segments: &[String], is_dir: bool) -> bool {
+    fn matches_path(&self, segments: &[String], is_dir: bool, budget: &mut u64) -> Option<bool> {
         if self.dir_only && !is_dir {
-            return false;
+            return Some(false);
         }
         if segments.is_empty() {
-            return false;
+            return Some(false);
         }
         if self.anchored {
             let path: Vec<&str> = segments.iter().map(|s| s.as_str()).collect();
-            segments_match(&self.segments, &path)
+            segments_match(&self.segments, &path, budget)
         } else {
             // Single segment, matched against the basename.
             // (An unanchored pattern has exactly one segment:
             // any slash would have anchored it.)
-            segment_matches(&self.segments[0], &segments[segments.len() - 1])
+            segment_matches(&self.segments[0], &segments[segments.len() - 1], budget)
         }
     }
 }
@@ -1574,10 +1607,19 @@ impl IgnoreSet {
             rule_pattern: None,
             negated: false,
             via_parent: false,
+            truncated: false,
         };
         if segments.is_empty() {
             return decision;
         }
+        if segments.len() > MAX_IGNORE_PATH_SEGMENTS {
+            // Fail closed: never silently drop trailing
+            // segments (that could flip ignored to allowed).
+            decision.ignored = true;
+            decision.truncated = true;
+            return decision;
+        }
+        let mut budget = MAX_IGNORE_WORK;
         // Walk prefixes: every proper prefix is a directory.
         // If a prefix ends up ignored, everything below it is
         // ignored too, whatever later negations say about the
@@ -1587,8 +1629,14 @@ impl IgnoreSet {
             let prefix_is_dir = depth < segments.len() || is_dir;
             let mut last: Option<&IgnoreRule> = None;
             for rule in &self.rules {
-                if rule.matches_path(prefix, prefix_is_dir) {
-                    last = Some(rule);
+                match rule.matches_path(prefix, prefix_is_dir, &mut budget) {
+                    Some(true) => last = Some(rule),
+                    Some(false) => {}
+                    None => {
+                        decision.ignored = true;
+                        decision.truncated = true;
+                        return decision;
+                    }
                 }
             }
             if let Some(rule) = last {

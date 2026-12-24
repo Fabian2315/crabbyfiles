@@ -30,6 +30,12 @@ pub const MAX_SCAN_BYTES: usize = 1024 * 1024;
 pub const MAX_MISSPELLINGS: usize = 500;
 /// Most suggestions attached to one misspelling.
 pub const MAX_SUGGESTIONS: usize = 5;
+/// Candidate-scan budget for suggestions in one
+/// `check_text` call (proof17: distinct misspellings each
+/// rescanned the whole dictionary). Past it, misspellings
+/// are still reported, with empty suggestions and
+/// `truncated` set.
+pub const MAX_SUGGESTION_SCAN: usize = 250_000;
 
 /// A lowercase word set with the usual editor casing rules.
 #[derive(Clone, Debug, Default)]
@@ -97,6 +103,14 @@ impl Dictionary {
     /// `n't`/`'re`/`'ve`/`'ll`/`'d`/`'s` suffixes are stripped
     /// and the stem checked).
     pub fn contains(&self, word: &str) -> bool {
+        // proof17: lowercasing an unbounded word allocated
+        // its full size per call. Stored words are at most
+        // MAX_WORD_CHARS, plus a contraction suffix.
+        if word.len() > (MAX_WORD_CHARS + 3) * 4
+            || word.chars().take(MAX_WORD_CHARS + 4).count() > MAX_WORD_CHARS + 3
+        {
+            return false;
+        }
         let lower = word.to_lowercase();
         // Irregular contraction stems.
         let lower = match lower.as_str() {
@@ -131,6 +145,13 @@ impl Dictionary {
         let max_dist = if lower.len() <= 4 { 1 } else { 2 };
         let mut scored: Vec<(usize, &String)> = Vec::new();
         for cand in &self.words {
+            // Byte length bounds char length; skip most
+            // candidates without counting/collecting chars.
+            if cand.len() > (lower.len() + max_dist) * 4
+                || cand.len() * 4 < lower.len().saturating_sub(max_dist)
+            {
+                continue;
+            }
             let clen = cand.chars().count();
             if clen.abs_diff(lower.len()) > max_dist {
                 continue;
@@ -275,6 +296,7 @@ pub fn check_text(text: &str, dict: &Dictionary) -> SpellReport {
     // — dictionary cap x misspelling cap work.
     let mut suggestion_cache: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
+    let mut suggestion_scan: usize = 0;
     // Walk whitespace-delimited chunks so URL/email chunks
     // can be skipped as a unit; track line/col as we go.
     let mut line = 0usize;
@@ -357,10 +379,22 @@ pub fn check_text(text: &str, dict: &Dictionary) -> SpellReport {
                     scan[line_start..offset].chars().count()
                 };
                 col_cache = (line_start, offset, col);
-                let suggestions = suggestion_cache
-                    .entry(token.to_string())
-                    .or_insert_with(|| dict.suggest(token))
-                    .clone();
+                let suggestions = match suggestion_cache.get(token) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        // Charge the dictionary scan per
+                        // distinct token (proof17).
+                        suggestion_scan = suggestion_scan.saturating_add(dict.len());
+                        let fresh = if suggestion_scan > MAX_SUGGESTION_SCAN {
+                            report.truncated = true;
+                            Vec::new()
+                        } else {
+                            dict.suggest(token)
+                        };
+                        suggestion_cache.insert(token.to_string(), fresh.clone());
+                        fresh
+                    }
+                };
                 report.misspellings.push(Misspelling {
                     word: token.to_string(),
                     offset,
@@ -385,10 +419,20 @@ pub struct RepeatedWord {
     pub col: usize,
 }
 
+/// Result of a repeated-word scan. `truncated` says the
+/// scan stopped at a cap (text size or repeat count) —
+/// proof17: the bare Vec made a capped scan look complete.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RepeatedWordReport {
+    pub repeats: Vec<RepeatedWord>,
+    pub truncated: bool,
+}
+
 /// Find immediately repeated words (case-insensitive, only
 /// whitespace between them, same line). Capped like the
 /// spell scan.
-pub fn find_repeated_words(text: &str) -> Vec<RepeatedWord> {
+pub fn find_repeated_words(text: &str) -> RepeatedWordReport {
+    let mut truncated = text.len() > MAX_SCAN_BYTES;
     let scan = if text.len() > MAX_SCAN_BYTES {
         let mut end = MAX_SCAN_BYTES;
         while end > 0 && !text.is_char_boundary(end) {
@@ -432,9 +476,20 @@ pub fn find_repeated_words(text: &str) -> Vec<RepeatedWord> {
             }
         }
         let word = &scan[start..i];
-        let lower = word.to_lowercase();
+        // Over-long tokens cannot repeat a stored word and
+        // lowercasing them allocates unboundedly; cap the
+        // comparison at a sane word length.
+        let lower = if word.len() > (MAX_WORD_CHARS + 3) * 4 {
+            String::new()
+        } else {
+            word.to_lowercase()
+        };
         if let Some((p, _)) = &prev {
-            if *p == lower && out.len() < MAX_MISSPELLINGS {
+            if !lower.is_empty() && *p == lower && out.len() >= MAX_MISSPELLINGS {
+                truncated = true;
+                break;
+            }
+            if !lower.is_empty() && *p == lower && out.len() < MAX_MISSPELLINGS {
                 let col = if col_cache.0 == line_start && col_cache.1 <= start {
                     col_cache.2 + scan[col_cache.1..start].chars().count()
                 } else {
@@ -451,7 +506,10 @@ pub fn find_repeated_words(text: &str) -> Vec<RepeatedWord> {
         }
         prev = Some((lower, i));
     }
-    out
+    RepeatedWordReport {
+        repeats: out,
+        truncated,
+    }
 }
 
 /// Core vocabulary (see [`Dictionary::builtin`]).
@@ -559,11 +617,11 @@ mod tests {
 
     #[test]
     fn repeated_words_found() {
-        let reps = find_repeated_words("the the editor\nend. End of the\nline line");
+        let reps = find_repeated_words("the the editor\nend. End of the\nline line").repeats;
         assert_eq!(reps.len(), 2);
         assert_eq!(reps[0].word, "the");
         assert_eq!(reps[1].word, "line");
-        assert!(find_repeated_words("no repeats here").is_empty());
+        assert!(find_repeated_words("no repeats here").repeats.is_empty());
     }
 
     #[test]
@@ -942,7 +1000,7 @@ mod user_dictionary_tests {
         // Alternating prefix (no repeats) so the capped
         // findings land at the end of a long line.
         let text = format!("{}{}", "aa bb ".repeat(100_000), "cat ".repeat(600));
-        let repeated = find_repeated_words(&text);
+        let repeated = find_repeated_words(&text).repeats;
         assert_eq!(repeated.len(), 500);
         assert_eq!(repeated[499].col, 600_000 + 500 * 4);
     }

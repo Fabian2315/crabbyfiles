@@ -270,10 +270,16 @@ pub fn sha256_hex(data: &[u8]) -> Res<String> {
     Ok(hex_lower(&sha256(data)?))
 }
 
-/// HMAC-SHA256 (RFC 2104). Keys longer than the 64-byte block
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> Res<[u8; 32]> {
+/// Precomputed HMAC pad states: hashing a long key once
+/// and cloning the pad-fed hashers per message (proof17:
+/// PBKDF2 rehashed a long password every iteration).
+struct HmacKey {
+    inner: Sha256,
+    outer: Sha256,
+}
+
+fn hmac_key(key: &[u8]) -> Res<HmacKey> {
     check_len(key.len(), MAX_HASH_BYTES, "hmac key")?;
-    check_len(message.len(), MAX_HASH_BYTES, "hmac message")?;
     let mut key_block = [0u8; 64];
     if key.len() > 64 {
         key_block[..32].copy_from_slice(&sha256(key)?);
@@ -283,13 +289,27 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> Res<[u8; 32]> {
     let mut inner = Sha256::new();
     let ipad: Vec<u8> = key_block.iter().map(|b| b ^ 0x36).collect();
     inner.update(&ipad)?;
-    inner.update(message)?;
-    let inner_hash = inner.finalize();
     let mut outer = Sha256::new();
     let opad: Vec<u8> = key_block.iter().map(|b| b ^ 0x5c).collect();
     outer.update(&opad)?;
-    outer.update(&inner_hash)?;
-    Ok(outer.finalize())
+    Ok(HmacKey { inner, outer })
+}
+
+impl HmacKey {
+    fn mac(&self, message: &[u8]) -> Res<[u8; 32]> {
+        check_len(message.len(), MAX_HASH_BYTES, "hmac message")?;
+        let mut inner = self.inner.clone();
+        inner.update(message)?;
+        let inner_hash = inner.finalize();
+        let mut outer = self.outer.clone();
+        outer.update(&inner_hash)?;
+        Ok(outer.finalize())
+    }
+}
+
+/// HMAC-SHA256 (RFC 2104). Keys longer than the 64-byte block
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> Res<[u8; 32]> {
+    hmac_key(key)?.mac(message)
 }
 
 /// PBKDF2-HMAC-SHA256 (RFC 8018). Iteration count and output
@@ -309,14 +329,16 @@ pub fn pbkdf2_hmac_sha256(
     }
     let blocks = out_len.div_ceil(32);
     let mut out = Vec::with_capacity(blocks * 32);
+    // Hash a long password once, not per iteration/block.
+    let key = hmac_key(password)?;
     for block in 1..=blocks {
         let mut msg = Vec::with_capacity(salt.len() + 4);
         msg.extend_from_slice(salt);
         msg.extend_from_slice(&(block as u32).to_be_bytes());
-        let mut u = hmac_sha256(password, &msg)?;
+        let mut u = key.mac(&msg)?;
         let mut t = u;
         for _ in 1..iterations {
-            u = hmac_sha256(password, &u)?;
+            u = key.mac(&u)?;
             for i in 0..32 {
                 t[i] ^= u[i];
             }
@@ -3329,8 +3351,11 @@ impl<'a> MdParser<'a> {
                                 .map(|(o, _, _, _)| o == ordered)
                                 .unwrap_or(false))
                     {
-                        item_lines.push(String::new());
-                        i += 1;
+                        // Consume the whole blank run at
+                        // once (proof17: advancing one blank
+                        // rescanned the run each time).
+                        item_lines.resize(item_lines.len() + (j - i), String::new());
+                        i = j;
                         continue;
                     }
                     break;

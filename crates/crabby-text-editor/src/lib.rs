@@ -77,6 +77,8 @@ pub mod piecetable;
 mod proof15;
 #[cfg(test)]
 mod proof16;
+#[cfg(test)]
+mod proof17;
 pub mod prose;
 pub mod quickfix;
 pub mod references;
@@ -187,8 +189,8 @@ pub use prose::{
 pub use snippets::{Snippet, TabStop, TabStopSession};
 pub use sorting::{compare_lines, natural_cmp, SortMode};
 pub use spell::{
-    check_text, find_repeated_words, Dictionary, Misspelling, RepeatedWord, SpellReport,
-    UserDictionary, WordlistReport,
+    check_text, find_repeated_words, Dictionary, Misspelling, RepeatedWord, RepeatedWordReport,
+    SpellReport, UserDictionary, WordlistReport,
 };
 pub use structured::{
     audit_yaml, check_structured, check_xml, format_json, minify_json, parse_json,
