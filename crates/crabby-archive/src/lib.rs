@@ -157,6 +157,8 @@ mod proof2;
 #[cfg(test)]
 mod proof20;
 #[cfg(test)]
+mod proof21;
+#[cfg(test)]
 mod proof3;
 #[cfg(test)]
 mod proof4;
@@ -278,6 +280,188 @@ pub(crate) fn wrapper_decode_cap(archive_len: u64) -> u64 {
         .min(limits.max_total_bytes)
 }
 
+/// Declared uncompressed size of a wrapper stream, where
+/// the format states it without decoding: zstd frame
+/// content size / raw+RLE regenerated sum, xz index
+/// uncompressed sizes. `None` when the format states
+/// nothing (bzip2) or the header walk cannot establish a
+/// total. A declared total past the wrapper decode cap is
+/// a bomb by declaration: refuse before decoding instead
+/// of allocating up to core's 4 GiB decoder cap to learn
+/// the ratio budget refuses it (gzip/LZ4 already cap
+/// during decode; xz/zstd decoders take no cap).
+pub(crate) fn declared_uncompressed_size(kind: ArchiveKind, data: &[u8]) -> Option<u64> {
+    match kind {
+        ArchiveKind::Core(ArchiveFormat::Zstd) => {
+            let mut pos = 0usize;
+            let mut total: u64 = 0;
+            let mut any = false;
+            while pos + 4 <= data.len() {
+                let magic = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+                if (0x184D_2A50..=0x184D_2A5F).contains(&magic) {
+                    let size = data
+                        .get(pos + 4..pos + 8)
+                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)?;
+                    pos = pos.checked_add(8)?.checked_add(size)?;
+                    continue;
+                }
+                if magic != 0xFD2F_B528 {
+                    break;
+                }
+                let descriptor = *data.get(pos + 4)?;
+                let fcs_flag = descriptor >> 6;
+                let single_segment = descriptor & 0x20 != 0;
+                let checksum = descriptor & 0x04 != 0;
+                let dict_len = [0usize, 1, 2, 4][(descriptor & 0x03) as usize];
+                let mut at = pos + 5;
+                if !single_segment {
+                    at += 1;
+                }
+                at += dict_len;
+                let fcs_len = match fcs_flag {
+                    0 => usize::from(single_segment),
+                    1 => 2,
+                    2 => 4,
+                    _ => 8,
+                };
+                let mut content_size: Option<u64> = None;
+                if fcs_len > 0 {
+                    let bytes = data.get(at..at + fcs_len)?;
+                    let mut value = 0u64;
+                    for (i, b) in bytes.iter().enumerate() {
+                        value |= (*b as u64) << (8 * i);
+                    }
+                    content_size = Some(if fcs_flag == 1 { value + 256 } else { value });
+                }
+                at += fcs_len;
+                let mut regenerated: u64 = 0;
+                let mut regenerated_known = true;
+                loop {
+                    let header = data.get(at..at + 3)?;
+                    let value = u32::from_le_bytes([header[0], header[1], header[2], 0]);
+                    let last = value & 1 != 0;
+                    let block_type = (value >> 1) & 0x3;
+                    let block_size = (value >> 3) as u64;
+                    at += 3;
+                    match block_type {
+                        0 | 1 => regenerated = regenerated.saturating_add(block_size),
+                        2 => regenerated_known = false,
+                        _ => return None,
+                    }
+                    let carried = match block_type {
+                        0 | 2 => block_size as usize,
+                        _ => 1,
+                    };
+                    at = at.checked_add(carried).filter(|&e| e <= data.len())?;
+                    if last {
+                        break;
+                    }
+                }
+                if checksum {
+                    at += 4;
+                }
+                total = total.saturating_add(content_size.unwrap_or(0).max(if regenerated_known {
+                    regenerated
+                } else {
+                    0
+                }));
+                any = true;
+                pos = at;
+            }
+            any.then_some(total)
+        }
+        ArchiveKind::Core(ArchiveFormat::Xz) => {
+            // Sum index uncompressed sizes over every
+            // CRC-valid footer (concatenated streams).
+            let mut total: u64 = 0;
+            let mut any = false;
+            if data.len() < 32 {
+                return None;
+            }
+            for at in 12..=data.len() - 12 {
+                if &data[at + 10..at + 12] != b"YZ"
+                    || crate::strict::crc32(&data[at + 4..at + 10])
+                        != u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
+                {
+                    continue;
+                }
+                let backward =
+                    u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()) as usize;
+                let index_size = (backward + 1) * 4;
+                let Some(start) = at.checked_sub(index_size).filter(|&st| st >= 12) else {
+                    continue;
+                };
+                if data[start] != 0
+                    || crate::strict::crc32(&data[start..at - 4])
+                        != u32::from_le_bytes(data[at - 4..at].try_into().unwrap())
+                {
+                    continue;
+                }
+                // Index: indicator, record count, then
+                // (unpadded, uncompressed) VLI pairs.
+                let mut pos = start + 1;
+                let read_vli = |pos: &mut usize| -> Option<u64> {
+                    let mut value: u64 = 0;
+                    let mut shift = 0u32;
+                    loop {
+                        let byte = *data.get(*pos)?;
+                        *pos += 1;
+                        if shift >= 63 {
+                            return None;
+                        }
+                        value |= ((byte & 0x7f) as u64) << shift;
+                        shift += 7;
+                        if byte & 0x80 == 0 {
+                            return Some(value);
+                        }
+                    }
+                };
+                let Some(records) = read_vli(&mut pos) else {
+                    continue;
+                };
+                let mut stream_total: u64 = 0;
+                let mut ok = records <= 1_000_000;
+                for _ in 0..records.min(1_000_000) {
+                    if read_vli(&mut pos).is_none() {
+                        ok = false;
+                        break;
+                    }
+                    match read_vli(&mut pos) {
+                        Some(uncompressed) => {
+                            stream_total = stream_total.saturating_add(uncompressed)
+                        }
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    total = total.saturating_add(stream_total);
+                    any = true;
+                }
+            }
+            any.then_some(total)
+        }
+        _ => None,
+    }
+}
+
+/// Refuse a wrapper stream whose declared uncompressed
+/// size already exceeds the ratio-bounded decode cap.
+pub(crate) fn refuse_declared_bomb(kind: ArchiveKind, data: &[u8]) -> Result<()> {
+    if let Some(declared) = declared_uncompressed_size(kind, data) {
+        let cap = wrapper_decode_cap(data.len() as u64);
+        if declared > cap {
+            return Err(ArchiveError::LimitExceeded(format!(
+                "declared uncompressed size {declared} exceeds the decompression ratio budget for {} archive byte(s); refusing before decoding",
+                data.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Invisible format characters: bidi/zero-width controls,
 /// tag characters, deprecated format controls, soft hyphen,
 /// combining grapheme joiner, Hangul fillers, and
@@ -288,7 +472,8 @@ pub(crate) fn wrapper_decode_cap(archive_len: u64) -> u64 {
 /// and a metadata line carrying one smuggles text.
 pub fn is_invisible_format(c: char) -> bool {
     matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}'
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{06dd}'
+        | '\u{2800}' | '\u{302e}' | '\u{302f}'
         | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
         | '\u{180b}'..='\u{180f}'
         | '\u{200b}'..='\u{200f}'
@@ -521,6 +706,12 @@ pub(crate) fn cab_shape_warnings(data: &[u8]) -> Vec<String> {
         // Folder records follow the header plus any
         // prev/next names (reserved-area cabinets, flag
         // 0x0004, keep their own layout and are skipped).
+        if flags & 0x0004 != 0 {
+            warnings.push(
+                "cabinet reserved-area flag set; reserved header/folder/data areas are not judged here"
+                    .to_string(),
+            );
+        }
         let mut folder_at = 36usize;
         let mut layout_ok = flags & 0x0004 == 0;
         if layout_ok {
@@ -554,6 +745,18 @@ pub(crate) fn cab_shape_warnings(data: &[u8]) -> Vec<String> {
                 let (Some(coff), Some(blocks)) = (u32at(at), u16at(at + 4)) else {
                     break;
                 };
+                // typeCompress: low 5 bits are the type
+                // (0 stored, 1 MSZIP, 2 Quantum, 3 LZX);
+                // parameter bits are defined only for
+                // Quantum/LZX.
+                if let Some(compress) = u16at(at + 6) {
+                    let kind = compress & 0x001f;
+                    if kind > 3 || (kind <= 1 && compress & !0x001f != 0) {
+                        warnings.push(format!(
+                            "cabinet folder compression type {compress:#06x} is reserved or carries undefined parameter bits"
+                        ));
+                    }
+                }
                 data_starts.push(coff as usize);
                 let mut at = coff as usize;
                 let mut total_uncomp: u64 = 0;
@@ -563,6 +766,11 @@ pub(crate) fn cab_shape_warnings(data: &[u8]) -> Vec<String> {
                     else {
                         break;
                     };
+                    if cb_uncomp > 32768 {
+                        warnings.push(format!(
+                            "cabinet data block uncompressed size {cb_uncomp} exceeds the 32 KiB block maximum"
+                        ));
+                    }
                     total_uncomp += cb_uncomp as u64;
                     if checksum != 0 {
                         // Cabinet checksum: XOR of LE u32
@@ -618,6 +826,14 @@ pub(crate) fn cab_shape_warnings(data: &[u8]) -> Vec<String> {
                     || dos_time & 0x1f > 29
                 {
                     warnings.push("cabinet entry DOS date/time is out of range".to_string());
+                }
+                if attribs & 0x0080 != 0
+                    && std::str::from_utf8(&data[at + 16..at + 16 + name_end]).is_err()
+                {
+                    warnings.push(
+                        "cabinet entry name is not valid UTF-8 but the UTF-8 attribute is set (encoding lie)"
+                            .to_string(),
+                    );
                 }
                 if attribs & !0x00e7 != 0 {
                     warnings.push(format!(
@@ -949,11 +1165,25 @@ pub(crate) fn lz4_shape_warnings(data: &[u8]) -> Vec<String> {
                         break;
                     }
                 }
-                let Some(size) = u32at(data, pos) else { break };
+                let Some(size) = u32at(data, pos) else {
+                    warnings
+                        .push("truncated legacy LZ4 frame: block size is cut short".to_string());
+                    pos = data.len();
+                    break;
+                };
                 pos += 4;
+                if size > 8 * 1024 * 1024 {
+                    warnings.push(format!(
+                        "legacy LZ4 block size {size} exceeds the 8 MiB legacy block maximum"
+                    ));
+                }
                 match pos.checked_add(size as usize).filter(|&e| e <= data.len()) {
                     Some(end) => pos = end,
                     None => {
+                        warnings.push(
+                            "truncated legacy LZ4 frame: block payload runs past end of file"
+                                .to_string(),
+                        );
                         pos = data.len();
                         break;
                     }
@@ -1005,6 +1235,9 @@ pub(crate) fn gzip_shape_warnings(data: &[u8]) -> Vec<String> {
         }
         let flags = data[pos + 3];
         if flags & 0xe0 != 0 {
+            if members >= 1 {
+                warnings.push("later gzip member sets a reserved flag bit".to_string());
+            }
             break;
         }
         let mut at = pos + 10;
@@ -1149,6 +1382,23 @@ pub(crate) fn gzip_shape_warnings(data: &[u8]) -> Vec<String> {
             }
         }
         if flags & 0x02 != 0 {
+            // FHCRC is the low 16 bits of the header CRC32;
+            // a lie in a later member hid behind the walk
+            // simply skipping the two bytes.
+            if members >= 1 {
+                if let Some(stored) = data
+                    .get(at..at + 2)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                {
+                    let expected = (crate::strict::crc32(&data[pos..at]) & 0xffff) as u16;
+                    if stored != expected {
+                        warnings.push(
+                            "later gzip member header CRC (FHCRC) does not match the header"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
             at += 2;
         }
         if at >= data.len() {
@@ -1162,6 +1412,23 @@ pub(crate) fn gzip_shape_warnings(data: &[u8]) -> Vec<String> {
             Ok((decoded, consumed)) => {
                 decoded_total = decoded_total.saturating_add(decoded.len() as u64);
                 members += 1;
+                // Trailer CRC32/ISIZE are knowable from the
+                // inflated bytes the walk already holds.
+                if let Some(trailer) = data.get(at + consumed..at + consumed + 8) {
+                    let stored_crc = u32::from_le_bytes(trailer[0..4].try_into().unwrap());
+                    let stored_isize = u32::from_le_bytes(trailer[4..8].try_into().unwrap());
+                    if stored_crc != crate::strict::crc32(&decoded) {
+                        warnings.push(
+                            "gzip member trailer CRC32 does not match the decoded bytes"
+                                .to_string(),
+                        );
+                    }
+                    if stored_isize != (decoded.len() as u64 & 0xffff_ffff) as u32 {
+                        warnings.push(
+                            "gzip member trailer ISIZE does not match the decoded size".to_string(),
+                        );
+                    }
+                }
                 pos = at + consumed + 8; // CRC32 + ISIZE trailer
                 if pos > data.len() {
                     // Deflate body ended but the trailer is
@@ -1196,6 +1463,76 @@ pub(crate) fn gzip_shape_warnings(data: &[u8]) -> Vec<String> {
 /// silent), concatenated frames, and trailing bytes. Frame
 /// walk over headers/block sizes only; any inconsistency
 /// stops the walk (the decoder refuses such streams).
+/// xxHash64, for the zstd content checksum (low 32 bits
+/// of xxh64(content, 0) >> 11, per RFC 8878).
+fn xxh64(data: &[u8], seed: u64) -> u64 {
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P3: u64 = 0x1656_67B1_9E37_79F9;
+    const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+    const P5: u64 = 0x27D4_EB2F_1656_67C5;
+    fn round(acc: u64, lane: u64) -> u64 {
+        acc.wrapping_add(lane.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1)
+    }
+    fn merge(acc: u64, val: u64) -> u64 {
+        let val = round(0, val);
+        (acc ^ val).wrapping_mul(P1).wrapping_add(P4)
+    }
+    let lane64 = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+    let mut pos = 0usize;
+    let mut hash = if data.len() >= 32 {
+        let mut v = [
+            seed.wrapping_add(P1).wrapping_add(P2),
+            seed.wrapping_add(P2),
+            seed,
+            seed.wrapping_sub(P1),
+        ];
+        while pos + 32 <= data.len() {
+            for (i, acc) in v.iter_mut().enumerate() {
+                *acc = round(*acc, lane64(pos + i * 8));
+            }
+            pos += 32;
+        }
+        let mut hash = v[0]
+            .rotate_left(1)
+            .wrapping_add(v[1].rotate_left(7))
+            .wrapping_add(v[2].rotate_left(12))
+            .wrapping_add(v[3].rotate_left(18));
+        for acc in v {
+            hash = merge(hash, acc);
+        }
+        hash
+    } else {
+        seed.wrapping_add(P5)
+    };
+    hash = hash.wrapping_add(data.len() as u64);
+    while pos + 8 <= data.len() {
+        let k = round(0, lane64(pos));
+        hash ^= k;
+        hash = hash.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+        pos += 8;
+    }
+    if pos + 4 <= data.len() {
+        let lane = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as u64;
+        hash ^= lane.wrapping_mul(P1);
+        hash = hash.rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
+        pos += 4;
+    }
+    while pos < data.len() {
+        hash ^= (data[pos] as u64).wrapping_mul(P5);
+        hash = hash.rotate_left(11).wrapping_mul(P1);
+        pos += 1;
+    }
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(P2);
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(P3);
+    hash ^= hash >> 32;
+    hash
+}
+
 pub(crate) fn zstd_shape_warnings(data: &[u8]) -> Vec<String> {
     const MAGIC: u32 = 0xFD2F_B528;
     let u32at = |pos: usize| -> Option<u32> {
@@ -1254,6 +1591,11 @@ pub(crate) fn zstd_shape_warnings(data: &[u8]) -> Vec<String> {
                 let exponent = (window_desc >> 3) as u32;
                 let mantissa = (window_desc & 0x07) as u64;
                 let window_log = 10 + exponent;
+                if window_log > 31 {
+                    warnings.push(format!(
+                        "zstd window descriptor declares windowLog {window_log}, past the format maximum 31 (absurd window)"
+                    ));
+                }
                 let window_base = 1u64 << window_log.min(63);
                 window_size = Some(window_base + (window_base / 8) * mantissa);
             }
@@ -1275,6 +1617,11 @@ pub(crate) fn zstd_shape_warnings(data: &[u8]) -> Vec<String> {
                     warnings.push(format!(
                         "zstd frame requires an external dictionary (dictionary id {dict_id})"
                     ));
+                } else {
+                    warnings.push(
+                        "zstd frame dictionary-id flag set but the dictionary id is zero"
+                            .to_string(),
+                    );
                 }
             }
         }
@@ -1317,6 +1664,10 @@ pub(crate) fn zstd_shape_warnings(data: &[u8]) -> Vec<String> {
         let mut frame_ok = true;
         let mut regenerated: u64 = 0;
         let mut regenerated_known = true;
+        // Raw/RLE content is knowable without decoding;
+        // retained (bounded) for the content checksum.
+        let mut known_content: Vec<u8> = Vec::new();
+        let mut content_known = true;
         loop {
             let Some(header) = data.get(at..at + 3) else {
                 warnings.push("truncated zstd frame: block header is cut short".to_string());
@@ -1358,7 +1709,20 @@ pub(crate) fn zstd_shape_warnings(data: &[u8]) -> Vec<String> {
                 }
             };
             match at.checked_add(carried).filter(|&e| e <= data.len()) {
-                Some(end) => at = end,
+                Some(end) => {
+                    if content_known {
+                        let fits =
+                            known_content.len() as u64 + block_size as u64 <= 16 * 1024 * 1024;
+                        match block_type {
+                            0 if fits => known_content.extend_from_slice(&data[at..end]),
+                            1 if fits => {
+                                known_content.resize(known_content.len() + block_size, data[at])
+                            }
+                            _ => content_known = false,
+                        }
+                    }
+                    at = end;
+                }
                 None => {
                     warnings.push(
                         "truncated zstd frame: block payload runs past end of file".to_string(),
@@ -1390,7 +1754,32 @@ pub(crate) fn zstd_shape_warnings(data: &[u8]) -> Vec<String> {
                 }
             }
         }
+        // Declared/regenerated size past the wrapper ratio
+        // cap is a bomb by declaration; name it at probe
+        // time, not only after a full decode.
+        let declared_total =
+            content_size
+                .unwrap_or(0)
+                .max(if regenerated_known { regenerated } else { 0 });
+        if declared_total > wrapper_decode_cap(data.len() as u64) {
+            warnings.push(format!(
+                "zstd declared content size {declared_total} exceeds the decompression ratio budget for {} archive byte(s)",
+                data.len()
+            ));
+        }
         if checksum {
+            if content_known {
+                if let Some(stored) = data
+                    .get(at..at + 4)
+                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                {
+                    let expected = ((xxh64(&known_content, 0) >> 11) & 0xffff_ffff) as u32;
+                    if stored != expected {
+                        warnings
+                            .push("zstd content checksum does not match the content".to_string());
+                    }
+                }
+            }
             at += 4;
         }
         if at > data.len() {
@@ -1436,6 +1825,7 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
     let mut pos = 0usize;
     let mut warnings = Vec::new();
     let mut header_flags: Option<[u8; 2]> = None;
+    let mut magic_positions: Vec<usize> = Vec::new();
     // A stream magic at offset 0 with a bad header CRC is
     // a corrupt header, not "no stream here".
     if data.len() >= 12
@@ -1450,6 +1840,7 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
                 == u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap())
         {
             streams += 1;
+            magic_positions.push(pos);
             // Stream flags: first byte reserved-zero, second
             // is the check type (0 none, 1 CRC32, 4 CRC64,
             // 0x0a SHA-256); anything else is reserved.
@@ -1532,6 +1923,182 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
             }
         }
     }
+    // Block header of the first stream: size indicator,
+    // flags (compressed/uncompressed size present, filter
+    // count), filter ids/props, zero padding, CRC32. An
+    // unknown filter or a CRC lie was silent at probe time
+    // and only refused at decode.
+    if streams >= 1 && data.len() > 12 && data[12] != 0 {
+        let header_size = (data[12] as usize + 1) * 4;
+        if let Some(header) = data.get(12..12 + header_size) {
+            if header_size >= 8 {
+                let stored = u32::from_le_bytes(header[header_size - 4..].try_into().unwrap());
+                if crate::strict::crc32(&header[..header_size - 4]) != stored {
+                    warnings
+                        .push("xz block header CRC32 does not match the block header".to_string());
+                }
+            }
+            let flags = header.get(1).copied().unwrap_or(0);
+            if flags & 0x3c != 0 {
+                warnings.push(format!(
+                    "xz block header flags {flags:#04x} set reserved bits"
+                ));
+            }
+            let filter_count = (flags & 0x03) as usize + 1;
+            let mut at = 2usize;
+            let read_vli = |header: &[u8], at: &mut usize| -> Option<u64> {
+                let mut value: u64 = 0;
+                let mut shift = 0u32;
+                loop {
+                    let byte = *header.get(*at)?;
+                    *at += 1;
+                    if shift >= 63 {
+                        return None;
+                    }
+                    value |= ((byte & 0x7f) as u64) << shift;
+                    shift += 7;
+                    if byte & 0x80 == 0 {
+                        return Some(value);
+                    }
+                }
+            };
+            if flags & 0x40 != 0 {
+                let _ = read_vli(header, &mut at);
+            }
+            if flags & 0x80 != 0 {
+                let _ = read_vli(header, &mut at);
+            }
+            for _ in 0..filter_count {
+                let Some(filter_id) = read_vli(header, &mut at) else {
+                    break;
+                };
+                // Delta, BCJ family, ARM64, LZMA2, LZMA1.
+                if !matches!(filter_id, 0x01 | 0x04..=0x0a | 0x21 | 0x4000_0000_0000_0001) {
+                    warnings.push(format!(
+                        "xz block header names unknown filter id {filter_id:#x}"
+                    ));
+                }
+                let Some(props_size) = read_vli(header, &mut at) else {
+                    break;
+                };
+                at = at.saturating_add(props_size as usize);
+            }
+            if at < header_size.saturating_sub(4)
+                && header[at..header_size - 4].iter().any(|&b| b != 0)
+            {
+                warnings.push("xz block header padding is non-zero".to_string());
+            }
+        }
+    }
+    // Index validation beyond its CRC: canonical VLIs,
+    // record count, zero padding, declared uncompressed
+    // total against the ratio budget.
+    if streams >= 1 && data.len() >= 32 {
+        let at = data.len() - 12;
+        // Only judge the index when the file actually ends
+        // with this stream's footer (trailing/padding
+        // shapes are judged above).
+        if &data[at + 10..at + 12] == b"YZ"
+            && crate::strict::crc32(&data[at + 4..at + 10])
+                == u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
+        {
+            let backward = u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()) as usize;
+            let index_size = (backward + 1) * 4;
+            if let Some(start) = at.checked_sub(index_size).filter(|&st| st >= 12) {
+                if data[start] == 0
+                    && crate::strict::crc32(&data[start..at - 4])
+                        == u32::from_le_bytes(data[at - 4..at].try_into().unwrap())
+                {
+                    let mut pos = start + 1;
+                    let mut noncanonical = false;
+                    let mut read_vli = |pos: &mut usize| -> Option<u64> {
+                        let mut value: u64 = 0;
+                        let mut shift = 0u32;
+                        let mut bytes = 0usize;
+                        loop {
+                            let byte = *data.get(*pos)?;
+                            *pos += 1;
+                            bytes += 1;
+                            if shift >= 63 {
+                                return None;
+                            }
+                            value |= ((byte & 0x7f) as u64) << shift;
+                            shift += 7;
+                            if byte & 0x80 == 0 {
+                                // Canonical VLI: the most
+                                // significant group is never
+                                // zero in a multi-byte form.
+                                if bytes > 1 && byte == 0 {
+                                    noncanonical = true;
+                                }
+                                return Some(value);
+                            }
+                        }
+                    };
+                    if let Some(records) = read_vli(&mut pos) {
+                        if records == 0 && start > 12 {
+                            warnings.push(
+                                "xz index declares zero records but block data precedes it"
+                                    .to_string(),
+                            );
+                        }
+                        let mut declared: u64 = 0;
+                        for _ in 0..records.min(1_000_000) {
+                            if read_vli(&mut pos).is_none() {
+                                break;
+                            }
+                            match read_vli(&mut pos) {
+                                Some(uncompressed) => {
+                                    declared = declared.saturating_add(uncompressed)
+                                }
+                                None => break,
+                            }
+                        }
+                        if noncanonical {
+                            warnings.push(
+                                "xz index uses a non-canonical variable-length integer".to_string(),
+                            );
+                        }
+                        if pos < at - 4 && data[pos..at - 4].iter().any(|&b| b != 0) {
+                            warnings.push("xz index padding is non-zero".to_string());
+                        }
+                        if declared > wrapper_decode_cap(data.len() as u64) {
+                            warnings.push(format!(
+                                "xz declared uncompressed size {declared} exceeds the decompression ratio budget for {} archive byte(s)",
+                                data.len()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Stream padding between concatenated streams: zero
+    // bytes to a 4-byte boundary, nothing else.
+    for &magic_at in magic_positions.iter().skip(1) {
+        // Find the preceding stream footer (valid CRC).
+        let mut footer_end = None;
+        if magic_at >= 12 {
+            for at in (12..=magic_at - 12).rev() {
+                if &data[at + 10..at + 12] == b"YZ"
+                    && crate::strict::crc32(&data[at + 4..at + 10])
+                        == u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
+                {
+                    footer_end = Some(at + 12);
+                    break;
+                }
+            }
+        }
+        if let Some(end) = footer_end {
+            let padding = &data[end..magic_at];
+            if !padding.is_empty() && !(padding.len() % 4 == 0 && padding.iter().all(|&b| b == 0)) {
+                warnings.push(format!(
+                    "xz stream padding between streams is {} byte(s) and not zero padding to a 4-byte boundary",
+                    padding.len()
+                ));
+            }
+        }
+    }
     warnings
 }
 
@@ -1570,6 +2137,22 @@ pub(crate) fn bzip2_shape_warnings(data: &[u8]) -> Vec<String> {
                 warnings.push(
                     "bzip2 randomised block bit set (deprecated; readers split on it)".to_string(),
                 );
+            }
+            // origPtr: 24 bits after the randomised bit,
+            // must point inside the block (level * 100k).
+            if &data[pos + 4..pos + 10] == BLOCK_MAGIC {
+                if let Some(bytes) = data.get(pos + 14..pos + 18) {
+                    let orig_ptr = (((bytes[0] & 0x7f) as u32) << 17)
+                        | ((bytes[1] as u32) << 9)
+                        | ((bytes[2] as u32) << 1)
+                        | ((bytes[3] >> 7) as u32);
+                    let block_max = (data[pos + 3] - b'0') as u32 * 100_000;
+                    if orig_ptr >= block_max {
+                        warnings.push(format!(
+                            "bzip2 block pointer (origPtr {orig_ptr}) is outside the {block_max}-byte block"
+                        ));
+                    }
+                }
             }
             pos += 10;
         } else {
@@ -1616,6 +2199,18 @@ pub(crate) fn bzip2_shape_warnings(data: &[u8]) -> Vec<String> {
             }
         }
     }
+    // Combined/block CRC verification for small streams:
+    // the decoder checks them, the probe did not. Bounded
+    // input so shape judging never becomes a decode bomb;
+    // larger streams are the decoder's to judge at open.
+    if streams >= 1 && data.len() <= 256 * 1024 {
+        if let Err(e) = crabby_core::bzip2::decode_bzip2(data) {
+            let text = e.to_string().to_lowercase();
+            if text.contains("crc") || text.contains("checksum") {
+                warnings.push("bzip2 combined CRC does not match the decoded blocks".to_string());
+            }
+        }
+    }
     warnings
 }
 
@@ -1639,17 +2234,48 @@ pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
     }
     let next_offset = u64::from_le_bytes(data[12..20].try_into().unwrap());
     let next_size = u64::from_le_bytes(data[20..28].try_into().unwrap());
-    if let Some(extent) = 32u64
+    if next_size == 0 {
+        warnings
+            .push("7z next header is empty (zero size): no header structure follows".to_string());
+    }
+    match 32u64
         .checked_add(next_offset)
         .and_then(|v| v.checked_add(next_size))
     {
-        if extent < data.len() as u64 {
-            warnings.push(format!(
-                "{} trailing byte(s) after the 7z archive extent (not part of the archive)",
-                data.len() as u64 - extent
-            ));
-        } else if extent > data.len() as u64 {
-            warnings.push("truncated 7z archive: next header runs past end of file".to_string());
+        Some(extent) => {
+            if extent < data.len() as u64 {
+                warnings.push(format!(
+                    "{} trailing byte(s) after the 7z archive extent (not part of the archive)",
+                    data.len() as u64 - extent
+                ));
+            } else if extent > data.len() as u64 {
+                warnings
+                    .push("truncated 7z archive: next header runs past end of file".to_string());
+            } else if next_size > 0 {
+                // NextHeaderCRC (bytes 28..32) checks the
+                // next-header bytes; it was never verified.
+                let start = (32 + next_offset) as usize;
+                if let Some(next_header) = data.get(start..extent as usize) {
+                    let stored = u32::from_le_bytes(data[28..32].try_into().unwrap());
+                    if crate::strict::crc32(next_header) != stored {
+                        warnings.push(
+                            "7z next-header CRC32 does not match the next header".to_string(),
+                        );
+                    }
+                    if !matches!(next_header.first(), Some(0x01) | Some(0x17)) {
+                        warnings.push(format!(
+                            "7z next header starts with unknown header id {:#04x}",
+                            next_header.first().copied().unwrap_or(0)
+                        ));
+                    }
+                }
+            }
+        }
+        None => {
+            warnings.push(
+                "truncated 7z archive: next-header extent overflows (offset/size past end of file)"
+                    .to_string(),
+            );
         }
     }
     warnings
@@ -1659,13 +2285,20 @@ pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
 /// (RAR5 type 5 / RAR4 0x7b), by a bounded block walk.
 pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
     let mut warnings = Vec::new();
-    fn vint(data: &[u8], at: &mut usize) -> Option<u64> {
+    // Vint with canonical-form judging: a multi-byte form
+    // whose most significant group is zero is overlong.
+    fn vint(data: &[u8], at: &mut usize, noncanonical: &mut bool) -> Option<u64> {
         let mut value: u64 = 0;
+        let mut bytes = 0usize;
         for shift in (0..64).step_by(7) {
             let byte = *data.get(*at)?;
             *at += 1;
+            bytes += 1;
             value |= ((byte & 0x7f) as u64) << shift;
             if byte & 0x80 == 0 {
+                if bytes > 1 && byte == 0 {
+                    *noncanonical = true;
+                }
                 return Some(value);
             }
         }
@@ -1673,28 +2306,54 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
     }
     if data.starts_with(b"Rar!\x1a\x07\x01\x00") {
         let mut at = 8usize;
+        let mut saw_end = false;
+        let mut noncanonical = false;
         for _ in 0..100_000 {
             let block_start = at;
+            let Some(stored_crc) = data
+                .get(at..at + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            else {
+                break;
+            };
             at += 4; // header CRC
-            let Some(header_size) = vint(data, &mut at) else {
+            let Some(header_size) = vint(data, &mut at, &mut noncanonical) else {
                 break;
             };
             let header_end = at.saturating_add(header_size as usize);
-            if header_end > data.len() {
+            if header_end > data.len() || header_size < 2 {
                 break;
             }
+            // Header CRC32 covers the header-size field
+            // through the end of the header.
+            if crate::strict::crc32(&data[block_start + 4..header_end]) != stored_crc {
+                warnings.push("RAR header CRC32 does not match the block header".to_string());
+            }
             let mut fields = at;
-            let Some(header_type) = vint(data, &mut fields) else {
+            let Some(header_type) = vint(data, &mut fields, &mut noncanonical) else {
                 break;
             };
-            let Some(flags) = vint(data, &mut fields) else {
+            let Some(flags) = vint(data, &mut fields, &mut noncanonical) else {
                 break;
             };
-            if flags & 0x0001 != 0 && vint(data, &mut fields).is_none() {
+            if !matches!(header_type, 1..=5) {
+                warnings.push(format!(
+                    "RAR unknown header type {header_type} (not main/file/service/encryption/end)"
+                ));
+            }
+            if header_type == 4 {
+                warnings.push(
+                    "RAR encryption header present: archive headers are encrypted".to_string(),
+                );
+            }
+            if flags & !0x007f != 0 {
+                warnings.push(format!("RAR header flags {flags:#x} set reserved bits"));
+            }
+            if flags & 0x0001 != 0 && vint(data, &mut fields, &mut noncanonical).is_none() {
                 break;
             }
             let data_size = if flags & 0x0002 != 0 {
-                match vint(data, &mut fields) {
+                match vint(data, &mut fields, &mut noncanonical) {
                     Some(v) => v as usize,
                     None => break,
                 }
@@ -1707,6 +2366,7 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
             }
             at = block_end;
             if header_type == 5 {
+                saw_end = true;
                 if at < data.len() {
                     warnings.push(format!(
                         "{} trailing byte(s) after the RAR end block (not part of the archive)",
@@ -1716,17 +2376,37 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                 break;
             }
         }
+        if noncanonical {
+            warnings.push(
+                "RAR header uses a non-canonical variable-length integer (overlong vint)"
+                    .to_string(),
+            );
+        }
+        if !saw_end {
+            warnings.push("truncated RAR archive: no end block found (incomplete)".to_string());
+        }
     } else if data.starts_with(b"Rar!\x1a\x07\x00") {
         let mut at = 7usize;
+        let mut saw_end = false;
         for _ in 0..100_000 {
             if at + 7 > data.len() {
                 break;
             }
+            let stored_crc = u16::from_le_bytes(data[at..at + 2].try_into().unwrap());
             let header_type = data[at + 2];
             let flags = u16::from_le_bytes(data[at + 3..at + 5].try_into().unwrap());
             let size = u16::from_le_bytes(data[at + 5..at + 7].try_into().unwrap()) as usize;
-            if size < 7 {
+            if size < 7 || at + size > data.len() {
                 break;
+            }
+            // HEAD_CRC is the low 16 bits of the CRC32 of
+            // the header from HEAD_TYPE to its end.
+            let actual = (crate::strict::crc32(&data[at + 2..at + size]) & 0xffff) as u16;
+            if actual != stored_crc {
+                warnings.push("RAR header CRC does not match the block header".to_string());
+            }
+            if !matches!(header_type, 0x73..=0x7b) {
+                warnings.push(format!("RAR unknown header type {header_type:#04x}"));
             }
             let add = if flags & 0x8000 != 0 {
                 match data.get(at + 7..at + 11) {
@@ -1742,6 +2422,7 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
             }
             at = block_end;
             if header_type == 0x7b {
+                saw_end = true;
                 if at < data.len() {
                     warnings.push(format!(
                         "{} trailing byte(s) after the RAR end block (not part of the archive)",
@@ -1751,6 +2432,196 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                 break;
             }
         }
+        if !saw_end {
+            warnings.push("truncated RAR archive: no end block found (incomplete)".to_string());
+        }
+    }
+    // One warning per hostile block over a 100k-block
+    // archive flooded every surface; cap with tail counted.
+    const MAX_SHAPE_WARNINGS: usize = 32;
+    if warnings.len() > MAX_SHAPE_WARNINGS {
+        let more = warnings.len() - MAX_SHAPE_WARNINGS;
+        warnings.truncate(MAX_SHAPE_WARNINGS);
+        warnings.push(format!(
+            "... and {more} more RAR shape warning(s) (truncated)"
+        ));
+    }
+    warnings
+}
+
+/// DEB member-layout shape: `debian-binary` first with a
+/// known format version, one control and one data member
+/// with known compression, no unknown members. The ar
+/// walk alone called every layout plain.
+pub(crate) fn deb_shape_warnings(data: &[u8]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !data.starts_with(b"!<arch>\n") {
+        return warnings;
+    }
+    // Bounded member walk (name, body range).
+    let mut members: Vec<(String, usize, usize)> = Vec::new();
+    let mut pos = 8usize;
+    while pos + 60 <= data.len() && members.len() <= 1024 {
+        let header = &data[pos..pos + 60];
+        if &header[58..60] != b"`\n" {
+            break;
+        }
+        let name = String::from_utf8_lossy(&header[0..16])
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let size_text = String::from_utf8_lossy(&header[48..58]);
+        let Ok(size) = size_text.trim().parse::<usize>() else {
+            break;
+        };
+        let body_at = pos + 60;
+        let Some(body_end) = body_at.checked_add(size).filter(|&e| e <= data.len()) else {
+            break;
+        };
+        members.push((name, body_at, body_end));
+        pos = body_end + (size % 2);
+    }
+    if !members.iter().any(|(n, _, _)| n == "debian-binary") {
+        return warnings;
+    }
+    if members
+        .first()
+        .is_some_and(|(n, _, _)| n != "debian-binary")
+    {
+        warnings.push(
+            "DEB debian-binary member is not first (member order is not a package layout)"
+                .to_string(),
+        );
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for (name, body_at, body_end) in &members {
+        let base = name.as_str();
+        let kind = if base == "debian-binary" {
+            let version = String::from_utf8_lossy(&data[*body_at..*body_end]);
+            if version.trim() != "2.0" {
+                warnings.push(format!(
+                    "DEB debian-binary format version {:?} is not 2.0",
+                    version.trim()
+                ));
+            }
+            "debian-binary"
+        } else if base.starts_with("control.tar") {
+            if !matches!(
+                base,
+                "control.tar"
+                    | "control.tar.gz"
+                    | "control.tar.xz"
+                    | "control.tar.bz2"
+                    | "control.tar.zst"
+                    | "control.tar.lzma"
+            ) {
+                warnings.push(format!(
+                    "DEB control member {base:?} uses an unknown compression"
+                ));
+            }
+            "control"
+        } else if base.starts_with("data.tar") {
+            if !matches!(
+                base,
+                "data.tar"
+                    | "data.tar.gz"
+                    | "data.tar.xz"
+                    | "data.tar.bz2"
+                    | "data.tar.zst"
+                    | "data.tar.lzma"
+                    | "data.tar.lz4"
+            ) {
+                warnings.push(format!(
+                    "DEB data member {base:?} uses an unknown compression"
+                ));
+            }
+            "data"
+        } else if base.starts_with("_gpg") || base.starts_with("_") {
+            "signature"
+        } else {
+            warnings.push(format!(
+                "DEB unknown member {base:?} (not interpreted as package content)"
+            ));
+            "unknown"
+        };
+        if seen.contains(&kind) && kind != "signature" {
+            warnings.push(format!(
+                "DEB duplicate {kind} member {base:?} (readers split on which one counts)"
+            ));
+        }
+        seen.push(kind);
+    }
+    warnings
+}
+
+/// RPM lead shape: major version, package type, OS and
+/// signature type, reserved bytes. Header metadata
+/// judging starts after the lead; a forged lead was silent.
+pub(crate) fn rpm_shape_warnings(data: &[u8]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if data.len() < 96 || !data.starts_with(&[0xed, 0xab, 0xee, 0xdb]) {
+        return warnings;
+    }
+    if !matches!(data[4], 3 | 4) {
+        warnings.push(format!("RPM lead major version {} is not 3 or 4", data[4]));
+    }
+    let lead_type = u16::from_be_bytes(data[6..8].try_into().unwrap());
+    if lead_type > 1 {
+        warnings.push(format!(
+            "RPM lead type {lead_type} is not binary (0) or source (1)"
+        ));
+    }
+    let os_num = u16::from_be_bytes(data[78..80].try_into().unwrap());
+    if os_num > 21 {
+        warnings.push(format!("RPM lead OS number {os_num} is unassigned"));
+    }
+    let sig_type = u16::from_be_bytes(data[80..82].try_into().unwrap());
+    if sig_type != 5 {
+        warnings.push(format!(
+            "RPM lead signature type {sig_type} is not 5 (header signature)"
+        ));
+    }
+    if data[82..96].iter().any(|&b| b != 0) {
+        warnings.push("RPM lead reserved bytes are non-zero".to_string());
+    }
+    warnings
+}
+
+/// ISO 9660 shape: primary volume descriptor version and
+/// declared volume size against the bytes present. The
+/// container label alone called a truncated image plain.
+pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    const SECTOR: usize = 2048;
+    if data.len() < 17 * SECTOR || &data[16 * SECTOR + 1..16 * SECTOR + 6] != b"CD001" {
+        return warnings;
+    }
+    let at = 16 * SECTOR;
+    if data[at] != 1 {
+        warnings.push(format!(
+            "ISO primary volume descriptor type {} is not 1",
+            data[at]
+        ));
+    }
+    if data[at + 6] != 1 {
+        warnings.push(format!(
+            "ISO volume descriptor version {} is not 1",
+            data[at + 6]
+        ));
+    }
+    let volume_blocks = u32::from_le_bytes(data[at + 80..at + 84].try_into().unwrap()) as u64;
+    let volume_blocks_be = u32::from_be_bytes(data[at + 84..at + 88].try_into().unwrap()) as u64;
+    if volume_blocks != volume_blocks_be {
+        warnings.push("ISO volume size little/big-endian fields disagree".to_string());
+    }
+    let block_size = u16::from_le_bytes(data[at + 128..at + 130].try_into().unwrap()) as u64;
+    let block_size = if block_size == 0 { 2048 } else { block_size };
+    if volume_blocks > 0 && volume_blocks.saturating_mul(block_size) > data.len() as u64 {
+        warnings.push(format!(
+            "truncated ISO image: declared volume size {} byte(s) runs past the {} byte(s) present",
+            volume_blocks.saturating_mul(block_size),
+            data.len()
+        ));
     }
     warnings
 }
@@ -1765,6 +2636,9 @@ pub(crate) fn shape_warnings(kind: ArchiveKind, data: &[u8]) -> Vec<String> {
         ArchiveKind::Core(ArchiveFormat::Bzip2) => bzip2_shape_warnings(data),
         ArchiveKind::Core(ArchiveFormat::SevenZip) => sevenzip_shape_warnings(data),
         ArchiveKind::Core(ArchiveFormat::Rar) => rar_shape_warnings(data),
+        ArchiveKind::Deb => deb_shape_warnings(data),
+        ArchiveKind::Rpm => rpm_shape_warnings(data),
+        ArchiveKind::Core(ArchiveFormat::Iso) => iso_shape_warnings(data),
         _ => Vec::new(),
     }
 }
@@ -2864,7 +3738,11 @@ fn query_fold(text: &str) -> String {
             '\u{fb02}' => out.push_str("fl"),
             '\u{fb03}' => out.push_str("ffi"),
             '\u{fb04}' => out.push_str("ffl"),
-            _ => out.extend(c.to_lowercase()),
+            _ => {
+                if !crate::analysis::compatibility_fold_char(c, &mut out) {
+                    out.extend(c.to_lowercase());
+                }
+            }
         }
     }
     out
@@ -2904,11 +3782,14 @@ impl PreparedQuery {
                     }
                     return QueryToken::Ext(ext.to_string());
                 }
-                if let Some(kind) = token.strip_prefix("type:") {
+                if let Some(kind) = token
+                    .strip_prefix("type:")
+                    .or_else(|| token.strip_prefix("kind:"))
+                {
                     return match kind {
                         "dir" | "directory" | "folder" => QueryToken::Kind("dir"),
                         "file" => QueryToken::Kind("file"),
-                        "link" => QueryToken::Kind("link"),
+                        "link" | "symlink" | "hardlink" => QueryToken::Kind("link"),
                         "special" => QueryToken::Kind("special"),
                         _ => QueryToken::Substring(token),
                     };
@@ -3833,6 +4714,7 @@ impl ArchiveDoc {
         }
         #[cfg(test)]
         note_payload_decode();
+        refuse_declared_bomb(self.format, &self.data)?;
         let inner = match self.format {
             ArchiveKind::Deb => crabby_core::deb::deb_payload(&self.data)?,
             ArchiveKind::Rpm => crabby_core::rpm::rpm_payload(&self.data)?,
@@ -5477,6 +6359,7 @@ fn build_entries(
     data: &[u8],
     password: Option<&[u8]>,
 ) -> Result<Vec<EntryView>> {
+    refuse_declared_bomb(format, data)?;
     match format {
         ArchiveKind::Cab => Ok(crabby_core::cab::list_cab(data)?
             .into_iter()
@@ -6333,10 +7216,20 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
     // normalize; judge the stem on the normalized form.
     let base_owned = base.replace('\u{ff0e}', ".");
     let base = base_owned.as_str();
-    let cleaned: String =
-        base.chars()
-            .map(|c| {
-                if c.is_control()
+    let cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            // Fullwidth letters/digits are the ASCII
+            // name other toolchains normalize them to;
+            // the output name must not carry the
+            // disguised spelling (reserved stems).
+            '\u{ff10}'..='\u{ff19}' => char::from_u32(c as u32 - 0xff10 + '0' as u32).unwrap_or(c),
+            '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + 'A' as u32).unwrap_or(c),
+            '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + 'a' as u32).unwrap_or(c),
+            _ => c,
+        })
+        .map(|c| {
+            if c.is_control()
                 || is_invisible_format(c)
                 // Windows-illegal filename characters
                 // (the colon is also the ADS separator):
@@ -6366,13 +7259,14 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
                         | '\u{202f}'
                         | '\u{205f}'
                         | '\u{3000}'
-                ) {
-                    '-'
-                } else {
-                    c
-                }
-            })
-            .collect();
+                )
+            {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
     let name = cleaned.trim_end_matches(" (sample)");
     let lower = name.to_ascii_lowercase();
     let mut stem = name;

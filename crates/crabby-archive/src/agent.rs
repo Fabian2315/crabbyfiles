@@ -252,6 +252,30 @@ fn sensitive_name(name: &str) -> bool {
             None
         }
     };
+    // Credential stores the shared list does not name:
+    // gcloud ADC, rclone/s3cmd/curl/wget/fetchmail/msmtp
+    // configs (passwords in clear), HAR captures (auth
+    // headers/cookies), KeePass 1.x databases, Azure CLI
+    // token cache, gcloud credential directory.
+    const EXTRA_SENSITIVE: &[&str] = &[
+        "application_default_credentials.json",
+        "rclone.conf",
+        ".rclone.conf",
+        ".s3cfg",
+        ".curlrc",
+        ".wgetrc",
+        ".fetchmailrc",
+        ".msmtprc",
+        "accesstokens.json",
+        "gcloud",
+    ];
+    let folded_lower = folded.to_ascii_lowercase();
+    if EXTRA_SENSITIVE.contains(&folded_lower.as_str())
+        || folded_lower.ends_with(".har")
+        || folded_lower.ends_with(".kdb")
+    {
+        return true;
+    }
     crabby_agent_types::is_sensitive_file_name(&stripped)
         || crabby_agent_types::is_sensitive_file_name(stem)
         || crabby_agent_types::is_sensitive_file_name(name)

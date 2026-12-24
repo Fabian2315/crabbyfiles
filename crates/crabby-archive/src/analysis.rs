@@ -1157,6 +1157,95 @@ fn decompose_latin(c: char, out: &mut String) {
 /// (health, create preflight, strict audit, extraction)
 /// uses this one key instead of each surface inventing a
 /// weaker fold the others do not share.
+
+/// Compatibility spellings other toolchains/filesystems
+/// normalize onto plain letters/digits (NFKC-style):
+/// fullwidth ASCII, circled/parenthesized letters, roman
+/// numerals, super/subscripts, halfwidth katakana, squared
+/// Latin abbreviations, and the a/c-style signs. Folding
+/// only canonical decompositions let `\u{24b6}.txt` and
+/// `a.txt` (or a fullwidth reserved name) read as distinct
+/// destinations. Returns true when `c` was rewritten.
+pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
+    let cp = c as u32;
+    let simple: Option<&str> = match c {
+        '\u{ff01}'..='\u{ff5e}' => {
+            out.push(char::from_u32(cp - 0xff01 + 0x21).unwrap_or(c));
+            return true;
+        }
+        '\u{24b6}'..='\u{24cf}' => {
+            out.push(char::from_u32(cp - 0x24b6 + 'a' as u32).unwrap_or(c));
+            return true;
+        }
+        '\u{24d0}'..='\u{24e9}' => {
+            out.push(char::from_u32(cp - 0x24d0 + 'a' as u32).unwrap_or(c));
+            return true;
+        }
+        '\u{249c}'..='\u{24b5}' => {
+            out.push('(');
+            out.push(char::from_u32(cp - 0x249c + 'a' as u32).unwrap_or(c));
+            out.push(')');
+            return true;
+        }
+        '\u{24ea}' => Some("0"),
+        '\u{2460}'..='\u{2473}' => {
+            out.push_str(&(cp - 0x2460 + 1).to_string());
+            return true;
+        }
+        '\u{2160}'..='\u{216b}' | '\u{2170}'..='\u{217b}' => {
+            const ROMAN: [&str; 12] = [
+                "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii",
+            ];
+            let base = if cp >= 0x2170 { 0x2170 } else { 0x2160 };
+            out.push_str(ROMAN[(cp - base) as usize]);
+            return true;
+        }
+        '\u{00b9}' => Some("1"),
+        '\u{00b2}' => Some("2"),
+        '\u{00b3}' => Some("3"),
+        '\u{2070}' => Some("0"),
+        '\u{2074}'..='\u{2079}' => {
+            out.push(char::from_u32(cp - 0x2074 + '4' as u32).unwrap_or(c));
+            return true;
+        }
+        '\u{2080}'..='\u{2089}' => {
+            out.push(char::from_u32(cp - 0x2080 + '0' as u32).unwrap_or(c));
+            return true;
+        }
+        '\u{2100}' => Some("a/c"),
+        '\u{2101}' => Some("a/s"),
+        '\u{2105}' => Some("c/o"),
+        '\u{2106}' => Some("c/u"),
+        '\u{3371}' => Some("hpa"),
+        '\u{338f}' => Some("kg"),
+        '\u{339c}' => Some("mm"),
+        '\u{339d}' => Some("cm"),
+        '\u{339e}' => Some("km"),
+        '\u{33a1}' => Some("m2"),
+        '\u{33a5}' => Some("m3"),
+        '\u{fb00}' => Some("ff"),
+        '\u{fb01}' => Some("fi"),
+        '\u{fb02}' => Some("fl"),
+        '\u{fb03}' => Some("ffi"),
+        '\u{fb04}' => Some("ffl"),
+        '\u{ff65}' => Some("\u{30fb}"),
+        _ => None,
+    };
+    if let Some(text) = simple {
+        out.push_str(text);
+        return true;
+    }
+    // Halfwidth katakana (U+FF66..=U+FF9F) onto fullwidth.
+    if ('\u{ff66}'..='\u{ff9f}').contains(&c) {
+        const FULL: &str = "\u{30f2}\u{30a1}\u{30a3}\u{30a5}\u{30a7}\u{30a9}\u{30e3}\u{30e5}\u{30e7}\u{30c3}\u{30fc}\u{30a2}\u{30a4}\u{30a6}\u{30a8}\u{30aa}\u{30ab}\u{30ad}\u{30af}\u{30b1}\u{30b3}\u{30b5}\u{30b7}\u{30b9}\u{30bb}\u{30bd}\u{30bf}\u{30c1}\u{30c4}\u{30c6}\u{30c8}\u{30ca}\u{30cb}\u{30cc}\u{30cd}\u{30ce}\u{30cf}\u{30d2}\u{30d5}\u{30d8}\u{30db}\u{30de}\u{30df}\u{30e0}\u{30e1}\u{30e2}\u{30e4}\u{30e6}\u{30e8}\u{30e9}\u{30ea}\u{30eb}\u{30ec}\u{30ed}\u{30ef}\u{30f3}\u{309b}\u{309c}";
+        if let Some(full) = FULL.chars().nth((cp - 0xff66) as usize) {
+            out.push(full);
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn destination_fold(name: &str) -> String {
     // Whole-name ASCII fast path: no component needs
     // trailing dot/space stripping or dropping, so the
@@ -1216,7 +1305,9 @@ pub(crate) fn destination_fold(name: &str) -> String {
         }
         let mut decomposed = String::new();
         for c in comp.chars() {
-            decompose_latin(c, &mut decomposed);
+            if !compatibility_fold_char(c, &mut decomposed) {
+                decompose_latin(c, &mut decomposed);
+            }
         }
         // Full case folding, not just lowercase: final sigma,
         // long s, micro sign, and dotless i fold onto a
@@ -1463,7 +1554,7 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
     // component: `inner.zip.` extracts as `inner.zip`.
     let name = name.trim_end_matches(['.', ' ']);
     let lower = name.replace('\u{ff0e}', ".").to_ascii_lowercase();
-    const EXTS: [&str; 56] = [
+    const EXTS: [&str; 84] = [
         ".zip",
         ".tar",
         ".tar.gz",
@@ -1520,6 +1611,34 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".xpi",
         ".appimage",
         ".qcow2",
+        ".tzst",
+        ".tlz4",
+        ".tar.lzma",
+        ".br",
+        ".zpaq",
+        ".ace",
+        ".arj",
+        ".lzh",
+        ".sitx",
+        ".vhdx",
+        ".vmdk",
+        ".vdi",
+        ".ovf",
+        ".snupkg",
+        ".appx",
+        ".msix",
+        ".xapk",
+        ".apks",
+        ".egg",
+        ".conda",
+        ".flatpak",
+        ".snap",
+        ".pkg",
+        ".xip",
+        ".esd",
+        ".squashfs",
+        ".box",
+        ".tar.zstd",
     ];
     if EXTS.iter().any(|e| lower.ends_with(e)) {
         return true;
@@ -2019,6 +2138,26 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
         .filter(|comp| !comp.is_empty() && *comp != ".")
         .any(|comp| {
             any_real = true;
+            // Fullwidth spellings are the reserved/illegal
+            // names other toolchains normalize them to, and
+            // Unicode spaces at a component edge are the
+            // trailing-space disguise in another alphabet.
+            let unicode_space = |c: char| {
+                matches!(
+                    c,
+                    '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+                )
+            };
+            let normalized: String = comp
+                .chars()
+                .map(|c| match c {
+                    '\u{ff01}'..='\u{ff5e}' => {
+                        char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c)
+                    }
+                    _ => c,
+                })
+                .collect();
+            let comp = normalized.as_str();
             let stem = comp.split('.').next().unwrap_or(comp);
             // Windows also strips trailing dots/spaces before the
             // reserved-name check ("CON .txt", "CON. ").
@@ -2027,6 +2166,8 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                 || comp.len() > 255
                 || comp.ends_with('.')
                 || comp.ends_with(' ')
+                || comp.starts_with(unicode_space)
+                || comp.ends_with(unicode_space)
                 || comp.chars().any(|c| {
                     matches!(
                         c,

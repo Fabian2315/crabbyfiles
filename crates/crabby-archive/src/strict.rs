@@ -2236,6 +2236,42 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                 }
             }
         }
+        // Deflate payloads are checkable the same way,
+        // bounded: inflate capped at the declared size
+        // (itself capped) and compare CRC/size. A CRC lie
+        // otherwise only surfaced at read time.
+        if method == 8
+            && flags & 0x0001 == 0
+            && comp64 <= 4 * 1024 * 1024
+            && uncomp64 <= 4 * 1024 * 1024
+        {
+            let local = local64 as usize;
+            let payload_at = (|| {
+                if data.get(local..local + 4)? != b"PK\x03\x04" {
+                    return None;
+                }
+                let name_len = u16le(data, local + 26)? as usize;
+                let extra_len = u16le(data, local + 28)? as usize;
+                let start = local.checked_add(30 + name_len + extra_len)?;
+                data.get(start..start.checked_add(comp64 as usize)?)
+            })();
+            if let Some(payload) = payload_at {
+                if let Ok((decoded, _)) =
+                    crabby_core::archive::inflate_consumed_capped(payload, uncomp64)
+                {
+                    if let Some(cd_crc) = u32le(data, pos + 16) {
+                        if crc32(&decoded) != cd_crc || decoded.len() as u64 != uncomp64 {
+                            f.refusal(
+                                "zip.deflate-crc-mismatch",
+                                format!(
+                                    "deflate entry {name:?} payload CRC does not match the directory CRC"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         // Unix mode in external attributes: symlink /
         // device / setuid entries are named here as the
         // tar/cpio audits name theirs. Judged regardless of
@@ -2297,6 +2333,24 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                     format!(
                         "entry {name:?} sets the DOS directory attribute but is not named like a folder"
                     ),
+                );
+            }
+            if ext & 0x08 != 0 {
+                f.warning(
+                    "zip.volume-label",
+                    format!(
+                        "entry {name:?} sets the DOS volume-label attribute (not a payload file)"
+                    ),
+                );
+            }
+            // A folder named like one but without the DOS
+            // directory bit, from a DOS-host writer that
+            // should have set it: kind readers split.
+            let host = u16le(data, pos + 4).map(|v| v >> 8).unwrap_or(0);
+            if name.ends_with('/') && ext & 0x10 == 0 && host == 0 {
+                f.warning(
+                    "zip.kind-mismatch",
+                    format!("directory entry {name:?} does not set the DOS directory attribute"),
                 );
             }
         }
@@ -4706,7 +4760,13 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                             }
                         }
                     }
-                    b'0' | 0 | b'5' | b'7' | b'D' => {}
+                    b'7' => f.warning(
+                        "tar.contiguous",
+                        format!(
+                            "contiguous-file entry {name:?} (typeflag 7; readers split on treating it as a regular file)"
+                        ),
+                    ),
+                    b'0' | 0 | b'5' | b'D' => {}
                     other => f.warning(
                         "tar.unknown-typeflag",
                         format!("entry {name:?} has unknown typeflag {:?}", other as char),
@@ -7808,9 +7868,10 @@ pub fn audit_archive_bytes(file_name: &str, data: &[u8]) -> StrictAudit {
     // .zip name must not audit as plain tar.
     {
         let lower = file_name
-            .rsplit(['/', '\\'])
+            .rsplit(['/', '\\', '\u{ff0f}', '\u{ff3c}'])
             .next()
             .unwrap_or(file_name)
+            .replace('\u{ff0e}', ".")
             .trim_end_matches(['.', ' '])
             .to_ascii_lowercase();
         let expected = [
@@ -7846,6 +7907,27 @@ pub fn audit_archive_bytes(file_name: &str, data: &[u8]) -> StrictAudit {
             (".lz4", "LZ4"),
             (".ar", "ar"),
             (".a", "ar"),
+            (".tar.zstd", "zstd"),
+            (".tzst", "zstd"),
+            (".tlz4", "LZ4"),
+            (".tar.lzma", "xz"),
+            (".docx", "ZIP"),
+            (".xlsx", "ZIP"),
+            (".pptx", "ZIP"),
+            (".odt", "ZIP"),
+            (".ipa", "ZIP"),
+            (".vsix", "ZIP"),
+            (".crx", "ZIP"),
+            (".xpi", "ZIP"),
+            (".nupkg", "ZIP"),
+            (".whl", "ZIP"),
+            (".zipx", "ZIP"),
+            (".cb7", "7z"),
+            (".cbr", "RAR"),
+            (".ova", "TAR"),
+            (".crate", "gzip"),
+            (".gem", "TAR"),
+            (".tbz", "bzip2"),
         ]
         .iter()
         .find(|(ext, _)| lower.ends_with(ext))
