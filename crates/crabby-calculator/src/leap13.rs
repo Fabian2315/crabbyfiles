@@ -305,6 +305,10 @@ impl BigDecimal {
     }
 
     fn aligned(&self, scale: i32) -> Option<BigInt> {
+        self.aligned_capped(scale, MAX_DECIMAL_DIGITS)
+    }
+
+    fn aligned_capped(&self, scale: i32, max_digits: usize) -> Option<BigInt> {
         let shift = scale.checked_sub(self.scale)?;
         if shift < 0 {
             return None;
@@ -316,7 +320,7 @@ impl BigDecimal {
             return Some(BigInt::zero());
         }
         // Refuse before allocating a coefficient past the cap.
-        if decimal_digits(&self.coeff) + shift as usize > MAX_DECIMAL_DIGITS {
+        if decimal_digits(&self.coeff) + shift as usize > max_digits {
             return None;
         }
         self.coeff.mul(&pow10(shift as u32)?)
@@ -325,10 +329,19 @@ impl BigDecimal {
     /// Exact sum; `None` if the exact result needs more
     /// than [`MAX_DECIMAL_DIGITS`] digits.
     pub fn add(&self, other: &BigDecimal) -> Option<BigDecimal> {
+        self.add_capped(other, MAX_DECIMAL_DIGITS)
+    }
+
+    /// Sum with a caller-supplied coefficient digit cap, for
+    /// guard-precision intermediates in the transcendentals
+    /// (exp's work value carries int_digits + scale + 20
+    /// coefficient digits, past the public cap, although the
+    /// requested result is well inside it).
+    fn add_capped(&self, other: &BigDecimal, max_digits: usize) -> Option<BigDecimal> {
         let scale = self.scale.max(other.scale);
-        let a = self.aligned(scale)?;
-        let b = other.aligned(scale)?;
-        BigDecimal::normalised(a.add(&b)?, scale)
+        let a = self.aligned_capped(scale, max_digits)?;
+        let b = other.aligned_capped(scale, max_digits)?;
+        BigDecimal::normalised_capped(a.add(&b)?, scale, max_digits)
     }
 
     pub fn sub(&self, other: &BigDecimal) -> Option<BigDecimal> {
@@ -358,6 +371,15 @@ impl BigDecimal {
     /// result may normalise to fewer). Negative scales round
     /// to tens/hundreds/…
     pub fn quantize(&self, scale: i32, mode: RoundingMode) -> Option<BigDecimal> {
+        self.quantize_capped(scale, mode, MAX_DECIMAL_DIGITS)
+    }
+
+    fn quantize_capped(
+        &self,
+        scale: i32,
+        mode: RoundingMode,
+        max_digits: usize,
+    ) -> Option<BigDecimal> {
         if !(-MAX_DECIMAL_SCALE..=MAX_DECIMAL_SCALE).contains(&scale) {
             return None;
         }
@@ -380,11 +402,11 @@ impl BigDecimal {
                 RoundingMode::Floor => i64::from(sign < 0) * -1,
                 RoundingMode::Ceiling => i64::from(sign > 0),
             };
-            return BigDecimal::normalised(BigInt::from_i64(rounded), scale);
+            return BigDecimal::normalised_capped(BigInt::from_i64(rounded), scale, max_digits);
         }
         let divisor = pow10(drop)?;
         let rounded = round_div(&self.coeff, &divisor, mode)?;
-        BigDecimal::normalised(rounded, scale)
+        BigDecimal::normalised_capped(rounded, scale, max_digits)
     }
 
     /// Quotient rounded to `scale` fractional digits.
@@ -404,6 +426,17 @@ impl BigDecimal {
         mode: RoundingMode,
         cap: usize,
     ) -> Option<BigDecimal> {
+        self.div_capped_digits(other, scale, mode, cap, MAX_DECIMAL_DIGITS)
+    }
+
+    fn div_capped_digits(
+        &self,
+        other: &BigDecimal,
+        scale: usize,
+        mode: RoundingMode,
+        cap: usize,
+        max_digits: usize,
+    ) -> Option<BigDecimal> {
         if other.is_zero() || scale > cap {
             return None;
         }
@@ -411,13 +444,24 @@ impl BigDecimal {
         // + scale) / b.coeff)
         let shift = other.scale as i64 - self.scale as i64 + scale as i64;
         if shift > MAX_DECIMAL_DIGITS as i64 {
-            // The quotient coefficient would need `shift`
-            // digits unless the exact quotient terminates
-            // with trailing zeros that normalisation folds
-            // into the scale: 1 / 1e-10000 = 1e10000 is
-            // coeff 1, scale -10000, well inside the caps,
-            // but the shift cap refused it.
-            return self.div_exact_terminating(other, scale, mode);
+            // The quotient coefficient needs about
+            // shift + digits(a) - digits(b) digits: when the
+            // divisor coefficient is itself thousands of
+            // digits, a representable non-terminating
+            // quotient was refused for shift alone. Take the
+            // direct path when the estimated coefficient (and
+            // the materialised numerator) fit; otherwise the
+            // exact quotient may still terminate with trailing
+            // zeros that normalisation folds into the scale:
+            // 1 / 1e-10000 = 1e10000 is coeff 1, scale -10000,
+            // well inside the caps.
+            let est = shift + decimal_digits(&self.coeff) as i64
+                - decimal_digits(&other.coeff) as i64
+                + 1;
+            let numerator_digits = shift + decimal_digits(&self.coeff) as i64;
+            if est > max_digits as i64 || numerator_digits > 4_500 {
+                return self.div_exact_terminating(other, scale, mode);
+            }
         }
         if shift < 0 {
             let t = -shift;
@@ -448,7 +492,7 @@ impl BigDecimal {
             )
         };
         let q = round_div(&num, &den, mode)?;
-        BigDecimal::normalised(q, scale as i32)
+        BigDecimal::normalised_capped(q, scale as i32, max_digits)
     }
 
     /// Exact quotient when it terminates in decimal (the
@@ -696,24 +740,27 @@ impl BigDecimal {
         let mut sum = BigDecimal::one();
         let mut term = BigDecimal::one();
         for k in 1..=10_000i64 {
-            term = term.mul_capped(&x, 4_096)?.div_capped(
+            term = term.mul_capped(&x, 4_096)?.div_capped_digits(
                 &BigDecimal::from_i64(k),
                 work,
                 RoundingMode::HalfEven,
                 work.max(cap + 20),
+                4_096,
             )?;
             if term.is_zero() {
                 break;
             }
-            sum = sum.add(&term)?;
+            sum = sum.add_capped(&term, 4_096)?;
             if k == 10_000 {
                 return None;
             }
         }
         for _ in 0..halvings {
-            sum = sum
-                .mul_capped(&sum, 4_096)?
-                .quantize(work as i32, RoundingMode::HalfEven)?;
+            sum = sum.mul_capped(&sum, 4_096)?.quantize_capped(
+                work as i32,
+                RoundingMode::HalfEven,
+                4_096,
+            )?;
         }
         sum.quantize(scale as i32, RoundingMode::HalfEven)
     }
@@ -783,9 +830,26 @@ impl BigDecimal {
         }
         let work = scale + 20;
         let l = self.ln_capped(work, MAX_DECIMAL_PRECISION + 20)?;
-        let product = l
-            .mul_capped(exp, 4_096)?
-            .quantize(work as i32, RoundingMode::HalfEven)?;
+        // Trim the exponent to work+25 significant digits
+        // (and scale): 2^(1e-10000) rounds to 1 at scale
+        // 1000, but the guard multiply produced scale 11020
+        // and refused before quantize could bring it back.
+        // |ln self| < 30000, so digits past work+25 cannot
+        // move the product at work precision.
+        let keep = work + 25;
+        let exp_trim = if exp.scale > keep as i32 {
+            exp.quantize(keep as i32, RoundingMode::HalfEven)?
+        } else if decimal_digits(&exp.coeff) > keep {
+            let drop = decimal_digits(&exp.coeff) - keep;
+            exp.quantize(exp.scale - drop as i32, RoundingMode::HalfEven)?
+        } else {
+            exp.clone()
+        };
+        let product = l.mul_capped(&exp_trim, 4_096)?.quantize_capped(
+            work as i32,
+            RoundingMode::HalfEven,
+            4_096,
+        )?;
         product.exp(scale)
     }
 }
@@ -1070,7 +1134,13 @@ impl FuncKind {
 /// exact rational constants (plus `pi`/`e` as named
 /// constants). Construct via [`Expr::parse`] or the
 /// constructor helpers; transforms return simplified trees.
-#[derive(Debug, Clone, PartialEq)]
+/// `Clone` and `Drop` are manual and iterative: a hand-built
+/// tree can be far deeper than `MAX_EXPR_DEPTH` (the variants
+/// are public), and derived clone/drop recursed until the
+/// process aborted -- including inside `simplify`'s own
+/// depth guard. Derived `Debug`/`PartialEq` remain recursive
+/// and are only safe within the depth cap.
+#[derive(Debug, PartialEq)]
 pub enum Expr {
     Const(Rational),
     Pi,
@@ -1083,6 +1153,113 @@ pub enum Expr {
     Div(Box<Expr>, Box<Expr>),
     Pow(Box<Expr>, Box<Expr>),
     Func(FuncKind, Box<Expr>),
+}
+
+impl Clone for Expr {
+    fn clone(&self) -> Expr {
+        // Iterative post-order rebuild.
+        let mut stack: Vec<(&Expr, bool)> = vec![(self, false)];
+        let mut done: Vec<Expr> = Vec::new();
+        while let Some((e, visited)) = stack.pop() {
+            if visited {
+                let rebuilt = match e {
+                    Expr::Neg(_) => Expr::Neg(Box::new(done.pop().unwrap_or(Expr::Var))),
+                    Expr::Func(kind, _) => {
+                        Expr::Func(*kind, Box::new(done.pop().unwrap_or(Expr::Var)))
+                    }
+                    Expr::Add(_, _) => {
+                        let b = done.pop().unwrap_or(Expr::Var);
+                        let a = done.pop().unwrap_or(Expr::Var);
+                        Expr::Add(Box::new(a), Box::new(b))
+                    }
+                    Expr::Sub(_, _) => {
+                        let b = done.pop().unwrap_or(Expr::Var);
+                        let a = done.pop().unwrap_or(Expr::Var);
+                        Expr::Sub(Box::new(a), Box::new(b))
+                    }
+                    Expr::Mul(_, _) => {
+                        let b = done.pop().unwrap_or(Expr::Var);
+                        let a = done.pop().unwrap_or(Expr::Var);
+                        Expr::Mul(Box::new(a), Box::new(b))
+                    }
+                    Expr::Div(_, _) => {
+                        let b = done.pop().unwrap_or(Expr::Var);
+                        let a = done.pop().unwrap_or(Expr::Var);
+                        Expr::Div(Box::new(a), Box::new(b))
+                    }
+                    Expr::Pow(_, _) => {
+                        let b = done.pop().unwrap_or(Expr::Var);
+                        let a = done.pop().unwrap_or(Expr::Var);
+                        Expr::Pow(Box::new(a), Box::new(b))
+                    }
+                    leaf => leaf.clone_shallow(),
+                };
+                done.push(rebuilt);
+                continue;
+            }
+            match e {
+                Expr::Neg(a) | Expr::Func(_, a) => {
+                    stack.push((e, true));
+                    stack.push((a, false));
+                }
+                Expr::Add(a, b)
+                | Expr::Sub(a, b)
+                | Expr::Mul(a, b)
+                | Expr::Div(a, b)
+                | Expr::Pow(a, b) => {
+                    stack.push((e, true));
+                    stack.push((b, false));
+                    stack.push((a, false));
+                }
+                leaf => done.push(leaf.clone_shallow()),
+            }
+        }
+        done.pop().unwrap_or(Expr::Var)
+    }
+}
+
+impl Expr {
+    fn clone_shallow(&self) -> Expr {
+        match self {
+            Expr::Const(c) => Expr::Const(*c),
+            Expr::Pi => Expr::Pi,
+            Expr::E => Expr::E,
+            // Internal nodes never reach here; Var is the
+            // harmless placeholder.
+            _ => Expr::Var,
+        }
+    }
+
+    /// Move this node's children into `stack`, leaving `Var`
+    /// placeholders, for iterative drop.
+    fn take_children(&mut self, stack: &mut Vec<Box<Expr>>) {
+        match self {
+            Expr::Neg(a) | Expr::Func(_, a) => {
+                stack.push(std::mem::replace(a, Box::new(Expr::Var)));
+            }
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Pow(a, b) => {
+                stack.push(std::mem::replace(a, Box::new(Expr::Var)));
+                stack.push(std::mem::replace(b, Box::new(Expr::Var)));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut stack: Vec<Box<Expr>> = Vec::new();
+        self.take_children(&mut stack);
+        while let Some(mut boxed) = stack.pop() {
+            boxed.take_children(&mut stack);
+            // `boxed` now holds only Var placeholders and
+            // drops shallowly.
+        }
+    }
 }
 
 fn rat(v: i128) -> Rational {
@@ -1261,11 +1438,20 @@ impl Expr {
         }
         let simplified = match self {
             Expr::Neg(a) => {
-                let a = a.simplify();
-                match a {
-                    Expr::Const(c) => c.neg().map(Expr::Const).unwrap_or(Expr::Neg(Box::new(a))),
-                    Expr::Neg(inner) => *inner,
-                    other => Expr::Neg(Box::new(other)),
+                let mut a = a.simplify();
+                match &a {
+                    Expr::Const(c) => {
+                        let c = *c;
+                        c.neg().map(Expr::Const).unwrap_or(Expr::Neg(Box::new(a)))
+                    }
+                    // Expr implements Drop, so move the inner
+                    // tree out by replacement, not by value.
+                    Expr::Neg(_) => {
+                        let mut stack = Vec::new();
+                        a.take_children(&mut stack);
+                        *stack.pop().unwrap_or_else(|| Box::new(Expr::Var))
+                    }
+                    _ => Expr::Neg(Box::new(a)),
                 }
             }
             Expr::Add(a, b) => simplify_sum(&a.simplify(), &b.simplify(), false),

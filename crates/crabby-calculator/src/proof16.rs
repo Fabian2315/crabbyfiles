@@ -590,10 +590,13 @@ fn proof16_bond_extremes() {
 fn proof16_distribution_pdf_huge_shape() {
     use crate::applied::{gamma_pdf, student_t_pdf};
     // lgamma(1e308) overflowed before the cancelling terms
-    // combined.
+    // combined. Input corrected in proof17: the represented
+    // 1e308 * 1e-308 is 1 - 8e-17, not 1, so x = 1 is
+    // ~1e138 sd from the represented mean and the exact
+    // density there is 0; powers of two give an exact mean.
     rel_close(
-        gamma_pdf(1.0, 1e308, 1e-308).unwrap(),
-        3.989_422_8e153,
+        gamma_pdf(1.0, 2.0f64.powi(1000), 2.0f64.powi(-1000)).unwrap(),
+        1.305_893_913_758_718_8e150,
         1e-6,
         "gamma pdf huge shape",
     );

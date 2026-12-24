@@ -287,23 +287,6 @@ fn simultaneous_roots(
     if max_iterations == 0 || max_iterations > MAX_ROOT_ITERATIONS {
         return None;
     }
-    // Normalise coefficients by a power of two (exact):
-    // roots are unchanged, but Horner evaluation at the
-    // starting points overflowed for 1e308-scale
-    // coefficients whose roots are O(1).
-    let coeffs = {
-        use crate::numeric::ScaledFloat;
-        let max_mag = coeffs.iter().map(|c| c.abs()).fold(0.0_f64, f64::max);
-        let e = ScaledFloat::from_f64(max_mag).exponent();
-        let mut scaled = Vec::with_capacity(coeffs.len());
-        for c in &coeffs {
-            scaled.push(Complex::new(
-                ScaledFloat::from_f64(c.re).shifted(-e).to_f64()?,
-                ScaledFloat::from_f64(c.im).shifted(-e).to_f64()?,
-            )?);
-        }
-        scaled
-    };
     let degree = coeffs.len() - 1;
     if degree == 0 {
         // Non-zero constant: no roots, trivially converged.
@@ -313,6 +296,65 @@ fn simultaneous_roots(
         let root = coeffs[0].mul(Complex::new(-1.0, 0.0)?)?.div(coeffs[1])?;
         return root_set(&coeffs, vec![root], 0, true);
     }
+    // Normalise coefficients by a power of two (exact):
+    // roots are unchanged, but Horner evaluation at the
+    // starting points overflowed for 1e308-scale
+    // coefficients whose roots are O(1). When the coefficient
+    // exponent range is wider than ~900 binades that
+    // normalisation flushes the small end to zero (1e308 x^2
+    // + 1e-308 became x^2), so first rescale the variable
+    // x = 2^t y with t balancing the endpoint coefficients
+    // (b_i = a_i 2^(i t)); roots are scaled back at the end.
+    // A nonzero coefficient that still flushes after both
+    // scalings refuses rather than solving a different
+    // polynomial.
+    let (coeffs, var_exp) = {
+        use crate::numeric::ScaledFloat;
+        let mag_exp = |c: &Complex| ScaledFloat::from_f64(c.abs()).exponent();
+        let exps: Vec<Option<i64>> = coeffs
+            .iter()
+            .map(|c| (c.abs() > 0.0).then(|| mag_exp(c)))
+            .collect();
+        let lo = exps.iter().flatten().min().copied().unwrap_or(0);
+        let hi = exps.iter().flatten().max().copied().unwrap_or(0);
+        let var_exp = if hi - lo > 900 {
+            let first = exps.iter().position(|e| e.is_some()).unwrap_or(0);
+            let e_first = exps[first].unwrap_or(0);
+            let e_lead = exps[degree].unwrap_or(0);
+            // t = (e_first - e_lead) / (degree - first),
+            // rounded to nearest.
+            let num = e_first - e_lead;
+            let den = (degree - first) as i64;
+            (num + den / 2 * num.signum()) / den
+        } else {
+            0
+        };
+        let shifted: Vec<(ScaledFloat, ScaledFloat)> = coeffs
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                (
+                    ScaledFloat::from_f64(c.re).shifted(i as i64 * var_exp),
+                    ScaledFloat::from_f64(c.im).shifted(i as i64 * var_exp),
+                )
+            })
+            .collect();
+        let max_exp = shifted
+            .iter()
+            .flat_map(|(re, im)| [re.exponent(), im.exponent()])
+            .max()
+            .unwrap_or(0);
+        let mut scaled = Vec::with_capacity(coeffs.len());
+        for (i, (re, im)) in shifted.into_iter().enumerate() {
+            let re = re.shifted(-max_exp).to_f64()?;
+            let im = im.shifted(-max_exp).to_f64()?;
+            if coeffs[i].abs() > 0.0 && re == 0.0 && im == 0.0 {
+                return None;
+            }
+            scaled.push(Complex::new(re, im)?);
+        }
+        (scaled, var_exp)
+    };
     let lead = coeffs[degree];
     let derivative = cpoly_derivative(&coeffs)?;
     let mut z = root_starts(&coeffs, degree)?;
@@ -379,7 +421,20 @@ fn simultaneous_roots(
             break;
         }
     }
-    root_set(&coeffs, z, iterations, converged)
+    let mut set = root_set(&coeffs, z, iterations, converged)?;
+    if var_exp != 0 {
+        // Undo x = 2^t y (exact power-of-two scaling; a root
+        // past the f64 range refuses).
+        use crate::numeric::ScaledFloat;
+        for r in &mut set.roots {
+            *r = Complex::new(
+                ScaledFloat::from_f64(r.re).shifted(var_exp).to_f64()?,
+                ScaledFloat::from_f64(r.im).shifted(var_exp).to_f64()?,
+            )?;
+        }
+        sort_roots(&mut set.roots);
+    }
+    Some(set)
 }
 
 /// All complex roots by Durand–Kerner simultaneous iteration.
@@ -2171,6 +2226,14 @@ pub struct GaussianProcess {
     chol: Vec<Vec<f64>>,
     alpha: Vec<f64>,
     scales: Vec<f64>,
+    // Snapshot of the public fields at fit time: xs/ys/hyper/
+    // jitter are pub, and value mutation (not just shape
+    // mutation) silently combined new data with the private
+    // factorisation of the old fit.
+    fitted_xs: Vec<Vec<f64>>,
+    fitted_ys: Vec<f64>,
+    fitted_hyper: GpHyper,
+    fitted_jitter: f64,
 }
 
 impl GaussianProcess {
@@ -2251,6 +2314,10 @@ impl GaussianProcess {
             chol,
             alpha,
             scales,
+            fitted_xs: xs.to_vec(),
+            fitted_ys: ys.to_vec(),
+            fitted_hyper: hyper.clone(),
+            fitted_jitter: jitter,
         })
     }
 
@@ -2271,6 +2338,13 @@ impl GaussianProcess {
     /// which predict/leave-one-out then indexed past
     /// (panic). Re-validate the shape before use.
     fn consistent(&self) -> Option<()> {
+        if self.xs != self.fitted_xs
+            || self.ys != self.fitted_ys
+            || self.hyper != self.fitted_hyper
+            || self.jitter != self.fitted_jitter
+        {
+            return None;
+        }
         let n = self.xs.len();
         if n == 0
             || n > MAX_GP_POINTS

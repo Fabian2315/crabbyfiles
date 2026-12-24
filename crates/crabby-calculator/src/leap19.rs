@@ -1160,7 +1160,13 @@ fn fresnel(x: f64, cosine: bool) -> Option<f64> {
 
 /// Carlson symmetric elliptic integral RF(x, y, z), x,y,z >= 0
 /// with at most one zero, by the duplication algorithm.
+/// The iteration runs in scaled arithmetic: a single
+/// power-of-two prescale cannot keep arguments whose
+/// exponent spread exceeds the f64 range (5e-324 next to
+/// 1e308) both alive, and the flushed argument changed the
+/// answer.
 pub fn carlson_rf(x: f64, y: f64, z: f64) -> Option<f64> {
+    use crate::numeric::ScaledFloat;
     if !finite(x) || !finite(y) || !finite(z) || x < 0.0 || y < 0.0 || z < 0.0 {
         return None;
     }
@@ -1168,94 +1174,68 @@ pub fn carlson_rf(x: f64, y: f64, z: f64) -> Option<f64> {
     if zeros > 1 {
         return None;
     }
-    // Prescale by a power of two near the geometric mean:
-    // RF is homogeneous of degree -1/2, and the duplication
-    // squares overflow/underflow at representable extremes.
-    let (scaled, e) = carlson_prescale(x, y, z);
-    let (mut x, mut y, mut z) = scaled;
+    let (mut x, mut y, mut z) = (
+        ScaledFloat::from_f64(x),
+        ScaledFloat::from_f64(y),
+        ScaledFloat::from_f64(z),
+    );
     for _ in 0..200 {
-        let sx = x.sqrt();
-        let sy = y.sqrt();
-        let sz = z.sqrt();
-        let lambda = sx * sy + sy * sz + sz * sx;
-        x = (x + lambda) / 4.0;
-        y = (y + lambda) / 4.0;
-        z = (z + lambda) / 4.0;
-        let mu = (x + y + z) / 3.0;
-        if mu == 0.0 {
+        let (sx, sy, sz) = (x.sqrt(), y.sqrt(), z.sqrt());
+        let lambda = sx.mul(sy).add(sy.mul(sz)).add(sz.mul(sx));
+        x = x.add(lambda).shifted(-2);
+        y = y.add(lambda).shifted(-2);
+        z = z.add(lambda).shifted(-2);
+        let mu = x.add(y).add(z).div_f64(3.0);
+        if mu.is_zero() {
             return None;
         }
-        let dev = ((mu - x) / mu)
-            .abs()
-            .max(((mu - y) / mu).abs())
-            .max(((mu - z) / mu).abs());
+        let dev = [x, y, z]
+            .iter()
+            .map(|v| mu.sub(*v).div(mu).to_f64().map_or(f64::INFINITY, f64::abs))
+            .fold(0.0f64, f64::max);
         if dev < 1e-15 {
-            return carlson_postscale(1.0 / mu.sqrt(), e, 1);
+            return ScaledFloat::from_f64(1.0).div(mu.sqrt()).to_f64();
         }
     }
     None
 }
 
-/// Scale `(x, y, z)` by `2^-e` with `e` near the mean
-/// binary exponent of the nonzero entries.
-fn carlson_prescale(x: f64, y: f64, z: f64) -> ((f64, f64, f64), i64) {
-    use crate::numeric::ScaledFloat;
-    let exps: Vec<i64> = [x, y, z]
-        .iter()
-        .filter(|v| **v != 0.0)
-        .map(|v| ScaledFloat::from_f64(*v).exponent())
-        .collect();
-    let e = exps.iter().sum::<i64>() / exps.len() as i64;
-    let scale = |v: f64| ScaledFloat::from_f64(v).shifted(-e).to_f64().unwrap_or(0.0);
-    ((scale(x), scale(y), scale(z)), e)
-}
-
-/// Undo prescaling for a Carlson value homogeneous of
-/// degree `-p/2`: multiply by `2^(-p e / 2)`.
-fn carlson_postscale(value: f64, e: i64, p: i64) -> Option<f64> {
-    use crate::numeric::ScaledFloat;
-    let pe = p * e;
-    let mut result = ScaledFloat::from_f64(value).shifted(-pe.div_euclid(2));
-    if pe.rem_euclid(2) == 1 {
-        result = result.mul_f64(std::f64::consts::FRAC_1_SQRT_2);
-    }
-    result.to_f64()
-}
-
 /// Carlson symmetric elliptic integral RD(x, y, z), x,y >= 0,
-/// z > 0, by the duplication algorithm.
+/// z > 0, by the duplication algorithm (scaled arithmetic,
+/// as in [`carlson_rf`]).
 pub fn carlson_rd(x: f64, y: f64, z: f64) -> Option<f64> {
+    use crate::numeric::ScaledFloat;
     if !finite(x) || !finite(y) || !finite(z) || x < 0.0 || y < 0.0 || z <= 0.0 {
         return None;
     }
     if x == 0.0 && y == 0.0 {
         return None;
     }
-    // RD is homogeneous of degree -3/2; prescale as in RF.
-    let (scaled, e) = carlson_prescale(x, y, z);
-    let (mut x, mut y, mut z) = scaled;
-    let mut sum = 0.0;
-    let mut factor = 1.0;
+    let (mut x, mut y, mut z) = (
+        ScaledFloat::from_f64(x),
+        ScaledFloat::from_f64(y),
+        ScaledFloat::from_f64(z),
+    );
+    let mut sum = ScaledFloat::zero();
+    let mut factor = ScaledFloat::from_f64(1.0);
     for _ in 0..200 {
-        let sx = x.sqrt();
-        let sy = y.sqrt();
-        let sz = z.sqrt();
-        let lambda = sx * sy + sy * sz + sz * sx;
-        sum += factor / (sz * (z + lambda));
-        factor /= 4.0;
-        x = (x + lambda) / 4.0;
-        y = (y + lambda) / 4.0;
-        z = (z + lambda) / 4.0;
-        let mu = (x + y + 3.0 * z) / 5.0;
-        if mu == 0.0 {
+        let (sx, sy, sz) = (x.sqrt(), y.sqrt(), z.sqrt());
+        let lambda = sx.mul(sy).add(sy.mul(sz)).add(sz.mul(sx));
+        sum = sum.add(factor.div(sz.mul(z.add(lambda))));
+        factor = factor.shifted(-2);
+        x = x.add(lambda).shifted(-2);
+        y = y.add(lambda).shifted(-2);
+        z = z.add(lambda).shifted(-2);
+        let mu = x.add(y).add(z.mul_f64(3.0)).div_f64(5.0);
+        if mu.is_zero() {
             return None;
         }
-        let dev = ((mu - x) / mu)
-            .abs()
-            .max(((mu - y) / mu).abs())
-            .max(((mu - z) / mu).abs());
+        let dev = [x, y, z]
+            .iter()
+            .map(|v| mu.sub(*v).div(mu).to_f64().map_or(f64::INFINITY, f64::abs))
+            .fold(0.0f64, f64::max);
         if dev < 1e-15 {
-            return carlson_postscale(3.0 * sum + factor / (mu * mu.sqrt()), e, 3);
+            return sum.mul_f64(3.0).add(factor.div(mu.mul(mu.sqrt()))).to_f64();
         }
     }
     None
