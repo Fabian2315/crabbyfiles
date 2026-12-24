@@ -105,12 +105,10 @@ pub fn sanitize_line(line: &str) -> String {
         }
         match c {
             '\t' => out.push(' '),
-            c if c.is_control() => {}
-            '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}' => {}
+            // Shared spoof-format set (proof round 3): the
+            // narrow copy kept U+061C, U+206A-206F, tag
+            // characters etc., and stripped ZWJ/ZWNJ.
+            c if c.is_control() || crate::proof3::is_spoof_format(c) => {}
             c => out.push(c),
         }
     }
@@ -207,6 +205,9 @@ fn is_word_char(c: char) -> bool {
 
 /// Word spans (char columns, end-exclusive) in a line.
 pub fn word_spans(line: &str) -> Vec<(usize, usize)> {
+    // Bounded scan (proof 13): spans past the cap are not
+    // collected from a hostile megabyte line.
+    const MAX_WORD_SPANS: usize = 8192;
     let mut spans = Vec::new();
     let mut start: Option<usize> = None;
     for (i, c) in line.chars().enumerate() {
@@ -216,6 +217,9 @@ pub fn word_spans(line: &str) -> Vec<(usize, usize)> {
             }
         } else if let Some(s) = start.take() {
             spans.push((s, i));
+            if spans.len() >= MAX_WORD_SPANS {
+                return spans;
+            }
         }
     }
     if let Some(s) = start {
@@ -269,13 +273,18 @@ impl ReviewBuffer {
     /// preserving the cursor by absolute id when possible.
     pub fn replace_snapshot(&mut self, lines: Vec<String>, first_id: u64) {
         let total = lines.len();
+        // Keep the tail, not the head: follow-tail must
+        // land on the newest line, and first_id shifts by
+        // the dropped head count (proof 13).
+        let skip = total.saturating_sub(MAX_REVIEW_LINES);
         let kept: Vec<String> = lines
             .into_iter()
-            .take(MAX_REVIEW_LINES)
+            .skip(skip)
             .map(|l| sanitize_line(&l))
             .collect();
-        self.dropped_lines = total.saturating_sub(kept.len());
+        self.dropped_lines = skip;
         self.lines = kept;
+        let first_id = first_id.saturating_add(skip as u64);
         self.first_id = first_id;
         if self.lines.is_empty() {
             self.pos = ReviewPos {

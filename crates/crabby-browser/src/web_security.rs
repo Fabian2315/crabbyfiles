@@ -45,9 +45,12 @@
 //! * SRI: `integrity` parsing, strongest-algorithm-wins,
 //!   sha256/384/512 verification over the fetched bytes.
 //!
-//! Honest limits: no CSP violation reporting (`report-uri`/
-//! `report-to` parsed and ignored; there is no reporting
-//! endpoint client yet), no `'strict-dynamic'` trust
+//! Honest limits: CSP violation reporting has a client
+//! model (`crate::reporting`: endpoint groups, queue,
+//! delivery planning, legacy `report-uri` shape) but the
+//! engine does not enqueue at violation sites or transmit
+//! yet, so `report-uri`/`report-to` are still not acted on
+//! live; no `'strict-dynamic'` trust
 //! propagation to dynamically inserted scripts (the subset
 //! does not execute those), `frame-ancestors` is evaluated
 //! by [`CspSet::allows_framing`] but there is no iframe
@@ -612,6 +615,15 @@ impl CspSet {
                 Some(sources) => sources.contains(&Source::UnsafeEval),
             },
         )
+    }
+
+    /// Does any enforced policy carry `frame-ancestors`?
+    /// When it does, `X-Frame-Options` is ignored (CSP
+    /// framing policy takes precedence, per spec).
+    pub fn has_frame_ancestors(&self) -> bool {
+        self.policies
+            .iter()
+            .any(|policy| policy.directive("frame-ancestors").is_some())
     }
 
     /// `frame-ancestors` check (no default-src fallback).

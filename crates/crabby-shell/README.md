@@ -22,8 +22,12 @@ Honest limits:
   never shell commands, paths or URLs.
 - Tray: real StatusNotifierItem/Watcher over the session bus
   (shared `crabby-quicksettings` transport; `CRABBY_SHELL_SNI=0`
-  disables). Icons render as initial tiles — IconPixmap decoding
-  is not done; click activates, right-click sends ContextMenu.
+  disables). `IconPixmap`/`AttentionIconPixmap`/
+  `OverlayIconPixmap` decode (bounded `a(iiay)` ARGB32,
+  best-size candidate, stored at most 64px) and render for
+  real on the taskbar/overflow; initial tiles are the
+  fallback when no usable pixmap arrives. Click activates,
+  right-click sends ContextMenu.
 - Accessibility/input settings are applied to Crabby's own
   chrome (sticky/filter/mouse keys, dwell, pointer mapping,
   contrast/text/cursor/focus presentation, colour filters,

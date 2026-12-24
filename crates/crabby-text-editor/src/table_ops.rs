@@ -23,8 +23,13 @@
 
 use crate::table::{parse_cell_number, Table, MAX_TABLE_COLS, MAX_TABLE_ROWS};
 
-/// Most cells one formula range may span.
+/// Most cells one formula evaluation may span across *all*
+/// its ranges combined (a per-range cap let a repeated range
+/// expand without bound).
 pub const MAX_FORMULA_RANGE_CELLS: usize = 10_000;
+/// Most range cells one computed column may visit across all
+/// its rows combined.
+pub const MAX_COMPUTED_RANGE_CELLS: usize = 4_000_000;
 /// Most chars in one formula.
 pub const MAX_FORMULA_CHARS: usize = 4_096;
 /// Deepest formula nesting (parentheses / unary / calls).
@@ -137,7 +142,9 @@ pub fn infer_schema(table: &Table, has_header: bool) -> Vec<ColumnSchema> {
     (0..table.col_count())
         .map(|col| {
             let mut counts = [0usize; 6];
-            let mut distinct: Vec<&str> = Vec::new();
+            // Hash-indexed: a Vec contains-scan per cell was
+            // quadratic at the row cap, per column.
+            let mut distinct: std::collections::HashSet<&str> = std::collections::HashSet::new();
             let (mut non_empty, mut empty) = (0usize, 0usize);
             for row in &table.rows[start..] {
                 let cell = row.get(col).map(|s| s.as_str()).unwrap_or("");
@@ -147,8 +154,8 @@ pub fn infer_schema(table: &Table, has_header: bool) -> Vec<ColumnSchema> {
                     empty += 1;
                 } else {
                     non_empty += 1;
-                    if !distinct.contains(&cell) && distinct.len() < MAX_TABLE_ROWS {
-                        distinct.push(cell);
+                    if distinct.len() < MAX_TABLE_ROWS {
+                        distinct.insert(cell);
                     }
                 }
             }
@@ -367,16 +374,22 @@ pub fn interpolate_missing(
         .iter()
         .map(|r| parse_cell_number(&r[col]))
         .collect();
+    // Only empty cells are gaps. Non-numeric text is data,
+    // never overwritten (it also breaks a gap run).
+    let is_gap: Vec<bool> = out.rows[start..]
+        .iter()
+        .map(|r| r[col].trim().is_empty())
+        .collect();
     let mut filled = 0usize;
     let mut i = 0usize;
     while i < values.len() {
-        if values[i].is_some() {
+        if !is_gap[i] {
             i += 1;
             continue;
         }
         // Gap [i, j) between anchors i-1 and j.
         let mut j = i;
-        while j < values.len() && values[j].is_none() {
+        while j < values.len() && is_gap[j] {
             j += 1;
         }
         if i > 0 && j < values.len() {
@@ -554,15 +567,19 @@ pub fn group_by(
     };
     let mut keys: Vec<String> = Vec::new();
     let mut groups: Vec<Vec<String>> = Vec::new();
+    // Hash index into keys/groups: a position scan per row
+    // was quadratic in distinct keys.
+    let mut key_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for row in &table.rows[start..] {
         let key = row.get(key_col).cloned().unwrap_or_default();
         let value = row.get(value_col).cloned().unwrap_or_default();
-        match keys.iter().position(|k| *k == key) {
-            Some(i) => groups[i].push(value),
+        match key_index.get(&key) {
+            Some(&i) => groups[i].push(value),
             None => {
                 if keys.len() >= MAX_GROUP_KEYS {
                     return Err(format!("group-by exceeds key cap ({MAX_GROUP_KEYS})"));
                 }
+                key_index.insert(key.clone(), keys.len());
                 keys.push(key);
                 groups.push(vec![value]);
             }
@@ -606,37 +623,40 @@ pub fn pivot(
     };
     let mut row_keys: Vec<String> = Vec::new();
     let mut col_keys: Vec<String> = Vec::new();
-    // (row_key_idx, col_key_idx, values) — linear scan is
-    // fine under the caps and keeps first-seen order.
-    let mut cells: Vec<(usize, usize, Vec<String>)> = Vec::new();
+    // Indexed lookups: linear scans per row/output cell were
+    // quadratic (billions of compares) within the caps.
+    let mut row_index: std::collections::HashMap<String, usize> = Default::default();
+    let mut col_index: std::collections::HashMap<String, usize> = Default::default();
+    let mut cells: std::collections::HashMap<(usize, usize), Vec<String>> = Default::default();
     for row in &table.rows[start..] {
         let rk = row.get(row_col).cloned().unwrap_or_default();
         let ck = row.get(col_col).cloned().unwrap_or_default();
         let v = row.get(value_col).cloned().unwrap_or_default();
-        let ri = match row_keys.iter().position(|k| *k == rk) {
-            Some(i) => i,
+        let ri = match row_index.get(&rk) {
+            Some(&i) => i,
             None => {
                 if row_keys.len() >= MAX_GROUP_KEYS {
                     return Err("pivot row keys exceed cap".to_string());
                 }
+                let i = row_keys.len();
+                row_index.insert(rk.clone(), i);
                 row_keys.push(rk);
-                row_keys.len() - 1
+                i
             }
         };
-        let ci = match col_keys.iter().position(|k| *k == ck) {
-            Some(i) => i,
+        let ci = match col_index.get(&ck) {
+            Some(&i) => i,
             None => {
                 if col_keys.len() >= MAX_TABLE_COLS - 1 {
                     return Err("pivot column keys exceed cap".to_string());
                 }
+                let i = col_keys.len();
+                col_index.insert(ck.clone(), i);
                 col_keys.push(ck);
-                col_keys.len() - 1
+                i
             }
         };
-        match cells.iter_mut().find(|(r, c, _)| *r == ri && *c == ci) {
-            Some((_, _, values)) => values.push(v),
-            None => cells.push((ri, ci, vec![v])),
-        }
+        cells.entry((ri, ci)).or_default().push(v);
     }
     check_shape(row_keys.len() + 1, col_keys.len() + 1)?;
     let corner = if has_header {
@@ -651,9 +671,8 @@ pub fn pivot(
         let mut row = vec![rk.clone()];
         for ci in 0..col_keys.len() {
             let cell = cells
-                .iter()
-                .find(|(r, c, _)| *r == ri && *c == ci)
-                .map(|(_, _, values)| aggregate(values, agg))
+                .get(&(ri, ci))
+                .map(|values| aggregate(values, agg))
                 .unwrap_or_default();
             row.push(cell);
         }
@@ -703,11 +722,20 @@ pub fn join(
         );
         rows.push(header);
     }
+    // Index right rows by key once; the nested loop was
+    // quadratic in table size.
+    let mut right_index: std::collections::HashMap<&str, Vec<&Vec<String>>> = Default::default();
+    for rrow in &right_body {
+        right_index
+            .entry(rrow.get(right_key).map(|s| s.as_str()).unwrap_or(""))
+            .or_default()
+            .push(rrow);
+    }
     for lrow in left.rows.iter().skip(1) {
         let key = lrow.get(left_key).map(|s| s.as_str()).unwrap_or("");
         let mut matched = false;
-        for rrow in &right_body {
-            if rrow.get(right_key).map(|s| s.as_str()).unwrap_or("") == key {
+        for rrow in right_index.get(key).into_iter().flatten() {
+            {
                 matched = true;
                 if rows.len() >= MAX_TABLE_ROWS {
                     return Err(format!(
@@ -777,7 +805,7 @@ pub fn validate_table(
             overflow += 1;
         }
     };
-    let mut seen_unique: Vec<&str> = Vec::new();
+    let mut seen_unique: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (offset, row) in table.rows[start..].iter().enumerate() {
         let r = start + offset;
         for &col in required_cols {
@@ -818,7 +846,7 @@ pub fn validate_table(
                         },
                     );
                 } else if seen_unique.len() < MAX_TABLE_ROWS {
-                    seen_unique.push(cell);
+                    seen_unique.insert(cell);
                 }
             }
         }
@@ -844,8 +872,14 @@ pub fn format_number(v: f64) -> String {
     }
     let s = format!("{v:.10}");
     let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
-    if s == "-0" {
-        "0".to_string()
+    if s == "-0" || s == "0" {
+        // A nonzero value below the 10-decimal rendering
+        // must not silently become an exact zero cell.
+        if v != 0.0 {
+            format!("{v:e}")
+        } else {
+            "0".to_string()
+        }
     } else {
         s
     }
@@ -899,7 +933,9 @@ enum Tok {
 
 /// Parse an A1-style reference: returns (col, row) 0-based.
 pub fn parse_cell_ref(s: &str) -> Option<(usize, usize)> {
-    let s = s.trim().trim_start_matches('=');
+    // At most one leading '=': "==A1" is not a reference.
+    let s = s.trim();
+    let s = s.strip_prefix('=').unwrap_or(s);
     let mut col: usize = 0;
     let mut letters = 0usize;
     let mut chars = s.chars().peekable();
@@ -927,6 +963,10 @@ pub fn parse_cell_ref(s: &str) -> Option<(usize, usize)> {
     if digits.is_empty() || digits.len() > 7 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    // Canonical row: no leading zeros ("A01" aliasing A1).
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
     let row: usize = digits.parse().ok()?;
     if row == 0 {
         return None;
@@ -936,14 +976,18 @@ pub fn parse_cell_ref(s: &str) -> Option<(usize, usize)> {
 
 /// Render a 0-based (col, row) as an A1 reference.
 pub fn cell_ref_name(col: usize, row: usize) -> String {
-    let mut n = col + 1;
+    let mut n = col.saturating_add(1);
     let mut letters = String::new();
     while n > 0 {
         let rem = (n - 1) % 26;
         letters.push((b'A' + rem as u8) as char);
         n = (n - 1) / 26;
     }
-    format!("{}{}", letters.chars().rev().collect::<String>(), row + 1)
+    format!(
+        "{}{}",
+        letters.chars().rev().collect::<String>(),
+        row.saturating_add(1)
+    )
 }
 
 fn tokenize(formula: &str) -> Result<Vec<Tok>, String> {
@@ -1073,11 +1117,18 @@ struct Parser<'a> {
     toks: &'a [Tok],
     pos: usize,
     table: &'a Table,
+    /// Parsed numeric cells, shared across computed-column
+    /// rows so a range aggregate does not re-parse every
+    /// cell for every row.
+    cache: &'a std::cell::RefCell<std::collections::HashMap<(usize, usize), Option<f64>>>,
     /// Row the formula was written for / row being computed;
     /// unlocked refs shift by the difference.
     base_row: usize,
     target_row: usize,
     depth: usize,
+    /// Range cells visited by this evaluation, across all
+    /// ranges (see MAX_FORMULA_RANGE_CELLS).
+    range_cells: usize,
 }
 
 impl Parser<'_> {
@@ -1100,13 +1151,24 @@ impl Parser<'_> {
         }
     }
 
+    fn numeric_cell(&self, row: usize, col: usize) -> Option<f64> {
+        if let Some(v) = self.cache.borrow().get(&(row, col)) {
+            return *v;
+        }
+        let v = self.table.cell(row, col).and_then(parse_cell_number);
+        self.cache.borrow_mut().insert((row, col), v);
+        v
+    }
+
     fn cell_value(&self, col: usize, row: usize, row_locked: bool) -> Result<f64, String> {
         let row = if row_locked {
             row
         } else {
-            let shifted = row as i64 + self.target_row as i64 - self.base_row as i64;
-            if shifted < 0 {
-                return Err("reference shifts above the first row".to_string());
+            // i128: forged base/target rows near usize::MAX
+            // wrapped through i64 into a valid wrong row.
+            let shifted = row as i128 + self.target_row as i128 - self.base_row as i128;
+            if shifted < 0 || shifted > usize::MAX as i128 {
+                return Err("reference shifts outside the table".to_string());
             }
             shifted as usize
         };
@@ -1119,7 +1181,7 @@ impl Parser<'_> {
                 if cell.trim().is_empty() {
                     Ok(0.0)
                 } else {
-                    parse_cell_number(cell)
+                    self.numeric_cell(row, col)
                         .ok_or_else(|| format!("cell {} is not numeric", cell_ref_name(col, row)))
                 }
             }
@@ -1214,7 +1276,15 @@ impl Parser<'_> {
             }
             Some(Tok::Plus) => {
                 self.pos += 1;
-                self.unary()
+                // Same depth cap as unary minus: a run of '+'
+                // recursed once per token, uncapped.
+                self.depth += 1;
+                if self.depth > MAX_FORMULA_DEPTH {
+                    return Err("formula nested too deeply".to_string());
+                }
+                let v = self.unary()?;
+                self.depth -= 1;
+                Ok(v)
             }
             _ => self.atom(),
         }
@@ -1245,9 +1315,9 @@ impl Parser<'_> {
                     if locked {
                         Ok(r)
                     } else {
-                        let s = r as i64 + self.target_row as i64 - self.base_row as i64;
-                        if s < 0 {
-                            Err("reference shifts above the first row".to_string())
+                        let s = r as i128 + self.target_row as i128 - self.base_row as i128;
+                        if s < 0 || s > usize::MAX as i128 {
+                            Err("reference shifts outside the table".to_string())
                         } else {
                             Ok(s as usize)
                         }
@@ -1257,8 +1327,23 @@ impl Parser<'_> {
                 let (c_lo, c_hi) = (col.min(col2), col.max(col2));
                 let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
                 let cells = (c_hi - c_lo + 1).saturating_mul(r_hi - r_lo + 1);
-                if cells > MAX_FORMULA_RANGE_CELLS {
-                    return Err(format!("range exceeds {MAX_FORMULA_RANGE_CELLS} cells"));
+                self.range_cells = self.range_cells.saturating_add(cells);
+                if self.range_cells > MAX_FORMULA_RANGE_CELLS {
+                    return Err(format!(
+                        "formula ranges exceed {MAX_FORMULA_RANGE_CELLS} cells in total"
+                    ));
+                }
+                // A range reaching outside the table is an
+                // error like a direct reference, not a silent
+                // aggregate over the in-table subset (proof15:
+                // SUM(C2:C99) on a 4-row table summed 3 cells
+                // and reported success).
+                if c_hi >= self.table.col_count() || r_hi >= self.table.row_count() {
+                    return Err(format!(
+                        "range {}:{} is outside the table",
+                        cell_ref_name(c_lo, r_lo),
+                        cell_ref_name(c_hi, r_hi)
+                    ));
                 }
                 let mut values = Vec::new();
                 for r in r_lo..=r_hi {
@@ -1266,10 +1351,8 @@ impl Parser<'_> {
                         // Empty/non-numeric cells inside a range
                         // are skipped by aggregates (spreadsheet
                         // behaviour), unlike a direct reference.
-                        if let Some(cell) = self.table.cell(r, c) {
-                            if let Some(n) = parse_cell_number(cell) {
-                                values.push(n);
-                            }
+                        if let Some(n) = self.numeric_cell(r, c) {
+                            values.push(n);
                         }
                     }
                 }
@@ -1277,6 +1360,27 @@ impl Parser<'_> {
             }
         }
         Ok(vec![self.expr()?])
+    }
+
+    /// Skip one expression's tokens (for untaken IF
+    /// branches): advance to the comma/rparen at depth 0.
+    fn skip_expr(&mut self) -> Result<(), String> {
+        let mut depth = 0usize;
+        loop {
+            match self.peek() {
+                None => return Err("unexpected end of formula".to_string()),
+                Some(Tok::LParen) => depth += 1,
+                Some(Tok::RParen) => {
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                    depth -= 1;
+                }
+                Some(Tok::Comma) if depth == 0 => return Ok(()),
+                _ => {}
+            }
+            self.pos += 1;
+        }
     }
 
     fn call(&mut self, name: &str) -> Result<f64, String> {
@@ -1310,7 +1414,11 @@ impl Parser<'_> {
                         if values.is_empty() {
                             return Err("AVG of no numeric cells".to_string());
                         }
-                        values.iter().sum::<f64>() / values.len() as f64
+                        // Divide before summing: AVG(1e308,
+                        // 1e308) overflowed the sum and errored
+                        // though the mean is finite.
+                        let n = values.len() as f64;
+                        values.iter().map(|v| v / n).sum()
                     }
                     "MIN" => values.iter().copied().fold(f64::INFINITY, f64::min),
                     _ => values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
@@ -1344,11 +1452,16 @@ impl Parser<'_> {
                     0.0
                 };
                 self.expect(&Tok::RParen)?;
-                if !(-9.0..=15.0).contains(&places) {
+                if !(-9.0..=15.0).contains(&places) || places.fract() != 0.0 {
+                    // Fractional places were silently truncated.
                     return Err("ROUND places out of range".to_string());
                 }
-                let scale = 10f64.powf(places.trunc());
-                Ok((v * scale).round() / scale)
+                let scale = 10f64.powf(places);
+                let out = (v * scale).round() / scale;
+                if !out.is_finite() {
+                    return Err("formula result is not finite".to_string());
+                }
+                Ok(out)
             }
             "IF" => {
                 let lhs = self.expr()?;
@@ -1364,11 +1477,19 @@ impl Parser<'_> {
                     _ => return Err("IF condition must be a comparison".to_string()),
                 };
                 self.expect(&Tok::Comma)?;
-                let then_v = self.expr()?;
+                // Lazy branches: skip both, evaluate only the
+                // taken one (IF(1>0, 1, 1/0) must not error).
+                let then_start = self.pos;
+                self.skip_expr()?;
                 self.expect(&Tok::Comma)?;
-                let else_v = self.expr()?;
+                let else_start = self.pos;
+                self.skip_expr()?;
                 self.expect(&Tok::RParen)?;
-                Ok(if cond { then_v } else { else_v })
+                let end = self.pos;
+                self.pos = if cond { then_start } else { else_start };
+                let v = self.expr()?;
+                self.pos = end;
+                Ok(v)
             }
             other => Err(format!("unknown function {other}")),
         }
@@ -1416,7 +1537,7 @@ pub fn eval_formula(
     base_row: usize,
     target_row: usize,
 ) -> Result<f64, String> {
-    let formula = formula.trim().trim_start_matches('=');
+    let formula = formula.trim().strip_prefix('=').unwrap_or(formula.trim());
     if formula.chars().count() > MAX_FORMULA_CHARS {
         return Err(format!("formula exceeds {MAX_FORMULA_CHARS} chars"));
     }
@@ -1424,13 +1545,26 @@ pub fn eval_formula(
         return Err("empty formula".to_string());
     }
     let toks = tokenize(formula)?;
+    let cache = Default::default();
+    eval_tokens(table, &toks, base_row, target_row, &cache).map(|(v, _)| v)
+}
+
+fn eval_tokens(
+    table: &Table,
+    toks: &[Tok],
+    base_row: usize,
+    target_row: usize,
+    cache: &std::cell::RefCell<std::collections::HashMap<(usize, usize), Option<f64>>>,
+) -> Result<(f64, usize), String> {
     let mut parser = Parser {
-        toks: &toks,
+        toks,
         pos: 0,
         table,
+        cache,
         base_row,
         target_row,
         depth: 0,
+        range_cells: 0,
     };
     let v = parser.expr()?;
     if parser.pos != toks.len() {
@@ -1439,7 +1573,7 @@ pub fn eval_formula(
     if !v.is_finite() {
         return Err("formula result is not finite".to_string());
     }
-    Ok(v)
+    Ok((v, parser.range_cells))
 }
 
 /// Append a computed column: `formula` is written for the
@@ -1463,14 +1597,35 @@ pub fn computed_column(
     // Evaluate against the pre-append table so a formula
     // cannot reference its own column.
     let source = out.clone();
+    // Tokenise once and share the numeric-cell cache across
+    // rows: re-tokenising and re-parsing a full range per row
+    // was quadratic in table size.
+    let formula = formula.trim().strip_prefix('=').unwrap_or(formula.trim());
+    if formula.chars().count() > MAX_FORMULA_CHARS {
+        return Err(format!("formula exceeds {MAX_FORMULA_CHARS} chars"));
+    }
+    let toks = tokenize(formula)?;
+    let cache = Default::default();
     let mut errors = 0usize;
+    // Total range work across rows is budgeted too: a
+    // per-row cap times the row cap was still tens of
+    // millions of lookups for one computed column.
+    let mut range_cells_total = 0usize;
     for (i, row) in out.rows.iter_mut().enumerate() {
         if has_header && i == 0 {
             row.push(name.to_string());
             continue;
         }
-        match eval_formula(&source, formula, start, i) {
-            Ok(v) => row.push(format_number(v)),
+        match eval_tokens(&source, &toks, start, i, &cache) {
+            Ok((v, cells)) => {
+                range_cells_total = range_cells_total.saturating_add(cells);
+                if range_cells_total > MAX_COMPUTED_RANGE_CELLS {
+                    return Err(format!(
+                        "computed column ranges exceed {MAX_COMPUTED_RANGE_CELLS} cells in total"
+                    ));
+                }
+                row.push(format_number(v))
+            }
             Err(_) => {
                 errors += 1;
                 row.push("#ERR".to_string());
@@ -1723,5 +1878,101 @@ mod tests {
         assert_eq!(format_number(0.1 + 0.2), "0.3");
         assert_eq!(format_number(-0.0), "0");
         assert_eq!(format_number(f64::INFINITY), "");
+    }
+    #[test]
+    fn proof4_interpolate_pivot_join_formula_hostile() {
+        // Non-numeric text is not a gap to overwrite.
+        let t = parse_table("x\n0\nimportant\n30\n", ',');
+        let (out, filled) = interpolate_missing(&t, 0, true).unwrap();
+        assert_eq!(filled, 0);
+        assert_eq!(out.rows[2][0], "important");
+        // Empty gap still fills.
+        let t = parse_table("x\n0\n\n30\n", ',');
+        let (out, filled) = interpolate_missing(&t, 0, true).unwrap();
+        assert_eq!(filled, 1);
+        assert_eq!(out.rows[2][0], "15");
+        // Hostile cell ref saturates instead of overflowing.
+        assert!(cell_ref_name(usize::MAX, usize::MAX).ends_with(&usize::MAX.to_string()));
+        // Pivot/join stay correct at moderate scale (indexed).
+        let mut csv = String::from("r,c,v\n");
+        for i in 0..500 {
+            csv.push_str(&format!("r{},c{},1\n", i, i % 50));
+        }
+        let t = parse_table(&csv, ',');
+        let p = pivot(&t, true, 0, 1, 2, Agg::Sum).unwrap();
+        assert_eq!(p.rows.len(), 501);
+        assert_eq!(p.rows[1][1], "1");
+    }
+
+    #[test]
+    fn proof6_formula_range_budget_is_aggregate() {
+        // The range cap was per-argument: repeating one range
+        // expanded without bound, per evaluation and again
+        // per computed-column row.
+        let rows: Vec<Vec<String>> = (0..1_000)
+            .map(|_| (0..10).map(|_| "1".to_string()).collect())
+            .collect();
+        let table = Table {
+            rows,
+            delimiter: ',',
+            diagnostics: Vec::new(),
+            truncated: false,
+        };
+        let repeated = format!("SUM({})", vec!["A1:J1000"; 20].join(","));
+        assert!(eval_formula(&table, &repeated, 0, 0).is_err());
+        assert_eq!(
+            eval_formula(&table, "SUM(A1:J1000)", 0, 0).unwrap(),
+            10_000.0
+        );
+        assert!(computed_column(&table, false, "x", "SUM($A$1:$J$1000)").is_err());
+        // Distinct tracking was a linear scan per cell.
+        let rows: Vec<Vec<String>> = (0..10_000)
+            .map(|i| (0..64).map(|c| format!("v{i}_{c}")).collect())
+            .collect();
+        let table = Table {
+            rows,
+            delimiter: ',',
+            diagnostics: Vec::new(),
+            truncated: false,
+        };
+        let schema = infer_schema(&table, false);
+        assert_eq!(schema.len(), 64);
+        assert!(schema.iter().all(|c| c.distinct == 10_000));
+    }
+    #[test]
+    fn proof12_format_number_tiny_nonzero_not_zero() {
+        assert_ne!(format_number(1e-11), "0");
+        assert_ne!(format_number(-2.5e-12), "0");
+        let v: f64 = format_number(1e-11).parse().unwrap();
+        assert!((v - 1e-11).abs() < 1e-21);
+    }
+    #[test]
+    fn proof12_cell_ref_noncanonical_aliases_refused() {
+        assert_eq!(parse_cell_ref("==A1"), None);
+        assert_eq!(parse_cell_ref("A01"), None);
+        assert_eq!(parse_cell_ref("$A$01"), None);
+        assert!(eval_formula(&sample(), "=A01", 0, 0).is_err());
+    }
+    #[test]
+    fn proof12_formula_forged_row_shift_no_overflow() {
+        assert!(eval_formula(&sample(), "C3", 0, usize::MAX).is_err());
+        assert!(eval_formula(&sample(), "SUM(C3:C3)", 0, usize::MAX).is_err());
+    }
+    #[test]
+    fn proof12_round_fractional_places_and_overflow_refused() {
+        let t = sample();
+        assert!(eval_formula(&t, "ROUND(1.234, 1.9)", 0, 0).is_err());
+        assert!(eval_formula(&t, "IF(ROUND(1e308, 15) > 0, 1, 2)", 0, 0).is_err());
+    }
+    #[test]
+    fn proof12_avg_of_huge_values_is_finite() {
+        let t = sample();
+        assert_eq!(eval_formula(&t, "AVG(1e308, 1e308)", 0, 0).unwrap(), 1e308);
+        assert_eq!(eval_formula(&t, "AVG(-1e308, 1e308)", 0, 0).unwrap(), 0.0);
+    }
+    #[test]
+    fn proof12_unary_plus_depth_capped_like_minus() {
+        let f = format!("{}1", "+".repeat(200));
+        assert!(eval_formula(&sample(), &f, 0, 0).is_err());
     }
 }

@@ -1936,13 +1936,19 @@ impl GamingSettings {
     }
 
     /// Parse the text form. Unknown keys and unparseable values are
-    /// ignored (defaults kept); the result is [`Self::normalized`],
+    /// ignored (defaults kept), duplicate scalar keys keep the
+    /// first value; the result is [`Self::normalized`],
     /// so corrupt input can never produce a broken config. Presence
     /// of any `compat=`/`game=` line replaces the preset list.
     pub fn parse(text: &str) -> Self {
         let mut cfg = Self::default();
         let mut compat: Vec<CompatProfile> = Vec::new();
         let mut games: Vec<GameProfile> = Vec::new();
+        // First value wins per scalar key (matching
+        // settings_accounts): an appended duplicate must not
+        // enable the agent, drop confirmation, or flip a deny
+        // to allow. `compat=`/`game=` are list lines and repeat.
+        let mut seen: Vec<&str> = Vec::new();
         let parse_bool = |v: &str| match v {
             "true" => Some(true),
             "false" => Some(false),
@@ -1957,6 +1963,12 @@ impl GamingSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
+            if k != "compat" && k != "game" {
+                if seen.contains(&k) {
+                    continue;
+                }
+                seen.push(k);
+            }
             macro_rules! set_bool {
                 ($field:expr) => {
                     if let Some(x) = parse_bool(v) {
@@ -4182,5 +4194,25 @@ mod executor_tests {
         assert!(out.applied(), "{}", out.message);
         assert!(out.pid.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_duplicate_agent_keys_cannot_weaken_policy() {
+        let cfg = GamingSettings::parse(
+            "agent.enabled=false\nagent.enabled=true\n\
+             agent.require_confirmation_for_sensitive=true\n\
+             agent.require_confirmation_for_sensitive=false\n\
+             agent.permission.launch-game=deny\nagent.permission.launch-game=allow\n",
+        );
+        assert!(!cfg.agent.enabled, "appended duplicate enabled the agent");
+        assert!(cfg.agent.require_confirmation_for_sensitive);
+        assert_eq!(
+            cfg.agent.permission(AgentAction::LaunchGame),
+            Permission::Deny
+        );
     }
 }
