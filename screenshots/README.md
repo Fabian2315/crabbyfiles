@@ -2,6 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
+**3129 screenshots.** Paint fractional-scale QA added six demo-artwork captures at 125% and 150% from `b1d8dbc7` on Linux/X11. Paint now has 84 indexed screenshots. All six default-window captures were visually checked, with no clipped or overlapping UI text observed.
 **3135 screenshots.** Arabic and German Files and Settings → About QA added 12 Light/Dark/Glass captures on 2026-12-24 ([#775](https://github.com/crabbyfiles/crabbyfiles/issues/775)).
 
 Previously **3123 screenshots.** Mail fractional-scale QA added six demo inbox captures at 125% and 150% from `45c79b50` on Linux/X11. Mail now has 145 indexed screenshots.
@@ -79,7 +80,7 @@ Office Leap-1 union with main (2026-12-17, Media Leap-1 #253): gallery 1898 exac
 - [apps/notes](#appsnotes) — 99 shots. Crabby Notes
 - [apps/notifications](#appsnotifications) — 18 shots. Crabby Notifications center
 - [apps/office](#appsoffice) — 189 shots. Apps Office screenshots (Light/Dark/Glass where captured)
-- [apps/paint](#appspaint) — 78 shots. Crabby Paint
+- [apps/paint](#appspaint) — 84 shots. Crabby Paint
 - [apps/pdf](#appspdf) — 87 shots. Crabby PDF reader
 - [apps/quicksettings](#appsquicksettings) — 12 shots. Crabby Quick Settings
 - [apps/recovery](#appsrecovery) — 12 shots. Crabby Recovery
@@ -4724,6 +4725,24 @@ Crabby Paint. Suite polish round 2: `paint-light/dark/glass.png` regenerate with
 
 ### paint-selection-light.png
 <img src="apps/paint/paint-selection-light.png" width="720" alt="paint-selection-light.png">
+
+### paint-scale125-dark.png
+<img src="apps/paint/paint-scale125-dark.png" width="720" alt="paint-scale125-dark.png">
+
+### paint-scale125-glass.png
+<img src="apps/paint/paint-scale125-glass.png" width="720" alt="paint-scale125-glass.png">
+
+### paint-scale125-light.png
+<img src="apps/paint/paint-scale125-light.png" width="720" alt="paint-scale125-light.png">
+
+### paint-scale150-dark.png
+<img src="apps/paint/paint-scale150-dark.png" width="720" alt="paint-scale150-dark.png">
+
+### paint-scale150-glass.png
+<img src="apps/paint/paint-scale150-glass.png" width="720" alt="paint-scale150-glass.png">
+
+### paint-scale150-light.png
+<img src="apps/paint/paint-scale150-light.png" width="720" alt="paint-scale150-light.png">
 
 ### paint-shapes-dark.png
 <img src="apps/paint/paint-shapes-dark.png" width="720" alt="paint-shapes-dark.png">
