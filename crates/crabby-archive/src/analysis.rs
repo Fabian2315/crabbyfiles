@@ -1204,6 +1204,13 @@ pub(crate) fn confusable_latin(c: char) -> Option<char> {
         '\u{03c4}' => 't',
         '\u{03c5}' => 'u',
         '\u{03c9}' => 'w',
+        '\u{03f2}' => 'c',
+        '\u{03f3}' => 'j',
+        '\u{0251}' => 'a',
+        '\u{0261}' => 'g',
+        '\u{028a}' => 'u',
+        '\u{0259}' => 'e',
+        '\u{0254}' => 'c',
         // Greek Nu/Zeta/Upsilon and Cyrillic U are the
         // Latin N/Z/Y lookalikes the first skeleton missed
         // (visual NUL via Nu); Armenian o/u and Coptic
@@ -1281,6 +1288,21 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
         '\u{339e}' => Some("km"),
         '\u{33a1}' => Some("m2"),
         '\u{33a5}' => Some("m3"),
+        // Vulgar fractions and ordinal indicators render
+        // as the plain spelling; keycap/VS16 sequences are
+        // the digit they decorate.
+        '\u{00bc}' => Some("1/4"),
+        '\u{00bd}' => Some("1/2"),
+        '\u{00be}' => Some("3/4"),
+        '\u{2153}' => Some("1/3"),
+        '\u{2154}' => Some("2/3"),
+        '\u{215b}' => Some("1/8"),
+        '\u{215c}' => Some("3/8"),
+        '\u{215d}' => Some("5/8"),
+        '\u{215e}' => Some("7/8"),
+        '\u{00aa}' => Some("a"),
+        '\u{00ba}' => Some("o"),
+        '\u{fe0f}' | '\u{20e3}' => Some(""),
         '\u{fb00}' => Some("ff"),
         '\u{fb01}' => Some("fi"),
         '\u{fb02}' => Some("fl"),
@@ -1385,6 +1407,28 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
     // render as the plain letter/digit (small-caps CON,
     // squared CON, COM(parenthesized 1)).
     let small_cap: Option<char> = match c {
+        '\u{a730}' => Some('f'),
+        '\u{a731}' => Some('s'),
+        // Modifier capitals (ᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂ).
+        '\u{1d2c}' => Some('a'),
+        '\u{1d2e}' => Some('b'),
+        '\u{1d30}' => Some('d'),
+        '\u{1d31}' => Some('e'),
+        '\u{1d33}' => Some('g'),
+        '\u{1d34}' => Some('h'),
+        '\u{1d35}' => Some('i'),
+        '\u{1d36}' => Some('j'),
+        '\u{1d37}' => Some('k'),
+        '\u{1d38}' => Some('l'),
+        '\u{1d39}' => Some('m'),
+        '\u{1d3a}' => Some('n'),
+        '\u{1d3c}' => Some('o'),
+        '\u{1d3e}' => Some('p'),
+        '\u{1d3f}' => Some('r'),
+        '\u{1d40}' => Some('t'),
+        '\u{1d41}' => Some('u'),
+        '\u{2c7d}' => Some('v'),
+        '\u{1d42}' => Some('w'),
         '\u{1d00}' => Some('a'),
         '\u{0299}' => Some('b'),
         '\u{1d04}' => Some('c'),
@@ -1489,6 +1533,7 @@ pub(crate) fn destination_fold(name: &str) -> String {
             && !trimmed.contains("./")
             && !trimmed.contains(". /")
             && !trimmed.contains(" /")
+            && !trimmed.contains("/ ")
             && !trimmed.contains(':')
             && !trimmed.starts_with('.')
             && !trimmed.starts_with(' ')
@@ -1524,6 +1569,16 @@ pub(crate) fn destination_fold(name: &str) -> String {
         let comp = comp.trim_end_matches(|c: char| {
             c == '.'
                 || c == ' '
+                || matches!(
+                    c,
+                    '\u{00a0}' | '\u{1680}' | '\u{2000}'
+                        ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+                )
+        });
+        // Leading space/Unicode-space edges are the same
+        // disguise at the other end of the component.
+        let comp = comp.trim_start_matches(|c: char| {
+            c == ' '
                 || matches!(
                     c,
                     '\u{00a0}' | '\u{1680}' | '\u{2000}'
@@ -1989,6 +2044,26 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".pak",
         ".unitypackage",
         ".sparseimage",
+        ".z",
+        ".zz",
+        ".shar",
+        ".erofs",
+        ".cramfs",
+        ".sparsebundle",
+        ".vbox",
+        ".ffu",
+        ".obb",
+        ".mds",
+        ".daa",
+        ".isz",
+        ".uif",
+        ".b5t",
+        ".pdi",
+        ".ccd",
+        ".initrd",
+        ".sif",
+        ".oci",
+        ".rev",
     ];
     if EXTS.iter().any(|e| lower.ends_with(e)) {
         return true;
@@ -1997,7 +2072,7 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
     // `inner.z01`, `inner.r00`) is nested-archive shaped
     // too: strip the volume suffix and judge the stem.
     if let Some((stem, digits)) = lower.rsplit_once('.') {
-        if digits.len() >= 3
+        if digits.len() >= 2
             && digits.bytes().all(|b| b.is_ascii_digit())
             && EXTS.iter().any(|e| stem.ends_with(e))
         {
@@ -2564,12 +2639,36 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                         .as_str(),
                     "desktop.ini" | "autorun.inf"
                 )
+                || matches!(
+                    comp.trim_end_matches(['.', ' '])
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "$recycle.bin" | "system volume information"
+                )
+                // NTFS metadata files and Windows setup
+                // planting directories at the root.
                 || (index == 0
                     && matches!(
                         comp.trim_end_matches(['.', ' '])
                             .to_ascii_lowercase()
                             .as_str(),
-                        "$recycle.bin" | "system volume information"
+                        "$mft"
+                            | "$mftmirr"
+                            | "$logfile"
+                            | "$volume"
+                            | "$attrdef"
+                            | "$bitmap"
+                            | "$boot"
+                            | "$badclus"
+                            | "$secure"
+                            | "$upcase"
+                            | "$extend"
+                            | "$quota"
+                            | "$objid"
+                            | "$reparse"
+                            | "recycler"
+                            | "config.msi"
+                            | "msocache"
                     ))
                 || mixed_homoglyph
                 || comp.len() > 255
