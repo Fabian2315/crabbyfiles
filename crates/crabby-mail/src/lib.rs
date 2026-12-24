@@ -533,7 +533,11 @@ fn strip_address_comments(raw: &str) -> Option<String> {
                         out.push(' ');
                     }
                 }
-                _ => {}
+                // Quoted-pair: the escaped char is data, not
+                // syntax, so `\\` does not leave the closing
+                // paren escaped (same rule as the list scanner
+                // in `parse_address_list`).
+                _ => escaped = false,
             }
             if ch != '\\' {
                 escaped = false;
@@ -11201,5 +11205,33 @@ mod address_list_corpus_912_tests {
             }
             assert_eq!(emails(&raw), expected, "input {raw:?}");
         }
+    }
+
+    /// Issue #912 follow-up: an escaped backslash inside a
+    /// comment must not leave the next parenthesis escaped.
+    /// The list scanner already gets this right; the single
+    /// address path (`Address::parse`, used for From/Reply-To)
+    /// strips comments separately and must agree: `(a\\)`
+    /// closes, so the address after it parses, while `(a\\(b)`
+    /// nests, so the address after it is still inside an
+    /// unterminated comment and must not be extracted.
+    #[test]
+    fn issue912_comment_escaped_backslash_in_single_address() {
+        let closed = Address::parse(r"(a\\) maya@example.com")
+            .expect("comment with escaped backslash closes");
+        assert_eq!(closed.email, "maya@example.com");
+        let named = Address::parse(r"Maya (a\\) <maya@example.com>")
+            .expect("comment with escaped backslash closes before angle-addr");
+        assert_eq!(named.email, "maya@example.com");
+        assert!(
+            Address::parse(r"(a\\(b) evil@example.com").is_none(),
+            "address inside unterminated nested comment must not be extracted"
+        );
+        // The list path already agrees; pin parity.
+        assert_eq!(
+            emails(r"(a\\) maya@example.com, sam@example.com"),
+            ["maya@example.com", "sam@example.com"]
+        );
+        assert_eq!(emails(r"(a\\(b) evil@example.com"), Vec::<String>::new());
     }
 }
