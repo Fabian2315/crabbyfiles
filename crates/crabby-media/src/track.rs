@@ -1464,6 +1464,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut number_of_inks, mut dot_range_count) = (None::<u64>, None::<u64>);
         let mut ink_names_count: Option<u64> = None;
         let mut indexed_value: Option<u16> = None;
+        let (mut jpeg_proc, mut jpeg_tag) = (None::<u16>, false);
+        let (mut jpeg_lossless_tag, mut jpeg_table_tag) = (false, false);
+        let mut jpeg_component_counts: Vec<u64> = Vec::new();
+        let mut jpeg_tables: Vec<(u16, Vec<u32>)> = Vec::new();
         for i in 0..count {
             let entry = at + 2 + 12 * i;
             let tag = u16_at(entry);
@@ -1633,6 +1637,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0200
                     | 0x0201
                     | 0x0202
+                    | 0x0203
+                    | 0x0205
+                    | 0x0206
+                    | 0x0207
+                    | 0x0208
+                    | 0x0209
                     | 0x0211
                     | 0x0212
                     | 0x0213
@@ -2228,7 +2238,11 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x015F => ty == 3 && n == 1 && short1(value) <= 1,
                 // JPEGProc: the JPEG process, 1 baseline
                 // sequential or 14 lossless sequential.
-                0x0200 => ty == 3 && n == 1 && matches!(short1(value), 1 | 14),
+                0x0200 => {
+                    jpeg_tag = true;
+                    jpeg_proc = (ty == 3 && n == 1).then(|| short1(value));
+                    ty == 3 && n == 1 && matches!(short1(value), 1 | 14)
+                }
                 0x0201 => {
                     jpeg_offset = Some(longs(value).first().copied().unwrap_or(0));
                     ty == 4 && n == 1
@@ -2236,6 +2250,45 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x0202 => {
                     jpeg_length = Some(longs(value).first().copied().unwrap_or(0));
                     ty == 4 && n == 1
+                }
+                // JPEGRestartInterval: one SHORT, the
+                // restart interval in MCU blocks.
+                // JPEGLosslessPredictors/JPEGPoint-
+                // Transforms: one SHORT per component,
+                // a predictor 1..=7 / a point transform
+                // 0..=15, stating the lossless process.
+                // JPEGQTables/JPEGDCTables/JPEGACTables:
+                // one LONG offset per component to its
+                // table in the profile, stating the
+                // baseline process; the tables and the
+                // process/compression agreement are
+                // checked below, and the per-component
+                // counts agree as SampleFormat's do.
+                0x0203 => {
+                    jpeg_tag = true;
+                    ty == 3 && n == 1
+                }
+                0x0205 | 0x0206 => {
+                    jpeg_tag = true;
+                    jpeg_lossless_tag = true;
+                    jpeg_component_counts.push(n);
+                    ty == 3
+                        && shorts(value).iter().all(|v| {
+                            if tag == 0x0205 {
+                                (1..=7).contains(v)
+                            } else {
+                                *v <= 15
+                            }
+                        })
+                }
+                0x0207 | 0x0208 | 0x0209 => {
+                    jpeg_tag = true;
+                    jpeg_table_tag = true;
+                    jpeg_component_counts.push(n);
+                    if ty == 4 {
+                        jpeg_tables.push((tag, longs(value)));
+                    }
+                    ty == 4
                 }
                 0x0212 => {
                     ycbcr_tag = true;
@@ -2722,7 +2775,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // state one value per sample, agreeing with
         // each other, with SamplesPerPixel, and with
         // the BitsPerSample count when they state.
-        let per_sample: Vec<u64> = [
+        let mut per_sample: Vec<u64> = [
             sample_format_values.as_ref().map(|v| v.len() as u64),
             min_values.as_ref().map(|v| v.len() as u64),
             max_values.as_ref().map(|v| v.len() as u64),
@@ -2732,6 +2785,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         .into_iter()
         .flatten()
         .collect();
+        per_sample.extend(jpeg_component_counts.iter().copied());
         if per_sample.iter().any(|count| {
             *count != per_sample[0]
                 || spp_value.is_some_and(|spp| *count != u64::from(spp))
@@ -2885,6 +2939,64 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // as the photometric-gated tags do.
         if ccitt_tag && compression.is_some() {
             return false;
+        }
+        // The JPEG tags likewise state their encoding:
+        // beside a stated Compression they state JPEG
+        // (6), not uncompressed, and beside a stated
+        // JPEGProc the lossless predictor/point-
+        // transform tags state the lossless process
+        // (14) and the quantization/Huffman table
+        // tags the baseline process (1). Any one
+        // alone states as before.
+        if jpeg_tag && compression == Some(1) {
+            return false;
+        }
+        if (jpeg_lossless_tag && jpeg_proc == Some(1)) || (jpeg_table_tag && jpeg_proc == Some(14))
+        {
+            return false;
+        }
+        // A stated JPEG table lies whole in the
+        // profile, as a strip does: a quantization
+        // table is 64 nonzero values, a Huffman
+        // table 16 count bytes and that many symbols
+        // (at most 12 DC categories, each a category
+        // 0..=11, or 162 AC symbols).
+        for (tag, offsets) in &jpeg_tables {
+            for offset in offsets {
+                let offset = *offset as usize;
+                if offset < 8 || offset % 2 != 0 {
+                    return false;
+                }
+                let size = if *tag == 0x0207 {
+                    if offset.checked_add(64).is_none_or(|e| e > data.len())
+                        || data[offset..offset + 64].contains(&0)
+                    {
+                        return false;
+                    }
+                    64
+                } else {
+                    if offset.checked_add(16).is_none_or(|e| e > data.len()) {
+                        return false;
+                    }
+                    let symbols: usize =
+                        data[offset..offset + 16].iter().map(|c| *c as usize).sum();
+                    let most = if *tag == 0x0208 { 12 } else { 162 };
+                    if symbols == 0
+                        || symbols > most
+                        || offset
+                            .checked_add(16 + symbols)
+                            .is_none_or(|e| e > data.len())
+                        || (*tag == 0x0208
+                            && data[offset + 16..offset + 16 + symbols]
+                                .iter()
+                                .any(|symbol| *symbol > 11))
+                    {
+                        return false;
+                    }
+                    16 + symbols
+                };
+                value_ranges.push((offset, offset + size));
+            }
         }
         // The fax line tags state one reception: a
         // consecutive run is among the bad lines and
@@ -4535,9 +4647,13 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// `data` elements whose flag states ASCII (0,
 /// PostScript text) or binary (1) data before a
 /// non-empty payload. Tags without
-/// a fixed form here (private tags) are opaque and
-/// need only a trailing-space-padded element type
-/// signature; no form is claimed for them.
+/// a fixed form here (private tags) are opaque in
+/// what they mean, but an element carrying a
+/// defined tag type signature states that type's
+/// form (XYZ/sig/dtim, the fixed-point arrays,
+/// text/desc/mluc, data, curv/para); only an
+/// undefined element type is opaque beyond its
+/// trailing-space-padded signature.
 fn icc_tag_element_exact(
     sig: &[u8; 4],
     element: &[u8],
@@ -5702,14 +5818,70 @@ fn icc_tag_element_exact(
                         .all(|b| (0x20..=0x7E).contains(b) || matches!(b, b'\r' | b'\n' | b'\t')))
         }
         // Any other tag (private tags included) is
-        // opaque beyond a trailing-space-padded
-        // element type signature; no fixed form is
-        // claimed for it.
-        _ => {
-            kind[0] != b' '
-                && kind.iter().all(|b| (0x20..=0x7E).contains(b))
-                && !kind.iter().skip_while(|b| **b != b' ').any(|b| *b != b' ')
-        }
+        // opaque in what it means, but an element
+        // carrying a defined tag type signature
+        // states that type's form, as the known tags
+        // carrying it do: XYZType whole triples,
+        // signatureType one signature, dateTimeType
+        // a real date/time, the fixed-point array
+        // types whole values, text/desc/mluc their
+        // text forms, dataType its ASCII/binary
+        // flag, and curv/para their curve forms.
+        // Only an undefined element type is opaque
+        // beyond its trailing-space-padded signature.
+        _ => match kind {
+            b"XYZ " => element.len() >= 20 && (element.len() - 8) % 12 == 0,
+            b"sig " => {
+                element.len() == 12
+                    && (element[8..12] == [0, 0, 0, 0]
+                        || (element[8] != b' '
+                            && element[8..12].iter().all(|b| (0x20..=0x7E).contains(b))
+                            && !element[8..12]
+                                .iter()
+                                .skip_while(|b| **b != b' ')
+                                .any(|b| *b != b' ')))
+            }
+            b"dtim" => {
+                if element.len() != 20 {
+                    return false;
+                }
+                let field = |i: usize| {
+                    u16::from_be_bytes(element[8 + 2 * i..10 + 2 * i].try_into().unwrap())
+                };
+                let (year, month, day) = (field(0), field(1), field(2));
+                let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+                let days = match month {
+                    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                    4 | 6 | 9 | 11 => 30,
+                    2 if leap => 29,
+                    2 => 28,
+                    _ => 0,
+                };
+                year >= 1900
+                    && (1..=days).contains(&day)
+                    && field(3) < 24
+                    && field(4) < 60
+                    && field(5) < 60
+            }
+            b"sf32" | b"uf32" => element.len() >= 12 && (element.len() - 8) % 4 == 0,
+            b"uf16" => element.len() >= 10 && (element.len() - 8) % 2 == 0,
+            b"text" => text_exact(element),
+            b"desc" => desc_exact(element),
+            b"mluc" => mluc_exact(element),
+            b"data" => element.len() >= 12 && u32_at(8) <= 1,
+            b"curv" => {
+                element.len() >= 12
+                    && (element.len() - 12) % 2 == 0
+                    && u32_at(8) as usize == (element.len() - 12) / 2
+                    && (u32_at(8) != 1 || element[12..14] != [0, 0])
+            }
+            b"para" => para_size(element) == Some(element.len()),
+            _ => {
+                kind[0] != b' '
+                    && kind.iter().all(|b| (0x20..=0x7E).contains(b))
+                    && !kind.iter().skip_while(|b| **b != b' ').any(|b| *b != b' ')
+            }
+        },
     }
 }
 
