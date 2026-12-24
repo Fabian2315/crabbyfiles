@@ -5712,7 +5712,8 @@ fn icc_tag_element_exact(
 /// LUT model, gray profiles a `kTRC` or LUT, other
 /// spaces a LUT; output profiles also carry `gamt`,
 /// the gamut and preview tags state an output
-/// profile only, the transform LUTs state their
+/// profile only, the video-card gamma tag a
+/// display profile only, the transform LUTs state their
 /// class (link/abst their one A2B0, nmcl no LUT)
 /// and the profile sequence tag states a device
 /// link only, its entry count agreeing with a
@@ -6063,6 +6064,12 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
     // of the output device, so no other class carries
     // them.
     if class != b"prtr" && (has(b"gamt") || has(b"pre0") || has(b"pre1") || has(b"pre2")) {
+        return None;
+    }
+    // The video-card gamma tag likewise states the
+    // display profile whose video card it loads, so
+    // no other class carries it.
+    if class != b"mntr" && has(b"vcgt") {
         return None;
     }
     // The transform LUTs likewise state the class
