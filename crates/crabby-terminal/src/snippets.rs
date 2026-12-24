@@ -278,11 +278,15 @@ impl std::fmt::Debug for Expansion {
 }
 
 /// Is the placeholder at byte `at` inside single/double
-/// quotes in the template? Small shell-quote scan: backslash
-/// escapes outside single quotes.
+/// quotes — or inside backticks / `$(…)`, where it sits in
+/// command position and a quoted value still runs as the
+/// command name (proof24) — in the template? Small shell
+/// scan: backslash escapes outside single quotes.
 fn placeholder_is_quoted(body: &str, at: usize) -> bool {
     let mut quote: Option<char> = None;
-    let mut chars = body[..at].chars();
+    let mut backtick = false;
+    let mut subst_depth = 0usize;
+    let mut chars = body[..at].chars().peekable();
     while let Some(c) = chars.next() {
         match quote {
             Some('\'') => {
@@ -295,10 +299,24 @@ fn placeholder_is_quoted(body: &str, at: usize) -> bool {
                     let _ = chars.next();
                 } else if c == '"' {
                     quote = None;
+                } else if c == '`' {
+                    backtick = !backtick;
+                } else if c == '$' && chars.peek() == Some(&'(') {
+                    let _ = chars.next();
+                    subst_depth += 1;
+                } else if c == ')' && subst_depth > 0 {
+                    subst_depth -= 1;
                 }
             }
             _ => match c {
-                '\'' | '"' => quote = Some(c),
+                '\'' | '"' if !backtick && subst_depth == 0 => quote = Some(c),
+                '\'' | '"' => {}
+                '`' => backtick = !backtick,
+                '$' if chars.peek() == Some(&'(') => {
+                    let _ = chars.next();
+                    subst_depth += 1;
+                }
+                ')' if subst_depth > 0 => subst_depth -= 1,
                 '\\' => {
                     let _ = chars.next();
                 }
@@ -306,7 +324,7 @@ fn placeholder_is_quoted(body: &str, at: usize) -> bool {
             },
         }
     }
-    quote.is_some()
+    quote.is_some() || backtick || subst_depth > 0
 }
 
 /// Expand `snippet` with `values`. When `quote_dialect` is
@@ -674,6 +692,17 @@ impl SnippetLibrary {
                 last.1.push(line);
             }
         }
+        // Retained errors are capped with an omission
+        // marker (proof24, as triggers did in proof16):
+        // input bytes were bounded but a record flood
+        // minted one error string per record.
+        let mut push_error = |errors: &mut Vec<(usize, String)>, line: usize, e: String| {
+            if errors.len() < 64 {
+                errors.push((line, e));
+            } else if errors.len() == 64 {
+                errors.push((line, "further errors truncated".to_string()));
+            }
+        };
         for (start_line, lines) in records {
             if lines.iter().all(|l| l.trim().is_empty()) {
                 continue;
@@ -681,10 +710,10 @@ impl SnippetLibrary {
             match parse_record(&lines) {
                 Ok(snippet) => {
                     if let Err(e) = library.add(snippet) {
-                        errors.push((start_line, e));
+                        push_error(&mut errors, start_line, e);
                     }
                 }
-                Err(e) => errors.push((start_line, e)),
+                Err(e) => push_error(&mut errors, start_line, e),
             }
         }
         (library, errors)

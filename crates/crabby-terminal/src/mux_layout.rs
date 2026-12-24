@@ -766,7 +766,14 @@ pub fn preset_layout(
     }
     // Area past the parser's cell/coordinate domain planned
     // a layout no parser would accept back (proof 18).
-    if area.w > MAX_CELLS || area.h > MAX_CELLS || area.x > MAX_CELLS || area.y > MAX_CELLS {
+    // Edge sums, not just fields (proof24): x=4096 with
+    // w=4096 passed field checks and children landed past
+    // MAX_CELLS in a tree validate_tiling rejects.
+    if area.w > MAX_CELLS
+        || area.h > MAX_CELLS
+        || u32::from(area.x) + u32::from(area.w) > u32::from(MAX_CELLS)
+        || u32::from(area.y) + u32::from(area.h) > u32::from(MAX_CELLS)
+    {
         return Err("layout area out of range".into());
     }
     // main_cells is honoured exactly or refused: past the

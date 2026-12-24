@@ -124,7 +124,9 @@ mod tests {
         assert_eq!(parse_decrqm(b"\x1b[?100000;1$y"), None);
         assert_eq!(parse_decrqm(b"\x1b[?2026;01$y"), None);
         assert!(parse_decrqm(b"\x1b[?2026;1$y").is_some());
-        assert!(parse_decrqm(b"\x1b[4;2$y").is_some());
+        // ANSI form refused since proof24: its mode numbers
+        // are not DEC modes and must not fold into features.
+        assert_eq!(parse_decrqm(b"\x1b[4;2$y"), None);
         // DA2 is exactly three fields; extras are not dropped.
         assert_eq!(parse_da2(b"\x1b[>1;277;0;9c"), None);
         assert!(parse_da2(b"\x1b[>1;277;0c").is_some());

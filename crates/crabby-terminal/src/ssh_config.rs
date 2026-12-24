@@ -1388,7 +1388,32 @@ pub fn plan_connection(
         return Err("host alias must not start with '-'".into());
     }
     let target = resolve(config, alias, ctx);
+    // The target gets the jump-hop validation (proof24):
+    // ssh parses a destination `attacker@evil.example` as
+    // user attacker, silently overriding the -l user the
+    // plan presents; ','/whitespace/control in either
+    // field likewise dials something unlisted.
+    let bad_target_user = target.user.chars().any(|c| {
+        matches!(c, ',' | '@' | ':')
+            || c.is_whitespace()
+            || c.is_control()
+            || crate::proof3::is_spoof_format(c)
+    });
+    let bad_target_host = target.hostname.is_empty()
+        || target.hostname.chars().any(|c| {
+            matches!(c, ',' | '@')
+                || c.is_whitespace()
+                || c.is_control()
+                || crate::proof3::is_spoof_format(c)
+        });
+    if bad_target_user || bad_target_host {
+        return Err(
+            "target resolves to a user/hostname that cannot be written safely in an ssh destination"
+                .into(),
+        );
+    }
     let mut hops: Vec<JumpHop> = Vec::new();
+    let mut hop_risks: Vec<Risk> = Vec::new();
     let mut chain: Vec<String> = vec![alias.to_string()];
     let mut blocked = None;
     if target.proxy_command.is_some() {
@@ -1455,6 +1480,14 @@ pub fn plan_connection(
             return Err(format!("ProxyJump chain exceeds {MAX_JUMP_HOPS} hops"));
         }
         let hop_eff = resolve(config, &host, ctx);
+        // Hop audit risks belong in the plan (proof24):
+        // only the target was audited, so a bastion with
+        // StrictHostKeyChecking no contributed no risk.
+        for risk in audit(&hop_eff) {
+            if !hop_risks.iter().any(|r: &Risk| r.code == risk.code) {
+                hop_risks.push(risk);
+            }
+        }
         let hop = JumpHop {
             alias: host,
             user: user.unwrap_or(hop_eff.user),
@@ -1492,7 +1525,12 @@ pub fn plan_connection(
         }
         hops.push(hop);
     }
-    let risks = audit(&target);
+    let mut risks = audit(&target);
+    for risk in hop_risks {
+        if !risks.iter().any(|r| r.code == risk.code) {
+            risks.push(risk);
+        }
+    }
     let mut argv: Vec<String> = vec!["ssh".into()];
     if !hops.is_empty() {
         let jump = hops

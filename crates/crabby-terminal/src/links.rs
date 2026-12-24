@@ -16,7 +16,7 @@ pub enum LinkKind {
     Email,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Link {
     /// Cell column where the link starts.
     pub col: usize,
@@ -28,6 +28,22 @@ pub struct Link {
     pub target: String,
     pub line: Option<usize>,
     pub column: Option<usize>,
+}
+
+// Debug carries lengths/kind only (proof24): the target
+// can carry a userinfo password or token-bearing query,
+// like the Osc8/ParsedUri surfaces after proof17.
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Link")
+            .field("col", &self.col)
+            .field("len", &self.len)
+            .field("kind", &self.kind)
+            .field("target_chars", &self.target.chars().count())
+            .field("line", &self.line)
+            .field("column", &self.column)
+            .finish()
+    }
 }
 
 const URL_SCHEMES: &[&str] = &[

@@ -858,6 +858,13 @@ pub fn encode_modify_other_keys(
     if FunctionalKey::from_codepoint(codepoint).is_some() {
         return None;
     }
+    // The format expresses shift/alt/ctrl only: super /
+    // hyper / meta present means this report would name a
+    // different chord, so refuse rather than drop them
+    // silently (proof24).
+    if mods.super_key || mods.hyper || mods.meta {
+        return None;
+    }
     let modified = mods.shift || mods.alt || mods.ctrl;
     if !modified {
         return None;

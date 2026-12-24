@@ -915,8 +915,23 @@ pub fn visible_text_host(text: &str) -> Option<String> {
         }
     }
     // Bare host form: labels of [a-z0-9-] with at least one dot,
-    // optionally followed by /path.
-    let host_part = t.split('/').next().unwrap_or("");
+    // optionally followed by /path. A scheme prefix is
+    // stripped first (proof24): https://bank.example./…
+    // fails parse_uri on the trailing dot, and splitting
+    // the raw text at '/' yielded "https:" — no host named,
+    // mismatch check skipped.
+    let authority = match t.split_once("://") {
+        Some((scheme, rest))
+            if !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+        {
+            rest
+        }
+        _ => t.as_str(),
+    };
+    let host_part = authority.split('/').next().unwrap_or("");
     let host_part = host_part.split('?').next().unwrap_or("");
     let host = host_part
         .rsplit_once('@')

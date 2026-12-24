@@ -636,10 +636,15 @@ pub fn sanitize_title(title: &str) -> String {
     out.trim().to_string()
 }
 
-/// Bounded title/label stack for `CSI 22/23 t`.
+/// Bounded title/label stack for `CSI 22/23 t`. Title and
+/// icon label are separate stacks (as in xterm): popping
+/// one side must not destroy the saved other side, so
+/// `CSI 23;2 t` followed by `CSI 23;1 t` restores both
+/// (proof24; paired entries discarded the unpopped side).
 #[derive(Clone, Debug, Default)]
 pub struct TitleStack {
-    entries: Vec<(String, String)>, // (title, icon_label)
+    titles: Vec<String>,
+    labels: Vec<String>,
 }
 
 impl TitleStack {
@@ -647,10 +652,10 @@ impl TitleStack {
         Self::default()
     }
     pub fn depth(&self) -> usize {
-        self.entries.len()
+        self.titles.len().max(self.labels.len())
     }
     pub fn is_full(&self) -> bool {
-        self.entries.len() >= MAX_TITLE_STACK
+        self.titles.len() >= MAX_TITLE_STACK || self.labels.len() >= MAX_TITLE_STACK
     }
 
     /// Push current title/label. `Err` when full — the
@@ -660,30 +665,41 @@ impl TitleStack {
         if self.is_full() {
             return Err("title stack full");
         }
-        self.entries
-            .push((sanitize_title(title), sanitize_title(icon_label)));
+        self.titles.push(sanitize_title(title));
+        self.labels.push(sanitize_title(icon_label));
         Ok(())
     }
 
     /// Pop and return `(title, icon_label)` to restore,
     /// honouring `which`: the side not popped keeps the
-    /// caller's current value (passed in).
+    /// caller's current value (passed in) and stays saved.
+    /// `None` only when every requested side is empty.
     pub fn pop(
         &mut self,
         which: TitleWhich,
         current_title: &str,
         current_label: &str,
     ) -> Option<(String, String)> {
-        let (title, label) = self.entries.pop()?;
-        Some(match which {
-            TitleWhich::Both => (title, label),
-            TitleWhich::WindowTitle => (title, sanitize_title(current_label)),
-            TitleWhich::IconLabel => (sanitize_title(current_title), label),
-        })
+        let title = match which {
+            TitleWhich::Both | TitleWhich::WindowTitle => self.titles.pop(),
+            TitleWhich::IconLabel => None,
+        };
+        let label = match which {
+            TitleWhich::Both | TitleWhich::IconLabel => self.labels.pop(),
+            TitleWhich::WindowTitle => None,
+        };
+        if title.is_none() && label.is_none() {
+            return None;
+        }
+        Some((
+            title.unwrap_or_else(|| sanitize_title(current_title)),
+            label.unwrap_or_else(|| sanitize_title(current_label)),
+        ))
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.titles.clear();
+        self.labels.clear();
     }
 }
 
@@ -988,9 +1004,16 @@ mod tests {
             stack.pop(TitleWhich::WindowTitle, "cur-t", "cur-l"),
             Some(("title2".into(), "cur-l".into()))
         );
+        // Separate stacks since proof24: Both pops the top
+        // of each, so label2 (not destroyed by the title
+        // pop) pairs with title1, and label1 remains.
         assert_eq!(
             stack.pop(TitleWhich::Both, "cur-t", "cur-l"),
-            Some(("title1".into(), "label1".into()))
+            Some(("title1".into(), "label2".into()))
+        );
+        assert_eq!(
+            stack.pop(TitleWhich::IconLabel, "cur-t", "cur-l"),
+            Some(("cur-t".into(), "label1".into()))
         );
         assert_eq!(stack.depth(), 0);
     }

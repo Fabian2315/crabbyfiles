@@ -114,6 +114,13 @@ impl Rgb {
     /// foreground over an unknown backdrop has no well-defined
     /// contrast, so callers may want to warn.
     pub fn parse_with_alpha(text: &str) -> Result<(Rgb, bool), String> {
+        // Length cap before any split/scan (proof24): the
+        // longest valid form is well under 64 chars, and a
+        // comma flood otherwise collected millions of parts
+        // before the arity check rejected it.
+        if text.len() > 64 {
+            return Err(format!("unrecognised color '{}'", echo(text.trim())));
+        }
         let t = text.trim();
         let err = || format!("unrecognised color '{}'", echo(t));
         // rgb()/rgba() are case-insensitive, arity must match

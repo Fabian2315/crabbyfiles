@@ -2371,6 +2371,18 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "chrt",
     "prlimit",
     "systemd-run",
+    // Exec-capable wrappers missing from the list
+    // (proof24): each runs the next argv as a command.
+    "pkexec",
+    "time",
+    "setpriv",
+    "capsh",
+    "direnv",
+    "rustup",
+    "ssh-agent",
+    "dbus-launch",
+    "gjs",
+    "batch",
     "dbus-run-session",
     "flatpak",
     "snap",

@@ -1201,17 +1201,24 @@ pub mod ls_colors {
                 | 73..=75
                 | 90..=97
                 | 100..=107 => {}
+                // Sub-parameters are canonical digits too
+                // (proof24): "+5" parses as u32 but
+                // ESC[38;5;+5m is not SGR.
                 38 | 48 | 58 => match parts.next() {
                     Some("5") => match parts.next() {
-                        Some(p) if p.len() <= 3 && p.parse::<u32>().is_ok_and(|v| v <= 255) => {}
+                        Some(p)
+                            if p.len() <= 3
+                                && p.bytes().all(|b| b.is_ascii_digit())
+                                && p.parse::<u32>().is_ok_and(|v| v <= 255) => {}
                         _ => return false,
                     },
                     Some("2") => {
                         for _ in 0..3 {
                             match parts.next() {
                                 Some(p)
-                                    if p.len() <= 3 && p.parse::<u32>().is_ok_and(|v| v <= 255) => {
-                                }
+                                    if p.len() <= 3
+                                        && p.bytes().all(|b| b.is_ascii_digit())
+                                        && p.parse::<u32>().is_ok_and(|v| v <= 255) => {}
                                 _ => return false,
                             }
                         }
@@ -3023,7 +3030,12 @@ pub mod shell_expand {
     }
 
     fn eval_expr(expr: &Expr, env: &mut Env, depth: usize) -> Result<i64, ExpandError> {
-        if depth > MAX_DEPTH + 8 {
+        // Depth budget tied to the AST node cap (proof24):
+        // left-associative parsing makes a flat 1+1+… chain
+        // a left-deep AST, and MAX_DEPTH+8 refused ordinary
+        // 25+-term expressions. Variable re-entry is capped
+        // separately in eval_arithmetic.
+        if depth > MAX_DEPTH + MAX_ARITH_NODES {
             return Err(ExpandError::TooDeep);
         }
         let arith = |msg: &str| ExpandError::Arithmetic(msg.to_string());
@@ -3874,9 +3886,26 @@ pub mod inputrc {
                 _ => return None,
             }]);
         }
-        if let Some(rest) = name.strip_prefix("Meta-") {
-            let mut out = vec![0x1b];
-            out.extend(decode_key_name(rest)?);
+        // Iterative, capped (proof24): recursive Meta-
+        // decoding had no depth cap (40k repetitions =
+        // stack-overflow abort) and bypassed MAX_KEY_BYTES,
+        // which only the quoted form enforced.
+        let mut metas = 0usize;
+        let mut rest = name;
+        while let Some(r) = rest.strip_prefix("Meta-") {
+            metas += 1;
+            if metas > MAX_KEY_BYTES {
+                return None;
+            }
+            rest = r;
+        }
+        if metas > 0 {
+            let tail = decode_key_name(rest)?;
+            if metas + tail.len() > MAX_KEY_BYTES {
+                return None;
+            }
+            let mut out = vec![0x1b; metas];
+            out.extend(tail);
             return Some(out);
         }
         Some(match name {
