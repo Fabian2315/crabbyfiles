@@ -1296,7 +1296,9 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// data is a pair: JPEGInterchangeFormat with its
 /// length in IFD1 under Compression 6 naming a JPEG
 /// stream inside the profile, or StripOffsets with
-/// matching StripByteCounts, never both; GPS
+/// matching StripByteCounts naming strip data inside
+/// the profile in whichever IFD states the pair,
+/// never both; GPS
 /// references pair with their values (latitude,
 /// longitude, altitude, speed, track, image
 /// direction, and destination latitude, longitude,
@@ -2256,18 +2258,18 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 {
                     return false;
                 }
-                if kind == Ifd::Main1 {
-                    // Thumbnail strips lie in the profile.
-                    for (offset, count) in offsets.iter().zip(counts) {
-                        let (offset, count) = (*offset as usize, *count as usize);
-                        if offset < 8
-                            || offset % 2 != 0
-                            || offset.checked_add(count).is_none_or(|e| e > data.len())
-                        {
-                            return false;
-                        }
-                        value_ranges.push((offset, offset + count));
+                // Strips lie in the profile, in whichever
+                // IFD states the pair, as thumbnail strips
+                // do in IFD1.
+                for (offset, count) in offsets.iter().zip(counts) {
+                    let (offset, count) = (*offset as usize, *count as usize);
+                    if offset < 8
+                        || offset % 2 != 0
+                        || offset.checked_add(count).is_none_or(|e| e > data.len())
+                    {
+                        return false;
                     }
+                    value_ranges.push((offset, offset + count));
                 }
             }
             _ => return false,
@@ -4604,9 +4606,10 @@ fn icc_tag_element_exact(
 /// profile only, and only input profiles may omit
 /// the B2A direction. A partial matrix, matrix tags in a
 /// non-RGB space, or a `kTRC` in a non-gray space is
-/// inconsistent. No size cap applies beyond the tag
-/// count: a legitimate large LUT element (a grid-17
-/// mft1 A2B0 is 6497 bytes) is exact, and an element
+/// inconsistent on every class. No size cap applies
+/// beyond the tag count: a legitimate large LUT
+/// element (a grid-17 mft1 A2B0 is 6497 bytes) is
+/// exact, and an element
 /// sized as if its CLUT omitted the output channels
 /// is truncated, not capped.
 fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
@@ -4845,8 +4848,13 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         b"prtr" => has(b"A2B0") && has(b"B2A0") && has(b"gamt"),
         _ => has(b"A2B0") && has(b"B2A0"),
     };
-    let model_ok = (matrix_present == 0 || (space == b"RGB " && matrix_complete))
-        && (!has(b"kTRC") || space == b"GRAY")
+    // Matrix/gray-tag consistency states on every
+    // class, beside whichever transform the class
+    // states: no partial matrix, no matrix tags in a
+    // non-RGB space, no kTRC in a non-gray space.
+    let consistent = (matrix_present == 0 || (space == b"RGB " && matrix_complete))
+        && (!has(b"kTRC") || space == b"GRAY");
+    let model_ok = consistent
         && (lut_complete
             || (space == b"RGB " && matrix_complete && matches!(class, b"mntr" | b"scnr"))
             || (space == b"GRAY" && has(b"kTRC") && class != b"spac"));
@@ -4856,7 +4864,7 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         b"nmcl" => has(b"cprt") && has(b"ncl2"),
         _ => model_ok,
     };
-    if !class_ok {
+    if !consistent || !class_ok {
         return None;
     }
     // The gamut and preview tags are output-profile
@@ -26047,5 +26055,226 @@ mod proof223b_tests {
             bad.is_empty(),
             "ICC preview/gamut class + abstract PCS cases wrong: {bad:?}"
         );
+    }
+
+    #[test]
+    fn proof251_heif_icc_matrix_ktrc_all_classes() {
+        // A partial matrix, matrix tags in a non-RGB
+        // space, or a kTRC in a non-gray space is
+        // inconsistent (proof236), on every class: a
+        // device-link, abstract, or named-colour
+        // profile states its own transform/colour list,
+        // and stray matrix/gray tags beside it state no
+        // second model a decoder can agree on. Whether
+        // a complete RGB matrix beside a link/abstract/
+        // named-colour transform is stated, and whether
+        // pseq/ncl2 are exclusive to their classes,
+        // stay unpinned here.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let partial = vec![(b"rXYZ" as &[u8; 4], p234_xyz(0x6FA2, 0x38F5, 0x0390))];
+        let ktrc = vec![(b"kTRC" as &[u8; 4], p236_curv0())];
+        let link = |space: &[u8; 4], inputs: u8, extra: Vec<(&'static [u8; 4], Vec<u8>)>| {
+            p236_profile(
+                b"link",
+                space,
+                &p236_joined(&[
+                    vec![
+                        (b"desc" as &[u8; 4], p234_mluc()),
+                        (b"cprt", p234_mluc()),
+                        (b"A2B0", p236_mft2(inputs, 3)),
+                        (b"pseq", p236_pseq()),
+                    ],
+                    extra,
+                ]),
+            )
+        };
+        let abst = |extra: Vec<(&'static [u8; 4], Vec<u8>)>| {
+            p236_profile(
+                b"abst",
+                b"XYZ ",
+                &p236_joined(&[
+                    vec![
+                        (b"desc" as &[u8; 4], p234_mluc()),
+                        (b"wtpt", p234_d50()),
+                        (b"cprt", p234_mluc()),
+                        (b"A2B0", p236_mft2(3, 3)),
+                    ],
+                    extra,
+                ]),
+            )
+        };
+        let nmcl = |extra: Vec<(&'static [u8; 4], Vec<u8>)>| {
+            p236_profile(
+                b"nmcl",
+                b"RGB ",
+                &p236_joined(&[p236_base(), vec![(b"ncl2" as &[u8; 4], p236_ncl2())], extra]),
+            )
+        };
+        // Pins: each class exact without stray tags.
+        add(&link(b"RGB ", 3, vec![]), true, "pin: link no matrix");
+        add(&abst(vec![]), true, "pin: abst no matrix");
+        add(&nmcl(vec![]), true, "pin: nmcl no matrix");
+        // Partial matrix beside the stated transform.
+        add(
+            &link(b"RGB ", 3, partial.clone()),
+            false,
+            "link partial matrix",
+        );
+        add(&abst(partial.clone()), false, "abst partial matrix");
+        add(&nmcl(partial), false, "nmcl partial matrix");
+        // A whole matrix in a non-RGB space.
+        add(
+            &link(b"CMYK", 4, p236_matrix()),
+            false,
+            "link CMYK whole matrix",
+        );
+        add(&abst(p236_matrix()), false, "abst XYZ whole matrix");
+        // kTRC in a non-gray space.
+        add(&link(b"RGB ", 3, ktrc.clone()), false, "link RGB kTRC");
+        add(&abst(ktrc.clone()), false, "abst XYZ kTRC");
+        add(&nmcl(ktrc), false, "nmcl RGB kTRC");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC matrix/kTRC all-class cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof251_png_exif_strip_ranges_any_ifd() {
+        // StripOffsets/StripByteCounts name strip data
+        // inside the profile, word-aligned and outside
+        // the header and every IFD, in whichever IFD
+        // states the pair (proof240 pins the thumbnail
+        // pair in IFD1): an IFD0 or SubIFD pair naming
+        // bytes past the profile, in the header, or
+        // inside an IFD states data no decoder can
+        // read. Whether two strips may alias one range
+        // exactly stays unpinned.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&4u16.to_le_bytes());
+            e.extend_from_slice(&1u32.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        // IFD0 strip pair: 2 entries end at 38.
+        let main = |offset: u32, count: u32, extra: &[u8]| {
+            rgb(exif(
+                ifd(&[entry(0x0111, lg(offset)), entry(0x0117, lg(count))], 0),
+                extra,
+            ))
+        };
+        add(
+            &main(38, 4, &[1, 2, 3, 4]),
+            true,
+            "pin: IFD0 strip pair inside",
+        );
+        add(&main(999, 4, &[]), false, "IFD0 strip past profile end");
+        add(
+            &main(38, 99, &[1, 2, 3, 4]),
+            false,
+            "IFD0 strip count past end",
+        );
+        add(&main(39, 2, &[1, 2, 3, 4]), false, "IFD0 strip offset odd");
+        add(&main(0, 4, &[1, 2, 3, 4]), false, "IFD0 strip in header");
+        add(&main(20, 4, &[1, 2, 3, 4]), false, "IFD0 strip inside IFD0");
+        // SubIFD strip pair: IFD0 pointer entry ends at
+        // 26, SubIFD 2 entries end at 56.
+        let sub = |offset: u32, count: u32, extra: &[u8]| {
+            let mut d = ifd(&[entry(0x0111, lg(offset)), entry(0x0117, lg(count))], 0);
+            d.extend_from_slice(extra);
+            rgb(exif(ifd(&[entry(0x014A, lg(26))], 0), &d))
+        };
+        add(
+            &sub(56, 4, &[1, 2, 3, 4]),
+            true,
+            "pin: SubIFD strip pair inside",
+        );
+        add(&sub(999, 4, &[]), false, "SubIFD strip past profile end");
+        add(
+            &sub(26, 4, &[1, 2, 3, 4]),
+            false,
+            "SubIFD strip inside SubIFD",
+        );
+        // Thumbnail pair stays pinned (proof240):
+        // IFD1 at 26, 2 entries end at 56.
+        let thumb = |offset: u32, count: u32, extra: &[u8]| {
+            let mut d = ifd(&[entry(0x0111, lg(offset)), entry(0x0117, lg(count))], 0);
+            d.extend_from_slice(extra);
+            rgb(exif(ifd(&[entry(0x0100, lg(640))], 26), &d))
+        };
+        add(
+            &thumb(56, 4, &[1, 2, 3, 4]),
+            true,
+            "pin: IFD1 strip pair inside",
+        );
+        add(&thumb(999, 4, &[]), false, "IFD1 strip past profile end");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf strip range cases wrong: {bad:?}");
     }
 }
