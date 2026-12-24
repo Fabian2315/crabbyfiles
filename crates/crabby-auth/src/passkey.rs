@@ -356,12 +356,21 @@ impl RelyingParty {
         // domain and cannot be an RP id; "localhost" is the one
         // single-label exception (development secure context).
         let labels: Vec<&str> = id.split('.').collect();
-        if id != "localhost"
-            && (labels.len() < 2
-                || labels
-                    .last()
-                    .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit())))
-        {
+        // The TLD must have a real TLD shape: at least two
+        // letters, or an xn-- punycode label. A one-letter or
+        // digit-bearing TLD ("example.c", "example.1a") is not
+        // a registrable domain a browser would scope to.
+        let tld_ok = labels.last().is_some_and(|tld| {
+            tld.len() >= 2
+                && (tld.bytes().all(|b| b.is_ascii_lowercase())
+                    || tld.strip_prefix("xn--").is_some_and(|rest| {
+                        !rest.is_empty()
+                            && rest
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    }))
+        });
+        if id != "localhost" && (labels.len() < 2 || !tld_ok) {
             return Err(PasskeyError::Validation(
                 "RP id must be a domain name, not an IP or single label".into(),
             ));
@@ -418,11 +427,18 @@ impl RelyingParty {
                 _ => return false,
             }
         }
-        if host.is_empty() || host.ends_with('.') || !host.is_ascii() {
+        // A serialized origin's host is lowercase canonical;
+        // an uppercase host is non-canonical input, refused
+        // rather than case-repaired into scope.
+        if host.is_empty()
+            || host.ends_with('.')
+            || !host.is_ascii()
+            || host.bytes().any(|b| b.is_ascii_uppercase())
+        {
             return false;
         }
-        let host = host.to_ascii_lowercase();
-        let rp = self.id.to_ascii_lowercase();
+        let host = host.to_string();
+        let rp = self.id.clone();
         if (RelyingParty {
             id: host.clone(),
             name: "x".into(),
@@ -469,7 +485,11 @@ fn validate_challenge(challenge: &[u8]) -> PasskeyResult<()> {
 }
 
 fn validate_display_name(name: &str, what: &str) -> PasskeyResult<()> {
-    if name.trim().is_empty()
+    // Canonical spacing: padded or double-spaced names are
+    // not the identity the user registered.
+    if name.trim() != name
+        || name.contains("  ")
+        || name.trim().is_empty()
         || name.len() > MAX_NAME_LEN
         || name
             .chars()
@@ -498,6 +518,11 @@ fn validate_descriptors(list: &[CredentialDescriptor], what: &str) -> PasskeyRes
             return Err(PasskeyError::Validation(format!(
                 "{what} contains a duplicate credential id"
             )));
+        }
+        if d.transports.len() > 5 {
+            return Err(PasskeyError::Validation(
+                "too many authenticator transports".into(),
+            ));
         }
         for (j, t) in d.transports.iter().enumerate() {
             if d.transports[..j].contains(t) {
@@ -704,7 +729,11 @@ impl<'a> CborReader<'a> {
                 }
                 v
             }
-            _ => return Err(PasskeyError::Malformed("CBOR indefinite/reserved length".into())),
+            _ => {
+                return Err(PasskeyError::Malformed(
+                    "CBOR indefinite/reserved length".into(),
+                ))
+            }
         };
         Ok((major, arg))
     }
@@ -728,8 +757,15 @@ impl<'a> CborReader<'a> {
         }
         let len = usize::try_from(len)
             .map_err(|_| PasskeyError::Malformed("CBOR byte string too long".into()))?;
-        if len > 4096 || self.pos.checked_add(len).is_none_or(|end| end > self.bytes.len()) {
-            return Err(PasskeyError::Malformed("CBOR byte string overruns input".into()));
+        if len > 4096
+            || self
+                .pos
+                .checked_add(len)
+                .is_none_or(|end| end > self.bytes.len())
+        {
+            return Err(PasskeyError::Malformed(
+                "CBOR byte string overruns input".into(),
+            ));
         }
         let out = &self.bytes[self.pos..self.pos + len];
         self.pos += len;
@@ -749,9 +785,21 @@ impl<'a> CborReader<'a> {
                 let len = usize::try_from(arg)
                     .map_err(|_| PasskeyError::Malformed("CBOR string too long".into()))?;
                 if len > 16_384
-                    || self.pos.checked_add(len).is_none_or(|end| end > self.bytes.len())
+                    || self
+                        .pos
+                        .checked_add(len)
+                        .is_none_or(|end| end > self.bytes.len())
                 {
                     return Err(PasskeyError::Malformed("CBOR string overruns input".into()));
+                }
+                // CBOR text strings are UTF-8 by definition;
+                // invalid bytes are malformed, not opaque text
+                // another parser might read differently.
+                if major == 3 && std::str::from_utf8(&self.bytes[self.pos..self.pos + len]).is_err()
+                {
+                    return Err(PasskeyError::Malformed(
+                        "CBOR text string is not valid UTF-8".into(),
+                    ));
                 }
                 self.pos += len;
                 Ok(())
@@ -769,8 +817,19 @@ impl<'a> CborReader<'a> {
                 if arg > 256 {
                     return Err(PasskeyError::Malformed("CBOR map too large".into()));
                 }
+                // Duplicate keys are ambiguous (first-wins vs
+                // last-wins parsers disagree). Encodings here
+                // are canonical (overlong refused), so raw key
+                // bytes identify the key exactly.
+                let mut keys: Vec<&[u8]> = Vec::new();
                 for _ in 0..arg {
+                    let start = self.pos;
                     self.skip(depth + 1)?;
+                    let key = &self.bytes[start..self.pos];
+                    if keys.contains(&key) {
+                        return Err(PasskeyError::Malformed("CBOR map has duplicate key".into()));
+                    }
+                    keys.push(key);
                     self.skip(depth + 1)?;
                 }
                 Ok(())
@@ -787,12 +846,16 @@ impl<'a> CborReader<'a> {
 /// must appear exactly once with exact shapes.
 pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usize)> {
     if bytes.is_empty() || bytes.len() > 4096 {
-        return Err(PasskeyError::Malformed("COSE key size out of bounds".into()));
+        return Err(PasskeyError::Malformed(
+            "COSE key size out of bounds".into(),
+        ));
     }
     let mut r = CborReader { bytes, pos: 0 };
     let (major, count) = r.head()?;
     if major != 5 || count == 0 || count > 16 {
-        return Err(PasskeyError::Malformed("COSE key is not a small CBOR map".into()));
+        return Err(PasskeyError::Malformed(
+            "COSE key is not a small CBOR map".into(),
+        ));
     }
     let (mut kty, mut alg, mut crv) = (None, None, None);
     let (mut neg1, mut neg2, mut neg3): (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>) =
@@ -801,7 +864,9 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
     for _ in 0..count {
         let key = r.int()?;
         if seen.contains(&key) {
-            return Err(PasskeyError::Malformed("COSE key has duplicate entry".into()));
+            return Err(PasskeyError::Malformed(
+                "COSE key has duplicate entry".into(),
+            ));
         }
         seen.push(key);
         match key {
@@ -833,7 +898,9 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
     let key = match kty {
         Some(2) => {
             if crv != Some(1) {
-                return Err(PasskeyError::Malformed("COSE EC2 curve is not P-256".into()));
+                return Err(PasskeyError::Malformed(
+                    "COSE EC2 curve is not P-256".into(),
+                ));
             }
             CosePublicKey::Ec2 {
                 x: fixed32(neg2, "EC2 x")?,
@@ -841,26 +908,52 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
             }
         }
         Some(1) => {
+            if neg3.is_some() {
+                return Err(PasskeyError::Malformed(
+                    "COSE OKP key carries a -3 parameter".into(),
+                ));
+            }
             if crv != Some(6) {
-                return Err(PasskeyError::Malformed("COSE OKP curve is not Ed25519".into()));
+                return Err(PasskeyError::Malformed(
+                    "COSE OKP curve is not Ed25519".into(),
+                ));
             }
             CosePublicKey::Okp {
                 x: fixed32(neg2, "OKP x")?,
             }
         }
         Some(3) => {
+            if neg3.is_some() {
+                return Err(PasskeyError::Malformed(
+                    "COSE RSA key carries a -3 parameter".into(),
+                ));
+            }
             let n = neg1.ok_or_else(|| PasskeyError::Malformed("COSE RSA n missing".into()))?;
             let e = neg2.ok_or_else(|| PasskeyError::Malformed("COSE RSA e missing".into()))?;
             // 2048..=4096-bit modulus, odd, small odd exponent >= 3.
             if !(256..=512).contains(&n.len()) || n[0] == 0 || n[n.len() - 1] & 1 == 0 {
-                return Err(PasskeyError::Malformed("COSE RSA modulus implausible".into()));
+                return Err(PasskeyError::Malformed(
+                    "COSE RSA modulus implausible".into(),
+                ));
             }
-            if e.is_empty() || e.len() > 8 || e[0] == 0 || e[e.len() - 1] & 1 == 0 || e == [1] {
-                return Err(PasskeyError::Malformed("COSE RSA exponent implausible".into()));
+            let e_value = e.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
+            if e.is_empty()
+                || e.len() > 4
+                || e[0] == 0
+                || e[e.len() - 1] & 1 == 0
+                || !(3..=16_777_216).contains(&e_value)
+            {
+                return Err(PasskeyError::Malformed(
+                    "COSE RSA exponent implausible".into(),
+                ));
             }
             CosePublicKey::Rsa { n, e }
         }
-        _ => return Err(PasskeyError::Malformed("COSE key type not supported".into())),
+        _ => {
+            return Err(PasskeyError::Malformed(
+                "COSE key type not supported".into(),
+            ))
+        }
     };
     if let Some(alg) = alg {
         if CoseAlgorithm::from_cose_id(alg) != Some(key.algorithm()) {
@@ -984,7 +1077,10 @@ pub fn parse_authenticator_data(bytes: &[u8]) -> PasskeyResult<AuthenticatorData
                 ));
             }
             // Extensions must be one well-formed CBOR map.
-            let mut r = CborReader { bytes: tail, pos: 0 };
+            let mut r = CborReader {
+                bytes: tail,
+                pos: 0,
+            };
             let (major, _) = r.head()?;
             if major != 5 {
                 return Err(PasskeyError::Malformed(
@@ -1016,7 +1112,10 @@ pub fn parse_authenticator_data(bytes: &[u8]) -> PasskeyResult<AuthenticatorData
             ));
         }
         let tail = &bytes[37..];
-        let mut r = CborReader { bytes: tail, pos: 0 };
+        let mut r = CborReader {
+            bytes: tail,
+            pos: 0,
+        };
         let (major, _) = r.head()?;
         if major != 5 {
             return Err(PasskeyError::Malformed(
@@ -1385,15 +1484,28 @@ pub fn parse_client_data_json(json: &str) -> PasskeyResult<ClientData> {
             ("type" | "challenge" | "origin", JsonValue::Str(_)) => {}
             ("crossOrigin", JsonValue::Bool(_)) => {}
             ("tokenBinding", JsonValue::Object(inner)) => {
-                for (k, v) in inner {
-                    match (k.as_str(), v) {
-                        ("status" | "id", JsonValue::Str(_)) => {}
-                        _ => {
-                            return Err(PasskeyError::Malformed(
-                                "clientDataJSON tokenBinding shape invalid".into(),
-                            ))
+                let status = inner.iter().find(|(k, _)| k == "status");
+                let id = inner.iter().find(|(k, _)| k == "id");
+                let shape_ok = inner
+                    .iter()
+                    .all(|(k, v)| matches!((k.as_str(), v), ("status" | "id", JsonValue::Str(_))))
+                    && match (status, id) {
+                        (Some((_, JsonValue::Str(s))), Some((_, JsonValue::Str(id))))
+                            if s == "present" && !id.is_empty() && id.len() <= 1024 =>
+                        {
+                            true
                         }
-                    }
+                        (Some((_, JsonValue::Str(s))), None)
+                            if s == "supported" || s == "not-supported" =>
+                        {
+                            true
+                        }
+                        _ => false,
+                    };
+                if !shape_ok {
+                    return Err(PasskeyError::Malformed(
+                        "clientDataJSON tokenBinding shape invalid".into(),
+                    ));
                 }
             }
             _ => {
@@ -1415,10 +1527,16 @@ pub fn parse_client_data_json(json: &str) -> PasskeyResult<ClientData> {
     let challenge = base64url_decode(get_str("challenge")?)?;
     validate_challenge(&challenge)?;
     let origin = get_str("origin")?.to_string();
-    let cross_origin = matches!(
-        fields.iter().find(|(k, _)| k == "crossOrigin"),
-        Some((_, JsonValue::Bool(true)))
-    );
+    // crossOrigin is required in CollectedClientData; a missing
+    // field is not a conforming client, not an implicit false.
+    let cross_origin = match fields.iter().find(|(k, _)| k == "crossOrigin") {
+        Some((_, JsonValue::Bool(v))) => *v,
+        _ => {
+            return Err(PasskeyError::Malformed(
+                "clientDataJSON missing crossOrigin".into(),
+            ))
+        }
+    };
     Ok(ClientData {
         ceremony,
         challenge,
@@ -1443,6 +1561,11 @@ pub fn check_client_data(
             "cross-origin passkey ceremony refused".into(),
         ));
     }
+    // Hand-built ClientData must meet the same challenge rules
+    // as parsed data: an empty/constant challenge matching an
+    // empty/constant expectation is not a ceremony.
+    validate_challenge(&data.challenge)?;
+    validate_challenge(expected_challenge)?;
     if data.ceremony != expected_ceremony {
         return Err(PasskeyError::Validation(
             "clientDataJSON ceremony type mismatch".into(),
@@ -1528,7 +1651,7 @@ impl PasskeyRegistry {
     pub fn for_rp<'a>(&'a self, rp_id: &str) -> Vec<&'a RegisteredPasskey> {
         self.credentials
             .iter()
-            .filter(|c| c.rp_id.eq_ignore_ascii_case(rp_id))
+            .filter(|c| c.rp_id == rp_id)
             .collect()
     }
     pub fn register(&mut self, credential: RegisteredPasskey) -> PasskeyResult<()> {
@@ -1555,6 +1678,11 @@ impl PasskeyRegistry {
         {
             return Err(PasskeyError::Validation(
                 "credential timestamps are inconsistent".into(),
+            ));
+        }
+        if credential.transports.len() > 5 {
+            return Err(PasskeyError::Validation(
+                "too many authenticator transports".into(),
             ));
         }
         for (i, tr) in credential.transports.iter().enumerate() {
@@ -1859,13 +1987,9 @@ pub fn verify_assertion_signature(
             uncompressed[33..65].copy_from_slice(y);
             // from_uncompressed checks the point is on-curve.
             foundation::verify::P256PublicKey::from_uncompressed(&uncompressed)
-                .is_some_and(|k| {
-                    k.verify(foundation::verify::HashAlg::Sha256, &message, signature)
-                })
+                .is_some_and(|k| k.verify(foundation::verify::HashAlg::Sha256, &message, signature))
         }
-        CosePublicKey::Okp { x } => {
-            foundation::verify::verify_ed25519(x, &message, signature)
-        }
+        CosePublicKey::Okp { x } => foundation::verify::verify_ed25519(x, &message, signature),
         CosePublicKey::Rsa { n, e } => foundation::verify::RsaPublicKey::new(n, e)
             .verify_pkcs1_v15(foundation::verify::HashAlg::Sha256, &message, signature),
     };
@@ -1961,7 +2085,6 @@ mod tests {
         assert!(CoseAlgorithm::Rs256.verification_available());
     }
 
-
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len())
             .step_by(2)
@@ -1971,8 +2094,10 @@ mod tests {
 
     /// COSE EC2 key for the OpenSSL-generated P-256 test vector.
     fn cose_ec2() -> Vec<u8> {
-        let xy = hex("ff0d59715a7efbb4e54dd4088dd030c34c8fb2e2773cc0ab2ded3b604f7ae39a\
-                      d4b5e02ef3442d701f3ca82c184462ac6f2a7466a220de11364a539fd74c8968");
+        let xy = hex(
+            "ff0d59715a7efbb4e54dd4088dd030c34c8fb2e2773cc0ab2ded3b604f7ae39a\
+                      d4b5e02ef3442d701f3ca82c184462ac6f2a7466a220de11364a539fd74c8968",
+        );
         let mut out = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
         out.extend_from_slice(&xy[..32]);
         out.extend_from_slice(&[0x22, 0x58, 0x20]);
@@ -2081,7 +2206,7 @@ mod tests {
         };
         registry.register(credential.clone()).unwrap();
         assert!(registry.register(credential).is_err(), "duplicate refused");
-        assert_eq!(registry.for_rp("EXAMPLE.com").len(), 1);
+        assert_eq!(registry.for_rp("example.com").len(), 1);
         assert_eq!(
             registry
                 .record_assertion(b"cred-1234567890", 5, 200)
@@ -2327,13 +2452,19 @@ mod tests {
             hex("0fbcf5f3474f8296a87cc6804a0dc77a055e4a1f051f6abf2a3e3cd41f7cf597")
         );
         // ES256 (DER signature from `openssl dgst -sha256 -sign`).
-        let ec_sig = hex("30440220173e9714eceb73fdbe6d72ea93fa2ecf392eb5150f059c75682cc9f734f1801c\
-                          02203c96a8cb3655518ca19e3888d6db17b091d05ace8d3f623cd0d4f1164ad9ab2b");
+        let ec_sig = hex(
+            "30440220173e9714eceb73fdbe6d72ea93fa2ecf392eb5150f059c75682cc9f734f1801c\
+                          02203c96a8cb3655518ca19e3888d6db17b091d05ace8d3f623cd0d4f1164ad9ab2b",
+        );
         let (key, consumed) = parse_cose_public_key(&cose_ec2()).unwrap();
         assert_eq!(consumed, cose_ec2().len());
         assert_eq!(key.algorithm(), CoseAlgorithm::Es256);
         assert!(verify_assertion_signature(
-            CoseAlgorithm::Es256, &cose_ec2(), &auth, &cd_hash, &ec_sig
+            CoseAlgorithm::Es256,
+            &cose_ec2(),
+            &auth,
+            &cd_hash,
+            &ec_sig
         )
         .is_ok());
         // Tampered signature / wrong hash / wrong algorithm claim.
@@ -2344,27 +2475,45 @@ mod tests {
             Err(PasskeyError::SignatureInvalid)
         );
         assert!(verify_assertion_signature(
-            CoseAlgorithm::Es256, &cose_ec2(), &auth, &[9u8; 32], &ec_sig
+            CoseAlgorithm::Es256,
+            &cose_ec2(),
+            &auth,
+            &[9u8; 32],
+            &ec_sig
         )
         .is_err());
         assert!(verify_assertion_signature(
-            CoseAlgorithm::EdDsa, &cose_ec2(), &auth, &cd_hash, &ec_sig
+            CoseAlgorithm::EdDsa,
+            &cose_ec2(),
+            &auth,
+            &cd_hash,
+            &ec_sig
         )
         .is_err());
         // RS256 (2048-bit OpenSSL vector, e = 65537).
         let n = hex("dc4942a03a2436fa6fa8531a54abbcc7213dcd88e1aab45f0cbc1f0b878f1cc0a9c74fb2fe49b43246aafd37563a0367664fdcad945c69c43d8c5f6852ccfab54fed1bf65f137c674f77e4153bddfc1b3e5417b9f47db182c5360ae3f9d366074545c8c951e5fb8d2e1bac6d35cf7fd414f5876fffa90ea3bc5f287c43414d294b83279bcbc92380612b7b75e2caf99d016323e45b80704b9f902f84c275f8c7de3746332faf281777e4443a08756b1cff8cded9ea01f6425d27050d9e2a117c0a439b76ba1dc92655b706e519d5429bd664209ac108eebf3ffe0facd2b62e95ff7a03a4902f91bfa2f3865788e269df882eeecedc8f1a41f3eb26c7330ecbcf");
-        let mut cose_rsa = vec![0xa4, 0x01, 0x03, 0x03, 0x39, 0x01, 0x00, 0x20, 0x59, 0x01, 0x00];
+        let mut cose_rsa = vec![
+            0xa4, 0x01, 0x03, 0x03, 0x39, 0x01, 0x00, 0x20, 0x59, 0x01, 0x00,
+        ];
         cose_rsa.extend_from_slice(&n);
         cose_rsa.extend_from_slice(&[0x21, 0x43, 0x01, 0x00, 0x01]);
         let rsa_sig = hex("1eb8711d66f1f199ffe33f7ed3e7f0d040f4b85a568c162c31ec7a833328f8ea05009b298abf69089cd615cfb257928ebd56c777d026a5e9103c7bdb6790ffb6ba431154656cff91b8de011e9854f1f36e5d5cf004ae7641727c840c260d0cc81a578738fc8ce3f9ef169a132a15432ba58079b8f5cca085b8d61da3292a22af9f44532a86e7cbd1a4e94963a03c1eedd8cf4f5118187eea6227a3c92c1bdd0ae9865e8cba6609a4e73e89f54471752f17d5847430a4212b5c17b0a750aacc150e70b4420dc3a7be8b134a201add87518c83c274066b706ad464829665e551118a9a70787cd7acf3285f451534d1a8778527948b0925fca0fa61c109bf49a0c1");
         assert!(verify_assertion_signature(
-            CoseAlgorithm::Rs256, &cose_rsa, &auth, &cd_hash, &rsa_sig
+            CoseAlgorithm::Rs256,
+            &cose_rsa,
+            &auth,
+            &cd_hash,
+            &rsa_sig
         )
         .is_ok());
         let mut bad_rsa = rsa_sig.clone();
         bad_rsa[0] ^= 1;
         assert!(verify_assertion_signature(
-            CoseAlgorithm::Rs256, &cose_rsa, &auth, &cd_hash, &bad_rsa
+            CoseAlgorithm::Rs256,
+            &cose_rsa,
+            &auth,
+            &cd_hash,
+            &bad_rsa
         )
         .is_err());
         // EdDSA: sign with foundation's Ed25519 (RFC 8032).
@@ -2376,11 +2525,19 @@ mod tests {
         message.extend_from_slice(&cd_hash);
         let ed_sig = foundation::verify::sign_ed25519(&seed, &message);
         assert!(verify_assertion_signature(
-            CoseAlgorithm::EdDsa, &cose_okp, &auth, &cd_hash, &ed_sig
+            CoseAlgorithm::EdDsa,
+            &cose_okp,
+            &auth,
+            &cd_hash,
+            &ed_sig
         )
         .is_ok());
         assert!(verify_assertion_signature(
-            CoseAlgorithm::EdDsa, &cose_okp, &auth, &[9u8; 32], &ed_sig
+            CoseAlgorithm::EdDsa,
+            &cose_okp,
+            &auth,
+            &[9u8; 32],
+            &ed_sig
         )
         .is_err());
     }
@@ -2412,6 +2569,166 @@ mod tests {
         no_ed.extend_from_slice(&[0xa1, 0x63, b'a', b'p', b'p', 0x01]);
         assert!(parse_authenticator_data(&no_ed).is_err());
         // rp_id_hash is plain SHA-256.
-        assert_eq!(rp_id_hash("example.com"), foundation::crypto::sha256(b"example.com"));
+        assert_eq!(
+            rp_id_hash("example.com"),
+            foundation::crypto::sha256(b"example.com")
+        );
+    }
+
+    #[test]
+    fn proof5_client_data_check_rejects_handbuilt_empty_challenge() {
+        let data = ClientData {
+            ceremony: CeremonyType::Get,
+            challenge: Vec::new(),
+            origin: "https://example.com".into(),
+            cross_origin: false,
+        };
+        assert!(check_client_data(&data, CeremonyType::Get, &[], &rp()).is_err());
+        let constant = ClientData {
+            challenge: vec![7; 32],
+            ..data.clone()
+        };
+        assert!(check_client_data(&constant, CeremonyType::Get, &[7; 32], &rp()).is_err());
+        // crossOrigin is a required CollectedClientData field.
+        let challenge: Vec<u8> = (0..32u8).collect();
+        let json = format!(
+            "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"https://example.com\"}}",
+            base64url_encode(&challenge)
+        );
+        assert!(
+            parse_client_data_json(&json).is_err(),
+            "missing crossOrigin"
+        );
+        let bad_binding = format!(
+            "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"https://example.com\",\"crossOrigin\":false,\"tokenBinding\":{{\"status\":\"bogus\"}}}}",
+            base64url_encode(&challenge)
+        );
+        assert!(
+            parse_client_data_json(&bad_binding).is_err(),
+            "bogus tokenBinding status"
+        );
+    }
+
+    #[test]
+    fn proof5_cose_rejects_wrong_kty_params_and_huge_rsa_exponent() {
+        // OKP key carrying an EC2/RSA -3 parameter.
+        let mut okp = vec![0xa4, 0x01, 0x01, 0x20, 0x06, 0x21, 0x58, 0x20];
+        okp.extend_from_slice(&[7u8; 32]);
+        okp.extend_from_slice(&[0x22, 0x58, 0x20]);
+        okp.extend_from_slice(&[8u8; 32]);
+        assert!(parse_cose_public_key(&okp).is_err(), "OKP with -3 param");
+        // RSA exponent 2^64-1: verification DoS, not a real key.
+        let mut rsa = vec![0xa3, 0x01, 0x03, 0x20, 0x59, 0x01, 0x00];
+        rsa.extend_from_slice(&[0xffu8; 256]);
+        rsa.extend_from_slice(&[0x21, 0x48]);
+        rsa.extend_from_slice(&[0xffu8; 8]);
+        assert!(parse_cose_public_key(&rsa).is_err(), "huge RSA exponent");
+        // Transports are a 5-value enum; a huge list is quadratic work.
+        let mut request = RequestOptions::new("example.com", (0..32u8).collect()).unwrap();
+        request.allow_credentials.push(CredentialDescriptor {
+            id: vec![1],
+            transports: vec![AuthenticatorTransport::Usb; 10_000],
+        });
+        assert!(request.validate().is_err(), "unbounded transports");
+    }
+    #[test]
+    fn proof140_origin_rp_and_names_are_canonical_case_and_spacing() {
+        assert!(rp().origin_in_scope("https://login.example.com"));
+        assert!(!rp().origin_in_scope("https://LOGIN.example.com"));
+        assert!(!rp().origin_in_scope("https://Login.Example.Com"));
+        for bad_name in [" Example", "Example ", "Ex  ample"] {
+            let candidate = RelyingParty {
+                id: "example.com".into(),
+                name: bad_name.into(),
+            };
+            assert!(candidate.validate().is_err(), "{bad_name:?}");
+        }
+        let mut registry = PasskeyRegistry::new();
+        registry
+            .register(RegisteredPasskey {
+                credential_id: vec![1, 2, 3],
+                rp_id: "example.com".into(),
+                user_name: "alice".into(),
+                algorithm: CoseAlgorithm::Es256,
+                transports: vec![],
+                discoverable: true,
+                backed_up: false,
+                sign_count: 0,
+                created_unix: 1,
+                last_used_unix: None,
+            })
+            .unwrap();
+        assert_eq!(registry.for_rp("example.com").len(), 1);
+        assert!(registry.for_rp("EXAMPLE.COM").is_empty());
+        assert!(registry.for_rp(" example.com").is_empty());
+    }
+
+    #[test]
+    fn proof140_cbor_extensions_refuse_duplicate_keys_and_bad_utf8() {
+        let mut auth = vec![0u8; 32];
+        auth.push(0x81); // UP + ED
+        auth.extend_from_slice(&[0, 0, 0, 1]);
+        // Extension map {"a": 1, "a": 2}: duplicate keys, ambiguous.
+        let mut dup = auth.clone();
+        dup.extend_from_slice(&[0xa2, 0x61, b'a', 0x01, 0x61, b'a', 0x02]);
+        assert!(
+            parse_authenticator_data(&dup).is_err(),
+            "duplicate extension key"
+        );
+        // Extension map {"a": <text 0xff>}: invalid UTF-8 text string.
+        let mut bad_utf8 = auth.clone();
+        bad_utf8.extend_from_slice(&[0xa1, 0x61, b'a', 0x61, 0xff]);
+        assert!(
+            parse_authenticator_data(&bad_utf8).is_err(),
+            "invalid UTF-8 extension text"
+        );
+        // Well-formed extension still parses.
+        let mut good = auth;
+        good.extend_from_slice(&[0xa1, 0x61, b'a', 0x01]);
+        assert!(parse_authenticator_data(&good).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof173_tests {
+    use super::*;
+    #[test]
+    fn proof173_rp_tld_is_a_real_tld_shape() {
+        for bad in [
+            "example.c",
+            "example.1a",
+            "example.a1",
+            "example.123abc",
+            "login.example.x",
+        ] {
+            assert!(
+                RelyingParty {
+                    id: bad.into(),
+                    name: "x".into()
+                }
+                .validate()
+                .is_err(),
+                "{bad} must be refused"
+            );
+            assert!(
+                !RelyingParty {
+                    id: "example.com".into(),
+                    name: "x".into()
+                }
+                .origin_in_scope(&format!("https://{bad}")),
+                "origin {bad} out of scope"
+            );
+        }
+        for good in ["example.com", "example.co.uk", "example.xn--p1ai"] {
+            assert!(
+                RelyingParty {
+                    id: good.into(),
+                    name: "x".into()
+                }
+                .validate()
+                .is_ok(),
+                "{good} must validate"
+            );
+        }
     }
 }

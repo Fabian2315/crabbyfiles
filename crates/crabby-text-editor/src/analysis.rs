@@ -206,12 +206,22 @@ fn sentence_word_counts(text: &str) -> Vec<usize> {
                 && chars[j].is_ascii_digit();
             // Abbreviation / initial before a single period.
             let abbrev = c == '.' && run_len == 1 && {
+                // Bounded backward scan: abbreviations are at
+                // most 6 chars and initials 1, so a longer
+                // token cannot match. Scanning to the start
+                // of the text per period was quadratic on
+                // "a.a.a..." floods.
                 let mut k = i;
-                while k > 0 && (chars[k - 1].is_alphabetic() || chars[k - 1] == '.') {
+                while k > 0 && i - k < 8 && (chars[k - 1].is_alphabetic() || chars[k - 1] == '.') {
                     k -= 1;
                 }
                 let token: String = chars[k..i].iter().collect::<String>().to_lowercase();
-                token.len() == 1 || ABBREVIATIONS.contains(&token.as_str())
+                // If the scan stopped on the bound with more
+                // token behind it, this is a long word, not
+                // an abbreviation or initial.
+                let truncated_token =
+                    k > 0 && (chars[k - 1].is_alphabetic() || chars[k - 1] == '.');
+                !truncated_token && (token.len() == 1 || ABBREVIATIONS.contains(&token.as_str()))
             };
             // What follows: end, whitespace, or a closer then
             // whitespace/end. "word.Next" without a space is
@@ -248,6 +258,10 @@ pub fn analyze_text(text: &str) -> DocumentStats {
     };
     let mut unique: HashSet<String> = HashSet::new();
     let mut word_chars_total = 0usize;
+    // True length of the longest word: the stored value is
+    // truncated to 64 chars, and comparing against it let
+    // a later 65-char word replace a 100-char one (proof14).
+    let mut longest_word_chars = 0usize;
     for c in text.chars() {
         stats.chars += 1;
         if !c.is_whitespace() {
@@ -291,7 +305,8 @@ pub fn analyze_text(text: &str) -> DocumentStats {
         stats.words += 1;
         let core_chars = core.chars().count();
         word_chars_total += core_chars;
-        if core_chars > stats.longest_word.chars().count() {
+        if core_chars > longest_word_chars {
+            longest_word_chars = core_chars;
             stats.longest_word = core.chars().take(64).collect();
         }
         unique.insert(core.to_lowercase());
@@ -528,6 +543,14 @@ fn list_marker(line: &str) -> Option<(usize, usize)> {
 /// continuation lines. A word longer than the available
 /// width gets its own line unsplit.
 fn wrap_words(words: &[&str], width: usize, first_prefix: &str, rest_prefix: &str) -> Vec<String> {
+    // Bound the repeated prefix: copying a huge first-line
+    // indent/quote prefix onto every wrapped line amplified
+    // ~120KB of input into ~1GB of output. Ordinary indents
+    // are far below this bound.
+    const MAX_REWRAP_PREFIX_CHARS: usize = 256;
+    let first_bounded: String = first_prefix.chars().take(MAX_REWRAP_PREFIX_CHARS).collect();
+    let rest_bounded: String = rest_prefix.chars().take(MAX_REWRAP_PREFIX_CHARS).collect();
+    let (first_prefix, rest_prefix) = (first_bounded.as_str(), rest_bounded.as_str());
     let mut lines = Vec::new();
     let mut prefix = first_prefix;
     let mut line = String::from(prefix);
@@ -737,6 +760,13 @@ fn separator_cell(cell: &str) -> Option<(bool, bool)> {
 /// A whitespace or newline delimiter returns `text`
 /// unchanged (aligning on spaces would need a different
 /// contract; see [`align_on_text`] for `=`/`:` alignment).
+/// Cap on total padding bytes alignment may add across all
+/// rows/columns: one hostile wide cell otherwise pads every
+/// other row to its width (rows x width output from a small
+/// input). Pad widths scale down past the budget; cells
+/// themselves are never truncated.
+pub const MAX_ALIGN_PAD_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn align_columns_text(text: &str, delimiter: char) -> String {
     if delimiter.is_whitespace() || delimiter == '\n' || delimiter == '\r' {
         return text.to_string();
@@ -777,6 +807,12 @@ pub fn align_columns_text(text: &str, delimiter: char) -> String {
     }
     if widths.is_empty() {
         return text.to_string();
+    }
+    // Padding budget (see MAX_ALIGN_PAD_BYTES).
+    let data_rows = rows.iter().filter(|r| r.is_some()).count().max(1);
+    let per_col = (MAX_ALIGN_PAD_BYTES / data_rows / widths.len()).max(1);
+    for w in &mut widths {
+        *w = (*w).min(per_col);
     }
     let mut out: Vec<String> = Vec::new();
     for (line, row) in lines.iter().zip(rows.iter()) {
@@ -874,6 +910,9 @@ pub fn align_on_text(text: &str, ch: char) -> String {
     if width == 0 {
         return text.to_string();
     }
+    // Padding budget (see MAX_ALIGN_PAD_BYTES).
+    let data_rows = parsed.iter().filter(|r| r.is_some()).count().max(1);
+    let width = width.min((MAX_ALIGN_PAD_BYTES / data_rows).max(1));
     let mut out: Vec<String> = Vec::new();
     for (line, row) in lines.iter().zip(parsed.iter()) {
         match row {
@@ -1104,9 +1143,24 @@ fn truncate_preview(s: &str) -> (String, bool) {
     (s[..end].to_string(), true)
 }
 
-fn build_preview(text: &str, items: Vec<((usize, usize), String)>) -> ReplacePreview {
+/// Build a preview from exact totals plus at most
+/// MAX_PREVIEW_ENTRIES materialised items. Callers must not
+/// clone the replacement per match first: matches x
+/// replacement length was an unbounded allocation for a
+/// non-mutating preview.
+fn build_preview(
+    text: &str,
+    total_matches: usize,
+    changed: usize,
+    net_byte_delta: i64,
+    items: Vec<((usize, usize), String)>,
+) -> ReplacePreview {
     let mut preview = ReplacePreview {
-        total_matches: items.len(),
+        total_matches,
+        changed,
+        unchanged: total_matches - changed,
+        entries_truncated: total_matches > items.len(),
+        net_byte_delta,
         ..Default::default()
     };
     // Matches arrive in document order; track the line
@@ -1116,16 +1170,6 @@ fn build_preview(text: &str, items: Vec<((usize, usize), String)>) -> ReplacePre
     for (range, replacement_full) in items {
         let matched_full = &text[range.0..range.1];
         let changed = matched_full != replacement_full.as_str();
-        if changed {
-            preview.changed += 1;
-        } else {
-            preview.unchanged += 1;
-        }
-        preview.net_byte_delta += replacement_full.len() as i64 - matched_full.len() as i64;
-        if preview.entries.len() >= MAX_PREVIEW_ENTRIES {
-            preview.entries_truncated = true;
-            continue;
-        }
         if range.0 >= scanned_to {
             line += text[scanned_to..range.0]
                 .bytes()
@@ -1295,12 +1339,23 @@ impl Document {
         case_sensitive: bool,
         whole_word: bool,
     ) -> ReplacePreview {
-        let items = self
-            .find_all(query, case_sensitive, whole_word)
-            .into_iter()
-            .map(|range| (range, replacement.to_string()))
-            .collect();
-        build_preview(&self.text, items)
+        // Stream matches: totals are arithmetic, and the
+        // replacement is cloned only for stored entries.
+        let mut total = 0usize;
+        let mut changed = 0usize;
+        let mut net: i64 = 0;
+        let mut items: Vec<((usize, usize), String)> = Vec::new();
+        self.scan_matches(query, case_sensitive, whole_word, &mut |(s, e)| {
+            total += 1;
+            if &self.text[s..e] != replacement {
+                changed += 1;
+            }
+            net = net.saturating_add(replacement.len() as i64 - (e - s) as i64);
+            if items.len() < MAX_PREVIEW_ENTRIES {
+                items.push(((s, e), replacement.to_string()));
+            }
+        });
+        build_preview(&self.text, total, changed, net, items)
     }
 
     /// Preview a regex replace-all without mutating, with
@@ -1317,17 +1372,31 @@ impl Document {
         let matches = self.regex_matches(pattern, case_sensitive)?;
         let re = Self::compile_find_regex(pattern, case_sensitive)?;
         let chars: Vec<char> = self.text.chars().collect();
-        let mut items = Vec::with_capacity(matches.len());
+        let mut items = Vec::new();
         let mut total = 0usize;
+        let mut changed = 0usize;
+        let mut net: i64 = 0;
         for (range, m) in &matches {
             let expanded = self.expand_replacement(replacement, *range, m, &re, &chars)?;
             total += expanded.len();
             if total > 16 * 1_048_576 {
                 return Err("replacement expansion over 16 MiB in total".into());
             }
-            items.push((*range, expanded));
+            if self.text[range.0..range.1] != expanded {
+                changed += 1;
+            }
+            net = net.saturating_add(expanded.len() as i64 - (range.1 - range.0) as i64);
+            if items.len() < MAX_PREVIEW_ENTRIES {
+                items.push((*range, expanded));
+            }
         }
-        Ok(build_preview(&self.text, items))
+        Ok(build_preview(
+            &self.text,
+            matches.len(),
+            changed,
+            net,
+            items,
+        ))
     }
 }
 
@@ -1863,5 +1932,53 @@ mod tests {
             assert!(r.unmatched_open.len() <= MAX_UNMATCHED_OFFSETS);
             let _ = convert_line_endings(text, LineEnding::CrLf);
         }
+    }
+
+    #[test]
+    fn proof6_align_preview_and_sentence_amplification_bounded() {
+        // One wide cell padded every other row to its width.
+        let text = format!("{},a\n{}", "x".repeat(100_000), "y,a\n".repeat(2_000));
+        let out = align_columns_text(&text, ',');
+        assert!(out.len() < 20 * 1024 * 1024, "aligned {} bytes", out.len());
+        let text = format!("{} = 1\n{}", "x".repeat(100_000), "y = 2\n".repeat(2_000));
+        let out = align_on_text(&text, '=');
+        assert!(out.len() < 20 * 1024 * 1024, "aligned {} bytes", out.len());
+        // Preview cloned the replacement per match before
+        // the entry cap: 100k matches x 100 KB replacement.
+        let d = doc(&"a".repeat(100_000));
+        let preview = d.preview_replace_all("a", &"x".repeat(100_000), true, false);
+        assert_eq!(preview.total_matches, 100_000);
+        assert_eq!(preview.changed, 100_000);
+        assert_eq!(preview.entries.len(), MAX_PREVIEW_ENTRIES);
+        assert!(preview.entries_truncated);
+        assert_eq!(preview.net_byte_delta, 100_000i64 * (100_000 - 1));
+        // Abbreviation check rescanned to text start per dot.
+        let stats = analyze_text(&"a.".repeat(200_000));
+        assert_eq!(stats.sentences, 1);
+    }
+    #[test]
+    fn proof8_rewrap_prefix_amplification_bounded() {
+        // First-line indent copied onto every wrapped line:
+        // ~120KB in, ~1GB out at width 8.
+        let text = format!("{}a\n{}", " ".repeat(100_000), "a\n".repeat(10_000));
+        let out = rewrap_text(&text, 8);
+        assert!(
+            out.len() < 4_000_000,
+            "rewrap prefix amplification: {} bytes",
+            out.len()
+        );
+        // Ordinary indented paragraphs still keep their indent.
+        let out = rewrap_text("    hello brave new world of ours", 12);
+        assert!(out.lines().all(|l| l.starts_with("    ")), "{out:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_longest_word_compares_true_length() {
+        let stats = analyze_text(&format!("{} {}", "a".repeat(100), "b".repeat(65)));
+        assert_eq!(stats.longest_word, "a".repeat(64));
     }
 }
