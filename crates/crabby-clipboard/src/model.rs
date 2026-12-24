@@ -2621,6 +2621,27 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         "bearer",
         "session",
         "signature",
+        // Round-16 CLI shapes / labels.
+        "hydra",
+        "medusa",
+        "crackmapexec",
+        "netexec",
+        "nxc",
+        "evil-winrm",
+        "xfreerdp",
+        "rdesktop",
+        "impacket",
+        "psexec.py",
+        "secretsdump.py",
+        "mongo",
+        "vercel",
+        "npm",
+        "yarn",
+        "gem",
+        "license",
+        "product key",
+        "activation",
+        "serial",
         // Round-15 labels / CLI shapes.
         "cvv",
         "cvc",
@@ -3081,6 +3102,75 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                     }
                 }
             }
+            // `pin 1234` / `pin code 1234` / `otp 123456`:
+            // the label plus a short digit run. Prose
+            // (`pin code policy`, `otp field`) carries no
+            // digits and stays visible.
+            {
+                let label_len = match (word(i), word(i + 1)) {
+                    ("pin", "code") | ("otp", "code") => Some(2),
+                    _ if matches!(word(i), "pin" | "otp") => Some(1),
+                    _ => None,
+                };
+                if let Some(len) = label_len {
+                    if let Some(next) = tokens.get(i + len) {
+                        let digits = next.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                        if (4..=8).contains(&digits.len())
+                            && digits.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // Backup/recovery codes: label plus digit
+            // groups (`backup codes 12345678 87654321`).
+            // Prose (`backup codes are stored safely`)
+            // carries no digit groups.
+            if matches!(
+                (word(i), word(i + 1)),
+                ("backup", "codes") | ("recovery", "codes")
+            ) {
+                let groups = tokens[i + 2..(i + 6).min(tokens.len())]
+                    .iter()
+                    .take_while(|next| {
+                        let digits = next.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                        (4..=8).contains(&digits.len())
+                            && digits.bytes().all(|b| b.is_ascii_digit())
+                    })
+                    .count();
+                if groups >= 2 {
+                    return true;
+                }
+            }
+            // Product/license/activation/serial key: label
+            // plus a grouped uppercase key
+            // (`license key ABCDE-FGHIJ-…` or space-grouped).
+            // Label-only prose (`license key policy`) has
+            // no grouped key after it.
+            if matches!(
+                (word(i), word(i + 1)),
+                ("license", "key") | ("product", "key") | ("activation", "key") | ("serial", "key")
+            ) {
+                if let Some(next) = tokens.get(i + 2) {
+                    if is_grouped_product_key(next) {
+                        return true;
+                    }
+                    // Space-grouped form: 4-5 groups of five
+                    // uppercase alphanumerics.
+                    let groups = tokens[i + 2..(i + 7).min(tokens.len())]
+                        .iter()
+                        .take_while(|g| {
+                            g.len() == 5
+                                && g.bytes()
+                                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                        })
+                        .count();
+                    if groups >= 4 {
+                        return true;
+                    }
+                }
+            }
         }
         // Labelled financial/government identifiers: the
         // label plus an identifier-shaped value (`ein
@@ -3495,6 +3585,40 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 return true;
             }
         }
+        // Impacket-style target: `impacket-psexec
+        // [domain/]user:pass@host`, `secretsdump.py
+        // user:pass@host`. The password is inline in the
+        // target spec; prose about the tools stays visible.
+        if tok.starts_with("impacket")
+            || matches!(
+                tok,
+                "psexec.py"
+                    | "secretsdump.py"
+                    | "wmiexec.py"
+                    | "smbexec.py"
+                    | "atexec.py"
+                    | "dcomexec.py"
+            )
+        {
+            for candidate in &tokens[i + 1..(i + 6).min(tokens.len())] {
+                if let Some((creds, host)) = candidate.rsplit_once('@') {
+                    if !host.is_empty() {
+                        if let Some((user, pass)) = creds.rsplit_once(':') {
+                            let user = user.rsplit('/').next().unwrap_or(user);
+                            if !user.is_empty()
+                                && user.bytes().all(|b| {
+                                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+                                })
+                                && pass.len() >= 4
+                                && real_value(pass)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // CLI password flags.
         match tok {
             "sshpass" => {
@@ -3731,6 +3855,18 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 let mut j = i + 1;
                 while j < (i + 16).min(tokens.len()) {
                     let flag = lower[j].as_str();
+                    if flag == "--oauth2-bearer"
+                        && tokens
+                            .get(j + 1)
+                            .is_some_and(|v| !v.starts_with('-') && real_value(v))
+                    {
+                        return true;
+                    }
+                    if let Some(v) = flag.strip_prefix("--oauth2-bearer=") {
+                        if real_value(v) {
+                            return true;
+                        }
+                    }
                     let value = if flag == "-u" || flag == "--user" || flag == "--proxy-user" {
                         tokens.get(j + 1).copied()
                     } else if let Some(v) = flag.strip_prefix("--user=") {
@@ -4649,7 +4785,21 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 }
             }
             "vault" => {
-                // `vault kv put secret/app value=<v>`
+                // `vault write secret/app value=<v>` and
+                // `vault kv put secret/app value=<v>`: the
+                // field name does not matter, the value is
+                // the stored secret.
+                if word(i + 1) == "write" {
+                    for j in i + 2..(i + 20).min(tokens.len()) {
+                        if let Some((key, v)) = tokens[j].split_once('=') {
+                            if !matches!(key, "ttl" | "max_ttl" | "cas" | "version")
+                                && real_value(v)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
                 if word(i + 1) == "kv" && word(i + 2) == "put" {
                     for j in i + 3..(i + 20).min(tokens.len()) {
                         if let Some((_, v)) = tokens[j].split_once('=') {
@@ -4663,6 +4813,114 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             "rclone" => {
                 if word(i + 1) == "obscure" && tokens.get(i + 2).is_some_and(|v| real_value(v)) {
                     return true;
+                }
+            }
+            // `mongo -p <pw>` / `mongosh -p <pw>` (the
+            // --password forms are caught generically; a
+            // bare `-p` prompt or `mongodb://` target
+            // stays visible).
+            "mongo" | "mongosh" => {
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if tokens[j] == "-p" {
+                        if tokens
+                            .get(j + 1)
+                            .is_some_and(|v| !v.starts_with('-') && real_value(v))
+                        {
+                            return true;
+                        }
+                    } else if let Some(v) = tokens[j].strip_prefix("-p") {
+                        if v.len() >= 4 && real_value(v) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // Pentest/remote-access CLIs declare the
+            // password with -p (xfreerdp: /p:<pw>): the
+            // flag value is the credential whatever it
+            // looks like. Bare tool mentions and target-
+            // only forms stay visible.
+            "hydra" | "medusa" | "crackmapexec" | "nxc" | "netexec" | "evil-winrm" | "rdesktop" => {
+                for j in i + 1..(i + 20).min(tokens.len()) {
+                    if tokens[j] == "-p" {
+                        if tokens
+                            .get(j + 1)
+                            .is_some_and(|v| !v.starts_with('-') && real_value(v))
+                        {
+                            return true;
+                        }
+                    } else if let Some(v) = tokens[j].strip_prefix("-p") {
+                        if v.len() >= 4 && real_value(v) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "xfreerdp" | "wlfreerdp" => {
+                for j in i + 1..(i + 20).min(tokens.len()) {
+                    if let Some(v) = lower[j].strip_prefix("/p:") {
+                        if real_value(v) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // `vercel env add <NAME> <environment> <value>`:
+            // a secret-named variable with a carried value
+            // (the prompting two-positional form and
+            // `vercel env ls` stay visible).
+            "vercel" => {
+                if word(i + 1) == "env" && word(i + 2) == "add" {
+                    if let (Some(name), Some(_env), Some(value)) =
+                        (tokens.get(i + 3), tokens.get(i + 4), tokens.get(i + 5))
+                    {
+                        if secret_key_strength(name).is_some()
+                            && !value.starts_with('-')
+                            && value.len() >= 4
+                            && real_value(value)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // Registry token set: `npm config set
+            // //host/:_authToken <v>`, `yarn config set
+            // npmAuthToken <v>`, `gem push --key <v>`.
+            // Reads (`config get`, bare `gem push pkg`)
+            // stay visible.
+            "npm" | "yarn" => {
+                if word(i + 1) == "config" && word(i + 2) == "set" {
+                    for j in i + 3..(i + 8).min(tokens.len()) {
+                        let key = lower[j].as_str();
+                        if (key.contains("authtoken")
+                            || key.contains("npm_auth_token")
+                            || key.ends_with("_auth"))
+                            && tokens
+                                .get(j + 1)
+                                .is_some_and(|v| !v.starts_with('-') && real_value(v))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "gem" => {
+                if word(i + 1) == "push" {
+                    for j in i + 2..(i + 12).min(tokens.len()) {
+                        if lower[j] == "--key" {
+                            if tokens
+                                .get(j + 1)
+                                .is_some_and(|v| !v.starts_with('-') && real_value(v))
+                            {
+                                return true;
+                            }
+                        } else if let Some(v) = lower[j].strip_prefix("--key=") {
+                            if real_value(v) {
+                                return true;
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
@@ -6160,6 +6418,12 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
             return true;
         }
     }
+    // Bare grouped product/license key anywhere
+    // (`ABCDE-FGHIJ-KLMNO-PQRST-UVWXY`): the shape alone
+    // is the credential, labelled or not.
+    if t.split_whitespace().any(is_grouped_product_key) {
+        return true;
+    }
     // Bare BIP39-style mnemonic as the whole text: exactly
     // 12/15/18/21/24 plain lowercase words of 3-8 letters
     // and no prose function words (the wordlist contains
@@ -7121,6 +7385,24 @@ fn has_secret_assignment(lower: &str, name: &str) -> bool {
 /// The mod-97 remainder must be 1, which keeps lookalike
 /// order/reference codes (a 1-in-97 accident at worst, and
 /// only for known country codes) from masking.
+/// Grouped product/license key shape: 4-5 groups of five
+/// uppercase alphanumerics joined by dashes
+/// (`ABCDE-FGHIJ-KLMNO-PQRST-UVWXY`). Distinctive enough
+/// to mask bare; UUIDs (8-4-4-4-12 hex) do not match.
+pub(crate) fn is_grouped_product_key(token: &str) -> bool {
+    let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+    let groups: Vec<&str> = token.split('-').collect();
+    (4..=5).contains(&groups.len())
+        && groups.iter().all(|g| {
+            g.len() == 5
+                && g.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        })
+        && groups
+            .iter()
+            .any(|g| g.bytes().any(|b| b.is_ascii_uppercase()))
+}
+
 fn contains_iban(t: &str) -> bool {
     #[rustfmt::skip]
     const COUNTRIES: &[&str] = &[
@@ -7168,7 +7450,7 @@ fn contains_iban(t: &str) -> bool {
             if b.is_ascii_alphanumeric() {
                 compact.push(b.to_ascii_uppercase() as char);
                 j += 1;
-            } else if matches!(b, b' ' | b'-' | b'\t' | b'\n' | b'\r')
+            } else if matches!(b, b' ' | b'-' | b'.' | b'\t' | b'\n' | b'\r')
                 && compact.len() >= 4
                 && (bytes.get(j + 1).is_some_and(|n| n.is_ascii_alphanumeric())
                     // A two-character separator (`\r\n`,

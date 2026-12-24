@@ -322,8 +322,10 @@ impl NearDuplicateReport {
 }
 
 /// Group near-duplicate entries at or above `threshold`
-/// similarity (clamped to `0.5..=1.0`; non-finite values use
-/// [`DEFAULT_SIMILARITY_THRESHOLD`]). Grouping is transitive
+/// similarity (valid range `0.5..=1.0`; an invalid or
+/// non-finite threshold yields a report with no groups
+/// rather than being clamped/defaulted into a different
+/// question). Grouping is transitive
 /// (union-find over qualifying pairs), so a chain A~B~C forms
 /// one group even if A and C score below the threshold;
 /// `min_similarity` records the weakest link used.
@@ -332,11 +334,7 @@ impl NearDuplicateReport {
 /// would leak which secrets resemble each other. Nothing is
 /// mutated or deleted.
 pub fn near_duplicates(history: &History, threshold: f64) -> NearDuplicateReport {
-    let threshold = if threshold.is_finite() {
-        threshold.clamp(0.5, 1.0)
-    } else {
-        DEFAULT_SIMILARITY_THRESHOLD
-    };
+    let threshold_valid = threshold.is_finite() && (0.5..=1.0).contains(&threshold);
     let mut report = NearDuplicateReport::default();
     let mut candidates: Vec<&Entry> = Vec::new();
     let mut charged = 0usize;
@@ -361,6 +359,12 @@ pub fn near_duplicates(history: &History, threshold: f64) -> NearDuplicateReport
         }
     }
     report.examined = candidates.len();
+    if !threshold_valid {
+        // Counts above still describe the history; only
+        // the grouping (the part the threshold controls)
+        // is withheld.
+        return report;
+    }
     let normalised: Vec<String> = candidates
         .iter()
         .map(|e| {
@@ -2063,9 +2067,11 @@ mod tests {
         assert_eq!(loose.groups.len(), 1);
         assert!(!loose.groups[0].normalised_identical);
         assert!(loose.groups[0].min_similarity >= 0.7);
-        // Non-finite threshold falls back to the default.
+        // Non-finite threshold: no groups (never clamped
+        // or defaulted), counts still describe the history.
         let fallback = near_duplicates(&h, f64::NAN);
         assert_eq!(fallback.sensitive_excluded, 2);
+        assert!(fallback.groups.is_empty());
     }
 
     #[test]

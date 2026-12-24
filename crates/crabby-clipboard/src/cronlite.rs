@@ -645,10 +645,11 @@ impl CronExpr {
         if self.minutes.iter().all(|&m| m) && self.hours.iter().all(|&h| h) {
             out.push("fires every minute".into());
         }
-        if self.dom_days[29] && self.months[2] && !self.months[1] {
+        if self.dom_restricted && self.dom_days[29] && self.months[2] && !self.months[1] {
             out.push("includes February 29: fires only in leap years".into());
         }
-        if (self.dom_days[30] || self.dom_days[31])
+        if self.dom_restricted
+            && (self.dom_days[30] || self.dom_days[31])
             && [2usize, 4, 6, 9, 11].iter().any(|&m| self.months[m])
         {
             out.push("day 30/31 does not exist in every selected month".into());

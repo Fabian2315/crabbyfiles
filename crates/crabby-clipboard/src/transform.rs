@@ -502,6 +502,22 @@ pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
     if out.is_empty() && !text.trim().is_empty() {
         return Err(format!("{} found nothing to keep", transform.label()));
     }
+    // Word-case transforms of whitespace-only input kept
+    // nothing either; reporting success with an empty
+    // result is the same false-ready as `!!!`.
+    if out.is_empty()
+        && !text.is_empty()
+        && matches!(
+            transform,
+            Transform::Slugify
+                | Transform::SnakeCase
+                | Transform::CamelCase
+                | Transform::PascalCase
+                | Transform::ConstantCase
+        )
+    {
+        return Err(format!("{} found nothing to keep", transform.label()));
+    }
     if !is_encoder(transform) && looks_sensitive(&out) {
         return Err(format!(
             "{} produced sensitive-looking text; refusing",

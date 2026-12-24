@@ -1226,7 +1226,7 @@ fn scan_spaced_nino(text: &str, spans: &mut Vec<VaultSpan>) {
         }
         let compact: String = window
             .chars()
-            .filter(|c| !matches!(c, ' ' | '-' | '\t'))
+            .filter(|c| !matches!(c, ' ' | '-' | '.' | '\t'))
             .collect();
         if nino_valid(&compact.to_ascii_uppercase()) {
             spans.push(VaultSpan {
@@ -1265,7 +1265,7 @@ fn scan_spaced_iban(text: &str, spans: &mut Vec<VaultSpan>) {
         let mut end = i;
         while end < limit
             && (bytes[end].is_ascii_alphanumeric()
-                || (matches!(bytes[end], b' ' | b'-' | b'\t' | b'\n' | b'\r')
+                || (matches!(bytes[end], b' ' | b'-' | b'.' | b'\t' | b'\n' | b'\r')
                     && end + 1 < bytes.len()
                     && (bytes[end + 1].is_ascii_alphanumeric()
                         // CRLF / double separator is one
@@ -1283,15 +1283,16 @@ fn scan_spaced_iban(text: &str, spans: &mut Vec<VaultSpan>) {
         while try_end > i + 14 {
             let compact: String = text[i..try_end]
                 .chars()
-                .filter(|c| !matches!(c, ' ' | '-' | '\t' | '\n' | '\r'))
+                .filter(|c| !matches!(c, ' ' | '-' | '.' | '\t' | '\n' | '\r'))
                 .collect::<String>()
                 .to_ascii_uppercase();
-            if text[i..try_end].contains([' ', '-', '\t', '\n', '\r']) && iban_valid(&compact) {
+            if text[i..try_end].contains([' ', '-', '.', '\t', '\n', '\r']) && iban_valid(&compact)
+            {
                 found = Some(try_end);
                 break;
             }
             // Step back to the previous group boundary.
-            match text[i..try_end].rfind([' ', '-', '\t', '\n', '\r']) {
+            match text[i..try_end].rfind([' ', '-', '.', '\t', '\n', '\r']) {
                 Some(space) => try_end = i + space,
                 None => break,
             }
