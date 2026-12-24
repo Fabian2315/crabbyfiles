@@ -7,6 +7,13 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Paint: fractional-scale screenshot QA (#777)
+
+- Add Light, Dark and Glass captures of the demo artwork at 125% and
+  150% native X11 display scaling. The default-window controls and
+  status text remain legible without observed clipping or overlap
+  in all six captures.
+
 ### Mail: fractional-scale screenshot QA (#855)
 
 - Add Light, Dark and Glass captures of the demo inbox at 125% and
