@@ -10259,4 +10259,95 @@ mod chunk4_lib_tests {
             }
         }
     }
+
+    #[test]
+    #[ignore = "emits tar.bz2/bz2/7z fixtures for external third-party extractor verification (#825)"]
+    fn emit_interop_fixtures_tar_bz2_and_7z() {
+        fn seeded_bytes(len: usize, mut state: u64) -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                // Deterministic SplitMix64 step (no wall-clock, no external crates).
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                out.push((z & 0xff) as u8);
+            }
+            out
+        }
+
+        let out_dir = std::env::var_os("CRABBY_INTEROP_OUT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("crabby-interop-825"));
+        let _ = fs::remove_dir_all(&out_dir);
+        fs::create_dir_all(out_dir.join("expected/empty_dir")).unwrap();
+        fs::create_dir_all(out_dir.join("expected/docs")).unwrap();
+        fs::create_dir_all(out_dir.join("expected/bin")).unwrap();
+
+        let unicode_name = "docs/café-日本語.txt";
+        let unicode_data = "Crabby interop fixture — café 日本語 🚀\n"
+            .as_bytes()
+            .to_vec();
+        let big_name = "bin/seeded-1m.bin";
+        let big_data = seeded_bytes(1_048_576, 0xc8ab_b782_5000_0001);
+        let mtime = Some(1_700_000_000);
+
+        fs::write(out_dir.join("expected").join(unicode_name), &unicode_data).unwrap();
+        fs::write(out_dir.join("expected").join(big_name), &big_data).unwrap();
+
+        let items = vec![
+            CreateItem {
+                archive_name: "empty_dir".into(),
+                data: Vec::new(),
+                is_dir: true,
+                modified_unix: mtime,
+            },
+            CreateItem {
+                archive_name: unicode_name.into(),
+                data: unicode_data,
+                is_dir: false,
+                modified_unix: mtime,
+            },
+            CreateItem {
+                archive_name: big_name.into(),
+                data: big_data.clone(),
+                is_dir: false,
+                modified_unix: mtime,
+            },
+        ];
+
+        for (file_name, format, level) in [
+            (
+                "fixture-normal.tar.bz2",
+                CreateFormat::TarBz2,
+                CompressionLevel::Normal,
+            ),
+            (
+                "fixture-max.tar.bz2",
+                CreateFormat::TarBz2,
+                CompressionLevel::Maximum,
+            ),
+            (
+                "fixture-copy.7z",
+                CreateFormat::SevenZip,
+                CompressionLevel::Store,
+            ),
+            (
+                "fixture-lzma.7z",
+                CreateFormat::SevenZip,
+                CompressionLevel::Normal,
+            ),
+        ] {
+            let archive = create_archive(CreateSpec { format, level }, &items).unwrap();
+            let doc = ArchiveDoc::open_bytes(file_name.into(), archive.clone()).unwrap();
+            assert!(doc.test_integrity().is_clean(), "{file_name}");
+            fs::write(out_dir.join(file_name), &archive).unwrap();
+        }
+
+        let raw_bz2 = bzip2_write::encode_bzip2(&big_data, 6);
+        assert_eq!(&raw_bz2[..3], b"BZh");
+        fs::write(out_dir.join("seeded-1m.bin.bz2"), &raw_bz2).unwrap();
+        eprintln!("wrote interop fixtures to {}", out_dir.display());
+    }
 }
