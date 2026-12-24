@@ -659,3 +659,290 @@ mod proof24_tests {
         assert_eq!(search_outline(&rows, "STRASSE").len(), 1);
     }
 }
+
+#[cfg(test)]
+mod hostile_outline_tests {
+    use super::*;
+    use crate::scan::{decode_pdf_string, scan};
+
+    /// Minimal uncompressed PDF 1.4 builder with valid xref table.
+    /// Objects are 1-indexed (`objects[0]` is object `1 0 obj`).
+    fn build_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::from(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".as_slice());
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_offset = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    fn base_catalog() -> Vec<Vec<u8>> {
+        vec![
+            b"<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec(),
+        ]
+    }
+
+    #[test]
+    fn outline_self_reference_next_and_first_terminate() {
+        // Self-referencing /Next on object 5.
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 1 >>".to_vec());
+        objects
+            .push(b"<< /Title (SelfNext) /Parent 4 0 R /Next 5 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.outline.len(), 1);
+        assert_eq!(s.outline[0].title, "SelfNext");
+        assert!(!s.complete);
+        assert!(
+            s.error
+                .as_deref()
+                .is_some_and(|e| e.contains("revisits object 5")),
+            "unexpected error: {:?}",
+            s.error
+        );
+        let rows = outline_rows(&s.outline, s.page_objects.len());
+        assert_eq!(rows.len(), 1);
+
+        // Self-referencing /First on object 5.
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 1 >>".to_vec());
+        objects.push(
+            b"<< /Title (SelfFirst) /Parent 4 0 R /First 5 0 R /Dest [3 0 R /Fit] >>".to_vec(),
+        );
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.outline.len(), 1);
+        assert!(s.outline[0].children.is_empty());
+        assert!(!s.complete);
+        assert!(
+            s.error
+                .as_deref()
+                .is_some_and(|e| e.contains("revisits object 5")),
+            "unexpected error: {:?}",
+            s.error
+        );
+    }
+
+    #[test]
+    fn outline_next_child_parent_and_shared_node_cycles_terminate() {
+        // 2-node /Next cycle: 5 -> 6 -> 5.
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 2 >>".to_vec());
+        objects.push(b"<< /Title (A) /Parent 4 0 R /Next 6 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        objects.push(b"<< /Title (B) /Parent 4 0 R /Next 5 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.outline.len(), 2);
+        assert_eq!(s.outline[0].title, "A");
+        assert_eq!(s.outline[1].title, "B");
+        assert!(!s.complete);
+        assert!(s
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("revisits object 5")));
+
+        // Child /First points back to parent: 5 -> First 6 -> First 5.
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 2 >>".to_vec());
+        objects
+            .push(b"<< /Title (Parent) /Parent 4 0 R /First 6 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        objects
+            .push(b"<< /Title (Child) /Parent 5 0 R /First 5 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.outline.len(), 1);
+        assert_eq!(s.outline[0].children.len(), 1);
+        assert!(s.outline[0].children[0].children.is_empty());
+        assert!(!s.complete);
+        assert!(s
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("revisits object 5")));
+
+        // Shared DAG node: both 5 and 6 list 7 as /First.
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 3 >>".to_vec());
+        objects.push(
+            b"<< /Title (Left) /Parent 4 0 R /First 7 0 R /Next 6 0 R /Dest [3 0 R /Fit] >>"
+                .to_vec(),
+        );
+        objects
+            .push(b"<< /Title (Right) /Parent 4 0 R /First 7 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        objects.push(b"<< /Title (Shared) /Parent 5 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        let s = scan(&build_pdf(&objects));
+        let mut flat = Vec::new();
+        OutlineItem::flatten(&s.outline, &mut flat);
+        assert_eq!(flat.len(), 3);
+        assert!(!s.complete);
+        assert!(s
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("revisits object 7")));
+    }
+
+    #[test]
+    fn outline_depth_and_sibling_count_caps_are_enforced() {
+        // Depth cap: walk_outline stops when depth > 16 (keeps levels 0..=16 = 17 items).
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 22 >>".to_vec());
+        for i in 0..22u32 {
+            let num = 5 + i;
+            let first = if i < 21 {
+                format!(" /First {} 0 R", num + 1)
+            } else {
+                String::new()
+            };
+            objects.push(
+                format!("<< /Title (D{i}) /Parent 4 0 R /Dest [3 0 R /Fit]{first} >>").into_bytes(),
+            );
+        }
+        let s = scan(&build_pdf(&objects));
+        let mut flat = Vec::new();
+        OutlineItem::flatten(&s.outline, &mut flat);
+        assert_eq!(flat.len(), 17, "expected depths 0..=16 retained");
+        assert_eq!(flat.last().map(|o| o.depth), Some(16));
+        assert!(!s.complete);
+        assert!(s
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("deeper than 16 levels")));
+
+        // Sibling count cap: walk_outline breaks when items.len() > 4096 (keeps 4097 entries).
+        let total = 4120u32;
+        let mut objects = base_catalog();
+        objects.push(format!("<< /Type /Outlines /First 5 0 R /Count {total} >>").into_bytes());
+        for i in 0..total {
+            let num = 5 + i;
+            let next = if i + 1 < total {
+                format!(" /Next {} 0 R", num + 1)
+            } else {
+                String::new()
+            };
+            objects.push(format!("<< /Title (S{i}) /Parent 4 0 R{next} >>").into_bytes());
+        }
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.outline.len(), 4097, "expected >4096 cap at 4097 items");
+        assert!(!s.complete);
+        assert!(s
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("more than 4096 entries")));
+    }
+
+    #[test]
+    fn outline_dangling_destinations_and_missing_refs() {
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 4 >>".to_vec());
+        objects.push(
+            b"<< /Title (BadPageRef) /Parent 4 0 R /Dest [999 0 R /Fit] /Next 6 0 R >>".to_vec(),
+        );
+        objects.push(
+            b"<< /Title (MissingNamed) /Parent 4 0 R /Dest /NoSuchDest /Next 7 0 R >>".to_vec(),
+        );
+        objects.push(
+            b"<< /Title (BadGoTo) /Parent 4 0 R /A << /S /GoTo /D [999 0 R /Fit] >> /Next 8 0 R >>"
+                .to_vec(),
+        );
+        objects.push(
+            b"<< /Title (MissingChild) /Parent 4 0 R /First 998 0 R /Next 997 0 R >>".to_vec(),
+        );
+
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.outline.len(), 4);
+        assert!(s.outline.iter().all(|item| item.page.is_none()));
+        assert!(!s.complete);
+        let err = s.error.as_deref().unwrap_or("");
+        assert!(err.contains("object 998 is missing"), "err: {err:?}");
+        assert!(err.contains("object 997 is missing"), "err: {err:?}");
+
+        let rows = outline_rows(&s.outline, s.page_objects.len());
+        assert_eq!(rows.len(), 4);
+        assert_eq!(active_row(&rows, 0), None);
+        assert_eq!(next_section_page(&rows, 0), None);
+        assert_eq!(prev_section_page(&rows, 0), None);
+        assert_eq!(search_outline(&rows, "BadGoTo").len(), 1);
+    }
+
+    #[test]
+    fn outline_title_decoding_pdfdoc_utf16be_and_raw_bytes() {
+        // UTF-16BE with BOM (Latin-1 + CJK + surrogate pair emoji).
+        let utf16_cafe = [0xfe, 0xff, 0x00, b'C', 0x00, b'a', 0x00, b'f', 0x00, 0xe9];
+        assert_eq!(decode_pdf_string(&utf16_cafe), "Café");
+
+        let utf16_cjk = [0xfe, 0xff, 0x65, 0xe5, 0x67, 0x2c, 0x8a, 0x9e];
+        assert_eq!(decode_pdf_string(&utf16_cjk), "日本語");
+
+        // Odd trailing byte and lone high surrogate do not panic.
+        assert_eq!(decode_pdf_string(&[0xfe, 0xff, 0x00, b'A', 0x00]), "A");
+        assert_eq!(decode_pdf_string(&[0xfe, 0xff, 0xd8, 0x00]), "\u{fffd}");
+
+        // PDFDocEncoding / WinAnsi punctuation range.
+        let win_ansi = [
+            0x91, b'q', 0x92, b' ', 0x93, b'x', 0x94, b' ', 0x96, b' ', 0x97,
+        ];
+        assert_eq!(decode_pdf_string(&win_ansi), "‘q’ “x” – —");
+
+        // High raw byte (non-UTF-8 in isolation) decodes cleanly as Latin-1 char.
+        assert_eq!(decode_pdf_string(&[0xff, 0xfe, b'Z']), "\u{ff}\u{fe}Z");
+
+        // End-to-end through outline scan + outline_nav search.
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 3 >>".to_vec());
+        objects.push(
+            b"<< /Title <FEFF00430061006600E9> /Parent 4 0 R /Dest [3 0 R /Fit] /Next 6 0 R >>"
+                .to_vec(),
+        );
+        objects.push(
+            b"<< /Title <93436861707465722031942097205365747570> /Parent 4 0 R /Dest [3 0 R /Fit] /Next 7 0 R >>"
+                .to_vec(),
+        );
+        objects.push(b"<< /Title (\xff\xfeRawTitle) /Parent 4 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        let s = scan(&build_pdf(&objects));
+        assert!(s.complete, "unexpected error: {:?}", s.error);
+        assert_eq!(s.outline.len(), 3);
+        assert_eq!(s.outline[0].title, "Café");
+        assert_eq!(s.outline[1].title, "“Chapter 1” — Setup");
+        assert!(s.outline[2].title.ends_with("RawTitle"));
+
+        let rows = outline_rows(&s.outline, s.page_objects.len());
+        assert_eq!(search_outline(&rows, "café").len(), 1);
+        assert_eq!(search_outline(&rows, "setup").len(), 1);
+    }
+
+    #[test]
+    fn outline_pdf_truncation_sweep_never_panics() {
+        let mut objects = base_catalog();
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 2 >>".to_vec());
+        objects.push(
+            b"<< /Title <FEFF00480065006C006C006F> /Parent 4 0 R /First 6 0 R /Dest [3 0 R /Fit] >>"
+                .to_vec(),
+        );
+        objects.push(b"<< /Title (Nested) /Parent 5 0 R /Dest [3 0 R /Fit] >>".to_vec());
+        let pdf = build_pdf(&objects);
+        for len in 0..=pdf.len() {
+            let s = scan(&pdf[..len]);
+            let rows = outline_rows(&s.outline, s.page_objects.len());
+            let _ = active_row(&rows, 0);
+            let _ = breadcrumb(&rows, 0);
+            let _ = next_section_page(&rows, 0);
+            let _ = prev_section_page(&rows, 0);
+            let _ = search_outline(&rows, "hello");
+        }
+    }
+}
