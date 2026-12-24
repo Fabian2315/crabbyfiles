@@ -4112,42 +4112,23 @@ fn interp23_check_scattered(
     }
     Some((n, d))
 }
-/// Cubic Hermite spline core shared by PCHIP and Akima. Evaluation outside
-/// the node range is refused (`None`), never extrapolated or clamped.
+/// Cubic Hermite spline core for PCHIP. Evaluation outside
+/// the node range is refused (`None`), never extrapolated
+/// or clamped. Nodes are original and slopes are
+/// `ScaledFloat` (proof21): power-of-two node scaling
+/// flushed the middle node of [0, 1e-300, 1e300] onto 0,
+/// and a slope like 1/5e-324 is itself past f64 range
+/// although h*slope in the interpolant is ordinary.
 #[derive(Clone, Debug, PartialEq)]
 struct Hermite23 {
-    /// Nodes divided by `x_scale` (a power of two, 1.0 for
-    /// ordinary magnitudes); slopes are dy/dx in scaled
-    /// coordinates.
     xs: Vec<f64>,
     ys: Vec<f64>,
-    slopes: Vec<f64>,
-    /// Power-of-two node scaling, as in the natural cubic
-    /// spline: a span like [-1e308, 1e308] has h = inf in
-    /// raw coordinates, which made delta = 0 and returned
-    /// the left value at the midpoint instead of the true
-    /// interpolant. Exact scaling, engaged only past 2^500.
-    x_scale: f64,
+    slopes: Vec<ScaledFloat>,
 }
 
-/// Power-of-two scale bringing the largest |x| into
-/// [1, 2), or 1.0 when the nodes are already ordinary.
-fn node23_x_scale(xs: &[f64]) -> f64 {
-    let max_abs = xs.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-    if max_abs <= 2f64.powi(500) {
-        return 1.0;
-    }
-    let exp_field = (max_abs.to_bits() >> 52) & 0x7ff;
-    f64::from_bits(exp_field << 52)
-}
 impl Hermite23 {
     fn segment(&self, x: f64) -> Option<usize> {
-        // `x` is in original coordinates; nodes are scaled.
-        if !fin(x) {
-            return None;
-        }
-        let x = x / self.x_scale;
-        if x < self.xs[0] || x > self.xs[self.xs.len() - 1] {
+        if !fin(x) || x < self.xs[0] || x > self.xs[self.xs.len() - 1] {
             return None;
         }
         match self
@@ -4158,50 +4139,74 @@ impl Hermite23 {
             Err(i) => Some(i - 1),
         }
     }
+
+    /// `(t, h)` for segment `i` at `x`: `t` in [0, 1] as f64
+    /// (a ratio, always representable), `h` scaled.
+    fn t_h(&self, i: usize, x: f64) -> (f64, ScaledFloat) {
+        let sf = ScaledFloat::from_f64;
+        let h = sf(self.xs[i + 1]).sub(sf(self.xs[i]));
+        let t = sf(x).sub(sf(self.xs[i])).div(h).to_f64().unwrap_or(0.0);
+        (t, h)
+    }
+
     fn eval(&self, x: f64) -> Option<f64> {
         let i = self.segment(x)?;
-        let x = x / self.x_scale;
-        let h = self.xs[i + 1] - self.xs[i];
-        let t = (x - self.xs[i]) / h;
+        let (t, h) = self.t_h(i, x);
         let (t2, t3) = (t * t, t * t * t);
-        ok((2.0 * t3 - 3.0 * t2 + 1.0) * self.ys[i]
-            + (t3 - 2.0 * t2 + t) * h * self.slopes[i]
-            + (-2.0 * t3 + 3.0 * t2) * self.ys[i + 1]
-            + (t3 - t2) * h * self.slopes[i + 1])
+        let sf = ScaledFloat::from_f64;
+        sf(2.0 * t3 - 3.0 * t2 + 1.0)
+            .mul_f64(self.ys[i])
+            .add(h.mul(self.slopes[i]).mul_f64(t3 - 2.0 * t2 + t))
+            .add(sf(-2.0 * t3 + 3.0 * t2).mul_f64(self.ys[i + 1]))
+            .add(h.mul(self.slopes[i + 1]).mul_f64(t3 - t2))
+            .to_f64()
     }
+
     fn derivative(&self, x: f64) -> Option<f64> {
         let i = self.segment(x)?;
-        let x = x / self.x_scale;
-        let h = self.xs[i + 1] - self.xs[i];
-        let t = (x - self.xs[i]) / h;
-        // Derivative in scaled coordinates, divided by the
-        // scale to return to original coordinates.
-        ok((((6.0 * t * t - 6.0 * t) * self.ys[i]
-            + (3.0 * t * t - 4.0 * t + 1.0) * h * self.slopes[i]
-            + (-6.0 * t * t + 6.0 * t) * self.ys[i + 1]
-            + (3.0 * t * t - 2.0 * t) * h * self.slopes[i + 1])
-            / h)
-            / self.x_scale)
+        let (t, h) = self.t_h(i, x);
+        let sf = ScaledFloat::from_f64;
+        sf(6.0 * t * t - 6.0 * t)
+            .mul_f64(self.ys[i])
+            .div(h)
+            .add(self.slopes[i].mul_f64(3.0 * t * t - 4.0 * t + 1.0))
+            .add(sf(-6.0 * t * t + 6.0 * t).mul_f64(self.ys[i + 1]).div(h))
+            .add(self.slopes[i + 1].mul_f64(3.0 * t * t - 2.0 * t))
+            .to_f64()
     }
+
     /// Antiderivative from `xs[0]` to `x` (exact for the cubic pieces).
     fn integral_to(&self, x: f64) -> Option<f64> {
         let seg = self.segment(x)?;
-        let x = x / self.x_scale;
-        let mut total = 0.0;
+        let sf = ScaledFloat::from_f64;
+        let mut total = ScaledFloat::zero();
         for i in 0..=seg {
-            let h = self.xs[i + 1] - self.xs[i];
-            let t = if i == seg { (x - self.xs[i]) / h } else { 1.0 };
+            let (t, h) = if i == seg {
+                self.t_h(i, x)
+            } else {
+                (1.0, sf(self.xs[i + 1]).sub(sf(self.xs[i])))
+            };
             let (t2, t3, t4) = (t * t, t * t * t, t * t * t * t);
-            total += h
-                * ((0.5 * t4 - t3 + t) * self.ys[i]
-                    + (0.25 * t4 - (2.0 / 3.0) * t3 + 0.5 * t2) * h * self.slopes[i]
-                    + (-0.5 * t4 + t3) * self.ys[i + 1]
-                    + (0.25 * t4 - t3 / 3.0) * h * self.slopes[i + 1]);
+            total = total.add(
+                h.mul(
+                    sf(0.5 * t4 - t3 + t)
+                        .mul_f64(self.ys[i])
+                        .add(
+                            h.mul(self.slopes[i])
+                                .mul_f64(0.25 * t4 - (2.0 / 3.0) * t3 + 0.5 * t2),
+                        )
+                        .add(sf(-0.5 * t4 + t3).mul_f64(self.ys[i + 1]))
+                        .add(h.mul(self.slopes[i + 1]).mul_f64(0.25 * t4 - t3 / 3.0)),
+                ),
+            );
+            if !total.is_finite() {
+                return None;
+            }
         }
-        // Antiderivative is in scaled coordinates.
-        ok(total * self.x_scale)
+        total.to_f64()
     }
 }
+
 /// PCHIP: monotone piecewise cubic Hermite interpolation with
 /// Fritsch-Carlson slopes. Monotone data give a monotone interpolant (no
 /// overshoot). Evaluation outside the node range is refused.
@@ -4212,64 +4217,88 @@ impl Pchip {
     pub fn new(xs: &[f64], ys: &[f64]) -> Option<Self> {
         interp23_check_nodes(xs, ys, 2)?;
         let n = xs.len();
-        let x_scale = node23_x_scale(xs);
-        let xs: Vec<f64> = xs.iter().map(|x| x / x_scale).collect();
-        let xs = &xs[..];
-        let h: Vec<f64> = (0..n - 1).map(|i| xs[i + 1] - xs[i]).collect();
-        let delta: Vec<f64> = (0..n - 1).map(|i| (ys[i + 1] - ys[i]) / h[i]).collect();
-        if delta.iter().any(|v| !fin(*v)) {
+        let sf = ScaledFloat::from_f64;
+        let h: Vec<ScaledFloat> = (0..n - 1).map(|i| sf(xs[i + 1]).sub(sf(xs[i]))).collect();
+        let delta: Vec<ScaledFloat> = (0..n - 1)
+            .map(|i| sf(ys[i + 1]).sub(sf(ys[i])).div(h[i]))
+            .collect();
+        if delta.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        let mut slopes = vec![0.0; n];
+        let mut slopes = vec![ScaledFloat::zero(); n];
         if n == 2 {
             slopes[0] = delta[0];
             slopes[1] = delta[0];
         } else {
             for i in 1..n - 1 {
                 // weighted harmonic mean; 0 at local extrema
-                if delta[i - 1] * delta[i] <= 0.0 {
-                    slopes[i] = 0.0;
+                if delta[i - 1].is_zero()
+                    || delta[i].is_zero()
+                    || delta[i - 1].is_negative() != delta[i].is_negative()
+                {
+                    slopes[i] = ScaledFloat::zero();
                 } else {
-                    let w1 = 2.0 * h[i] + h[i - 1];
-                    let w2 = h[i] + 2.0 * h[i - 1];
-                    slopes[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i]);
+                    let w1 = h[i].mul_f64(2.0).add(h[i - 1]);
+                    let w2 = h[i].add(h[i - 1].mul_f64(2.0));
+                    slopes[i] = w1.add(w2).div(w1.div(delta[i - 1]).add(w2.div(delta[i])));
                 }
             }
             slopes[0] = Self::endpoint_slope(h[0], h[1], delta[0], delta[1]);
             slopes[n - 1] = Self::endpoint_slope(h[n - 2], h[n - 3], delta[n - 2], delta[n - 3]);
         }
-        if slopes.iter().any(|v| !fin(*v)) {
+        if slopes.iter().any(|v| !v.is_finite()) {
             return None;
         }
         Some(Self(Hermite23 {
             xs: xs.to_vec(),
             ys: ys.to_vec(),
             slopes,
-            x_scale,
         }))
     }
+
     /// One-sided endpoint slope with the Fritsch-Carlson limiter.
-    fn endpoint_slope(h0: f64, h1: f64, d0: f64, d1: f64) -> f64 {
-        let mut m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
-        if m * d0 <= 0.0 {
-            m = 0.0;
-        } else if d0 * d1 < 0.0 && m.abs() > 3.0 * d0.abs() {
-            m = 3.0 * d0;
+    fn endpoint_slope(
+        h0: ScaledFloat,
+        h1: ScaledFloat,
+        d0: ScaledFloat,
+        d1: ScaledFloat,
+    ) -> ScaledFloat {
+        let mut m = h0
+            .mul_f64(2.0)
+            .add(h1)
+            .mul(d0)
+            .sub(h0.mul(d1))
+            .div(h0.add(h1));
+        if m.is_zero() || m.is_negative() != d0.is_negative() {
+            m = ScaledFloat::zero();
+        } else if !d1.is_zero()
+            && d0.is_negative() != d1.is_negative()
+            && m.abs().cmp_abs(d0.abs().mul_f64(3.0)) == std::cmp::Ordering::Greater
+        {
+            m = d0.mul_f64(3.0);
         }
         m
     }
+
     /// Interpolated value at `x`; `None` outside `[xs[0], xs[last]]`.
     pub fn eval(&self, x: f64) -> Option<f64> {
         self.0.eval(x)
     }
+
     /// Derivative at `x`; `None` outside the node range.
     pub fn derivative(&self, x: f64) -> Option<f64> {
         self.0.derivative(x)
     }
+
     /// Definite integral from `a` to `b`, both within the node range
     /// (`a > b` gives the negated integral, as usual).
     pub fn integral(&self, a: f64, b: f64) -> Option<f64> {
-        ok(self.0.integral_to(b)? - self.0.integral_to(a)?)
+        // Scaled difference: each antiderivative may overflow
+        // f64 although their difference is ordinary.
+        let sf = ScaledFloat::from_f64;
+        sf(self.0.integral_to(b)?)
+            .sub(sf(self.0.integral_to(a)?))
+            .to_f64()
     }
 }
 

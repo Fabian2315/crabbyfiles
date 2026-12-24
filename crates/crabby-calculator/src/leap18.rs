@@ -97,26 +97,46 @@ fn check_slice(v: &[f64], max: usize) -> Option<()> {
     (!v.is_empty() && v.len() <= max && v.iter().all(|x| x.is_finite())).then_some(())
 }
 
+/// Dot product in scaled arithmetic, largest terms first:
+/// dividing each side by its max (the old form) flushed
+/// disparate terms ([1e308, 1e-308] . [1e-308, 1e308] read
+/// 0, not 2), and the result itself may overflow f64
+/// (grad . -grad for grad ~ 1e200) although ratios and
+/// comparisons against it are representable (proof21).
+fn dot_scaled(a: &[f64], b: &[f64]) -> crate::numeric::ScaledFloat {
+    use crate::numeric::ScaledFloat;
+    let mut terms: Vec<ScaledFloat> = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| ScaledFloat::from_f64(*x).mul_f64(*y))
+        .collect();
+    terms.sort_by(|u, v| v.exponent().cmp(&u.exponent()));
+    terms
+        .into_iter()
+        .fold(ScaledFloat::zero(), |acc, t| acc.add(t))
+}
+
 fn dot(a: &[f64], b: &[f64]) -> f64 {
-    // Scale each side by its largest magnitude first: the
-    // raw products overflow (1e308 * 2) even when the sum
-    // itself is representable through cancellation.
-    let sa = a.iter().fold(0.0f64, |s, v| s.max(v.abs()));
-    let sb = b.iter().fold(0.0f64, |s, v| s.max(v.abs()));
-    if sa == 0.0 || sb == 0.0 {
-        return 0.0;
-    }
-    if !sa.is_finite() || !sb.is_finite() {
+    if a.iter().chain(b).any(|v| !v.is_finite()) {
         return f64::NAN;
     }
-    let scaled: f64 = a.iter().zip(b).map(|(x, y)| (x / sa) * (y / sb)).sum();
-    // Multiply by the smaller scale first so a cancelling
-    // sum does not overflow on the way back up.
-    if sa <= sb {
-        scaled * sa * sb
-    } else {
-        scaled * sb * sa
+    let d = dot_scaled(a, b);
+    d.to_f64().unwrap_or_else(|| {
+        if d.is_negative() {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        }
+    })
+}
+
+/// Ratio of two scaled values as f64 (`None` if the ratio
+/// itself is unrepresentable or the denominator is zero).
+fn scaled_ratio(num: crate::numeric::ScaledFloat, den: crate::numeric::ScaledFloat) -> Option<f64> {
+    if den.is_zero() {
+        return None;
     }
+    num.div(den).to_f64()
 }
 
 fn norm2(a: &[f64]) -> f64 {
@@ -790,28 +810,64 @@ fn check_opt_inputs(x0: &[f64], max_iter: usize, tol: f64) -> Option<()> {
     Some(())
 }
 
-/// Central-difference gradient. Step `eps^(1/3) * max(1,|x_i|)`
-/// balances truncation against roundoff for central
-/// differences. `None` if the objective is undefined or
-/// non-finite anywhere it is probed — an objective that is
-/// only defined on part of the space must say so through its
-/// own `Option`, and probing outside is a refusal, not a
-/// silently substituted value.
+/// Central-difference gradient. The step starts at
+/// `eps^(1/3) * |x_i|` (the old absolute `max(1, |x_i|)`
+/// floor probed 6e-6 even at x = 1e-9, reading ~-0.14 for
+/// a -4e-9 gradient of a 1e-9-scale feature, proof21) and
+/// grows by decades, up to the old floor, while the f
+/// difference is within 2^40 ulps of the f magnitude (so
+/// exp at x = 1e-12 still gets a step whose difference
+/// clears rounding). A probe outside the objective's
+/// domain shrinks the step instead of refusing outright;
+/// only a step that underflows against `x_i` itself, or an
+/// objective undefined at every probed scale, refuses.
 pub fn finite_difference_gradient<F: Fn(&[f64]) -> Option<f64>>(
     f: &F,
     x: &[f64],
 ) -> Option<Vec<f64>> {
     check_slice(x, MAX_NLOPT_DIM)?;
+    const C: f64 = 6.055_454_452_393_343e-6; // eps^(1/3)
     let mut g = Vec::with_capacity(x.len());
     let mut probe = x.to_vec();
     for i in 0..x.len() {
-        let h = 6.055_454_452_393_343e-6 * x[i].abs().max(1.0); // eps^(1/3)
-        probe[i] = x[i] + h;
-        let fp = fin(f(&probe)?)?;
-        probe[i] = x[i] - h;
-        let fm = fin(f(&probe)?)?;
-        probe[i] = x[i];
-        g.push(fin((fp - fm) / (2.0 * h))?);
+        let h_max = C * x[i].abs().max(1.0);
+        let mut h = if x[i] != 0.0 { C * x[i].abs() } else { C };
+        let mut value = None;
+        let mut fallback = None;
+        for _ in 0..400 {
+            if x[i] + h == x[i] || x[i] - h == x[i] {
+                break;
+            }
+            probe[i] = x[i] + h;
+            let fp = f(&probe).and_then(fin);
+            probe[i] = x[i] - h;
+            let fm = f(&probe).and_then(fin);
+            probe[i] = x[i];
+            match (fp, fm) {
+                (Some(fp), Some(fm)) => {
+                    let diff = fp - fm;
+                    let ulp = f64::EPSILON * fp.abs().max(fm.abs());
+                    if diff.abs() <= ulp * 2f64.powi(40) && h < h_max {
+                        // Usable estimate if growing the step
+                        // leaves the domain (symmetric minimum
+                        // inside a narrow domain, proof21).
+                        fallback = fin(diff / (2.0 * h));
+                        h = (h * 10.0).min(h_max);
+                        continue;
+                    }
+                    value = fin(diff / (2.0 * h));
+                    break;
+                }
+                _ => {
+                    if fallback.is_some() {
+                        value = fallback;
+                        break;
+                    }
+                    h *= 0.1;
+                }
+            }
+        }
+        g.push(value?);
     }
     Some(g)
 }
@@ -822,6 +878,15 @@ pub fn finite_difference_gradient<F: Fn(&[f64]) -> Option<f64>>(
 /// the evaluation budget — for a genuine descent direction on
 /// a smooth objective that means the objective is lying about
 /// its gradient, and the caller stops rather than guessing.
+///
+/// Alpha is uncapped (proof21: the old 1e8 cap stranded
+/// objectives whose minimising alpha is 5e19 or 5e199, and
+/// zoom's absolute 1e-14 width floor refused alpha ~ 5e-33);
+/// expansion/zoom budgets cover the full f64 exponent range,
+/// an evaluation failure (domain boundary, overflow) shrinks
+/// or brackets instead of refusing, and the directional
+/// derivatives are compared in scaled arithmetic
+/// (grad . dir overflowed for grad ~ 1e200).
 #[allow(clippy::too_many_arguments)]
 fn wolfe_line_search<F, G>(
     f: &F,
@@ -835,10 +900,11 @@ where
     F: Fn(&[f64]) -> Option<f64>,
     G: Fn(&[f64]) -> Option<Vec<f64>>,
 {
+    use crate::numeric::ScaledFloat;
     const C1: f64 = 1e-4;
     const C2: f64 = 0.9;
-    let dphi0 = dot(grad, dir);
-    if !dphi0.is_finite() || dphi0 >= 0.0 {
+    let dphi0 = dot_scaled(grad, dir);
+    if !dphi0.is_finite() || dphi0.is_zero() || !dphi0.is_negative() {
         return None;
     }
     let eval_at = |alpha: f64| -> Option<(Vec<f64>, f64, Vec<f64>)> {
@@ -853,6 +919,16 @@ where
         }
         Some((xt, ft, gt))
     };
+    // Armijo: ft <= fx + C1 * alpha * dphi0, in scaled form.
+    let armijo_ok = |alpha: f64, ft: f64| -> bool {
+        let rhs = ScaledFloat::from_f64(fx).add(dphi0.mul_f64(C1).mul_f64(alpha));
+        let diff = ScaledFloat::from_f64(ft).sub(rhs);
+        diff.is_negative() || diff.is_zero()
+    };
+    let curvature_ok = |gt: &[f64]| -> bool {
+        let dphi = dot_scaled(gt, dir);
+        dphi.abs().cmp_abs(dphi0.abs().mul_f64(C2)) != std::cmp::Ordering::Greater
+    };
     // Zoom between alo (best so far, satisfies Armijo) and ahi.
     let zoom = |mut alo: f64,
                 mut flo: f64,
@@ -860,21 +936,38 @@ where
                 mut ahi: f64,
                 evals: &mut usize|
      -> Option<(f64, f64, Vec<f64>)> {
-        for _ in 0..60 {
-            if (ahi - alo).abs() < 1e-14 * alo.abs().max(1.0) {
+        for _ in 0..2400 {
+            let width = (ahi - alo).abs();
+            if width <= 1e-14 * alo.abs().max(ahi.abs()) {
                 break;
             }
-            let alpha = 0.5 * (alo + ahi);
-            let (_, ft, gt) = eval_at(alpha)?;
+            let alpha = alo / 2.0 + ahi / 2.0;
+            if alpha == alo || alpha == ahi {
+                break;
+            }
+            let evaluated = eval_at(alpha);
             *evals += 1;
-            if ft > fx + C1 * alpha * dphi0 || ft >= flo {
+            let (_, ft, gt) = match evaluated {
+                Some(v) => v,
+                None => {
+                    // Domain boundary / overflow inside the
+                    // bracket: shrink toward alo.
+                    ahi = alpha;
+                    continue;
+                }
+            };
+            if !armijo_ok(alpha, ft) || ft > flo {
                 ahi = alpha;
             } else {
-                let dphi = dot(&gt, dir);
-                if dphi.abs() <= -C2 * dphi0 {
+                if curvature_ok(&gt) {
                     return Some((alpha, ft, gt));
                 }
-                if dphi * (ahi - alo) >= 0.0 {
+                let dphi = dot_scaled(&gt, dir);
+                // dphi * (ahi - alo) >= 0: the minimiser is
+                // back toward alo, so flip the bracket end.
+                if (ahi > alo && !dphi.is_negative())
+                    || (ahi < alo && (dphi.is_negative() || dphi.is_zero()))
+                {
                     ahi = alo;
                 }
                 alo = alpha;
@@ -896,25 +989,51 @@ where
     let mut f_prev = fx;
     let mut g_prev = grad.to_vec();
     let mut alpha = 1.0;
-    for i in 0..50 {
-        let (_, ft, gt) = eval_at(alpha)?;
+    // Backtrack the first probe into the domain if needed.
+    while eval_at(alpha).is_none() {
         evals += 1;
-        if ft > fx + C1 * alpha * dphi0 || (i > 0 && ft >= f_prev) {
+        alpha *= 0.5;
+        if alpha == 0.0 || evals > 2400 {
+            return None;
+        }
+    }
+    for i in 0..2400 {
+        let evaluated = eval_at(alpha);
+        evals += 1;
+        let (_, ft, gt) = match evaluated {
+            Some(v) => v,
+            None => {
+                // Past a domain boundary / overflow: the
+                // minimiser is bracketed before alpha.
+                if alpha_prev == 0.0 {
+                    return None;
+                }
+                let (a, fv, gv) = zoom(alpha_prev, f_prev, g_prev, alpha, &mut evals)?;
+                return Some((a, fv, gv, evals));
+            }
+        };
+        if !armijo_ok(alpha, ft) || (i > 0 && ft > f_prev) {
             let (a, fv, gv) = zoom(alpha_prev, f_prev, g_prev, alpha, &mut evals)?;
             return Some((a, fv, gv, evals));
         }
-        let dphi = dot(&gt, dir);
-        if dphi.abs() <= -C2 * dphi0 {
+        if curvature_ok(&gt) {
             return Some((alpha, ft, gt, evals));
         }
-        if dphi >= 0.0 {
+        let dphi = dot_scaled(&gt, dir);
+        if !dphi.is_negative() {
             let (a, fv, gv) = zoom(alpha, ft, gt, alpha_prev, &mut evals)?;
             return Some((a, fv, gv, evals));
         }
         alpha_prev = alpha;
         f_prev = ft;
         g_prev = gt;
-        alpha = (alpha * 2.0).min(1e8);
+        alpha *= 2.0;
+        if !alpha.is_finite() {
+            // Alpha overflowed: bracket against the last
+            // finite probe instead of refusing.
+            let (a, fv, gv) = zoom(alpha_prev, f_prev, g_prev, f64::MAX, &mut evals)?;
+            return Some((a, fv, gv, evals));
+        }
     }
     None
 }
@@ -967,21 +1086,130 @@ where
         evals += used;
         let s: Vec<f64> = dir.iter().map(|d| alpha * d).collect();
         let y: Vec<f64> = g_new.iter().zip(&grad).map(|(a, b)| a - b).collect();
-        let ys = dot(&y, &s);
-        if ys > 1e-14 * norm2(&s) * norm2(&y) && ys.is_finite() {
+        let ys = dot_scaled(&y, &s);
+        let ys_floor = crate::numeric::ScaledFloat::from_f64(norm2(&s))
+            .mul_f64(norm2(&y))
+            .mul_f64(1e-14);
+        if !ys.is_negative() && !ys.is_zero() && ys.cmp_abs(ys_floor) == std::cmp::Ordering::Greater
+        {
             // BFGS inverse update:
             // H <- (I - rho s y^T) H (I - rho y s^T) + rho s s^T
-            let rho = 1.0 / ys;
+            let rho = match scaled_ratio(crate::numeric::ScaledFloat::from_f64(1.0), ys) {
+                Some(r) => r,
+                None => {
+                    // rho unrepresentable: keep the old model
+                    // rather than corrupting it.
+                    for i in 0..n {
+                        x[i] += s[i];
+                    }
+                    fx = f_new;
+                    grad = g_new;
+                    iterations += 1;
+                    converged = norm2(&grad) <= tol;
+                    continue;
+                }
+            };
             let hy: Vec<f64> = h_inv.iter().map(|row| dot(row, &y)).collect();
             let yhy = dot(&y, &hy);
             let coeff = rho * rho * yhy + rho;
-            for i in 0..n {
-                for j in 0..n {
-                    h_inv[i][j] += coeff * s[i] * s[j] - rho * s[i] * hy[j] - rho * hy[i] * s[j];
+            // Extreme-scale curvature pairs: the update terms
+            // are O(1) cancelling to H entries ~1e-200 (or
+            // yHy overflows outright), so form the update in
+            // BigFloat instead of refusing / corrupting H.
+            let extreme = s
+                .iter()
+                .chain(&y)
+                .filter(|v| **v != 0.0)
+                .map(|v| crate::numeric::ScaledFloat::from_f64(*v).exponent().abs())
+                .max()
+                .unwrap_or(0)
+                > 200;
+            if extreme || !coeff.is_finite() || hy.iter().any(|v| !v.is_finite()) {
+                use crate::leap14::BigFloat;
+                let prec = 1024usize;
+                let bf = |v: f64| BigFloat::from_f64(v, prec);
+                let ys_bf = {
+                    let mut acc = BigFloat::zero(prec).unwrap();
+                    for i in 0..n {
+                        acc = acc
+                            .add(&bf(y[i]).unwrap().mul(&bf(s[i]).unwrap()).unwrap())
+                            .unwrap();
+                    }
+                    acc
+                };
+                let rho_bf = BigFloat::one(prec).unwrap().div(&ys_bf).unwrap();
+                let hy_bf: Vec<BigFloat> = h_inv
+                    .iter()
+                    .map(|row| {
+                        let mut acc = BigFloat::zero(prec).unwrap();
+                        for j in 0..n {
+                            acc = acc
+                                .add(&bf(row[j]).unwrap().mul(&bf(y[j]).unwrap()).unwrap())
+                                .unwrap();
+                        }
+                        acc
+                    })
+                    .collect();
+                let yhy_bf = {
+                    let mut acc = BigFloat::zero(prec).unwrap();
+                    for i in 0..n {
+                        acc = acc.add(&bf(y[i]).unwrap().mul(&hy_bf[i]).unwrap()).unwrap();
+                    }
+                    acc
+                };
+                let coeff_bf = rho_bf
+                    .mul(&rho_bf)
+                    .unwrap()
+                    .mul(&yhy_bf)
+                    .unwrap()
+                    .add(&rho_bf)
+                    .unwrap();
+                let mut new_h = vec![vec![0.0; n]; n];
+                let mut representable = true;
+                for i in 0..n {
+                    for j in 0..n {
+                        let term = coeff_bf
+                            .mul(&bf(s[i]).unwrap())
+                            .unwrap()
+                            .mul(&bf(s[j]).unwrap())
+                            .unwrap()
+                            .sub(
+                                &rho_bf
+                                    .mul(&bf(s[i]).unwrap())
+                                    .unwrap()
+                                    .mul(&hy_bf[j])
+                                    .unwrap(),
+                            )
+                            .unwrap()
+                            .sub(
+                                &rho_bf
+                                    .mul(&hy_bf[i])
+                                    .unwrap()
+                                    .mul(&bf(s[j]).unwrap())
+                                    .unwrap(),
+                            )
+                            .unwrap();
+                        match bf(h_inv[i][j]).unwrap().add(&term).unwrap().to_f64() {
+                            Some(v) => new_h[i][j] = v,
+                            None => representable = false,
+                        }
+                    }
                 }
-            }
-            if h_inv.iter().flatten().any(|v| !v.is_finite()) {
-                return None;
+                if representable {
+                    h_inv = new_h;
+                }
+                // Unrepresentable H entries: keep the old
+                // model rather than refusing the whole solve.
+            } else {
+                for i in 0..n {
+                    for j in 0..n {
+                        h_inv[i][j] +=
+                            coeff * s[i] * s[j] - rho * s[i] * hy[j] - rho * hy[i] * s[j];
+                    }
+                }
+                if h_inv.iter().flatten().any(|v| !v.is_finite()) {
+                    return None;
+                }
             }
         }
         for i in 0..n {
@@ -1051,16 +1279,23 @@ where
         let m = s_hist.len();
         let mut q = grad.clone();
         let mut alphas = vec![0.0; m];
-        let mut rhos = vec![0.0; m];
+        // Ratios of scaled dots: rho = 1/(y.s) itself may
+        // overflow/underflow although alpha = (s.q)/(y.s)
+        // is representable (proof21).
+        let mut ys_dots = Vec::with_capacity(m);
         for i in (0..m).rev() {
-            rhos[i] = 1.0 / dot(&y_hist[i], &s_hist[i]);
-            alphas[i] = rhos[i] * dot(&s_hist[i], &q);
+            let ys = dot_scaled(&y_hist[i], &s_hist[i]);
+            ys_dots.push(ys);
+            alphas[i] = scaled_ratio(dot_scaled(&s_hist[i], &q), ys)?;
             for j in 0..n {
                 q[j] -= alphas[i] * y_hist[i][j];
             }
         }
         let gamma = if m > 0 {
-            dot(&s_hist[m - 1], &y_hist[m - 1]) / dot(&y_hist[m - 1], &y_hist[m - 1])
+            scaled_ratio(
+                dot_scaled(&s_hist[m - 1], &y_hist[m - 1]),
+                dot_scaled(&y_hist[m - 1], &y_hist[m - 1]),
+            )?
         } else {
             1.0
         };
@@ -1069,7 +1304,7 @@ where
         }
         let mut r: Vec<f64> = q.iter().map(|v| gamma * v).collect();
         for i in 0..m {
-            let beta = rhos[i] * dot(&y_hist[i], &r);
+            let beta = scaled_ratio(dot_scaled(&y_hist[i], &r), ys_dots[m - 1 - i])?;
             for j in 0..n {
                 r[j] += s_hist[i][j] * (alphas[i] - beta);
             }
@@ -1084,8 +1319,12 @@ where
         evals += used;
         let s: Vec<f64> = dir.iter().map(|d| alpha * d).collect();
         let y: Vec<f64> = g_new.iter().zip(&grad).map(|(a, b)| a - b).collect();
-        let ys = dot(&y, &s);
-        if ys > 1e-14 * norm2(&s) * norm2(&y) && ys.is_finite() {
+        let ys = dot_scaled(&y, &s);
+        let ys_floor = crate::numeric::ScaledFloat::from_f64(norm2(&s))
+            .mul_f64(norm2(&y))
+            .mul_f64(1e-14);
+        if !ys.is_negative() && !ys.is_zero() && ys.cmp_abs(ys_floor) == std::cmp::Ordering::Greater
+        {
             s_hist.push(s.clone());
             y_hist.push(y);
             if s_hist.len() > memory {
@@ -1126,6 +1365,57 @@ pub struct LevenbergResult {
     pub converged: bool,
 }
 
+/// Dense linear solve in scaled arithmetic (partial
+/// pivoting by magnitude): entries and rhs may lie far
+/// outside f64 range although the solution is ordinary.
+fn solve_scaled(
+    a: &[Vec<crate::numeric::ScaledFloat>],
+    b: &[crate::numeric::ScaledFloat],
+) -> Option<Vec<crate::numeric::ScaledFloat>> {
+    use std::cmp::Ordering;
+    let n = b.len();
+    if n == 0 || a.len() != n || a.iter().any(|r| r.len() != n) {
+        return None;
+    }
+    let mut m: Vec<Vec<crate::numeric::ScaledFloat>> = a.to_vec();
+    let mut x: Vec<crate::numeric::ScaledFloat> = b.to_vec();
+    for col in 0..n {
+        let mut pivot = col;
+        for row in col + 1..n {
+            if m[row][col].cmp_abs(m[pivot][col]) == Ordering::Greater {
+                pivot = row;
+            }
+        }
+        if m[pivot][col].is_zero() || !m[pivot][col].is_finite() {
+            return None;
+        }
+        m.swap(col, pivot);
+        x.swap(col, pivot);
+        let d = m[col][col];
+        for row in col + 1..n {
+            let f = m[row][col].div(d);
+            if !f.is_zero() {
+                for k in col..n {
+                    m[row][k] = m[row][k].sub(f.mul(m[col][k]));
+                }
+                x[row] = x[row].sub(f.mul(x[col]));
+            }
+        }
+    }
+    let mut out = vec![crate::numeric::ScaledFloat::zero(); n];
+    for col in (0..n).rev() {
+        let mut sum = x[col];
+        for k in col + 1..n {
+            sum = sum.sub(m[col][k].mul(out[k]));
+        }
+        out[col] = sum.div(m[col][col]);
+        if !out[col].is_finite() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 /// Levenberg–Marquardt nonlinear least squares: minimise
 /// `0.5 ||r(x)||^2` given residuals `r` and Jacobian `J`
 /// (rows = residuals). Marquardt diagonal scaling
@@ -1135,6 +1425,19 @@ pub struct LevenbergResult {
 /// ratio. Requires at least as many residuals as parameters
 /// is *not* imposed — underdetermined systems still get the
 /// damped step, which is the minimum-norm-flavoured one.
+///
+/// Columns of J are equilibrated by exact powers of two and
+/// the normal equations, cost and gradient norm are formed
+/// in scaled arithmetic (proof21): raw J^T J overflowed at
+/// |J| ~ 1e200 (refusal) and underflowed at |J| ~ 1e-200,
+/// where J^T r read exactly 0 at the start point and the
+/// solve reported false `converged` 3 units from the root;
+/// the absolute 1e-12 damping floor likewise swamped a
+/// 1e-300 column beside a 1e300 one. `tol` still applies to
+/// the original ||J^T r||. Scaled cost comparisons let the
+/// iteration traverse a region whose cost is past f64 range
+/// toward a finite optimum, but a final cost that is itself
+/// unrepresentable still refuses (proof8 contract).
 pub fn levenberg_marquardt<R, J>(
     residuals: R,
     jacobian: J,
@@ -1146,6 +1449,8 @@ where
     R: Fn(&[f64]) -> Option<Vec<f64>>,
     J: Fn(&[f64]) -> Option<Vec<Vec<f64>>>,
 {
+    use crate::numeric::ScaledFloat;
+    use std::cmp::Ordering;
     check_opt_inputs(x0, max_iter, tol)?;
     let n = x0.len();
     let mut x = x0.to_vec();
@@ -1154,8 +1459,15 @@ where
         return None;
     }
     let m = r.len();
-    let cost_of = |r: &[f64]| 0.5 * dot(r, r);
-    let mut cost = fin(cost_of(&r))?;
+    let cost_of = |r: &[f64]| {
+        r.iter()
+            .fold(ScaledFloat::zero(), |acc, v| {
+                let s = ScaledFloat::from_f64(*v);
+                acc.add(s.mul(s))
+            })
+            .mul_f64(0.5)
+    };
+    let mut cost = cost_of(&r);
     let mut lambda = 1e-3f64;
     let mut iterations = 0usize;
     let mut converged = false;
@@ -1167,18 +1479,43 @@ where
         if jac.iter().flatten().any(|v| !v.is_finite()) {
             return None;
         }
-        // Normal equations J^T J and gradient J^T r.
-        let mut jtj = vec![vec![0.0; n]; n];
-        let mut jtr = vec![0.0; n];
+        // Column equilibration shifts (exact powers of two).
+        let shifts: Vec<i64> = (0..n)
+            .map(|j| {
+                let col_max = jac.iter().fold(0.0f64, |acc, row| acc.max(row[j].abs()));
+                if col_max > 0.0 {
+                    -ScaledFloat::from_f64(col_max).exponent()
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let js: Vec<Vec<ScaledFloat>> = jac
+            .iter()
+            .map(|row| {
+                (0..n)
+                    .map(|j| ScaledFloat::from_f64(row[j]).shifted(shifts[j]))
+                    .collect()
+            })
+            .collect();
+        // Normal equations and gradient in scaled arithmetic.
+        let mut jtj = vec![vec![ScaledFloat::zero(); n]; n];
+        let mut jtr = vec![ScaledFloat::zero(); n];
         for row in 0..m {
             for i in 0..n {
-                jtr[i] += jac[row][i] * r[row];
+                jtr[i] = jtr[i].add(js[row][i].mul_f64(r[row]));
                 for j in 0..n {
-                    jtj[i][j] += jac[row][i] * jac[row][j];
+                    jtj[i][j] = jtj[i][j].add(js[row][i].mul(js[row][j]));
                 }
             }
         }
-        if norm2(&jtr) <= tol {
+        // Original gradient norm: jtr_j = 2^-shift_j * jtr'_j.
+        let grad_sq = (0..n).fold(ScaledFloat::zero(), |acc, j| {
+            let g = jtr[j].shifted(-shifts[j]);
+            acc.add(g.mul(g))
+        });
+        let tol_sq = ScaledFloat::from_f64(tol).mul_f64(tol);
+        if grad_sq.cmp_abs(tol_sq) != Ordering::Greater {
             converged = true;
             break;
         }
@@ -1186,10 +1523,29 @@ where
         for _ in 0..50 {
             let mut damped = jtj.clone();
             for i in 0..n {
-                damped[i][i] += lambda * jtj[i][i].max(1e-12);
+                let diag = if jtj[i][i].is_zero() {
+                    ScaledFloat::from_f64(1.0)
+                } else {
+                    jtj[i][i]
+                };
+                damped[i][i] = damped[i][i].add(diag.mul_f64(lambda));
             }
-            let neg_g: Vec<f64> = jtr.iter().map(|v| -v).collect();
-            let step = match solve_linear(&damped, &neg_g) {
+            let neg_g: Vec<ScaledFloat> = jtr.iter().map(|v| v.neg()).collect();
+            let step_scaled = match solve_scaled(&damped, &neg_g) {
+                Some(s) => s,
+                None => {
+                    lambda *= 10.0;
+                    if lambda > 1e12 {
+                        return None;
+                    }
+                    continue;
+                }
+            };
+            // Unscale the step: step_j = 2^shift_j * step'_j.
+            let step: Option<Vec<f64>> = (0..n)
+                .map(|j| step_scaled[j].shifted(shifts[j]).to_f64())
+                .collect();
+            let step = match step {
                 Some(s) => s,
                 None => {
                     lambda *= 10.0;
@@ -1225,14 +1581,24 @@ where
                 }
             };
             let cost_new = cost_of(&r_new);
-            if cost_new.is_finite() && cost_new < cost {
-                // Predicted reduction for the gain ratio.
-                let mut pred = 0.0;
+            if cost_new.cmp_abs(cost) == Ordering::Less {
+                // Predicted reduction for the gain ratio, in
+                // scaled (equilibrated) coordinates, where it
+                // equals the original-coordinate value.
+                let mut pred = ScaledFloat::zero();
                 for i in 0..n {
-                    pred -= step[i] * jtr[i] + 0.5 * step[i] * dot(&jtj[i], &step);
+                    let mut jtj_step = ScaledFloat::zero();
+                    for j in 0..n {
+                        jtj_step = jtj_step.add(jtj[i][j].mul(step_scaled[j]));
+                    }
+                    pred = pred.sub(
+                        step_scaled[i]
+                            .mul(jtr[i])
+                            .add(step_scaled[i].mul(jtj_step).mul_f64(0.5)),
+                    );
                 }
-                let rho = if pred > 0.0 {
-                    (cost - cost_new) / pred
+                let rho = if !pred.is_negative() && !pred.is_zero() {
+                    scaled_ratio(cost.sub(cost_new), pred).unwrap_or(1.0)
                 } else {
                     1.0
                 };
@@ -1263,7 +1629,7 @@ where
     Some(LevenbergResult {
         x,
         residuals: r,
-        cost,
+        cost: cost.to_f64()?,
         iterations,
         converged,
     })
@@ -1294,6 +1660,12 @@ pub fn powell_minimize<F: Fn(&[f64]) -> Option<f64>>(
 
     // Line minimisation along dir from x: bracket by expansion
     // then golden-section. Returns (alpha, f_new, evals).
+    // Alpha is uncapped and the first probe shrinks into the
+    // objective's domain (proof21: the 1e8 bracket cap
+    // refused a minimiser at 1e12, and a fixed alpha = 1
+    // probe refused an objective defined only on
+    // [-1e-6, 1e-6]); an evaluation failure during expansion
+    // brackets against the domain boundary.
     fn line_min<F: Fn(&[f64]) -> Option<f64>>(
         f: &F,
         x: &[f64],
@@ -1309,45 +1681,65 @@ pub fn powell_minimize<F: Fn(&[f64]) -> Option<f64>>(
             *evals += 1;
             fin(f(&xt)?)
         };
-        // Bracket: step out until the function rises.
+        // First probe: shrink alpha = 1 into the domain.
+        let mut step = 1.0;
+        let mut fb = phi(step, &mut evals);
+        while fb.is_none() {
+            step *= 0.5;
+            if step == 0.0 {
+                return None;
+            }
+            fb = phi(step, &mut evals);
+        }
+        let mut fb = fb.unwrap();
         let mut a = 0.0;
         let mut fa = fx;
-        let mut b = 1.0;
-        let mut fb = phi(b, &mut evals)?;
+        let mut b = step;
         if fb > fa {
             // Try the other way before concluding.
-            let f_neg = phi(-1.0, &mut evals)?;
-            if f_neg < fa {
-                b = -1.0;
-                fb = f_neg;
-            } else {
-                // Minimum bracketed in (-1, 1).
-                a = -1.0;
-                fa = f_neg;
+            match phi(-step, &mut evals) {
+                Some(f_neg) if f_neg < fa => {
+                    b = -step;
+                    fb = f_neg;
+                }
+                Some(f_neg) => {
+                    // Minimum bracketed in (-step, step).
+                    a = -step;
+                    fa = f_neg;
+                }
+                None => {
+                    // Domain ends on the negative side within
+                    // one step; bracket (0, step) still holds
+                    // a descent-free interval to search.
+                    a = 0.0;
+                    fa = fx;
+                }
             }
         }
         if fb < fa {
             loop {
                 let c = b + 1.618_034 * (b - a);
-                if c.abs() > 1e8 {
-                    return None;
-                }
-                let fc = phi(c, &mut evals)?;
-                if fc >= fb {
-                    // Bracket is (min(a,c), max(a,c)) with b
-                    // inside. (Overwriting a with c in the
-                    // negative direction collapsed the bracket
-                    // to a point, the line search returned a
-                    // worse point, and zero displacement was
-                    // reported as convergence.)
-                    let (lo, hi) = if a < c { (a, c) } else { (c, a) };
+                if !c.is_finite() {
+                    // Bracket against the last finite probe.
+                    let (lo, hi) = if a < b { (a, f64::MAX) } else { (f64::MIN, a) };
                     return golden(f, x, dir, lo, hi, evals);
                 }
-                a = b;
-                b = c;
-                fb = fc;
-                if evals > 200 {
-                    return None;
+                match phi(c, &mut evals) {
+                    Some(fc) if fc < fb => {
+                        a = b;
+                        b = c;
+                        fb = fc;
+                        if evals > 2400 {
+                            return None;
+                        }
+                    }
+                    _ => {
+                        // Function rose, or the domain ended:
+                        // bracket is (min(a,c), max(a,c)) with
+                        // b inside.
+                        let (lo, hi) = if a < c { (a, c) } else { (c, a) };
+                        return golden(f, x, dir, lo, hi, evals);
+                    }
                 }
             }
         }
@@ -1370,13 +1762,27 @@ pub fn powell_minimize<F: Fn(&[f64]) -> Option<f64>>(
             *evals += 1;
             fin(f(&xt)?)
         };
+        // Undefined points read as +inf so the bracket shrinks
+        // away from the domain boundary; the returned point
+        // itself is verified defined below.
+        let phi_inf =
+            |alpha: f64, evals: &mut usize| -> f64 { phi(alpha, evals).unwrap_or(f64::INFINITY) };
         let gr = (5.0f64.sqrt() - 1.0) / 2.0;
         let mut c = hi - gr * (hi - lo);
         let mut d = lo + gr * (hi - lo);
-        let mut fc = phi(c, &mut evals)?;
-        let mut fd = phi(d, &mut evals)?;
-        for _ in 0..200 {
-            if hi - lo < 1e-12 * (1.0 + lo.abs() + hi.abs()) {
+        if !c.is_finite() || !d.is_finite() {
+            // Bracket endpoints at f64 extremes: probe by
+            // halving toward the finite side instead.
+            c = lo / 2.0 + hi / 2.0;
+            d = c;
+        }
+        let mut fc = phi_inf(c, &mut evals);
+        let mut fd = phi_inf(d, &mut evals);
+        for _ in 0..600 {
+            // Relative width floor (proof21: the absolute
+            // 1e-12 floor stopped three orders above a
+            // 1e-9-scale minimiser).
+            if hi - lo <= 4.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(1e-300) {
                 break;
             }
             if fc < fd {
@@ -1384,17 +1790,26 @@ pub fn powell_minimize<F: Fn(&[f64]) -> Option<f64>>(
                 d = c;
                 fd = fc;
                 c = hi - gr * (hi - lo);
-                fc = phi(c, &mut evals)?;
+                fc = phi_inf(c, &mut evals);
             } else {
                 lo = c;
                 c = d;
                 fc = fd;
                 d = lo + gr * (hi - lo);
-                fd = phi(d, &mut evals)?;
+                fd = phi_inf(d, &mut evals);
             }
         }
-        let alpha = 0.5 * (lo + hi);
-        let fv = phi(alpha, &mut evals)?;
+        // Best defined point among the final probes/midpoint.
+        let mid = lo / 2.0 + hi / 2.0;
+        let mut best: Option<(f64, f64)> = None;
+        for alpha in [mid, c, d, lo, hi] {
+            if let Some(fv) = phi(alpha, &mut evals) {
+                if best.is_none_or(|(_, bf)| fv < bf) {
+                    best = Some((alpha, fv));
+                }
+            }
+        }
+        let (alpha, fv) = best?;
         Some((alpha, fv, evals))
     }
 

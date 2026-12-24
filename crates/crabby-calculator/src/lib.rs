@@ -254,6 +254,8 @@ mod proof2;
 #[cfg(test)]
 mod proof20;
 #[cfg(test)]
+mod proof21;
+#[cfg(test)]
 mod proof3;
 #[cfg(test)]
 mod proof4;

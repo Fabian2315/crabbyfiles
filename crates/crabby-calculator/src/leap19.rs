@@ -1098,20 +1098,24 @@ fn airy_bi_pair(x: f64) -> Option<(f64, f64)> {
     )
 }
 
-/// Fresnel integral C(x) = ∫₀ˣ cos(π t²/2) dt, `|x| <= 20`,
-/// by composite 5-point Gauss–Legendre panels whose width
-/// shrinks as the integrand oscillates faster.
+/// Fresnel integral C(x) = ∫₀ˣ cos(π t²/2) dt: composite
+/// 5-point Gauss–Legendre panels to |x| = 50, then the
+/// asymptotic tail series (proof21: the old |x| <= 20 cap
+/// refused ordinary values; the tail phase πx²/2 is reduced
+/// in BigFloat, since the f64 phase spacing at x = 1e6 is
+/// ~2e-4 rad against a 3e-7 tail).
 pub fn fresnel_c(x: f64) -> Option<f64> {
     fresnel(x, true)
 }
 
-/// Fresnel integral S(x) = ∫₀ˣ sin(π t²/2) dt, `|x| <= 20`.
+/// Fresnel integral S(x) = ∫₀ˣ sin(π t²/2) dt (see
+/// [`fresnel_c`] for the regimes).
 pub fn fresnel_s(x: f64) -> Option<f64> {
     fresnel(x, false)
 }
 
 fn fresnel(x: f64, cosine: bool) -> Option<f64> {
-    if !finite(x) || x.abs() > 20.0 {
+    if !finite(x) {
         return None;
     }
     if x == 0.0 {
@@ -1119,10 +1123,13 @@ fn fresnel(x: f64, cosine: bool) -> Option<f64> {
     }
     let sign = x.signum();
     let a = x.abs();
+    if a > 50.0 {
+        return fresnel_tail(a, cosine).map(|v| sign * v);
+    }
     // Phase derivative is pi*t; panels of width ~1/(8a) keep the
-    // phase change per panel under ~pi/8 near t = a. Cap total
-    // panels (a <= 20 needs at most ~20 * 160 = 3200).
-    let panels = ((a * a * 24.0).ceil() as usize).clamp(16, 20_000);
+    // phase change per panel under ~pi/8 near t = a (a <= 50
+    // needs at most 60k panels).
+    let panels = ((a * a * 24.0).ceil() as usize).clamp(16, 60_000);
     // 5-point Gauss–Legendre nodes/weights on [-1, 1].
     const NODES: [f64; 5] = [
         -0.906_179_845_938_664,
@@ -1156,6 +1163,48 @@ fn fresnel(x: f64, cosine: bool) -> Option<f64> {
     } else {
         None
     }
+}
+
+/// Fresnel tail for `a > 50`: with theta = pi a^2 / 2,
+/// C = 1/2 + f sin(theta) - g cos(theta),
+/// S = 1/2 - f cos(theta) - g sin(theta), where
+/// f ~ 1/(pi a) - 3/(pi^3 a^5) + 105/(pi^5 a^9) and
+/// g ~ 1/(pi^2 a^3) - 15/(pi^4 a^7) + 10395/(pi^6 a^11)
+/// (first omitted term ~2e-18 at a = 50). Past a ~ 1e17 the
+/// whole tail is below half an ulp of 1/2 and the answer is
+/// exactly 1/2 whatever the phase; below that the phase is
+/// reduced modulo 2pi in BigFloat (theta/(2pi) = a^2/4
+/// exactly, fractional part times 2pi).
+fn fresnel_tail(a: f64, cosine: bool) -> Option<f64> {
+    if a > 1e17 {
+        return Some(0.5);
+    }
+    use crate::leap14::{bigfloat_pi, BigFloat, FloatRounding};
+    let e = a.log2().ceil() as i32;
+    let prec = (2 * e + 240).clamp(320, 2048) as usize;
+    let a_bf = BigFloat::from_f64(a, prec)?;
+    let q = a_bf.mul(&a_bf)?.div(&BigFloat::from_i64(4, prec)?)?;
+    let int_bits = (2 * e).max(8) as usize;
+    let q_int = q.round_to(int_bits, FloatRounding::TowardZero)?;
+    let frac = q.sub(&q_int)?;
+    let theta = bigfloat_pi(prec)?
+        .mul(&BigFloat::from_i64(2, prec)?)?
+        .mul(&frac)?
+        .to_f64()?;
+    let (sin_t, cos_t) = theta.sin_cos();
+    let pi = std::f64::consts::PI;
+    let inv_a = 1.0 / a;
+    let inv_a2 = inv_a * inv_a;
+    let f = inv_a / pi
+        * (1.0 - 3.0 * inv_a2 * inv_a2 / (pi * pi) + 105.0 * inv_a2.powi(4) / pi.powi(4));
+    let g = inv_a * inv_a2 / (pi * pi)
+        * (1.0 - 15.0 * inv_a2 * inv_a2 / (pi * pi) + 10_395.0 * inv_a2.powi(4) / pi.powi(4));
+    let v = if cosine {
+        0.5 + f * sin_t - g * cos_t
+    } else {
+        0.5 - f * cos_t - g * sin_t
+    };
+    v.is_finite().then_some(v)
 }
 
 /// Carlson symmetric elliptic integral RF(x, y, z), x,y,z >= 0
@@ -1406,13 +1455,16 @@ pub fn dirichlet_eta(s: f64) -> Option<f64> {
 }
 
 /// Spherical Bessel function of the first kind j_n(x),
-/// `n <= 128`, by downward (Miller) recurrence normalised
+/// `n <= 128` (any finite x; proof21 lifted the |x| <= 1e4
+/// cap — past it n << x and upward recurrence from the
+/// closed forms is stable, down to subnormal results at
+/// x ~ 1e308), by downward (Miller) recurrence normalised
 /// against whichever of j_0(x) = sin(x)/x and the j_1 closed
 /// form is larger (normalising against j_0 alone inherited
 /// its cancellation near sin x = 0: j_2(pi) read 0.210
 /// against the true 0.304).
 pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
-    if n > MAX_BESSEL_ORDER || !finite(x) || x.abs() > 1e4 {
+    if n > MAX_BESSEL_ORDER || !finite(x) {
         return None;
     }
     if x == 0.0 {
@@ -1475,8 +1527,8 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
     // converged by the time it reaches n.
     // Start above both n and x: capping the x term at 200
     // left the recurrence unconverged for large x
-    // (j_5(500) had the wrong sign). x <= 1e4 by the guard
-    // above, so this is at most ~10k cheap steps.
+    // (j_5(500) had the wrong sign). This branch has
+    // n > x, so x < 128 here and this is ~160 cheap steps.
     let start = n + 30 + x as usize;
     let mut j_next = 0.0; // j_{k+1}
     let mut j_cur = 1.0; // j_k (unnormalised)
@@ -1523,10 +1575,11 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
     }
 }
 
-/// Spherical Bessel function of the second kind y_n(x), x ≠ 0,
-/// by upward recurrence (stable for y).
+/// Spherical Bessel function of the second kind y_n(x), x ≠ 0
+/// (any finite x, proof21), by upward recurrence (stable
+/// for y).
 pub fn spherical_bessel_y(n: usize, x: f64) -> Option<f64> {
-    if n > MAX_BESSEL_ORDER || !finite(x) || x == 0.0 || x.abs() > 1e4 {
+    if n > MAX_BESSEL_ORDER || !finite(x) || x == 0.0 {
         return None;
     }
     let sign = if x < 0.0 {
@@ -3430,7 +3483,7 @@ mod tests {
         close(fresnel_c(-1.0).unwrap(), -fresnel_c(1.0).unwrap(), 1e-12);
         close(fresnel_c(20.0).unwrap(), 0.5, 0.02);
         close(fresnel_s(20.0).unwrap(), 0.5, 0.02);
-        assert!(fresnel_c(21.0).is_none());
+        close(fresnel_c(21.0).unwrap(), 0.515_157_589_937_680_5, 1e-12);
     }
 
     #[test]

@@ -93,7 +93,7 @@ fn scale_pow2(v: f64, mut e: i64) -> f64 {
     v * f64::from_bits(((e + 1023) as u64) << 52)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ScaledFloat {
     mantissa: f64,
     exponent: i64,
@@ -3196,6 +3196,56 @@ fn check_nodes(xs: &[f64], ys: &[f64]) -> Option<()> {
     xs.windows(2).all(|w| w[1] > w[0]).then_some(())
 }
 
+/// Whether the f64 Newton path can lose a node or cancel
+/// catastrophically: a node flushed to a duplicate under
+/// power-of-two scaling, or a node gap more than 80 binades
+/// below the span (divided differences then cancel ~that
+/// many bits in evaluation).
+fn newton_needs_bigfloat(xs: &[f64]) -> bool {
+    let gaps: Vec<i64> = xs
+        .windows(2)
+        .map(|w| {
+            ScaledFloat::from_f64(w[1])
+                .sub(ScaledFloat::from_f64(w[0]))
+                .exponent()
+        })
+        .collect();
+    let span = ScaledFloat::from_f64(xs[xs.len() - 1])
+        .sub(ScaledFloat::from_f64(xs[0]))
+        .exponent();
+    gaps.iter().any(|g| *g < span - 80)
+}
+
+/// Newton divided differences in BigFloat at spread-derived
+/// precision (proof21): scaling nodes by the largest
+/// magnitude flushed a 5e-324 node (or 1e-300 beside 1e300)
+/// to a duplicate 0 and refused an ordinary interpolant.
+fn newton_coefficients_bigfloat(xs: &[f64], ys: &[f64]) -> Option<Vec<crate::leap14::BigFloat>> {
+    use crate::leap14::BigFloat;
+    let exps: Vec<i64> = xs
+        .iter()
+        .chain(ys)
+        .filter(|v| **v != 0.0)
+        .map(|v| ScaledFloat::from_f64(*v).exponent())
+        .collect();
+    let spread = exps.iter().max().unwrap_or(&0) - exps.iter().min().unwrap_or(&0);
+    let prec = (spread + 256).clamp(256, 2048) as usize;
+    let bx: Vec<BigFloat> = xs
+        .iter()
+        .map(|v| BigFloat::from_f64(*v, prec))
+        .collect::<Option<Vec<_>>>()?;
+    let mut coef: Vec<BigFloat> = ys
+        .iter()
+        .map(|v| BigFloat::from_f64(*v, prec))
+        .collect::<Option<Vec<_>>>()?;
+    for j in 1..xs.len() {
+        for i in (j..xs.len()).rev() {
+            coef[i] = coef[i].sub(&coef[i - 1])?.div(&bx[i].sub(&bx[i - j])?)?;
+        }
+    }
+    Some(coef)
+}
+
 /// Newton divided-difference coefficients for the nodes.
 /// Evaluating with [`interpolate_newton`] extrapolates
 /// outside the node range (that is what the polynomial
@@ -3203,6 +3253,12 @@ fn check_nodes(xs: &[f64], ys: &[f64]) -> Option<()> {
 /// check, or use [`CubicSpline`], which refuses.
 pub fn newton_coefficients(xs: &[f64], ys: &[f64]) -> Option<Vec<f64>> {
     check_nodes(xs, ys)?;
+    if newton_needs_bigfloat(xs) {
+        return newton_coefficients_bigfloat(xs, ys)?
+            .iter()
+            .map(|c| c.to_f64())
+            .collect();
+    }
     // Scale nodes by a power of two: xs[i] - xs[i-j]
     // overflowed for [-1e308, 1e308], zeroing the slope.
     // Scaled coefficients convert back by 2^(-e*j).
@@ -3241,6 +3297,18 @@ pub fn interpolate_newton(xs: &[f64], ys: &[f64], x: f64) -> Option<f64> {
         return None;
     }
     check_nodes(xs, ys)?;
+    if newton_needs_bigfloat(xs) {
+        use crate::leap14::BigFloat;
+        let coef = newton_coefficients_bigfloat(xs, ys)?;
+        let prec = 2048usize;
+        let bx = BigFloat::from_f64(x, prec)?;
+        let mut acc = coef.last()?.clone();
+        for i in (0..coef.len() - 1).rev() {
+            let node = BigFloat::from_f64(xs[i], prec)?;
+            acc = acc.mul(&bx.sub(&node)?)?.add(&coef[i])?;
+        }
+        return acc.to_f64();
+    }
     // Evaluate in power-of-two scaled coordinates (same
     // polynomial value): x - xs[i] overflowed for opposite
     // extremes although the midpoint value is ordinary.
@@ -3310,9 +3378,17 @@ pub fn barycentric_weights(xs: &[f64]) -> Option<Vec<f64>> {
         .map(|w| w.exponent())
         .max()
         .unwrap_or(0);
+    // Refuse rather than flush: a weight more than ~1074
+    // binades below the largest became exactly 0.0, silently
+    // dropping its node for any caller using the weights
+    // (proof21). interpolate_barycentric does not need the
+    // f64 weights in that regime and routes around this.
     scaled_weights
         .iter()
-        .map(|w| w.shifted(-max_exp).to_f64())
+        .map(|w| match w.shifted(-max_exp).to_f64() {
+            Some(v) if v != 0.0 => Some(v),
+            _ => None,
+        })
         .collect()
 }
 
@@ -3359,24 +3435,36 @@ pub fn interpolate_barycentric(xs: &[f64], ys: &[f64], x: f64) -> Option<f64> {
         .collect();
     let spread = exps.iter().max().unwrap_or(&0) - exps.iter().min().unwrap_or(&0);
     if spread <= 1024 {
-        // No term flushes under a common f64 scaling: the
-        // ordinary f64 weight path is accurate here and
-        // O(n^2) cheap (the BigFloat path at the 1000-node
-        // cap took over a minute in debug).
-        let weights = barycentric_weights(xs)?;
-        let (mut num, mut den) = (0.0, 0.0);
-        for i in 0..xs.len() {
-            let term = weights[i] / (x - xs[i]);
-            num += term * ys[i];
-            den += term;
+        // No term flushes under a common f64 scaling, so try
+        // the ordinary f64 weight path (O(n^2) cheap; the
+        // BigFloat path at the 1000-node cap took over a
+        // minute in debug) — but only keep its answer when
+        // neither sum cancels catastrophically. Clustered
+        // nodes [0, 2^-500, 1] have term spread ~501, inside
+        // this gate, yet the denominator cancels 501 bits
+        // and the f64 path read 1.0 for 0.25 (proof21).
+        if let Some(weights) = barycentric_weights(xs) {
+            let (mut num, mut den) = (0.0, 0.0);
+            let (mut num_abs, mut den_abs) = (0.0, 0.0);
+            for i in 0..xs.len() {
+                let term = weights[i] / (x - xs[i]);
+                num += term * ys[i];
+                den += term;
+                num_abs += (term * ys[i]).abs();
+                den_abs += term.abs();
+            }
+            let cancels =
+                |sum: f64, abs_sum: f64| abs_sum > 0.0 && sum.abs() <= abs_sum * 2f64.powi(-40);
+            if !cancels(num, num_abs) && !cancels(den, den_abs) {
+                let value = num / den;
+                return value.is_finite().then_some(value);
+            }
         }
-        let value = num / den;
-        return value.is_finite().then_some(value);
     }
     if spread > 1888 {
         return None;
     }
-    let prec = (spread + 160).clamp(160, 2048) as usize;
+    let prec = (spread + 192).clamp(192, 2048) as usize;
     use crate::leap14::BigFloat;
     let mut num = BigFloat::zero(prec)?;
     let mut den = BigFloat::zero(prec)?;
@@ -3408,70 +3496,66 @@ pub fn interpolate_barycentric(xs: &[f64], ys: &[f64], x: f64) -> Option<f64> {
 /// ends). Unlike the polynomial interpolants it refuses to
 /// extrapolate: evaluation outside the node range is
 /// `None`, because a spline extension is invention.
+///
+/// Nodes, gaps and second derivatives are kept in
+/// `ScaledFloat` (proof21): power-of-two node scaling
+/// flushed the middle node of [0, 1e-300, 1e300] onto 0,
+/// and its second derivative 3e-600 is itself below f64
+/// range although M*h^2 = 3 moves the value. Scaled
+/// arithmetic carries both without a common scale.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CubicSpline {
-    /// Nodes divided by `x_scale` (a power of two, 1.0 for
-    /// ordinary magnitudes).
     xs: Vec<f64>,
     ys: Vec<f64>,
-    second: Vec<f64>,
-    /// Power-of-two node scaling. A node span like
-    /// [-1e308, 1e308] has h = inf in raw coordinates, which
-    /// poisoned every weight (0 * inf in the curvature
-    /// term) and refused the spline's own midpoint; in
-    /// scaled coordinates the span is ~2 and the spline is
-    /// exact. Power-of-two scaling is exact, and it only
-    /// engages past 2^500 so ordinary cases are untouched.
-    x_scale: f64,
-}
-
-/// Power-of-two scale bringing the largest |x| into
-/// [1, 2), or 1.0 when the nodes are already ordinary.
-fn node_x_scale(xs: &[f64]) -> f64 {
-    let max_abs = xs.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-    if max_abs <= 2f64.powi(500) {
-        return 1.0;
-    }
-    let exp_field = (max_abs.to_bits() >> 52) & 0x7ff;
-    f64::from_bits(exp_field << 52)
+    second: Vec<ScaledFloat>,
 }
 
 impl CubicSpline {
     pub fn new(xs: &[f64], ys: &[f64]) -> Option<CubicSpline> {
         check_nodes(xs, ys)?;
         let n = xs.len();
-        let x_scale = node_x_scale(xs);
-        let xs: Vec<f64> = xs.iter().map(|x| x / x_scale).collect();
-        let h: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+        let sf = ScaledFloat::from_f64;
+        let h: Vec<ScaledFloat> = xs.windows(2).map(|w| sf(w[1]).sub(sf(w[0]))).collect();
         // Tridiagonal system for interior second derivatives,
         // solved with the Thomas algorithm (diagonally
-        // dominant by construction, no pivoting needed).
-        let mut second = vec![0.0; n];
+        // dominant by construction, no pivoting needed), in
+        // scaled arithmetic throughout.
+        let mut second = vec![ScaledFloat::zero(); n];
         if n > 2 {
             let m = n - 2;
-            let (mut a, mut b, mut c, mut d) =
-                (vec![0.0; m], vec![0.0; m], vec![0.0; m], vec![0.0; m]);
+            let (mut a, mut b, mut c, mut d) = (
+                vec![ScaledFloat::zero(); m],
+                vec![ScaledFloat::zero(); m],
+                vec![ScaledFloat::zero(); m],
+                vec![ScaledFloat::zero(); m],
+            );
             for i in 0..m {
                 a[i] = h[i];
-                b[i] = 2.0 * (h[i] + h[i + 1]);
+                b[i] = h[i].add(h[i + 1]).mul_f64(2.0);
                 c[i] = h[i + 1];
-                d[i] = 6.0 * ((ys[i + 2] - ys[i + 1]) / h[i + 1] - (ys[i + 1] - ys[i]) / h[i]);
+                let slope_hi = sf(ys[i + 2]).sub(sf(ys[i + 1])).div(h[i + 1]);
+                let slope_lo = sf(ys[i + 1]).sub(sf(ys[i])).div(h[i]);
+                d[i] = slope_hi.sub(slope_lo).mul_f64(6.0);
                 if !d[i].is_finite() {
                     return None;
                 }
             }
             for i in 1..m {
-                let factor = a[i] / b[i - 1];
-                b[i] -= factor * c[i - 1];
-                d[i] -= factor * d[i - 1];
-                if b[i] == 0.0 || !b[i].is_finite() || !d[i].is_finite() {
+                let factor = a[i].div(b[i - 1]);
+                b[i] = b[i].sub(factor.mul(c[i - 1]));
+                d[i] = d[i].sub(factor.mul(d[i - 1]));
+                if b[i].is_zero() || !b[i].is_finite() || !d[i].is_finite() {
                     return None;
                 }
             }
-            let mut interior = vec![0.0; m];
+            let mut interior = vec![ScaledFloat::zero(); m];
             for i in (0..m).rev() {
-                let next = if i + 1 < m { interior[i + 1] } else { 0.0 };
-                interior[i] = (d[i] - c[i] * next) / b[i];
+                let next = if i + 1 < m {
+                    interior[i + 1]
+                } else {
+                    ScaledFloat::zero()
+                };
+                interior[i] = d[i].sub(c[i].mul(next)).div(b[i]);
                 if !interior[i].is_finite() {
                     return None;
                 }
@@ -3479,51 +3563,60 @@ impl CubicSpline {
             second[1..n - 1].copy_from_slice(&interior);
         }
         Some(CubicSpline {
-            xs,
+            xs: xs.to_vec(),
             ys: ys.to_vec(),
             second,
-            x_scale,
         })
     }
 
     fn segment(&self, x: f64) -> Option<usize> {
-        // `x` is in original coordinates; nodes are scaled.
-        if !x.is_finite() {
-            return None;
-        }
-        let x = x / self.x_scale;
-        if x < self.xs[0] || x > self.xs[self.xs.len() - 1] {
+        if !x.is_finite() || x < self.xs[0] || x > self.xs[self.xs.len() - 1] {
             return None;
         }
         let idx = self.xs.partition_point(|&node| node <= x);
         Some(idx.saturating_sub(1).min(self.xs.len() - 2))
     }
 
+    /// `(a, b, h)` for segment `i` at `x`, scaled: `a + b = 1`
+    /// are the barycentric weights within the segment.
+    fn weights(&self, i: usize, x: f64) -> (ScaledFloat, ScaledFloat, ScaledFloat) {
+        let sf = ScaledFloat::from_f64;
+        let h = sf(self.xs[i + 1]).sub(sf(self.xs[i]));
+        let a = sf(self.xs[i + 1]).sub(sf(x)).div(h);
+        let b = sf(x).sub(sf(self.xs[i])).div(h);
+        (a, b, h)
+    }
+
     pub fn eval(&self, x: f64) -> Option<f64> {
         let i = self.segment(x)?;
-        let x = x / self.x_scale;
-        let h = self.xs[i + 1] - self.xs[i];
-        let (a, b) = ((self.xs[i + 1] - x) / h, (x - self.xs[i]) / h);
-        let value = a * self.ys[i]
-            + b * self.ys[i + 1]
-            + ((a * a * a - a) * self.second[i] + (b * b * b - b) * self.second[i + 1]) * h * h
-                / 6.0;
-        value.is_finite().then_some(value)
+        let (a, b, h) = self.weights(i, x);
+        let cube = |v: ScaledFloat| v.mul(v).mul(v);
+        let value = a.mul_f64(self.ys[i]).add(b.mul_f64(self.ys[i + 1])).add(
+            cube(a)
+                .sub(a)
+                .mul(self.second[i])
+                .add(cube(b).sub(b).mul(self.second[i + 1]))
+                .mul(h)
+                .mul(h)
+                .div_f64(6.0),
+        );
+        value.to_f64()
     }
 
     pub fn derivative(&self, x: f64) -> Option<f64> {
         let i = self.segment(x)?;
-        let x = x / self.x_scale;
-        let h = self.xs[i + 1] - self.xs[i];
-        let (a, b) = ((self.xs[i + 1] - x) / h, (x - self.xs[i]) / h);
-        // Derivative in scaled coordinates, divided by the
-        // scale to return to original coordinates.
-        let value = ((self.ys[i + 1] - self.ys[i]) / h
-            + ((3.0 * b * b - 1.0) * self.second[i + 1] - (3.0 * a * a - 1.0) * self.second[i])
-                * h
-                / 6.0)
-            / self.x_scale;
-        value.is_finite().then_some(value)
+        let (a, b, h) = self.weights(i, x);
+        let sf = ScaledFloat::from_f64;
+        let value = sf(self.ys[i + 1]).sub(sf(self.ys[i])).div(h).add(
+            b.mul(b)
+                .mul_f64(3.0)
+                .sub(sf(1.0))
+                .mul(self.second[i + 1])
+                .sub(a.mul(a).mul_f64(3.0).sub(sf(1.0)).mul(self.second[i]))
+                .mul(h)
+                .div_f64(6.0),
+        );
+        value.to_f64()
     }
 
     /// Exact integral of the spline over `[lo, hi]`, which
@@ -3532,34 +3625,40 @@ impl CubicSpline {
         if !lo.is_finite() || !hi.is_finite() || lo > hi {
             return None;
         }
-        self.segment(lo)?;
-        self.segment(hi)?;
-        // Antiderivative within segment i at point x.
-        let anti = |i: usize, x: f64| -> f64 {
-            let h = self.xs[i + 1] - self.xs[i];
-            let (a, b) = ((self.xs[i + 1] - x) / h, (x - self.xs[i]) / h);
-            h * (self.ys[i] * (1.0 - a * a) / 2.0
-                + self.ys[i + 1] * b * b / 2.0
-                + h * h / 6.0
-                    * (self.second[i] * (a * a / 2.0 - a.powi(4) / 4.0)
-                        + self.second[i + 1] * (b.powi(4) / 4.0 - b * b / 2.0)))
-        };
         let (first, last) = (self.segment(lo)?, self.segment(hi)?);
-        // Antiderivative is in scaled coordinates; segment
-        // bounds convert the same way, and the total is
-        // multiplied back by the scale at the end.
-        let (lo, hi) = (lo / self.x_scale, hi / self.x_scale);
-        let mut total = 0.0;
+        // Antiderivative within segment i at point x, scaled.
+        let anti = |i: usize, x: f64| -> ScaledFloat {
+            let (a, b, h) = self.weights(i, x);
+            let sf = ScaledFloat::from_f64;
+            let a2 = a.mul(a);
+            let b2 = b.mul(b);
+            h.mul(
+                sf(self.ys[i])
+                    .mul(sf(1.0).sub(a2))
+                    .div_f64(2.0)
+                    .add(sf(self.ys[i + 1]).mul(b2).div_f64(2.0))
+                    .add(
+                        h.mul(h).div_f64(6.0).mul(
+                            self.second[i]
+                                .mul(a2.div_f64(2.0).sub(a2.mul(a2).div_f64(4.0)))
+                                .add(
+                                    self.second[i + 1]
+                                        .mul(b2.mul(b2).div_f64(4.0).sub(b2.div_f64(2.0))),
+                                ),
+                        ),
+                    ),
+            )
+        };
+        let mut total = ScaledFloat::zero();
         for i in first..=last {
             let seg_lo = if i == first { lo } else { self.xs[i] };
             let seg_hi = if i == last { hi } else { self.xs[i + 1] };
-            total += anti(i, seg_hi) - anti(i, seg_lo);
+            total = total.add(anti(i, seg_hi).sub(anti(i, seg_lo)));
             if !total.is_finite() {
                 return None;
             }
         }
-        let total = total * self.x_scale;
-        total.is_finite().then_some(total)
+        total.to_f64()
     }
 }
 
