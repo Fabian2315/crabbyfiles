@@ -68,7 +68,7 @@ pub const MAX_EXACT_NODES: usize = 2_000_000;
 /// Largest item/job count for packing and scheduling routines.
 pub const MAX_SCHEDULE_ITEMS: usize = 4_096;
 /// Largest order for spherical Bessel functions.
-pub const MAX_BESSEL_ORDER: usize = 4096;
+pub const MAX_BESSEL_ORDER: usize = 65_536;
 
 fn finite(x: f64) -> bool {
     x.is_finite()
@@ -951,23 +951,25 @@ pub fn boruvka_mst(n: usize, edges: &[(usize, usize, f64)]) -> Option<(f64, Vec<
 /// |x| <= 12 cap Ai/Bi are ordinary or O(1)-oscillatory).
 /// Ai underflows to signed zero for large positive x.
 pub fn airy_ai(x: f64) -> Option<f64> {
-    Some(airy_pair(x)?.0)
+    airy_pair(x)?.0
 }
 
 /// Derivative Ai'(x), any finite x (see [`airy_ai`]).
 pub fn airy_ai_prime(x: f64) -> Option<f64> {
-    Some(airy_pair(x)?.1)
+    airy_pair(x)?.1
 }
 
 /// Airy function Bi(x), any finite x; `None` only where Bi
-/// itself overflows f64 (x >~ 104.5).
+/// itself overflows f64 (x >~ 104.5). Each entry point
+/// refuses only on its own value: Bi(104.3) is finite
+/// although Bi'(104.3) overflows (proof24).
 pub fn airy_bi(x: f64) -> Option<f64> {
-    Some(airy_bi_pair(x)?.0)
+    airy_bi_pair(x)?.0
 }
 
 /// Derivative Bi'(x) (see [`airy_bi`]).
 pub fn airy_bi_prime(x: f64) -> Option<f64> {
-    Some(airy_bi_pair(x)?.1)
+    airy_bi_pair(x)?.1
 }
 
 /// Double-double (two-f64) arithmetic for the Airy series:
@@ -1067,7 +1069,7 @@ fn airy_series(x: f64, a0: Dd, a1: Dd) -> Option<(f64, f64)> {
     }
 }
 
-fn airy_pair(x: f64) -> Option<(f64, f64)> {
+fn airy_pair(x: f64) -> Option<(Option<f64>, Option<f64>)> {
     if !finite(x) {
         return None;
     }
@@ -1089,9 +1091,10 @@ fn airy_pair(x: f64) -> Option<(f64, f64)> {
             lo: 2.522_243_111_610_832e-17,
         },
     )
+    .map(|(y, dy)| (Some(y), Some(dy)))
 }
 
-fn airy_bi_pair(x: f64) -> Option<(f64, f64)> {
+fn airy_bi_pair(x: f64) -> Option<(Option<f64>, Option<f64>)> {
     if !finite(x) {
         return None;
     }
@@ -1113,6 +1116,7 @@ fn airy_bi_pair(x: f64) -> Option<(f64, f64)> {
             lo: -2.536_323_777_441_730_5e-17,
         },
     )
+    .map(|(y, dy)| (Some(y), Some(dy)))
 }
 
 /// Asymptotic coefficient sums at `zeta = (2/3) |x|^(3/2)`
@@ -1175,9 +1179,13 @@ fn airy_uv_sums(zeta: f64) -> [f64; 8] {
 /// and Bi is past the overflow ceiling, so neither zeta
 /// (which overflows f64 near x = 1e205) nor the exponential
 /// is formed.
-fn airy_positive(x: f64, ai: bool) -> Option<(f64, f64)> {
+fn airy_positive(x: f64, ai: bool) -> Option<(Option<f64>, Option<f64>)> {
     if x > 110.0 {
-        return if ai { Some((0.0, -0.0)) } else { None };
+        return if ai {
+            Some((Some(0.0), Some(-0.0)))
+        } else {
+            Some((None, None))
+        };
     }
     use crate::leap14::{bigfloat_exp, BigFloat};
     let prec = 256usize;
@@ -1197,22 +1205,22 @@ fn airy_positive(x: f64, ai: bool) -> Option<(f64, f64)> {
                 sums[0] / (2.0 * sqrt_pi * x_quarter),
                 prec,
             )?)?
-            .to_f64()?;
+            .to_f64();
         let dy = exp_neg
             .mul(&BigFloat::from_f64(
                 -x_quarter * sums[2] / (2.0 * sqrt_pi),
                 prec,
             )?)?
-            .to_f64()?;
+            .to_f64();
         Some((y, dy))
     } else {
         let exp_pos = bigfloat_exp(&zeta_bf)?;
         let y = exp_pos
             .mul(&BigFloat::from_f64(sums[1] / (sqrt_pi * x_quarter), prec)?)?
-            .to_f64()?;
+            .to_f64();
         let dy = exp_pos
             .mul(&BigFloat::from_f64(x_quarter * sums[3] / sqrt_pi, prec)?)?
-            .to_f64()?;
+            .to_f64();
         Some((y, dy))
     }
 }
@@ -1225,7 +1233,7 @@ fn airy_positive(x: f64, ai: bool) -> Option<(f64, f64)> {
 /// at |x| = 1e308 zeta needs ~1700 bits before its
 /// fractional part means anything. Amplitudes |x|^(+-1/4)
 /// are safe in f64 (derivatives grow only as |x|^(1/4)).
-fn airy_negative(x: f64, ai: bool) -> Option<(f64, f64)> {
+fn airy_negative(x: f64, ai: bool) -> Option<(Option<f64>, Option<f64>)> {
     use crate::leap14::{bigfloat_pi, BigFloat, FloatRounding};
     let a = -x;
     let e = a.log2().ceil() as i32;
@@ -1282,11 +1290,7 @@ fn airy_negative(x: f64, ai: bool) -> Option<(f64, f64)> {
             damp * (sin_t * sums[6] - cos_t * sums[7]),
         )
     };
-    if y.is_finite() && dy.is_finite() {
-        Some((y, dy))
-    } else {
-        None
-    }
+    Some((y.is_finite().then_some(y), dy.is_finite().then_some(dy)))
 }
 
 /// Fresnel integral C(x) = ∫₀ˣ cos(π t²/2) dt: composite
@@ -1715,11 +1719,19 @@ pub fn elliptic_f(phi: f64, m: f64) -> Option<f64> {
         return finite(result).then_some(result);
     }
     let (periods, prec, s, c2) = elliptic_reduce(phi)?;
-    // 1 - m sin^2 = (1 - m) + m cos^2: no cancellation for
-    // m in [0, 1), no overflow for negative m.
-    let y = ScaledFloat::from_f64(1.0)
-        .sub(ScaledFloat::from_f64(m))
-        .add(ScaledFloat::from_f64(m).mul_f64(c2));
+    // 1 - m sin^2: for m in [0, 1) the (1 - m) + m cos^2
+    // form avoids cancellation; for m < 0 that form loses
+    // sin^2 entirely when cos^2 rounds to 1 (small phi)
+    // while |m| sin^2 >> 1, cancelling y to 0 in
+    // ScaledFloat (F(1e-8, -1e308) read 1.57e-8 for
+    // 3.37e-152, proof24), so form 1 - m s^2 directly.
+    let y = if m < 0.0 {
+        ScaledFloat::from_f64(1.0).sub(ScaledFloat::from_f64(m).mul_f64(s).mul_f64(s))
+    } else {
+        ScaledFloat::from_f64(1.0)
+            .sub(ScaledFloat::from_f64(m))
+            .add(ScaledFloat::from_f64(m).mul_f64(c2))
+    };
     let rf = carlson_rf_scaled(ScaledFloat::from_f64(c2), y, ScaledFloat::from_f64(1.0))?;
     let reduced_part = ScaledFloat::from_f64(s).mul(rf).to_f64()?;
     elliptic_assemble(&periods, prec, reduced_part, elliptic_k(m)?)
@@ -1758,14 +1770,26 @@ pub fn elliptic_e_incomplete(phi: f64, m: f64) -> Option<f64> {
             )?
             .to_f64()?
     } else {
-        let y = ScaledFloat::from_f64(1.0)
-            .sub(ScaledFloat::from_f64(m))
-            .add(ScaledFloat::from_f64(m).mul_f64(c2));
+        // y as in elliptic_f (proof24 small-phi negative-m).
+        let y = if m < 0.0 {
+            ScaledFloat::from_f64(1.0).sub(ScaledFloat::from_f64(m).mul_f64(s).mul_f64(s))
+        } else {
+            ScaledFloat::from_f64(1.0)
+                .sub(ScaledFloat::from_f64(m))
+                .add(ScaledFloat::from_f64(m).mul_f64(c2))
+        };
         let rf = carlson_rf_scaled(ScaledFloat::from_f64(c2), y, ScaledFloat::from_f64(1.0))?;
         let rd = carlson_rd_scaled(ScaledFloat::from_f64(c2), y, ScaledFloat::from_f64(1.0))?;
         ScaledFloat::from_f64(s)
             .mul(rf)
-            .sub(ScaledFloat::from_f64(m).mul_f64(s * s * s / 3.0).mul(rd))
+            .sub(
+                ScaledFloat::from_f64(m)
+                    .mul_f64(s)
+                    .mul_f64(s)
+                    .mul_f64(s)
+                    .div_f64(3.0)
+                    .mul(rd),
+            )
             .to_f64()?
     };
     elliptic_assemble(&periods, prec, reduced_part, elliptic_e(m)?)
@@ -1866,9 +1890,11 @@ pub fn dirichlet_eta(s: f64) -> Option<f64> {
 }
 
 /// Spherical Bessel function of the first kind j_n(x),
-/// `n <= 4096` (any finite x; proof21 lifted the |x| <= 1e4,
-/// proof23 the order cap 128 -> 4096: j_4096(4096) is an
-/// ordinary O(1/x) value and every regime below is O(n))
+/// `n <= 65536` (any finite x; proof21 lifted the |x| <= 1e4,
+/// proof23 the order cap 128 -> 4096, proof24 4096 ->
+/// 65536: j_65536(65536) is an ordinary O(1/x) value and
+/// every regime below is O(n), at most ~131k recurrence
+/// steps)
 /// cap — past it n << x and upward recurrence from the
 /// closed forms is stable, down to subnormal results at
 /// x ~ 1e308), by downward (Miller) recurrence normalised
@@ -1941,7 +1967,7 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
     // Start above both n and x: capping the x term at 200
     // left the recurrence unconverged for large x
     // (j_5(500) had the wrong sign). This branch has
-    // n > x, so x < 4096 here and this is ~8k cheap steps.
+    // n > x, so x < 65536 here and this is ~131k cheap steps.
     let start = n + 30 + x as usize;
     let mut j_next = 0.0; // j_{k+1}
     let mut j_cur = 1.0; // j_k (unnormalised)
