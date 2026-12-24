@@ -34907,4 +34907,308 @@ mod proof223b_tests {
             .collect();
         assert!(bad.is_empty(), "PNG eXIf T4/T6Options cases wrong: {bad:?}");
     }
+
+    #[test]
+    fn proof279_heif_icc_pseq_psid_sequence_counts() {
+        // pseq (profileSequenceDescTag, the device
+        // link's own tag, proof278) and psid
+        // (profileSequenceIdentifierTag, proof257)
+        // both state the sequence of profiles the
+        // link transform was built from, one entry
+        // per profile in the sequence, so when both
+        // state, their entry counts agree: differing
+        // counts state two different sequences for
+        // the one transform. Either alone states as
+        // before (psid's own class placement stays
+        // as proof257 pins it, on a display profile
+        // with no pseq); the entries themselves are
+        // not compared against each other.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        // One pseq entry, repeated to the count.
+        let pseq = |count: u32| {
+            let one = p236_pseq();
+            let mut e = one[..12].to_vec();
+            e[8..12].copy_from_slice(&count.to_be_bytes());
+            for _ in 0..count {
+                e.extend_from_slice(&one[12..]);
+            }
+            e
+        };
+        let psid = |count: u32| {
+            let mut e = b"psei".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&count.to_be_bytes());
+            for i in 0..count {
+                e.extend_from_slice(&[i as u8 + 1; 16]);
+                e.extend_from_slice(&p234_mluc());
+            }
+            e
+        };
+        let link = |extra: Vec<(&'static [u8; 4], Vec<u8>)>| {
+            p236_profile(
+                b"link",
+                b"RGB ",
+                &p236_joined(&[
+                    vec![
+                        (b"desc" as &'static [u8; 4], p234_mluc()),
+                        (b"cprt", p234_mluc()),
+                        (b"A2B0", p236_mft2(3, 3)),
+                    ],
+                    extra,
+                ]),
+            )
+        };
+        for (profile, label) in [
+            (
+                link(vec![(b"pseq", pseq(1)), (b"psid", psid(1))]),
+                "pin: link pseq and psid, one profile",
+            ),
+            (
+                link(vec![(b"pseq", pseq(2)), (b"psid", psid(2))]),
+                "pin: link pseq and psid, two profiles",
+            ),
+            (link(vec![(b"pseq", pseq(2))]), "pin: link pseq alone"),
+            (
+                p236_profile(
+                    b"mntr",
+                    b"RGB ",
+                    &p236_joined(&[p236_base(), p236_matrix(), vec![(b"psid", psid(2))]]),
+                ),
+                "pin: mntr psid alone, no pseq",
+            ),
+        ] {
+            add(&profile, true, label);
+        }
+        for (profile, label) in [
+            (
+                link(vec![(b"pseq", pseq(1)), (b"psid", psid(2))]),
+                "link pseq one, psid two",
+            ),
+            (
+                link(vec![(b"pseq", pseq(2)), (b"psid", psid(1))]),
+                "link pseq two, psid one",
+            ),
+            (
+                link(vec![(b"pseq", pseq(2)), (b"psid", psid(3))]),
+                "link pseq two, psid three",
+            ),
+        ] {
+            add(&profile, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC pseq/psid sequence-count cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof279_png_exif_fax_halftone_hints() {
+        // The fax line tags follow the CCITT option
+        // words (proof278): BadFaxLines (0x0146) and
+        // ConsecutiveBadFaxLines (0x0148) are one
+        // LONG line count each, CleanFaxData
+        // (0x0147) one SHORT stating 0 no bad lines,
+        // 1 bad lines regenerated, or 2 bad lines
+        // uncorrected, all main-IFD tags stating the
+        // Group 3 / Group 4 fax encoding, so beside
+        // a stated Compression (1 uncompressed or 6
+        // JPEG, the stated values) they state
+        // nothing. HalftoneHints (0x0141) is the
+        // main-IFD pair of SHORT gray levels the
+        // halftone function should retain detail
+        // between; it states no encoding, so a
+        // stated Compression does not gate it. The
+        // ordering of the hint pair, the line counts
+        // against each other, and CleanFaxData
+        // against a stated line count stay unpinned:
+        // no relation between them is confirmable
+        // here beyond their forms.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>]| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d
+        };
+        let exif = |entries: &[Vec<u8>]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd(entries));
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let pair = |a: u16, b: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&a.to_le_bytes());
+            f[2..].copy_from_slice(&b.to_le_bytes());
+            f
+        };
+        let single = |e: Vec<u8>| rgb(exif(&[e]));
+        for (png, label) in [
+            (single(entry(0x0141, 3, 2, pair(0, 255))), "pin: HalftoneHints pair"),
+            (
+                single(entry(0x0141, 3, 2, pair(255, 0))),
+                "pin: HalftoneHints pair, ordering unpinned",
+            ),
+            (single(entry(0x0146, 4, 1, 0u32.to_le_bytes())), "pin: BadFaxLines zero"),
+            (single(entry(0x0146, 4, 1, 5u32.to_le_bytes())), "pin: BadFaxLines five"),
+            (
+                single(entry(0x0146, 4, 1, u32::MAX.to_le_bytes())),
+                "pin: BadFaxLines maximal",
+            ),
+            (single(entry(0x0147, 3, 1, sh(0))), "pin: CleanFaxData no bad lines"),
+            (single(entry(0x0147, 3, 1, sh(1))), "pin: CleanFaxData regenerated"),
+            (single(entry(0x0147, 3, 1, sh(2))), "pin: CleanFaxData uncorrected"),
+            (
+                single(entry(0x0148, 4, 1, 0u32.to_le_bytes())),
+                "pin: ConsecutiveBadFaxLines zero",
+            ),
+            (
+                single(entry(0x0148, 4, 1, 3u32.to_le_bytes())),
+                "pin: ConsecutiveBadFaxLines three",
+            ),
+            (
+                rgb(exif(&[
+                    entry(0x0103, 3, 1, sh(1)),
+                    entry(0x0141, 3, 2, pair(0, 255)),
+                ])),
+                "pin: HalftoneHints beside stated Compression",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (single(entry(0x0141, 3, 1, sh(0))), "HalftoneHints count one"),
+            (single(entry(0x0146, 3, 1, sh(5))), "BadFaxLines SHORT form"),
+            (single(entry(0x0147, 3, 1, sh(3))), "CleanFaxData value three"),
+            (single(entry(0x0147, 3, 1, sh(255))), "CleanFaxData value 255"),
+            (single(entry(0x0147, 4, 1, 1u32.to_le_bytes())), "CleanFaxData LONG form"),
+            (single(entry(0x0148, 3, 1, sh(3))), "ConsecutiveBadFaxLines SHORT form"),
+        ] {
+            add(&png, false, label);
+        }
+        // External values past the one-entry IFD0
+        // ending at 26: a count the form does not
+        // state.
+        for (tag, ty, count, bytes, label) in [
+            (0x0141u16, 3u16, 3u32, 6usize, "HalftoneHints count three"),
+            (0x0141, 4, 2, 8, "HalftoneHints LONG pair"),
+            (0x0146, 4, 2, 8, "BadFaxLines count two"),
+            (0x0147, 3, 2, 4, "CleanFaxData count two"),
+            (0x0148, 4, 2, 8, "ConsecutiveBadFaxLines count two"),
+        ] {
+            let mut data = exif(&[entry(tag, ty, count, 26u32.to_le_bytes())]);
+            data.resize(26 + bytes, 0);
+            add(&rgb(data), false, label);
+        }
+        // Beside a stated Compression that is not
+        // the fax encoding any fax tag states.
+        for (compression, tag, ty, field, label) in [
+            (1u16, 0x0146u16, 4u16, 0u32.to_le_bytes(), "BadFaxLines uncompressed stated"),
+            (6, 0x0146, 4, 0u32.to_le_bytes(), "BadFaxLines JPEG stated"),
+            (1, 0x0147, 3, sh(0), "CleanFaxData uncompressed stated"),
+            (6, 0x0147, 3, sh(0), "CleanFaxData JPEG stated"),
+            (
+                1,
+                0x0148,
+                4,
+                0u32.to_le_bytes(),
+                "ConsecutiveBadFaxLines uncompressed stated",
+            ),
+            (
+                6,
+                0x0148,
+                4,
+                0u32.to_le_bytes(),
+                "ConsecutiveBadFaxLines JPEG stated",
+            ),
+        ] {
+            add(
+                &rgb(exif(&[
+                    entry(0x0103, 3, 1, sh(compression)),
+                    entry(tag, ty, 1, field),
+                ])),
+                false,
+                label,
+            );
+        }
+        // None of the four states in the Exif IFD:
+        // the pointer IFD0 ends at 26.
+        for (tag, ty, field, label) in [
+            (0x0141u16, 3u16, pair(0, 255), "HalftoneHints in Exif IFD"),
+            (0x0146, 4, 0u32.to_le_bytes(), "BadFaxLines in Exif IFD"),
+            (0x0147, 3, sh(0), "CleanFaxData in Exif IFD"),
+            (0x0148, 4, 0u32.to_le_bytes(), "ConsecutiveBadFaxLines in Exif IFD"),
+        ] {
+            let mut data = exif(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())]);
+            data.extend_from_slice(&ifd(&[entry(tag, ty, 1, field)]));
+            add(&rgb(data), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf fax/HalftoneHints cases wrong: {bad:?}"
+        );
+    }
 }
