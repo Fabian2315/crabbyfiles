@@ -27,15 +27,16 @@ pub(crate) enum Leap32Dialog {
 // ---------- sidebar doors (compact row under Leap-31) ----------
 
 pub(crate) fn leap32_door_rects(app: &App, l: &Layout) -> [Rect; 4] {
+    let m = sidebar_metrics(app, l);
     let certs = certs_btn_rect(app, l);
-    let y = certs.bottom() + 3.0;
+    let y = certs.bottom() + m.mini_gap;
     let total_w = certs.width() * 3.0 + 16.0;
     let bw = (total_w - 18.0) / 4.0;
     [
-        Rect::new(certs.x(), y, bw, 17.0),
-        Rect::new(certs.x() + bw + 6.0, y, bw, 17.0),
-        Rect::new(certs.x() + 2.0 * (bw + 6.0), y, bw, 17.0),
-        Rect::new(certs.x() + 3.0 * (bw + 6.0), y, bw, 17.0),
+        Rect::new(certs.x(), y, bw, m.mini_h),
+        Rect::new(certs.x() + bw + 6.0, y, bw, m.mini_h),
+        Rect::new(certs.x() + 2.0 * (bw + 6.0), y, bw, m.mini_h),
+        Rect::new(certs.x() + 3.0 * (bw + 6.0), y, bw, m.mini_h),
     ]
 }
 
@@ -82,7 +83,7 @@ pub(crate) fn draw_leap32_doors(app: &App, text: &Text, p: &mut Painter, l: &Lay
             p,
             &text.fit(&label, 9.5, btn.width() - 4.0),
             btn.center().x,
-            btn.y() + 12.0,
+            btn.y() + btn.height() - 5.0,
             9.5,
             NAVY_TEXT,
         );
