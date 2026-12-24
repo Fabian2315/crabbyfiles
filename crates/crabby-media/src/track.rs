@@ -1304,9 +1304,9 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// FreeOffsets with matching FreeByteCounts naming
 /// free (unused) blocks inside the profile likewise,
 /// overlapping no live range or other free block;
-/// FillOrder states 1 or 2, Predictor states 1..=3
-/// (3, the floating-point predictor,
-/// contradicting a SampleFormat stating
+/// Thresholding states 1..=3, FillOrder states 1 or
+/// 2, Predictor states 1..=3 (3, the floating-point
+/// predictor, contradicting a SampleFormat stating
 /// any non-floating-point sample, mixed formats
 /// included; 2, horizontal differencing,
 /// contradicting a floating-point sample),
@@ -1539,6 +1539,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0102
                     | 0x0103
                     | 0x0106
+                    | 0x0107
                     | 0x010A
                     | 0x010D
                     | 0x010E
@@ -1761,6 +1762,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     photometric = Some(short1(value));
                     ty == 3 && n == 1 && matches!(short1(value), 0 | 1 | 2 | 3 | 6)
                 }
+                // Thresholding: bilevel conversion, 1
+                // none, 2 ordered dither/halftone, or 3
+                // randomized.
+                0x0107 => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
                 // FillOrder: bit order within a byte,
                 // 1 normal or 2 reversed.
                 0x010A => ty == 3 && n == 1 && matches!(short1(value), 1 | 2),
@@ -4655,13 +4660,16 @@ fn icc_tag_element_exact(
                 && u32_at(32) <= 8
         }
         b"view" => {
-            // viewingConditionsType: illuminant XYZ,
-            // surround XYZ, standard illuminant 0..=8.
+            // viewingConditionsType: illuminant XYZ
+            // (absolute, its Y the luminance lumi
+            // states, so positive), surround XYZ,
+            // standard illuminant 0..=8.
             kind == b"view"
                 && element.len() == 36
                 && [8, 12, 16, 20, 24, 28]
                     .iter()
                     .all(|at| i32::from_be_bytes(element[*at..*at + 4].try_into().unwrap()) >= 0)
+                && u32_at(12) != 0
                 && u32_at(32) <= 8
         }
         b"chrm" => {
@@ -5416,7 +5424,8 @@ fn icc_tag_element_exact(
 /// LUT model, gray profiles a `kTRC` or LUT, other
 /// spaces a LUT; output profiles also carry `gamt`,
 /// the gamut and preview tags state an output
-/// profile only, `lumi` and `view` agree on the
+/// profile only, the `view` illuminant Y is
+/// positive and `lumi` and `view` agree on that
 /// absolute illuminant Y when both are stated, the
 /// `bkpt` Y lies below the `wtpt` Y when both
 /// state, and
@@ -32113,5 +32122,177 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "PNG eXIf FillOrder cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof269_heif_icc_view_illuminant_y_positive() {
+        // The view illuminant XYZ is absolute: its Y
+        // is the same luminance (cd/m2) the lumi tag
+        // states, and lumi already requires that Y
+        // positive (proof255: the two agree when both
+        // state). A view illuminant Y of zero states
+        // no viewing light, whether or not lumi is
+        // also stated. Only the illuminant Y is
+        // pinned; the surround XYZ (a dark surround
+        // may state little or no luminance), a
+        // chromaticity x of zero, resp/devs/bfd
+        // internals, the matrix column sum against
+        // wtpt, and the meas/view illuminant enum
+        // against its XYZ stay unpinned
+        // (proof264/267/268).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != b"view");
+            tags.push((b"view", element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        // view: illuminant XYZ, surround XYZ,
+        // standard illuminant (1 = D50).
+        let view = |illum: [u32; 3]| {
+            let mut e = b"view".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            for v in illum.iter().chain(&[0xF6D6, 0x1_0000, 0xD32D, 1]) {
+                e.extend_from_slice(&v.to_be_bytes());
+            }
+            e
+        };
+        for (illum, label) in [
+            ([0xF6D6, 0x1_0000, 0xD32D], "pin: view D50 illuminant"),
+            ([0xF6D6, 1, 0xD32D], "pin: view illuminant Y one unit"),
+            ([0, 0x1_0000, 0], "pin: view illuminant Y only"),
+        ] {
+            add(&extra(view(illum)), true, label);
+        }
+        for (illum, label) in [
+            ([0xF6D6, 0, 0xD32D], "view illuminant Y zero"),
+            ([0, 0, 0], "view illuminant all zero"),
+            ([0x1_0000, 0, 0x1_0000], "view illuminant X/Z only"),
+        ] {
+            add(&extra(view(illum)), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC view illuminant-Y cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof269_png_exif_thresholding_values() {
+        // Thresholding is a main-IFD SHORT stating how
+        // gray/colour data was thresholded to bilevel:
+        // 1 (no dithering/halftoning), 2 (ordered
+        // dither/halftone), or 3 (randomized). No
+        // other value, form, or IFD states it; it
+        // previously passed as an unknown tag in any
+        // form or IFD, as FillOrder did (proof268).
+        // Predictor 2 over complex floating point and
+        // a chromaticity x of zero stay unpinned
+        // (proof264/267).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let single = |e: Vec<u8>| rgb(exif(ifd(&[e], 0), &[]));
+        for value in [1u16, 2, 3] {
+            add(
+                &single(entry(0x0107, 3, 1, sh(value))),
+                true,
+                "pin: Thresholding stated value",
+            );
+        }
+        for (e, label) in [
+            (entry(0x0107, 3, 1, sh(0)), "Thresholding zero"),
+            (entry(0x0107, 3, 1, sh(4)), "Thresholding 4"),
+            (entry(0x0107, 3, 1, sh(u16::MAX)), "Thresholding maximal"),
+            (
+                entry(0x0107, 4, 1, 1u32.to_le_bytes()),
+                "Thresholding LONG form",
+            ),
+            (entry(0x0107, 3, 2, [1, 0, 2, 0]), "Thresholding count two"),
+        ] {
+            add(&single(e), false, label);
+        }
+        // Thresholding does not state in the Exif
+        // IFD: the pointer IFD0 ends at 26.
+        add(
+            &rgb(exif(
+                ifd(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())], 0),
+                &ifd(&[entry(0x0107, 3, 1, sh(1))], 0),
+            )),
+            false,
+            "Thresholding in Exif IFD",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf Thresholding cases wrong: {bad:?}");
     }
 }
