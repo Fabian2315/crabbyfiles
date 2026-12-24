@@ -294,17 +294,65 @@ pub fn valid_scale_factor(scale: f32) -> Option<f32> {
 pub fn sanitize_window_title(title: &str) -> String {
     title
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::dnd::is_format_char(*c))
         .take(MAX_WINDOW_TITLE_CHARS)
         .collect()
 }
 
-/// Push onto a bounded event queue. When full, the oldest
+/// Push onto a bounded event queue, coalescing consecutive
+/// mouse-move/resize/scale/drag-over events to the latest and
+/// summing consecutive wheel deltas (see below). When full, the oldest
 /// expendable event (motion/wheel/drag-over/resize/scale) is
 /// dropped to make room; if none is expendable the incoming
 /// event is dropped unless it is terminal (`Close`), which
 /// always lands. Returns whether `event` was queued.
 pub fn push_bounded(queue: &mut std::collections::VecDeque<Event>, event: Event) -> bool {
+    // Coalesce consecutive state-like events: while the app
+    // was busy drawing a frame, the OS may have queued dozens
+    // of mouse moves (one per report from a high-rate mouse).
+    // Apps that redraw per event then replay the whole backlog
+    // frame by frame and trail the pointer badly — the
+    // classic "sluggish" feel. Only the latest position/size
+    // matters, and wheel deltas sum, so merge into the queued
+    // tail event instead of appending. Ordering relative to
+    // clicks/keys is preserved: merging only happens when the
+    // tail is the same kind, so a click between moves still
+    // separates them.
+    if let Some(tail) = queue.back_mut() {
+        match (&mut *tail, &event) {
+            (Event::MouseMove { modifiers: m1, .. }, Event::MouseMove { modifiers: m2, .. })
+                if m1 == m2 =>
+            {
+                *tail = event;
+                return true;
+            }
+            (Event::Resize { .. }, Event::Resize { .. })
+            | (Event::ScaleChanged { .. }, Event::ScaleChanged { .. })
+            | (Event::DragOver { .. }, Event::DragOver { .. }) => {
+                *tail = event;
+                return true;
+            }
+            (
+                Event::Wheel {
+                    delta_x: dx1,
+                    delta_y: dy1,
+                    modifiers: m1,
+                    ..
+                },
+                Event::Wheel {
+                    delta_x: dx2,
+                    delta_y: dy2,
+                    modifiers: m2,
+                    ..
+                },
+            ) if m1 == m2 => {
+                *dx1 += dx2;
+                *dy1 += dy2;
+                return true;
+            }
+            _ => {}
+        }
+    }
     if queue.len() < MAX_QUEUED_EVENTS {
         queue.push_back(event);
         return true;
@@ -721,15 +769,81 @@ mod tests {
     }
 
     #[test]
+    fn push_bounded_coalesces_motion_bursts() {
+        let mut q = std::collections::VecDeque::new();
+        // A burst of moves queued while drawing collapses to
+        // the latest position: one redraw, not one per report.
+        for i in 0..100 {
+            push_bounded(
+                &mut q,
+                Event::MouseMove {
+                    x: i,
+                    y: i * 2,
+                    modifiers: Modifiers::NONE,
+                },
+            );
+        }
+        assert_eq!(q.len(), 1);
+        assert!(matches!(
+            q.back(),
+            Some(Event::MouseMove { x: 99, y: 198, .. })
+        ));
+        // A click separates moves; wheel deltas sum.
+        push_bounded(
+            &mut q,
+            Event::MouseDown {
+                x: 99,
+                y: 198,
+                button: MouseButton::Left,
+                modifiers: Modifiers::NONE,
+            },
+        );
+        for _ in 0..3 {
+            push_bounded(
+                &mut q,
+                Event::Wheel {
+                    x: 1,
+                    y: 1,
+                    delta_x: 0.0,
+                    delta_y: 1.5,
+                    modifiers: Modifiers::NONE,
+                },
+            );
+        }
+        assert_eq!(q.len(), 3);
+        assert!(matches!(
+            q.back(),
+            Some(Event::Wheel { delta_y, .. }) if *delta_y == 4.5
+        ));
+        // Resize bursts collapse to the final size.
+        for i in 0..10 {
+            push_bounded(
+                &mut q,
+                Event::Resize {
+                    width: 800 + i,
+                    height: 600,
+                },
+            );
+        }
+        assert_eq!(q.len(), 4);
+        assert!(matches!(q.back(), Some(Event::Resize { width: 809, .. })));
+    }
+
+    #[test]
     fn bounded_queue_drops_expendable_not_terminal() {
         let mut q = std::collections::VecDeque::new();
-        for _ in 0..MAX_QUEUED_EVENTS {
+        for i in 0..MAX_QUEUED_EVENTS {
+            // Alternating modifiers defeat move coalescing so
+            // the queue really fills.
             assert!(push_bounded(
                 &mut q,
                 Event::MouseMove {
                     x: 0,
                     y: 0,
-                    modifiers: Modifiers::NONE
+                    modifiers: Modifiers {
+                        ctrl: i % 2 == 0,
+                        ..Default::default()
+                    }
                 }
             ));
         }
@@ -751,5 +865,14 @@ mod tests {
             }
         ));
         assert!(push_bounded(&mut q, Event::Close));
+    }
+}
+
+#[cfg(test)]
+mod proof104_tests {
+    use super::*;
+    #[test]
+    fn proof104_window_title_format_chars_stripped() {
+        assert_eq!(sanitize_window_title("a\u{034f}b\u{202e}c"), "abc");
     }
 }

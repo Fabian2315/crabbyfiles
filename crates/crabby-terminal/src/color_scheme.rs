@@ -33,15 +33,9 @@ pub const MAX_SCHEME_LINE_CHARS: usize = 512;
 /// surroundings; never echoed into a warning (scheme text is
 /// untrusted input to the status bar / log).
 fn is_hidden_format(c: char) -> bool {
-    matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-        | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
-        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffb}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
-        | '\u{e0100}'..='\u{e01ef}')
+    // Shared set (proof round 2); the private copy missed
+    // shorthand/musical format controls and U+FFFC.
+    crate::proof2::is_hidden_format(c)
 }
 
 /// Untrusted text quoted in a warning/error: controls and
@@ -66,7 +60,11 @@ fn effective_min_ratio(min_ratio: f32) -> f32 {
     if min_ratio.is_nan() {
         DEFAULT_MIN_CONTRAST
     } else {
-        min_ratio.clamp(0.0, 21.0)
+        // Floor at 1.0 (proof15): a non-positive demand
+        // clamped to 0.0 marked every check passing
+        // while SchemeReport::demand_sane failed the
+        // report itself — contradictory verdicts.
+        min_ratio.clamp(1.0, 21.0)
     }
 }
 /// Default minimum contrast for text colors (WCAG AA, normal
@@ -116,6 +114,13 @@ impl Rgb {
     /// foreground over an unknown backdrop has no well-defined
     /// contrast, so callers may want to warn.
     pub fn parse_with_alpha(text: &str) -> Result<(Rgb, bool), String> {
+        // Length cap before any split/scan (proof24): the
+        // longest valid form is well under 64 chars, and a
+        // comma flood otherwise collected millions of parts
+        // before the arity check rejected it.
+        if text.len() > 64 {
+            return Err(format!("unrecognised color '{}'", echo(text.trim())));
+        }
         let t = text.trim();
         let err = || format!("unrecognised color '{}'", echo(t));
         // rgb()/rgba() are case-insensitive, arity must match
@@ -245,12 +250,32 @@ impl Rgb {
     }
 }
 
+/// A plain decimal as written in a scheme file: digits
+/// with an optional fractional part (`50`, `50.5`). Float
+/// spellings Rust's parser also accepts — `1e2`, `.5`,
+/// `5.`, `inf` — are not scheme-file grammar.
+fn parse_plain_decimal(p: &str) -> Option<f32> {
+    let (whole, frac) = match p.split_once('.') {
+        Some((whole, frac)) => (whole, Some(frac)),
+        None => (p, None),
+    };
+    if whole.is_empty()
+        || whole.len() > 6
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || frac
+            .is_some_and(|f| f.is_empty() || f.len() > 6 || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    p.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
 fn parse_component(p: &str) -> Option<u8> {
     if let Some(pct) = p.strip_suffix('%') {
-        let v: f32 = pct.parse().ok()?;
+        let v = parse_plain_decimal(pct)?;
         // Out-of-range percentages are refused, not clamped:
         // a typo'd scheme must warn, not silently repaint.
-        if !v.is_finite() || !(0.0..=100.0).contains(&v) || pct.starts_with(['+', '-']) {
+        if !(0.0..=100.0).contains(&v) {
             return None;
         }
         Some((v / 100.0 * 255.0).round() as u8)
@@ -268,15 +293,10 @@ fn parse_component(p: &str) -> Option<u8> {
 /// [0, 1] or a percentage in [0, 100]. Validated even though
 /// the value is then ignored.
 fn valid_alpha(p: &str) -> bool {
-    if p.is_empty() || p.starts_with(['+', '-']) {
-        return false;
-    }
     if let Some(pct) = p.strip_suffix('%') {
-        pct.parse::<f32>()
-            .is_ok_and(|v| v.is_finite() && (0.0..=100.0).contains(&v))
+        parse_plain_decimal(pct).is_some_and(|v| (0.0..=100.0).contains(&v))
     } else {
-        p.parse::<f32>()
-            .is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+        parse_plain_decimal(p).is_some_and(|v| (0.0..=1.0).contains(&v))
     }
 }
 
@@ -366,18 +386,42 @@ pub struct SchemeReport {
 }
 
 impl SchemeReport {
+    /// Whether the demanded ratio itself is sane. A forged
+    /// report with NaN/infinite/sub-1.0 `min_ratio` demands
+    /// nothing (every `ratio < NaN` is false), so it must
+    /// not pass (proof round 11).
+    fn demand_sane(&self) -> bool {
+        // Contrast ratios live in 1.0..=21.0 (proof22):
+        // an impossible demand/ratio is forged, not fact.
+        self.min_ratio.is_finite() && (1.0..=21.0).contains(&self.min_ratio)
+    }
+
     pub fn failures(&self) -> Vec<&ColorCheck> {
-        self.checks.iter().filter(|c| !c.passes).collect()
+        if !self.demand_sane() {
+            return self.checks.iter().collect();
+        }
+        self.checks
+            .iter()
+            .filter(|c| {
+                !c.passes
+                    || !c.ratio.is_finite()
+                    || !(1.0..=21.0).contains(&c.ratio)
+                    || c.ratio < self.min_ratio
+            })
+            .collect()
     }
 
     pub fn passes(&self) -> bool {
-        self.checks.iter().all(|c| c.passes)
+        // No checks is not a pass, and a forged check whose
+        // ratio is NaN or below the demand does not pass
+        // however its `passes` flag is set (proof round 10).
+        !self.checks.is_empty() && self.failures().is_empty()
     }
 
     /// The worst ratio in the scheme (the number a settings
     /// UI would show as "minimum contrast").
     pub fn worst_ratio(&self) -> f32 {
-        if self.checks.is_empty() {
+        if self.checks.is_empty() || self.checks.iter().any(|c| !c.ratio.is_finite()) {
             0.0
         } else {
             self.checks
@@ -397,10 +441,20 @@ impl SchemeReport {
         if failures.is_empty() {
             format!("contrast ok (min {:.1}:1)", self.worst_ratio())
         } else {
+            if !self.demand_sane() {
+                return "contrast: invalid minimum ratio".to_string();
+            }
             let list: Vec<String> = failures
                 .iter()
                 .take(4)
-                .map(|c| format!("{} {:.1}:1", c.name, c.ratio))
+                .map(|c| {
+                    let ratio = if c.ratio.is_finite() {
+                        format!("{:.1}:1", c.ratio)
+                    } else {
+                        "n/a".to_string()
+                    };
+                    format!("{} {ratio}", echo(&c.name))
+                })
                 .collect();
             let more = if failures.len() > 4 {
                 format!(", +{} more", failures.len() - 4)
@@ -513,9 +567,21 @@ pub fn parse_scheme(text: &str) -> ParsedScheme {
     let mut scheme = ColorScheme::default();
     let mut warnings = Vec::new();
     let mut applied = 0usize;
+    let mut seen_slots: Vec<u8> = Vec::new();
+    let mut warned_slots: Vec<u8> = Vec::new();
+    // The cap counts content lines, as in keybindings: a
+    // long comment header must not push the scheme itself
+    // past the cap and silently drop it.
+    let mut seen_lines = 0usize;
     for (lineno, raw) in text.lines().enumerate() {
-        if lineno >= MAX_SCHEME_LINES {
-            warnings.push(format!("more than {MAX_SCHEME_LINES} lines; rest ignored"));
+        // Total examined lines are capped too: blank/comment
+        // lines counted toward no cap, so a hostile file was
+        // scanned whole before its content (proof 20).
+        if lineno >= MAX_SCHEME_LINES * 4 {
+            warnings.push(format!(
+                "more than {} lines examined; rest ignored",
+                MAX_SCHEME_LINES * 4
+            ));
             break;
         }
         if raw.chars().take(MAX_SCHEME_LINE_CHARS + 1).count() > MAX_SCHEME_LINE_CHARS {
@@ -529,6 +595,11 @@ pub fn parse_scheme(text: &str) -> ParsedScheme {
         if line.is_empty() {
             continue;
         }
+        seen_lines += 1;
+        if seen_lines > MAX_SCHEME_LINES {
+            warnings.push(format!("more than {MAX_SCHEME_LINES} lines; rest ignored"));
+            break;
+        }
         let Some((key, value)) = line.split_once('=') else {
             warnings.push(format!("line {}: expected 'key = color'", lineno + 1));
             continue;
@@ -538,7 +609,7 @@ pub fn parse_scheme(text: &str) -> ParsedScheme {
         // Resolve the slot first: an unknown key earns one
         // warning, not an alpha warning about a value that
         // was never going to be applied.
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, PartialEq, Eq)]
         enum Slot {
             Background,
             Foreground,
@@ -573,6 +644,30 @@ pub fn parse_scheme(text: &str) -> ParsedScheme {
                 echo(value)
             ));
         }
+        // Duplicate slots (aliases included) still last-win,
+        // as scheme layering expects, but never silently: the
+        // earlier line is dead and the user should know.
+        let slot_id = match slot {
+            Slot::Background => 0,
+            Slot::Foreground => 1,
+            Slot::Cursor => 2,
+            Slot::SelectionBackground => 3,
+            Slot::SelectionForeground => 4,
+            Slot::Ansi(i) => 5 + i as u8,
+        };
+        if seen_slots.contains(&slot_id) {
+            if !warned_slots.contains(&slot_id) {
+                warned_slots.push(slot_id);
+                warnings.push(format!(
+                    "line {}: duplicate key '{}'; last value wins",
+                    lineno + 1,
+                    echo(&key)
+                ));
+            }
+        } else {
+            seen_slots.push(slot_id);
+            applied += 1;
+        }
         match slot {
             Slot::Background => scheme.background = color,
             Slot::Foreground => scheme.foreground = color,
@@ -581,7 +676,12 @@ pub fn parse_scheme(text: &str) -> ParsedScheme {
             Slot::SelectionForeground => scheme.selection_foreground = color,
             Slot::Ansi(i) => scheme.ansi[i] = color,
         }
-        applied += 1;
+    }
+    // Warning flood cap: 50k over-long lines minted 50k
+    // warnings (proof 13).
+    if warnings.len() > 64 {
+        warnings.truncate(63);
+        warnings.push("further scheme warnings suppressed".into());
     }
     ParsedScheme {
         scheme,
@@ -645,6 +745,9 @@ pub fn load_scheme(text: &str) -> (ColorScheme, Vec<String>, bool) {
     let (scheme, repaired) = if report.passes() {
         (parsed.scheme, false)
     } else {
+        // The repair notice must survive the problems cap
+        // (proof22): reserve its slot.
+        problems.truncate(7);
         problems.push(format!(
             "scheme failed contrast ({}); colours repaired to pass",
             report.summary()
@@ -863,8 +966,10 @@ no equals here
     fn hostile_scheme_text_is_bounded() {
         let text = "background = #000000\n".repeat(MAX_SCHEME_LINES + 10);
         let parsed = parse_scheme(&text);
-        assert_eq!(parsed.applied, MAX_SCHEME_LINES);
-        assert_eq!(parsed.warnings.len(), 1);
+        // One distinct slot applied; one duplicate warning
+        // (not one per line) plus the line-cap warning.
+        assert_eq!(parsed.applied, 1);
+        assert_eq!(parsed.warnings.len(), 2, "{:?}", parsed.warnings);
         let _ = parse_scheme("\u{0} = \u{1f980}\n= =\n");
         // Blend with non-finite t does not panic or wrap.
         assert_eq!(Rgb::BLACK.blend(Rgb::WHITE, f32::NAN), Rgb::BLACK);
@@ -1100,5 +1205,30 @@ no equals here
             assert!(problems.len() <= 8);
             assert_warnings_clean(&problems);
         }
+    }
+    #[test]
+    fn hostile_scheme_spellings() {
+        // Float spellings are not scheme grammar.
+        for bad in [
+            "rgb(1e2%, 0%, 0%)",
+            "rgb(.5%, 0%, 0%)",
+            "rgb(50.%, 0%, 0%)",
+            "rgba(0, 0, 0, 1e-1)",
+            "rgba(0, 0, 0, .5)",
+            "rgba(0, 0, 0, inf)",
+        ] {
+            assert!(Rgb::parse(bad).is_err(), "{bad}");
+        }
+        assert!(Rgb::parse("rgb(50.5%, 0%, 0%)").is_ok());
+        assert!(Rgb::parse("rgba(0, 0, 0, 0.5)").is_ok());
+        // Comment header does not consume the line cap.
+        let mut text = "# header\n".repeat(MAX_SCHEME_LINES + 100);
+        text.push_str("background = #112233\n");
+        let parsed = parse_scheme(&text);
+        assert_eq!(parsed.applied, 1);
+        assert_eq!(parsed.scheme.background, Rgb::new(0x11, 0x22, 0x33));
+        // Duplicate key: last wins.
+        let parsed = parse_scheme("background = #000000\nbg = #ffffff\n");
+        assert_eq!(parsed.scheme.background, Rgb::WHITE);
     }
 }

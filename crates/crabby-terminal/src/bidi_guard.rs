@@ -154,14 +154,19 @@ impl Explicit {
 }
 
 /// Zero-width / invisible format characters that can hide
-/// inside an identifier (ZWSP, ZWNJ, ZWJ, word joiner, BOM,
-/// soft hyphen, variation selectors are *not* included: they
-/// are legitimate in emoji sequences).
+/// inside an identifier: the shared spoof-format set (ALM,
+/// tag characters, Egyptian format controls, noncharacters,
+/// …) plus ZWNJ/ZWJ, which are legitimate in prose but hide
+/// inside an identifier. Variation selectors are *not*
+/// included: they are legitimate in emoji sequences. (Proof
+/// round 9: this was a six-character private copy, so the
+/// analyzer called ALM/tag/Egyptian text display-safe.)
 pub fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}'
-    )
+    // Explicit embedding/isolate controls are tracked by
+    // `explicit_of`/`analyze` separately: a balanced isolate
+    // is not an invisible-character finding.
+    (crate::proof3::is_spoof_format(c) && explicit_of(c).is_none())
+        || matches!(c, '\u{200C}' | '\u{200D}')
 }
 
 pub fn script_of(c: char) -> Script {
@@ -336,6 +341,18 @@ pub fn analyze(text: &str) -> BidiReport {
                 kind,
                 char_index: at,
             });
+        } else if let Some(slot) = report
+            .findings
+            .iter_mut()
+            .filter(|f| f.kind.severity() < kind.severity())
+            .min_by_key(|f| f.kind.severity())
+        {
+            // Cap must not hide severity (proof23): a flood
+            // of warnings evicts for a later override.
+            *slot = Finding {
+                kind,
+                char_index: at,
+            };
         }
     };
     for (index, c) in text.chars().enumerate() {
@@ -438,6 +455,9 @@ pub fn analyze(text: &str) -> BidiReport {
 /// Han+Hiragana+Katakana is one writing system and is exempt,
 /// as is Han+Hangul.
 pub fn mixed_script_tokens(text: &str) -> Vec<(usize, String)> {
+    if overlong(text) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut token = String::new();
     let mut token_start = 0usize;
@@ -487,7 +507,19 @@ pub fn mixed_script_tokens(text: &str) -> Vec<(usize, String)> {
 /// common digit/letter swaps are *not* folded — `0` vs `O` is a
 /// font question, not a skeleton one), invisibles and combining
 /// marks dropped, case folded.
+/// True when `text` is past the analysis cap: the
+/// String-returning helpers below refuse (empty) rather
+/// than silently dropping the tail, so two distinct
+/// overlong labels never collapse to one string
+/// (proof15; `analyze`/`looks_like` already fail closed).
+fn overlong(text: &str) -> bool {
+    text.chars().take(MAX_ANALYZE_CHARS + 1).count() > MAX_ANALYZE_CHARS
+}
+
 pub fn skeleton(text: &str) -> String {
+    if overlong(text) {
+        return String::new();
+    }
     // Pre-allocation is capped like the scan: hostile input length
     // must not dictate allocation (chief review #687).
     let mut out = String::with_capacity(text.len().min(MAX_ANALYZE_CHARS));
@@ -546,6 +578,15 @@ pub fn skeleton(text: &str) -> String {
 /// not byte-identical — the impersonation shape. Identical
 /// strings are trivially equal and not a finding.
 pub fn looks_like(a: &str, b: &str) -> bool {
+    // Skeletons are computed over a capped prefix: two
+    // strings past the cap whose tails differ completely
+    // must not compare alike on the shared prefix (proof
+    // 14). Fail closed: unjudged is not alike.
+    if a.chars().take(MAX_ANALYZE_CHARS + 1).count() > MAX_ANALYZE_CHARS
+        || b.chars().take(MAX_ANALYZE_CHARS + 1).count() > MAX_ANALYZE_CHARS
+    {
+        return false;
+    }
     a != b && skeleton(a) == skeleton(b)
 }
 
@@ -564,6 +605,9 @@ pub enum BaseDirection {
 /// lowest odd level. Neutrals take the surrounding level when
 /// both sides agree, else the base level.
 pub fn visual_order(text: &str, base: BaseDirection) -> String {
+    if overlong(text) {
+        return String::new();
+    }
     let chars: Vec<char> = text
         .chars()
         .take(MAX_ANALYZE_CHARS)
@@ -664,6 +708,9 @@ impl Default for SanitizePolicy {
 }
 
 pub fn sanitize(text: &str, policy: SanitizePolicy) -> String {
+    if overlong(text) {
+        return String::new();
+    }
     text.chars()
         .take(MAX_ANALYZE_CHARS)
         .filter(|c| {
@@ -688,14 +735,19 @@ pub fn sanitize(text: &str, policy: SanitizePolicy) -> String {
 /// closing PDI mismatched). The result therefore contains
 /// exactly the two controls we added.
 pub fn wrap_isolate(text: &str) -> String {
-    let inner = sanitize(
-        text,
-        SanitizePolicy {
-            strip_overrides: true,
-            strip_all_explicit: true,
-            strip_invisibles: false,
-        },
-    );
+    if overlong(text) {
+        return String::new();
+    }
+    // Strip the whole spoof-format set (explicit controls
+    // included), not merely the explicit ones: an inner ALM
+    // or Egyptian format control is still a direction/format
+    // control inside the isolate. ZWNJ/ZWJ and variation
+    // selectors are legitimate text and stay.
+    let inner: String = text
+        .chars()
+        .take(MAX_ANALYZE_CHARS)
+        .filter(|c| !crate::proof3::is_spoof_format(*c))
+        .collect();
     format!("\u{2068}{inner}\u{2069}")
 }
 
@@ -856,8 +908,9 @@ mod tests {
         let r = analyze(&long);
         assert!(r.truncated);
         assert_eq!(r.chars, MAX_ANALYZE_CHARS);
-        // Skeleton scan (and its pre-allocation) is capped too.
-        assert_eq!(skeleton(&long).len(), MAX_ANALYZE_CHARS);
+        // Over-cap skeleton refuses empty instead of
+        // silently truncating the tail (proof15).
+        assert_eq!(skeleton(&long), "");
     }
 
     #[test]

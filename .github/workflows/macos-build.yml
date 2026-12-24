@@ -1,0 +1,161 @@
+# macOS unsigned beta builds. Manual dispatch ONLY (Roshan
+# 2026-12-24: build for Mac too, signing later). Does not run
+# on push/PR and does not re-enable any other workflow.
+# Builds suite + 19 standalone .app zips for arm64 (native) and
+# x86_64 (cross target), both on macos-latest; arch input lets a
+# queue-cancelled job retry alone (runner capacity cancelled the
+# x86_64 job three times on 2026-12-24, incl. macos-15-intel).
+# Unsigned /
+# unnotarized, with Gatekeeper bypass notes in every zip
+# (packaging/macos/INSTALL-MACOS.md). Optionally attaches
+# zips + SHA256SUMS-macos.txt to an existing release tag.
+name: macOS build (unsigned)
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing release tag to attach assets to (blank = workflow artifacts only)"
+        required: false
+        default: ""
+      arch:
+        description: "Which architecture to build"
+        required: false
+        default: "all"
+        type: choice
+        options: ["all", "arm64", "x86_64"]
+permissions:
+  contents: write
+jobs:
+  build-arm64:
+    name: Build macOS arm64
+    if: inputs.arch == 'all' || inputs.arch == 'arm64'
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Build workspace (release, aarch64-apple-darwin)
+        run: cargo build --release --workspace --bins --target aarch64-apple-darwin
+      - name: Package suite + core zips
+        run: |
+          set -eu
+          BIN="target/aarch64-apple-darwin/release/crabbyfiles"
+          packaging/macos/package-zip.sh --suite "$BIN" "arm64"
+          packaging/macos/package-zip.sh "$BIN" "arm64"
+          ls -lh dist/
+      - name: Package 19 standalone app zips
+        run: |
+          set -eu
+          ARCH="arm64"
+          BINDIR="target/aarch64-apple-darwin/release"
+          mkdir -p dist-standalone
+          # apps/<slug> -> suite-apps.tsv id (editor/viewer/tasks differ)
+          for slug in archive backup browser calculator calendar clipboard clock editor files mail media notes office paint pdf store tasks terminal viewer; do
+            case "$slug" in
+              editor) id=text-editor ;;
+              viewer) id=image-viewer ;;
+              tasks) id=task-manager ;;
+              *) id="$slug" ;;
+            esac
+            stage="dist-standalone/$slug"
+            mkdir -p "$stage"
+            if [ "$slug" = files ]; then
+              packaging/macos/make-app.sh "$BINDIR/crabbyfiles" "$stage"
+            else
+              packaging/macos/make-app.sh --apps="$id" --bin-dir="$BINDIR" --out="$stage" "$BINDIR/crabbyfiles"
+              # make-app always bundles core too; standalone zip keeps only its app
+              rm -rf "$stage/CrabbyFiles.app"
+            fi
+            cp packaging/macos/INSTALL-MACOS.md LICENSE "$stage/"
+            (cd "$stage" && zip -qry "../../dist/crabby-$slug-0.2.0-macos-$ARCH.zip" .)
+            echo "packaged crabby-$slug-0.2.0-macos-$ARCH.zip"
+          done
+          ls -lh dist/
+      - name: Checksums
+        run: |
+          cd dist && shasum -a 256 *.zip > "SHA256SUMS-macos-arm64.txt" && cat "SHA256SUMS-macos-arm64.txt"
+      - name: GUI smoke (native runner, best-effort)
+        continue-on-error: true
+        run: bash .github/scripts/macos-smoke.sh "target/aarch64-apple-darwin/release/crabbyfiles" smoke-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crabby-macos-arm64
+          path: dist/*.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crabby-macos-arm64-checksums
+          path: dist/SHA256SUMS-macos-arm64.txt
+          if-no-files-found: error
+      - name: Attach to release
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ inputs.release_tag }}" dist/*.zip "dist/SHA256SUMS-macos-arm64.txt" --clobber
+  build-x86_64:
+    name: Build macOS x86_64
+    if: inputs.arch == 'all' || inputs.arch == 'x86_64'
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - name: Build workspace (release, x86_64-apple-darwin)
+        run: cargo build --release --workspace --bins --target x86_64-apple-darwin
+      - name: Package suite + core zips
+        run: |
+          set -eu
+          BIN="target/x86_64-apple-darwin/release/crabbyfiles"
+          packaging/macos/package-zip.sh --suite "$BIN" "x86_64"
+          packaging/macos/package-zip.sh "$BIN" "x86_64"
+          ls -lh dist/
+      - name: Package 19 standalone app zips
+        run: |
+          set -eu
+          ARCH="x86_64"
+          BINDIR="target/x86_64-apple-darwin/release"
+          mkdir -p dist-standalone
+          # apps/<slug> -> suite-apps.tsv id (editor/viewer/tasks differ)
+          for slug in archive backup browser calculator calendar clipboard clock editor files mail media notes office paint pdf store tasks terminal viewer; do
+            case "$slug" in
+              editor) id=text-editor ;;
+              viewer) id=image-viewer ;;
+              tasks) id=task-manager ;;
+              *) id="$slug" ;;
+            esac
+            stage="dist-standalone/$slug"
+            mkdir -p "$stage"
+            if [ "$slug" = files ]; then
+              packaging/macos/make-app.sh "$BINDIR/crabbyfiles" "$stage"
+            else
+              packaging/macos/make-app.sh --apps="$id" --bin-dir="$BINDIR" --out="$stage" "$BINDIR/crabbyfiles"
+              # make-app always bundles core too; standalone zip keeps only its app
+              rm -rf "$stage/CrabbyFiles.app"
+            fi
+            cp packaging/macos/INSTALL-MACOS.md LICENSE "$stage/"
+            (cd "$stage" && zip -qry "../../dist/crabby-$slug-0.2.0-macos-$ARCH.zip" .)
+            echo "packaged crabby-$slug-0.2.0-macos-$ARCH.zip"
+          done
+          ls -lh dist/
+      - name: Checksums
+        run: |
+          cd dist && shasum -a 256 *.zip > "SHA256SUMS-macos-x86_64.txt" && cat "SHA256SUMS-macos-x86_64.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crabby-macos-x86_64
+          path: dist/*.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crabby-macos-x86_64-checksums
+          path: dist/SHA256SUMS-macos-x86_64.txt
+          if-no-files-found: error
+      - name: Attach to release
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ inputs.release_tag }}" dist/*.zip "dist/SHA256SUMS-macos-x86_64.txt" --clobber

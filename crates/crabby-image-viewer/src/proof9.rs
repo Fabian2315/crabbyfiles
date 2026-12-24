@@ -384,6 +384,111 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_app1_xmp_ambiguous_with_duplicate_or_malformed_irb_xmp() {
+        // Cross-review (PR #876): the APP13 check asked
+        // `photoshop_irb_resource(..).is_some()`, but that
+        // helper returns None on duplicate 0x0424 resources
+        // and on malformed/truncated IRB tails — so APP1
+        // XMP beside two IRB packets (or one plus a garbage
+        // tail) read as unambiguous while embed removes
+        // both. Presence must be tri-state: absent / one /
+        // duplicate-or-malformed, and anything but absent
+        // voids the APP1 packet.
+        let packet = |t: &str| format!("<x:xmpmeta><dc:title>{t}</dc:title></x:xmpmeta>");
+        let app1 = || {
+            let mut p = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+            p.extend_from_slice(packet("New").as_bytes());
+            jpeg_seg(0xE1, &p)
+        };
+        // Duplicate 0x0424 resources in one APP13.
+        let mut app13 = b"Photoshop 3.0\0".to_vec();
+        app13.extend(irb_block(0x0424, packet("Old").as_bytes()));
+        app13.extend(irb_block(0x0424, packet("Older").as_bytes()));
+        let mut extra = app1();
+        extra.extend(jpeg_seg(0xED, &app13));
+        assert!(
+            crate::xmp_metadata(&jpeg(extra)).title.is_none(),
+            "duplicate IRB 0x0424 beside APP1 not ambiguous"
+        );
+        // One 0x0424 plus a malformed tail (legacy header).
+        let mut app13 = b"Adobe_Photoshop2.5:".to_vec();
+        app13.extend(irb_block(0x0424, packet("Old").as_bytes()));
+        app13.extend_from_slice(b"GARBAGE-TAIL");
+        let mut extra = app1();
+        extra.extend(jpeg_seg(0xED, &app13));
+        assert!(
+            crate::xmp_metadata(&jpeg(extra)).title.is_none(),
+            "IRB 0x0424 with malformed tail beside APP1 not ambiguous"
+        );
+        // Malformed IRB with no readable 0x0424: absence
+        // cannot be proven, so it voids too.
+        let mut app13 = b"Photoshop 3.0\0".to_vec();
+        app13.extend_from_slice(b"GARBAGE-TAIL");
+        let mut extra = app1();
+        extra.extend(jpeg_seg(0xED, &app13));
+        assert!(
+            crate::xmp_metadata(&jpeg(extra)).title.is_none(),
+            "malformed IRB beside APP1 not ambiguous"
+        );
+        // Guard: a well-formed APP13 carrying only IPTC
+        // (0x0404) leaves the APP1 packet unambiguous.
+        let mut app13 = b"Photoshop 3.0\0".to_vec();
+        app13.extend(irb_block(0x0404, b"\x1c\x02\x05\x00\x04Name"));
+        let mut extra = app1();
+        extra.extend(jpeg_seg(0xED, &app13));
+        assert_eq!(
+            crate::xmp_metadata(&jpeg(extra)).title.as_deref(),
+            Some("New"),
+            "IPTC-only APP13 voided APP1 XMP"
+        );
+    }
+
+    #[test]
+    fn jpeg_icc_stub_segment_does_not_ride_along() {
+        // Cross-review (PR #876), same class: strip
+        // collected ICC chunks only at seg.len() >= 14 but
+        // kept any ICC_PROFILE segment when the collected
+        // set was valid, so a 12-13-byte stub (no seq/total
+        // pair) rode along in the "clean" copy. The reader
+        // voids the whole set on a stub. Proof23 landing
+        // refined strip: the stub itself is dropped as
+        // malformed and the valid set is kept (dropping the
+        // good profile too was the overreach); this test
+        // pins that contract -- exactly one ICC segment,
+        // the valid one, survives.
+        let profile = plain_profile();
+        let mut valid = b"ICC_PROFILE\0".to_vec();
+        valid.extend_from_slice(&[1, 1]);
+        valid.extend_from_slice(&profile);
+        for stub in [b"ICC_PROFILE\0".to_vec(), b"ICC_PROFILE\0S".to_vec()] {
+            let mut extra = jpeg_seg(0xE2, &valid);
+            extra.extend(jpeg_seg(0xE2, &stub));
+            let data = jpeg(extra);
+            assert!(
+                crate::color::extract_icc(&data).is_none(),
+                "reader accepted ICC set with stub"
+            );
+            let (out, report) = crate::strip_metadata(&data, false).unwrap();
+            assert_eq!(
+                out.windows(b"ICC_PROFILE".len())
+                    .filter(|w| *w == b"ICC_PROFILE")
+                    .count(),
+                1,
+                "ICC stub ({} bytes) rode along beside the valid set",
+                stub.len()
+            );
+            assert!(
+                report.removed.iter().any(|r| r.contains("ICC")),
+                "strip did not report the dropped stub: {:?}",
+                report.removed
+            );
+        }
+        // Guard: the valid profile alone is still kept.
+        let (out, _) = crate::strip_metadata(&jpeg(jpeg_seg(0xE2, &valid)), false).unwrap();
+        assert!(contains(&out, b"ICC_PROFILE"), "valid ICC dropped");
+    }
+
+    #[test]
     fn build_xmp_whitespace_honesty() {
         // Duplicate detection ran pre-normalization and
         // whitespace-only fields vanished silently: embed

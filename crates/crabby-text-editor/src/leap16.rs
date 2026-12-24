@@ -84,6 +84,17 @@ pub const MAX_IGNORE_RULES: usize = 4_096;
 pub const MAX_IGNORE_PATTERN_BYTES: usize = 1_024;
 /// Cap on paths one gitignore audit will decide.
 pub const MAX_IGNORE_AUDIT_PATHS: usize = 4_096;
+/// Cap on path segments one gitignore decision will walk
+/// (proof17: uncapped depth was quadratic and recursed per
+/// segment, overflowing the stack). Past it the decision
+/// fails closed (`ignored`, `truncated`).
+pub const MAX_IGNORE_PATH_SEGMENTS: usize = 512;
+/// Work budget (segment-DP cells) for one gitignore
+/// decision; past it the decision fails closed.
+pub const MAX_IGNORE_WORK: u64 = 2_000_000;
+/// Aggregate work budget for one `audit` call (proof18:
+/// the per-decision budget reset per path).
+pub const MAX_IGNORE_AUDIT_WORK: u64 = 8_000_000;
 /// Cap on one version / range string, in bytes.
 pub const MAX_VERSION_BYTES: usize = 1_024;
 /// Cap on comparator sets (`||` branches) in one range.
@@ -262,6 +273,10 @@ fn strip_lines(lines: &[&str]) -> Vec<StrippedLine> {
     let mut in_triple: Option<&'static str> = None;
     for line in lines {
         let mut code = String::new();
+        // Tracked incrementally: `code.trim().is_empty()` per
+        // `#` rescanned a long indent for every attribute
+        // flood element (proof18, quadratic).
+        let mut code_has_non_ws = false;
         let mut has_comment = in_block_comment || in_triple.is_some();
         let chars: Vec<char> = line.chars().collect();
         let mut i = 0usize;
@@ -309,12 +324,12 @@ fn strip_lines(lines: &[&str]) -> Vec<StrippedLine> {
                 i += 2;
                 continue;
             }
-            if c == '#' && (code.trim().is_empty() || code.ends_with(|ch: char| ch.is_whitespace()))
-            {
+            if c == '#' && (!code_has_non_ws || code.ends_with(|ch: char| ch.is_whitespace())) {
                 // `#` comment (Python/shell/YAML/TOML) or a Rust
                 // attribute `#[derive]` — attributes are code.
                 if next == Some('[') || next == Some('!') {
                     code.push(c);
+                    code_has_non_ws = true;
                     i += 1;
                     continue;
                 }
@@ -326,6 +341,7 @@ fn strip_lines(lines: &[&str]) -> Vec<StrippedLine> {
                 // shapes survive) but drop the contents, so a
                 // keyword inside a string is never a decision.
                 code.push(c);
+                code_has_non_ws = true;
                 i += 1;
                 while i < chars.len() {
                     if chars[i] == '\\' && c == '"' {
@@ -342,9 +358,10 @@ fn strip_lines(lines: &[&str]) -> Vec<StrippedLine> {
                 continue;
             }
             code.push(c);
+            code_has_non_ws |= !c.is_whitespace();
             i += 1;
         }
-        let has_code = !code.trim().is_empty();
+        let has_code = code_has_non_ws;
         out.push(StrippedLine {
             code,
             has_code,
@@ -372,6 +389,11 @@ const DECISION_KEYWORDS: &[&str] = &[
 fn decision_points(code: &str) -> usize {
     let mut count = 0usize;
     let bytes = code.as_bytes();
+    // proof17: rescanning the suffix for ':' per bare '?'
+    // was quadratic on one long line. A bare '?' counts
+    // only when a ':' follows it on the line, i.e. when it
+    // sits before the last colon.
+    let last_colon = bytes.iter().rposition(|&b| b == b':');
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -404,7 +426,7 @@ fn decision_points(code: &str) -> usize {
                     i += 2;
                 }
                 _ => {
-                    if code[i..].contains(':') {
+                    if last_colon.is_some_and(|c| c > i) {
                         count += 1;
                     }
                     i += 1;
@@ -799,71 +821,190 @@ pub fn code_metrics(text: &str) -> CodeMetrics {
         max_nesting = max_nesting.max(peak.max(0) as usize);
         line_max_depth.push(peak.max(0) as usize);
     }
-    // Functions and their extents.
+    // Functions and their extents. Proof19: every nested
+    // function re-scanned its whole extent (brace deltas,
+    // `;` search, indent widths, aggregate loop), so
+    // 2,048 nested functions over ~66k lines was
+    // quadratic. Precompute per-line arrays, prefix sums,
+    // a next-less-or-equal indent stack (Python extents)
+    // and segment trees (brace-depth first-return and
+    // range-max nesting) so each function is O(log n).
+    let n = stripped.len();
+    let indents: Vec<usize> = lines.iter().map(|l| indent_width(l)).collect();
+    let nonempty: Vec<bool> = stripped.iter().map(|l| !l.code.trim().is_empty()).collect();
+    // prev_nonempty[i]: largest nonempty index <= i.
+    let mut prev_nonempty: Vec<Option<usize>> = Vec::with_capacity(n);
+    let mut last_nonempty: Option<usize> = None;
+    for i in 0..n {
+        if nonempty[i] {
+            last_nonempty = Some(i);
+        }
+        prev_nonempty.push(last_nonempty);
+    }
+    // next_le[i]: first j > i, nonempty, indent[j] <= indent[i].
+    let mut next_le: Vec<Option<usize>> = vec![None; n];
+    let mut stack: Vec<usize> = Vec::new();
+    for i in (0..n).rev() {
+        // Blank lines neither answer nor disturb the stack:
+        // letting a shallow blank pop deeper entries made a
+        // nested def's extent swallow its sibling def.
+        if !nonempty[i] {
+            continue;
+        }
+        while let Some(&top) = stack.last() {
+            if indents[top] <= indents[i] {
+                break;
+            }
+            stack.pop();
+        }
+        next_le[i] = stack.last().copied();
+        stack.push(i);
+    }
+    // Brace deltas and their prefix sums.
+    let mut brace_prefix: Vec<i64> = Vec::with_capacity(n + 1);
+    brace_prefix.push(0);
+    let mut has_brace: Vec<bool> = Vec::with_capacity(n);
+    let mut has_semi: Vec<bool> = Vec::with_capacity(n);
+    for line in &stripped {
+        let (delta, _) = bracket_deltas(&line.code);
+        brace_prefix.push(brace_prefix.last().copied().unwrap_or(0) + delta);
+        has_brace.push(line.code.contains('{'));
+        has_semi.push(line.code.contains(';'));
+    }
+    // Iterative segment tree over brace_prefix for
+    // first-position-with-value <= threshold searches.
+    let seg_size = (n + 1).next_power_of_two().max(1);
+    let mut seg_min = vec![i64::MAX; 2 * seg_size];
+    seg_min[seg_size..seg_size + n + 1].copy_from_slice(&brace_prefix);
+    for i in (1..seg_size).rev() {
+        seg_min[i] = seg_min[2 * i].min(seg_min[2 * i + 1]);
+    }
+    // First index >= from with brace_prefix[index] <=
+    // threshold. A plain descent preferring the left child
+    // is wrong when `from` falls inside that child: its
+    // minimum may come from a position before `from`, and
+    // the descent then lands before the search start
+    // (proof19 nested functions reported end_line 15).
+    // Prune segments that end at/before `from` or whose
+    // minimum exceeds the threshold; depth is O(log n).
+    fn first_prefix_le(
+        seg_min: &[i64],
+        node: usize,
+        lo: usize,
+        hi: usize,
+        from: usize,
+        threshold: i64,
+        n: usize,
+    ) -> Option<usize> {
+        if hi <= from || lo > n || seg_min[node] > threshold {
+            return None;
+        }
+        if hi - lo == 1 {
+            return Some(lo);
+        }
+        let mid = (lo + hi) / 2;
+        first_prefix_le(seg_min, 2 * node, lo, mid, from, threshold, n)
+            .or_else(|| first_prefix_le(seg_min, 2 * node + 1, mid, hi, from, threshold, n))
+    }
+    let first_prefix_le = |from: usize, threshold: i64| -> Option<usize> {
+        if from > n {
+            return None;
+        }
+        first_prefix_le(&seg_min, 1, 0, seg_size, from, threshold, n)
+    };
+    // Prefix sums for per-function aggregates.
+    let mut pref_code = vec![0usize; n + 1];
+    let mut pref_comment = vec![0usize; n + 1];
+    let mut pref_blank = vec![0usize; n + 1];
+    let mut pref_decisions = vec![0usize; n + 1];
+    for i in 0..n {
+        pref_code[i + 1] = pref_code[i] + usize::from(stripped[i].has_code);
+        pref_comment[i + 1] =
+            pref_comment[i] + usize::from(!stripped[i].has_code && stripped[i].has_comment);
+        pref_blank[i + 1] =
+            pref_blank[i] + usize::from(!stripped[i].has_code && !stripped[i].has_comment);
+        pref_decisions[i + 1] = pref_decisions[i] + decisions[i];
+    }
+    // Segment tree for range-max line_max_depth.
+    let mut seg_max = vec![0usize; 2 * seg_size];
+    seg_max[seg_size..seg_size + n].copy_from_slice(&line_max_depth);
+    for i in (1..seg_size).rev() {
+        seg_max[i] = seg_max[2 * i].max(seg_max[2 * i + 1]);
+    }
+    let range_max_depth = |lo: usize, hi: usize| -> usize {
+        // Inclusive range max.
+        let (mut l, mut r) = (lo + seg_size, hi + seg_size);
+        let mut best = 0usize;
+        while l <= r {
+            if l % 2 == 1 {
+                best = best.max(seg_max[l]);
+                l += 1;
+            }
+            if r % 2 == 0 {
+                best = best.max(seg_max[r]);
+                r = r.saturating_sub(1);
+            }
+            l /= 2;
+            r /= 2;
+        }
+        best
+    };
     let mut functions: Vec<FunctionMetric> = Vec::new();
     let mut idx = 0usize;
-    while idx < stripped.len() && functions.len() < MAX_METRIC_FUNCTIONS {
+    while idx < n && functions.len() < MAX_METRIC_FUNCTIONS {
         let Some((name, params, is_python)) = function_declaration(&stripped[idx].code) else {
             idx += 1;
             continue;
         };
         let end = if is_python {
-            let base = indent_width(lines[idx]);
-            let mut end = idx;
-            for j in idx + 1..stripped.len() {
-                if stripped[j].code.trim().is_empty() {
-                    continue;
+            match next_le[idx] {
+                Some(break_j) if break_j > idx + 1 => {
+                    prev_nonempty[break_j - 1].unwrap_or(idx).max(idx)
                 }
-                if indent_width(lines[j]) <= base {
-                    break;
-                }
-                end = j;
+                Some(_) => idx,
+                None => prev_nonempty[n - 1].unwrap_or(idx).max(idx),
             }
-            end
         } else {
-            // Brace extent: find the opening brace within the
-            // next few lines (signature wrapping); a `;` first
+            // Brace extent: opening brace within the next
+            // few lines (signature wrapping); a `;` first
             // means a declaration without a body.
-            let mut brace_depth: i64 = 0;
+            let window_end = (idx + 8).min(n - 1);
             let mut seen_open = false;
             let mut end = idx;
+            let mut declaration = false;
             let mut j = idx;
-            while j < stripped.len() && j <= idx + 8 || seen_open && j < stripped.len() {
-                let (delta, _) = bracket_deltas(&stripped[j].code);
-                if !seen_open && stripped[j].code.contains(';') && delta <= 0 {
+            while j <= window_end {
+                let delta = brace_prefix[j + 1] - brace_prefix[j];
+                if !seen_open && has_semi[j] && delta <= 0 {
                     end = idx;
+                    declaration = true;
                     break;
                 }
-                brace_depth += delta;
-                if delta > 0 || stripped[j].code.contains('{') {
+                if delta > 0 || has_brace[j] {
                     seen_open = true;
                 }
                 end = j;
-                if seen_open && brace_depth <= 0 {
+                if seen_open && brace_prefix[j + 1] <= brace_prefix[idx] {
                     break;
                 }
                 j += 1;
-                if j >= stripped.len() {
-                    end = stripped.len() - 1;
-                    break;
-                }
+            }
+            if !declaration && seen_open && brace_prefix[end + 1] > brace_prefix[idx] {
+                // Still open past the window: first line
+                // where cumulative depth returns to start.
+                end = match first_prefix_le(end + 2, brace_prefix[idx]) {
+                    Some(p) => p - 1,
+                    None => n - 1,
+                };
             }
             end
         };
-        let (mut fc, mut fcomment, mut fblank) = (0usize, 0usize, 0usize);
-        let mut fdecisions = 0usize;
-        let mut fnesting = 0usize;
-        for k in idx..=end.min(stripped.len().saturating_sub(1)) {
-            if stripped[k].has_code {
-                fc += 1;
-            } else if stripped[k].has_comment {
-                fcomment += 1;
-            } else {
-                fblank += 1;
-            }
-            fdecisions += decisions[k];
-            fnesting = fnesting.max(line_max_depth[k]);
-        }
+        let hi = end.min(n.saturating_sub(1));
+        let fc = pref_code[hi + 1] - pref_code[idx];
+        let fcomment = pref_comment[hi + 1] - pref_comment[idx];
+        let fblank = pref_blank[hi + 1] - pref_blank[idx];
+        let fdecisions = pref_decisions[hi + 1] - pref_decisions[idx];
+        let fnesting = range_max_depth(idx, hi);
         functions.push(FunctionMetric {
             name,
             start_line: idx + 1,
@@ -878,6 +1019,12 @@ pub fn code_metrics(text: &str) -> CodeMetrics {
         });
         idx += 1;
     }
+    // Function cap (proof20): totals over a capped subset
+    // reported truncated=false. One more declaration past
+    // the cap marks the report truncated.
+    let truncated = truncated
+        || (functions.len() >= MAX_METRIC_FUNCTIONS
+            && (idx..n).any(|i| function_declaration(&stripped[i].code).is_some()));
     let total_decisions: usize = decisions.iter().sum();
     let (total_cyclomatic, max_cyclomatic, mean_cyclomatic) = if functions.is_empty() {
         let total = 1 + total_decisions;
@@ -960,7 +1107,8 @@ pub struct CloneGroup {
 impl CloneGroup {
     /// Lines this group duplicates beyond the first copy.
     pub fn duplicated_lines(&self) -> usize {
-        self.lines * self.occurrences.len().saturating_sub(1)
+        self.lines
+            .saturating_mul(self.occurrences.len().saturating_sub(1))
     }
 }
 
@@ -1216,6 +1364,9 @@ pub struct IgnoreDecision {
     /// directory is excluded (git cannot re-include below an
     /// excluded directory).
     pub via_parent: bool,
+    /// True when the path/work caps stopped evaluation and
+    /// the decision failed closed (proof17).
+    pub truncated: bool,
 }
 
 /// Audit of a path list against an [`IgnoreSet`].
@@ -1428,9 +1579,27 @@ fn glob_tokens(segment: &str) -> Vec<GlobToken> {
 /// (token, char) so star-heavy hostile patterns stay
 /// polynomial; `*`/`?`/classes never match `/` (segments
 /// contain none by construction).
-fn segment_matches(pattern: &str, text: &str) -> bool {
+fn segment_matches(pattern: &str, text: &str, budget: &mut u64) -> Option<bool> {
     let tokens = glob_tokens(pattern);
     let chars: Vec<char> = text.chars().collect();
+    // Charge DP cells before running them (proof17: rules
+    // x tokens x chars escaped every cap). A class token
+    // weighs its singles+ranges (proof21: it counted once
+    // but every cell scanned all of them).
+    let weight: u64 = tokens
+        .iter()
+        .map(|tok| match tok {
+            GlobToken::Class {
+                ranges, singles, ..
+            } => 1 + (ranges.len() + singles.len()) as u64,
+            _ => 1,
+        })
+        .sum();
+    let cells = weight.saturating_mul(chars.len() as u64 + 1);
+    if cells > *budget {
+        return None;
+    }
+    *budget -= cells;
     // dp[t] = tokens[..t] matches chars[..c] for current c.
     let mut dp: Vec<bool> = vec![false; tokens.len() + 1];
     dp[0] = true;
@@ -1483,26 +1652,27 @@ fn segment_matches(pattern: &str, text: &str) -> bool {
         }
         dp = next;
     }
-    dp[tokens.len()]
+    Some(dp[tokens.len()])
 }
 
 /// Match pattern segments against path segments, with `**`
 /// (a whole segment) matching zero or more path segments.
 /// Memoised recursion; segment counts are capped by the
 /// pattern/path caps, so the table stays small.
-fn segments_match(pattern: &[String], path: &[&str]) -> bool {
+fn segments_match(pattern: &[String], path: &[&str], budget: &mut u64) -> Option<bool> {
     fn go(
         pattern: &[String],
         path: &[&str],
         trailing_globstar: bool,
         memo: &mut HashMap<(usize, usize), bool>,
-    ) -> bool {
+        budget: &mut u64,
+    ) -> Option<bool> {
         if pattern.is_empty() {
-            return path.is_empty();
+            return Some(path.is_empty());
         }
         let key = (pattern.len(), path.len());
         if let Some(&hit) = memo.get(&key) {
-            return hit;
+            return Some(hit);
         }
         let result = if pattern[0] == "**" {
             if pattern.len() == 1 && trailing_globstar {
@@ -1511,20 +1681,29 @@ fn segments_match(pattern: &[String], path: &[&str]) -> bool {
                 !path.is_empty()
             } else {
                 // Zero segments, or consume one and stay.
-                go(&pattern[1..], path, trailing_globstar, memo)
-                    || (!path.is_empty() && go(pattern, &path[1..], trailing_globstar, memo))
+                if go(&pattern[1..], path, trailing_globstar, memo, budget)? {
+                    true
+                } else {
+                    !path.is_empty() && go(pattern, &path[1..], trailing_globstar, memo, budget)?
+                }
             }
         } else if path.is_empty() {
             false
         } else {
-            segment_matches(&pattern[0], path[0])
-                && go(&pattern[1..], &path[1..], trailing_globstar, memo)
+            segment_matches(&pattern[0], path[0], budget)?
+                && go(&pattern[1..], &path[1..], trailing_globstar, memo, budget)?
         };
         memo.insert(key, result);
-        result
+        Some(result)
     }
     let trailing_globstar = pattern.len() > 1 && pattern[pattern.len() - 1] == "**";
-    go(pattern, path, trailing_globstar, &mut HashMap::new())
+    go(
+        pattern,
+        path,
+        trailing_globstar,
+        &mut HashMap::new(),
+        budget,
+    )
 }
 
 /// Normalise a query path into segments: `\` becomes `/`,
@@ -1532,30 +1711,40 @@ fn segments_match(pattern: &[String], path: &[&str]) -> bool {
 /// are dropped, `..` is kept literally (it matches nothing a
 /// sane pattern names, which is the safe answer).
 fn path_segments(path: &str) -> Vec<String> {
-    path.replace('\\', "/")
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .map(|s| s.to_string())
-        .collect()
+    // Early cap (proof20: replace+collect materialised
+    // millions of segment Strings before the segment cap
+    // was checked). One past the cap is enough for the
+    // caller to fail closed.
+    let mut out: Vec<String> = Vec::new();
+    for part in path.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        out.push(part.to_string());
+        if out.len() > MAX_IGNORE_PATH_SEGMENTS {
+            break;
+        }
+    }
+    out
 }
 
 impl IgnoreRule {
     /// Does this rule match exactly this path (not a parent)?
-    fn matches_path(&self, segments: &[String], is_dir: bool) -> bool {
+    fn matches_path(&self, segments: &[String], is_dir: bool, budget: &mut u64) -> Option<bool> {
         if self.dir_only && !is_dir {
-            return false;
+            return Some(false);
         }
         if segments.is_empty() {
-            return false;
+            return Some(false);
         }
         if self.anchored {
             let path: Vec<&str> = segments.iter().map(|s| s.as_str()).collect();
-            segments_match(&self.segments, &path)
+            segments_match(&self.segments, &path, budget)
         } else {
             // Single segment, matched against the basename.
             // (An unanchored pattern has exactly one segment:
             // any slash would have anchored it.)
-            segment_matches(&self.segments[0], &segments[segments.len() - 1])
+            segment_matches(&self.segments[0], &segments[segments.len() - 1], budget)
         }
     }
 }
@@ -1564,17 +1753,38 @@ impl IgnoreSet {
     /// Decide one path, honouring last-match-wins and git's
     /// no-re-include-below-an-excluded-directory rule.
     pub fn explain(&self, path: &str, is_dir: bool) -> IgnoreDecision {
+        let mut budget = MAX_IGNORE_WORK;
+        self.explain_budgeted(path, is_dir, &mut budget)
+    }
+
+    fn explain_budgeted(&self, path: &str, is_dir: bool, budget: &mut u64) -> IgnoreDecision {
         let segments = path_segments(path);
         let mut decision = IgnoreDecision {
-            path: path.to_string(),
+            // Echo bounded (proof20: a multi-MB path was
+            // cloned into every decision).
+            path: {
+                let mut end = path.len().min(8_192);
+                while end > 0 && !path.is_char_boundary(end) {
+                    end -= 1;
+                }
+                path[..end].to_string()
+            },
             is_dir,
             ignored: false,
             rule_line: None,
             rule_pattern: None,
             negated: false,
             via_parent: false,
+            truncated: false,
         };
         if segments.is_empty() {
+            return decision;
+        }
+        if segments.len() > MAX_IGNORE_PATH_SEGMENTS {
+            // Fail closed: never silently drop trailing
+            // segments (that could flip ignored to allowed).
+            decision.ignored = true;
+            decision.truncated = true;
             return decision;
         }
         // Walk prefixes: every proper prefix is a directory.
@@ -1586,8 +1796,14 @@ impl IgnoreSet {
             let prefix_is_dir = depth < segments.len() || is_dir;
             let mut last: Option<&IgnoreRule> = None;
             for rule in &self.rules {
-                if rule.matches_path(prefix, prefix_is_dir) {
-                    last = Some(rule);
+                match rule.matches_path(prefix, prefix_is_dir, budget) {
+                    Some(true) => last = Some(rule),
+                    Some(false) => {}
+                    None => {
+                        decision.ignored = true;
+                        decision.truncated = true;
+                        return decision;
+                    }
                 }
             }
             if let Some(rule) = last {
@@ -1617,11 +1833,24 @@ impl IgnoreSet {
 
     /// Decide a list of `(path, is_dir)` pairs, capped.
     pub fn audit(&self, paths: &[(&str, bool)]) -> IgnoreAudit {
-        let truncated = paths.len() > MAX_IGNORE_AUDIT_PATHS;
+        let mut truncated = paths.len() > MAX_IGNORE_AUDIT_PATHS;
+        // One shared budget across the audit (proof18);
+        // decisions past it fail closed as ignored+truncated,
+        // and any truncated decision truncates the audit.
+        let mut shared = MAX_IGNORE_AUDIT_WORK;
         let decisions: Vec<IgnoreDecision> = paths
             .iter()
             .take(MAX_IGNORE_AUDIT_PATHS)
-            .map(|(p, d)| self.explain(p, *d))
+            .map(|(p, d)| {
+                let cap = shared.min(MAX_IGNORE_WORK);
+                let mut budget = cap;
+                let decision = self.explain_budgeted(p, *d, &mut budget);
+                shared -= cap - budget;
+                if decision.truncated {
+                    truncated = true;
+                }
+                decision
+            })
             .collect();
         let ignored = decisions.iter().filter(|d| d.ignored).count();
         IgnoreAudit {
@@ -2293,6 +2522,9 @@ pub struct SelectorReport {
     pub selector: String,
     pub specificity: Specificity,
     pub parts: Vec<SelectorPart>,
+    /// The breakdown hit its cap; `specificity` is still
+    /// exact, but `parts` is a prefix (proof16).
+    pub parts_truncated: bool,
 }
 
 /// Legacy pseudo-elements that count as types even with a
@@ -2315,6 +2547,7 @@ struct SelectorParser<'a> {
     pos: usize,
     depth: usize,
     parts: Vec<SelectorPart>,
+    parts_truncated: bool,
     source: &'a str,
 }
 
@@ -2343,6 +2576,9 @@ impl<'a> SelectorParser<'a> {
         )
     }
     fn record(&mut self, kind: SelectorPartKind, text: String, contribution: Specificity) {
+        if self.parts.len() >= 512 {
+            self.parts_truncated = true;
+        }
         if self.parts.len() < 512 {
             self.parts.push(SelectorPart {
                 kind,
@@ -2448,37 +2684,90 @@ impl<'a> SelectorParser<'a> {
     }
 
     /// Consume an attribute selector `[…]` (the `[` is
-    /// current), returning its raw text.
+    /// current), returning its raw text. The grammar is
+    /// validated (proof16: anything up to `]` was accepted,
+    /// so `[!!!]`, `[]` and `[a==b]` scored as valid):
+    /// optional namespace, identifier, optional operator
+    /// (`= ~= |= ^= $= *=`) with identifier/string value and
+    /// optional `i`/`s` modifier.
     fn attribute(&mut self) -> Result<String, String> {
         let start = self.pos;
         self.bump(); // '['
-        loop {
-            match self.bump() {
-                None => return Err(self.err("unterminated attribute selector")),
-                Some('"') | Some('\'') => {
-                    let quote = self.chars[self.pos - 1];
-                    loop {
-                        match self.bump() {
-                            None => {
-                                return Err(self.err("unterminated string"));
-                            }
-                            Some('\\') => {
-                                self.bump();
-                            }
-                            Some(q) if q == quote => break,
-                            Some(_) => {}
-                        }
-                    }
-                }
-                Some(']') => {
-                    return Ok(self.chars[start..self.pos].iter().collect());
-                }
-                Some(_) => {}
-            }
-            if self.pos - start > MAX_SELECTOR_BYTES {
-                return Err(self.err("attribute selector too long"));
+        self.skip_ws();
+        // Optional namespace prefix: `ns|`, `*|`, `|`
+        // (but `|=` after the name is the dash-match op).
+        if self.peek() == Some('|') && self.chars.get(self.pos + 1) != Some(&'=') {
+            self.pos += 1;
+        } else if self.peek() == Some('*')
+            && self.chars.get(self.pos + 1) == Some(&'|')
+            && self.chars.get(self.pos + 2) != Some(&'=')
+        {
+            self.pos += 2;
+        } else {
+            let save = self.pos;
+            if self.ident().is_ok()
+                && self.peek() == Some('|')
+                && self.chars.get(self.pos + 1) != Some(&'=')
+            {
+                self.pos += 1;
+            } else {
+                self.pos = save;
             }
         }
+        self.ident()?;
+        self.skip_ws();
+        if self.peek() == Some(']') {
+            self.pos += 1;
+            return Ok(self.chars[start..self.pos].iter().collect());
+        }
+        match self.peek() {
+            Some('=') => {
+                self.pos += 1;
+            }
+            Some(c @ ('~' | '|' | '^' | '$' | '*')) => {
+                if self.chars.get(self.pos + 1) != Some(&'=') {
+                    return Err(self.err(&format!("bad attribute operator '{c}'")));
+                }
+                self.pos += 2;
+            }
+            _ => return Err(self.err("expected attribute operator or ']'")),
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(quote @ ('"' | '\'')) => {
+                self.pos += 1;
+                loop {
+                    match self.bump() {
+                        None => return Err(self.err("unterminated string")),
+                        Some('\\') => {
+                            self.bump();
+                        }
+                        Some(q) if q == quote => break,
+                        Some(_) => {}
+                    }
+                }
+            }
+            _ => {
+                self.ident()?;
+            }
+        }
+        self.skip_ws();
+        // Optional case modifier.
+        if matches!(self.peek(), Some(c) if c.is_alphabetic()) {
+            let modifier = self.ident()?;
+            if !modifier.eq_ignore_ascii_case("i") && !modifier.eq_ignore_ascii_case("s") {
+                return Err(self.err("bad attribute modifier"));
+            }
+            self.skip_ws();
+        }
+        if self.peek() != Some(']') {
+            return Err(self.err("expected ']' after attribute selector"));
+        }
+        self.pos += 1;
+        if self.pos - start > MAX_SELECTOR_BYTES {
+            return Err(self.err("attribute selector too long"));
+        }
+        Ok(self.chars[start..self.pos].iter().collect())
     }
 
     /// Specificity of a selector *list* argument: the maximum
@@ -2499,6 +2788,7 @@ impl<'a> SelectorParser<'a> {
                 pos: 0,
                 depth: self.depth + 1,
                 parts: Vec::new(),
+                parts_truncated: false,
                 source: self.source,
             };
             let spec = sub.complex_selector()?;
@@ -2659,10 +2949,23 @@ impl<'a> SelectorParser<'a> {
                             ":where(…)".to_string(),
                             Specificity::default(),
                         );
-                    } else if NTH_PSEUDOS.contains(&name.as_str()) && functional {
+                    } else if NTH_PSEUDOS.contains(&name.as_str()) {
+                        if !functional {
+                            return Err(self.err("nth pseudo-class needs an argument"));
+                        }
                         let inner = self.paren_group()?;
                         let mut contribution = Specificity::new(0, 1, 0);
-                        if let Some((_, of_part)) = split_nth_of(&inner) {
+                        // Validate the An+B microsyntax
+                        // (proof16: `:nth-child(banana)` and a
+                        // dangling `of` scored as valid).
+                        let (an_plus_b, of_part) = match split_nth_of(&inner) {
+                            Some((head, tail)) => (head, Some(tail)),
+                            None => (inner.as_str(), None),
+                        };
+                        if !valid_an_plus_b(an_plus_b) {
+                            return Err(self.err("invalid An+B argument"));
+                        }
+                        if let Some(of_part) = of_part {
                             contribution.add(self.list_specificity(of_part.trim())?);
                         }
                         spec.add(contribution);
@@ -2772,6 +3075,51 @@ fn split_selector_list(inner: &str) -> Vec<String> {
     out
 }
 
+/// An+B microsyntax: `odd`, `even`, a signed integer, or
+/// `[sign][coefficient]n [sign integer]` (whitespace is
+/// allowed around the B sign, not inside tokens).
+fn valid_an_plus_b(text: &str) -> bool {
+    let text = text.trim().to_ascii_lowercase();
+    if text == "odd" || text == "even" {
+        return true;
+    }
+    // Reject whitespace inside tokens (`2 n`, `+ 1`): only
+    // spaces around a `+`/`-` that follows the `n` term are
+    // legal, which the compact check below then verifies.
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return false;
+    }
+    let bytes = compact.as_bytes();
+    let mut i = 0usize;
+    if matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let coeff_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == bytes.len() {
+        return i > coeff_start; // plain integer
+    }
+    if bytes[i] != b'n' {
+        return false;
+    }
+    i += 1;
+    if i == bytes.len() {
+        return true;
+    }
+    if !matches!(bytes[i], b'+' | b'-') {
+        return false;
+    }
+    i += 1;
+    let b_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i == bytes.len() && i > b_start
+}
+
 /// Split `:nth-child(2n+1 of .item, #x)` into the An+B part
 /// and the selector list, on a top-level ` of `.
 fn split_nth_of(inner: &str) -> Option<(&str, &str)> {
@@ -2803,6 +3151,7 @@ pub fn selector_report(selector: &str) -> Result<SelectorReport, String> {
         pos: 0,
         depth: 0,
         parts: Vec::new(),
+        parts_truncated: false,
         source: selector,
     };
     let specificity = parser.complex_selector()?;
@@ -2814,6 +3163,7 @@ pub fn selector_report(selector: &str) -> Result<SelectorReport, String> {
         selector: selector.to_string(),
         specificity,
         parts: parser.parts,
+        parts_truncated: parser.parts_truncated,
     })
 }
 
@@ -2994,7 +3344,12 @@ pub fn cron_timestamp(
     minute: u32,
     second: u32,
 ) -> Option<i64> {
-    if !(1..=12).contains(&month)
+    // Bound the year before civil conversion: era * 146097
+    // and y - 1 overflow for extreme i64 years long before
+    // the final checked_mul can reject them. 1e12 years is
+    // far past the i64-seconds range (~2.9e11 years).
+    if !(-1_000_000_000_000..=1_000_000_000_000).contains(&year)
+        || !(1..=12).contains(&month)
         || day == 0
         || day > days_in_month(year, month)
         || hour > 23
@@ -3113,8 +3468,11 @@ pub fn parse_cron(input: &str) -> Result<CronExpr, String> {
         days_of_month: [false; 32],
         months: [false; 13],
         days_of_week: [false; 7],
-        dom_restricted: fields[2] != "*" && fields[2] != "?",
-        dow_restricted: fields[4] != "*" && fields[4] != "?",
+        // Vixie star flag: a field starting with '*' (*/1,
+        // */2) is unrestricted for the dom/dow OR rule, even
+        // though its value set is a step subset (proof14).
+        dom_restricted: !fields[2].starts_with('*') && fields[2] != "?",
+        dow_restricted: !fields[4].starts_with('*') && fields[4] != "?",
     };
     expr.minutes.copy_from_slice(&minutes[..60]);
     expr.hours.copy_from_slice(&hours[..24]);
@@ -4200,5 +4558,44 @@ mod tests {
         assert_eq!(expr.next_after(i64::MAX), None);
         let _ = cron_time(i64::MIN);
         let _ = cron_time(i64::MAX);
+    }
+    #[test]
+    fn proof7b_cron_year_and_clone_overflow() {
+        assert_eq!(cron_timestamp(i64::MIN, 1, 1, 0, 0, 0), None);
+        assert_eq!(cron_timestamp(i64::MIN, 3, 1, 0, 0, 0), None);
+        assert_eq!(cron_timestamp(i64::MAX, 1, 1, 0, 0, 0), None);
+        assert!(cron_timestamp(2024, 1, 1, 0, 0, 0).is_some());
+        let group = CloneGroup {
+            lines: usize::MAX,
+            occurrences: vec![
+                CloneOccurrence {
+                    start_line: 0,
+                    end_line: 1,
+                },
+                CloneOccurrence {
+                    start_line: 2,
+                    end_line: 3,
+                },
+            ],
+            preview: String::new(),
+        };
+        assert_eq!(group.duplicated_lines(), usize::MAX);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_cron_star_step_dom_is_unrestricted() {
+        // 2026-12-21 is a Monday, 2026-12-22 a Tuesday (UTC).
+        let monday = 1_797_811_200;
+        let tuesday = 1_797_897_600;
+        let expr = parse_cron("0 0 */1 * 1").unwrap();
+        assert!(expr.matches(monday));
+        assert!(!expr.matches(tuesday));
+        // A genuinely restricted dom still ORs with dow.
+        let expr = parse_cron("0 0 1-31 * 1").unwrap();
+        assert!(expr.matches(tuesday));
     }
 }

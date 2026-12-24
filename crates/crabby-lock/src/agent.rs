@@ -103,7 +103,12 @@ impl AgentApi {
 
     /// Audit entries dropped because the trail hit its bound.
     pub fn audit_dropped(&self) -> usize {
-        self.audit_dropped
+        // Audit is a read like any other (proof22).
+        if self.permissions.can_read {
+            self.audit_dropped
+        } else {
+            0
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -132,19 +137,30 @@ impl AgentApi {
                 .unwrap_or(false),
             battery_percent: match battery.state {
                 BatteryState::NoBattery => None,
-                _ => battery.percent.map(|p| p.min(100)),
+                // Forged out-of-range percent is unknown,
+                // not clamped to a plausible 100% (proof17).
+                _ => battery.percent.filter(|p| *p <= 100),
             },
             battery_charging: battery.state == BatteryState::Charging,
             network: match network.kind {
                 NetworkKind::Wifi => "wifi",
                 NetworkKind::Ethernet => "ethernet",
+                NetworkKind::Tunnel => "tunnel",
                 NetworkKind::Offline => "offline",
                 NetworkKind::AirplaneMode => "airplane",
             },
-            vpn_active: network.vpn_active,
+            vpn_active: network.vpn_active
+                && matches!(
+                    network.kind,
+                    crate::model::NetworkKind::Wifi
+                        | crate::model::NetworkKind::Ethernet
+                        | crate::model::NetworkKind::Tunnel
+                ),
             lockout_remaining_secs: lockout.remaining_secs(now_unix),
             failed_attempts: lockout.consecutive_failures,
-            auto_lock_idle_minutes: policy.idle_minutes,
+            // Directly-constructed policies are not trusted:
+            // report the same clamped range persist enforces.
+            auto_lock_idle_minutes: policy.idle_minutes.map(|m| m.clamp(1, 480)),
             lock_on_suspend: policy.lock_on_suspend,
         })
     }
@@ -307,7 +323,11 @@ impl AgentApi {
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
 }
 
@@ -338,6 +358,7 @@ mod tests {
             can_next: true,
             can_previous: true,
             can_play_pause: true,
+            can_control: true,
         };
         let battery = BatteryStatus::new(82, BatteryState::Discharging, Some(215));
         let network = NetworkStatus {
@@ -487,5 +508,59 @@ mod shell_depth_tests {
         }
         assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
         assert_eq!(api.audit_dropped(), 5);
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    use crate::model::CredentialKind;
+
+    #[test]
+    fn proof17_forged_battery_percent_is_unknown_not_clamped() {
+        // BatteryStatus::new treats out-of-range readings as
+        // unknown; a directly-constructed forged percent
+        // must not be clamped into a plausible 100% either.
+        let controller = LockController::new(vec![], CredentialKind::Pin);
+        let battery = BatteryStatus {
+            percent: Some(200),
+            state: BatteryState::Discharging,
+            minutes_remaining: None,
+        };
+        let network = NetworkStatus {
+            kind: NetworkKind::Offline,
+            ssid: None,
+            signal_bars: 0,
+            vpn_active: false,
+        };
+        let api = AgentApi::new(AgentPermissions::default());
+        let snap = api
+            .snapshot(
+                &controller,
+                0,
+                None,
+                &battery,
+                &network,
+                &AutoLockPolicy::default(),
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(
+            snap.battery_percent, None,
+            "forged 200% battery reported as {:?}",
+            snap.battery_percent
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_audit_reads_gated_by_can_read() {
+        let mut api = AgentApi::new(AgentPermissions { can_read: false });
+        let _ = api.attempt_unlock(1_000);
+        assert!(api.audit().is_empty(), "audit readable without can_read");
+        assert_eq!(api.audit_dropped(), 0);
     }
 }

@@ -31,6 +31,7 @@
 //! allocation, non-finite samples refused or sanitised to the
 //! domain, pixel counts capped, no panics.
 
+use crate::canonical::is_invisible_name_char;
 use crate::canvas::Canvas;
 use crate::imaging::is_consistent_canvas;
 
@@ -62,7 +63,13 @@ fn finite_or(v: f32, fallback: f32) -> f32 {
 }
 
 fn clamp01(v: f32) -> f32 {
-    finite_or(v, 0.0).clamp(0.0, 1.0)
+    // Infinities clamp to the near bound (strength=inf is
+    // full, not zero); only NaN falls back to 0.
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(0.0, 1.0)
+    }
 }
 
 /// A 3D RGB look-up table. Entry `(r, g, b)` lives at
@@ -126,10 +133,13 @@ impl Lut3d {
         for entry in &mut lut.data {
             let input = *entry;
             let out = f(input);
+            // Cap at the parser's magnitude bound so
+            // to_cube_string never emits a value
+            // parse_cube refuses (proof round 11).
             *entry = [
-                finite_or(out[0], input[0]),
-                finite_or(out[1], input[1]),
-                finite_or(out[2], input[2]),
+                finite_or(out[0], input[0]).clamp(-1.0e6, 1.0e6),
+                finite_or(out[1], input[1]).clamp(-1.0e6, 1.0e6),
+                finite_or(out[2], input[2]).clamp(-1.0e6, 1.0e6),
             ];
         }
         lut
@@ -190,7 +200,11 @@ impl Lut3d {
             let hi = self.domain_max[ch];
             let span = hi - lo;
             let t = if span.is_finite() && span > 0.0 {
-                (finite_or(rgb[ch], lo) - lo) / span
+                // NaN falls back to the domain low edge;
+                // infinities flow through and clamp01 pins
+                // them to the near edge.
+                let v = if rgb[ch].is_nan() { lo } else { rgb[ch] };
+                (v - lo) / span
             } else {
                 0.0
             };
@@ -283,6 +297,11 @@ impl Lut3d {
     /// mapped colour by `strength` (`0.0` = unchanged,
     /// `1.0` = full look; clamped). Alpha is preserved.
     pub fn apply_pixel(&self, px: u32, strength: f32, method: LutMethod) -> u32 {
+        if px >> 24 == 0 {
+            // Transparent: stored RGB is not a colour to
+            // transform; canonicalise instead of mapping it.
+            return 0;
+        }
         let strength = clamp01(strength);
         if strength == 0.0 {
             return px;
@@ -325,11 +344,31 @@ impl Lut3d {
         Some(changed)
     }
 
+    /// The input colour a lattice position corresponds to:
+    /// grid position mapped through the domain. Identity
+    /// entries, displacement and strength blending are all
+    /// relative to this, not to the raw grid coordinate —
+    /// with a non-default domain the two differ, and using
+    /// the grid coordinate double-applies the domain.
+    fn input_at(&self, grid: [f32; 3]) -> [f32; 3] {
+        let mut out = [0.0f32; 3];
+        for ch in 0..3 {
+            out[ch] = self.domain_min[ch] + grid[ch] * (self.domain_max[ch] - self.domain_min[ch]);
+        }
+        out
+    }
+
     /// Fold `self` then `other` into one lattice of `size`:
     /// `result(x) = other(self(x))`, sampled tetrahedrally.
     /// The result's domain is `self`'s domain.
     pub fn compose(&self, other: &Lut3d, size: usize) -> Lut3d {
-        let mut out = Lut3d::from_fn(size, |rgb| {
+        // `from_fn` hands us grid positions; the composed
+        // lattice keeps self's domain, so evaluate at the
+        // domain input for each position. Evaluating at the
+        // grid position and then re-applying the domain on
+        // sample would map the domain twice.
+        let mut out = Lut3d::from_fn(size, |grid| {
+            let rgb = self.input_at(grid);
             other.sample(
                 self.sample(rgb, LutMethod::Tetrahedral),
                 LutMethod::Tetrahedral,
@@ -345,9 +384,13 @@ impl Lut3d {
     /// equals applying `self` at `strength`.
     pub fn blended(&self, strength: f32) -> Lut3d {
         let strength = clamp01(strength);
-        let identity = Lut3d::identity(self.size);
+        let grid = Lut3d::identity(self.size);
         let mut out = self.clone();
-        for (entry, id) in out.data.iter_mut().zip(&identity.data) {
+        for (entry, g) in out.data.iter_mut().zip(&grid.data) {
+            // Lerp toward the input colour at this lattice
+            // position (domain-aware), so strength 0 is a
+            // true identity look even with a custom domain.
+            let id = self.input_at(*g);
             for ch in 0..3 {
                 entry[ch] = id[ch] + (entry[ch] - id[ch]) * strength;
             }
@@ -357,11 +400,12 @@ impl Lut3d {
 
     /// Pre-flight diagnostics over the lattice entries.
     pub fn report(&self) -> LutReport {
-        let identity = Lut3d::identity(self.size);
+        let grid = Lut3d::identity(self.size);
         let mut total = 0.0f64;
         let mut max = 0.0f32;
         let mut out_of_range = 0usize;
-        for (entry, id) in self.data.iter().zip(&identity.data) {
+        for (entry, g) in self.data.iter().zip(&grid.data) {
+            let id = self.input_at(*g);
             let d = ((entry[0] - id[0]).powi(2)
                 + (entry[1] - id[1]).powi(2)
                 + (entry[2] - id[2]).powi(2))
@@ -389,7 +433,7 @@ impl Lut3d {
         if let Some(title) = &self.title {
             let clean: String = title
                 .chars()
-                .filter(|c| !c.is_control() && *c != '"')
+                .filter(|c| !c.is_control() && !is_invisible_name_char(*c) && *c != '"')
                 .take(MAX_LUT_TITLE_CHARS)
                 .collect();
             out.push_str(&format!("TITLE \"{clean}\"\n"));
@@ -407,13 +451,67 @@ impl Lut3d {
             ));
         }
         for entry in &self.data {
+            // Negative zero / tiny negatives format as
+            // "-0.000000", which parse_cube refuses: the
+            // encoder must not emit what its parser rejects
+            // (proof24).
+            let fmt = |v: f32| {
+                let s = format!("{v:.6}");
+                if s == "-0.000000" {
+                    "0.000000".to_string()
+                } else {
+                    s
+                }
+            };
             out.push_str(&format!(
-                "{:.6} {:.6} {:.6}\n",
-                entry[0], entry[1], entry[2]
+                "{} {} {}\n",
+                fmt(entry[0]),
+                fmt(entry[1]),
+                fmt(entry[2])
             ));
         }
         out
     }
+}
+
+/// A `.cube` number in the grammar writers emit: optional
+/// `-`, digits, optional fraction with digits on both
+/// sides, optional exponent. `+0.5`, `.5`, `5.` and `-0`
+/// are silently-repaired variants (proof round 14), as
+/// are values that underflow to zero (either sign).
+fn parse_cube_number(token: &str) -> Option<f32> {
+    let body = token.strip_prefix('-').unwrap_or(token);
+    let (mantissa, exponent) = match body.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (body, None),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (mantissa, None),
+    };
+    if int_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || (int_part.len() > 1 && int_part.starts_with('0'))
+        || frac_part.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()))
+        || exponent.is_some_and(|e| {
+            let e = e.strip_prefix(['-', '+']).unwrap_or(e);
+            e.is_empty() || !e.bytes().all(|b| b.is_ascii_digit())
+        })
+    {
+        return None;
+    }
+    let v: f32 = token.parse().ok()?;
+    if v == 0.0 {
+        // "-0" and underflow ("1e-50", "-1e-50") both
+        // silently decode to a zero the file does not say
+        // (proof24); a true zero mantissa is the only
+        // legal zero.
+        let mantissa_nonzero = mantissa.bytes().any(|b| (b'1'..=b'9').contains(&b));
+        if token.starts_with('-') || mantissa_nonzero {
+            return None;
+        }
+    }
+    Some(v)
 }
 
 /// Parse `.cube` text. Accepts comments (`#`), blank lines,
@@ -433,6 +531,7 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
     let mut domain_max = [1.0f32; 3];
     let mut data: Vec<[f32; 3]> = Vec::new();
     let mut in_data = false;
+    let mut seen_domain = [false; 2];
     for (lineno, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -452,9 +551,8 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
                 if count >= 3 {
                     return Err(format!("line {}: too many values", lineno + 1));
                 }
-                let v: f32 = token
-                    .parse()
-                    .map_err(|_| format!("line {}: bad number {token:?}", lineno + 1))?;
+                let v: f32 = parse_cube_number(token)
+                    .ok_or_else(|| format!("line {}: bad number {token:?}", lineno + 1))?;
                 if !v.is_finite() || v.abs() > 1.0e6 {
                     return Err(format!("line {}: value out of range", lineno + 1));
                 }
@@ -477,10 +575,26 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
         }
         match head.to_ascii_uppercase().as_str() {
             "TITLE" => {
-                let rest = line[head.len()..].trim().trim_matches('"');
+                if title.is_some() {
+                    return Err("duplicate TITLE".into());
+                }
+                // Exactly one quoted string: unquoted
+                // titles, doubled quotes and trailing junk
+                // were trim-repaired into a title the file
+                // does not quite say (proof round 11).
+                let rest = line[head.len()..].trim();
+                let inner = rest
+                    .strip_prefix('"')
+                    .and_then(|r| r.strip_suffix('"'))
+                    .filter(|r| !r.contains('"'))
+                    .ok_or("TITLE is not a single quoted string")?;
+                // Title content is external text landing in
+                // the UI: format/control chars strip and
+                // length caps, as proof round 9 pinned.
                 title = Some(
-                    rest.chars()
-                        .filter(|c| !c.is_control())
+                    inner
+                        .chars()
+                        .filter(|c| !c.is_control() && !is_invisible_name_char(*c))
                         .take(MAX_LUT_TITLE_CHARS)
                         .collect(),
                 );
@@ -491,15 +605,24 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
                 }
                 let n: usize = parts
                     .next()
+                    .filter(|t| crate::canonical::is_canonical_unsigned(t))
                     .and_then(|t| t.parse().ok())
                     .ok_or("bad LUT_3D_SIZE")?;
+                if parts.next().is_some() {
+                    return Err("trailing tokens after LUT_3D_SIZE".into());
+                }
                 if !(2..=MAX_LUT_SIZE).contains(&n) {
                     return Err(format!("LUT_3D_SIZE {n} out of range"));
                 }
                 size = Some(n);
             }
             "DOMAIN_MIN" | "DOMAIN_MAX" => {
-                let target = if head.eq_ignore_ascii_case("DOMAIN_MIN") {
+                let slot = usize::from(head.eq_ignore_ascii_case("DOMAIN_MAX"));
+                if seen_domain[slot] {
+                    return Err("duplicate DOMAIN_MIN/DOMAIN_MAX".into());
+                }
+                seen_domain[slot] = true;
+                let target = if slot == 0 {
                     &mut domain_min
                 } else {
                     &mut domain_max
@@ -507,18 +630,71 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
                 for slot in target.iter_mut() {
                     let v: f32 = parts
                         .next()
-                        .and_then(|t| t.parse().ok())
+                        .and_then(parse_cube_number)
                         .ok_or("bad domain value")?;
-                    if !v.is_finite() {
-                        return Err("domain value not finite".into());
+                    if !v.is_finite() || v.abs() > 1.0e6 {
+                        return Err("domain value not finite/bounded".into());
                     }
                     *slot = v;
                 }
+                if parts.next().is_some() {
+                    return Err("trailing tokens after DOMAIN_MIN/DOMAIN_MAX".into());
+                }
             }
-            // LUT_1D_SIZE and vendor keywords: a 1D-only file
-            // has no 3D size and is refused below; anything
-            // else before the data block is ignored per spec.
-            _ => {}
+            // A combined 1D+3D file (or 1D-only) must not be
+            // silently read as 3D-only: the 1D stage changes
+            // every colour and we do not implement it.
+            "LUT_1D_SIZE" | "LUT_1D_INPUT_RANGE" | "LUT_3D_INPUT_RANGE" => {
+                return Err("1D/input-range LUT stages are not supported".into());
+            }
+            // Semantic vendor keywords change how every
+            // entry is interpreted; ignoring them misrenders
+            // silently (proof24), like the 1D stages.
+            "LUT_3D_ORDER" | "LUT_1D_ORDER" | "GAMMA" | "COLORSPACE" | "COLOURSPACE"
+            | "INPUT_COLORSPACE" | "OUTPUT_COLORSPACE" | "DOMAIN" => {
+                return Err(format!(
+                    "line {}: semantic LUT keyword {head:?} is not supported",
+                    lineno + 1
+                ));
+            }
+            // Vendor keywords before the data block are
+            // ignored per spec, but only keyword-shaped
+            // ones: `NaN 0 0` is a data row that failed to
+            // parse, `GARBAGE !!!` is junk, and a near-miss
+            // of a known keyword (`DOMAIN_MINX`) looks
+            // authoritative while doing nothing — all were
+            // silently dropped (proof round 11).
+            _ => {
+                const KNOWN: [&str; 7] = [
+                    "TITLE",
+                    "LUT_3D_SIZE",
+                    "LUT_1D_SIZE",
+                    "LUT_1D_INPUT_RANGE",
+                    "LUT_3D_INPUT_RANGE",
+                    "DOMAIN_MIN",
+                    "DOMAIN_MAX",
+                ];
+                let upper = head.to_ascii_uppercase();
+                let keyword_shaped = head.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && head
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                let number_like = matches!(upper.as_str(), "NAN" | "INF" | "INFINITY");
+                let near_miss = KNOWN
+                    .iter()
+                    .any(|k| upper.starts_with(k) || k.starts_with(&upper));
+                let args_shaped = parts.all(|t| {
+                    t.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | ':')
+                    })
+                });
+                if !keyword_shaped || number_like || near_miss || !args_shaped {
+                    return Err(format!(
+                        "line {}: unrecognised keyword {head:?}",
+                        lineno + 1
+                    ));
+                }
+            }
         }
     }
     let size = size.ok_or("missing LUT_3D_SIZE")?;
@@ -530,8 +706,9 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
         ));
     }
     for ch in 0..3 {
-        if domain_max[ch] <= domain_min[ch] {
-            return Err("domain max must exceed domain min".into());
+        let span = domain_max[ch] - domain_min[ch];
+        if !(span > 0.0 && span.is_finite()) {
+            return Err("domain max must exceed domain min by a finite span".into());
         }
     }
     Ok(Lut3d {

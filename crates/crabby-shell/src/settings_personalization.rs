@@ -235,9 +235,10 @@ const ICON_EXTENSIONS: [&str; 5] = ["png", "svg", "ico", "icns", "webp"];
 
 /// Pure (no filesystem access) validation of a user/agent-supplied
 /// image path. Rules, all deliberate:
-/// * absolute (`/…`, `C:\…`, `\\server\…`) or `~/…` only — a relative
+/// * absolute (`/…`, `C:\…`) or `~/…` only — a relative
 ///   path would mean different files depending on the shell's CWD;
-/// * no `..` component, no URL scheme, no control characters — an
+/// * no UNC/network prefix (`//host/…`, `\\host\…`), no `..`
+///   component, no URL scheme, no control characters — an
 ///   agent must not be able to point the wallpaper at a network fetch
 ///   or walk out of a folder the user picked;
 /// * extension must be an image type the shell can plausibly decode.
@@ -282,12 +283,24 @@ pub fn validate_image_path(
         );
         return;
     }
+    // UNC/network paths (`//host/share`, `\\host\share`, and the
+    // mixed-slash spellings) are not local files: accepting one
+    // would let a wallpaper/icon point at a network fetch.
+    if p.starts_with("//") || p.starts_with("\\\\") || p.starts_with("/\\") || p.starts_with("\\/")
+    {
+        err(
+            errors,
+            field,
+            "network_path",
+            "network (UNC) paths are not allowed; pick a local file".into(),
+        );
+        return;
+    }
     let windows_abs = p.len() >= 3
         && p.as_bytes()[0].is_ascii_alphabetic()
         && p.as_bytes()[1] == b':'
         && (p.as_bytes()[2] == b'\\' || p.as_bytes()[2] == b'/');
-    let absolute =
-        p.starts_with('/') || p.starts_with("~/") || p.starts_with("\\\\") || windows_abs;
+    let absolute = p.starts_with('/') || p.starts_with("~/") || windows_abs;
     if !absolute {
         err(
             errors,
@@ -6938,5 +6951,21 @@ mod exec_tests {
         );
         assert_eq!(out.status, ExecStatus::Failed);
         assert!(out.message.contains("1/5 applied"), "{}", out.message);
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_wallpaper_unc_network_path_is_not_a_local_file() {
+        for path in [
+            "//evil.example/share/wall.png",
+            r"\\evil.example\share\wall.png",
+        ] {
+            let mut errors = Vec::new();
+            validate_image_path(&mut errors, "wallpaper", path, false);
+            assert!(!errors.is_empty(), "UNC/network path accepted: {path}");
+        }
     }
 }

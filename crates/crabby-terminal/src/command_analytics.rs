@@ -48,7 +48,9 @@ pub const DEFAULT_SLOW_MS: u64 = 5_000;
 
 /// One command block, reduced to what analytics may see.
 /// Construct directly or via [`BlockRecord::from_block`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` carries counts/lengths only, never command
+/// text (proof 16).
+#[derive(Clone, PartialEq, Eq)]
 pub struct BlockRecord {
     pub prompt_line: usize,
     /// Command text as reported by OSC 133;E. Consumed for
@@ -61,6 +63,22 @@ pub struct BlockRecord {
     pub duration_ms: Option<u64>,
     /// True once OSC 133;D (or the next prompt) closed it.
     pub finished: bool,
+}
+
+impl std::fmt::Debug for BlockRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockRecord")
+            .field("prompt_line", &self.prompt_line)
+            .field(
+                "command_chars",
+                &self.command.as_ref().map(|c| c.chars().count()),
+            )
+            .field("output_lines", &self.output_lines)
+            .field("exit_code", &self.exit_code)
+            .field("duration_ms", &self.duration_ms)
+            .field("finished", &self.finished)
+            .finish()
+    }
 }
 
 impl BlockRecord {
@@ -108,8 +126,9 @@ pub struct CommandReport {
     pub exit_codes: Vec<(i32, usize)>,
     pub other_exit_codes: usize,
     pub durations: Option<DurationStats>,
-    /// Indexes (into the analysed slice) of blocks at or
-    /// past the slow threshold, slowest first.
+    /// Indexes (into the caller's slice, even when input
+    /// truncation kept only the most recent blocks) of
+    /// blocks at or past the slow threshold, slowest first.
     pub slow_blocks: Vec<usize>,
     /// Longest run of consecutive failures (unknown/running
     /// blocks break a streak: they are not failures).
@@ -123,36 +142,62 @@ pub struct CommandReport {
     pub top_programs: Vec<(String, usize)>,
     /// Commands whose text carried a secret marker.
     pub redacted_commands: usize,
+    /// Input past [`MAX_BLOCKS`] was dropped; the report
+    /// covers only the most recent blocks (proof 16:
+    /// previously silent).
+    pub truncated_input: bool,
 }
 
 impl CommandReport {
-    /// One-line, agent-safe summary: counts only.
+    /// One-line, agent-safe summary: counts only. Forged
+    /// counts are clamped to the report's own total and
+    /// the permille to 1000 (proof 16).
     pub fn summary(&self) -> String {
-        let success = match self.success_permille {
-            Some(p) => format!("{}.{}% success", p / 10, p % 10),
-            None => "no exit codes reported".into(),
+        // proof21: counts were clamped to total independently
+        // (their sum could exceed it) and the forged permille
+        // / durations echoed verbatim, so a report could read
+        // "0 succeeded, 10 failed (100.0% success)". Clamp
+        // sequentially, derive the permille from the clamped
+        // counts, and bound durations by max_ms.
+        let succeeded = self.succeeded.min(self.total);
+        let failed = self.failed.min(self.total - succeeded);
+        let unknown = self.unknown_exit.min(self.total - succeeded - failed);
+        let known = succeeded + failed;
+        let success = if known > 0 {
+            let p = (succeeded as u64 * 1000 / known as u64) as u32;
+            format!("{}.{}% success", p / 10, p % 10)
+        } else {
+            "no exit codes reported".into()
         };
         let duration = match &self.durations {
-            Some(d) => format!(
-                ", median {} ms, p90 {} ms, {} slow",
-                d.median_ms,
-                d.p90_ms,
-                self.slow_blocks.len()
-            ),
+            Some(d) => {
+                let median = d.median_ms.min(d.max_ms);
+                let p90 = d.p90_ms.clamp(median, d.max_ms.max(median));
+                format!(
+                    ", median {} ms, p90 {} ms, {} slow",
+                    median,
+                    p90,
+                    self.slow_blocks.len().min(self.total).min(d.count)
+                )
+            }
             None => String::new(),
         };
-        format!(
+        let mut text = format!(
             "{} command(s): {} succeeded, {} failed, {} unknown exit ({}){}; \
              longest failure streak {}, current {}",
             self.total,
-            self.succeeded,
-            self.failed,
-            self.unknown_exit,
+            succeeded,
+            failed,
+            unknown,
             success,
             duration,
-            self.longest_failure_streak,
-            self.current_failure_streak
-        )
+            self.longest_failure_streak.min(self.total),
+            self.current_failure_streak.min(self.total)
+        );
+        if self.truncated_input {
+            text.push_str("; input truncated to most recent blocks");
+        }
+        text
     }
 }
 
@@ -164,65 +209,345 @@ const SECRET_MARKERS: &[&str] = &[
     "secret",
     "api_key",
     "apikey",
+    "api-key",
     "access_token",
     "auth_token",
+    "token",
     "bearer ",
+    "authorization",
     "private_key",
+    "private-key",
     "-----begin",
     "aws_secret",
     "client_secret",
     "credential",
+    "cookie",
+    "session_id",
+    "sessionid",
+    // Aligned with redact's keyword set (proof 19: these
+    // displayed verbatim through sanitize_command).
+    "passphrase",
+    "passcode",
+    "database_url",
+    "signing_key",
+    "access_key",
+    "auth_key",
+    "session_key",
+    "encryption_key",
+    "privatekey",
+    "accountkey",
+    "signature",
+    "basic ",
+    "x-auth",
+    "auth:",
 ];
+
+/// Command prefix examined by analytics extractors. Past
+/// this, extraction refuses / redacts instead of scanning
+/// (and lowercasing) an unbounded string (proof14 late
+/// audit).
+pub const MAX_ANALYSED_COMMAND_CHARS: usize = 8192;
 
 /// True when a command carries a secret marker. The check
 /// is substring-based and deliberately over-broad: a false
 /// redaction costs a program count, a false negative leaks.
+/// Bounded and allocation-free; a command past the examined
+/// cap is treated as secret-bearing (fail closed).
 pub fn contains_secret_marker(command: &str) -> bool {
-    let lower = command.to_ascii_lowercase();
-    SECRET_MARKERS.iter().any(|marker| lower.contains(marker))
+    let mut end = command.len();
+    for (i, (idx, _)) in command.char_indices().enumerate() {
+        if i == MAX_ANALYSED_COMMAND_CHARS {
+            end = idx;
+            break;
+        }
+    }
+    if end < command.len() {
+        return true;
+    }
+    // Normalise before scanning (proof 16 supplement):
+    // a hidden-format/control character inside the
+    // marker (`pass\u{200b}word=`) evaded the raw scan,
+    // then display sanitising removed it and showed the
+    // secret cleaned.
+    // Unicode whitespace normalises to ASCII space too
+    // (proof23): Bearer<NBSP> evaded "bearer ", then
+    // display sanitising collapsed it to a space.
+    let normalised: String = command
+        .chars()
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    let hay = normalised.as_bytes();
+    if SECRET_MARKERS.iter().any(|marker| {
+        let needle = marker.as_bytes();
+        hay.windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    }) {
+        return true;
+    }
+    credential_shape(&normalised)
+}
+
+/// Credential shapes carrying no marker word: URL
+/// userinfo with a password, `sshpass -p…`, and
+/// `-u user:pass` / `--user=user:pass` (proof 16
+/// supplement). Deliberately narrow: a bare `-u admin`
+/// or `ssh -p 22` is not a credential.
+fn credential_shape(command: &str) -> bool {
+    // Every URL in the command, not just the first
+    // (proof 19: a credentialed second URL leaked).
+    let mut rest = command;
+    while let Some((_, after)) = rest.split_once("://") {
+        let authority = after.split('/').next().unwrap_or(after);
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            if userinfo.contains(':') {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    for (i, token) in tokens.iter().enumerate() {
+        // Basename, not exact token: /usr/bin/sshpass is
+        // the same credential shape (proof 19).
+        if token.rsplit(['/', '\\']).next() == Some("sshpass")
+            && tokens[i + 1..]
+                .iter()
+                .any(|t| *t == "-p" || (t.starts_with("-p") && t.len() > 2))
+        {
+            return true;
+        }
+        if *token == "-u" || *token == "--user" {
+            if tokens.get(i + 1).is_some_and(|t| t.contains(':')) {
+                return true;
+            }
+        }
+        if let Some(value) = token
+            .strip_prefix("--user=")
+            .or_else(|| token.strip_prefix("-u").filter(|v| !v.is_empty()))
+        {
+            if value.contains(':') {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Wrappers skipped to find the real program (`sudo make`
 /// counts as `make`). Kept small and explicit.
 const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "command", "builtin", "exec", "nice", "time",
+    "sudo", "doas", "env", "command", "builtin", "exec", "nice", "time", "nohup", "stdbuf",
 ];
 
-/// Extract the program basename from a command line, or
-/// `None` when there is no usable token. Skips leading
-/// `VAR=value` assignments and wrappers; strips directory
-/// prefixes (`/usr/bin/git` → `git`, `.\build.ps1` →
-/// `build.ps1`); refuses tokens with shell metacharacters
-/// or control characters. Arguments are never returned.
-pub fn program_name(command: &str) -> Option<String> {
-    if contains_secret_marker(command) {
-        return None;
-    }
-    for token in command.split_whitespace() {
-        // VAR=value prefix (but a bare `=` or `=x` is not).
-        if let Some((name, _)) = token.split_once('=') {
-            if !name.is_empty()
+fn is_env_assignment(token: &str) -> bool {
+    match token.split_once('=') {
+        Some((name, _)) => {
+            !name.is_empty()
                 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && !name.chars().next().unwrap().is_ascii_digit()
-            {
-                continue;
+                && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// (boolean short flags, value-taking short flags,
+/// boolean long flags, value-taking long flags) per wrapper.
+/// Unknown wrapper flags refuse extraction rather than
+/// guessing the next token is the program.
+fn wrapper_flags(
+    wrapper: &str,
+) -> (
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+) {
+    match wrapper {
+        "sudo" => (
+            "ABbEHKnSsv",
+            "CcDghpRTtUu",
+            &[
+                "askpass",
+                "background",
+                "bell",
+                "preserve-env",
+                "set-home",
+                "non-interactive",
+                "stdin",
+                "shell",
+                "validate",
+                "remove-timestamp",
+                "reset-timestamp",
+                "list",
+            ],
+            &[
+                "close-from",
+                "chdir",
+                "group",
+                "host",
+                "prompt",
+                "chroot",
+                "command-timeout",
+                "type",
+                "other-user",
+                "user",
+            ],
+        ),
+        "doas" => ("Lns", "Cu", &[], &[]),
+        "env" => (
+            "i0",
+            "uCS",
+            &["ignore-environment", "null"],
+            &["unset", "chdir", "split-string"],
+        ),
+        "command" => ("pvV", "", &[], &[]),
+        "exec" => ("cl", "a", &[], &[]),
+        "nice" => ("", "n", &[], &["adjustment"]),
+        "time" => ("pv", "fo", &["portable", "verbose"], &["format", "output"]),
+        "stdbuf" => ("", "ioe", &[], &["input", "output", "error"]),
+        _ => ("", "", &[], &[]),
+    }
+}
+
+/// Shared program extractor for both analytics modules.
+/// Skips leading `NAME=value` assignments and wrappers
+/// (consuming known wrapper flag values), strips directory
+/// prefixes, and refuses assignment-shaped secrets, leading
+/// dashes, controls/spoof-format, shell metacharacters, and
+/// overlong names instead of truncating them.
+pub(crate) fn extract_program(command: &str) -> Option<String> {
+    // Bounded examined prefix; a token cut by the cap is
+    // incomplete and must not be guessed at.
+    let mut prefix_end = command.len();
+    for (i, (idx, _)) in command.char_indices().enumerate() {
+        if i == MAX_ANALYSED_COMMAND_CHARS {
+            prefix_end = idx;
+            break;
+        }
+    }
+    let prefix = &command[..prefix_end];
+    let truncated = prefix_end < command.len();
+    let tokens: Vec<&str> = prefix.split_whitespace().collect();
+    let mut i = 0usize;
+    let mut steps = 0usize;
+    while i < tokens.len() {
+        steps += 1;
+        if steps > 64 {
+            return None;
+        }
+        if truncated && i + 1 == tokens.len() && !prefix.ends_with(char::is_whitespace) {
+            return None;
+        }
+        let raw_token = tokens[i];
+        let token = raw_token.trim_matches(|c| c == '"' || c == '\'');
+        i += 1;
+        if token.is_empty() {
+            continue;
+        }
+        // An assignment whose quoted value does not close
+        // within the token (`FOO="a b" prog`) must not
+        // invent a program from inside the value
+        // (proof 16 supplement).
+        if let Some((_, value)) = raw_token.split_once('=') {
+            let opens = value.starts_with('"') || value.starts_with('\'');
+            let quote = value.chars().next().unwrap_or(' ');
+            if opens && !(value.len() > 1 && value.ends_with(quote)) {
+                return None;
             }
+        }
+        if is_env_assignment(token) {
+            continue;
+        }
+        if token.contains('=') || token.starts_with('-') {
+            return None;
         }
         let base = token
             .rsplit(['/', '\\'])
             .next()
             .unwrap_or(token)
             .trim_matches(|c| c == '"' || c == '\'');
+        let base = base.strip_suffix(".exe").unwrap_or(base);
         if base.is_empty() {
+            return None;
+        }
+        let wrapper = base.to_ascii_lowercase();
+        if WRAPPERS.contains(&wrapper.as_str()) {
+            let (bool_short, value_short, bool_long, value_long) = wrapper_flags(&wrapper);
+            // Consume wrapper options / assignments.
+            loop {
+                let Some(&raw) = tokens.get(i) else {
+                    return None;
+                };
+                if truncated && i + 1 == tokens.len() && !prefix.ends_with(char::is_whitespace) {
+                    return None;
+                }
+                let next = raw.trim_matches(|c| c == '"' || c == '\'');
+                if next == "--" {
+                    i += 1;
+                    break;
+                }
+                if is_env_assignment(next) {
+                    i += 1;
+                    continue;
+                }
+                if let Some(long) = next.strip_prefix("--") {
+                    let (name, attached) = match long.split_once('=') {
+                        Some((name, value)) => (name, Some(value)),
+                        None => (long, None),
+                    };
+                    if bool_long.contains(&name) && attached.is_none() {
+                        i += 1;
+                    } else if value_long.contains(&name) {
+                        i += 1;
+                        if attached.is_none() {
+                            if i >= tokens.len() {
+                                return None;
+                            }
+                            i += 1;
+                        }
+                    } else {
+                        return None;
+                    }
+                    continue;
+                }
+                if next.starts_with('-') && next.len() > 1 {
+                    let cluster: Vec<char> = next[1..].chars().collect();
+                    let mut consumed_value = false;
+                    let mut valid = true;
+                    for (j, flag) in cluster.iter().enumerate() {
+                        if bool_short.contains(*flag) {
+                            continue;
+                        }
+                        if value_short.contains(*flag) {
+                            if j + 1 == cluster.len() {
+                                // Value is the next token.
+                                if i + 1 >= tokens.len() {
+                                    return None;
+                                }
+                                consumed_value = true;
+                            }
+                            break;
+                        }
+                        valid = false;
+                        break;
+                    }
+                    if !valid {
+                        return None;
+                    }
+                    i += 1;
+                    if consumed_value {
+                        i += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
             continue;
         }
-        if WRAPPERS.contains(&base) {
-            continue;
-        }
-        // A program name is a plain word; anything with
-        // shell syntax is not a name we will retain.
         if base.chars().any(|c| {
             c.is_control()
+                || crate::proof3::is_spoof_format(c)
                 || matches!(
                     c,
                     ';' | '|'
@@ -239,17 +564,29 @@ pub fn program_name(command: &str) -> Option<String> {
                         | '?'
                         | '~'
                         | '#'
+                        | '='
+                        | '"'
+                        | '\''
                 )
         }) {
             return None;
         }
-        // Cap length: a 500-char "program" is data, not a name.
         if base.chars().count() > 64 {
             return None;
         }
         return Some(base.to_string());
     }
     None
+}
+
+/// Extract the program basename from a command line, or
+/// `None` when there is no usable token. Secret-marker
+/// commands refuse wholesale; arguments are never returned.
+pub fn program_name(command: &str) -> Option<String> {
+    if contains_secret_marker(command) {
+        return None;
+    }
+    extract_program(command)
 }
 
 /// Analyse blocks with the default slow threshold.
@@ -260,8 +597,12 @@ pub fn analyse(blocks: &[BlockRecord]) -> CommandReport {
 /// Analyse blocks; `slow_ms` is the slow-block threshold.
 /// Input past [`MAX_BLOCKS`] keeps the most recent blocks.
 pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
-    let blocks = if blocks.len() > MAX_BLOCKS {
-        &blocks[blocks.len() - MAX_BLOCKS..]
+    let truncated_input = blocks.len() > MAX_BLOCKS;
+    // slow_blocks indexes must name blocks in the caller's
+    // slice, not the truncated tail (proof 20).
+    let index_offset = blocks.len().saturating_sub(MAX_BLOCKS);
+    let blocks = if truncated_input {
+        &blocks[index_offset..]
     } else {
         blocks
     };
@@ -283,6 +624,7 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
         max_output_lines: 0,
         top_programs: Vec::new(),
         redacted_commands: 0,
+        truncated_input,
     };
     let mut exit_counts: BTreeMap<i32, usize> = BTreeMap::new();
     let mut program_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -295,7 +637,13 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
         } else {
             report.running_or_input += 1;
         }
-        match block.exit_code {
+        // A running block's forged exit code/duration is
+        // not a result (proof 19).
+        match if block.finished {
+            block.exit_code
+        } else {
+            None
+        } {
             Some(0) => {
                 report.succeeded += 1;
                 streak = 0;
@@ -313,10 +661,10 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
                 streak = 0;
             }
         }
-        if let Some(ms) = block.duration_ms {
+        if let Some(ms) = block.duration_ms.filter(|_| block.finished) {
             durations.push(ms);
             if ms >= slow_ms {
-                report.slow_blocks.push(index);
+                report.slow_blocks.push(index + index_offset);
             }
         }
         if let Some(lines) = block.output_lines {
@@ -344,7 +692,9 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
     let mut codes: Vec<(i32, usize)> = exit_counts.into_iter().collect();
     codes.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     if codes.len() > MAX_EXIT_CODES {
-        report.other_exit_codes = codes[MAX_EXIT_CODES..].iter().map(|(_, n)| n).sum();
+        report.other_exit_codes = codes[MAX_EXIT_CODES..]
+            .iter()
+            .fold(0usize, |a, (_, n)| a.saturating_add(*n));
         codes.truncate(MAX_EXIT_CODES);
     }
     report.exit_codes = codes;
@@ -352,7 +702,7 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
     if !durations.is_empty() {
         durations.sort_unstable();
         let count = durations.len();
-        let total: u64 = durations.iter().sum();
+        let total: u64 = durations.iter().fold(0u64, |a, &d| a.saturating_add(d));
         let quantile = |permille: usize| -> u64 {
             // Nearest-rank, clamped into range.
             let rank = (permille * count).div_ceil(1000).max(1).min(count);
@@ -363,7 +713,10 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
             total_ms: total,
             min_ms: durations[0],
             max_ms: durations[count - 1],
-            mean_ms: total / count as u64,
+            // u128 mean (proof24): saturating total halved
+            // the mean of maximal durations.
+            mean_ms: (durations.iter().map(|&d| u128::from(d)).sum::<u128>() / count as u128)
+                as u64,
             median_ms: quantile(500),
             p90_ms: quantile(900),
         });
@@ -371,9 +724,9 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
 
     // Slow blocks slowest-first (ties by index).
     report.slow_blocks.sort_by(|&a, &b| {
-        blocks[b]
+        blocks[b - index_offset]
             .duration_ms
-            .cmp(&blocks[a].duration_ms)
+            .cmp(&blocks[a - index_offset].duration_ms)
             .then(a.cmp(&b))
     });
 

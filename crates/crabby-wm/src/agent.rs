@@ -132,12 +132,21 @@ impl AgentApi {
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        // Audit is a read like any other (proof23).
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
 
     /// Audit entries dropped because the trail hit its bound.
     pub fn audit_dropped(&self) -> usize {
-        self.audit_dropped
+        if self.permissions.can_read {
+            self.audit_dropped
+        } else {
+            0
+        }
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
@@ -433,14 +442,15 @@ impl AgentApi {
             );
             Ok(())
         } else {
-            self.log(
-                now,
-                "focus",
-                format!("no window {id}"),
-                false,
-                "no state changed",
-            );
-            Err(format!("no window {id}"))
+            // Exists but on a hidden workspace is a different
+            // refusal from no such window; say which.
+            let reason = if self.wm.window(id).is_some() {
+                format!("window {id} is on a hidden workspace; switch to it first")
+            } else {
+                format!("no window {id}")
+            };
+            self.log(now, "focus", reason.clone(), false, "no state changed");
+            Err(reason)
         }
     }
 
@@ -726,10 +736,13 @@ mod tests {
         let id = api.wm.windows[0].id;
         assert!(api.focus(id, 1).is_err());
         assert!(api.close(id, true, 1).is_err());
-        // Denied control attempts are audited.
+        // Denied control attempts are audited (audit read
+        // itself needs can_read, proof23).
+        assert!(api.audit().is_empty());
+        assert!(api.actions().iter().all(|a| !a.allowed));
+        api.permissions.can_read = true;
         assert_eq!(api.audit().len(), 2);
         assert!(api.audit().iter().all(|a| !a.ok));
-        assert!(api.actions().iter().all(|a| !a.allowed));
     }
 
     #[test]
@@ -865,5 +878,19 @@ mod tests {
         let last = api.audit().last().unwrap();
         assert!(last.ok);
         assert!(!last.detail.contains(&title));
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    use crate::model::demo_wm;
+    #[test]
+    fn proof23_audit_reads_gated_by_can_read() {
+        let mut api = AgentApi::new(demo_wm(), AgentPermissions::default());
+        let id = api.wm.windows[0].id;
+        let _ = api.focus(id, 1);
+        assert!(api.audit().is_empty(), "audit readable without can_read");
+        assert_eq!(api.audit_dropped(), 0);
     }
 }

@@ -105,6 +105,12 @@ pub const MAX_QMC_POINTS: usize = 1_000_000;
 pub const MAX_QMC_DIM: usize = 16;
 /// QMC replication cap for error estimates.
 pub const MAX_QMC_REPLICATES: usize = 256;
+/// Combined work budget for product-shaped calls
+/// (particles x observations, GP grid combos x n^3,
+/// QMC points x dim x replicates, discrepancy n^2 x dim).
+/// The per-dimension caps alone admit e.g. 200k particles
+/// over 100k observations = 2e10 particle-steps.
+pub const MAX_LEAP16_WORK: u128 = 64_000_000;
 
 fn finite(x: f64) -> bool {
     x.is_finite()
@@ -123,8 +129,10 @@ const LP_EPS: f64 = 1e-9;
 
 /// Result of a simultaneous complex root finder: every root
 /// (sorted by real then imaginary part), how many sweeps ran,
-/// the worst residual `|p(root)|`, and whether the correction
-/// tolerance was met inside the budget.
+/// the worst residual `|p(root)|` for the coefficient-
+/// normalised polynomial (coefficients scaled by a power of
+/// two so their largest magnitude is O(1)), and whether the
+/// correction tolerance was met inside the budget.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComplexRootSet {
     pub roots: Vec<Complex>,
@@ -268,6 +276,293 @@ fn root_starts(coeffs: &[Complex], degree: usize) -> Option<Vec<Complex>> {
     Some(starts)
 }
 
+/// Scaled-complex simultaneous iteration for polynomials
+/// whose coefficient exponent range defeats every single
+/// variable rescaling (roots at disparate magnitudes, e.g.
+/// x^2 - 1e300 x + 1 with roots 1e300 and 1e-300: endpoint
+/// balancing is a no-op and normalisation flushes both
+/// endpoints). Coefficients, iterates and corrections are
+/// pairs of `ScaledFloat`s, so no intermediate flushes or
+/// overflows; starting magnitudes come from the Newton
+/// polygon (upper hull of (i, log2|a_i|): a segment of
+/// slope s and horizontal length L gives L roots of
+/// magnitude 2^-s). Zero roots are factored out first.
+/// The reported residual is term-scaled,
+/// max |p(r)| / max_j |a_j r^j|, since the plain residual
+/// of the unnormalised polynomial is not representable.
+fn scaled_simultaneous_roots(
+    coeffs: &[Complex],
+    max_iterations: usize,
+    aberth: bool,
+) -> Option<ComplexRootSet> {
+    use crate::numeric::ScaledFloat;
+    #[derive(Clone, Copy)]
+    struct Sc {
+        re: ScaledFloat,
+        im: ScaledFloat,
+    }
+    impl Sc {
+        fn zero() -> Sc {
+            Sc {
+                re: ScaledFloat::zero(),
+                im: ScaledFloat::zero(),
+            }
+        }
+        fn is_zero(self) -> bool {
+            self.re.is_zero() && self.im.is_zero()
+        }
+        fn add(self, o: Sc) -> Sc {
+            Sc {
+                re: self.re.add(o.re),
+                im: self.im.add(o.im),
+            }
+        }
+        fn sub(self, o: Sc) -> Sc {
+            Sc {
+                re: self.re.sub(o.re),
+                im: self.im.sub(o.im),
+            }
+        }
+        fn mul(self, o: Sc) -> Sc {
+            Sc {
+                re: self.re.mul(o.re).sub(self.im.mul(o.im)),
+                im: self.re.mul(o.im).add(self.im.mul(o.re)),
+            }
+        }
+        fn div(self, o: Sc) -> Option<Sc> {
+            let denom = o.re.mul(o.re).add(o.im.mul(o.im));
+            if denom.is_zero() {
+                return None;
+            }
+            let num = self.mul(Sc {
+                re: o.re,
+                im: o.im.neg(),
+            });
+            Some(Sc {
+                re: num.re.div(denom),
+                im: num.im.div(denom),
+            })
+        }
+        fn abs_sq(self) -> ScaledFloat {
+            self.re.mul(self.re).add(self.im.mul(self.im))
+        }
+    }
+    let first = coeffs.iter().position(|c| c.abs() > 0.0)?;
+    let zero_roots = first;
+    let poly: Vec<Sc> = coeffs[first..]
+        .iter()
+        .map(|c| Sc {
+            re: ScaledFloat::from_f64(c.re),
+            im: ScaledFloat::from_f64(c.im),
+        })
+        .collect();
+    let degree = poly.len() - 1;
+    if degree == 0 {
+        let roots = vec![Complex::new(0.0, 0.0)?; zero_roots];
+        return Some(ComplexRootSet {
+            roots,
+            iterations: 0,
+            max_residual: 0.0,
+            converged: true,
+        });
+    }
+    // Newton polygon upper hull of (i, log2|a_i|).
+    let points: Vec<(i64, f64)> = poly
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.is_zero())
+        .map(|(i, c)| {
+            (
+                i as i64,
+                c.abs_sq().sqrt().ln_abs() / std::f64::consts::LN_2,
+            )
+        })
+        .collect();
+    let mut hull: Vec<(i64, f64)> = Vec::new();
+    for pt in points {
+        while hull.len() >= 2 {
+            let (x1, y1) = hull[hull.len() - 2];
+            let (x2, y2) = hull[hull.len() - 1];
+            // Pop the middle point when slope(x1,x2) <=
+            // slope(x2,pt): upper-hull slopes must decrease.
+            if (y2 - y1) * (pt.0 - x2) as f64 <= (pt.1 - y2) * (x2 - x1) as f64 {
+                hull.pop();
+            } else {
+                break;
+            }
+        }
+        hull.push(pt);
+    }
+    let mut starts: Vec<Sc> = Vec::with_capacity(degree);
+    for seg in hull.windows(2) {
+        let (x1, y1) = seg[0];
+        let (x2, y2) = seg[1];
+        let slope = (y2 - y1) / (x2 - x1) as f64;
+        let log_mag = -slope;
+        for _ in 0..(x2 - x1) {
+            let k = starts.len();
+            let angle = 0.7 + 2.399_963_229_728_653 * k as f64;
+            let int_part = log_mag.floor();
+            let frac = log_mag - int_part;
+            let mag = ScaledFloat::from_f64(frac.exp2()).shifted(int_part as i64);
+            starts.push(Sc {
+                re: mag.mul_f64(angle.cos()),
+                im: mag.mul_f64(angle.sin()),
+            });
+        }
+    }
+    if starts.len() != degree {
+        return None;
+    }
+    let eval = |coeffs: &[Sc], z: Sc| {
+        let mut acc = Sc::zero();
+        for c in coeffs.iter().rev() {
+            acc = acc.mul(z).add(*c);
+        }
+        acc
+    };
+    let derivative: Vec<Sc> = poly
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, c)| Sc {
+            re: c.re.mul_f64(i as f64),
+            im: c.im.mul_f64(i as f64),
+        })
+        .collect();
+    let lead = poly[degree];
+    // Term-scaled residual |p(r)| / max_j |a_j r^j|: the
+    // convergence gate below, and the reported residual.
+    let term_scaled_residual = |r: &Sc| -> f64 {
+        let p = eval(&poly, *r);
+        let mut term_max = ScaledFloat::zero();
+        let mut power = Sc {
+            re: ScaledFloat::from_f64(1.0),
+            im: ScaledFloat::zero(),
+        };
+        for c in &poly {
+            let term = c.mul(power).abs_sq().sqrt();
+            if term.cmp_abs(term_max) == std::cmp::Ordering::Greater {
+                term_max = term;
+            }
+            power = power.mul(*r);
+        }
+        if term_max.is_zero() {
+            0.0
+        } else {
+            p.abs_sq()
+                .sqrt()
+                .div(term_max)
+                .to_f64()
+                .unwrap_or(f64::INFINITY)
+        }
+    };
+    let mut z = starts;
+    let mut converged = false;
+    let mut iterations = 0usize;
+    for sweep in 0..max_iterations {
+        iterations = sweep + 1;
+        let mut next = z.clone();
+        let mut max_correction = 0.0f64;
+        for i in 0..degree {
+            let p = eval(&poly, z[i]);
+            if p.is_zero() {
+                continue;
+            }
+            let correction = if aberth {
+                let dp = eval(&derivative, z[i]);
+                if dp.is_zero() {
+                    // Perturb off the critical point,
+                    // relative to the iterate magnitude.
+                    Sc {
+                        re: z[i].re.mul_f64(1e-8),
+                        im: z[i].im.mul_f64(-1e-8),
+                    }
+                } else {
+                    let w = p.div(dp)?;
+                    let mut sum = Sc::zero();
+                    for (j, zj) in z.iter().enumerate() {
+                        if j != i {
+                            let diff = z[i].sub(*zj);
+                            if diff.is_zero() {
+                                return None;
+                            }
+                            sum = sum.add(
+                                Sc {
+                                    re: ScaledFloat::from_f64(1.0),
+                                    im: ScaledFloat::zero(),
+                                }
+                                .div(diff)?,
+                            );
+                        }
+                    }
+                    let denom = Sc {
+                        re: ScaledFloat::from_f64(1.0),
+                        im: ScaledFloat::zero(),
+                    }
+                    .sub(w.mul(sum));
+                    if denom.is_zero() {
+                        w
+                    } else {
+                        w.div(denom)?
+                    }
+                }
+            } else {
+                let mut denom = lead;
+                for (j, zj) in z.iter().enumerate() {
+                    if j != i {
+                        let diff = z[i].sub(*zj);
+                        if diff.is_zero() {
+                            return None;
+                        }
+                        denom = denom.mul(diff);
+                    }
+                }
+                p.div(denom)?
+            };
+            next[i] = z[i].sub(correction);
+            let ratio = correction
+                .abs_sq()
+                .div(z[i].abs_sq())
+                .sqrt()
+                .to_f64()
+                .unwrap_or(f64::INFINITY);
+            max_correction = max_correction.max(ratio);
+        }
+        z = next;
+        if max_correction < 1e-13 && z.iter().all(|r| term_scaled_residual(r) <= 1e-10) {
+            // Correction size alone is not convergence: a
+            // stalled iterate can have tiny corrections and
+            // a large residual (false-ready converged,
+            // proof20). The term-scaled residual is the
+            // backward-error check.
+            converged = true;
+            break;
+        }
+    }
+    // Term-scaled residual and f64 roots.
+    let mut max_residual = 0.0f64;
+    let mut roots: Vec<Complex> = Vec::with_capacity(degree + zero_roots);
+    for _ in 0..zero_roots {
+        roots.push(Complex::new(0.0, 0.0)?);
+    }
+    for r in &z {
+        let residual = term_scaled_residual(r);
+        if !finite(residual) {
+            return None;
+        }
+        max_residual = max_residual.max(residual);
+        roots.push(Complex::new(r.re.to_f64()?, r.im.to_f64()?)?);
+    }
+    sort_roots(&mut roots);
+    Some(ComplexRootSet {
+        roots,
+        iterations,
+        max_residual,
+        converged,
+    })
+}
+
 /// Shared driver: `step` computes one simultaneous correction
 /// per root from the current approximations.
 fn simultaneous_roots(
@@ -288,6 +583,118 @@ fn simultaneous_roots(
         let root = coeffs[0].mul(Complex::new(-1.0, 0.0)?)?.div(coeffs[1])?;
         return root_set(&coeffs, vec![root], 0, true);
     }
+    // Factor exact zero roots out first (as the scaled path
+    // does): an iterate approaching a zero root has
+    // term-scaled residual ~1 until it underflows to exactly
+    // 0, and the absolute correction floor below declared
+    // x(x^2 - 1e16 x + 1) converged with the 1e-16 root
+    // resolved only to ~1e-12 and max_residual 0.55
+    // (proof20). The reported residual is the reduced
+    // polynomial's, matching the scaled path.
+    if coeffs[0].abs() == 0.0 {
+        let zero_roots = coeffs.iter().take_while(|c| c.abs() == 0.0).count();
+        if zero_roots == degree {
+            let roots = vec![Complex::new(0.0, 0.0)?; degree];
+            return root_set(&coeffs, roots, 0, true);
+        }
+        let mut set = simultaneous_roots(&coeffs[zero_roots..], max_iterations, aberth)?;
+        for _ in 0..zero_roots {
+            set.roots.push(Complex::new(0.0, 0.0)?);
+        }
+        sort_roots(&mut set.roots);
+        return Some(set);
+    }
+    // Normalise coefficients by a power of two (exact):
+    // roots are unchanged, but Horner evaluation at the
+    // starting points overflowed for 1e308-scale
+    // coefficients whose roots are O(1). When the coefficient
+    // exponent range is wider than ~900 binades that
+    // normalisation flushes the small end to zero (1e308 x^2
+    // + 1e-308 became x^2), so first rescale the variable
+    // x = 2^t y with t balancing the endpoint coefficients
+    // (b_i = a_i 2^(i t)); roots are scaled back at the end.
+    // A nonzero coefficient that still flushes after both
+    // scalings (roots at disparate magnitudes, where no
+    // single variable rescaling helps) goes to the
+    // scaled-arithmetic iteration rather than solving a
+    // different polynomial or refusing representable roots.
+    // Wide exponent ranges go straight to the scaled
+    // iteration: even when nothing flushes, the Cauchy
+    // starting radius is ~the largest root magnitude and
+    // Horner evaluation there overflows f64 (cubic with
+    // roots 1e300, 1, 1e-300 refused). The scaled path's
+    // residual is term-scaled (see its doc comment).
+    {
+        use crate::numeric::ScaledFloat;
+        let exps: Vec<i64> = coeffs
+            .iter()
+            .filter(|c| c.abs() > 0.0)
+            .map(|c| ScaledFloat::from_f64(c.abs()).exponent())
+            .collect();
+        let lo = exps.iter().min().copied().unwrap_or(0);
+        let hi = exps.iter().max().copied().unwrap_or(0);
+        if hi - lo > 200 {
+            return scaled_simultaneous_roots(&coeffs, max_iterations, aberth);
+        }
+    }
+    let original = coeffs.clone();
+    let scaled_attempt = {
+        use crate::numeric::ScaledFloat;
+        let mag_exp = |c: &Complex| ScaledFloat::from_f64(c.abs()).exponent();
+        let exps: Vec<Option<i64>> = coeffs
+            .iter()
+            .map(|c| (c.abs() > 0.0).then(|| mag_exp(c)))
+            .collect();
+        let lo = exps.iter().flatten().min().copied().unwrap_or(0);
+        let hi = exps.iter().flatten().max().copied().unwrap_or(0);
+        let var_exp = if hi - lo > 900 {
+            let first = exps.iter().position(|e| e.is_some()).unwrap_or(0);
+            let e_first = exps[first].unwrap_or(0);
+            let e_lead = exps[degree].unwrap_or(0);
+            // t = (e_first - e_lead) / (degree - first),
+            // rounded to nearest.
+            let num = e_first - e_lead;
+            let den = (degree - first) as i64;
+            (num + den / 2 * num.signum()) / den
+        } else {
+            0
+        };
+        let shifted: Vec<(ScaledFloat, ScaledFloat)> = coeffs
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                (
+                    ScaledFloat::from_f64(c.re).shifted(i as i64 * var_exp),
+                    ScaledFloat::from_f64(c.im).shifted(i as i64 * var_exp),
+                )
+            })
+            .collect();
+        let max_exp = shifted
+            .iter()
+            .flat_map(|(re, im)| [re.exponent(), im.exponent()])
+            .max()
+            .unwrap_or(0);
+        let mut scaled = Vec::with_capacity(coeffs.len());
+        let mut flushed = false;
+        for (i, (re, im)) in shifted.into_iter().enumerate() {
+            let re = re.shifted(-max_exp).to_f64()?;
+            let im = im.shifted(-max_exp).to_f64()?;
+            if coeffs[i].abs() > 0.0 && re == 0.0 && im == 0.0 {
+                flushed = true;
+                break;
+            }
+            scaled.push(Complex::new(re, im)?);
+        }
+        if flushed {
+            None
+        } else {
+            Some((scaled, var_exp))
+        }
+    };
+    let (coeffs, var_exp) = match scaled_attempt {
+        Some(pair) => pair,
+        None => return scaled_simultaneous_roots(&original, max_iterations, aberth),
+    };
     let lead = coeffs[degree];
     let derivative = cpoly_derivative(&coeffs)?;
     let mut z = root_starts(&coeffs, degree)?;
@@ -350,11 +757,54 @@ fn simultaneous_roots(
         }
         z = next;
         if max_correction < 1e-12 {
-            converged = true;
-            break;
+            // Correction size alone is not convergence: the
+            // 1 + |z| scale is an absolute 1e-12 floor, so a
+            // root at 1e-16 beside one at 1e16 declared
+            // convergence while ~1e-12 away (proof20). Gate
+            // on the term-scaled residual |p(z)| /
+            // max_j |a_j z^j| (backward error) as well, and
+            // keep iterating while it is large.
+            use crate::numeric::ScaledFloat;
+            let residual_ok = z.iter().all(|root| {
+                let Some(p) = cpoly_eval(&coeffs, *root) else {
+                    return false;
+                };
+                let mut term_max = ScaledFloat::zero();
+                let mut power = ScaledFloat::from_f64(1.0);
+                let z_abs = ScaledFloat::from_f64(root.abs());
+                for c in &coeffs {
+                    let term = ScaledFloat::from_f64(c.abs()).mul(power);
+                    if term.cmp_abs(term_max) == std::cmp::Ordering::Greater {
+                        term_max = term;
+                    }
+                    power = power.mul(z_abs);
+                }
+                !term_max.is_zero()
+                    && ScaledFloat::from_f64(p.abs())
+                        .div(term_max)
+                        .to_f64()
+                        .is_some_and(|ratio| ratio <= 1e-10)
+            });
+            if residual_ok {
+                converged = true;
+                break;
+            }
         }
     }
-    root_set(&coeffs, z, iterations, converged)
+    let mut set = root_set(&coeffs, z, iterations, converged)?;
+    if var_exp != 0 {
+        // Undo x = 2^t y (exact power-of-two scaling; a root
+        // past the f64 range refuses).
+        use crate::numeric::ScaledFloat;
+        for r in &mut set.roots {
+            *r = Complex::new(
+                ScaledFloat::from_f64(r.re).shifted(var_exp).to_f64()?,
+                ScaledFloat::from_f64(r.im).shifted(var_exp).to_f64()?,
+            )?;
+        }
+        sort_roots(&mut set.roots);
+    }
+    Some(set)
 }
 
 /// All complex roots by Durand–Kerner simultaneous iteration.
@@ -561,7 +1011,10 @@ fn basis_inverse(a: &[Vec<f64>], basis: &[usize]) -> Option<Vec<Vec<f64>>> {
                 .partial_cmp(&aug[r2][col].abs())
                 .unwrap_or(std::cmp::Ordering::Equal)
         })?;
-        if aug[pivot][col].abs() < 1e-12 {
+        // Relative pivot threshold: an absolute 1e-12
+        // declared a basis of 1e-13-scale columns singular.
+        let col_scale = (col..m).map(|r| aug[r][col].abs()).fold(0.0, f64::max);
+        if aug[pivot][col].abs() <= 1e-12 * col_scale || col_scale == 0.0 {
             return None;
         }
         aug.swap(col, pivot);
@@ -612,7 +1065,7 @@ fn revised_simplex(
     let n = c.len();
     if m == 0 {
         // No constraints: optimal iff no positive cost remains.
-        return if c.iter().zip(forbidden).any(|(cj, f)| !f && *cj > LP_EPS) {
+        return if c.iter().zip(forbidden).any(|(cj, f)| !f && *cj > 0.0) {
             Some(SimplexOutcome::Unbounded)
         } else {
             Some(SimplexOutcome::Optimal)
@@ -647,12 +1100,16 @@ fn revised_simplex(
             if forbidden[j] || basis.contains(&j) {
                 continue;
             }
-            let rc = c[j]
-                - y.iter()
-                    .zip(a.iter())
-                    .map(|(yi, row)| yi * row[j])
-                    .sum::<f64>();
-            if rc > LP_EPS {
+            let mut rc = c[j];
+            let mut rc_scale = c[j].abs();
+            for (yi, row) in y.iter().zip(a.iter()) {
+                let term = yi * row[j];
+                rc -= term;
+                rc_scale += term.abs();
+            }
+            // Relative threshold: absolute LP_EPS made a
+            // 1e-12 objective look already-optimal at x=0.
+            if rc > LP_EPS * rc_scale {
                 entering = Some(j);
                 break;
             }
@@ -674,9 +1131,13 @@ fn revised_simplex(
             return None;
         }
         // Ratio test; Bland leaving among ties.
+        // Relative direction threshold: absolute LP_EPS
+        // made a 1e-12 constraint row look like it never
+        // binds (false Unbounded).
+        let d_scale = d.iter().map(|v| v.abs()).fold(0.0, f64::max);
         let mut best_ratio = f64::INFINITY;
         for i in 0..m {
-            if d[i] > LP_EPS {
+            if d[i] > LP_EPS * d_scale {
                 best_ratio = best_ratio.min(xb[i].max(0.0) / d[i]);
             }
         }
@@ -685,7 +1146,9 @@ fn revised_simplex(
         }
         let mut leaving: Option<usize> = None;
         for i in 0..m {
-            if d[i] > LP_EPS && (xb[i].max(0.0) / d[i] - best_ratio).abs() <= 1e-9 {
+            if d[i] > LP_EPS * d_scale
+                && (xb[i].max(0.0) / d[i] - best_ratio).abs() <= 1e-9 * best_ratio.max(1e-300)
+            {
                 match leaving {
                     None => leaving = Some(i),
                     Some(prev) if basis[i] < basis[prev] => leaving = Some(i),
@@ -748,6 +1211,9 @@ pub fn solve_general_lp(lp: &GeneralLp) -> Option<TwoPhaseLpSolution> {
     // Append slack / surplus / artificial columns.
     let mut basis: Vec<usize> = Vec::with_capacity(m0);
     let mut artificial: Vec<bool> = vec![false; n_exp];
+    // Constraint each artificial column was created for;
+    // its value is measured in that row's units.
+    let mut artificial_row: Vec<Option<usize>> = vec![None; n_exp];
     let mut next_col = n_exp;
     for i in 0..m0 {
         match senses[i] {
@@ -757,6 +1223,7 @@ pub fn solve_general_lp(lp: &GeneralLp) -> Option<TwoPhaseLpSolution> {
                 }
                 a[i][next_col] = 1.0;
                 artificial.push(false);
+                artificial_row.push(None);
                 basis.push(next_col);
                 next_col += 1;
             }
@@ -769,6 +1236,8 @@ pub fn solve_general_lp(lp: &GeneralLp) -> Option<TwoPhaseLpSolution> {
                 a[i][next_col + 1] = 1.0;
                 artificial.push(false);
                 artificial.push(true);
+                artificial_row.push(None);
+                artificial_row.push(Some(i));
                 basis.push(next_col + 1);
                 next_col += 2;
             }
@@ -778,6 +1247,7 @@ pub fn solve_general_lp(lp: &GeneralLp) -> Option<TwoPhaseLpSolution> {
                 }
                 a[i][next_col] = 1.0;
                 artificial.push(true);
+                artificial_row.push(Some(i));
                 basis.push(next_col);
                 next_col += 1;
             }
@@ -808,24 +1278,42 @@ pub fn solve_general_lp(lp: &GeneralLp) -> Option<TwoPhaseLpSolution> {
             SimplexOutcome::Unbounded => return None,
         }
         let binv = basis_inverse(&a, &basis)?;
-        let artificial_sum: f64 = basis
+        let xb: Vec<f64> = binv
             .iter()
-            .enumerate()
-            .filter(|(_, &bj)| artificial[bj])
-            .map(|(i, _)| {
-                binv[i]
-                    .iter()
-                    .zip(&rhs)
-                    .map(|(u, v)| u * v)
-                    .sum::<f64>()
-                    .max(0.0)
-            })
-            .sum();
-        if !finite(artificial_sum) {
+            .map(|row| row.iter().zip(&rhs).map(|(u, v)| u * v).sum())
+            .collect();
+        if !all_finite(&xb) {
             return None;
         }
-        if artificial_sum > 1e-7 {
-            return Some(empty_solution(GeneralLpStatus::Infeasible, iterations));
+        let mut x_std = vec![0.0; n_std];
+        for (i, &bj) in basis.iter().enumerate() {
+            x_std[bj] = xb[i];
+        }
+        // Per-constraint tolerance: each artificial is
+        // measured against its own row's scale (rhs and
+        // the terms actually present at the phase-I
+        // optimum). A single global rhs scale let an
+        // unrelated y <= 1e9 constraint inflate the
+        // tolerance so a unit-scale x >= 2, x <= 1 conflict
+        // certified Optimal; an absolute tolerance called
+        // x>=2e-8, x<=1e-8 feasible the same way.
+        for (i, &bj) in basis.iter().enumerate() {
+            if !artificial[bj] {
+                continue;
+            }
+            let Some(row) = artificial_row[bj] else {
+                return None;
+            };
+            let row_scale = a[row]
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| !artificial[*j])
+                .fold(rhs[row].abs(), |acc, (j, coeff)| {
+                    acc.max((coeff * x_std[j]).abs())
+                });
+            if xb[i].abs() > 1e-7 * row_scale.max(1e-300) {
+                return Some(empty_solution(GeneralLpStatus::Infeasible, iterations));
+            }
         }
         // Drive basic artificials out; drop redundant rows.
         let mut i = 0;
@@ -835,17 +1323,25 @@ pub fn solve_general_lp(lp: &GeneralLp) -> Option<TwoPhaseLpSolution> {
                 continue;
             }
             let binv = basis_inverse(&a, &basis)?;
+            // Relative pivot threshold: absolute 1e-9
+            // dropped a 1e-13-scale equality row as
+            // redundant instead of pivoting x into basis.
+            let entries: Vec<f64> = (0..n_std)
+                .map(|j| {
+                    binv[i]
+                        .iter()
+                        .zip(a.iter())
+                        .map(|(u, row)| u * row[j])
+                        .sum()
+                })
+                .collect();
+            let row_scale = entries.iter().map(|v| v.abs()).fold(0.0, f64::max);
             let mut pivot_col: Option<usize> = None;
             for j in 0..n_std {
                 if artificial[j] || basis.contains(&j) {
                     continue;
                 }
-                let entry: f64 = binv[i]
-                    .iter()
-                    .zip(a.iter())
-                    .map(|(u, row)| u * row[j])
-                    .sum();
-                if entry.abs() > 1e-9 {
+                if entries[j].abs() > 1e-9 * row_scale {
                     pivot_col = Some(j);
                     break;
                 }
@@ -1003,14 +1499,36 @@ impl BSpline {
         BSpline::new(degree, knots, control)
     }
 
-    /// Parameter domain `[t_degree, t_{n+1}]`.
+    /// Structural validity, re-checked by accessors: fields
+    /// are pub, so a struct literal can bypass `new` and
+    /// must not panic indexers. Mirrors the constructor.
+    fn is_valid(&self) -> bool {
+        self.degree >= 1
+            && self.degree <= MAX_BSPLINE_DEGREE
+            && self.control.len() >= self.degree + 1
+            && self.control.len() <= MAX_BSPLINE_CONTROL
+            && self.knots.len() == self.control.len() + self.degree + 1
+            && all_finite(&self.knots)
+            && self.control.iter().all(|p| finite(p.0) && finite(p.1))
+            && self.knots.windows(2).all(|w| w[1] >= w[0])
+            && self.knots[self.control.len()] > self.knots[self.degree]
+    }
+
+    /// Parameter domain `[t_degree, t_{n+1}]`; `(0, 0)` (empty)
+    /// for a structurally invalid spline.
     pub fn domain(&self) -> (f64, f64) {
+        if !self.is_valid() {
+            return (0.0, 0.0);
+        }
         (self.knots[self.degree], self.knots[self.control.len()])
     }
 
     /// True when both end knots have full multiplicity, so the
     /// curve interpolates its end control points.
     pub fn is_clamped(&self) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
         let d = self.degree;
         self.knots[..=d].iter().all(|&t| t == self.knots[0])
             && self.knots[self.control.len()..]
@@ -1022,6 +1540,9 @@ impl BSpline {
     /// span for `u` at the domain end). `None` outside the
     /// domain.
     pub fn find_span(&self, u: f64) -> Option<usize> {
+        if !self.is_valid() {
+            return None;
+        }
         let (lo, hi) = self.domain();
         if !finite(u) || u < lo || u > hi {
             return None;
@@ -1044,6 +1565,19 @@ impl BSpline {
         Some(mid)
     }
 
+    /// `(u - a) / (b - a)` without overflowing the
+    /// differences at opposite-signed huge knots.
+    fn knot_alpha(u: f64, a: f64, b: f64) -> f64 {
+        let denom = b - a;
+        if denom == 0.0 {
+            0.0
+        } else if denom.is_finite() && (u - a).is_finite() {
+            (u - a) / denom
+        } else {
+            (u / 2.0 - a / 2.0) / (b / 2.0 - a / 2.0)
+        }
+    }
+
     /// All basis values `N_{i,degree}(u)` by the Cox–de Boor
     /// triangular scheme. They are non-negative and sum to 1
     /// on the domain (partition of unity).
@@ -1054,9 +1588,24 @@ impl BSpline {
         n[0] = 1.0;
         let mut left = vec![0.0; d + 1];
         let mut right = vec![0.0; d + 1];
+        // At huge spans left+right below overflowed to inf
+        // even when each difference was finite, zeroing
+        // the basis. Halve every difference consistently
+        // (the common scale cancels in the ratios); halving
+        // only the overflowing entries would mix scales
+        // inside one denominator.
+        let halve = self.knots[span - d..=span + d]
+            .iter()
+            .fold(u.abs(), |acc, t| acc.max(t.abs()))
+            > f64::MAX / 4.0;
         for j in 1..=d {
-            left[j] = u - self.knots[span + 1 - j];
-            right[j] = self.knots[span + j] - u;
+            if halve {
+                left[j] = u / 2.0 - self.knots[span + 1 - j] / 2.0;
+                right[j] = self.knots[span + j] / 2.0 - u / 2.0;
+            } else {
+                left[j] = u - self.knots[span + 1 - j];
+                right[j] = self.knots[span + j] - u;
+            }
             let mut saved = 0.0;
             for r in 0..j {
                 let denom = right[r + 1] + left[j - r];
@@ -1093,12 +1642,7 @@ impl BSpline {
         for r in 1..=d {
             for j in (r..=d).rev() {
                 let i = span - d + j;
-                let denom = self.knots[i + d - r + 1] - self.knots[i];
-                let alpha = if denom == 0.0 {
-                    0.0
-                } else {
-                    (u - self.knots[i]) / denom
-                };
+                let alpha = Self::knot_alpha(u, self.knots[i], self.knots[i + d - r + 1]);
                 pts[j] = (
                     (1.0 - alpha) * pts[j - 1].0 + alpha * pts[j].0,
                     (1.0 - alpha) * pts[j - 1].1 + alpha * pts[j].1,
@@ -1118,7 +1662,7 @@ impl BSpline {
     /// attempted; instead degree 1 returns `None` and callers
     /// use [`BSpline::eval_derivative`], which handles it.
     pub fn derivative_curve(&self) -> Option<BSpline> {
-        if self.degree < 2 {
+        if !self.is_valid() || self.degree < 2 {
             return None;
         }
         let d = self.degree;
@@ -1128,11 +1672,25 @@ impl BSpline {
             if denom == 0.0 {
                 return None;
             }
-            let scale = d as f64 / denom;
-            control.push((
-                scale * (self.control[i + 1].0 - self.control[i].0),
-                scale * (self.control[i + 1].1 - self.control[i].1),
-            ));
+            // Halved form when the knot difference or the
+            // control difference overflows (the latter with
+            // a finite denom: 1e308 - (-1e308) over a 1e308
+            // span is a derivative of 2, not inf).
+            let diff = (
+                self.control[i + 1].0 - self.control[i].0,
+                self.control[i + 1].1 - self.control[i].1,
+            );
+            if denom.is_finite() && diff.0.is_finite() && diff.1.is_finite() {
+                let scale = d as f64 / denom;
+                control.push((scale * diff.0, scale * diff.1));
+            } else {
+                let hd = self.knots[i + d + 1] / 2.0 - self.knots[i + 1] / 2.0;
+                let scale = d as f64 / hd;
+                control.push((
+                    scale * (self.control[i + 1].0 / 2.0 - self.control[i].0 / 2.0),
+                    scale * (self.control[i + 1].1 / 2.0 - self.control[i].1 / 2.0),
+                ));
+            }
         }
         let knots = self.knots[1..self.knots.len() - 1].to_vec();
         BSpline::new(d - 1, knots, control)
@@ -1151,7 +1709,18 @@ impl BSpline {
         }
         let p0 = self.control[span - 1];
         let p1 = self.control[span];
-        let v = ((p1.0 - p0.0) / denom, (p1.1 - p0.1) / denom);
+        // Halved form also when the control difference
+        // overflows with a finite denom.
+        let diff = (p1.0 - p0.0, p1.1 - p0.1);
+        let v = if denom.is_finite() && diff.0.is_finite() && diff.1.is_finite() {
+            (diff.0 / denom, diff.1 / denom)
+        } else {
+            let hd = self.knots[span + 1] / 2.0 - self.knots[span] / 2.0;
+            (
+                (p1.0 / 2.0 - p0.0 / 2.0) / hd,
+                (p1.1 / 2.0 - p0.1 / 2.0) / hd,
+            )
+        };
         (finite(v.0) && finite(v.1)).then_some(v)
     }
 
@@ -1185,11 +1754,16 @@ impl BSpline {
     pub fn curvature(&self, u: f64) -> Option<f64> {
         let v = self.eval_derivative(u)?;
         let a = self.eval_second_derivative(u)?;
-        let speed2 = v.0 * v.0 + v.1 * v.1;
-        if speed2 == 0.0 {
+        // Normalise by speed before forming products:
+        // numerator and speed^3 both overflowed at 1e200
+        // control scale, giving NaN for curvature 5e-201.
+        let speed = v.0.hypot(v.1);
+        if speed == 0.0 || !finite(speed) {
             return None;
         }
-        let k = (v.0 * a.1 - v.1 * a.0) / (speed2 * speed2.sqrt());
+        let (ux, uy) = (v.0 / speed, v.1 / speed);
+        let (ax, ay) = (a.0 / speed, a.1 / speed);
+        let k = (ux * ay - uy * ax) / speed;
         finite(k).then_some(k)
     }
 
@@ -1214,12 +1788,7 @@ impl BSpline {
             } else if i >= span + 1 {
                 control.push(self.control[i - 1]);
             } else {
-                let denom = self.knots[i + d] - self.knots[i];
-                let alpha = if denom == 0.0 {
-                    0.0
-                } else {
-                    (u - self.knots[i]) / denom
-                };
+                let alpha = Self::knot_alpha(u, self.knots[i], self.knots[i + d]);
                 control.push((
                     alpha * self.control[i].0 + (1.0 - alpha) * self.control[i - 1].0,
                     alpha * self.control[i].1 + (1.0 - alpha) * self.control[i - 1].1,
@@ -1275,8 +1844,11 @@ impl BSpline {
         let (lo, hi) = self.domain();
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
-            let u = lo + (hi - lo) * i as f64 / (count - 1) as f64;
-            out.push(self.eval(u.min(hi))?);
+            // Convex combination: hi - lo overflows for
+            // opposite-signed huge domains.
+            let t = i as f64 / (count - 1) as f64;
+            let u = lo * (1.0 - t) + hi * t;
+            out.push(self.eval(u.clamp(lo, hi))?);
         }
         Some(out)
     }
@@ -1290,10 +1862,11 @@ impl BSpline {
             return None;
         }
         let (lo, hi) = self.domain();
-        let h = (hi - lo) / panels as f64;
+        let h = hi / panels as f64 - lo / panels as f64;
         let mut sum = 0.0;
         for i in 0..=panels {
-            let u = (lo + h * i as f64).min(hi);
+            let t = i as f64 / panels as f64;
+            let u = (lo * (1.0 - t) + hi * t).clamp(lo, hi);
             let v = self.eval_derivative(u)?;
             let speed = v.0.hypot(v.1);
             let weight = if i == 0 || i == panels {
@@ -1312,6 +1885,11 @@ impl BSpline {
     /// Axis-aligned bounding box of the control polygon,
     /// which contains the curve (convex-hull property).
     pub fn control_bounds(&self) -> (f64, f64, f64, f64) {
+        if !self.is_valid() {
+            // Forged literal (NaN/empty control polygon):
+            // NaN bounds, not a finite-looking box.
+            return (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+        }
         let mut bounds = (
             f64::INFINITY,
             f64::INFINITY,
@@ -1373,11 +1951,22 @@ pub fn particle_effective_sample_size(weights: &[f64]) -> Option<f64> {
     if weights.iter().any(|w| *w < 0.0) {
         return None;
     }
-    let total: f64 = weights.iter().sum();
-    if !(total > 0.0) {
+    // Normalise by the max weight first: ESS is
+    // scale-invariant, but total/squares overflowed at
+    // 1e308 weights and underflowed at 1e-200.
+    let scale = weights.iter().fold(0.0f64, |m, w| m.max(*w));
+    if !(scale > 0.0) {
         return None;
     }
-    let ess = total * total / weights.iter().map(|w| w * w).sum::<f64>();
+    let total: f64 = weights.iter().map(|w| w / scale).sum();
+    let ess = total * total
+        / weights
+            .iter()
+            .map(|w| {
+                let w = w / scale;
+                w * w
+            })
+            .sum::<f64>();
     finite(ess).then_some(ess)
 }
 
@@ -1392,6 +1981,14 @@ pub fn systematic_resample(weights: &[f64], u0: f64) -> Option<Vec<usize>> {
     if weights.iter().any(|w| *w < 0.0) || !finite(u0) || !(0.0..1.0).contains(&u0) {
         return None;
     }
+    // Normalised weights: resampling is scale-invariant,
+    // but the raw total overflowed at 1e308 weights.
+    let scale = weights.iter().fold(0.0f64, |m, w| m.max(*w));
+    if !(scale > 0.0) {
+        return None;
+    }
+    let weights: Vec<f64> = weights.iter().map(|w| w / scale).collect();
+    let weights = &weights[..];
     let total: f64 = weights.iter().sum();
     if !(total > 0.0) || !finite(total) {
         return None;
@@ -1402,7 +1999,11 @@ pub fn systematic_resample(weights: &[f64], u0: f64) -> Option<Vec<usize>> {
     let mut i = 0usize;
     for k in 0..n {
         let position = (u0 + k as f64) / n as f64;
-        while position > cumulative && i + 1 < n {
+        // Half-open intervals [cum, next): a position
+        // exactly on a boundary belongs to the next
+        // particle. The strict test selected a zero-weight
+        // particle at position 0.
+        while position >= cumulative && i + 1 < n {
             i += 1;
             cumulative += weights[i] / total;
         }
@@ -1420,6 +2021,14 @@ pub fn stratified_resample(weights: &[f64], seed: u64) -> Option<Vec<usize>> {
     if weights.iter().any(|w| *w < 0.0) {
         return None;
     }
+    // Normalised weights: resampling is scale-invariant,
+    // but the raw total overflowed at 1e308 weights.
+    let scale = weights.iter().fold(0.0f64, |m, w| m.max(*w));
+    if !(scale > 0.0) {
+        return None;
+    }
+    let weights: Vec<f64> = weights.iter().map(|w| w / scale).collect();
+    let weights = &weights[..];
     let total: f64 = weights.iter().sum();
     if !(total > 0.0) || !finite(total) {
         return None;
@@ -1431,7 +2040,7 @@ pub fn stratified_resample(weights: &[f64], seed: u64) -> Option<Vec<usize>> {
     let mut i = 0usize;
     for k in 0..n {
         let position = (k as f64 + rng.next_f64()) / n as f64;
-        while position > cumulative && i + 1 < n {
+        while position >= cumulative && i + 1 < n {
             i += 1;
             cumulative += weights[i] / total;
         }
@@ -1451,17 +2060,49 @@ pub fn weighted_mean_variance(values: &[f64], weights: &[f64]) -> Option<(f64, f
     {
         return None;
     }
-    let total: f64 = weights.iter().sum();
-    if !(total > 0.0) {
+    // Scale weights and values separately: both products
+    // overflowed/underflowed at extreme scales although the
+    // mean/variance are finite (values 1e308, weights
+    // 1e-308).
+    let weight_scale = weights.iter().fold(0.0f64, |m, w| m.max(*w));
+    if !(weight_scale > 0.0) {
         return None;
     }
-    let mean: f64 = values.iter().zip(weights).map(|(v, w)| v * w).sum::<f64>() / total;
+    let value_scale = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if value_scale == 0.0 {
+        return Some((0.0, 0.0));
+    }
+    let weights: Vec<f64> = weights.iter().map(|w| w / weight_scale).collect();
+    let values: Vec<f64> = values.iter().map(|v| v / value_scale).collect();
+    let total: f64 = weights.iter().sum();
+    // Neumaier-compensated scaled sum: 1e-154 + 1 - 1 read
+    // 0, erasing the mean of [1, 1e154, -1e154] (1/3).
+    let mut sum = 0.0f64;
+    let mut comp = 0.0f64;
+    for (v, w) in values.iter().zip(&weights) {
+        let term = v * w;
+        let total_sum = sum + term;
+        if sum.abs() >= term.abs() {
+            comp += (sum - total_sum) + term;
+        } else {
+            comp += (term - total_sum) + sum;
+        }
+        sum = total_sum;
+    }
+    let mean: f64 = (sum + comp) / total;
     let variance: f64 = values
         .iter()
-        .zip(weights)
+        .zip(&weights)
         .map(|(v, w)| w * (v - mean) * (v - mean))
         .sum::<f64>()
         / total;
+    let mean = crate::numeric::ScaledFloat::from_f64(mean)
+        .mul(crate::numeric::ScaledFloat::from_f64(value_scale))
+        .to_f64()?;
+    let variance = crate::numeric::ScaledFloat::from_f64(variance)
+        .mul(crate::numeric::ScaledFloat::from_f64(value_scale))
+        .mul(crate::numeric::ScaledFloat::from_f64(value_scale))
+        .to_f64()?;
     (finite(mean) && finite(variance)).then_some((mean, variance))
 }
 
@@ -1483,6 +2124,9 @@ fn validate_pf(observations_len: usize, particles: usize, ess_fraction: f64) -> 
     if !(10..=MAX_PARTICLES).contains(&particles) {
         return None;
     }
+    if particles as u128 * observations_len as u128 > MAX_LEAP16_WORK {
+        return None;
+    }
     if !finite(ess_fraction) || !(0.0..=1.0).contains(&ess_fraction) {
         return None;
     }
@@ -1490,7 +2134,13 @@ fn validate_pf(observations_len: usize, particles: usize, ess_fraction: f64) -> 
 }
 
 fn gaussian_log_likelihood(observed: f64, predicted: f64, sd: f64) -> f64 {
-    let z = (observed - predicted) / sd;
+    // Scaled difference: observed - predicted overflowed
+    // for opposite extremes although z = 2 there.
+    let z = crate::numeric::ScaledFloat::from_f64(observed)
+        .sub(crate::numeric::ScaledFloat::from_f64(predicted))
+        .div(crate::numeric::ScaledFloat::from_f64(sd))
+        .to_f64()
+        .unwrap_or(f64::INFINITY);
     -0.5 * z * z
 }
 
@@ -1786,7 +2436,8 @@ fn validate_hyper(hyper: &GpHyper, dim: usize) -> Option<Vec<f64>> {
 
 /// Kernel value `k(x, y)` (without observation noise).
 /// `length_scales` must match the input dimension (or be a
-/// single broadcast value).
+/// single broadcast value). Refuses only when the true
+/// value overflows f64; underflow returns signed zero.
 pub fn gp_kernel_value(
     kernel: GpKernel,
     length_scales: &[f64],
@@ -1794,6 +2445,22 @@ pub fn gp_kernel_value(
     x: &[f64],
     y: &[f64],
 ) -> Option<f64> {
+    gp_kernel_scaled(kernel, length_scales, signal_sd, x, y)?.to_f64()
+}
+
+/// Scaled kernel value: the value itself may lie far
+/// outside f64 range (`signal_sd = 1e200` diagonal is
+/// 1e400) while products against a tiny `alpha` are
+/// ordinary, so GP fitting/prediction work with this form
+/// and only round at the boundary (proof23).
+fn gp_kernel_scaled(
+    kernel: GpKernel,
+    length_scales: &[f64],
+    signal_sd: f64,
+    x: &[f64],
+    y: &[f64],
+) -> Option<crate::numeric::ScaledFloat> {
+    use crate::numeric::ScaledFloat;
     if x.is_empty() || x.len() != y.len() || x.len() > MAX_GP_DIM {
         return None;
     }
@@ -1808,45 +2475,240 @@ pub fn gp_kernel_value(
         mean: 0.0,
     };
     let scales = validate_hyper(&hyper, x.len())?;
-    // Scaled squared distance and (for the linear kernel) the
-    // scaled inner product.
-    let mut r2 = 0.0;
-    let mut dot = 0.0;
-    for k in 0..x.len() {
-        let d = (x[k] - y[k]) / scales[k];
-        r2 += d * d;
-        dot += (x[k] / scales[k]) * (y[k] / scales[k]);
+    // Per-dimension scaled differences in scaled arithmetic:
+    // (x - y) itself overflows at x = -y = 1e308, and the
+    // old f64 r2/dot finiteness gate refused every kernel
+    // when either overflowed, although most kernels need
+    // only one of them (proof23).
+    let diffs: Vec<ScaledFloat> = (0..x.len())
+        .map(|k| {
+            ScaledFloat::from_f64(x[k])
+                .sub(ScaledFloat::from_f64(y[k]))
+                .div(ScaledFloat::from_f64(scales[k]))
+        })
+        .collect();
+    let r2 = diffs
+        .iter()
+        .fold(ScaledFloat::zero(), |acc, d| acc.add(d.mul(*d)));
+    // (sign, log |factor|, factor when representable). A
+    // log factor below -10000 cannot be rescued by any
+    // signal_sd (2 ln sf <= 1419), so those kernels return
+    // exact zero instead of forming inf/NaN intermediates.
+    let (sign, log_factor, factor): (f64, f64, Option<f64>) = match kernel {
+        GpKernel::SquaredExponential => {
+            if r2.cmp_abs(ScaledFloat::from_f64(20_000.0)) == std::cmp::Ordering::Greater {
+                return Some(ScaledFloat::zero());
+            }
+            let r2 = r2.to_f64()?;
+            (1.0, -0.5 * r2, Some((-0.5 * r2).exp()))
+        }
+        GpKernel::Matern32 | GpKernel::Matern52 | GpKernel::Exponential => {
+            let c = match kernel {
+                GpKernel::Matern32 => 3.0f64.sqrt(),
+                GpKernel::Matern52 => 5.0f64.sqrt(),
+                _ => 1.0,
+            };
+            let t_scaled = r2.sqrt().mul_f64(c);
+            if t_scaled.cmp_abs(ScaledFloat::from_f64(10_000.0)) == std::cmp::Ordering::Greater {
+                return Some(ScaledFloat::zero());
+            }
+            let t = t_scaled.to_f64()?;
+            match kernel {
+                GpKernel::Matern32 => (1.0, (1.0 + t).ln() - t, Some((1.0 + t) * (-t).exp())),
+                GpKernel::Matern52 => {
+                    let poly = 1.0 + t + t * t / 3.0;
+                    (1.0, poly.ln() - t, Some(poly * (-t).exp()))
+                }
+                _ => (1.0, -t, Some((-t).exp())),
+            }
+        }
+        GpKernel::Periodic { period } => {
+            // sin^2(pi (x-y)/period) per dimension, with the
+            // phase reduced modulo the period in BigFloat:
+            // the f64 phase pi*1e16 read 0.7546 for an exact
+            // multiple of the period (factor exactly 1), and
+            // x - y overflowed outright at +-1e308 (proof23).
+            let mut s = ScaledFloat::zero();
+            for k in 0..x.len() {
+                let sin_phase = gp_periodic_sin(x[k], y[k], period)?;
+                let scaled_sin =
+                    ScaledFloat::from_f64(sin_phase).div(ScaledFloat::from_f64(scales[k]));
+                s = s.add(scaled_sin.mul(scaled_sin));
+            }
+            if s.cmp_abs(ScaledFloat::from_f64(5_000.0)) == std::cmp::Ordering::Greater {
+                return Some(ScaledFloat::zero());
+            }
+            let s = s.to_f64()?;
+            (1.0, -2.0 * s, Some((-2.0 * s).exp()))
+        }
+        GpKernel::Linear => {
+            // Dot product in BigFloat at spread-derived
+            // precision: terms +-2^1200 cancelling to 3
+            // formed inf - inf in f64, and a tiny signal_sd
+            // can compensate a dot far outside f64 range.
+            use crate::leap14::BigFloat;
+            let mut exponents = Vec::with_capacity(x.len());
+            for k in 0..x.len() {
+                if x[k] != 0.0 && y[k] != 0.0 {
+                    exponents.push(
+                        ScaledFloat::from_f64(x[k]).exponent()
+                            + ScaledFloat::from_f64(y[k]).exponent()
+                            - 2 * ScaledFloat::from_f64(scales[k]).exponent(),
+                    );
+                }
+            }
+            if exponents.is_empty() {
+                return Some(ScaledFloat::zero());
+            }
+            let spread = exponents.iter().max().unwrap() - exponents.iter().min().unwrap();
+            // Precision must also cover signal_sd^2
+            // amplification of the absolute dot error: at
+            // signal_sd = 1e29 an exactly-zero dot read
+            // kernel ~6.37 from 193-bit rounding (proof24).
+            let signal_bits = 2 * ScaledFloat::from_f64(signal_sd).exponent().abs();
+            let prec = (spread + signal_bits + 192).clamp(192, 2048) as usize;
+            let mut dot = BigFloat::zero(prec)?;
+            for k in 0..x.len() {
+                if x[k] == 0.0 || y[k] == 0.0 {
+                    continue;
+                }
+                let term = BigFloat::from_f64(x[k], prec)?
+                    .div(&BigFloat::from_f64(scales[k], prec)?)?
+                    .mul(
+                        &BigFloat::from_f64(y[k], prec)?
+                            .div(&BigFloat::from_f64(scales[k], prec)?)?,
+                    )?;
+                dot = dot.add(&term)?;
+            }
+            if dot.is_zero() {
+                return Some(ScaledFloat::zero());
+            }
+            // Exact scaled value signal_sd^2 * dot, bypassing
+            // the log-form assembly below: its exp/ln
+            // rounding (~1e-16 relative) left predict's
+            // variance k_self - quad as 1e384 of dust at
+            // k_self = 1e400 instead of cancelling (proof24).
+            let (mantissa, exponent) = dot.frexp_pair();
+            let sd = ScaledFloat::from_f64(signal_sd);
+            return Some(
+                ScaledFloat::from_f64(mantissa)
+                    .shifted(exponent as i64)
+                    .mul(sd)
+                    .mul(sd),
+            );
+        }
+        GpKernel::RationalQuadratic { alpha } => {
+            // log factor = -alpha ln1p(r2/(2 alpha)), formed
+            // stably at both alpha extremes: alpha = 1e308
+            // is the SE limit exp(-r2/2) (the ratio
+            // underflowed subnormal and the value read 1),
+            // and the polynomial tail compensates a huge
+            // signal_sd at huge r (proof23).
+            let q = r2.div(ScaledFloat::from_f64(alpha).mul_f64(2.0));
+            let log_factor =
+                if q.cmp_abs(ScaledFloat::from_f64(1e-4)) != std::cmp::Ordering::Greater {
+                    if r2.cmp_abs(ScaledFloat::from_f64(20_000.0)) == std::cmp::Ordering::Greater {
+                        return Some(ScaledFloat::zero());
+                    }
+                    let r2 = r2.to_f64()?;
+                    let q = q.to_f64().unwrap_or(0.0);
+                    -0.5 * r2 * (1.0 - q / 2.0 + q * q / 3.0)
+                } else if let Some(q) = q.to_f64() {
+                    let v = -alpha * q.ln_1p();
+                    if !v.is_finite() {
+                        return Some(ScaledFloat::zero());
+                    }
+                    v
+                } else {
+                    let v = -alpha * q.ln_abs();
+                    if !v.is_finite() {
+                        return Some(ScaledFloat::zero());
+                    }
+                    v
+                };
+            (
+                1.0,
+                log_factor,
+                (log_factor > -745.0).then(|| log_factor.exp()),
+            )
+        }
+    };
+    let sf2 = signal_sd * signal_sd;
+    if sf2.is_finite() && sf2 > 0.0 {
+        if let Some(factor) = factor {
+            if factor != 0.0 && factor.is_finite() {
+                let value = sf2 * factor;
+                if value.is_finite() && value != 0.0 {
+                    return Some(ScaledFloat::from_f64(value));
+                }
+            }
+        }
     }
-    if !finite(r2) || !finite(dot) {
+    // Log form: total log magnitude, split into a scaled
+    // mantissa/exponent so representable products against
+    // this value survive even when it does not.
+    let total = 2.0 * signal_sd.ln() + log_factor;
+    if !total.is_finite() || total < -12_000.0 {
+        return Some(ScaledFloat::zero());
+    }
+    let exponent = (total / std::f64::consts::LN_2).floor();
+    let mantissa = sign * (total - exponent * std::f64::consts::LN_2).exp() / 2.0;
+    Some(ScaledFloat::from_f64(mantissa).shifted(exponent as i64 + 1))
+}
+
+/// `sin(pi (x - y) / period)` with the quotient reduced
+/// modulo 1 in BigFloat (sin^2 has period 1 in the
+/// quotient), exact at represented inputs however large
+/// `x - y` or small `period` (proof23).
+fn gp_periodic_sin(x: f64, y: f64, period: f64) -> Option<f64> {
+    // Exact rational phase reduction: x, y, period are
+    // dyadic rationals, so frac((x-y)/period) is a ratio of
+    // integers computed exactly with BigInt. The BigFloat
+    // reduction needed int_bits + 240 precision, past the
+    // 2048-bit cap for subnormal periods: frac resolved to
+    // 2^-2 (kernel exp(-1) for exp(-1.5)) or refused
+    // outright (proof24).
+    use crate::leap12::BigInt;
+    if x == y {
+        return Some(0.0);
+    }
+    // Decompose v = m * 2^e exactly, m a signed 53-bit int.
+    fn decompose(v: f64) -> (i64, i64) {
+        let bits = v.to_bits();
+        let sign = if bits >> 63 == 1 { -1i64 } else { 1 };
+        let exp = ((bits >> 52) & 0x7ff) as i64;
+        let frac = (bits & ((1u64 << 52) - 1)) as i64;
+        if exp == 0 {
+            (sign * frac, -1074)
+        } else {
+            (sign * (frac + (1i64 << 52)), exp - 1075)
+        }
+    }
+    let (mx, ex) = decompose(x);
+    let (my, ey) = decompose(y);
+    let (mp, ep) = decompose(period);
+    if mp == 0 {
         return None;
     }
-    let r = r2.sqrt();
-    let sf2 = signal_sd * signal_sd;
-    let value = match kernel {
-        GpKernel::SquaredExponential => sf2 * (-0.5 * r2).exp(),
-        GpKernel::Matern32 => {
-            let t = 3.0f64.sqrt() * r;
-            sf2 * (1.0 + t) * (-t).exp()
-        }
-        GpKernel::Matern52 => {
-            let t = 5.0f64.sqrt() * r;
-            sf2 * (1.0 + t + t * t / 3.0) * (-t).exp()
-        }
-        GpKernel::Exponential => sf2 * (-r).exp(),
-        GpKernel::Periodic { period } => {
-            // Sum of per-dimension sin^2 terms (product form).
-            let mut s = 0.0;
-            for k in 0..x.len() {
-                let phase = std::f64::consts::PI * (x[k] - y[k]).abs() / period;
-                let sin = phase.sin();
-                s += sin * sin / (scales[k] * scales[k]);
-            }
-            sf2 * (-2.0 * s).exp()
-        }
-        GpKernel::Linear => sf2 * dot,
-        GpKernel::RationalQuadratic { alpha } => sf2 * (1.0 + r2 / (2.0 * alpha)).powf(-alpha),
+    // Zero mantissas carry a dummy exponent; ignore them
+    // so shifts stay bounded by the actual operands.
+    let ex = if mx == 0 { ey } else { ex };
+    let ey = if my == 0 { ex } else { ey };
+    let emin = ex.min(ey);
+    let dx_num = BigInt::from_i64(mx)
+        .shl((ex - emin) as usize)?
+        .sub(&BigInt::from_i64(my).shl((ey - emin) as usize)?)?;
+    // t = dx_num * 2^emin / (mp * 2^ep)
+    let (num, den) = if emin >= ep {
+        (dx_num.shl((emin - ep) as usize)?, BigInt::from_i64(mp))
+    } else {
+        (dx_num, BigInt::from_i64(mp).shl((ep - emin) as usize)?)
     };
-    finite(value).then_some(value)
+    let (_, rem) = num.divmod(&den)?;
+    // frac = rem/den in (-1, 1), to ~64 bits.
+    let scaled = rem.shl(64)?.divmod(&den)?.0;
+    let frac = scaled.to_f64_approx()? / 18446744073709551616.0; // 2^64
+    Some((std::f64::consts::PI * frac).sin())
 }
 
 /// Cholesky factorisation `A = L L^T` (lower `L`), `None` if
@@ -1915,6 +2777,23 @@ pub struct GaussianProcess {
     chol: Vec<Vec<f64>>,
     alpha: Vec<f64>,
     scales: Vec<f64>,
+    // Normalisation (proof23): the factorisation is of
+    // A' = (K + noise^2 I + jitter) / s^2 and alpha' =
+    // A'^-1 ((y - mean) / s), with s = 2^norm_exp chosen
+    // near max(signal_sd, noise_sd) so neither variance
+    // over/underflows. jitter_norm is the jitter in A'
+    // units; the public `jitter` is jitter_norm * s^2
+    // rounded to f64 (0 when that underflows).
+    norm_exp: i64,
+    jitter_norm: f64,
+    // Snapshot of the public fields at fit time: xs/ys/hyper/
+    // jitter are pub, and value mutation (not just shape
+    // mutation) silently combined new data with the private
+    // factorisation of the old fit.
+    fitted_xs: Vec<Vec<f64>>,
+    fitted_ys: Vec<f64>,
+    fitted_hyper: GpHyper,
+    fitted_jitter: f64,
 }
 
 impl GaussianProcess {
@@ -1936,37 +2815,102 @@ impl GaussianProcess {
             return None;
         }
         let n = xs.len();
+        // Normalise by s = 2^norm_exp near
+        // max(signal_sd, noise_sd) (proof23): at
+        // signal_sd = 1e200 the kernel diagonal 1e400 and
+        // at 1e-200 both variances underflowed, refusing
+        // fits whose normalised problem is ordinary. The
+        // factorisation is of A' = A / s^2, alpha' solves
+        // against (y - mean) / s; outputs rescale in
+        // scaled arithmetic at the boundary.
+        use crate::numeric::ScaledFloat;
+        let mut norm_exp = ScaledFloat::from_f64(hyper.signal_sd.max(hyper.noise_sd)).exponent();
+        // The kernel diagonal can dwarf signal_sd^2 (Linear
+        // kernel at x = 1e200: diagonal 1e400 with
+        // signal_sd = 1), refusing ordinary fits whose
+        // normalised problem is trivial (proof24). Every
+        // kernel here satisfies |k_ij| <= sqrt(k_ii k_jj),
+        // so normalising by the largest diagonal covers
+        // the whole matrix.
+        for xi in xs {
+            let diag = gp_kernel_scaled(hyper.kernel, &scales, hyper.signal_sd, xi, xi)?;
+            if !diag.is_zero() {
+                norm_exp = norm_exp.max((diag.exponent() + 1).div_euclid(2));
+            }
+        }
+        let signal_norm = ScaledFloat::from_f64(hyper.signal_sd)
+            .shifted(-norm_exp)
+            .to_f64()
+            .unwrap_or(0.0);
+        let noise_norm = ScaledFloat::from_f64(hyper.noise_sd)
+            .shifted(-norm_exp)
+            .to_f64()
+            .unwrap_or(0.0);
         let mut k = vec![vec![0.0; n]; n];
         for i in 0..n {
             for j in 0..=i {
-                let v = gp_kernel_value(hyper.kernel, &scales, hyper.signal_sd, &xs[i], &xs[j])?;
+                let v = gp_kernel_scaled(hyper.kernel, &scales, hyper.signal_sd, &xs[i], &xs[j])?
+                    .shifted(-2 * norm_exp)
+                    .to_f64()?;
                 k[i][j] = v;
                 k[j][i] = v;
             }
         }
-        let noise_var = hyper.noise_sd * hyper.noise_sd;
-        let signal_var = hyper.signal_sd * hyper.signal_sd;
-        let mut jitter = 0.0;
+        let noise_var = noise_norm * noise_norm;
+        let signal_var = signal_norm * signal_norm;
+        // Jitter base: the signal variance in normalised
+        // units, or the noise variance when the signal is
+        // negligible beside it (signal_var underflowed).
+        let diag_max = (0..n).fold(0.0f64, |acc, i| acc.max(k[i][i].abs()));
+        let jitter_base = signal_var.max(noise_var).max(diag_max);
+        if jitter_base == 0.0 {
+            return None;
+        }
+        let mut jitter_norm = 0.0;
+        let mut attempts = 0usize;
         let chol = loop {
+            attempts += 1;
+            if attempts > 16 {
+                return None;
+            }
             let mut a = k.clone();
             for i in 0..n {
-                a[i][i] += noise_var + jitter;
+                a[i][i] += noise_var + jitter_norm;
             }
             match cholesky(&a) {
                 Some(l) => break l,
                 None => {
-                    jitter = if jitter == 0.0 {
-                        signal_var * 1e-10
+                    jitter_norm = if jitter_norm == 0.0 {
+                        jitter_base * 1e-10
                     } else {
-                        jitter * 10.0
+                        jitter_norm * 10.0
                     };
-                    if jitter > signal_var * 1e-4 {
+                    if jitter_norm == 0.0 || jitter_norm > jitter_base * 1e-4 {
                         return None;
                     }
                 }
             }
         };
-        let centered: Vec<f64> = ys.iter().map(|y| y - hyper.mean).collect();
+        // Public jitter in original units; refuse rather
+        // than report a capped/infinite amount when the
+        // jitter that was needed overflows f64 (underflow
+        // to 0 is honest rounding, jitter_norm is kept).
+        let jitter = if jitter_norm == 0.0 {
+            0.0
+        } else {
+            ScaledFloat::from_f64(jitter_norm)
+                .shifted(2 * norm_exp)
+                .to_f64()?
+        };
+        let centered: Vec<f64> = ys
+            .iter()
+            .map(|y| {
+                ScaledFloat::from_f64(*y)
+                    .sub(ScaledFloat::from_f64(hyper.mean))
+                    .shifted(-norm_exp)
+                    .to_f64()
+            })
+            .collect::<Option<Vec<f64>>>()?;
         let alpha = back_solve(&chol, &forward_solve(&chol, &centered));
         if !all_finite(&alpha) {
             return None;
@@ -1979,6 +2923,12 @@ impl GaussianProcess {
             chol,
             alpha,
             scales,
+            norm_exp,
+            jitter_norm,
+            fitted_xs: xs.to_vec(),
+            fitted_ys: ys.to_vec(),
+            fitted_hyper: hyper.clone(),
+            fitted_jitter: jitter,
         })
     }
 
@@ -1993,33 +2943,158 @@ impl GaussianProcess {
         self.scales.len()
     }
 
+    /// Post-fit mutation guard: xs/ys/hyper/jitter are pub,
+    /// so a caller can truncate xs or extend ys into
+    /// inconsistency with the private Cholesky factor/alpha,
+    /// which predict/leave-one-out then indexed past
+    /// (panic). Re-validate the shape before use.
+    fn consistent(&self) -> Option<()> {
+        if self.xs != self.fitted_xs
+            || self.ys != self.fitted_ys
+            || self.hyper != self.fitted_hyper
+            || self.jitter != self.fitted_jitter
+        {
+            return None;
+        }
+        let n = self.xs.len();
+        if n == 0
+            || n > MAX_GP_POINTS
+            || self.ys.len() != n
+            || self.alpha.len() != n
+            || self.chol.len() != n
+            || self.chol.iter().any(|row| row.len() != n)
+            || self
+                .xs
+                .iter()
+                .any(|x| x.len() != self.dim() || !all_finite(x))
+            || !all_finite(&self.ys)
+            || !all_finite(&self.alpha)
+            || self.chol.iter().any(|row| !all_finite(row))
+            || !finite(self.jitter)
+            || self.jitter < 0.0
+            || validate_hyper(&self.hyper, self.dim())? != self.scales
+        {
+            return None;
+        }
+        Some(())
+    }
+
     /// Posterior latent mean and variance at `x` (variance
     /// excludes observation noise; add `noise_sd^2` for a
     /// predictive observation interval).
     pub fn predict(&self, x: &[f64]) -> Option<(f64, f64)> {
+        self.consistent()?;
         if x.len() != self.dim() || !all_finite(x) {
             return None;
         }
-        let k_star: Vec<f64> = self
+        use crate::numeric::ScaledFloat;
+        // k* in scaled arithmetic (its entries may overflow
+        // f64 at huge signal_sd while k* . alpha is
+        // ordinary); the normalised copy feeds the solve.
+        let k_star: Vec<ScaledFloat> = self
             .xs
             .iter()
-            .map(|xi| gp_kernel_value(self.hyper.kernel, &self.scales, self.hyper.signal_sd, xi, x))
+            .map(|xi| {
+                gp_kernel_scaled(self.hyper.kernel, &self.scales, self.hyper.signal_sd, xi, x)
+            })
             .collect::<Option<Vec<_>>>()?;
-        let mean = self.hyper.mean
-            + k_star
-                .iter()
-                .zip(&self.alpha)
-                .map(|(k, a)| k * a)
-                .sum::<f64>();
-        let v = forward_solve(&self.chol, &k_star);
-        let k_self = gp_kernel_value(self.hyper.kernel, &self.scales, self.hyper.signal_sd, x, x)?;
-        let variance = (k_self - v.iter().map(|t| t * t).sum::<f64>()).max(0.0);
-        (finite(mean) && finite(variance)).then_some((mean, variance))
+        let k_star_norm: Vec<f64> = k_star
+            .iter()
+            .map(|v| v.shifted(-2 * self.norm_exp).to_f64())
+            .collect::<Option<Vec<f64>>>()?;
+        // sigma_eff^2 = noise^2 + jitter, scaled.
+        let sigma2 = ScaledFloat::from_f64(self.hyper.noise_sd)
+            .mul(ScaledFloat::from_f64(self.hyper.noise_sd))
+            .add(ScaledFloat::from_f64(self.jitter_norm).shifted(2 * self.norm_exp));
+        let training = self.xs.iter().position(|xi| xi.as_slice() == x);
+        let k_self = gp_kernel_scaled(self.hyper.kernel, &self.scales, self.hyper.signal_sd, x, x)?;
+        // At an exact training point the posterior mean is
+        // y_i - sigma_eff^2 alpha_i exactly (K alpha =
+        // centred y - sigma_eff^2 alpha), alpha_i =
+        // alpha'_i / s. The direct mean + k* . alpha
+        // cancels catastrophically for near-duplicate
+        // inputs with opposite outputs and tiny noise, so
+        // the identity is used when sigma_eff^2 < k_self;
+        // when noise dominates it is the identity that
+        // cancels (y_i against sigma_eff^2 alpha_i ~ y_i,
+        // leaving a 1e-400 mean read as eps, proof23) and
+        // the direct scaled sum is the accurate one.
+        let mean = match training {
+            Some(i) if sigma2.cmp_abs(k_self) == std::cmp::Ordering::Less => {
+                ScaledFloat::from_f64(self.ys[i])
+                    .sub(sigma2.mul(ScaledFloat::from_f64(self.alpha[i]).shifted(-self.norm_exp)))
+                    .to_f64()?
+            }
+            _ => {
+                let mut total = ScaledFloat::from_f64(self.hyper.mean);
+                for (k, a) in k_star.iter().zip(&self.alpha) {
+                    total = total.add(k.mul(ScaledFloat::from_f64(*a).shifted(-self.norm_exp)));
+                }
+                total.to_f64()?
+            }
+        };
+        let v = forward_solve(&self.chol, &k_star_norm);
+        let direct_var = || {
+            // Quad in scaled arithmetic: v = 1e200 squared
+            // overflowed f64 to inf, which ScaledFloat then
+            // dropped, refusing a representable (mean, 0)
+            // tuple (proof24). A direct variance below
+            // 2^-44 of k_self is cancellation dust the
+            // direct form cannot resolve (exact training
+            // points use the identity below); clamp it to
+            // zero rather than reporting dust that may
+            // overflow f64 at huge k_self.
+            let quad = v.iter().fold(ScaledFloat::zero(), |acc, t| {
+                acc.add(ScaledFloat::from_f64(*t).mul(ScaledFloat::from_f64(*t)))
+            });
+            let var = k_self.sub(quad.shifted(2 * self.norm_exp));
+            if var.is_negative() || var.cmp_abs(k_self.shifted(-44)) != std::cmp::Ordering::Greater
+            {
+                ScaledFloat::zero()
+            } else {
+                var
+            }
+        };
+        // At an exact training point the latent variance is
+        // sigma_eff^2 (1 - sigma_eff^2 (A^-1)_ii), with
+        // (A^-1)_ii = (A'^-1)_ii / s^2. The direct form
+        // cancels to dust when noise << signal; the
+        // identity is used only in that regime.
+        let variance = match training {
+            Some(i) if sigma2.cmp_abs(k_self) == std::cmp::Ordering::Less => {
+                let mut e = vec![0.0; self.xs.len()];
+                e[i] = 1.0;
+                let inv_diag_norm = back_solve(&self.chol, &forward_solve(&self.chol, &e))[i];
+                if inv_diag_norm > 0.0 && finite(inv_diag_norm) {
+                    let bracket = ScaledFloat::from_f64(1.0).sub(
+                        sigma2
+                            .mul(ScaledFloat::from_f64(inv_diag_norm).shifted(-2 * self.norm_exp)),
+                    );
+                    if bracket.is_negative() {
+                        direct_var()
+                    } else {
+                        sigma2.mul(bracket)
+                    }
+                } else {
+                    direct_var()
+                }
+            }
+            _ => direct_var(),
+        };
+        // Variance overflow refuses the tuple; underflow
+        // to 0 is the represented value.
+        Some((mean, variance.to_f64()?))
     }
 
     /// Posterior mean/variance at many points.
     pub fn predict_many(&self, xs: &[Vec<f64>]) -> Option<Vec<(f64, f64)>> {
         if xs.len() > MAX_GP_PREDICT {
+            return None;
+        }
+        // Each predict is O(n^2) (forward solve) plus a
+        // consistency scan: 10k predicts at n=512 is ~4e9.
+        let n = self.xs.len() as u128;
+        if xs.len() as u128 * n * n > MAX_LEAP16_WORK {
             return None;
         }
         xs.iter().map(|x| self.predict(x)).collect()
@@ -2028,15 +3103,24 @@ impl GaussianProcess {
     /// Log marginal likelihood of the training data under the
     /// hyperparameters (the model-selection objective).
     pub fn log_marginal_likelihood(&self) -> Option<f64> {
+        self.consistent()?;
+        use crate::numeric::ScaledFloat;
         let n = self.ys.len() as f64;
-        let data_fit: f64 = self
-            .ys
-            .iter()
-            .zip(&self.alpha)
-            .map(|(y, a)| (y - self.hyper.mean) * a)
-            .sum();
-        let log_det: f64 = (0..self.chol.len()).map(|i| self.chol[i][i].ln()).sum();
-        let lml = -0.5 * data_fit - log_det - 0.5 * n * (2.0 * std::f64::consts::PI).ln();
+        // data_fit = z . alpha' with z = (y - mean) / s,
+        // summed in scaled arithmetic; log det A =
+        // 2 n ln s + 2 sum ln L'_ii (proof23).
+        let mut data_fit = ScaledFloat::zero();
+        for (y, a) in self.ys.iter().zip(&self.alpha) {
+            let z = ScaledFloat::from_f64(*y)
+                .sub(ScaledFloat::from_f64(self.hyper.mean))
+                .shifted(-self.norm_exp);
+            data_fit = data_fit.add(z.mul_f64(*a));
+        }
+        let log_det_norm: f64 = (0..self.chol.len()).map(|i| self.chol[i][i].ln()).sum();
+        let lml = -0.5 * data_fit.to_f64()?
+            - n * self.norm_exp as f64 * std::f64::consts::LN_2
+            - log_det_norm
+            - 0.5 * n * (2.0 * std::f64::consts::PI).ln();
         finite(lml).then_some(lml)
     }
 
@@ -2044,8 +3128,13 @@ impl GaussianProcess {
     /// points: `(loo_mean, loo_variance)` per point from the
     /// diagonal of `K^-1`, no refitting.
     pub fn leave_one_out(&self) -> Option<Vec<(f64, f64)>> {
+        self.consistent()?;
+        use crate::numeric::ScaledFloat;
         let n = self.ys.len();
-        // K^-1 columns via the Cholesky factor.
+        // (A'^-1) diagonal via the Cholesky factor;
+        // loo_mean = y_i - s alpha'_i / (A'^-1)_ii and
+        // loo_variance = s^2 / (A'^-1)_ii, rescaled in
+        // scaled arithmetic (proof23).
         let mut inv_diag = vec![0.0; n];
         for j in 0..n {
             let mut e = vec![0.0; n];
@@ -2058,11 +3147,12 @@ impl GaussianProcess {
             if !(inv_diag[i] > 0.0) || !finite(inv_diag[i]) {
                 return None;
             }
-            let loo_mean = self.ys[i] - self.alpha[i] / inv_diag[i];
-            let loo_variance = 1.0 / inv_diag[i];
-            if !finite(loo_mean) || !finite(loo_variance) {
-                return None;
-            }
+            let loo_mean = ScaledFloat::from_f64(self.ys[i])
+                .sub(ScaledFloat::from_f64(self.alpha[i] / inv_diag[i]).shifted(self.norm_exp))
+                .to_f64()?;
+            let loo_variance = ScaledFloat::from_f64(1.0 / inv_diag[i])
+                .shifted(2 * self.norm_exp)
+                .to_f64()?;
             out.push((loo_mean, loo_variance));
         }
         Some(out)
@@ -2087,6 +3177,12 @@ pub fn gp_grid_search(
         .checked_mul(signal_sds.len())?
         .checked_mul(noise_sds.len())?;
     if combos == 0 || combos > MAX_GP_GRID {
+        return None;
+    }
+    // Each combination refits (O(n^3) Cholesky): combos
+    // alone admit 4096 x 512^3.
+    let n = xs.len() as u128;
+    if combos as u128 * n * n * n > MAX_LEAP16_WORK {
         return None;
     }
     let mut best: Option<(f64, GaussianProcess)> = None;
@@ -2218,6 +3314,9 @@ pub enum QmcMethod {
 }
 
 fn qmc_unit_points(method: QmcMethod, count: usize, dim: usize) -> Option<Vec<Vec<f64>>> {
+    if count as u128 * dim as u128 > MAX_LEAP16_WORK {
+        return None;
+    }
     match method {
         QmcMethod::Halton => halton_points(count, dim),
         QmcMethod::Hammersley => hammersley_points(count, dim),
@@ -2253,16 +3352,35 @@ pub fn qmc_integrate_box<F: Fn(&[f64]) -> f64>(
         return None;
     }
     let points = qmc_unit_points(method, count, lo.len())?;
-    let volume: f64 = lo.iter().zip(hi).map(|(a, b)| b - a).product();
-    if !finite(volume) {
-        return None;
-    }
+    // Scaled volume: the width product overflowed although
+    // the volume is 1 (widths 1e308, 1e308, 1e-308, 1e-308),
+    // and a single width can overflow for opposite extremes.
+    let volume =
+        lo.iter()
+            .zip(hi)
+            .fold(crate::numeric::ScaledFloat::from_f64(1.0), |acc, (a, b)| {
+                acc.mul(
+                    crate::numeric::ScaledFloat::from_f64(*b)
+                        .sub(crate::numeric::ScaledFloat::from_f64(*a)),
+                )
+            });
     let mut sum = 0.0;
     for point in &points {
         let scaled: Vec<f64> = point
             .iter()
             .zip(lo.iter().zip(hi))
-            .map(|(u, (a, b))| a + u * (b - a))
+            .map(|(u, (a, b))| {
+                // a + u*(b-a) in scaled arithmetic (b - a
+                // overflows for opposite extremes).
+                crate::numeric::ScaledFloat::from_f64(*a)
+                    .add(
+                        crate::numeric::ScaledFloat::from_f64(*b)
+                            .sub(crate::numeric::ScaledFloat::from_f64(*a))
+                            .mul_f64(*u),
+                    )
+                    .to_f64()
+                    .unwrap_or(f64::INFINITY)
+            })
             .collect();
         let value = f(&scaled);
         if !finite(value) {
@@ -2270,7 +3388,7 @@ pub fn qmc_integrate_box<F: Fn(&[f64]) -> f64>(
         }
         sum += value;
     }
-    let estimate = volume * sum / count as f64;
+    let estimate = volume.mul_f64(sum / count as f64).to_f64()?;
     finite(estimate).then_some(estimate)
 }
 
@@ -2290,6 +3408,9 @@ pub fn qmc_integrate_replicated<F: Fn(&[f64]) -> f64>(
     latin_hypercube_method: bool,
 ) -> Option<(f64, f64)> {
     if !(2..=MAX_QMC_REPLICATES).contains(&replicates) {
+        return None;
+    }
+    if count as u128 * lo.len() as u128 * replicates as u128 > MAX_LEAP16_WORK {
         return None;
     }
     let mut estimates = Vec::with_capacity(replicates);
@@ -2379,6 +3500,9 @@ pub fn l2_discrepancy(points: &[Vec<f64>]) -> Option<f64> {
     }
     let dim = points[0].len();
     if dim == 0 || dim > MAX_QMC_DIM {
+        return None;
+    }
+    if (points.len() as u128).pow(2) * dim as u128 > MAX_LEAP16_WORK {
         return None;
     }
     if points

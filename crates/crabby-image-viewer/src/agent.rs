@@ -3233,7 +3233,12 @@ mod tests {
             dir.join(".crabby-library"),
             format!(
                 "crabby-library 1\nphoto\t{}\t1\t5\n",
-                dir.join("a.png").display()
+                // Sidecar fields are backslash-escaped; a raw
+                // Windows path would read as invalid escapes.
+                dir.join("a.png")
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
             ),
         )
         .unwrap();

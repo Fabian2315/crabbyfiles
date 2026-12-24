@@ -96,12 +96,40 @@ pub const MAX_SERIES_MAGNITUDE: f64 = 1.0e15;
 /// below passes through: sensitive entries are dropped here,
 /// before any of their text is touched by Leap-17 code.
 fn visible_entries(history: &History) -> Vec<&Entry> {
-    history
-        .entries
-        .iter()
-        .filter(|e| !e.is_sensitive())
-        .take(MAX_LEAP17_ENTRIES)
-        .collect()
+    // Bounded gate (Leap-18 pattern): examined-entry cap,
+    // O(1) flag skip, oversize skip before detection, and
+    // sensitivity/parse byte budgets charged before the
+    // detector runs. Filtering first and capping after
+    // would scan an unbounded history.
+    const MAX_EXAMINED: usize = 8_192;
+    const MAX_SENSITIVITY_BYTES: usize = 4 << 20;
+    const MAX_PARSE_BYTES: usize = 4 << 20;
+    let mut out: Vec<&Entry> = Vec::new();
+    let mut sensitivity_bytes = 0usize;
+    let mut parse_bytes = 0usize;
+    for entry in history.entries.iter().take(MAX_EXAMINED) {
+        if out.len() >= MAX_LEAP17_ENTRIES {
+            break;
+        }
+        if entry.sensitive {
+            continue;
+        }
+        if entry.text.len() > MAX_LEAP17_SCAN_BYTES {
+            continue;
+        }
+        if sensitivity_bytes.saturating_add(entry.text.len()) > MAX_SENSITIVITY_BYTES
+            || parse_bytes.saturating_add(entry.text.len()) > MAX_PARSE_BYTES
+        {
+            continue;
+        }
+        sensitivity_bytes += entry.text.len();
+        if entry.is_sensitive() {
+            continue;
+        }
+        parse_bytes += entry.text.len();
+        out.push(entry);
+    }
+    out
 }
 
 /// Gate for text handed in directly: bounded and not
@@ -121,13 +149,17 @@ fn check_text(text: &str) -> Result<(), String> {
 
 /// Gate for a single entry.
 fn check_entry(entry: &Entry) -> Result<(), String> {
-    if entry.is_sensitive() {
+    if entry.sensitive {
         return Err("sensitive entries are refused".into());
     }
     if entry.text.len() > MAX_LEAP17_SCAN_BYTES {
         return Err(format!(
             "entry exceeds {MAX_LEAP17_SCAN_BYTES} byte scan cap"
         ));
+    }
+    // Detector last, after the O(1) flag and length gates.
+    if entry.is_sensitive() {
+        return Err("sensitive entries are refused".into());
     }
     Ok(())
 }
@@ -561,9 +593,13 @@ fn monotonic_kind(values: &[f64]) -> MonotonicKind {
     }
 }
 
-/// Numeric-series report for direct text. `buckets` is
-/// clamped to `1..=MAX_HISTOGRAM_BUCKETS`.
+/// Numeric-series report for direct text. `buckets`
+/// must be within `1..=MAX_HISTOGRAM_BUCKETS`; an
+/// out-of-range count is refused, not clamped.
 pub fn numeric_report_text(text: &str, buckets: usize) -> Result<NumericReport, String> {
+    if buckets == 0 || buckets > MAX_HISTOGRAM_BUCKETS {
+        return Err("histogram buckets must be within 1..=32".into());
+    }
     check_text(text)?;
     let (extracted, candidates, out_of_range, truncated) = extract_numbers(text);
     if extracted.is_empty() {
@@ -599,7 +635,7 @@ pub fn numeric_report_text(text: &str, buckets: usize) -> Result<NumericReport, 
     }
     // Histogram: product of buckets and values is bounded
     // by both caps; assignment is one pass.
-    let bucket_count = buckets.clamp(1, MAX_HISTOGRAM_BUCKETS);
+    let bucket_count = buckets;
     let mut histogram: Vec<HistogramBucket> = Vec::new();
     if (max - min).abs() < f64::EPSILON {
         histogram.push(HistogramBucket {
@@ -3273,13 +3309,16 @@ mod tests {
     }
 
     #[test]
-    fn numeric_constant_and_bucket_clamps() {
-        let report = numeric_report_text("7 7 7", 0).unwrap();
+    fn numeric_constant_and_bucket_validation() {
+        let report = numeric_report_text("7 7 7", 4).unwrap();
         assert_eq!(report.monotonic, MonotonicKind::Constant);
         assert_eq!(report.histogram.len(), 1);
         assert_eq!(report.histogram[0].count, 3);
         assert_eq!(report.stddev, 0.0);
-        let wide = numeric_report_text("1 2 3 4 5 6 7 8", 10_000).unwrap();
+        // Out-of-range bucket counts refuse, not clamp.
+        assert!(numeric_report_text("7 7 7", 0).is_err());
+        assert!(numeric_report_text("1 2 3 4 5 6 7 8", 10_000).is_err());
+        let wide = numeric_report_text("1 2 3 4 5 6 7 8", MAX_HISTOGRAM_BUCKETS).unwrap();
         assert_eq!(wide.histogram.len(), MAX_HISTOGRAM_BUCKETS);
     }
 

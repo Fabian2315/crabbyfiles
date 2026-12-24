@@ -132,6 +132,107 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // list_notifications. (validate_digest_policy
                 // is caller-supplied policy only, plain read.)
                 | "plan_notification_digest"
+                // Shell surfaces: Start/tray state is the app
+                // inventory + routine class; notification groups
+                // name apps/titles like list_notifications.
+                | "start_state"
+                | "tray_state"
+                | "notification_groups"
+                // Desktop file names, window titles and agenda
+                // event titles are personal content/routine.
+                | "desktop_state"
+                | "window_state"
+                | "tray_status"
+                // Taskbar pins name apps + jump recents are
+                // recent paths; digest state reveals routine.
+                | "taskbar_pins"
+                | "digest_state"
+                // Saved-session counts/health reveal routine
+                // (when the desktop was last used, crash loops).
+                | "session_state"
+                // Shell-next15: quick/idle reveal routine;
+                // switcher tiles carry titles; audit entries
+                // name actors/policies/values.
+                | "quick_state"
+                | "switcher_state"
+                | "idle_state"
+                | "policy_audit_state"
+                // Shell-next16: child profiles/limits and
+                // search privacy prefs are personal; policy
+                // state and plan previews are plain reads
+                // (catalog + caller-supplied facts only).
+                | "family_state"
+                | "search_prefs_state"
+                // Shell-next17: mic grants/app mixer, battery
+                // routine, focus profiles, device inventory are
+                // personal/device data.
+                | "sound_state"
+                | "power_state"
+                | "focus_state"
+                | "devices_state"
+                // Shell-next18: update history, app inventory,
+                // display arrangement, account/sign-in state
+                // are personal/device data.
+                | "update_state"
+                | "apps_state"
+                | "display_state"
+                | "accounts_state"
+                // Shell-next19: personalization, network
+                // inventory/known networks, time/language,
+                // permission grants are personal/device data.
+                | "personalization_state"
+                | "network_state"
+                | "time_language_state"
+                | "privacy_state"
+                // Shell-next20: gaming profiles/captures,
+                // accessibility needs, window/desktop layout
+                // and input devices are personal/device data.
+                | "gaming_state"
+                | "accessibility_state"
+                | "multitasking_state"
+                | "input_state"
+                // Shell-next21: fonts/colour/speech/remote/
+                // storage/advanced state carries profiles,
+                // allowed users, save paths and routine.
+                | "fonts_text_state"
+                | "colour_state"
+                | "speech_state"
+                | "remote_state"
+                | "storage_state"
+                | "advanced_state"
+                // Shell-next22: board layout, clipboard
+                // metadata, picker recents and capture
+                // metadata are personal data.
+                | "widgets_state"
+                | "clipboard_state"
+                | "emoji_state"
+                | "snip_state"
+                | "taskview_state"
+                | "quickedit_state"
+                | "share_state"
+                | "greeter_state"
+                | "printqueue_state"
+                | "flyout_state"
+                | "desktopmenu_state"
+                | "oobe_state"
+                | "startrecs_state"
+                | "trayoverflow_state"
+                | "notifgroups_state"
+                | "searchproviders_state"
+                | "sessionpower_state"
+                | "windowrules_state"
+                | "inputmethod_state"
+                | "layoutbackup_state"
+                | "kiosk_state"
+                | "shelldiag_state"
+                | "a11yshortcuts_state"
+                | "extensions_state"
+                | "hostlegs_state"
+                | "staterepair_state"
+                | "consistency_state"
+                | "perfbudget_state"
+                | "guestsession_state"
+                | "hostexec_state" | "hostlegs2_state" | "hostlegs3_state" | "hostlegs4_state" | "hostlegs5_state" | "hostlegs6_state" | "hostlegs7_state" | "hostlegs8_state" | "hostlegs9_state" | "hostlegs10_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -151,7 +252,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
             // counts/notes only and stays a plain read.
             | (
                 "search",
-                "query" | "facets" | "query_grouped" | "federation_plan"
+                "query" | "facets" | "query_grouped" | "explain_query" | "federation_plan"
                     | "plan_index_maintenance"
                     // Leap-14 smart-folder evaluation returns
                     // matched paths/names, like query.
@@ -189,6 +290,40 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
                 "create_rule" | "delete_rule" | "set_enabled" | "set_rule_enabled"
             )
             | ("shell", "launch_app")
+            // Lock-policy and window close/move are system
+            // writes: host confirmation, never client-asserted.
+            | (
+                "shell",
+                "lock_policy_apply" | "window_apply" | "idle_apply" | "policy_audit_apply"
+                        | "family_apply" | "policy_apply" | "sound_apply" | "power_apply"
+                        | "focus_apply" | "devices_apply" | "update_apply" | "apps_apply"
+                        | "display_apply" | "accounts_apply" | "personalization_apply"
+                        | "network_apply" | "time_language_apply" | "privacy_apply"
+                        | "gaming_apply" | "accessibility_apply" | "multitasking_apply"
+                        | "input_apply" | "fonts_text_apply" | "colour_apply"
+                        | "speech_apply" | "remote_apply" | "storage_apply"
+                        | "advanced_apply" | "widgets_apply" | "clipboard_apply"
+                        | "emoji_apply" | "snip_apply"
+                        | "taskview_apply" | "quickedit_apply"
+                        | "share_apply" | "greeter_apply"
+                        | "printqueue_apply" | "flyout_apply"
+                        | "desktopmenu_apply" | "oobe_apply"
+                        | "startrecs_apply" | "trayoverflow_apply"
+                        | "notifgroups_apply" | "searchproviders_apply"
+                        | "sessionpower_apply"
+                        | "windowrules_apply"
+                        | "inputmethod_apply"
+                        | "layoutbackup_apply"
+                        | "kiosk_apply"
+                        | "shelldiag_apply"
+                        | "a11yshortcuts_apply"
+                        | "extensions_apply"
+                        | "hostlegs_apply"
+                        | "staterepair_apply"
+                        | "consistency_apply"
+                        | "perfbudget_apply"
+                        | "guestsession_apply" | "hostexec_assess" | "hostlegs2_assess" | "hostlegs3_assess" | "hostlegs4_assess" | "hostlegs5_assess" | "hostlegs6_assess" | "hostlegs7_assess" | "hostlegs8_assess" | "hostlegs9_assess" | "hostlegs10_assess"
+            )
             | ("launcher", "launch")
             | ("wm", "close")
             | ("settings", "import" | "set" | "reset")
@@ -1218,6 +1353,79 @@ enum BundleMode {
     Unavailable(String),
 }
 
+/// Live desktop entry metas for desktop_apply: suite icons are
+/// shell-owned; file entries come from the real desktop folder
+/// scan (host-side, agent arguments never supply names).
+fn desktop_metas() -> Vec<crabby_shell::desktop_icon_layout::IconMeta> {
+    use crabby_shell::desktop::{scan_desktop, SortMode};
+    // Same metas the GUI resolves: suite icons first, then the
+    // real desktop folder (shared shell_surfaces constructor).
+    let files = scan_desktop(&crabby_shell::desktop::desktop_dir(), SortMode::Name)
+        .into_iter()
+        .map(|e| crabby_shell::desktop_icon_layout::IconMeta {
+            kind_rank: if e.is_dir() { 0 } else { 1 },
+            modified_unix: e.modified,
+            size_bytes: e.size,
+            name: e.name,
+        })
+        .collect();
+    crabby_shell::shell_surfaces::desktop_metas(files)
+}
+
+/// Desktop grid for the bus: derived from the stored display
+/// resolution + UI/icon scale through the same geometry the
+/// GUI uses, instead of a fixed 12x8. No stored resolution
+/// falls back to the WM model's primary-display size
+/// (1920x1080), named in the verb outcome by the caller.
+fn desktop_grid() -> (u16, u16) {
+    let settings = crabby_shell::settings::Settings::load();
+    let (w, h) = settings
+        .display_resolution
+        .split_once('x')
+        .and_then(|(w, h)| Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?)))
+        .filter(|(w, h)| (320.0..=16384.0).contains(w) && (240.0..=16384.0).contains(h))
+        .unwrap_or((1920.0, 1080.0));
+    let scale = (f32::from(settings.ui_scale_pct.max(1)) / 100.0
+        * f32::from(settings.icon_scale_pct.max(1))
+        / 100.0)
+        .clamp(0.75, 1.35);
+    crabby_shell::shell_surfaces::desktop_grid(w, h, 56.0, scale)
+}
+
+/// Today's agenda events from the real Calendar store
+/// (occurrences expanded by the calendar model, wall times
+/// converted with the local offset). Missing/corrupt store =
+/// no events, honestly empty rather than invented.
+fn calendar_agenda_events(
+    now: i64,
+    tz_offset_secs: i64,
+) -> Vec<crabby_shell::system_tray_model::AgendaEvent> {
+    let path = crabby_calendar::default_store_path();
+    let Ok(store) = crabby_calendar::load_store(&path) else {
+        return Vec::new();
+    };
+    let local = now + tz_offset_secs;
+    let day_start_local = local.div_euclid(86_400) * 86_400;
+    let range_start = crabby_calendar::DateTime::from_epoch_seconds_utc(day_start_local - 86_400);
+    let range_end = crabby_calendar::DateTime::from_epoch_seconds_utc(day_start_local + 2 * 86_400);
+    store
+        .occurrences_between(range_start, range_end)
+        .into_iter()
+        .take(512)
+        .map(|o| crabby_shell::system_tray_model::AgendaEvent {
+            id: format!("{}:{}", o.event_id, o.start.epoch_seconds_as_utc()),
+            title: o.title,
+            start_unix: o.start.epoch_seconds_as_utc() - tz_offset_secs,
+            end_unix: o.end.epoch_seconds_as_utc() - tz_offset_secs,
+            all_day: o.all_day,
+            calendar: store
+                .calendar(&o.calendar_id)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| o.calendar_id.clone()),
+        })
+        .collect()
+}
+
 pub struct ShellApp {
     api: crabby_shell::agent::AgentApi,
     undo_notifications: Vec<(u64, Vec<crabby_shell::Notification>)>,
@@ -1255,14 +1463,35 @@ impl ShellApp {
         )
     }
 
-    /// Live shell adapter: settings-bundle verbs load the
-    /// checked settings document and the named profiles from
-    /// disk (reloaded before every bundle verb, persisted on
-    /// mutation). A corrupt/oversized settings or profiles
-    /// file makes the bundle verbs unavailable with the reason
-    /// in the descriptor, never an empty-document fake.
+    /// Live shell adapter: persisted surface stores under the
+    /// shell data dir (same files the GUI reads/writes), real
+    /// notifications and discovered apps -- agent surface writes
+    /// land in live state, not adapter-local copies. Settings-
+    /// bundle verbs load the checked settings document and the
+    /// named profiles from disk (reloaded before every bundle
+    /// verb, persisted on mutation). A corrupt/oversized
+    /// settings or profiles file makes the bundle verbs
+    /// unavailable with the reason in the descriptor, never an
+    /// empty-document fake.
     pub fn live() -> ShellApp {
-        let mut app = ShellApp::new(Self::empty_api());
+        let mut api = crabby_shell::agent::AgentApi::new(
+            crabby_shell::NotificationCenter::load_from(&crabby_shell::notifications_path(), 50),
+            crabby_shell::ClipboardHistory::new(200),
+            crabby_shell::discover_apps(),
+            crabby_shell::agent::AgentPermissions {
+                can_read: true,
+                can_read_sensitive: false,
+                can_control: true,
+                can_screenshot: false,
+                require_confirmation: true,
+            },
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        api.attach_surfaces(&crabby_shell::data_dir(), now);
+        let mut app = ShellApp::new(api);
         app.bundle_mode = BundleMode::Live;
         // Live imports persist, so they also resync applet
         // backends/host surfaces like `settings.import`.
@@ -1541,6 +1770,303 @@ impl SemanticApp for ShellApp {
                             ("now_unix", "integer", false),
                             ("weekday", "string", false),
                             ("minute_of_day", "integer", false),
+                        ]),
+                    ),
+                    // Shell surfaces (shell-next10).
+                    "start_state" | "tray_state" | "taskbar_progress" => (false, schema(&[])),
+                    "start_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("app_id", "string", false),
+                            ("label", "string", false),
+                            ("target", "string", false),
+                        ]),
+                    ),
+                    "tray_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("id", "string", false),
+                            ("visibility", "string", false),
+                            ("name", "string", false),
+                            ("days_mask", "integer", false),
+                            ("start_minute", "integer", false),
+                            ("end_minute", "integer", false),
+                            ("enabled", "boolean", false),
+                            ("on", "boolean", false),
+                            ("app_id", "string", false),
+                            ("label", "string", false),
+                        ]),
+                    ),
+                    "snooze_notification" => (
+                        true,
+                        schema(&[("id", "integer", true), ("preset", "string", false)]),
+                    ),
+                    "notification_groups" => (false, schema(&[("query", "string", false)])),
+                    "report_taskbar_progress" => (
+                        true,
+                        schema(&[
+                            ("window_id", "integer", true),
+                            ("app_id", "string", true),
+                            ("state", "string", true),
+                            ("percent", "integer", false),
+                            ("caption", "string", false),
+                        ]),
+                    ),
+                    // Shell-next11 surfaces.
+                    "desktop_state" | "lock_policy_state" | "window_state" | "tray_status" => {
+                        (false, schema(&[]))
+                    }
+                    "taskbar_pins" | "digest_state" | "session_state" | "quick_state"
+                    | "switcher_state" | "idle_state" => (false, schema(&[])),
+                    "policy_audit_state" => (
+                        false,
+                        schema(&[
+                            ("verdict", "string", false),
+                            ("policy", "string", false),
+                            ("actor_filter", "string", false),
+                            ("limit", "integer", false),
+                        ]),
+                    ),
+                    "quick_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("value", "string", false),
+                            ("percent", "integer", false),
+                            ("index", "integer", false),
+                        ]),
+                    ),
+                    "switcher_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("value", "string", false),
+                            ("on", "boolean", false),
+                            ("number", "integer", false),
+                        ]),
+                    ),
+                    "idle_apply" => (
+                        true,
+                        schema(&[("op", "string", true), ("secs", "integer", false)]),
+                    ),
+                    "policy_audit_apply" => (
+                        true,
+                        schema(&[("op", "string", true), ("keep", "integer", false)]),
+                    ),
+                    // Shell-next16 surfaces.
+                    "family_state" | "policy_state" | "search_prefs_state" => (false, schema(&[])),
+                    "family_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("name", "string", false),
+                            ("value", "string", false),
+                            ("number", "integer", false),
+                            ("on", "boolean", false),
+                        ]),
+                    ),
+                    "policy_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("scope", "string", false),
+                            ("id", "string", false),
+                            ("value", "string", false),
+                        ]),
+                    ),
+                    "search_prefs_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("key", "string", false),
+                            ("on", "boolean", false),
+                            ("number", "integer", false),
+                        ]),
+                    ),
+                    "plans_preview" => (
+                        false,
+                        schema(&[
+                            ("op", "string", true),
+                            ("value", "string", false),
+                            ("extra", "string", false),
+                            ("number", "integer", false),
+                            ("number2", "integer", false),
+                            ("on", "boolean", false),
+                        ]),
+                    ),
+                    // Shell-next17 surfaces.
+                    "sound_state"
+                    | "power_state"
+                    | "focus_state"
+                    | "devices_state"
+                    | "update_state"
+                    | "apps_state"
+                    | "display_state"
+                    | "accounts_state"
+                    | "personalization_state"
+                    | "network_state"
+                    | "time_language_state"
+                    | "privacy_state"
+                    | "gaming_state"
+                    | "accessibility_state"
+                    | "multitasking_state"
+                    | "input_state"
+                    | "fonts_text_state"
+                    | "colour_state"
+                    | "speech_state"
+                    | "remote_state"
+                    | "storage_state"
+                    | "advanced_state"
+                    | "widgets_state"
+                    | "clipboard_state"
+                    | "emoji_state"
+                    | "snip_state"
+                    | "taskview_state"
+                    | "quickedit_state"
+                    | "share_state"
+                    | "greeter_state"
+                    | "printqueue_state"
+                    | "flyout_state"
+                    | "desktopmenu_state"
+                    | "oobe_state"
+                    | "startrecs_state"
+                    | "trayoverflow_state"
+                    | "notifgroups_state"
+                    | "searchproviders_state"
+                    | "sessionpower_state"
+                    | "windowrules_state"
+                    | "inputmethod_state"
+                    | "layoutbackup_state"
+                    | "kiosk_state"
+                    | "shelldiag_state"
+                    | "a11yshortcuts_state"
+                    | "extensions_state"
+                    | "hostlegs_state"
+                    | "staterepair_state"
+                    | "consistency_state"
+                    | "perfbudget_state"
+                    | "guestsession_state"
+                    | "hostexec_state"
+                    | "hostlegs2_state"
+                    | "hostlegs3_state"
+                    | "hostlegs4_state"
+                    | "hostlegs5_state"
+                    | "hostlegs6_state"
+                    | "hostlegs7_state"
+                    | "hostlegs8_state"
+                    | "hostlegs9_state"
+                    | "hostlegs10_state" => (false, schema(&[])),
+                    "hostexec_assess" | "hostlegs2_assess" | "hostlegs3_assess"
+                    | "hostlegs4_assess" | "hostlegs5_assess" | "hostlegs6_assess"
+                    | "hostlegs7_assess" | "hostlegs8_assess" | "hostlegs9_assess"
+                    | "hostlegs10_assess" => (true, schema(&[("op", "string", true)])),
+                    "sound_apply"
+                    | "power_apply"
+                    | "focus_apply"
+                    | "devices_apply"
+                    | "update_apply"
+                    | "apps_apply"
+                    | "display_apply"
+                    | "accounts_apply"
+                    | "personalization_apply"
+                    | "network_apply"
+                    | "time_language_apply"
+                    | "privacy_apply"
+                    | "gaming_apply"
+                    | "accessibility_apply"
+                    | "multitasking_apply"
+                    | "input_apply"
+                    | "fonts_text_apply"
+                    | "colour_apply"
+                    | "speech_apply"
+                    | "remote_apply"
+                    | "storage_apply"
+                    | "advanced_apply"
+                    | "widgets_apply"
+                    | "clipboard_apply"
+                    | "emoji_apply"
+                    | "snip_apply"
+                    | "taskview_apply"
+                    | "quickedit_apply"
+                    | "share_apply"
+                    | "greeter_apply"
+                    | "printqueue_apply"
+                    | "flyout_apply"
+                    | "desktopmenu_apply"
+                    | "oobe_apply"
+                    | "startrecs_apply"
+                    | "trayoverflow_apply"
+                    | "notifgroups_apply"
+                    | "searchproviders_apply"
+                    | "sessionpower_apply"
+                    | "windowrules_apply"
+                    | "inputmethod_apply"
+                    | "layoutbackup_apply"
+                    | "kiosk_apply"
+                    | "shelldiag_apply"
+                    | "a11yshortcuts_apply"
+                    | "extensions_apply"
+                    | "hostlegs_apply"
+                    | "staterepair_apply"
+                    | "consistency_apply"
+                    | "perfbudget_apply"
+                    | "guestsession_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("name", "string", false),
+                            ("value", "string", false),
+                            ("number", "integer", false),
+                            ("on", "boolean", false),
+                        ]),
+                    ),
+                    "layout_restore_apply" => (true, schema(&[("name", "string", true)])),
+                    "session_apply" => (
+                        true,
+                        schema(&[("op", "string", true), ("on", "boolean", false)]),
+                    ),
+                    "taskbar_pin_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("app_id", "string", false),
+                            ("label", "string", false),
+                            ("delta", "integer", false),
+                        ]),
+                    ),
+                    "digest_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("on", "boolean", false),
+                            ("id", "string", false),
+                            ("minute_of_day", "integer", false),
+                            ("weekday_mask", "integer", false),
+                            ("enabled", "boolean", false),
+                            ("app", "string", false),
+                            ("mode", "string", false),
+                        ]),
+                    ),
+                    "desktop_apply" => (
+                        true,
+                        schema(&[("op", "string", true), ("value", "string", false)]),
+                    ),
+                    "lock_policy_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("value", "string", false),
+                            ("on", "boolean", false),
+                        ]),
+                    ),
+                    "window_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("id", "integer", false),
+                            ("workspace", "integer", false),
                         ]),
                     ),
                     _ => (true, schema(&[])),
@@ -2736,6 +3262,1907 @@ impl SemanticApp for ShellApp {
                     "single-use host capture grant; no image returned to the agent",
                 )
             }
+            // Shell surfaces (shell-next10): same shared entry
+            // points as the GUI; writes confirmation-gated in
+            // the facade (progress reporting control-only).
+            "start_state" => {
+                let view = self.api.start_state(now).map_err(err)?;
+                read(Json::obj(vec![
+                    ("layout", Json::s(view.layout)),
+                    (
+                        "cells",
+                        Json::Arr(view.cells.into_iter().map(Json::s).collect()),
+                    ),
+                    (
+                        "recommended",
+                        Json::Arr(view.recommended.into_iter().map(Json::s).collect()),
+                    ),
+                ]))
+            }
+            "start_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_start_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "app_id")?.unwrap_or(""),
+                    opt_str(args, "label")?.unwrap_or(""),
+                    opt_str(args, "target")?.unwrap_or(""),
+                    now,
+                )
+                .map_err(err)?;
+                let out = self.api.start_apply(action, confirmed, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "Start state can be changed again from Start or shell.start_apply",
+                )
+            }
+            "tray_state" => {
+                let view = self
+                    .api
+                    .tray_state(now, crabby_shell::shell_surfaces::local_tz_offset_secs(now))
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    (
+                        "taskbar",
+                        Json::Arr(view.taskbar.into_iter().map(Json::s).collect()),
+                    ),
+                    (
+                        "overflow",
+                        Json::Arr(view.overflow.into_iter().map(Json::s).collect()),
+                    ),
+                    (
+                        "hidden",
+                        Json::Arr(view.hidden.into_iter().map(Json::s).collect()),
+                    ),
+                    ("attention", Json::Num(view.attention as f64)),
+                    ("dnd_active", Json::Bool(view.dnd_active)),
+                    (
+                        "dnd_rules",
+                        Json::Arr(view.dnd_rules.into_iter().map(Json::s).collect()),
+                    ),
+                ]))
+            }
+            "tray_apply" => {
+                use crabby_shell::shell_surfaces::TraySurfaceAction;
+                use crabby_shell::system_tray_model::TrayVisibility;
+                let action = match arg_str(args, "op")? {
+                    "set_visibility" => TraySurfaceAction::SetVisibility {
+                        id: opt_str(args, "id")?.unwrap_or("").into(),
+                        visibility: TrayVisibility::parse(
+                            opt_str(args, "visibility")?.unwrap_or(""),
+                        )
+                        .ok_or_else(|| BusError::InvalidInput {
+                            reason: "visibility must be show, overflow, or hide".into(),
+                        })?,
+                    },
+                    "add_dnd_rule" => TraySurfaceAction::AddDndRule {
+                        name: opt_str(args, "name")?.unwrap_or("").into(),
+                        days_mask: opt_u64(args, "days_mask")?.unwrap_or(0x7f) as u8,
+                        start_minute: opt_u64(args, "start_minute")?.unwrap_or(0) as u16,
+                        end_minute: opt_u64(args, "end_minute")?.unwrap_or(0) as u16,
+                    },
+                    "remove_dnd_rule" => TraySurfaceAction::RemoveDndRule {
+                        name: opt_str(args, "name")?.unwrap_or("").into(),
+                    },
+                    "set_dnd_rule_enabled" => TraySurfaceAction::SetDndRuleEnabled {
+                        name: opt_str(args, "name")?.unwrap_or("").into(),
+                        enabled: opt_bool(args, "enabled", true)?,
+                    },
+                    "set_manual_dnd" => TraySurfaceAction::SetManualDnd {
+                        on: opt_bool(args, "on", false)?,
+                    },
+                    "register_icon" => TraySurfaceAction::RegisterIcon {
+                        id: opt_str(args, "id")?.unwrap_or("").into(),
+                        app_id: opt_str(args, "app_id")?.unwrap_or("").into(),
+                        label: opt_str(args, "label")?.unwrap_or("").into(),
+                    },
+                    "unregister_icon" => TraySurfaceAction::UnregisterIcon {
+                        id: opt_str(args, "id")?.unwrap_or("").into(),
+                    },
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown tray action {other:?}"),
+                        })
+                    }
+                };
+                let out = self.api.tray_apply(action, confirmed, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "tray/DND state can be changed again from the tray or shell.tray_apply",
+                )
+            }
+            "snooze_notification" => {
+                use crabby_shell::notification_center_model::SnoozePreset;
+                let preset = match opt_str(args, "preset")? {
+                    None | Some("unsnooze") => None,
+                    Some("15m") => Some(SnoozePreset::FifteenMinutes),
+                    Some("1h") => Some(SnoozePreset::OneHour),
+                    Some("3h") => Some(SnoozePreset::ThreeHours),
+                    Some("tomorrow") => Some(SnoozePreset::TomorrowMorning),
+                    Some(other) => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!(
+                                "preset must be 15m, 1h, 3h, tomorrow, or unsnooze, not {other:?}"
+                            ),
+                        })
+                    }
+                };
+                let out = self
+                    .api
+                    .snooze_notification(
+                        arg_u64(args, "id")?,
+                        preset,
+                        confirmed,
+                        now,
+                        crabby_shell::shell_surfaces::local_tz_offset_secs(now),
+                    )
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "unsnooze restores the notification to the center",
+                )
+            }
+            "notification_groups" => {
+                let groups = self
+                    .api
+                    .notification_groups(opt_str(args, "query")?.unwrap_or(""), now)
+                    .map_err(err)?;
+                read(Json::obj(vec![(
+                    "groups",
+                    Json::Arr(groups.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "taskbar_progress" => {
+                let apps = self.api.taskbar_progress().map_err(err)?;
+                read(Json::obj(vec![(
+                    "apps",
+                    Json::Arr(apps.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "report_taskbar_progress" => {
+                use crabby_shell::taskbar_progress_model::ProgressState;
+                let state = match arg_str(args, "state")? {
+                    "none" => ProgressState::None,
+                    "indeterminate" => ProgressState::Indeterminate,
+                    "normal" => ProgressState::Normal,
+                    "paused" => ProgressState::Paused,
+                    "error" => ProgressState::Error,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown progress state {other:?}"),
+                        })
+                    }
+                };
+                let percent = opt_u64(args, "percent")?.unwrap_or(0).min(100);
+                let out = self
+                    .api
+                    .report_taskbar_progress(
+                        arg_u64(args, "window_id")?,
+                        arg_str(args, "app_id")?,
+                        state,
+                        percent as f32 / 100.0,
+                        opt_str(args, "caption")?.map(str::to_string),
+                        now,
+                    )
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "report state none or let it expire to clear",
+                )
+            }
+            // Shell-next11 surfaces (desktop/lock/windows/tray
+            // status): same shared entry points as the GUI.
+            "desktop_state" => {
+                let rows = self.api.desktop_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "desktop_apply" => {
+                // Host scans the real desktop folder; the agent
+                // supplies only the op, never the entry set.
+                let metas = desktop_metas();
+                let (cols, rows) = desktop_grid();
+                let action = crabby_shell::agent::AgentApi::parse_desktop_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "value")?.unwrap_or(""),
+                    metas,
+                    cols,
+                    rows,
+                )
+                .map_err(err)?;
+                let out = self
+                    .api
+                    .desktop_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "desktop layout can be changed again from the desktop or shell.desktop_apply",
+                )
+            }
+            "lock_policy_state" => {
+                let rows = self.api.lock_policy_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "lock_policy_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_lock_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_bool(args, "on", false)?,
+                )
+                .map_err(err)?;
+                let out = self
+                    .api
+                    .lock_policy_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "lock policy can be changed by the user in Settings; weakening is refused here",
+                )
+            }
+            "window_state" => {
+                let rows = self.api.window_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "window_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_window_action(
+                    arg_str(args, "op")?,
+                    opt_u64(args, "id")?.unwrap_or(0),
+                    opt_u64(args, "workspace")?.map(|w| w as usize),
+                )
+                .map_err(err)?;
+                let out = self.api.window_apply(action, confirmed, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "window state can be changed again from the shell or shell.window_apply; close is model-only without a compositor channel",
+                )
+            }
+            "tray_status" => {
+                let settings = crabby_shell::settings::Settings::load();
+                let battery = crabby_shell::desktop::read_battery();
+                let tz = crabby_shell::shell_surfaces::local_tz_offset_secs(now);
+                let inputs = crabby_shell::shell_surfaces::StatusInputs {
+                    wifi: Some(settings.wifi),
+                    volume_pct: settings.volume_pct,
+                    muted: settings.muted,
+                    battery_pct: battery.as_ref().map(|(pct, _)| *pct),
+                    charging: battery
+                        .as_ref()
+                        .map(|(_, st)| st.to_lowercase().contains("charg"))
+                        .unwrap_or(false),
+                    bluetooth: Some(settings.bluetooth_enabled),
+                    dnd_active: self.api.tray.dnd_active(now, tz, settings.do_not_disturb),
+                };
+                let events = calendar_agenda_events(now, tz);
+                let rows = self
+                    .api
+                    .tray_status(&inputs, &events, now, tz)
+                    .map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "taskbar_pins" => {
+                let rows = self.api.taskbar_pins().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "taskbar_pin_apply" => {
+                use crabby_shell::shell_surfaces::TaskbarPinAction;
+                let app_id = opt_str(args, "app_id")?.unwrap_or("").to_string();
+                let action = match arg_str(args, "op")? {
+                    "pin" => TaskbarPinAction::Pin {
+                        app_id,
+                        label: opt_str(args, "label")?.unwrap_or("").into(),
+                    },
+                    "unpin" => TaskbarPinAction::Unpin { app_id },
+                    "move" => TaskbarPinAction::Move {
+                        app_id,
+                        delta: opt_u64(args, "delta")?.unwrap_or(1) as i32,
+                    },
+                    "move_left" => TaskbarPinAction::Move { app_id, delta: -1 },
+                    "move_right" => TaskbarPinAction::Move { app_id, delta: 1 },
+                    "clear_recent" => TaskbarPinAction::ClearRecent { app_id },
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown taskbar pin action {other:?}"),
+                        })
+                    }
+                };
+                let out = self
+                    .api
+                    .taskbar_pin_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "taskbar pins can be changed again from the taskbar or shell.taskbar_pin_apply",
+                )
+            }
+            "digest_state" => {
+                let tz = crabby_shell::shell_surfaces::local_tz_offset_secs(now);
+                let rows = self.api.digest_state(now, tz).map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "digest_apply" => {
+                use crabby_shell::notification_digest::AppDigestMode;
+                use crabby_shell::shell_surfaces::DigestAction;
+                let action = match arg_str(args, "op")? {
+                    "set_enabled" => DigestAction::SetEnabled {
+                        on: opt_bool(args, "on", false)?,
+                    },
+                    "set_schedule" => DigestAction::SetSchedule {
+                        id: opt_str(args, "id")?.unwrap_or("").into(),
+                        minute_of_day: opt_u64(args, "minute_of_day")?.unwrap_or(0) as u16,
+                        weekday_mask: opt_u64(args, "weekday_mask")?.unwrap_or(0x7f) as u8,
+                        enabled: opt_bool(args, "enabled", true)?,
+                    },
+                    "set_app_rule" => DigestAction::SetAppRule {
+                        app: opt_str(args, "app")?.unwrap_or("").into(),
+                        mode: match opt_str(args, "mode")? {
+                            None | Some("clear") => None,
+                            Some(m) => Some(AppDigestMode::from_id(m).ok_or_else(|| {
+                                BusError::InvalidInput {
+                                    reason: format!(
+                                        "mode must be immediate, digest, exclude, or clear, not {m:?}"
+                                    ),
+                                }
+                            })?),
+                        },
+                    },
+                    "set_critical_bypass" => DigestAction::SetCriticalBypass {
+                        on: opt_bool(args, "on", true)?,
+                    },
+                    "release_now" => DigestAction::ReleaseNow,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown digest action {other:?}"),
+                        })
+                    }
+                };
+                let tz = crabby_shell::shell_surfaces::local_tz_offset_secs(now);
+                let out = self
+                    .api
+                    .digest_apply(action, confirmed, now, tz)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "digest policy can be changed again from Notifications or shell.digest_apply",
+                )
+            }
+
+            "layout_restore_apply" => {
+                let out = self
+                    .api
+                    .layout_restore_apply(arg_str(args, "name")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "restore another layout or move windows back; missing-app launches are a host leg",
+                )
+            }
+            "session_state" => {
+                let rows = self.api.session_state(now).map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "session_apply" => {
+                use crabby_shell::shell_surfaces::SessionAction;
+                let action = match arg_str(args, "op")? {
+                    "capture" => SessionAction::CaptureNow {
+                        now,
+                        clean_shutdown: true,
+                    },
+                    "clear" => SessionAction::Clear,
+                    "set_restore_minimized" => SessionAction::SetRestoreMinimized {
+                        on: opt_bool(args, "on", true)?,
+                    },
+                    "set_restore_focus" => SessionAction::SetRestoreFocus {
+                        on: opt_bool(args, "on", true)?,
+                    },
+                    "restore_placements" => SessionAction::RestorePlacements { now },
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown session action {other:?}"),
+                        })
+                    }
+                };
+                let out = self
+                    .api
+                    .session_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "session snapshot can be cleared or recaptured from Settings or shell.session_apply",
+                )
+            }
+            "quick_state" => {
+                let rows = self.api.quick_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "quick_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_quick_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "percent")?.unwrap_or(0).min(100) as u8,
+                    opt_u64(args, "index")?.unwrap_or(0) as usize,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.quick_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "quick tiles/settings can be changed again from Quick Settings or shell.quick_apply; host backend leg is Partial")
+            }
+            "switcher_state" => {
+                let rows = self.api.switcher_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "switcher_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_switcher_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_bool(args, "on", false)?,
+                    opt_u64(args, "number")?.unwrap_or(0),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .switcher_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "switcher prefs can be changed again from the strip or shell.switcher_apply",
+                )
+            }
+            "idle_state" => {
+                let rows = self.api.idle_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "idle_apply" => {
+                use crabby_shell::shell_surfaces::IdleAction2;
+                let action = match arg_str(args, "op")? {
+                    "set_lock_idle" => IdleAction2::SetLockIdle {
+                        secs: opt_u64(args, "secs")?.unwrap_or(0) as i64,
+                    },
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown idle action {other:?}"),
+                        })
+                    }
+                };
+                let out = self.api.idle_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "idle lock timeout is tighten-only for agents; the user may weaken it in Settings")
+            }
+            "policy_audit_state" => {
+                let verdict = match opt_str(args, "verdict")? {
+                    None => None,
+                    Some(v) => Some(
+                        crabby_shell::policy_audit::AuditVerdict::from_id(v).ok_or_else(|| {
+                            BusError::InvalidInput {
+                                reason: format!(
+                                    "verdict must be allowed, denied, or unconfigured, not {v:?}"
+                                ),
+                            }
+                        })?,
+                    ),
+                };
+                let rows = self
+                    .api
+                    .policy_audit_state(
+                        verdict,
+                        opt_str(args, "policy")?,
+                        opt_str(args, "actor_filter")?,
+                        opt_u64(args, "limit")?.unwrap_or(50) as usize,
+                    )
+                    .map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "policy_audit_apply" => {
+                use crabby_shell::shell_surfaces::PolicyAuditAction;
+                let action = match arg_str(args, "op")? {
+                    "prune" => PolicyAuditAction::Prune {
+                        keep: opt_u64(args, "keep")?.unwrap_or(0) as usize,
+                    },
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown policy audit action {other:?}"),
+                        })
+                    }
+                };
+                let out = self
+                    .api
+                    .policy_audit_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "pruned audit decisions cannot be restored",
+                )
+            }
+
+            "family_state" => {
+                let rows = self.api.family_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "family_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_family_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.family_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "family limits are tighten-only for agents; the confirmed user may loosen in Settings")
+            }
+            "policy_state" => {
+                let rows = self.api.policy_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "policy_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_policy_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "scope")?.unwrap_or("user"),
+                    opt_str(args, "id")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.policy_apply(action, confirmed, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "policy is tighten-only for agents; the confirmed user may loosen in Settings",
+                )
+            }
+            "search_prefs_state" => {
+                let rows = self.api.search_prefs_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "search_prefs_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_search_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "key")?.unwrap_or(""),
+                    opt_bool(args, "on", false)?,
+                    opt_u64(args, "number")?.unwrap_or(0),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .search_prefs_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "search prefs are tighten-only for agents; the confirmed user may loosen in Settings")
+            }
+            "plans_preview" => {
+                let request = crabby_shell::agent::AgentApi::parse_plan_request(
+                    arg_str(args, "op")?,
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_str(args, "extra")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_u64(args, "number2")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let rows = self.api.plans_preview(request).map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "sound_state" => {
+                let rows = self.api.sound_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "sound_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_sound_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.sound_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "mic access/grants are tighten-only for agents; the confirmed user may loosen in Settings; nothing was played or captured")
+            }
+            "power_state" => {
+                let rows = self.api.power_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "power_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_power_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.power_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "power loosening is user-only in Settings; nothing slept, hibernated or shut down")
+            }
+            "focus_state" => {
+                let rows = self.api.focus_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "focus_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_focus_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                    now,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.focus_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "notification exposure loosening is user-only in Settings; no notification content was read")
+            }
+            "devices_state" => {
+                let rows = self.api.devices_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "devices_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_devices_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .devices_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "discoverable/autoplay loosening is user-only in Settings; nothing paired, connected, printed or scanned")
+            }
+            "update_state" => {
+                let rows = self.api.update_state(now).map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "update_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_update_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                    now,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.update_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "pause shortening and restart scheduling are user-only in Settings; nothing was checked, installed, restarted or reset")
+            }
+            "apps_state" => {
+                let rows = self.api.apps_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "apps_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_apps_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.apps_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "granting defaults or aliases is user-only in Settings; nothing was installed or uninstalled")
+            }
+            "display_state" => {
+                let rows = self.api.display_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "display_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_display_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .display_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "display loosening is user-only in Settings; nothing was reconfigured, compositor leg owed")
+            }
+            "accounts_state" => {
+                let rows = self.api.accounts_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "accounts_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_accounts_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .accounts_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "weakening sign-in is user-only in Settings; no credential or unlock action exists")
+            }
+            "personalization_state" => {
+                let rows = self.api.personalization_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "personalization_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_personalization_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .personalization_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "lock/Start exposure loosening is user-only in Settings; nothing was repainted, compositor leg owed")
+            }
+            "network_state" => {
+                let rows = self.api.network_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "network_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_network_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .network_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling radios, hotspot or proxy and connecting are user-only in Settings; no password action exists")
+            }
+            "time_language_state" => {
+                let rows = self.api.time_language_state(now).map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "time_language_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_time_language_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .time_language_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "weakening clock sync or enabling dictation/tracking is user-only in Settings; the clock was not set")
+            }
+            "privacy_state" => {
+                let rows = self.api.privacy_state(now).map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "privacy_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_privacy_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                    now,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .privacy_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "granting or loosening permissions is user-only in Settings; nothing was enforced live")
+            }
+            "gaming_state" => {
+                let rows = self.api.gaming_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "gaming_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_gaming_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.gaming_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling overlay, capture or recording and launching games are user-only in Settings; nothing was launched or recorded")
+            }
+            "accessibility_state" => {
+                let rows = self.api.accessibility_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "accessibility_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_accessibility_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .accessibility_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "disabling or weakening accessibility features is user-only in Settings; nothing was magnified, filtered or spoken")
+            }
+            "multitasking_state" => {
+                let rows = self.api.multitasking_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "multitasking_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_multitasking_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .multitasking_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling timeline or cross-device resume is user-only in Settings; no window was moved")
+            }
+            "input_state" => {
+                let rows = self.api.input_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "input_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_input_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.input_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling devices and remapping shortcuts is user-only in Settings; no device was reconfigured")
+            }
+            "fonts_text_state" => {
+                let rows = self.api.fonts_text_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "fonts_text_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_group21_action(
+                    "fonts-text",
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .fonts_text_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "installing or removing fonts is user-only in Settings; nothing was installed",
+                )
+            }
+            "colour_state" => {
+                let rows = self.api.colour_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "colour_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_group21_action(
+                    "colour",
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.colour_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling transparency or animation is user-only in Settings; nothing was repainted")
+            }
+            "speech_state" => {
+                let rows = self.api.speech_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "speech_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_group21_action(
+                    "speech",
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.speech_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling speech, dictation or voice typing is user-only in Settings; recordings are never retained")
+            }
+            "remote_state" => {
+                let rows = self.api.remote_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "remote_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_group21_action(
+                    "remote",
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.remote_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling remote, casting or phone link is user-only in Settings; nothing connected or cast and no credential or PIN exists")
+            }
+            "storage_state" => {
+                let rows = self.api.storage_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "storage_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_group21_action(
+                    "storage",
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .storage_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling cleanup or shortening retention is user-only in Settings; cleanup never executes from settings")
+            }
+            "advanced_state" => {
+                let rows = self.api.advanced_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "advanced_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_group21_action(
+                    "advanced",
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .advanced_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "developer mode, discovery, clipboard sync, env/config values and tasks are user-only in Settings; nothing ran")
+            }
+            "widgets_state" => {
+                let rows = self.api.widgets_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "widgets_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .widgets_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling news/location and adding widgets is user-only in the shell panel; nothing was fetched")
+            }
+            "clipboard_state" => {
+                let rows = self.api.clipboard_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "clipboard_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .clipboard_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling clipboard history/sync is user-only in the shell panel; contents were never read or pasted")
+            }
+            "emoji_state" => {
+                let rows = self.api.emoji_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "emoji_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.emoji_apply(action, confirmed, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "nothing was typed, pasted or fetched; GIFs are local seeded entries",
+                )
+            }
+            "snip_state" => {
+                let rows = self.api.snip_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "snip_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.snip_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling recording audio is user-only in the shell panel; nothing was captured, saved or shared")
+            }
+            "taskview_state" => {
+                let rows = self.api.taskview_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "taskview_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .taskview_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling timeline/wallpaper exposure and adding desktops is user-only in the shell panel; no window was switched")
+            }
+            "quickedit_state" => {
+                let rows = self.api.quickedit_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "quickedit_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .quickedit_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "turning tiles on and entering edit mode is user-only in the shell panel; no radio or slider changed live")
+            }
+            "share_state" => {
+                let rows = self.api.share_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "share_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.share_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling nearby/discoverability/targets is user-only in the shell panel; nothing was discovered or sent")
+            }
+            "greeter_state" => {
+                let rows = self.api.greeter_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "greeter_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .greeter_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "exposing lock content and enabling sign-in options is user-only in the shell panel; no credential was handled and nobody was unlocked")
+            }
+
+            "printqueue_state" => {
+                let rows = self.api.printqueue_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "printqueue_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .printqueue_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling printer sharing and resuming/printing/cancelling jobs is user-only in the shell panel; nothing was printed")
+            }
+            "flyout_state" => {
+                let rows = self.api.flyout_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "flyout_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.flyout_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling discoverability/VPN/spatial audio and raising volume beyond its cap is user-only in the shell panel; no radio or audio changed live")
+            }
+            "desktopmenu_state" => {
+                let rows = self.api.desktopmenu_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "desktopmenu_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .desktopmenu_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "exposing system locations and hidden files is user-only in the shell panel; no icon moved and no file was created")
+            }
+            "oobe_state" => {
+                let rows = self.api.oobe_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "oobe_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.oobe_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "settling or skipping first-run steps is user-only in the shell panel and the privacy step is never agent-skippable; no credential was handled")
+            }
+            "startrecs_state" => {
+                let rows = self.api.startrecs_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "startrecs_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .startrecs_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling recommendations/history/websites is user-only in the shell panel; nothing was launched or opened")
+            }
+            "trayoverflow_state" => {
+                let rows = self.api.trayoverflow_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "trayoverflow_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .trayoverflow_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "always-showing sensitive tray indicators is user-only in the shell panel; jump-list paths are never returned")
+            }
+            "notifgroups_state" => {
+                let rows = self.api.notifgroups_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "notifgroups_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .notifgroups_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling notification breakthrough/previews/history is user-only in the shell panel; contents are never returned")
+            }
+            "searchproviders_state" => {
+                let rows = self.api.searchproviders_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "searchproviders_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .searchproviders_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling the web provider, query logging or history is user-only in the shell panel; no query was run or logged")
+            }
+            "sessionpower_state" => {
+                let rows = self.api.sessionpower_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "sessionpower_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .sessionpower_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "dropping confirmations, showing sensitive restore entries or enabling restore is user-only; no sign-out, switch, lock or power action ran")
+            }
+            "windowrules_state" => {
+                let rows = self.api.windowrules_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "windowrules_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .windowrules_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "enabling rules or always-on-top is user-only; no window changed live",
+                )
+            }
+            "inputmethod_state" => {
+                let rows = self.api.inputmethod_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "inputmethod_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .inputmethod_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling methods, per-app memory or prediction is user-only; typed content is never logged")
+            }
+            "layoutbackup_state" => {
+                let rows = self.api.layoutbackup_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "layoutbackup_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .layoutbackup_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "choosing replace, verifying snapshots or exposing layout contents is user-only; nothing was exported or imported")
+            }
+            "kiosk_state" => {
+                let rows = self.api.kiosk_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "kiosk_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.kiosk_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling or disabling kiosk, weakening lockdown or allowing apps is user/admin-only; kiosk was not enforced live")
+            }
+            "shelldiag_state" => {
+                let rows = self.api.shelldiag_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "shelldiag_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .shelldiag_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling counters, unredacting exports or faking health is user-only; counters are estimates")
+            }
+            "a11yshortcuts_state" => {
+                let rows = self.api.a11yshortcuts_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "a11yshortcuts_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .a11yshortcuts_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "enabling or rebinding shortcuts is user-only; no shortcut changed live",
+                )
+            }
+            "extensions_state" => {
+                let rows = self.api.extensions_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "extensions_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .extensions_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling the host or extensions, granting capabilities or changing trust is user-only; no third-party code ran")
+            }
+            "hostlegs_state" => {
+                let rows = self.api.hostlegs_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "hostlegs_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .hostlegs_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "faking leg health, weakening fallbacks or executing probes is user/host-leg only; no probe ran")
+            }
+            "staterepair_state" => {
+                let rows = self.api.staterepair_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "staterepair_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .staterepair_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "choosing quarantine, migration or reset is user-only; no file was repaired, renamed or deleted")
+            }
+            "consistency_state" => {
+                let rows = self.api.consistency_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "consistency_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .consistency_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "faking findings or auto-fixing is not possible here; the audit is report-only",
+                )
+            }
+            "perfbudget_state" => {
+                let rows = self.api.perfbudget_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "perfbudget_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .perfbudget_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "faking estimates or status is user-only; figures are labelled estimates, no telemetry")
+            }
+            "guestsession_state" => {
+                let rows = self.api.guestsession_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "guestsession_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .guestsession_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling guest sessions or weakening isolation is user-only; no session was started or switched")
+            }
+            "hostexec_state" => {
+                let rows = self.api.hostexec_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "hostexec_assess" => {
+                let rows = self
+                    .api
+                    .hostexec_assess(arg_str(args, "op")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]), "assess only: probes, repairs, resets, layout applies, guest wipes and capability grants are host-confirmed execution only; nothing ran")
+            }
+            "hostlegs2_state" => {
+                let rows = self.api.hostlegs2_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "hostlegs2_assess" => {
+                let rows = self
+                    .api
+                    .hostlegs2_assess(arg_str(args, "op")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]), "assess only: session/CUPS/indexer/IME/compositor/kiosk/sandbox execution is host-confirmed only; nothing ran")
+            }
+            "hostlegs3_state" => {
+                let rows = self.api.hostlegs3_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "hostlegs3_assess" => {
+                let rows = self
+                    .api
+                    .hostlegs3_assess(arg_str(args, "op")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]), "assess only: indexer-deep/D-Bus/IPP/extension-runtime/compositor-deep/session-deep/accessibility-deep execution is host-confirmed only; nothing ran")
+            }
+            "hostlegs4_state" => {
+                let rows = self.api.hostlegs4_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "hostlegs4_assess" => {
+                let rows = self
+                    .api
+                    .hostlegs4_assess(arg_str(args, "op")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]), "assess only: indexer-watch/D-Bus-props/Wayland-proto/WASM-deep/IPP-hardened/session-inhibit/accessibility-tree execution is host-confirmed only; nothing ran")
+            }
+            "hostlegs5_state" => {
+                let rows = self.api.hostlegs5_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "hostlegs5_assess" => {
+                let rows = self
+                    .api
+                    .hostlegs5_assess(arg_str(args, "op")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]), "assess only: indexer-inotify/D-Bus-signals/Wayland-xdg/WASM-interp/IPP-localhost/session-lockseat/accessibility-events/kiosk-gate execution is host-confirmed only; nothing ran")
+            }
+            "hostlegs6_state" => {
+                let rows = self.api.hostlegs6_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "hostlegs6_assess" => {
+                let rows = self
+                    .api
+                    .hostlegs6_assess(arg_str(args, "op")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]), "assess only: indexer-recursive/D-Bus-live/Wayland-live/WASM-control/IPP-attrs/session-logind/accessibility-registry/kiosk-IME execution is host-confirmed only; nothing ran")
+            }
+            "hostlegs7_state" => {
+                let rows = self.api.hostlegs7_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "hostlegs7_assess" => {
+                let rows = self
+                    .api
+                    .hostlegs7_assess(arg_str(args, "op")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]), "assess only: indexer-persist/D-Bus-introspect/Wayland-surface/WASM-bulk/IPP-jobs/logind-inhibit/accessibility-component/kiosk-policy execution is host-confirmed only; nothing ran")
+            }
+            "hostlegs8_state" => {
+                let rows = self.api.hostlegs8_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "hostlegs8_assess" => {
+                let rows = self
+                    .api
+                    .hostlegs8_assess(arg_str(args, "op")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]), "assess only: indexer-query/D-Bus-signal/Wayland-DnD/WASM-SIMD/IPP-template/logind-session/accessibility-hyperlink/kiosk-multi execution is host-confirmed only; nothing ran")
+            }
+            "hostlegs9_state" => {
+                let rows = self.api.hostlegs9_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "hostlegs9_assess" => {
+                let rows = self
+                    .api
+                    .hostlegs9_assess(arg_str(args, "op")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]), "assess only: indexer-scale/D-Bus-fd/Wayland-output/WASM-vector/IPP-progress/logind-users/accessibility-action/kiosk-watchdog execution is host-confirmed only; nothing ran")
+            }
+            "hostlegs10_state" => {
+                let rows = self.api.hostlegs10_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "hostlegs10_assess" => {
+                let rows = self
+                    .api
+                    .hostlegs10_assess(arg_str(args, "op")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]), "assess only: indexer-rank/D-Bus-variant/Wayland-input/WASM-global/IPP-finish/logind-schedule/accessibility-collection/kiosk-allowlist execution is host-confirmed only; nothing ran")
+            }
             other => Err(unknown("shell", other)),
         }
     }
@@ -2827,6 +5254,13 @@ pub struct SettingsApp {
     /// description/payload the agent can read.
     undo_settings: Vec<(u64, String, String)>,
     next_undo_key: u64,
+    /// Settings change journal (previously model-only):
+    /// every set/reset/import/undo through this adapter is
+    /// recorded with sensitive values withheld, persisted
+    /// atomically beside the shell stores in live mode, and
+    /// drives settings.history/undo_change/redo_change.
+    journal: crabby_shell::settings_change_history::SettingsJournal,
+    journal_path: Option<std::path::PathBuf>,
 }
 
 impl SettingsApp {
@@ -2848,6 +5282,8 @@ impl SettingsApp {
             persist_baseline: None,
             undo_settings: Vec::new(),
             next_undo_key: 1,
+            journal: crabby_shell::settings_change_history::SettingsJournal::new(),
+            journal_path: None,
         }
     }
 
@@ -2869,6 +5305,9 @@ impl SettingsApp {
         app.persist = true;
         app.api.persist_ext_writes = true;
         app.persist_baseline = Some(app.api.settings.to_config());
+        let path = crabby_shell::settings_change_history::journal_path(&crabby_shell::data_dir());
+        app.journal = crabby_shell::settings_change_history::SettingsJournal::load_from(&path);
+        app.journal_path = Some(path);
         app
     }
 
@@ -2889,6 +5328,37 @@ impl SettingsApp {
             self.undo_settings.remove(0);
         }
         key
+    }
+
+    fn record_journal(
+        &mut self,
+        key: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+        source: crabby_shell::settings_change_history::ChangeSource,
+        now: i64,
+    ) {
+        // No-op/invalid records are refused by the journal;
+        // a journal failure never undoes the settings write,
+        // it is surfaced by history simply not growing.
+        if self.journal.record(key, old, new, source, now).is_ok() {
+            if let Some(path) = &self.journal_path {
+                let _ = self.journal.save_to(path);
+            }
+        }
+    }
+
+    fn record_journal_marker(
+        &mut self,
+        key: &str,
+        source: crabby_shell::settings_change_history::ChangeSource,
+        now: i64,
+    ) {
+        if self.journal.record_marker(key, source, now).is_ok() {
+            if let Some(path) = &self.journal_path {
+                let _ = self.journal.save_to(path);
+            }
+        }
     }
 
     /// Live stored settings + system snapshot. Writes still
@@ -2970,6 +5440,8 @@ impl SemanticApp for SettingsApp {
             desc("settings", "export", "Export the settings document as text; sensitive values are redacted, never returned", false, false, schema(&[])),
             desc("settings", "plan_import", "Preview a settings import (changed/unchanged/refused keys, applet backends that would resync, core system batch steps that would run) without writing", false, false, schema(&[("text", "string", true)])),
             desc("settings", "import", "Apply a validated settings import as a merge, resync touched applet backends, and run the core system batch for core/host-surface keys (refused resyncs and non-applied system steps reported as stored-but-not-applied); sensitive keys refused; refuses while Privacy > Agent access is off or agent.access policy is disabled; host confirmation required", true, true, schema(&[("text", "string", true)])),
+            desc("settings", "undo_change", "Undo the latest journaled settings change through the validated set path; sensitive (redacted) changes are skipped and reported, never guessed", true, true, schema(&[])),
+            desc("settings", "redo_change", "Redo the latest undone journaled settings change through the validated set path", true, true, schema(&[])),
         ]
     }
 
@@ -3043,7 +5515,7 @@ impl SemanticApp for SettingsApp {
         action: &str,
         args: &Json,
         confirmed: bool,
-        _now: i64,
+        now: i64,
     ) -> Result<CallOutcome, BusError> {
         guard_args(args)?;
         match action {
@@ -3081,10 +5553,15 @@ impl SemanticApp for SettingsApp {
             "set" => {
                 let id = arg_str(args, "id")?.to_string();
                 let previous = self.api.get(&id).map(|d| d.value).unwrap_or_default();
-                let (effect, status) = self
-                    .api
-                    .set(&id, arg_str(args, "value")?, confirmed)
-                    .map_err(err)?;
+                let value = arg_str(args, "value")?.to_string();
+                let (effect, status) = self.api.set(&id, &value, confirmed).map_err(err)?;
+                self.record_journal(
+                    &id,
+                    Some(&previous),
+                    Some(&value),
+                    crabby_shell::settings_change_history::ChangeSource::Agent,
+                    now,
+                );
                 let result = Json::obj(vec![
                     ("status", Json::s(status)),
                     ("effect", Json::s(format!("{effect:?}"))),
@@ -3118,10 +5595,17 @@ impl SemanticApp for SettingsApp {
                 read(Json::obj(vec![("plan", Json::s(plan))]))
             }
             "reset" => {
+                let target = opt_str(args, "target")?.unwrap_or("all").to_string();
                 let status = self
                     .api
                     .reset(opt_str(args, "target")?, confirmed)
                     .map_err(err)?;
+                self.record_journal_marker(
+                    "settings.reset",
+                    crabby_shell::settings_change_history::ChangeSource::Reset,
+                    now,
+                );
+                let _ = &target;
                 mutated(
                     Json::obj(vec![("status", Json::s(status))]),
                     "no undo for reset",
@@ -3171,21 +5655,43 @@ impl SemanticApp for SettingsApp {
             "history" => {
                 self.read_gate("settings history")?;
                 let limit = opt_u64(args, "limit")?.unwrap_or(20).min(200) as usize;
-                read(Json::obj(vec![(
-                    "entries",
-                    Json::Arr(
-                        crabby_shell::settings_bundle::recent_history(limit)
-                            .iter()
-                            .map(|e| {
-                                Json::obj(vec![
-                                    ("unix_secs", Json::Num(e.unix_secs as f64)),
-                                    ("id", Json::s(&e.id)),
-                                    ("value", Json::s(&e.value)),
-                                ])
-                            })
-                            .collect(),
+                let journal: Vec<Json> = self
+                    .journal
+                    .entries()
+                    .iter()
+                    .rev()
+                    .take(limit)
+                    .map(|e| {
+                        Json::obj(vec![
+                            ("seq", Json::Num(e.seq as f64)),
+                            ("unix_secs", Json::Num(e.at_unix as f64)),
+                            ("id", Json::s(&e.key)),
+                            ("change", Json::s(e.describe())),
+                            ("source", Json::s(e.source.as_str())),
+                            ("redacted", Json::Bool(e.redacted)),
+                        ])
+                    })
+                    .collect();
+                read(Json::obj(vec![
+                    ("journal", Json::Arr(journal)),
+                    ("can_undo", Json::Bool(self.journal.can_undo_change())),
+                    ("can_redo", Json::Bool(self.journal.can_redo_change())),
+                    (
+                        "entries",
+                        Json::Arr(
+                            crabby_shell::settings_bundle::recent_history(limit)
+                                .iter()
+                                .map(|e| {
+                                    Json::obj(vec![
+                                        ("unix_secs", Json::Num(e.unix_secs as f64)),
+                                        ("id", Json::s(&e.id)),
+                                        ("value", Json::s(&e.value)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
                     ),
-                )]))
+                ]))
             }
             "export" => {
                 self.read_gate("settings export")?;
@@ -3314,7 +5820,7 @@ impl SemanticApp for SettingsApp {
                                 &crabby_shell::data_dir(),
                             ),
                             report,
-                            _now,
+                            now,
                         );
                     }
                 }
@@ -3330,6 +5836,11 @@ impl SemanticApp for SettingsApp {
                     "settings.import",
                     &format!("{} keys (agent)", preview.changed.len()),
                 );
+                self.record_journal_marker(
+                    "settings.import",
+                    crabby_shell::settings_change_history::ChangeSource::Import,
+                    now,
+                );
                 mutated(
                     settings_import_result(
                         preview.changed.len(),
@@ -3340,6 +5851,61 @@ impl SemanticApp for SettingsApp {
                     ),
                     "no undo for import; re-import the previous export",
                 )
+            }
+            "undo_change" | "redo_change" => {
+                if !confirmed {
+                    return Err(err(format!("settings.{action} requires host confirmation")));
+                }
+                // Shared journal step (GUI buttons + CLI run
+                // the same code): redacted/bulk entries skipped
+                // and counted, re-validated through the set
+                // path, cursor restored exactly on refusal.
+                let mut effect = crabby_shell::settings::Effect::None;
+                let result = crabby_shell::settings_change_history::apply_journal_step(
+                    &mut self.journal,
+                    action == "undo_change",
+                    |id, value| {
+                        self.api.set(id, value, true).map(|(e, status)| {
+                            effect = e;
+                            status
+                        })
+                    },
+                );
+                match result {
+                    Ok(crabby_shell::settings_change_history::JournalStep::Applied {
+                        id,
+                        status,
+                        skipped_redacted,
+                        ..
+                    }) => {
+                        if let Some(path) = &self.journal_path {
+                            let _ = self.journal.save_to(path);
+                        }
+                        mutated(
+                            Json::obj(vec![
+                                ("id", Json::s(&id)),
+                                ("status", Json::s(status)),
+                                ("effect", Json::s(format!("{effect:?}"))),
+                                ("skipped_redacted", Json::Num(skipped_redacted as f64)),
+                                ("can_undo", Json::Bool(self.journal.can_undo_change())),
+                                ("can_redo", Json::Bool(self.journal.can_redo_change())),
+                            ]),
+                            "redo_change reapplies it",
+                        )
+                    }
+                    Ok(crabby_shell::settings_change_history::JournalStep::Nothing {
+                        skipped_redacted,
+                    }) => Ok(mutated(
+                        Json::obj(vec![
+                            ("status", Json::s("nothing to undo or redo (redacted changes are skipped, never guessed)")),
+                            ("skipped_redacted", Json::Num(skipped_redacted as f64)),
+                            ("can_undo", Json::Bool(self.journal.can_undo_change())),
+                            ("can_redo", Json::Bool(self.journal.can_redo_change())),
+                        ]),
+                        "journal unchanged",
+                    )?),
+                    Err(e) => Err(err(e)),
+                }
             }
             "audit" => {
                 self.read_gate("settings audit")?;
@@ -4195,6 +6761,10 @@ impl SemanticApp for SearchApp {
                         schema(&[("text", "string", true), ("limit", "integer", false)]),
                     ),
                     "execute" => (true, schema(&[("id", "string", true)])),
+                    // explain_query runs the masked search for
+                    // counts and may suggest title words:
+                    // sensitive like facets (is_sensitive).
+                    "explain_query" => (false, schema(&[("text", "string", true)])),
                     // Leap-12 federation planners: read-only
                     // (federation sensitive like query; forget
                     // plan steps/counts only).
@@ -4408,6 +6978,134 @@ impl SemanticApp for SearchApp {
                     "explanation",
                     search_explanation_json(text),
                 )]))
+            }
+            "explain_query" => {
+                let v = self
+                    .api
+                    .explain_query(arg_str(args, "text")?, now)
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("summary", Json::s(&v.summary)),
+                    (
+                        "scope",
+                        v.scope.as_deref().map(Json::s).unwrap_or(Json::Null),
+                    ),
+                    ("terms", strings(&v.terms)),
+                    ("phrases", strings(&v.phrases)),
+                    ("exclusions", strings(&v.exclusions)),
+                    (
+                        "operators",
+                        Json::Arr(
+                            v.operators
+                                .iter()
+                                .map(|(k, val)| {
+                                    Json::obj(vec![
+                                        ("key", Json::s(k)),
+                                        ("value", Json::s(val)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("is_browse", Json::Bool(v.is_browse)),
+                    (
+                        "conversion",
+                        v.conversion.as_deref().map(Json::s).unwrap_or(Json::Null),
+                    ),
+                    ("result_count", Json::Num(v.result_count as f64)),
+                    ("results_capped", Json::Bool(v.results_capped)),
+                    (
+                        "facets",
+                        Json::Arr(
+                            v.facets
+                                .iter()
+                                .map(|(label, n)| {
+                                    Json::obj(vec![
+                                        ("category", Json::s(label)),
+                                        ("count", Json::Num(*n as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "groups",
+                        Json::Arr(
+                            v.groups
+                                .iter()
+                                .map(|(label, n, top)| {
+                                    Json::obj(vec![
+                                        ("category", Json::s(label)),
+                                        ("count", Json::Num(*n as f64)),
+                                        (
+                                            "top_score",
+                                            top.map(|t| Json::Num(f64::from(t)))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "diagnostics",
+                        Json::Arr(
+                            v.diagnostics
+                                .iter()
+                                .map(|d| {
+                                    Json::obj(vec![
+                                        ("kind", Json::s(&d.kind)),
+                                        ("severity", Json::s(&d.severity)),
+                                        ("token", Json::s(&d.token)),
+                                        ("message", Json::s(&d.message)),
+                                        (
+                                            "fix",
+                                            d.fix.as_deref().map(Json::s).unwrap_or(Json::Null),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "relaxations",
+                        Json::Arr(
+                            v.relaxations
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("label", Json::s(&r.label)),
+                                        ("query", Json::s(&r.query)),
+                                        ("changed", strings(&r.changed)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "suggestions",
+                        Json::Arr(
+                            v.suggestions
+                                .iter()
+                                .map(|sug| {
+                                    Json::obj(vec![
+                                        ("query", Json::s(&sug.query)),
+                                        ("mistyped", Json::s(&sug.mistyped)),
+                                        ("correction", Json::s(&sug.correction)),
+                                        ("distance", Json::Num(sug.distance as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("recovery_summary", Json::s(&v.recovery_summary)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only explanation over visible results; clipboard counts as 0 without its permission and sensitive titles are never suggestion sources without theirs; relaxations/suggestions only on zero visible results, nothing executed",
+                        ),
+                    ),
+                ]))
             }
             "facets" => {
                 let text = arg_str(args, "text")?.to_string();
@@ -4953,8 +7651,8 @@ impl SemanticApp for QuickSettingsApp {
                     ("dnd", Json::Bool(s.dnd)),
                     ("night_light", Json::Bool(s.night_light)),
                     ("dark_mode", Json::Bool(s.dark_mode)),
-                    ("brightness", Json::Num(s.brightness as f64)),
-                    ("volume", Json::Num(s.volume as f64)),
+                    ("brightness", s.brightness.map(|v| Json::Num(v as f64)).unwrap_or(Json::Null)),
+                    ("volume", s.volume.map(|v| Json::Num(v as f64)).unwrap_or(Json::Null)),
                     ("muted", Json::Bool(s.muted)),
                     ("power_profile", Json::s(s.power_profile)),
                     (
@@ -5010,8 +7708,12 @@ impl SemanticApp for QuickSettingsApp {
                     "bluetooth" => self.api.state.bluetooth,
                     "airplane" => self.api.state.airplane,
                     "dnd" => self.api.state.dnd,
-                    "night_light" => self.api.state.night_light,
-                    "dark_mode" => self.api.state.dark_mode,
+                    // Toggle::id spells these with hyphens; the
+                    // state JSON keys use underscores. Accept
+                    // both so the captured previous value (and
+                    // therefore the undo token) is exact.
+                    "night-light" | "night_light" => self.api.state.night_light,
+                    "dark-mode" | "dark_mode" => self.api.state.dark_mode,
                     _ => false,
                 };
                 let message = self
@@ -6005,24 +8707,69 @@ impl SemanticApp for WidgetsApp {
 
 pub struct WmApp {
     api: crabby_wm::agent::AgentApi,
+    /// Shared persisted shell session (same window-session file
+    /// `shell.window_*` and the GUI use). `None` only for the
+    /// hermetic empty adapter; live registration always
+    /// attaches it, reloading before each call and committing
+    /// after each mutation so wm.* and shell.window_* observe
+    /// one model, never two diverging copies.
+    surface: Option<crabby_shell::shell_surfaces::WindowSurface>,
 }
 
 impl WmApp {
     pub fn new(api: crabby_wm::agent::AgentApi) -> WmApp {
-        WmApp { api }
+        WmApp { api, surface: None }
     }
-    /// Model WM (one workspace/monitor, no windows). Close stays
-    /// off: it is a separate permission the host must enable by
-    /// constructing the adapter with `can_close: true`.
+    fn permissions() -> crabby_wm::agent::AgentPermissions {
+        crabby_wm::agent::AgentPermissions {
+            can_read: true,
+            can_control: true,
+            // Close stays off: no compositor channel, so a
+            // model-only close must not masquerade as closing
+            // the real window (shell.window_apply reports it
+            // Partial instead).
+            can_close: false,
+        }
+    }
+    /// Adapter over a shared WindowSurface (live host / tests).
+    pub fn from_surface(surface: crabby_shell::shell_surfaces::WindowSurface) -> WmApp {
+        let wm = surface.manager().wm().clone();
+        WmApp {
+            api: crabby_wm::agent::AgentApi::new(wm, Self::permissions()),
+            surface: Some(surface),
+        }
+    }
+    /// Live host wiring: the persisted shell window session
+    /// under the shell data dir.
+    pub fn live() -> WmApp {
+        WmApp::from_surface(crabby_shell::shell_surfaces::WindowSurface::load(
+            &crabby_shell::data_dir(),
+        ))
+    }
+    /// Model WM (one workspace/monitor, no windows), hermetic
+    /// for tests/catalog counting only.
     pub fn empty() -> WmApp {
         WmApp::new(crabby_wm::agent::AgentApi::new(
             crabby_wm::model::Wm::new(),
-            crabby_wm::agent::AgentPermissions {
-                can_read: true,
-                can_control: true,
-                can_close: false,
-            },
+            Self::permissions(),
         ))
+    }
+    fn sync_in(&mut self) {
+        if let Some(surface) = &mut self.surface {
+            surface.reload();
+            self.api.wm = surface.manager().wm().clone();
+        }
+    }
+    fn sync_out(&mut self) -> Result<(), BusError> {
+        if let Some(surface) = &mut self.surface {
+            let out = surface.commit_wm(self.api.wm.clone());
+            if out.status == crabby_shell::shell_surfaces::SurfaceStatus::Refused {
+                return Err(BusError::Failed {
+                    reason: out.message,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -6080,6 +8827,29 @@ impl SemanticApp for WmApp {
             .collect()
     }
     fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        self.sync_in();
+        let outcome = self.call_inner(action, args, confirmed, now)?;
+        if !matches!(action, "list_windows" | "list_workspaces" | "list_monitors") {
+            self.sync_out()?;
+        }
+        Ok(outcome)
+    }
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        self.sync_in();
+        let out = self.undo_inner(token, now)?;
+        self.sync_out()?;
+        Ok(out)
+    }
+}
+
+impl WmApp {
+    fn call_inner(
         &mut self,
         action: &str,
         args: &Json,
@@ -6372,7 +9142,7 @@ impl SemanticApp for WmApp {
             other => Err(unknown("wm", other)),
         }
     }
-    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+    fn undo_inner(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
         let num = |key: &str| arg_u64(&token.payload, key);
         match opt_str(&token.payload, "op")? {
             Some("focus") => {
@@ -8088,7 +10858,7 @@ pub fn register_shell_suite_live(registry: &mut Registry, actor: &str, search: &
     registry.register(Box::new(QuickSettingsApp::empty()));
     registry.register(Box::new(LauncherApp::suite()));
     registry.register(Box::new(WidgetsApp::empty()));
-    registry.register(Box::new(WmApp::empty()));
+    registry.register(Box::new(WmApp::live()));
 }
 
 /// Host scope for the search adapter: file roots the host
@@ -8439,6 +11209,159 @@ mod tests {
     }
 
     #[test]
+    fn wm_and_shell_window_share_one_persisted_model() {
+        use crabby_shell::shell_surfaces::{WindowAction, WindowSurface};
+        let dir = std::env::temp_dir().join(format!("crabby-wm-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Seed through the shell surface (GUI launch path).
+        let mut seed = WindowSurface::load(&dir);
+        seed.apply(
+            WindowAction::AddWindow {
+                id: 11,
+                title: "Files".into(),
+                app: "crabbyfiles".into(),
+                workspace: Some(0),
+            },
+            false,
+        );
+        drop(seed);
+        let mut registry = Registry::new();
+        registry.register(Box::new(WmApp::from_surface(WindowSurface::load(&dir))));
+        registry.grant("wm.*");
+        registry.set_trust_client_confirmation(true);
+        let listed = registry
+            .call(
+                "agent",
+                "wm.list_windows",
+                &Json::obj(vec![]),
+                CallOptions::default(),
+                1,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert!(listed.contains("Files"), "{listed}");
+        // wm.* mutation commits back to the shared session.
+        registry
+            .call(
+                "agent",
+                "wm.set_state",
+                &Json::obj(vec![
+                    ("id", Json::Num(11.0)),
+                    ("state", Json::s("minimized")),
+                ]),
+                CallOptions {
+                    dry_run: false,
+                    confirmed: true,
+                },
+                2,
+            )
+            .unwrap();
+        let surface = WindowSurface::load(&dir);
+        assert!(surface.get(11).unwrap().minimized);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_journal_undo_redo_through_registry() {
+        let mut registry = registry_with("settings.*");
+        registry.set_trust_client_confirmation(true);
+        // settings.set is host-confirmation-only: client-asserted
+        // confirmation alone is refused (see
+        // settings_sensitive_gate_through_registry), so the
+        // journal flow needs the host prompt approval.
+        registry.set_prompt(Box::new(|_| true));
+        let confirmed = CallOptions {
+            dry_run: false,
+            confirmed: true,
+        };
+        let before = registry
+            .call(
+                "agent",
+                "settings.get",
+                &Json::obj(vec![("id", Json::s("display.night_light"))]),
+                CallOptions::default(),
+                1,
+            )
+            .unwrap()
+            .to_string_compact();
+        let target = if before.contains("\"value\":\"on\"") {
+            "off"
+        } else {
+            "on"
+        };
+        registry
+            .call(
+                "agent",
+                "settings.set",
+                &Json::obj(vec![
+                    ("id", Json::s("display.night_light")),
+                    ("value", Json::s(target)),
+                ]),
+                confirmed,
+                2,
+            )
+            .unwrap();
+        let history = registry
+            .call(
+                "agent",
+                "settings.history",
+                &Json::obj(vec![]),
+                CallOptions::default(),
+                3,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert!(history.contains("display.night_light"), "{history}");
+        assert!(history.contains("\"can_undo\":true"), "{history}");
+        registry
+            .call(
+                "agent",
+                "settings.undo_change",
+                &Json::obj(vec![]),
+                confirmed,
+                4,
+            )
+            .unwrap();
+        let after_undo = registry
+            .call(
+                "agent",
+                "settings.get",
+                &Json::obj(vec![("id", Json::s("display.night_light"))]),
+                CallOptions::default(),
+                5,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert_eq!(
+            after_undo.contains("\"value\":\"on\""),
+            before.contains("\"value\":\"on\"")
+        );
+        registry
+            .call(
+                "agent",
+                "settings.redo_change",
+                &Json::obj(vec![]),
+                confirmed,
+                6,
+            )
+            .unwrap();
+        let after_redo = registry
+            .call(
+                "agent",
+                "settings.get",
+                &Json::obj(vec![("id", Json::s("display.night_light"))]),
+                CallOptions::default(),
+                7,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert!(
+            after_redo.contains(&format!("\"value\":\"{target}\"")),
+            "{after_redo}"
+        );
+    }
+
+    #[test]
     fn shell_subset_has_no_lock_or_login_verb() {
         // Auth/login/lock adapters live in crate::auth_status
         // (read-only status; control verbs unavailable there).
@@ -8742,7 +11665,11 @@ mod tests {
         assert!(explained.contains("\"scope\":\"File\""), "{explained}");
         assert!(explained.contains("draft"), "{explained}");
         assert!(explained.contains("\"key\":\"ext\""), "{explained}");
-        for action in ["search.facets", "search.query_grouped"] {
+        for action in [
+            "search.facets",
+            "search.query_grouped",
+            "search.explain_query",
+        ] {
             let err = registry
                 .call(
                     "agent",
@@ -8756,6 +11683,7 @@ mod tests {
         }
         registry.grant("search.facets");
         registry.grant("search.query_grouped");
+        registry.grant("search.explain_query");
         let facets = registry
             .call(
                 "agent",
@@ -8809,6 +11737,33 @@ mod tests {
             .unwrap()
             .to_string_compact();
         assert!(typo.contains("\"correction\":\"Terminal\""), "{typo}");
+        // explain_query: diagnostics + relaxations for a
+        // broken operator, counts for a matching query.
+        let broken = registry
+            .call(
+                "agent",
+                "search.explain_query",
+                &Json::obj(vec![("text", Json::s("report exts:pdf"))]),
+                CallOptions::default(),
+                1_797_372_330,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert!(broken.contains("misspelled operator"), "{broken}");
+        assert!(broken.contains("report ext:pdf"), "{broken}");
+        assert!(broken.contains("\"relaxations\""), "{broken}");
+        let ok = registry
+            .call(
+                "agent",
+                "search.explain_query",
+                &Json::obj(vec![("text", Json::s("terminal"))]),
+                CallOptions::default(),
+                1_797_372_330,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert!(ok.contains("\"result_count\""), "{ok}");
+        assert!(!ok.contains("misspelled operator"), "{ok}");
         // Over-long explain text refuses instead of echoing.
         let long = "x".repeat(crabby_search::agent::MAX_QUERY_CHARS + 1);
         let err = registry
