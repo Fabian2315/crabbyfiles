@@ -16,7 +16,19 @@
 //! [`Album`] summaries with a cover photo (first member) so the UI
 //! can draw real thumbnails.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Control or bidi-override characters: curation text
+/// (tags, album names) carrying them is display spoofing,
+/// refused/sanitised everywhere control characters are.
+fn is_forbidden_text_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+fn has_forbidden_text(s: &str) -> bool {
+    s.chars().any(is_forbidden_text_char)
+}
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,11 +69,23 @@ impl PhotoEntry {
     }
 
     pub fn folder(&self) -> String {
-        self.path
+        let name = self
+            .path
             .parent()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Library".to_string())
+            .unwrap_or_else(|| "Library".to_string());
+        // Folder names are filesystem-controlled display
+        // text: no control/bidi injection into panels.
+        let cleaned: String = name
+            .chars()
+            .filter(|c| !is_forbidden_text_char(*c))
+            .collect();
+        if cleaned.trim().is_empty() {
+            "Library".to_string()
+        } else {
+            cleaned
+        }
     }
 
     pub fn megapixels(&self) -> f64 {
@@ -129,26 +153,40 @@ impl PhotoQuery {
     }
 
     pub fn matches(&self, photo: &PhotoEntry) -> bool {
+        // Identity/search fold Unicode lowercase, not ASCII
+        // only: "CAFÉ"/"café" are one tag/album/query.
         if self.favorites_only && !photo.favorite {
             return false;
         }
-        if photo.rating < self.min_rating.min(5) {
+        // A query past the 5-star scale matches nothing;
+        // clamping it matched every 5-star photo. A forged
+        // rating past the scale is not a 5-star photo, so
+        // it fails a positive minimum — but with no rating
+        // facet the photo still exists and must list
+        // (totals/albums count it).
+        if self.min_rating > 5
+            || (self.min_rating > 0 && (photo.rating > 5 || photo.rating < self.min_rating))
+        {
             return false;
         }
         if let Some(tag) = &self.tag {
-            if !photo.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+            if !photo
+                .tags
+                .iter()
+                .any(|t| t.trim().to_lowercase() == tag.trim().to_lowercase())
+            {
                 return false;
             }
         }
-        let haystack = format!("{} {} {}", photo.name, photo.folder(), photo.tags.join(" "))
-            .to_ascii_lowercase();
-        // Token cap: each token scans the haystack per photo, so
-        // an unbounded query is a complexity knob (GUI search box
-        // included). Extra tokens past 16 are ignored.
+        let haystack =
+            format!("{} {} {}", photo.name, photo.folder(), photo.tags.join(" ")).to_lowercase();
+        // Every token filters: silently ignoring tokens past
+        // a cap returned a superset as if the full query
+        // matched. Work is bounded by the query text the
+        // caller supplied; agent search caps it upstream.
         self.text
             .split_whitespace()
-            .take(16)
-            .all(|token| haystack.contains(&token.to_ascii_lowercase()))
+            .all(|token| haystack.contains(&token.to_lowercase()))
     }
 }
 
@@ -160,11 +198,61 @@ pub const MAX_PHOTO_TAGS: usize = 64;
 const MAX_SIDECAR_LINES: usize = 20_000;
 const MAX_SIDECAR_FIELD_BYTES: usize = 4_096;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PhotoLibrary {
     photos: Vec<PhotoEntry>,
     user_albums: Vec<Album>,
     next_id: u64,
+    /// Path -> index into `photos`, so insert/apply are
+    /// not quadratic in catalog size (the agent Favorites
+    /// path inserts the whole gallery, then applies).
+    path_index: HashMap<PathBuf, usize>,
+    /// `get_mut` may have mutated a path/id: the index is
+    /// rebuilt before the next insert/apply trusts it.
+    index_dirty: bool,
+}
+
+impl Default for PhotoLibrary {
+    fn default() -> Self {
+        // Derived Default started next_id at 0, so the
+        // first inserted photo got the sentinel id 0.
+        Self::new()
+    }
+}
+
+/// Lexically normalized path identity: `.` and resolvable
+/// `..` components collapse, so a sidecar written for
+/// `/pics/a.jpg` still matches a gallery opened as
+/// `/pics/sub/../a.jpg`. Exact PathBuf equality lost all
+/// curation on a respelled path and the next save clobbered
+/// the sidecar with the empty state. (No filesystem access:
+/// symlinks/relative-vs-absolute remain distinct spellings.)
+pub(crate) fn normalized_path(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Lexical: ".." cancels a normal component
+                // only — never a previous ".." (../.. merged
+                // with .) and never the root (/.. is /).
+                let last = out.components().next_back();
+                match last {
+                    Some(Component::Normal(_)) => {
+                        out.pop();
+                    }
+                    Some(Component::RootDir) => {}
+                    _ => out.push(".."),
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
 }
 
 impl PhotoLibrary {
@@ -173,6 +261,8 @@ impl PhotoLibrary {
             photos: Vec::new(),
             user_albums: Vec::new(),
             next_id: 1,
+            path_index: HashMap::new(),
+            index_dirty: false,
         }
     }
 
@@ -193,19 +283,81 @@ impl PhotoLibrary {
     }
 
     pub fn get_mut(&mut self, id: u64) -> Option<&mut PhotoEntry> {
+        // The caller may mutate path/id through this
+        // reference; a stale index then applied sidecar
+        // curation to the wrong photo and let duplicate
+        // paths insert.
+        self.index_dirty = true;
         self.photos.iter_mut().find(|p| p.id == id)
+    }
+
+    /// Internal mutators that cannot change path/id use
+    /// this so they do not dirty the path index (dirtying
+    /// made insert+set_favorite loops rebuild the index
+    /// per photo: quadratic with long paths).
+    fn entry_mut(&mut self, id: u64) -> Option<&mut PhotoEntry> {
+        self.photos.iter_mut().find(|p| p.id == id)
+    }
+
+    fn refresh_index(&mut self) {
+        if self.index_dirty {
+            // First occurrence wins: get_mut can move a
+            // later entry onto an earlier path, and
+            // last-wins collect made insert() return the
+            // mutated duplicate's id for the original.
+            let mut index = std::collections::HashMap::with_capacity(self.photos.len());
+            for (i, p) in self.photos.iter().enumerate() {
+                index.entry(normalized_path(&p.path)).or_insert(i);
+            }
+            self.path_index = index;
+            self.index_dirty = false;
+        }
     }
 
     /// Insert, assigning a stable id. Duplicate paths are rejected
     /// (returns the existing id) so rescans are idempotent.
     pub fn insert(&mut self, mut photo: PhotoEntry) -> u64 {
-        if let Some(existing) = self.photos.iter().find(|p| p.path == photo.path) {
-            return existing.id;
+        // An empty path is not a photo: it produced a
+        // checked sidecar its own loader rejects.
+        if photo.path.as_os_str().is_empty() {
+            return 0;
+        }
+        self.refresh_index();
+        if let Some(&idx) = self.path_index.get(&normalized_path(&photo.path)) {
+            return self.photos[idx].id;
+        }
+        // A forged id (via get_mut) must not be reissued:
+        // two photos sharing an id made get/remove hit
+        // both or the wrong one.
+        while self.photos.iter().any(|p| p.id == self.next_id) {
+            if self.next_id == u64::MAX {
+                return 0;
+            }
+            self.next_id += 1;
         }
         photo.id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         photo.rating = photo.rating.min(5);
+        // Forged tags past the sidecar cap / duplicated /
+        // control-laden were kept raw and silently truncated
+        // by the next save; normalize like add_tag does.
+        let mut seen_tags: std::collections::HashSet<String> = Default::default();
+        photo.tags = photo
+            .tags
+            .iter()
+            .map(|t| {
+                t.trim()
+                    .chars()
+                    .filter(|c| !is_forbidden_text_char(*c))
+                    .take(128)
+                    .collect::<String>()
+            })
+            .filter(|t| !t.is_empty() && seen_tags.insert(t.to_lowercase()))
+            .take(MAX_PHOTO_TAGS)
+            .collect();
         let id = photo.id;
+        self.path_index
+            .insert(normalized_path(&photo.path), self.photos.len());
         self.photos.push(photo);
         id
     }
@@ -213,6 +365,15 @@ impl PhotoLibrary {
     pub fn remove(&mut self, id: u64) -> bool {
         let before = self.photos.len();
         self.photos.retain(|p| p.id != id);
+        if self.photos.len() != before {
+            self.path_index = self
+                .photos
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (normalized_path(&p.path), i))
+                .collect();
+            self.index_dirty = false;
+        }
         for album in &mut self.user_albums {
             album.photo_ids.retain(|p| *p != id);
         }
@@ -220,7 +381,7 @@ impl PhotoLibrary {
     }
 
     pub fn set_favorite(&mut self, id: u64, favorite: bool) -> bool {
-        match self.get_mut(id) {
+        match self.entry_mut(id) {
             Some(p) => {
                 p.favorite = favorite;
                 true
@@ -230,7 +391,7 @@ impl PhotoLibrary {
     }
 
     pub fn set_rating(&mut self, id: u64, rating: u8) -> bool {
-        match self.get_mut(id) {
+        match self.entry_mut(id) {
             Some(p) => {
                 p.rating = rating.min(5);
                 true
@@ -243,14 +404,19 @@ impl PhotoLibrary {
     /// Count/length capped to what the sidecar round-trips, so
     /// curation can never serialize into an unloadable sidecar.
     pub fn add_tag(&mut self, id: u64, tag: &str) -> bool {
-        let tag = tag.trim();
-        if tag.is_empty() || tag.chars().count() > 128 {
+        if has_forbidden_text(tag) {
             return false;
         }
-        match self.get_mut(id) {
+        let tag = tag.trim();
+        if tag.is_empty() || tag.chars().count() > 128 || has_forbidden_text(tag) {
+            return false;
+        }
+        match self.entry_mut(id) {
             Some(p) => {
                 if p.tags.len() >= MAX_PHOTO_TAGS
-                    || p.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+                    || p.tags
+                        .iter()
+                        .any(|t| t.trim().to_lowercase() == tag.trim().to_lowercase())
                 {
                     return false;
                 }
@@ -263,10 +429,11 @@ impl PhotoLibrary {
 
     /// Remove a tag (case-insensitive). False when absent.
     pub fn remove_tag(&mut self, id: u64, tag: &str) -> bool {
-        match self.get_mut(id) {
+        match self.entry_mut(id) {
             Some(p) => {
                 let before = p.tags.len();
-                p.tags.retain(|t| !t.eq_ignore_ascii_case(tag.trim()));
+                p.tags
+                    .retain(|t| t.to_lowercase() != tag.trim().to_lowercase());
                 p.tags.len() != before
             }
             None => false,
@@ -286,40 +453,237 @@ impl PhotoLibrary {
     ///   album <name> <member path>...
     /// Only photos with curation worth saving are written.
     pub fn to_sidecar(&self) -> String {
+        self.serialize_sidecar(false)
+            .unwrap_or_else(|_| "crabby-library 1\n".to_string())
+    }
+
+    /// Like [`PhotoLibrary::to_sidecar`], but an error when
+    /// any curation would be dropped at the writer caps
+    /// (lines/bytes/albums/members/tags/over-long paths):
+    /// the truncating writer plus a loadability-only check
+    /// reported a successful save while silently losing
+    /// the overflow favorites and every album after them.
+    pub fn to_sidecar_checked(&self) -> Result<String, String> {
+        self.serialize_sidecar(true)
+    }
+
+    fn serialize_sidecar(&self, checked: bool) -> Result<String, String> {
         fn esc(s: &str) -> String {
             s.replace('\\', "\\\\")
                 .replace('\t', "\\t")
                 .replace('\n', "\\n")
                 .replace('\r', "\\r")
         }
+        // Path field that round-trips exactly, or None to
+        // skip the record: display() lossy-mangled non-UTF8
+        // paths onto a different photo, and an over-long
+        // path emitted a field the checked loader rejects
+        // whole. Non-UTF8 Unix paths escape byte-wise as
+        // \xNN (a literal backslash is doubled first, so
+        // the form is unambiguous).
+        fn esc_path(path: &std::path::Path) -> Option<String> {
+            let out = if let Some(text) = path.to_str() {
+                // Control/bidi characters escape byte-wise
+                // (\xNN, as the non-UTF8 form does) instead
+                // of riding raw into the sidecar; the loader
+                // reconstructs the exact path bytes.
+                let mut out = String::new();
+                for c in text.chars() {
+                    match c {
+                        '\\' => out.push_str("\\\\"),
+                        '\t' => out.push_str("\\t"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        c if is_forbidden_text_char(c) => {
+                            let mut buf = [0u8; 4];
+                            for &b in c.encode_utf8(&mut buf).as_bytes() {
+                                out.push_str(&format!("\\x{b:02x}"));
+                            }
+                        }
+                        c => out.push(c),
+                    }
+                }
+                out
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    let mut out = String::new();
+                    for &b in path.as_os_str().as_bytes() {
+                        match b {
+                            b'\\' => out.push_str("\\\\"),
+                            b'\t' => out.push_str("\\t"),
+                            b'\n' => out.push_str("\\n"),
+                            b'\r' => out.push_str("\\r"),
+                            0x20..=0x7e => out.push(b as char),
+                            _ => out.push_str(&format!("\\x{b:02x}")),
+                        }
+                    }
+                    out
+                }
+                #[cfg(not(unix))]
+                {
+                    return None;
+                }
+            };
+            (out.len() <= MAX_SIDECAR_FIELD_BYTES).then_some(out)
+        }
         let mut out = String::from("crabby-library 1\n");
+        let mut truncated = false;
+        // Writer budget mirrors the loader caps (lines and
+        // total bytes): emitting past them produced a
+        // sidecar the next load rejects whole, losing all
+        // curation instead of only the overflow.
+        let mut lines = 0usize;
+        let mut push_line = |out: &mut String, line: String| -> bool {
+            if lines >= MAX_SIDECAR_LINES
+                || out.len() + line.len() + 1 > crate::safeio::MAX_LIBRARY_SIDECAR_BYTES as usize
+            {
+                return false;
+            }
+            out.push_str(&line);
+            out.push('\n');
+            lines += 1;
+            true
+        };
+        // Duplicate/empty photo paths (forged via get_mut)
+        // emit records the loader rejects whole; the
+        // checked writer must refuse instead of reporting
+        // a save that will not load.
+        // Duplicate paths anywhere in the library, not
+        // only among curated photos: an uncurated twin
+        // (forged via get_mut) made apply favorite both
+        // entries and the next checked save fail on a
+        // sidecar this writer had certified.
+        {
+            let mut all_paths: std::collections::HashSet<PathBuf> = Default::default();
+            for p in &self.photos {
+                if !p.path.as_os_str().is_empty() && !all_paths.insert(normalized_path(&p.path)) {
+                    truncated = true;
+                }
+            }
+        }
+        let mut seen_photo_paths: std::collections::HashSet<PathBuf> = Default::default();
         for p in &self.photos {
             if !p.favorite && p.rating == 0 && p.tags.is_empty() {
                 continue;
             }
-            out.push_str(&format!(
+            if p.path.as_os_str().is_empty() || !seen_photo_paths.insert(normalized_path(&p.path)) {
+                truncated = true;
+                continue;
+            }
+            let Some(path_field) = esc_path(&p.path) else {
+                truncated = true;
+                continue;
+            };
+            if p.rating > 5 {
+                truncated = true;
+            }
+            let mut line = format!(
                 "photo\t{}\t{}\t{}",
-                esc(&p.path.display().to_string()),
+                path_field,
                 p.favorite as u8,
                 p.rating.min(5)
-            ));
+            );
+            // Public-field tags may exceed sidecar caps;
+            // emitting them verbatim produced a sidecar the
+            // checked loader rejects whole. Emit only the
+            // loadable prefix set (trimmed, deduped, capped).
+            let mut seen_tags: std::collections::HashSet<String> = Default::default();
+            let mut written_tags = 0;
             for tag in &p.tags {
-                out.push('\t');
-                out.push_str(&esc(tag));
+                let tag = tag.trim();
+                if tag.is_empty()
+                    || has_forbidden_text(tag)
+                    || tag.chars().count() > 128
+                    || written_tags >= MAX_PHOTO_TAGS
+                    || !seen_tags.insert(tag.to_lowercase())
+                {
+                    // A tag that only differs by surrounding
+                    // whitespace round-trips trimmed; any
+                    // other drop is curation loss.
+                    if tag.is_empty() && p.tags.iter().any(|t| t.trim().is_empty()) {
+                        truncated = true;
+                    } else if !tag.is_empty() {
+                        truncated = true;
+                    }
+                    continue;
+                }
+                line.push('\t');
+                line.push_str(&esc(tag));
+                written_tags += 1;
             }
-            out.push('\n');
+            if !push_line(&mut out, line) {
+                truncated = true;
+                break;
+            }
         }
-        for album in &self.user_albums {
-            out.push_str(&format!("album\t{}", esc(&album.name)));
-            for id in &album.photo_ids {
-                if let Some(p) = self.get(*id) {
-                    out.push('\t');
-                    out.push_str(&esc(&p.path.display().to_string()));
+        // Member lookup by id once, not a linear get() per
+        // member (albums x catalog was quadratic).
+        let by_id: HashMap<u64, &PhotoEntry> = self.photos.iter().map(|p| (p.id, p)).collect();
+        if by_id.len() != self.photos.len() {
+            // Duplicate ids make member lookup ambiguous.
+            truncated = true;
+        }
+        let mut seen_albums: std::collections::HashSet<String> = Default::default();
+        if self.user_albums.len() > MAX_LIBRARY_ALBUMS {
+            truncated = true;
+        }
+        for album in self.user_albums.iter().take(MAX_LIBRARY_ALBUMS) {
+            let name = album.name.trim();
+            if name.is_empty()
+                || has_forbidden_text(name)
+                || name.chars().count() > 128
+                || !seen_albums.insert(name.to_lowercase())
+            {
+                truncated = true;
+                continue;
+            }
+            let mut line = format!("album\t{}", esc(name));
+            let mut seen_members: std::collections::HashSet<u64> = Default::default();
+            let mut seen_member_paths: std::collections::HashSet<PathBuf> = Default::default();
+            let mut written_members = 0;
+            for id in album.photo_ids.iter() {
+                if written_members >= MAX_ALBUM_MEMBERS {
+                    truncated = true;
+                    break;
+                }
+                if seen_members.insert(*id) {
+                    match by_id.get(id).and_then(|p| {
+                        // Two member ids naming one path (or
+                        // an empty path) is a duplicate
+                        // member record to the loader.
+                        if p.path.as_os_str().is_empty()
+                            || !seen_member_paths.insert(normalized_path(&p.path))
+                        {
+                            None
+                        } else {
+                            esc_path(&p.path)
+                        }
+                    }) {
+                        Some(field) => {
+                            line.push('\t');
+                            line.push_str(&field);
+                            written_members += 1;
+                        }
+                        None => truncated = true,
+                    }
+                } else {
+                    truncated = true;
                 }
             }
-            out.push('\n');
+            if !push_line(&mut out, line) {
+                truncated = true;
+                break;
+            }
         }
-        out
+        if checked && truncated {
+            return Err(
+                "library sidecar: curation exceeds sidecar caps; refusing to save a truncated sidecar"
+                    .into(),
+            );
+        }
+        Ok(out)
     }
 
     /// Apply a sidecar written by [`PhotoLibrary::to_sidecar`],
@@ -349,12 +713,72 @@ impl PhotoLibrary {
     /// photo records matched a known path.
     pub fn apply_sidecar_checked(&mut self, text: &str) -> Result<usize, String> {
         let records = parse_sidecar(text)?;
-        let by_path: std::collections::HashMap<PathBuf, usize> = self
-            .photos
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.path.clone(), i))
-            .collect();
+        self.refresh_index();
+        // Preflight album/member caps against the live
+        // library: create_album/member insertion used to
+        // silently drop past-cap curation and return Ok,
+        // so the next save clobbered it. All-or-nothing.
+        {
+            let mut album_names: std::collections::HashSet<String> = self
+                .user_albums
+                .iter()
+                .map(|a| a.name.to_lowercase())
+                .collect();
+            let mut new_albums = 0usize;
+            for record in &records {
+                if let SidecarRecord::Album { name, members } = record {
+                    // A reserved/dynamic-colliding album name
+                    // (that is not already a user album) was
+                    // silently dropped with Ok and erased by
+                    // the next save.
+                    let already_user = self
+                        .user_albums
+                        .iter()
+                        .any(|a| a.name.to_lowercase() == name.to_lowercase());
+                    if !already_user && self.album_name_reserved(name) {
+                        return Err("library sidecar: album name is reserved; not applied".into());
+                    }
+                    if album_names.insert(name.to_lowercase()) {
+                        new_albums += 1;
+                    }
+                    let existing = self
+                        .user_albums
+                        .iter()
+                        .find(|a| a.name.to_lowercase() == name.to_lowercase())
+                        .map(|a| a.photo_ids.len())
+                        .unwrap_or(0);
+                    // Members that resolve to known photos and
+                    // are not already in the album.
+                    // Hash lookup via the path index:
+                    // rebuilding a known-set per album and
+                    // linearly searching photos per member
+                    // made apply quadratic in catalog x albums.
+                    let album_ids: std::collections::HashSet<u64> = self
+                        .user_albums
+                        .iter()
+                        .find(|a| a.name.to_lowercase() == name.to_lowercase())
+                        .map(|a| a.photo_ids.iter().copied().collect())
+                        .unwrap_or_default();
+                    let additions = members
+                        .iter()
+                        .filter_map(|m| self.path_index.get(&normalized_path(m)))
+                        .filter(|&&idx| !album_ids.contains(&self.photos[idx].id))
+                        .count();
+                    if existing + additions > MAX_ALBUM_MEMBERS {
+                        return Err(
+                            "library sidecar: album would exceed member cap; not applied".into(),
+                        );
+                    }
+                }
+            }
+            if self.user_albums.len() + new_albums > MAX_LIBRARY_ALBUMS {
+                return Err("library sidecar: albums would exceed album cap; not applied".into());
+            }
+        }
+        // One O(catalog) clone per apply (create_album
+        // needs &mut self below); the old code rebuilt a
+        // known-set per album record instead.
+        let by_path = self.path_index.clone();
         let mut applied = 0;
         for record in records {
             match record {
@@ -364,7 +788,7 @@ impl PhotoLibrary {
                     rating,
                     tags,
                 } => {
-                    if let Some(&idx) = by_path.get(&path) {
+                    if let Some(&idx) = by_path.get(&normalized_path(&path)) {
                         let photo = &mut self.photos[idx];
                         photo.favorite = favorite;
                         photo.rating = rating;
@@ -373,15 +797,23 @@ impl PhotoLibrary {
                     }
                 }
                 SidecarRecord::Album { name, members } => {
+                    // Reserved/dynamic-colliding names were
+                    // silently dropped with Ok and erased by
+                    // the next save; refuse the whole sidecar
+                    // in preflight instead (see below).
                     self.create_album(&name);
                     let member_ids: Vec<u64> = members
                         .iter()
-                        .filter_map(|member| by_path.get(member).map(|&idx| self.photos[idx].id))
+                        .filter_map(|member| {
+                            by_path
+                                .get(&normalized_path(member))
+                                .map(|&idx| self.photos[idx].id)
+                        })
                         .collect();
                     if let Some(album) = self
                         .user_albums
                         .iter_mut()
-                        .find(|a| a.name.eq_ignore_ascii_case(&name))
+                        .find(|a| a.name.to_lowercase() == name.to_lowercase())
                     {
                         let mut seen: std::collections::HashSet<u64> =
                             album.photo_ids.iter().copied().collect();
@@ -409,15 +841,14 @@ impl PhotoLibrary {
             PhotoSort::OldestFirst => {
                 out.sort_by(|a, b| a.taken_secs.cmp(&b.taken_secs).then(a.name.cmp(&b.name)))
             }
-            PhotoSort::Name => out.sort_by(|a, b| {
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-            }),
+            PhotoSort::Name => {
+                out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }
             PhotoSort::LargestFirst => out.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes)),
             PhotoSort::Rating => out.sort_by(|a, b| {
                 b.rating
-                    .cmp(&a.rating)
+                    .min(5)
+                    .cmp(&a.rating.min(5))
                     .then(b.taken_secs.cmp(&a.taken_secs))
             }),
         }
@@ -458,7 +889,9 @@ impl PhotoLibrary {
         let mut top: Vec<u64> = self
             .photos
             .iter()
-            .filter(|p| p.rating >= 4)
+            // A forged rating past the 5-star scale is
+            // not a top-rated photo (query agrees).
+            .filter(|p| (4..=5).contains(&p.rating))
             .map(|p| p.id)
             .collect();
         if !top.is_empty() {
@@ -469,13 +902,80 @@ impl PhotoLibrary {
                 photo_ids: top,
             });
         }
-        // Folders, alphabetical.
-        let mut folders: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        // Folders, alphabetical: one per folder *path*.
+        // Keying by basename merged /a/Coast and /b/Coast
+        // into one album; qualify the name when basenames
+        // collide so albums stay unambiguous.
+        let mut folders: BTreeMap<PathBuf, Vec<u64>> = BTreeMap::new();
         for p in &self.photos {
-            folders.entry(p.folder()).or_default().push(p.id);
+            let parent = p
+                .path
+                .parent()
+                .map(|d| normalized_path(d))
+                .unwrap_or_else(|| PathBuf::from("Library"));
+            folders.entry(parent).or_default().push(p.id);
         }
-        for (name, mut ids) in folders {
+        // Folder names are filesystem-controlled display
+        // text: sanitise like PhotoEntry::folder does (the
+        // raw basename carried bidi overrides into the
+        // Albums surface). Collisions are case-insensitive
+        // (album identity is) and include smart, month and
+        // user album names, whenever they were created:
+        // two albums sharing a name make lookup ambiguous.
+        let clean_name = |raw: &str| -> String {
+            let cleaned: String = raw
+                .chars()
+                .filter(|c| !is_forbidden_text_char(*c))
+                .collect();
+            if cleaned.trim().is_empty() {
+                "Library".to_string()
+            } else {
+                cleaned
+            }
+        };
+        let mut reserved: std::collections::HashSet<String> =
+            ["all photos", "favorites", "top rated", "undated"]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+        for album in &self.user_albums {
+            reserved.insert(album.name.trim().to_lowercase());
+        }
+        for p in &self.photos {
+            if p.taken_secs > 0 {
+                let (year, month) = year_month(p.taken_secs);
+                reserved.insert(format!("{} {}", month_name(month), year).to_lowercase());
+            }
+        }
+        let mut basename_counts: HashMap<String, usize> = HashMap::new();
+        for parent in folders.keys() {
+            let base = clean_name(
+                &parent
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Library".to_string()),
+            );
+            *basename_counts.entry(base.to_lowercase()).or_default() += 1;
+        }
+        for (parent, mut ids) in folders {
             by_newest(&mut ids, &self.photos);
+            let base = clean_name(
+                &parent
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Library".to_string()),
+            );
+            let collides = basename_counts
+                .get(&base.to_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1
+                || reserved.contains(&base.to_lowercase());
+            let name = if collides {
+                format!("{base} ({})", clean_name(&parent.display().to_string()))
+            } else {
+                base
+            };
             albums.push(Album {
                 name,
                 kind: AlbumKind::Folder,
@@ -497,8 +997,20 @@ impl PhotoLibrary {
         }
         for ((year, month), mut ids) in months.into_iter().rev() {
             by_newest(&mut ids, &self.photos);
+            // A user album created before any dated photo
+            // arrived may already hold this month's name.
+            let label = format!("{} {}", month_name(month), year);
+            let name = if self
+                .user_albums
+                .iter()
+                .any(|a| a.name.trim().to_lowercase() == label.to_lowercase())
+            {
+                format!("{label} (month)")
+            } else {
+                label
+            };
             albums.push(Album {
-                name: format!("{} {}", month_name(month), year),
+                name,
                 kind: AlbumKind::Month,
                 photo_ids: ids,
             });
@@ -511,20 +1023,131 @@ impl PhotoLibrary {
             });
         }
         albums.extend(self.user_albums.iter().cloned());
+        // Final uniqueness pass: a folder literally named
+        // like another folder's qualified name (or a month
+        // qualifier colliding with a folder) still produced
+        // two albums sharing one name.
+        let mut seen_names: std::collections::HashSet<String> = Default::default();
+        for album in &mut albums {
+            if !seen_names.insert(album.name.to_lowercase()) {
+                let mut n = 2usize;
+                loop {
+                    let candidate = format!("{} ({n})", album.name);
+                    if seen_names.insert(candidate.to_lowercase()) {
+                        album.name = candidate;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+        }
         albums
+    }
+
+    /// Names a user album may not take: the static smart
+    /// albums plus every current folder/month album name —
+    /// a user "Coast" beside folder "Coast" made name
+    /// lookup ambiguous exactly like a user "Favorites".
+    fn album_name_reserved(&self, name: &str) -> bool {
+        if ["All Photos", "Favorites", "Top Rated", "Undated"]
+            .iter()
+            .any(|r| r.to_lowercase() == name.to_lowercase())
+        {
+            return true;
+        }
+        // Folder albums: the qualified name used when
+        // basenames collide (`Coast (/a/Coast)`) is taken
+        // exactly like the bare basename.
+        let mut folders: std::collections::BTreeMap<PathBuf, ()> = Default::default();
+        for p in &self.photos {
+            let parent = p
+                .path
+                .parent()
+                .map(|d| normalized_path(d))
+                .unwrap_or_else(|| PathBuf::from("Library"));
+            folders.entry(parent).or_default();
+        }
+        // Mirror albums(): cleaned names, case-insensitive
+        // collision counts. Counting raw basenames let a
+        // user album take the qualified name albums()
+        // produces for case-variant / bidi-parent folders.
+        let clean_name = |raw: &str| -> String {
+            let cleaned: String = raw
+                .chars()
+                .filter(|c| !is_forbidden_text_char(*c))
+                .collect();
+            if cleaned.trim().is_empty() {
+                "Library".to_string()
+            } else {
+                cleaned
+            }
+        };
+        let mut basename_counts: HashMap<String, usize> = HashMap::new();
+        for parent in folders.keys() {
+            let base = clean_name(
+                &parent
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Library".to_string()),
+            );
+            *basename_counts.entry(base.to_lowercase()).or_default() += 1;
+        }
+        for parent in folders.keys() {
+            let base = clean_name(
+                &parent
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Library".to_string()),
+            );
+            let qualified = if basename_counts
+                .get(&base.to_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1
+            {
+                format!("{base} ({})", clean_name(&parent.display().to_string()))
+            } else {
+                base.clone()
+            };
+            if base.to_lowercase() == name.to_lowercase()
+                || qualified.to_lowercase() == name.to_lowercase()
+            {
+                return true;
+            }
+        }
+        // Month albums exist only for dated photos; a
+        // pre-1970 photo is Undated, so its civil month
+        // name is not reserved.
+        self.photos.iter().any(|p| {
+            if p.taken_secs > 0 {
+                let (year, month) = year_month(p.taken_secs);
+                if format!("{} {}", month_name(month), year).to_lowercase() == name.to_lowercase() {
+                    return true;
+                }
+            }
+            false
+        })
     }
 
     /// Create a user album; duplicate names (case-insensitive) are
     /// rejected so the Albums surface stays unambiguous.
     pub fn create_album(&mut self, name: &str) -> bool {
+        // Check before trim: U+2028/U+2029 are whitespace
+        // to trim() but forbidden display text.
+        if has_forbidden_text(name) {
+            return false;
+        }
         let name = name.trim();
+        let reserved = self.album_name_reserved(name);
         if name.is_empty()
+            || has_forbidden_text(name)
+            || reserved
             || name.chars().count() > 128
             || self.user_albums.len() >= MAX_LIBRARY_ALBUMS
             || self
                 .user_albums
                 .iter()
-                .any(|a| a.name.eq_ignore_ascii_case(name))
+                .any(|a| a.name.to_lowercase() == name.to_lowercase())
         {
             return false;
         }
@@ -543,7 +1166,7 @@ impl PhotoLibrary {
         match self
             .user_albums
             .iter_mut()
-            .find(|a| a.name.eq_ignore_ascii_case(album_name))
+            .find(|a| a.name.to_lowercase() == album_name.trim().to_lowercase())
         {
             Some(album) => {
                 // Member cap matches the sidecar loader, so
@@ -564,7 +1187,7 @@ impl PhotoLibrary {
         match self
             .user_albums
             .iter_mut()
-            .find(|a| a.name.eq_ignore_ascii_case(album_name))
+            .find(|a| a.name.to_lowercase() == album_name.trim().to_lowercase())
         {
             Some(album) => {
                 let before = album.photo_ids.len();
@@ -578,24 +1201,33 @@ impl PhotoLibrary {
     pub fn delete_album(&mut self, album_name: &str) -> bool {
         let before = self.user_albums.len();
         self.user_albums
-            .retain(|a| !a.name.eq_ignore_ascii_case(album_name));
+            .retain(|a| a.name.to_lowercase() != album_name.trim().to_lowercase());
         self.user_albums.len() != before
     }
 
     /// Tag cloud: (tag, count), most-used first.
     pub fn tags(&self) -> Vec<(String, usize)> {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        // First-seen casing is the display tag; empty or
+        // control-laden forged tags are not cloud entries.
+        let mut counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
         let mut seen: HashSet<(u64, String)> = HashSet::new();
         for p in &self.photos {
             for tag in &p.tags {
-                let key = tag.to_ascii_lowercase();
+                let tag = tag.trim();
+                if tag.is_empty() || has_forbidden_text(tag) {
+                    continue;
+                }
+                let key = tag.to_lowercase();
                 if seen.insert((p.id, key.clone())) {
-                    *counts.entry(key).or_default() += 1;
+                    counts.entry(key).or_insert_with(|| (tag.to_string(), 0)).1 += 1;
                 }
             }
         }
-        let mut out: Vec<(String, usize)> = counts.into_iter().collect();
-        out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut out: Vec<(String, usize)> = counts.into_values().collect();
+        out.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+        });
         out
     }
 
@@ -603,7 +1235,10 @@ impl PhotoLibrary {
     pub fn totals(&self) -> (usize, u64, usize) {
         (
             self.photos.len(),
-            self.photos.iter().map(|p| p.size_bytes).sum(),
+            self.photos
+                .iter()
+                .map(|p| p.size_bytes)
+                .fold(0u64, u64::saturating_add),
             self.photos.iter().filter(|p| p.favorite).count(),
         )
     }
@@ -627,6 +1262,80 @@ enum SidecarRecord {
 /// Allocation is bounded by the caller's bounded read (4 MiB)
 /// plus the caps enforced here.
 fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
+    // Byte cap in the parser itself, not only in callers'
+    // bounded reads (public validate/apply take raw text).
+    if text.len() as u64 > crate::safeio::MAX_LIBRARY_SIDECAR_BYTES {
+        return Err("library sidecar: exceeds size cap".into());
+    }
+    // Canonical form only: the writer emits LF endings and
+    // escapes control/bidi path bytes as \xNN. Raw CR
+    // (CRLF), ESC or bidi in the text is a sidecar no
+    // writer produced.
+    if text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\t'))
+            || matches!(
+                c,
+                '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                    | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            )
+    }) {
+        return Err("library sidecar: non-canonical control/bidi text".into());
+    }
+    fn unesc_path(s: &str) -> Result<PathBuf, String> {
+        // Inverse of the writer's esc_path: \t \n \r \\
+        // plus \xNN byte escapes for non-UTF8 Unix paths.
+        let mut bytes: Vec<u8> = Vec::with_capacity(s.len());
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('t') => bytes.push(b'\t'),
+                    Some('n') => bytes.push(b'\n'),
+                    Some('r') => bytes.push(b'\r'),
+                    Some('\\') => bytes.push(b'\\'),
+                    Some('x') => {
+                        // Canonical \xNN only: lowercase hex,
+                        // and only for bytes the writer escapes
+                        // (printable ASCII rides raw, tab/LF/CR
+                        // have letter escapes).
+                        let hi_c = chars.next();
+                        let lo_c = chars.next();
+                        let hex = |c: Option<char>| {
+                            c.filter(|c| c.is_ascii_digit() || ('a'..='f').contains(c))
+                                .and_then(|c| c.to_digit(16))
+                        };
+                        match (hex(hi_c), hex(lo_c)) {
+                            (Some(hi), Some(lo)) => {
+                                let byte = (hi * 16 + lo) as u8;
+                                if (0x20..=0x7e).contains(&byte)
+                                    || matches!(byte, b'\t' | b'\n' | b'\r')
+                                {
+                                    return Err("library sidecar: non-canonical escape".into());
+                                }
+                                bytes.push(byte);
+                            }
+                            _ => return Err("library sidecar: invalid escape".into()),
+                        }
+                    }
+                    _ => return Err("library sidecar: invalid escape".into()),
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+        }
+        #[cfg(not(unix))]
+        {
+            String::from_utf8(bytes)
+                .map(PathBuf::from)
+                .map_err(|_| "library sidecar: non-UTF8 path".to_string())
+        }
+    }
     fn unesc(s: &str) -> Result<String, String> {
         let mut out = String::with_capacity(s.len());
         let mut chars = s.chars();
@@ -660,26 +1369,41 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
         if line.is_empty() {
             return Err("library sidecar: empty record".into());
         }
-        // Field count is bounded by the record checks below;
-        // splitting first is O(line) within the bounded read.
-        // (The old take(256) silently truncated albums with
-        // more than 254 members, then the next save clobbered
-        // the full membership.)
+        // Field-count cap BEFORE materializing fields: one
+        // line of millions of tabs amplified a 4 MiB sidecar
+        // into ~150 MB of field vectors before rejection.
+        // The widest valid record is an album at member cap.
+        if line.matches('\t').count() > 1 + MAX_ALBUM_MEMBERS {
+            return Err("library sidecar: too many fields".into());
+        }
         let raw_fields: Vec<&str> = line.split('\t').collect();
         if raw_fields.iter().any(|f| f.len() > MAX_SIDECAR_FIELD_BYTES) {
             return Err("library sidecar: field too long".into());
         }
+        // Path fields (photo path, album members) carry
+        // \xNN byte escapes the text unescaper rejects;
+        // they are decoded by unesc_path below, so keep
+        // them raw here.
         let fields: Vec<String> = raw_fields
             .iter()
-            .map(|f| unesc(f))
+            .enumerate()
+            .map(|(i, f)| {
+                let is_path =
+                    (raw_fields[0] == "photo" && i == 1) || (raw_fields[0] == "album" && i >= 2);
+                if is_path {
+                    Ok(f.to_string())
+                } else {
+                    unesc(f)
+                }
+            })
             .collect::<Result<_, _>>()?;
         match fields.first().map(String::as_str) {
             Some("photo") => {
                 if fields.len() < 4 || fields.len() > 4 + MAX_PHOTO_TAGS {
                     return Err("library sidecar: bad photo record".into());
                 }
-                let path = PathBuf::from(&fields[1]);
-                if fields[1].is_empty() || !seen_photos.insert(path.clone()) {
+                let path = unesc_path(raw_fields[1])?;
+                if raw_fields[1].is_empty() || !seen_photos.insert(normalized_path(&path)) {
                     return Err("library sidecar: duplicate/empty photo path".into());
                 }
                 let favorite = match fields[2].as_str() {
@@ -687,17 +1411,24 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
                     "1" => true,
                     _ => return Err("library sidecar: bad favorite flag".into()),
                 };
-                let rating: u8 = fields[3]
-                    .parse()
-                    .ok()
-                    .filter(|r| *r <= 5)
-                    .ok_or("library sidecar: bad rating")?;
+                // Canonical single digit: `+5`/`05` are not
+                // what the writer emits.
+                let rating: u8 = match fields[3].as_str() {
+                    "0" => 0,
+                    "1" => 1,
+                    "2" => 2,
+                    "3" => 3,
+                    "4" => 4,
+                    "5" => 5,
+                    _ => return Err("library sidecar: bad rating".into()),
+                };
                 let mut seen_tags: std::collections::HashSet<String> = Default::default();
                 for tag in &fields[4..] {
                     if tag.trim() != tag.as_str()
                         || tag.is_empty()
+                        || has_forbidden_text(tag)
                         || tag.chars().count() > 128
-                        || !seen_tags.insert(tag.to_ascii_lowercase())
+                        || !seen_tags.insert(tag.to_lowercase())
                     {
                         return Err("library sidecar: bad tag".into());
                     }
@@ -716,23 +1447,27 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
                 let name = &fields[1];
                 if name.trim() != name.as_str()
                     || name.is_empty()
+                    || has_forbidden_text(name)
                     || name.chars().count() > 128
-                    || !seen_albums.insert(name.to_ascii_lowercase())
+                    || !seen_albums.insert(name.to_lowercase())
                 {
                     return Err("library sidecar: bad/duplicate album name".into());
                 }
                 if seen_albums.len() > MAX_LIBRARY_ALBUMS {
                     return Err("library sidecar: too many albums".into());
                 }
-                let mut seen_members: std::collections::HashSet<&String> = Default::default();
-                for member in &fields[2..] {
-                    if member.is_empty() || !seen_members.insert(member) {
+                let mut seen_members: std::collections::HashSet<PathBuf> = Default::default();
+                let mut members = Vec::new();
+                for raw in &raw_fields[2..] {
+                    let member = unesc_path(raw)?;
+                    if raw.is_empty() || !seen_members.insert(normalized_path(&member)) {
                         return Err("library sidecar: bad/duplicate album member".into());
                     }
+                    members.push(member);
                 }
                 records.push(SidecarRecord::Album {
                     name: name.clone(),
-                    members: fields[2..].iter().map(PathBuf::from).collect(),
+                    members,
                 });
             }
             _ => return Err("library sidecar: unknown record".into()),
@@ -744,7 +1479,9 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
 /// (year, month 1..=12) in UTC from Unix seconds, via the
 /// civil-from-days algorithm (no date crate).
 pub fn year_month(secs: i64) -> (i64, u32) {
-    let days = secs.div_euclid(86_400);
+    // i128 intermediates: extreme timestamps overflowed
+    // the i64 civil-from-days arithmetic.
+    let days = (secs as i128).div_euclid(86_400);
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -754,7 +1491,7 @@ pub fn year_month(secs: i64) -> (i64, u32) {
     let mp = (5 * doy + 2) / 153;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    (y, m as u32)
+    (y.clamp(i64::MIN as i128, i64::MAX as i128) as i64, m as u32)
 }
 
 pub fn month_name(month: u32) -> &'static str {
@@ -770,7 +1507,8 @@ pub fn month_name(month: u32) -> &'static str {
         9 => "September",
         10 => "October",
         11 => "November",
-        _ => "December",
+        12 => "December",
+        _ => "Unknown",
     }
 }
 

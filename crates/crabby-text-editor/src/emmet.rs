@@ -215,11 +215,17 @@ impl<'a> Parser<'a> {
                         self.pos += 1;
                         if path.len() > 1 {
                             path.pop();
+                        } else {
+                            // Climbing past the root was silently
+                            // clamped (proof11).
+                            return Err(err(self.pos, "climb '^' past the root element"));
                         }
                     }
-                    // After climbing, `+` is implied.
+                    // After climbing, `+` is implied; a trailing
+                    // climb with nothing after it is malformed,
+                    // not a successful expansion (proof11).
                     if matches!(self.peek(), None | Some(b')')) {
-                        break;
+                        return Err(err(self.pos, "expected an element after '^'"));
                     }
                     let node = self.parse_primary(depth + path.len())?;
                     if path.len() == 1 {
@@ -312,11 +318,22 @@ impl<'a> Parser<'a> {
                     if id.is_empty() {
                         return Err(err(self.pos, "expected an id after '#'"));
                     }
+                    if el.id.is_some() || el.attrs.iter().any(|(n, _)| n.eq_ignore_ascii_case("id"))
+                    {
+                        return Err(err(self.pos, "duplicate id"));
+                    }
                     el.id = Some(id);
                     saw_suffix = true;
                 }
                 Some(b'.') => {
                     self.pos += 1;
+                    if el
+                        .attrs
+                        .iter()
+                        .any(|(n, _)| n.eq_ignore_ascii_case("class"))
+                    {
+                        return Err(err(self.pos, "duplicate class attribute"));
+                    }
                     let class = self.parse_name(false);
                     if class.is_empty() {
                         return Err(err(self.pos, "expected a class after '.'"));
@@ -331,6 +348,9 @@ impl<'a> Parser<'a> {
                 }
                 Some(b'{') => {
                     self.pos += 1;
+                    if el.text.is_some() {
+                        return Err(err(self.pos, "duplicate text"));
+                    }
                     el.text = Some(self.parse_text()?);
                     saw_suffix = true;
                 }
@@ -420,6 +440,15 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            // Duplicate attributes (including id/class given
+            // via #/. syntax) render invalid HTML; refuse
+            // instead of emitting both (proof11).
+            if el.attrs.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name))
+                || (name.eq_ignore_ascii_case("id") && el.id.is_some())
+                || (name.eq_ignore_ascii_case("class") && !el.classes.is_empty())
+            {
+                return Err(err(self.pos, format!("duplicate attribute '{name}'")));
+            }
             el.attrs.push((name, value));
         }
     }
@@ -863,5 +892,44 @@ mod tests {
         let out = html("ul*2>li.item$*2");
         assert_eq!(out.matches("item1").count(), 2);
         assert_eq!(out.matches("item2").count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_malformed_and_duplicate_constructs_refused() {
+        assert!(expand("div^").is_err(), "trailing climb silently accepted");
+        assert!(
+            expand("div^^span").is_err(),
+            "climb past root silently clamped"
+        );
+        assert!(
+            expand("div>span^^^p").is_err(),
+            "climb past root silently clamped"
+        );
+        assert!(
+            expand("div#a#b").is_err(),
+            "second id silently overwrote first"
+        );
+        assert!(
+            expand("div[x=1 x=2]").is_err(),
+            "duplicate attribute emitted"
+        );
+        assert!(
+            expand("div#a[id=b]").is_err(),
+            "id attribute collides with #id"
+        );
+        assert!(
+            expand("div.a[class=b]").is_err(),
+            "class attribute collides with .class"
+        );
+        assert!(
+            expand("div{one}{two}").is_err(),
+            "second text silently overwrote first"
+        );
+        assert!(expand("div>span^p").is_ok());
+        assert!(expand("div#a.b[x=1]{hi}").is_ok());
     }
 }

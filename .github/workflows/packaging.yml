@@ -26,7 +26,8 @@
 # assets/check-icons.py pins the suite SVG inventory to
 # SUITE_ICONS there. android/**, crates/core/src/nearby.rs and
 # apps/** and tools/app-manifest/** are here because
-# app_manifest.py check pins the 19 standalone manifests,
+# app_manifest.py check + the seeded test_app_manifest.py suite
+# pin the 19 standalone manifests,
 # their generated JSON (drift gate), their suite-catalog /
 # entry-point claims, and the README app table together.
 # android/**, crates/core/src/nearby.rs and
@@ -172,7 +173,9 @@ jobs:
       - name: AUR PKGBUILD static check (not makepkg/namcap)
         run: python3 packaging/aur/check-aur.py
       - name: App manifests, generated drift, claims + README agree
-        run: python3 tools/app-manifest/app_manifest.py check
+        run: |
+          python3 tools/app-manifest/app_manifest.py check
+          python3 tools/app-manifest/test_app_manifest.py
       - name: Android companion lockstep (static, no SDK)
         run: python3 android/check-android.py
       - name: Workspace metadata pin (members/version/license)

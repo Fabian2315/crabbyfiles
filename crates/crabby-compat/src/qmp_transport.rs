@@ -209,8 +209,10 @@ fn qmp_exchange_deadline(
                 ));
             }
             let mut set_timeout = |remaining: Duration| match &timeout_stream {
+                // >=1ms: sub-microsecond remainder is a zero
+                // timeval, EINVAL on macOS (see guest client).
                 Some(stream) => stream
-                    .set_read_timeout(Some(remaining))
+                    .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
                     .map_err(|e| format!("cannot set QMP socket timeouts: {e}")),
                 None => Ok(()),
             };

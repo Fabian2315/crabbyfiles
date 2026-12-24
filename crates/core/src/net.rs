@@ -80,50 +80,119 @@ pub struct Url {
 
 impl Url {
     pub fn parse(raw: &str) -> Result<Url> {
+        // The parsed fields are interpolated into the HTTP request
+        // line and Host header, so spaces/controls anywhere in the
+        // raw URL are request-splitting material, never a URL.
+        if raw.is_empty() || raw.chars().any(|c| c.is_control() || c == ' ') {
+            return invalid(format!("control or space character in url: {raw:?}"));
+        }
+        // A literal '#' starts the fragment, which is never sent.
+        let raw = raw.split('#').next().unwrap_or(raw);
         let Some((scheme, rest)) = raw.split_once("://") else {
             return invalid(format!("missing scheme in url: {raw}"));
         };
+        if scheme.is_empty()
+            || !scheme
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic())
+            || !scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return invalid(format!("bad scheme in url: {raw}"));
+        }
         let scheme = scheme.to_ascii_lowercase();
-        let (authority, path) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, "/"),
+        let (authority, path) = match rest.find(['/', '?']) {
+            Some(idx) if rest.as_bytes()[idx] == b'?' => {
+                (&rest[..idx], format!("/{}", &rest[idx..]))
+            }
+            Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+            None => (rest, "/".to_string()),
         };
         let (userinfo, hostport) = match authority.rsplit_once('@') {
             Some((user, hp)) => (Some(user), hp),
             None => (None, authority),
         };
+        // Userinfo percent-escapes must be well-formed and must not
+        // decode to controls (they end up in an Authorization header).
+        let decode_userinfo = |u: &str| -> Result<String> {
+            let bytes = u.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' {
+                    let hex = u.get(i + 1..i + 3).unwrap_or("");
+                    if hex.len() != 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return invalid(format!("bad percent-escape in url: {raw}"));
+                    }
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            let decoded = percent_decode(u);
+            if decoded.chars().any(|c| c.is_control()) {
+                return invalid(format!("control character in url userinfo: {raw}"));
+            }
+            Ok(decoded)
+        };
         let (username, password) = match userinfo {
             Some(u) => match u.split_once(':') {
-                Some((name, pass)) => (Some(percent_decode(name)), Some(percent_decode(pass))),
-                None => (Some(percent_decode(u)), None),
+                Some((name, pass)) => (Some(decode_userinfo(name)?), Some(decode_userinfo(pass)?)),
+                None => (Some(decode_userinfo(u)?), None),
             },
             None => (None, None),
         };
+        // Canonical port: decimal digits, no sign, no leading zero,
+        // 1..=65535 (port 0 is not a connectable destination).
+        let parse_port = |p: &str| -> Result<u16> {
+            if p.is_empty()
+                || !p.bytes().all(|b| b.is_ascii_digit())
+                || (p.len() > 1 && p.starts_with('0'))
+            {
+                return invalid(format!("bad port in url: {raw}"));
+            }
+            match p.parse::<u16>() {
+                Ok(0) | Err(_) => invalid(format!("bad port in url: {raw}")),
+                Ok(port) => Ok(port),
+            }
+        };
         let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
-            // IPv6 literal [::1]:8080
+            // IPv6 literal [::1]:8080 — nothing may follow the ']'
+            // except an optional canonical :port.
             let Some((host, tail)) = stripped.split_once(']') else {
                 return invalid(format!("bad ipv6 host in url: {raw}"));
             };
-            let port = tail
-                .strip_prefix(':')
-                .map(|p| p.parse::<u16>())
-                .transpose()
-                .map_err(|_| NetError::Invalid(format!("bad port in url: {raw}")))?;
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
+                return invalid(format!("bad ipv6 host in url: {raw}"));
+            }
+            let port = if tail.is_empty() {
+                None
+            } else if let Some(p) = tail.strip_prefix(':') {
+                Some(parse_port(p)?)
+            } else {
+                return invalid(format!("trailing junk after ipv6 host in url: {raw}"));
+            };
             (host.to_string(), port)
         } else {
-            match hostport.rsplit_once(':') {
-                Some((host, port)) => {
-                    let port = port
-                        .parse::<u16>()
-                        .map_err(|_| NetError::Invalid(format!("bad port in url: {raw}")))?;
-                    (host.to_string(), Some(port))
-                }
-                None => (hostport.to_string(), None),
+            let (host, port) = match hostport.split_once(':') {
+                Some((host, port)) => (host, Some(parse_port(port)?)),
+                None => (hostport, None),
+            };
+            // Host names / IPv4 only: a second ':' (or '%', '_'-only
+            // tricks aside) means the authority was malformed.
+            if host.is_empty()
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+                || host.starts_with(['.', '-'])
+                || host.ends_with('-')
+                || host.contains("..")
+            {
+                return invalid(format!("bad host in url: {raw}"));
             }
+            (host.to_string(), port)
         };
-        if host.is_empty() {
-            return invalid(format!("missing host in url: {raw}"));
-        }
         let port = port.unwrap_or(match scheme.as_str() {
             "https" => 443,
             "ftp" => 21,
@@ -134,11 +203,7 @@ impl Url {
             scheme,
             host,
             port,
-            path: if path.is_empty() {
-                "/".into()
-            } else {
-                path.to_string()
-            },
+            path: if path.is_empty() { "/".into() } else { path },
             username,
             password,
         })
@@ -146,6 +211,12 @@ impl Url {
 
     /// Resolve a possibly-relative redirect `Location` against this URL.
     pub fn resolve(&self, location: &str) -> Result<Url> {
+        if location.chars().any(|c| c.is_control() || c == ' ') {
+            return invalid(format!(
+                "control or space character in redirect: {location:?}"
+            ));
+        }
+        let location = location.split('#').next().unwrap_or(location);
         if location.contains("://") {
             return Url::parse(location);
         }
@@ -372,26 +443,68 @@ pub fn decode_chunked(data: &[u8]) -> Result<Vec<u8>> {
         let Some(line_end) = find_crlf(&data[pos..]) else {
             return invalid("truncated chunk header");
         };
-        let line = String::from_utf8_lossy(&data[pos..pos + line_end]).into_owned();
-        let size_str = line.split(';').next().unwrap_or("").trim();
+        let line = &data[pos..pos + line_end];
+        if !line.is_ascii() || line.iter().any(|b| b.is_ascii_control()) {
+            return invalid("bad chunk header");
+        }
+        let line = std::str::from_utf8(line).unwrap_or("");
+        let mut parts = line.split(';');
+        let size_str = parts.next().unwrap_or("");
+        // Canonical hex size: digits only (no sign/space padding),
+        // no leading zero unless the size is exactly "0".
+        if size_str.is_empty()
+            || !size_str.bytes().all(|b| b.is_ascii_hexdigit())
+            || (size_str.len() > 1 && size_str.starts_with('0'))
+            || parts.any(|ext| ext.trim().is_empty())
+        {
+            return invalid(format!("bad chunk size: {size_str}"));
+        }
         let size = usize::from_str_radix(size_str, 16)
             .map_err(|_| NetError::Invalid(format!("bad chunk size: {size_str}")))?;
         pos += line_end + 2;
         if size == 0 {
-            break; // trailers (if any) are ignored
+            // Trailer section: field lines ended by an empty line,
+            // and nothing may follow it.
+            loop {
+                let Some(end) = find_crlf(&data[pos..]) else {
+                    return invalid("truncated chunk trailer");
+                };
+                if end == 0 {
+                    pos += 2;
+                    if pos != data.len() {
+                        return invalid("trailing data after chunked body");
+                    }
+                    return Ok(out);
+                }
+                let trailer = &data[pos..pos + end];
+                let Some(colon) = trailer.iter().position(|b| *b == b':') else {
+                    return invalid("bad chunk trailer");
+                };
+                if colon == 0
+                    || !trailer[..colon]
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                    || trailer.iter().any(|b| b.is_ascii_control() && *b != b'\t')
+                {
+                    return invalid("bad chunk trailer");
+                }
+                pos += end + 2;
+            }
         }
-        if pos + size > data.len() {
+        let end = pos
+            .checked_add(size)
+            .ok_or_else(|| NetError::Invalid("chunk size overflow".into()))?;
+        if end > data.len() {
             return invalid("truncated chunk body");
         }
-        out.extend_from_slice(&data[pos..pos + size]);
-        pos += size;
+        out.extend_from_slice(&data[pos..end]);
+        pos = end;
         if data[pos..].starts_with(b"\r\n") {
             pos += 2;
         } else {
             return invalid("chunk not terminated by CRLF");
         }
     }
-    Ok(out)
 }
 
 fn find_crlf(data: &[u8]) -> Option<usize> {
@@ -2875,6 +2988,42 @@ mod tests {
             "other.test"
         );
         assert!(Url::parse("no-scheme").is_err());
+    }
+
+    #[test]
+    fn proof68_url_and_chunked_hostile() {
+        // CRLF / space / control in any component is request-line or
+        // header injection once build_http_request interpolates it.
+        for bad in [
+            "http://example.com/\r\nInjected: 1",
+            "http://exa mple.com/",
+            "http://example.com\r\nInjected:1/",
+            "ht tp://example.com/",
+            "http://[::1]junk/",
+            "http://[::1]:+80/",
+            "http://[::1]:080/",
+            "http://example.com:80:90/",
+            "http://example.com:+80/",
+            "http://example.com:080/",
+            "http://example.com:0/",
+            "http://:80/",
+            "http://user%00name@example.com/",
+            "http://user%zz@example.com/",
+            "http://example.com/\u{7f}",
+        ] {
+            assert!(Url::parse(bad).is_err(), "accepted {bad:?}");
+        }
+        assert!(Url::parse("http://[::1]:8080/x").is_ok());
+        // Chunked: overflow size must not panic/wrap; terminal chunk
+        // must be properly terminated, no trailing junk; no signed
+        // or space-padded size.
+        assert!(decode_chunked(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked(b"0\r\nGARBAGE").is_err());
+        assert!(decode_chunked(b"0\r\n").is_err());
+        assert!(decode_chunked(b"1\r\na\r\n0\r\n\r\nJUNK").is_err());
+        assert!(decode_chunked(b"+1\r\na\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked(b" 1\r\na\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked(b"01\r\na\r\n0\r\n\r\n").is_err());
     }
 
     #[test]
