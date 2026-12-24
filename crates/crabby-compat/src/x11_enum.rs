@@ -69,7 +69,12 @@ pub struct X11Display {
 /// named host would mean TCP, which this enumerator refuses
 /// rather than dials.
 pub fn parse_display(spec: &str) -> Result<X11Display, String> {
-    let spec = spec.trim();
+    // No trimming: surrounding whitespace/newline means the
+    // value is not a DISPLAY spelling any session exports,
+    // and silently accepting it hides a forged environment.
+    if spec.trim() != spec {
+        return Err(format!("DISPLAY {spec:?} has surrounding whitespace"));
+    }
     if spec.is_empty() {
         return Err("DISPLAY is empty".into());
     }
@@ -86,6 +91,16 @@ pub fn parse_display(spec: &str) -> Result<X11Display, String> {
         Some((n, s)) => (n, s),
         None => (rest, "0"),
     };
+    // Canonical decimal: `+0`/`00` alias display 0 in a
+    // spelling no X server exports.
+    let canonical = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && (s.len() == 1 || !s.starts_with('0'))
+    };
+    if !canonical(number) {
+        return Err(format!("DISPLAY {spec:?} has a non-numeric display number"));
+    }
     let number: u32 = number
         .parse()
         .map_err(|_| format!("DISPLAY {spec:?} has a non-numeric display number"))?;
@@ -93,6 +108,9 @@ pub fn parse_display(spec: &str) -> Result<X11Display, String> {
         return Err(format!(
             "DISPLAY {spec:?} display number is implausibly large"
         ));
+    }
+    if !canonical(screen) {
+        return Err(format!("DISPLAY {spec:?} has a non-numeric screen"));
     }
     let screen: usize = screen
         .parse()
@@ -147,6 +165,11 @@ fn parse_xauthority(
         Ok(out)
     };
     let want_number = display_number.to_string();
+    // The whole file is walked even after a match: a corrupt
+    // tail or a second, conflicting cookie for the same
+    // display means the file is torn or forged, and picking
+    // the first match would hide that.
+    let mut found: Option<Vec<u8>> = None;
     while pos < bytes.len() {
         if bytes.len() - pos < 2 {
             return Err("truncated Xauthority entry".into());
@@ -169,10 +192,16 @@ fn parse_xauthority(
             if data.is_empty() || data.len() > 64 {
                 return Err("MIT-MAGIC-COOKIE-1 entry has an implausible length".into());
             }
-            return Ok(Some(data));
+            match &found {
+                None => found = Some(data),
+                Some(prev) if *prev == data => {}
+                Some(_) => {
+                    return Err("conflicting MIT-MAGIC-COOKIE-1 entries for this display".into())
+                }
+            }
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 fn read_bounded_regular(path: &Path, cap: usize) -> std::io::Result<Vec<u8>> {
@@ -1444,6 +1473,48 @@ mod tests {
             conn.read_event().unwrap(),
             Some(XEvent::SelectionClear { selection: 0x1234 }),
             "resumed event parses whole, stream still aligned"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_display_canonical_spelling() {
+        for bad in [":+0", ":00", ":0.00", " :0", ":0\n", ":0 ", "unix/:01"] {
+            assert!(parse_display(bad).is_err(), "{bad:?} accepted");
+        }
+        assert!(parse_display(":0").is_ok());
+        assert!(parse_display("unix/:0.1").is_ok());
+    }
+    #[test]
+    fn proof89_xauthority_whole_file_and_duplicate_cookie() {
+        let entry = |family: u16, addr: &[u8], num: &[u8], data: &[u8]| {
+            let mut v = family.to_be_bytes().to_vec();
+            for f in [addr, num, b"MIT-MAGIC-COOKIE-1".as_slice(), data] {
+                v.extend_from_slice(&(f.len() as u16).to_be_bytes());
+                v.extend_from_slice(f);
+            }
+            v
+        };
+        let mut trailing = entry(65535, b"", b"0", b"cookie0");
+        trailing.extend_from_slice(&[0x01, 0x00, 0x05]); // truncated tail entry
+        assert!(
+            parse_xauthority(&trailing, 0, None).is_err(),
+            "corrupt tail after match accepted"
+        );
+        let mut dup = entry(65535, b"", b"0", b"cookie0");
+        dup.extend(entry(65535, b"", b"0", b"cookieX"));
+        assert!(
+            parse_xauthority(&dup, 0, None).is_err(),
+            "conflicting duplicate cookie accepted"
+        );
+        let mut same = entry(65535, b"", b"0", b"cookie0");
+        same.extend(entry(65535, b"", b"0", b"cookie0"));
+        assert_eq!(
+            parse_xauthority(&same, 0, None).unwrap(),
+            Some(b"cookie0".to_vec())
         );
     }
 }

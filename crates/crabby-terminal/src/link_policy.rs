@@ -162,7 +162,7 @@ impl Risk {
 }
 
 /// Parsed URI components (bounded, lowercased scheme/host).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ParsedUri {
     pub scheme: String,
     /// Authority host without port/credentials; empty for
@@ -195,7 +195,7 @@ impl Verdict {
 
 /// A link-open plan: verdict, risks, and the display host the
 /// confirmation UI should show (the *real* host, sanitised).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LinkPlan {
     pub verdict: Verdict,
     pub risks: Vec<Risk>,
@@ -204,23 +204,119 @@ pub struct LinkPlan {
     pub display_host: String,
 }
 
+// Debug carries lengths/codes only: host and path can
+// carry addresses and token-bearing segments (proof 17).
+impl std::fmt::Debug for ParsedUri {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedUri")
+            .field("scheme_len", &self.scheme.len())
+            .field("host_len", &self.host.len())
+            .field("port", &self.port)
+            .field("has_credentials", &self.has_credentials)
+            .field("path_len", &self.path.len())
+            .field("has_query", &self.has_query)
+            .field("has_fragment", &self.has_fragment)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for LinkPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkPlan")
+            .field("verdict", &self.verdict)
+            .field("risks", &self.risks.len())
+            .field("has_parsed", &self.parsed.is_some())
+            .field("display_host_len", &self.display_host.len())
+            .finish()
+    }
+}
+
 impl LinkPlan {
+    /// The verdict the risks and parsed scheme actually
+    /// imply, recomputed: pub fields let a forged plan
+    /// claim Open alongside a refusing risk or a dangerous
+    /// scheme (proof 17).
+    pub fn effective_verdict(&self) -> Verdict {
+        let risks = self.deduped_risks();
+        // No parsed URI, or parsed fields no parser would
+        // emit (empty https host, port 0, a display host
+        // that is not the real host), is not an Open plan
+        // however the stored verdict reads (proof 18).
+        let Some(parsed) = &self.parsed else {
+            return Verdict::Refuse;
+        };
+        let scheme = parsed.scheme.as_str();
+        let parsed_ok = OPENABLE_SCHEMES.contains(&scheme)
+            && parsed.port != Some(0)
+            && match scheme {
+                "http" | "https" => valid_host(&parsed.host),
+                "file" => parsed.host.is_empty() || valid_host(&parsed.host),
+                "mailto" => parsed.host.is_empty() && parsed.port.is_none(),
+                _ => false,
+            }
+            && self.display_host
+                == parsed
+                    .host
+                    .chars()
+                    .filter(|c| {
+                        !c.is_control()
+                            && !c.is_whitespace()
+                            && !crate::proof2::is_hidden_format(*c)
+                    })
+                    .collect::<String>();
+        if !parsed_ok {
+            return Verdict::Refuse;
+        }
+        let scheme_refuses = false;
+        if scheme_refuses || risks.iter().any(|r| r.is_refusing()) {
+            Verdict::Refuse
+        } else if risks.is_empty() && self.verdict == Verdict::Open {
+            Verdict::Open
+        } else if risks.is_empty() {
+            // Stored verdict with no risks: honour a refusal/
+            // confirm, never upgrade to Open.
+            self.verdict
+        } else {
+            Verdict::ConfirmFirst
+        }
+    }
+
+    /// Risks deduplicated, examined bounded (16 variants
+    /// exist; a forged vec must not make summaries or
+    /// confirm dialogs unbounded).
+    fn deduped_risks(&self) -> Vec<Risk> {
+        // Scan the whole forged vec (16 variants exist, so
+        // the contains check is tiny): taking the first
+        // 1024 let a refusing risk hide behind duplicates.
+        let mut out: Vec<Risk> = Vec::new();
+        for risk in &self.risks {
+            if !out.contains(risk) {
+                out.push(*risk);
+                if out.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     /// Confirmation-dialog lines (one per risk), empty for Open.
     pub fn confirm_reasons(&self) -> Vec<&'static str> {
-        self.risks.iter().map(|r| r.describe()).collect()
+        if self.effective_verdict() == Verdict::Open {
+            return Vec::new();
+        }
+        self.deduped_risks().iter().map(|r| r.describe()).collect()
     }
 }
 
 fn has_smuggled(uri: &str) -> bool {
-    uri.chars().any(|c| {
-        c.is_control()
-            || c == ' '
-            || matches!(c,
-                '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{feff}')
-    })
+    // The full shared hidden-format set (proof round 2), not
+    // the narrow private copy that missed U+061C, the
+    // deprecated U+206A–206F controls, tag characters, …
+    // A URI is ASCII-shaped: any whitespace at all is
+    // smuggling, since browsers strip some of it.
+    uri.chars()
+        .any(|c| c.is_control() || c.is_whitespace() || crate::proof2::is_hidden_format(c))
 }
 
 /// Parse `scheme:` — ASCII alphanumerics, `+`, `-`, `.`,
@@ -281,6 +377,9 @@ pub fn parse_uri(uri: &str) -> Option<ParsedUri> {
             None => (false, authority),
         };
         let (host, port) = parse_host_port(host_port)?;
+        if port == Some(0) || !(host.is_empty() && scheme == "file") && !valid_host(&host) {
+            return None;
+        }
         Some(ParsedUri {
             scheme,
             host: host.to_lowercase(),
@@ -292,6 +391,25 @@ pub fn parse_uri(uri: &str) -> Option<ParsedUri> {
         })
     } else {
         // Opaque form: mailto:addr, javascript:..., file:path.
+        // http/https have no opaque form — `https:example.com`
+        // carries no authority to display or verify, and
+        // browsers reinterpret it as one; refuse rather than
+        // plan an Open with an empty host. mailto must name
+        // an address; file must name a path.
+        match scheme.as_str() {
+            "http" | "https" => return None,
+            "mailto" => {
+                let address = before_query;
+                let ok = address
+                    .split_once('@')
+                    .is_some_and(|(user, domain)| !user.is_empty() && !domain.is_empty());
+                if !ok {
+                    return None;
+                }
+            }
+            "file" if before_query.is_empty() => return None,
+            _ => {}
+        }
         Some(ParsedUri {
             scheme,
             host: String::new(),
@@ -304,27 +422,104 @@ pub fn parse_uri(uri: &str) -> Option<ParsedUri> {
     }
 }
 
+/// A real IPv6 literal, optionally with an RFC 6874
+/// `%25<zone>` suffix (raw `%zone` is not a valid URI).
+fn valid_ipv6_literal(host: &str) -> bool {
+    let addr = match host.split_once("%25") {
+        Some((addr, zone)) => {
+            if zone.is_empty()
+                || !zone
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~'))
+            {
+                return false;
+            }
+            addr
+        }
+        None => host,
+    };
+    addr.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
 fn parse_host_port(host_port: &str) -> Option<(String, Option<u16>)> {
     if let Some(rest) = host_port.strip_prefix('[') {
-        // IPv6 literal [..] with optional :port.
+        // IPv6 literal [..] with optional :port. Brackets
+        // around a non-IP (`[notanip]`) are malformed, not a
+        // hostname in fancy dress.
         let close = rest.find(']')?;
         let host = &rest[..close];
+        if !valid_ipv6_literal(host) {
+            return None;
+        }
         let after = &rest[close + 1..];
         if after.is_empty() {
             return Some((host.to_string(), None));
         }
-        let port = after.strip_prefix(':')?.parse::<u16>().ok()?;
+        let port_raw = after.strip_prefix(':')?;
+        if port_raw.len() > 1 && port_raw.starts_with('0') {
+            return None;
+        }
+        let port = crate::proof2::parse_small_decimal(port_raw, 65_535)? as u16;
         return Some((host.to_string(), Some(port)));
     }
     match host_port.rsplit_once(':') {
-        Some((host, port_str))
-            if !port_str.is_empty() && port_str.chars().all(|c| c.is_ascii_digit()) =>
-        {
-            let port = port_str.parse::<u16>().ok()?;
-            Some((host.to_string(), Some(port)))
+        Some((host, port_str)) => {
+            // A colon in the authority is a port separator or
+            // the authority is malformed: folding
+            // `example.com:abc` into the host string planned
+            // an Open for a host no resolver would accept.
+            if port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || (port_str.len() > 1 && port_str.starts_with('0'))
+            {
+                return None;
+            }
+            let port = crate::proof2::parse_small_decimal(port_str, 65_535)?;
+            Some((host.to_string(), Some(port as u16)))
         }
-        _ => Some((host_port.to_string(), None)),
+        None => Some((host_port.to_string(), None)),
     }
+}
+
+/// Host shape the planner may call Open/Confirm: non-empty
+/// labels (no leading/trailing dot or hyphen), no colon or
+/// other authority punctuation, and IPv4-shaped hosts must
+/// actually be IPv4 (`999.999.999.999` is not a hostname a
+/// resolver treats as one). Raw non-ASCII labels still parse
+/// so the homograph risks can flag them.
+fn valid_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.contains(':') {
+        // Bracket-stripped IPv6 literal must actually be
+        // one (proof 19: charset-only checking presented
+        // `[:::]`/`[12345::]` as confirmable IP literals).
+        return valid_ipv6_literal(host);
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.iter().any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+    }) {
+        return false;
+    }
+    // Four all-numeric labels claim to be an IPv4 address.
+    if labels.len() == 4
+        && labels
+            .iter()
+            .all(|label| label.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return labels
+            .iter()
+            .all(|label| crate::proof2::parse_small_decimal(label, 255).is_some());
+    }
+    true
 }
 
 fn is_ipv4(host: &str) -> bool {
@@ -338,8 +533,68 @@ fn is_ipv4(host: &str) -> bool {
         })
 }
 
+/// One inet_aton number: decimal, octal (leading 0) or hex
+/// (0x). Browsers/resolvers accept these spellings, so
+/// `127.1` and `0x7f.1` are 127.0.0.1 even though they are
+/// not dotted-quad shaped (proof round 6).
+fn inet_number(label: &str) -> Option<u32> {
+    if label.is_empty() || label.len() > 10 {
+        return None;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()
+    } else if label.len() > 1 && label.starts_with('0') {
+        if !label.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return None;
+        }
+        u32::from_str_radix(label, 8).ok()
+    } else {
+        if !label.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        label.parse::<u32>().ok()
+    }
+}
+
+/// Host spelled as an inet_aton address: 1-4 numeric labels
+/// (each part range-checked the way inet_aton does: all but
+/// the last are bytes, the last fills the remaining bytes).
+fn is_inet_aton_ip(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.is_empty() || labels.len() > 4 {
+        return false;
+    }
+    let mut values = Vec::new();
+    for label in &labels {
+        match inet_number(label) {
+            Some(v) => values.push(v),
+            None => return false,
+        }
+    }
+    // A single plain decimal label under 256 is as likely a
+    // hostname; inet_aton still reads it as 0.0.0.N, and the
+    // DotlessHost risk already forces confirmation there.
+    let (last, head) = values.split_last().unwrap();
+    if head.iter().any(|v| *v > 255) {
+        return false;
+    }
+    let last_max = match labels.len() {
+        1 => u32::MAX,
+        2 => 0x00FF_FFFF,
+        3 => 0x0000_FFFF,
+        _ => 255,
+    };
+    *last <= last_max
+}
+
 fn is_ip_literal(host: &str) -> bool {
-    is_ipv4(host) || host.contains(':') // v6 (brackets stripped)
+    is_ipv4(host) || is_inet_aton_ip(host) || host.contains(':') // v6 (brackets stripped)
 }
 
 /// Coarse script bucket for homograph detection. Deliberately
@@ -415,9 +670,86 @@ fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-const EXECUTABLE_EXTS: [&str; 12] = [
-    "exe", "msi", "bat", "cmd", "ps1", "sh", "com", "scr", "jar", "app", "dmg", "deb",
+const EXECUTABLE_EXTS: &[&str] = &[
+    "exe",
+    "msi",
+    "bat",
+    "cmd",
+    "ps1",
+    "sh",
+    "com",
+    "scr",
+    "jar",
+    "app",
+    "dmg",
+    "deb",
+    // Shortcuts, script hosts and installer/config payloads
+    // an OS opener executes or honours (proof 12).
+    "lnk",
+    "hta",
+    "js",
+    "jse",
+    "vbs",
+    "vbe",
+    "wsf",
+    "wsh",
+    "url",
+    "psm1",
+    "psc1",
+    "msc",
+    "cpl",
+    "inf",
+    "reg",
+    "desktop",
+    // Installer packages, disk images and active-content
+    // documents (proof 17): opening one installs, mounts,
+    // or runs script in a local-file context.
+    "msix",
+    "appx",
+    "msixbundle",
+    "appxbundle",
+    "rpm",
+    "pkg",
+    "iso",
+    "img",
+    "pif",
+    "scf",
+    "jnlp",
+    "application",
+    "chm",
+    "html",
+    "htm",
+    "xhtml",
+    "svg",
 ];
+
+/// Bounded percent-decoding: `%XX` hex pairs decode,
+/// malformed `%` stays literal. Input is already capped
+/// by MAX_URI_CHARS at parse time.
+fn percent_decode_once(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                _ => b - b'A' + 10,
+            };
+            out.push(hex(bytes[i + 1]) * 16 + hex(bytes[i + 2]));
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
 fn token_like(query_or_frag: &str) -> bool {
     let lower = query_or_frag.to_ascii_lowercase();
@@ -443,7 +775,7 @@ fn token_like(query_or_frag: &str) -> bool {
 /// `x.dev/path`). None when the text is prose.
 pub fn visible_text_host(text: &str) -> Option<String> {
     let t: String = text.trim().chars().take(MAX_VISIBLE_CHARS).collect();
-    if t.is_empty() || t.contains(char::is_whitespace) {
+    if t.is_empty() || t.contains(char::is_whitespace) || has_smuggled(&t) {
         return None;
     }
     if let Some(parsed) = parse_uri(&t) {
@@ -460,14 +792,21 @@ pub fn visible_text_host(text: &str) -> Option<String> {
         .map(|(_, h)| h)
         .unwrap_or(host_part);
     let host = host.split(':').next().unwrap_or("");
+    // Trailing dots are the same host (`bank.example.`):
+    // refusing to name it hid the mismatch (proof round 6;
+    // a double dot hid it again, proof 18). Raw Unicode
+    // labels name a host too: ASCII-only bare-host matching
+    // let a Cyrillic lookalike visible host pass unnamed.
+    let host = host.trim_end_matches('.');
     if host.contains('.')
         && host
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
-        && !host.starts_with('.')
-        && !host.ends_with('.')
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '.'))
+        && host
+            .split('.')
+            .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-'))
     {
-        return Some(host.to_ascii_lowercase());
+        return Some(host.to_lowercase());
     }
     None
 }
@@ -540,12 +879,33 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
         }
     }
     if scheme == "file" {
-        let path_lower = parsed.path.to_ascii_lowercase();
-        let ext = path_lower.rsplit('.').next().unwrap_or("");
-        let unc = uri.to_ascii_lowercase().starts_with("file://")
+        // Normalise the spellings OS openers normalise:
+        // backslashes are separators (`file:\\evil\share`
+        // is a UNC path), %2e/%5c decode, Windows strips
+        // trailing dots and treats `name.exe:stream` as the
+        // .exe (proof round 6).
+        // Percent-decode the path once, fully: decoding only
+        // %2e/%5c/%20/%09 let `setup.e%78e` plan Open while
+        // the opener decodes it to .exe (proof 17).
+        // Double-encoded input decodes to a still-encoded
+        // name, which is what the opener sees too.
+        let normalised = percent_decode_once(&parsed.path.to_ascii_lowercase()).replace("\\", "/");
+        let last_segment = normalised.rsplit('/').next().unwrap_or("");
+        let last_segment = last_segment.trim_end_matches(['.', ' ', '\t']);
+        let stem = last_segment.split(':').next().unwrap_or(last_segment);
+        let ext = stem.rsplit('.').next().unwrap_or("");
+        let unc_authority = uri.to_ascii_lowercase().starts_with("file://")
             && !host.is_empty()
             && host != "localhost";
-        if EXECUTABLE_EXTS.contains(&ext) || unc {
+        let unc_path = normalised.strip_prefix("//").is_some_and(|rest| {
+            let net_host = rest.split('/').next().unwrap_or("");
+            !net_host.is_empty() && net_host != "localhost"
+        });
+        // A decoded NUL truncates the path for C-string
+        // openers: `setup.exe%00.txt` opens the .exe
+        // (proof 18).
+        if EXECUTABLE_EXTS.contains(&ext) || unc_authority || unc_path || normalised.contains('\0')
+        {
             push(Risk::FileExecutableOrNetwork, &mut risks);
         }
     }
@@ -554,7 +914,9 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
     }
     // Token-like parameters anywhere after the first ? or #.
     if let Some(idx) = uri.find(['?', '#']) {
-        if token_like(&uri[idx..]) {
+        // Percent-decoded once: `access_token%3d…` is the
+        // same parameter to the receiving server (proof 18).
+        if token_like(&percent_decode_once(&uri[idx..])) {
             push(Risk::TokenLikeParameter, &mut risks);
         }
     }
@@ -570,6 +932,13 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
             }
         }
     }
+    // The display host is shown in a confirmation dialog:
+    // never hand back smuggled characters in it, even on a
+    // refusal (the dialog may still name what was refused).
+    let display_host: String = host
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace() && !crate::proof2::is_hidden_format(*c))
+        .collect();
     risks.sort();
     risks.dedup();
     let verdict = if risks.iter().any(|r| r.is_refusing()) {
@@ -582,17 +951,17 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
     LinkPlan {
         verdict,
         risks,
-        display_host: host,
+        display_host,
         parsed: Some(parsed),
     }
 }
 
 /// Content-free summary: verdict + risk codes, never the URI.
 pub fn summary(plan: &LinkPlan) -> String {
-    let codes: Vec<&str> = plan.risks.iter().map(|r| r.code()).collect();
+    let codes: Vec<&str> = plan.deduped_risks().iter().map(|r| r.code()).collect();
     format!(
         "link policy: verdict={}, {} risk(s) [{}]",
-        plan.verdict.name(),
+        plan.effective_verdict().name(),
         codes.len(),
         codes.join(", ")
     )

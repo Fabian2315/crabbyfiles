@@ -293,6 +293,122 @@ mod tests {
     }
 
     #[test]
+    fn proof15_host_of_scheme_without_slashes_has_no_host() {
+        // Review residual: the bare-target fallback parsed
+        // the scheme as the authority (`https:/example.com`
+        // -> host `https`, empty port). Bare is `www.`-only.
+        for target in [
+            "https:/example.com",
+            "https:\\\\example.com",
+            "ftp:/example.com",
+            "ftp:/x",
+            "http:example.com",
+            "https:example.com",
+        ] {
+            assert_eq!(host_of(target), None, "{target}");
+        }
+        assert_eq!(
+            host_of("www.example.com:8080/x").as_deref(),
+            Some("www.example.com")
+        );
+        assert_eq!(
+            host_of("WWW.Example.COM/x").as_deref(),
+            Some("www.example.com")
+        );
+        assert_eq!(
+            host_of("https://example.com/x").as_deref(),
+            Some("example.com")
+        );
+    }
+
+    #[test]
+    fn proof15_undo_deserialize_side_chain_replay_budgeted_current_root() {
+        use crate::undo_tree::UndoTree;
+        // Review residual: the replay budget covered only
+        // root -> current, so the same forged 20k-insert
+        // chain with `current 0` deserialized and quadratic
+        // replay landed on goto/text_at/redo instead.
+        let mut data = String::from("crabby-undo-tree/1\nroot\t");
+        data.push_str(&"a".repeat(200_000));
+        data.push('\n');
+        data.push_str("node\t0\t-1\t0\t0\t\t\t\t-1\n");
+        for i in 1..=20_000usize {
+            data.push_str(&format!("node\t{i}\t{}\t0\t0\t\t\tx\t-1\n", i - 1));
+        }
+        data.push_str("current\t0\n");
+        let start = std::time::Instant::now();
+        let result = UndoTree::deserialize(&data);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "deserialize took {:?}",
+            start.elapsed()
+        );
+        assert!(result.is_err(), "side-chain replay must be refused");
+        // Honest guard: a small side branch with current at
+        // the root still round-trips and redoes.
+        let mut t = UndoTree::new("hello", 0).unwrap();
+        t.commit(5, "", " world", "append", 1).unwrap();
+        t.undo().unwrap();
+        let mut restored = UndoTree::deserialize(&t.serialize()).unwrap();
+        assert_eq!(restored.text(), "hello");
+        assert!(restored.redo().unwrap());
+        assert_eq!(restored.text(), "hello world");
+    }
+
+    #[test]
+    fn proof15_fingerprint_redaction_variants() {
+        use crate::leap22::fingerprint_message;
+        // Secret-like strings built at runtime from parts;
+        // no credential-shaped literal is committed.
+        let secret = ["zxqv", "wobble"].concat();
+        let second = ["krtp", "zibble"].concat();
+        // Review residuals, one seeded form each:
+        // scheme-as-value, spaced `=`/`:` , JSON-ish keys,
+        // quoted multi-word values (second word leaked).
+        let forms = [
+            format!("Authorization:Bearer {secret}"),
+            format!("Authorization:Basic {secret}"),
+            format!("password = {secret}"),
+            format!("password : {secret}"),
+            format!("password ={secret}"),
+            format!("{{\"password\":\"{secret}\"}}"),
+            format!("{{\"password\": \"{secret}\"}}"),
+            format!("\"password\": {secret}"),
+            format!("password=\"{secret} {second}\""),
+            format!("password: \"{secret} {second}\""),
+            format!("password = \"{secret} {second}\""),
+            format!("password='{secret} {second}'"),
+        ];
+        for form in &forms {
+            let fp = fingerprint_message(form);
+            assert!(!fp.contains(&secret), "{form:?} leaked in {fp:?}");
+            assert!(!fp.contains(&second), "{form:?} leaked in {fp:?}");
+            assert!(fp.contains("<redacted>"), "{form:?} -> {fp:?}");
+        }
+        // Scheme word itself is retained for grouping.
+        let fp = fingerprint_message(&format!("Authorization:Bearer {secret}"));
+        assert!(fp.contains("bearer"), "{fp:?}");
+        // Words after the closing quote are honest input.
+        let fp = fingerprint_message(&format!("password=\"{secret} {second}\" failed"));
+        assert!(fp.contains("failed"), "{fp:?}");
+        // Angle-bracketed email (`<>` was not trimmed).
+        let fp = fingerprint_message("mail from <alice@example.com> rejected");
+        assert!(!fp.contains("alice"), "{fp:?}");
+        assert!(fp.contains("<email>"), "{fp:?}");
+        // Honest-input guards: bare sensitive words without a
+        // separator and ordinary key=value stay readable.
+        assert_eq!(
+            fingerprint_message("password expired for user 123"),
+            "password expired for user <n>"
+        );
+        assert_eq!(
+            fingerprint_message("token bucket refilled"),
+            "token bucket refilled"
+        );
+        assert!(fingerprint_message("level=info disk full").contains("level=info"));
+    }
+
+    #[test]
     fn proof15_scan_colors_hash_hash_and_named_call_not_literals() {
         let scan = scan_colors(
             "##fff and red(1) and #0f0",

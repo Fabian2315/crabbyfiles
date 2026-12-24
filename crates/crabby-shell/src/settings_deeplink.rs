@@ -260,12 +260,48 @@ pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
             // `settings://<module>/<native-row>` and the
             // pages-listing form `settings://<cat>/ext.<module>`
             // normalize to the full registry row id.
+            // A case variant of the ext. prefix is not a
+            // native row either (proof19).
+            if r.split('.')
+                .next()
+                .is_some_and(|seg| seg.eq_ignore_ascii_case("ext") && seg != "ext")
+            {
+                return Err("settings row belongs to a different category".into());
+            }
             if let Some(module) = r.strip_prefix("ext.") {
-                if !module.contains('.') && settings_registry::page_for_module(module).is_some() {
-                    Some(format!("ext.{module}.__header"))
-                } else {
-                    Some(r.to_string())
+                // An ext row must name a known module hosted in
+                // this link's category (proof14: a display link
+                // carrying ext.notifications.* landed on the
+                // wrong category, and ext.unknownmodule was
+                // accepted as a row).
+                let module = module.split('.').next().unwrap_or("");
+                // Hosted = registry page in this category, or a
+                // core page in this category naming the module
+                // (apps.startup hosts ext.apps under Startup).
+                let hosted = settings_registry::PAGES
+                    .iter()
+                    .any(|p| p.module == module && p.category == category)
+                    || settings_core::CORE_PAGES
+                        .iter()
+                        .any(|p| p.ext_module == Some(module) && p.category == category);
+                match hosted.then_some(()) {
+                    Some(()) => {
+                        if r.matches('.').count() == 1 {
+                            Some(format!("ext.{module}.__header"))
+                        } else {
+                            Some(r.to_string())
+                        }
+                    }
+                    _ => return Err("settings row belongs to a different category".into()),
                 }
+            } else if native_row_crosses_category(r, category) {
+                // Bare native row (`notifications.dnd`) naming a
+                // module hosted in another category: refuse,
+                // exactly as the `ext.*` form does, instead of
+                // landing the row on the wrong page (or, under a
+                // module head, re-homing it under that module).
+                // Unknown prefixes stay plausible rows and parse.
+                return Err("settings row belongs to a different category".into());
             } else if settings_registry::page_for_module(page).is_some()
                 && category_slug(category) != page
                 && !r.starts_with("ext.")
@@ -292,6 +328,45 @@ pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
         slug: category_slug(category),
         row,
     })
+}
+
+/// Whether a bare native row id (`<module>.<row>`) names a
+/// known module that is not hosted in `category`. Hosted =
+/// a registry page in this category, or a core page in this
+/// category naming the module as its extension (the same
+/// rule the `ext.*` branch applies). A prefix that names no
+/// known module is an unknown-but-plausible row, not a
+/// cross-category one.
+fn native_row_crosses_category(row: &str, category: Category) -> bool {
+    // An exact core page id is hosted by that page's category
+    // even when its prefix names a module hosted elsewhere
+    // (`devices.printers` is the Printers page; the devices
+    // module lives under Bluetooth).
+    if let Some(page) = settings_core::CORE_PAGES
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(row))
+    {
+        return page.category != category;
+    }
+    let Some((prefix, _)) = row.split_once('.') else {
+        return false;
+    };
+    let known = settings_registry::PAGES
+        .iter()
+        .any(|p| p.module.eq_ignore_ascii_case(prefix))
+        || settings_core::CORE_PAGES
+            .iter()
+            .any(|p| p.ext_module.is_some_and(|m| m.eq_ignore_ascii_case(prefix)));
+    if !known {
+        return false;
+    }
+    let hosted = settings_registry::PAGES
+        .iter()
+        .any(|p| p.module.eq_ignore_ascii_case(prefix) && p.category == category)
+        || settings_core::CORE_PAGES.iter().any(|p| {
+            p.ext_module.is_some_and(|m| m.eq_ignore_ascii_case(prefix)) && p.category == category
+        });
+    !hosted
 }
 
 /// All canonical links, for help text and catalog checks.
@@ -531,5 +606,67 @@ mod tests {
         let ok_row = "a".repeat(MAX_ROW_ID_CHARS - "ext.notifications.".len());
         let link = parse_settings_deeplink(&format!("settings://notifications/{ok_row}")).unwrap();
         assert_eq!(parse_settings_deeplink(&link.to_uri()).unwrap(), link);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_ext_row_must_belong_to_link_category() {
+        for link in [
+            "crabby-settings://display/ext.notifications.dnd",
+            "crabby-settings://display/ext.unknownmodule.dnd",
+            "crabby-settings://display/ext.unknownmodule",
+        ] {
+            assert!(
+                parse_settings_deeplink(link).is_err(),
+                "{link} accepted: {:?}",
+                parse_settings_deeplink(link)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_cross_category_native_rows_refused() {
+        // Positive control: notifications is hosted under Sound
+        // in the registry, so its native row resolves there.
+        let ok = parse_settings_deeplink("settings://sound/notifications.dnd")
+            .expect("hosted native row must parse");
+        assert_eq!(ok.category, Category::Sound);
+        // Native rows naming a module hosted in another
+        // category must not land on the wrong page (the ext.*
+        // form already refuses this; the bare form must too).
+        for link in [
+            "crabby-settings://display/notifications.dnd",
+            "settings://notifications/display.brightness",
+        ] {
+            assert!(
+                parse_settings_deeplink(link).is_err(),
+                "{link} accepted: {:?}",
+                parse_settings_deeplink(link)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_deeplink_ext_case_variant_does_not_cross_category() {
+        // Lowercase ext.notifications.* on Display is
+        // refused; the EXT. case variant landed the row on
+        // the wrong category.
+        assert!(
+            parse_settings_deeplink("settings://display/EXT.notifications.dnd").is_err(),
+            "EXT. row crossed category"
+        );
     }
 }

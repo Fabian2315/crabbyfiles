@@ -815,14 +815,16 @@ pub fn deep_link(p: &CorePage) -> String {
 pub fn search_pages(query: &str) -> Vec<&'static CorePage> {
     use crate::settings_bundle::fold;
     let mut tokens: Vec<String> = Vec::new();
-    for tok in fold(&query.chars().take(512).collect::<String>())
-        .split_whitespace()
-        .take(16)
-    {
-        // Repeated tokens must not inflate a page's score.
+    // Dedupe before capping (proof18): duplicate tokens
+    // must not crowd a real token past the cap, silently
+    // dropping it from the every-token-must-match rule.
+    for tok in fold(&query.chars().take(512).collect::<String>()).split_whitespace() {
         if !tokens.iter().any(|t| t == tok) {
             tokens.push(tok.to_string());
         }
+    }
+    if tokens.len() > 16 {
+        return Vec::new();
     }
     if tokens.is_empty() {
         return Vec::new();
@@ -1101,18 +1103,7 @@ impl SettingsNavHistory {
     /// the other shell state files) so a crash mid-write can
     /// never leave a half-written history.
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("tsv.tmp");
-        std::fs::write(&tmp, self.serialize())?;
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                Err(e)
-            }
-        }
+        crate::atomic_write_private(path, self.serialize().as_bytes())
     }
 
     /// Load a persisted history; missing/oversized/corrupt
@@ -1437,5 +1428,20 @@ mod leap3_tests {
         std::fs::write(&path, "garbage\n").unwrap();
         assert!(SettingsNavHistory::load_from(&path).entries().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_search_duplicate_tokens_do_not_crowd_out_real_token() {
+        let query = format!("{}zzzznope", "display ".repeat(16));
+        assert!(
+            search_pages(&query).is_empty(),
+            "17th token silently ignored"
+        );
+        assert!(!search_pages("display display").is_empty());
     }
 }

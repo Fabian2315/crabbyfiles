@@ -43,7 +43,7 @@
 //! bound.
 
 use crate::bundle::fnv1a64;
-use crate::model::{Entry, History};
+use crate::model::{Entry, History, MAX_ENTRY_BYTES};
 use crate::vault::sha256;
 use std::collections::{HashMap, HashSet};
 
@@ -60,6 +60,21 @@ pub const MIN_CHUNK_BYTES: usize = 64;
 pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
 /// Raw blob bytes accepted by [`plan_chunks`].
 pub const MAX_CHUNK_INPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Total entry bytes one history-wide storage plan will
+/// scan/chunk. A forged history past this is truncated
+/// (and says so) instead of planned whole.
+pub const MAX_STORAGE_PLAN_BYTES: u64 = 64 * 1024 * 1024;
+/// Byte budget for entry text charged before the
+/// sensitivity scan in one storage plan. Sensitive-
+/// looking entries are not planned, so without this an
+/// all-sensitive forged history was scanned whole and
+/// reported untruncated. Flag-set sensitive entries are
+/// O(1) and charged nothing, but the examined-entry cap
+/// still bounds the walk itself.
+pub const MAX_STORAGE_SCAN_BYTES: usize = 4 << 20;
+/// Entries examined (including sensitive-skipped) in one
+/// storage plan.
+pub const MAX_STORAGE_EXAMINED_ENTRIES: usize = 20_000;
 /// Assumed per-entry index overhead in stored-size
 /// estimates (id, timestamps, flags, chunk list header).
 pub const ENTRY_OVERHEAD_BYTES: u64 = 96;
@@ -296,6 +311,14 @@ pub fn plan_chunks(data: &[u8], config: &ChunkConfig) -> Result<ChunkPlan, Strin
 /// refused: chunk hashes of a secret are still a
 /// fingerprint of the secret.
 pub fn plan_entry_chunks(entry: &Entry, config: &ChunkConfig) -> Result<ChunkPlan, String> {
+    // A hand-built entry past the model cap is not a
+    // normal entry; refuse before sensitivity/chunk scans.
+    if entry.text.len() > MAX_ENTRY_BYTES {
+        return Err(format!(
+            "entry is {} bytes; the limit is {MAX_ENTRY_BYTES}",
+            entry.text.len()
+        ));
+    }
     if entry.is_sensitive() {
         return Err("sensitive entry refused: chunk plan withheld".into());
     }
@@ -434,9 +457,9 @@ pub struct TierTotals {
 pub struct StoragePlan {
     /// Non-sensitive entries considered.
     pub entries: usize,
-    /// True when the history exceeded
-    /// [`MAX_STORAGE_ENTRIES`] and only the newest were
-    /// planned.
+    /// True when the history exceeded the entry/byte
+    /// plan caps (or carried oversized entries) and only
+    /// part of it was planned.
     pub truncated: bool,
     pub logical_bytes: u64,
     pub total_chunks: usize,
@@ -469,14 +492,51 @@ pub fn plan_storage(
 ) -> Result<StoragePlan, String> {
     chunks.validate()?;
     tiers.validate()?;
-    let considered: Vec<&Entry> = history
-        .entries
-        .iter()
-        .filter(|e| !e.is_sensitive())
-        .take(MAX_STORAGE_ENTRIES)
-        .collect();
-    let truncated =
-        history.entries.iter().filter(|e| !e.is_sensitive()).count() > MAX_STORAGE_ENTRIES;
+    // Bound the scan itself: at most MAX_STORAGE_ENTRIES
+    // non-sensitive entries and MAX_STORAGE_PLAN_BYTES of
+    // entry text are examined. Oversized hand-built
+    // entries are skipped unexamined (truncated says so);
+    // stopping early for either cap is truncation, never
+    // a silent partial plan.
+    let mut considered: Vec<&Entry> = Vec::new();
+    let mut truncated = false;
+    let mut considered_bytes: u64 = 0;
+    let mut charged = 0usize;
+    let mut examined = 0usize;
+    for entry in &history.entries {
+        if considered.len() >= MAX_STORAGE_ENTRIES || considered_bytes >= MAX_STORAGE_PLAN_BYTES {
+            truncated = true;
+            break;
+        }
+        examined += 1;
+        if examined > MAX_STORAGE_EXAMINED_ENTRIES {
+            truncated = true;
+            break;
+        }
+        if entry.sensitive {
+            continue;
+        }
+        if entry.text.len() > MAX_ENTRY_BYTES {
+            truncated = true;
+            continue;
+        }
+        if charged.saturating_add(entry.text.len()) > MAX_STORAGE_SCAN_BYTES {
+            truncated = true;
+            break;
+        }
+        charged = charged.saturating_add(entry.text.len());
+        if entry.is_sensitive() {
+            continue;
+        }
+        let bytes = entry.text.len() as u64;
+        if considered_bytes.saturating_add(bytes) > MAX_STORAGE_PLAN_BYTES {
+            truncated = true;
+            break;
+        }
+        considered_bytes = considered_bytes.saturating_add(bytes);
+        considered.push(entry);
+    }
+    let mut chunked_bytes: u64 = 0;
     let mut seen_chunks: HashMap<u64, u64> = HashMap::new(); // hash -> len
     let mut per_entry = Vec::with_capacity(considered.len());
     let mut logical: u64 = 0;
@@ -486,6 +546,12 @@ pub fn plan_storage(
     let mut weighted: u64 = 0;
     for entry in &considered {
         let plan = plan_chunks(entry.text.as_bytes(), chunks)?;
+        // Chunk truncation must surface: bytes past the
+        // chunk cap were never chunked, so they cannot
+        // count as dedupe savings.
+        truncated = truncated || plan.truncated;
+        chunked_bytes =
+            chunked_bytes.saturating_add(plan.chunks.iter().map(|c| c.len as u64).sum::<u64>());
         let bytes = entry.text.len() as u64;
         logical = logical.saturating_add(bytes);
         total_chunks = total_chunks.saturating_add(plan.chunks.len());
@@ -522,7 +588,7 @@ pub fn plan_storage(
     let estimated = unique_chunk_bytes
         .saturating_add((seen_chunks.len() as u64).saturating_mul(CHUNK_OVERHEAD_BYTES))
         .saturating_add((considered.len() as u64).saturating_mul(ENTRY_OVERHEAD_BYTES));
-    let savings = logical.saturating_sub(unique_chunk_bytes);
+    let savings = chunked_bytes.saturating_sub(unique_chunk_bytes);
     let permille = if logical == 0 {
         0
     } else {
@@ -616,18 +682,26 @@ pub struct QuotaPlan {
 }
 
 pub fn plan_quota(history: &History, quota_bytes: u64, policy: EvictionPolicy) -> QuotaPlan {
+    // No entry cap here: truncating silently reported
+    // `already_within_quota` for histories past the cap
+    // whose ignored tail was over quota. Entries are
+    // already materialised; counting all of them is
+    // linear and honest. Sums saturate on forged
+    // histories instead of overflowing.
     let entries: Vec<&Entry> = history
         .entries
         .iter()
         .filter(|e| !e.is_sensitive())
-        .take(MAX_STORAGE_ENTRIES)
         .collect();
-    let current: u64 = entries.iter().map(|e| e.text.len() as u64).sum();
+    let current: u64 = entries
+        .iter()
+        .map(|e| e.text.len() as u64)
+        .fold(0u64, u64::saturating_add);
     let pinned: u64 = entries
         .iter()
         .filter(|e| e.pinned)
         .map(|e| e.text.len() as u64)
-        .sum();
+        .fold(0u64, u64::saturating_add);
     if current <= quota_bytes {
         return QuotaPlan {
             quota_bytes,
@@ -777,14 +851,27 @@ pub fn plan_compaction(
 /// regardless of history order. Empty history hashes the
 /// empty string. Planning fingerprint only.
 pub fn merkle_root(history: &History) -> [u8; 32] {
+    // Every non-sensitive entry is a leaf: capping the
+    // tree made `verify_merkle_root` return true after
+    // an entry past the cap was modified.
+    // Leaves bind the entry id, and the root binds the
+    // leaf count: with bare content hashes and odd-leaf
+    // duplication, adding a duplicate of the odd leaf
+    // produced the identical tree, so verification passed
+    // after an entry was added.
     let mut leaves: Vec<(u64, [u8; 32])> = history
         .entries
         .iter()
         .filter(|e| !e.is_sensitive())
-        .take(MAX_STORAGE_ENTRIES)
-        .map(|e| (e.id, sha256(e.text.as_bytes())))
+        .map(|e| {
+            let mut buf = Vec::with_capacity(8 + e.text.len());
+            buf.extend_from_slice(&e.id.to_be_bytes());
+            buf.extend_from_slice(e.text.as_bytes());
+            (e.id, sha256(&buf))
+        })
         .collect();
     leaves.sort_by_key(|(id, _)| *id);
+    let leaf_count = leaves.len() as u64;
     if leaves.is_empty() {
         return sha256(b"");
     }
@@ -800,7 +887,10 @@ pub fn merkle_root(history: &History) -> [u8; 32] {
         }
         level = next;
     }
-    level[0]
+    let mut buf = [0u8; 40];
+    buf[..8].copy_from_slice(&leaf_count.to_be_bytes());
+    buf[8..].copy_from_slice(&level[0]);
+    sha256(&buf)
 }
 
 pub fn merkle_root_hex(history: &History) -> String {
@@ -833,12 +923,7 @@ pub fn plan_scrub(history: &History, sample_permille: u32, seed: u64) -> ScrubPl
     let mut sample_ids = Vec::new();
     let mut sample_bytes: u64 = 0;
     let mut leaves = 0usize;
-    for entry in history
-        .entries
-        .iter()
-        .filter(|e| !e.is_sensitive())
-        .take(MAX_STORAGE_ENTRIES)
-    {
+    for entry in history.entries.iter().filter(|e| !e.is_sensitive()) {
         leaves += 1;
         let roll = fnv1a64(&entry.id.to_le_bytes()) ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         if (roll % 1000) < permille as u64 {

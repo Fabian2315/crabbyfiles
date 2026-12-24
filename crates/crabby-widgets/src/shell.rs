@@ -153,16 +153,25 @@ pub struct WidgetAccess {
 pub fn access_descriptors(board: &Board, columns: usize) -> Vec<WidgetAccess> {
     let placements = board.layout(columns);
     let order = focus_order(board, columns);
-    let set_size = board.widgets.len();
+    // set_size is the number of descriptors actually
+    // emitted (layout caps placements), not the forged
+    // board length.
+    let set_size = order
+        .iter()
+        .filter(|id| board.get(**id).is_some() && placements.iter().any(|p| p.id == **id))
+        .count();
     order
         .iter()
         .enumerate()
         .filter_map(|(i, id)| {
             let w = board.get(*id)?;
             let p = placements.iter().find(|p| p.id == *id)?;
-            let title = w.display_title();
-            let label = if title == w.kind.title() {
-                title.to_string()
+            // Sanitise like every other agent/screen-reader
+            // label: forged pub titles carried controls, bidi
+            // spoofing and unbounded length into descriptors.
+            let title = crate::model::sanitise_title(w.display_title());
+            let label = if title.is_empty() || title == w.kind.title() {
+                w.kind.title().to_string()
             } else {
                 format!("{title} ({})", w.kind.title())
             };
@@ -218,7 +227,10 @@ impl LayoutReport {
         if self.total_cells == 0 {
             return 0;
         }
-        ((self.occupied_cells * 100) / self.total_cells) as u32
+        // Forged report: occupied > total is incoherent;
+        // saturate at 100 without overflowing (proof18).
+        let pct = (self.occupied_cells as u128 * 100) / self.total_cells as u128;
+        pct.min(100) as u32
     }
     pub fn is_compact(&self) -> bool {
         self.holes.is_empty()
@@ -269,13 +281,26 @@ pub fn layout_report(board: &Board, columns: usize, viewport_rows: Option<usize>
 /// trusting them: zero spans, out-of-bounds cells, duplicate
 /// ids and overlaps are each reported, never panicked on.
 pub fn validate_placements(placements: &[Placement], columns: usize) -> Vec<String> {
+    // Hostile counts: cap considered placements and reported
+    // problems (overlap pairs are quadratic in count).
+    const MAX_VALIDATED: usize = 256;
+    const MAX_PROBLEMS: usize = 256;
     let mut problems = Vec::new();
-    let mut seen: Vec<u64> = Vec::new();
+    if placements.len() > MAX_VALIDATED {
+        problems.push(format!(
+            "too many placements ({}); only the first {MAX_VALIDATED} validated, rest truncated",
+            placements.len()
+        ));
+    }
+    let placements = &placements[..placements.len().min(MAX_VALIDATED)];
+    let mut seen = std::collections::HashSet::new();
     for p in placements {
-        if seen.contains(&p.id) {
+        if problems.len() >= MAX_PROBLEMS {
+            break;
+        }
+        if !seen.insert(p.id) {
             problems.push(format!("widget {} placed more than once", p.id));
         }
-        seen.push(p.id);
         if p.col_span == 0 || p.row_span == 0 {
             problems.push(format!("widget {} has a zero span", p.id));
         }
@@ -283,12 +308,16 @@ pub fn validate_placements(placements: &[Placement], columns: usize) -> Vec<Stri
             problems.push(format!("widget {} extends past column {columns}", p.id));
         }
     }
-    for (i, a) in placements.iter().enumerate() {
+    'overlaps: for (i, a) in placements.iter().enumerate() {
         for b in &placements[i + 1..] {
-            let overlap = a.col < b.col + b.col_span
-                && b.col < a.col + a.col_span
-                && a.row < b.row + b.row_span
-                && b.row < a.row + a.row_span;
+            if problems.len() >= MAX_PROBLEMS {
+                problems.push("further problems truncated".to_string());
+                break 'overlaps;
+            }
+            let overlap = a.col < b.col.saturating_add(b.col_span)
+                && b.col < a.col.saturating_add(a.col_span)
+                && a.row < b.row.saturating_add(b.row_span)
+                && b.row < a.row.saturating_add(a.row_span);
             if overlap {
                 problems.push(format!("widgets {} and {} overlap", a.id, b.id));
             }
@@ -805,5 +834,103 @@ mod tests {
             scroll_offset_for_row(3, 1, 10, 100.0, 10.0, 300.0, -50.0),
             130.0
         );
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[test]
+    fn validate_placements_hostile_coordinates_no_panic() {
+        let problems = validate_placements(
+            &[
+                Placement {
+                    id: 1,
+                    col: 0,
+                    row: 0,
+                    col_span: 1,
+                    row_span: 1,
+                },
+                Placement {
+                    id: 2,
+                    col: usize::MAX,
+                    row: usize::MAX,
+                    col_span: 1,
+                    row_span: 1,
+                },
+            ],
+            4,
+        );
+        assert!(!problems.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_access_descriptors_sanitise_forged_titles_and_set_size() {
+        let mut board = Board::starter();
+        board.widgets[0].config.title = format!("evil\n\u{1b}[31m\u{202e}{}", "x".repeat(500));
+        let extra = board.widgets[0].clone();
+        for i in 0..500u64 {
+            let mut w = extra.clone();
+            w.id = 100_000 + i;
+            board.widgets.push(w);
+        }
+        let descriptors = access_descriptors(&board, 4);
+        assert!(!descriptors.is_empty());
+        assert!(descriptors.iter().all(|d| d.set_size == descriptors.len()));
+        let label = &descriptors[0].label;
+        assert!(
+            !label.contains('\n') && !label.contains('\u{1b}') && !label.contains('\u{202e}'),
+            "{label:?}"
+        );
+        assert!(
+            label.chars().count() <= 200,
+            "label {} chars",
+            label.chars().count()
+        );
+    }
+    #[test]
+    fn proof7_validate_placements_bounded_on_hostile_count() {
+        let placements: Vec<Placement> = (0..5_000u64)
+            .map(|id| Placement {
+                id,
+                col: 0,
+                row: 0,
+                col_span: 1,
+                row_span: 1,
+            })
+            .collect();
+        let problems = validate_placements(&placements, 4);
+        assert!(problems.len() <= 300, "{} problems", problems.len());
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("truncated") || p.contains("too many")),
+            "{problems:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_utilisation_forged_report_never_over_100_or_overflows() {
+        let report = LayoutReport {
+            columns: 1,
+            rows: 1,
+            widget_count: 1,
+            occupied_cells: usize::MAX / 2,
+            total_cells: 10,
+            holes: Vec::new(),
+            overflow_rows: 0,
+        };
+        assert!(report.utilisation_percent() <= 100);
+        assert!(!report.is_compact() || report.holes.is_empty());
     }
 }

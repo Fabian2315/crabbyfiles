@@ -24,8 +24,9 @@
 //! single dynamic stroke lays at most [`MAX_STROKE_STAMPS`]
 //! stamps, so hostile point lists cannot hang the app.
 
-use crate::canvas::{blend_over, clamp_or, clip_segment, lerp_color, Canvas};
+use crate::canvas::{blend_over, clamp_or, clip_segment, Canvas};
 use crate::document::Selection;
+use crate::imaging::is_consistent_canvas;
 
 /// One sampled pointer point along a stroke.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -209,6 +210,22 @@ impl Stabilizer {
 /// this only bites on hostile/runaway point lists.
 pub const MAX_STROKE_STAMPS: usize = 262_144;
 
+/// Most canvas-clipped stamp-bbox pixels one dynamic stroke
+/// will visit. Stamp count and radius were capped
+/// separately; their product was not (262k radius-256
+/// stamps is ~69B pixel visits). Over-budget strokes are
+/// refused whole and unmutated (proof round 8).
+pub const MAX_STROKE_WORK: u64 = 536_870_912;
+
+/// Most stamp-grid attempts (including zero-alpha and
+/// off-canvas attempts that lay nothing) one dynamic
+/// stroke will walk. Attempts returned before either
+/// budget above was charged, so a hostile point list
+/// could walk the grid unboundedly while laying nothing
+/// (proof round 12). Over-budget strokes refuse whole
+/// and unmutated, like the other budgets.
+pub const MAX_STROKE_ATTEMPTS: usize = 1_048_576;
+
 /// Draw a dynamic stroke through `points`, interpolating stamps at
 /// the configured spacing. Returns the number of stamps actually
 /// laid (zero-alpha taper stamps are not counted). A single point
@@ -221,7 +238,9 @@ pub const MAX_STROKE_STAMPS: usize = 262_144;
 /// still paints its visible part promptly instead of stepping
 /// through empty space. The endpoint stamp is not duplicated
 /// when interpolation already landed on it (which used to
-/// double-darken translucent stroke ends).
+/// double-darken translucent stroke ends). Stamps are
+/// planned and charged against [`MAX_STROKE_WORK`] before
+/// painting; an over-budget stroke returns 0 unmutated.
 pub fn stroke_dynamic(
     canvas: &mut Canvas,
     points: &[StrokePoint],
@@ -229,7 +248,12 @@ pub fn stroke_dynamic(
     dynamics: BrushDynamics,
 ) -> usize {
     let d = dynamics.clamped();
-    if points.is_empty() || d.opacity <= 0.0 {
+    if points.is_empty()
+        || points.len() > 1_048_576
+        || d.opacity <= 0.0
+        || color >> 24 == 0
+        || !canvas.is_consistent()
+    {
         return 0;
     }
     // Cumulative arc length for taper fractions. Non-finite
@@ -247,37 +271,64 @@ pub fn stroke_dynamic(
         total += l;
     }
     let mut stamps = 0usize;
-    // Returns whether a stamp was laid; the caller counts.
-    let stamp_at = |canvas: &mut Canvas,
-                    x: f32,
-                    y: f32,
-                    pressure: f32,
-                    speed: f32,
-                    arc: f64,
-                    stamps_so_far: usize|
-     -> bool {
-        if stamps_so_far >= MAX_STROKE_STAMPS {
-            return false;
-        }
-        let frac = if total > 0.0 {
-            (arc / total) as f32
-        } else {
-            0.5
+    // Plan first, paint after: the stamps x stamp-area
+    // product is charged against MAX_STROKE_WORK before
+    // the canvas is touched, so an over-budget stroke
+    // refuses whole instead of drawing a prefix.
+    let mut plan: Vec<(f32, f32, f32, u32)> = Vec::new();
+    let mut work = 0u64;
+    let over_budget = std::cell::Cell::new(false);
+    // Stamp-cap truncation refuses whole like the work
+    // budget: painting a prefix and returning the cap
+    // reported partial work as success (proof 11).
+    let truncated = std::cell::Cell::new(false);
+    let (cw, ch) = (canvas.width as f64, canvas.height as f64);
+    // Returns whether a stamp was planned; caller counts.
+    let mut stamp_at =
+        |x: f32, y: f32, pressure: f32, speed: f32, arc: f64, stamps_so_far: usize| -> bool {
+            if over_budget.get() || truncated.get() {
+                return false;
+            }
+            let frac = if total > 0.0 {
+                (arc / total) as f32
+            } else {
+                0.5
+            };
+            let (radius, alpha) = d.factors(pressure, speed, frac);
+            if alpha <= 0.003 {
+                return false;
+            }
+            let base_a = ((color >> 24) & 0xff) as f32;
+            let a = (base_a * alpha).round() as u32;
+            if a == 0 {
+                return false;
+            }
+            let x0 = (x as f64 - radius as f64).floor().max(0.0);
+            let x1 = (x as f64 + radius as f64).ceil().min(cw);
+            let y0 = (y as f64 - radius as f64).floor().max(0.0);
+            let y1 = (y as f64 + radius as f64).ceil().min(ch);
+            // A stamp whose clipped footprint is empty
+            // paints nothing and must not count (an
+            // off-canvas dot reported 1 stamp laid).
+            if x1 <= x0 || y1 <= y0 {
+                return false;
+            }
+            if stamps_so_far >= MAX_STROKE_STAMPS {
+                truncated.set(true);
+                return false;
+            }
+            let area = ((x1 - x0).max(0.0) * (y1 - y0).max(0.0)) as u64;
+            work = work.saturating_add(area);
+            if work > MAX_STROKE_WORK {
+                over_budget.set(true);
+                return false;
+            }
+            plan.push((x, y, radius, (color & 0x00ff_ffff) | (a << 24)));
+            true
         };
-        let (radius, alpha) = d.factors(pressure, speed, frac);
-        if alpha <= 0.003 {
-            return false;
-        }
-        let base_a = ((color >> 24) & 0xff) as f32;
-        let a = (base_a * alpha).round() as u32;
-        if a == 0 {
-            return false;
-        }
-        canvas.stamp(x, y, radius, (color & 0x00ff_ffff) | (a << 24), d.hardness);
-        true
-    };
     let step = (d.radius * d.spacing).max(0.5) as f64;
     let margin = d.radius + 1.0;
+    let mut attempts = 0usize;
     let mut arc = 0.0f64;
     // Arc distance of the next interpolated stamp; the first
     // stamp sits at arc 0 (or is skipped by taper/clipping).
@@ -311,23 +362,32 @@ pub fn stroke_dynamic(
                 next = (visible_start / step).ceil() * step;
             }
             let visible_end = arc + t1 * len;
-            while next <= visible_end && stamps < MAX_STROKE_STAMPS {
+            while next <= visible_end {
+                attempts += 1;
+                if attempts > MAX_STROKE_ATTEMPTS {
+                    // Stamps so far exist only in `plan`;
+                    // the canvas is painted after planning,
+                    // so returning here discards the whole
+                    // stroke unmutated, painted prefix
+                    // included.
+                    return 0;
+                }
                 let t = (next - arc) / len;
                 let x = (a.x as f64 + (b.x as f64 - a.x as f64) * t) as f32;
                 let y = (a.y as f64 + (b.y as f64 - a.y as f64) * t) as f32;
                 let pa = clamp_or(a.pressure, 0.0, 1.0, 0.0);
                 let pb = clamp_or(b.pressure, 0.0, 1.0, 0.0);
-                if stamp_at(canvas, x, y, pa + (pb - pa) * t as f32, speed, next, stamps) {
+                if stamp_at(x, y, pa + (pb - pa) * t as f32, speed, next, stamps) {
                     stamps += 1;
                     last_stamped_arc = next;
                 }
                 next += step;
+                if over_budget.get() || truncated.get() {
+                    return 0;
+                }
             }
         }
         arc += len;
-        if stamps >= MAX_STROKE_STAMPS {
-            return stamps;
-        }
     }
     // Land a final stamp at the exact end point, unless the
     // grid already put one there (or taper erased it).
@@ -335,17 +395,23 @@ pub fn stroke_dynamic(
         // A dot: one point, or several coincident points.
         let p = points[0];
         if p.x.is_finite() && p.y.is_finite() {
-            if stamp_at(canvas, p.x, p.y, p.pressure, 0.0, 0.0, stamps) {
+            if stamp_at(p.x, p.y, p.pressure, 0.0, 0.0, stamps) {
                 stamps += 1;
             }
         }
     } else if (total - last_stamped_arc).abs() > 1e-4 {
         let last = points[points.len() - 1];
         if last.x.is_finite() && last.y.is_finite() {
-            if stamp_at(canvas, last.x, last.y, last.pressure, 0.0, total, stamps) {
+            if stamp_at(last.x, last.y, last.pressure, 0.0, total, stamps) {
                 stamps += 1;
             }
         }
+    }
+    if over_budget.get() || truncated.get() {
+        return 0;
+    }
+    for (x, y, radius, stamp_color) in plan {
+        canvas.stamp(x, y, radius, stamp_color, d.hardness);
     }
     stamps
 }
@@ -415,23 +481,50 @@ fn sorted_stops(stops: &[(f32, u32)]) -> Vec<(f32, u32)> {
     sorted
 }
 
+/// Premultiplied interpolation: a transparent stop's stored
+/// RGB contributes nothing to semi-transparent samples, and
+/// alpha-0 results canonicalise to 0.
+fn lerp_premul(c0: u32, c1: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let chan = |shift: u32| -> f32 {
+        let a0 = ((c0 >> 24) & 0xff) as f32 / 255.0;
+        let a1 = ((c1 >> 24) & 0xff) as f32 / 255.0;
+        let v0 = ((c0 >> shift) & 0xff) as f32 * a0;
+        let v1 = ((c1 >> shift) & 0xff) as f32 * a1;
+        v0 + (v1 - v0) * t
+    };
+    let a =
+        ((c0 >> 24) & 0xff) as f32 + (((c1 >> 24) & 0xff) as f32 - ((c0 >> 24) & 0xff) as f32) * t;
+    if a <= 0.5 {
+        return 0;
+    }
+    let un = 255.0 / a;
+    let pack = |v: f32| (v * un).round().clamp(0.0, 255.0) as u32;
+    ((a.round().clamp(0.0, 255.0) as u32) << 24)
+        | (pack(chan(16)) << 16)
+        | (pack(chan(8)) << 8)
+        | pack(chan(0))
+}
+
 fn sample_sorted(sorted: &[(f32, u32)], t: f32) -> u32 {
     if sorted.is_empty() || !t.is_finite() {
         return 0;
     }
     let t = t.clamp(0.0, 1.0);
     if t <= sorted[0].0 {
-        return sorted[0].1;
+        let c = sorted[0].1;
+        return if c >> 24 == 0 { 0 } else { c };
     }
     if t >= sorted[sorted.len() - 1].0 {
-        return sorted[sorted.len() - 1].1;
+        let c = sorted[sorted.len() - 1].1;
+        return if c >> 24 == 0 { 0 } else { c };
     }
     // Binary search for the segment containing t.
     let idx = sorted.partition_point(|(p, _)| *p <= t);
     let (p1, c1) = sorted[idx];
     let (p0, c0) = sorted[idx - 1];
     let span = (p1 - p0).max(1e-6);
-    lerp_color(c0, c1, (t - p0) / span)
+    lerp_premul(c0, c1, (t - p0) / span)
 }
 
 /// Sample a multi-stop gradient at `t` (0..=1). Stops are
@@ -481,6 +574,9 @@ pub fn gradient_fill_ex(
     cycles: f32,
     dither: bool,
 ) -> usize {
+    if !is_consistent_canvas(canvas) {
+        return 0;
+    }
     let angle = match kind {
         GradientKind::Linear { angle_deg } | GradientKind::Conic { angle_deg } => Some(angle_deg),
         _ => None,
