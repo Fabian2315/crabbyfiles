@@ -1103,6 +1103,7 @@ fn proof12_probe_disk_number_overflow() {
             strong_encryption_unknown: false,
             directory_disagreement: false,
             security_extras: false,
+            local_disagreement: false,
         }),
         ..Default::default()
     };
