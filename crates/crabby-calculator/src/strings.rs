@@ -16,11 +16,10 @@
 //! silent English fallback), then `CRABBY_CALCULATOR_LANG` /
 //! `CRABBY_CALCULATOR_LOCALE`, then `CRABBY_LANG` /
 //! `CRABBY_LOCALE`, then the OS locale variables
-//! (`LC_ALL`/`LC_MESSAGES`/`LANG`, lenient), parsed
-//! with `foundation::i18n::Locale` so region tags (`es-MX`,
-//! `de_DE.UTF-8`) resolve to their language.
-
-use foundation::i18n::Locale;
+//! (`LC_ALL`/`LC_MESSAGES`/`LANG`, lenient), region tags (`es-MX`,
+//! `de_DE.UTF-8`) resolve to their language by matching the
+//! raw language subtag (strict resolution must not degrade
+//! garbage tags to English).
 
 /// Languages with a complete Calculator catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,8 +48,69 @@ impl Lang {
         if tag.trim().is_empty() {
             return None;
         }
-        let locale = Locale::parse(tag.trim());
-        match locale.language.as_str() {
+        // Match the raw language subtag ourselves:
+        // Locale::parse degrades an unparseable language
+        // to English, so strict resolution accepted
+        // garbage ("123", "!!!", "klingon") as English
+        // instead of returning None. The suffix is
+        // validated too, not just the language: region /
+        // script / variant subtags (`es-MX`, `es_419`),
+        // an optional `.codeset` (`de_DE.UTF-8`) and an
+        // optional `@modifier` (`fr_FR@euro`) are the
+        // shapes real locale tags take; anything else
+        // (`en-!!!`, `de@`, `fr....`, `en-`, `de_DE.`)
+        // is garbage, not a region tag.
+        let tag = tag.trim();
+        let (base_and_codeset, modifier) = match tag.split_once('@') {
+            Some((head, modifier)) => (head, Some(modifier)),
+            None => (tag, None),
+        };
+        if let Some(modifier) = modifier {
+            if modifier.is_empty() || !modifier.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
+        }
+        let (base, codeset) = match base_and_codeset.split_once('.') {
+            Some((head, codeset)) => (head, Some(codeset)),
+            None => (base_and_codeset, None),
+        };
+        if let Some(codeset) = codeset {
+            // `UTF-8`, `utf8`, `ISO8859-1`: hyphen-joined
+            // alphanumeric segments, none empty. A second
+            // dot lands inside a segment and fails here.
+            if codeset
+                .split('-')
+                .any(|seg| seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric()))
+            {
+                return None;
+            }
+        }
+        // BCP 47 subtags are hyphen-joined, POSIX ones
+        // underscore-joined; a tag mixing both separators
+        // is neither.
+        if base.contains('-') && base.contains('_') {
+            return None;
+        }
+        let mut subtags = base.split(['-', '_']).peekable();
+        let language = subtags.next().unwrap_or("").to_ascii_lowercase();
+        if language.len() != 2 || !language.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        while let Some(subtag) = subtags.next() {
+            // Region (2 letters / 3 digits), script (4),
+            // variant (5-8): 2-8 alphanumeric. A lone
+            // character is only an extension/private-use
+            // singleton, so it must be followed by another
+            // subtag (`en-US-u-...`, `en-x-private`).
+            let len = subtag.len();
+            if !(2..=8).contains(&len) && !(len == 1 && subtags.peek().is_some()) {
+                return None;
+            }
+            if !subtag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
+        }
+        match language.as_str() {
             "en" => Some(Lang::En),
             "es" => Some(Lang::Es),
             "fr" => Some(Lang::Fr),
@@ -73,7 +133,15 @@ impl Lang {
         ] {
             if let Some(v) = get(var) {
                 let v = v.trim();
-                if !v.is_empty() && v != "C" && v != "POSIX" {
+                // Neutral locales in any spelling (C, C.UTF-8,
+                // POSIX.utf8, ...) carry no language choice:
+                // keep searching instead of shadowing LANG.
+                let language = v
+                    .split(['-', '_', '@', '.'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !v.is_empty() && language != "c" && language != "posix" {
                     return Lang::from_tag(v);
                 }
             }

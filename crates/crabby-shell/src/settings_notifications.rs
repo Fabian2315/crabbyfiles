@@ -1881,7 +1881,21 @@ impl NotificationsSettings {
                 ));
                 continue;
             };
-            let key = key.trim().to_string();
+            // Dynamic ids are case-insensitive identities:
+            // canonicalize the whole dynamic key so
+            // `app.Foo.enabled=false` cannot be accepted as
+            // known and then discarded when the lowercase
+            // record is built (and case-alias duplicates are
+            // caught as duplicates).
+            let raw_key = key.trim();
+            let key = if ["app.", "focus.", "schedule."]
+                .iter()
+                .any(|p| raw_key.to_ascii_lowercase().starts_with(p))
+            {
+                raw_key.to_ascii_lowercase()
+            } else {
+                raw_key.to_string()
+            };
             let Some(value) = unescape_value(value.trim()) else {
                 errors.push(ConfigError::new(key, "invalid backslash escape in value"));
                 continue;
@@ -5027,6 +5041,23 @@ mod bridge_tests {
         );
         assert!(
             play_notification_sound_with(&runner, BridgePlatform::MacOs, &decision(true)).applied()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_app_id_case_variant_restrictive_fields_apply() {
+        let text = "version=1\napp.Foo.enabled=false\napp.Foo.show_on_lock_screen=false\napp.foo.lock_preview=always\n";
+        let s = NotificationsSettings::from_config_text(text).unwrap();
+        assert_eq!(s.apps.len(), 1);
+        assert!(!s.apps[0].enabled, "case-variant enabled=false discarded");
+        assert!(
+            !s.apps[0].show_on_lock_screen,
+            "case-variant lock field discarded"
         );
     }
 }

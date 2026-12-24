@@ -10,7 +10,7 @@
 //! blocker, never silently trusted.
 
 use crate::preflight::{assess_space, SpaceRequirement, SpaceVerdict};
-use crate::{format_bytes, AppEntry, Availability, InstallState, ManifestEntry};
+use crate::{format_bytes, AppEntry, Availability, InstallState, Manifest, ManifestEntry};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanStepStatus {
@@ -142,6 +142,43 @@ pub fn build_install_plan_with_space(
                 steps,
                 blockers,
             };
+        }
+    }
+    // A "verified" entry no valid signed manifest could carry
+    // (bad hash, implausible size, plain-http/traversing URL,
+    // floor above the offer, malformed delta/relations) is a
+    // blocker, never a ready plan: the download/stage path
+    // would refuse it, so can_proceed_real must not claim
+    // otherwise. Reuse the manifest validator over exactly
+    // this entry so the two gates cannot drift.
+    if manifest_verified {
+        if let Some(m) = manifest {
+            let probe = Manifest {
+                channel: "stable".into(),
+                generated_at: "2026-01-01T00:00:00Z".into(),
+                expires_at: None,
+                rollout_percent: None,
+                entries: vec![m.clone()],
+            };
+            if let Err(e) = probe.validate() {
+                blockers.push(format!(
+                    "Verified manifest entry is invalid and cannot install: {e}"
+                ));
+                steps.push(step(
+                    "Manifest entry",
+                    "Entry fails signed-manifest validation; refusing to plan from it.".into(),
+                    PlanStepStatus::Blocked,
+                ));
+                return InstallPlan {
+                    headline: format!("{} cannot install from that manifest entry", entry.name),
+                    can_proceed_real: false,
+                    simulated_only: false,
+                    download_bytes: None,
+                    space: None,
+                    steps,
+                    blockers,
+                };
+            }
         }
     }
     if state.is_busy() {
@@ -303,6 +340,7 @@ pub fn build_install_plan_with_space(
     let download_bytes = verified_entry.map(|m| m.size_bytes);
     let busy = state.is_busy();
     let space_blocked = space.is_some_and(|v| v.blocks());
+    let failed = matches!(state, InstallState::Failed { .. });
     steps.push(step(
         if is_update {
             "Download update"
@@ -321,7 +359,7 @@ pub fn build_install_plan_with_space(
         },
         if busy {
             PlanStepStatus::InProgress
-        } else if space_blocked {
+        } else if space_blocked || failed {
             PlanStepStatus::Blocked
         } else if verified_entry.is_some() {
             PlanStepStatus::Ready
@@ -340,7 +378,9 @@ pub fn build_install_plan_with_space(
             ),
             None => "Nothing real to verify in a simulated download.".into(),
         },
-        if verified_entry.is_some() {
+        if verified_entry.is_some() && (space_blocked || failed) {
+            PlanStepStatus::Blocked
+        } else if verified_entry.is_some() {
             PlanStepStatus::Pending
         } else if manifest.is_some() {
             PlanStepStatus::Blocked
@@ -351,7 +391,9 @@ pub fn build_install_plan_with_space(
     steps.push(step(
         "Stage install",
         "Staged without executing any installer; previous version stays usable.".into(),
-        if verified_entry.is_some() {
+        if verified_entry.is_some() && (space_blocked || failed) {
+            PlanStepStatus::Blocked
+        } else if verified_entry.is_some() {
             PlanStepStatus::Pending
         } else if manifest.is_some() {
             PlanStepStatus::Blocked
@@ -609,5 +651,75 @@ mod tests {
         };
         let plan = build_install_plan(&entry(), &busy, Some(&manifest_entry()), true);
         assert!(!plan.can_proceed_real);
+    }
+
+    #[test]
+    fn proof56_verified_invalid_entry_never_ready() {
+        // A caller claiming "verified" for an entry no valid
+        // signed manifest could carry must not get a real plan.
+        let mut variants: Vec<ManifestEntry> = Vec::new();
+        let mut m = manifest_entry();
+        m.sha256_hex = "z".repeat(64);
+        variants.push(m);
+        let mut m = manifest_entry();
+        m.size_bytes = 0;
+        variants.push(m);
+        let mut m = manifest_entry();
+        m.size_bytes = crate::MAX_ARTIFACT_BYTES + 1;
+        variants.push(m);
+        let mut m = manifest_entry();
+        m.url = "http://example.com/files.zip".into();
+        variants.push(m);
+        let mut m = manifest_entry();
+        m.url = "../escape.zip".into();
+        variants.push(m);
+        let mut m = manifest_entry();
+        m.security_floor = Some(Version::parse("9.0.0").unwrap());
+        variants.push(m);
+        for m in &variants {
+            let plan = build_install_plan(&entry(), &InstallState::NotInstalled, Some(m), true);
+            assert!(!plan.can_proceed_real, "invalid entry {m:?} was ready");
+            assert_eq!(plan.download_bytes, None);
+            assert!(
+                plan.blockers.iter().any(|b| b.contains("invalid")),
+                "{:?}",
+                plan.blockers
+            );
+            assert!(plan.steps.iter().all(|s| s.status != PlanStepStatus::Ready));
+        }
+        // A failed last attempt / known space shortfall must not
+        // leave later steps looking Ready/Pending.
+        let failed = InstallState::Failed {
+            stage: crate::FailStage::Verify,
+            reason: "hash mismatch".into(),
+            installed: None,
+            retryable: true,
+        };
+        let plan = build_install_plan(&entry(), &failed, Some(&manifest_entry()), true);
+        assert!(!plan.can_proceed_real);
+        assert_eq!(
+            plan.steps
+                .iter()
+                .find(|s| s.title == "Download")
+                .unwrap()
+                .status,
+            PlanStepStatus::Blocked
+        );
+        let plan = build_install_plan_with_space(
+            &entry(),
+            &InstallState::NotInstalled,
+            Some(&manifest_entry()),
+            true,
+            Some(0),
+        );
+        assert!(!plan.can_proceed_real);
+        assert_eq!(
+            plan.steps
+                .iter()
+                .find(|s| s.title == "Stage install")
+                .unwrap()
+                .status,
+            PlanStepStatus::Blocked
+        );
     }
 }

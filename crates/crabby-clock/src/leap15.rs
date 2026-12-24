@@ -437,7 +437,8 @@ pub struct PtpServoReport {
     /// How many step corrections were applied.
     pub step_corrections: usize,
     /// First step from which |offset| stays under 1 µs for
-    /// the rest of the run, if that happens.
+    /// the rest of the run (including the final offset;
+    /// may equal the step count), if that happens.
     pub converged_at_step: Option<usize>,
 }
 
@@ -499,13 +500,20 @@ pub fn simulate_ptp_servo(
             return None;
         }
     }
-    let rms = (offsets.iter().map(|o| o * o).sum::<f64>() / steps as f64).sqrt();
-    let max_abs = offsets.iter().fold(0.0f64, |m, o| m.max(o.abs()));
+    // The final offset is part of the run: ignoring it let
+    // a one-step run ending 2 us out report converged with
+    // max/RMS of zero.
+    let rms = ((offsets.iter().map(|o| o * o).sum::<f64>() + offset * offset) / (steps + 1) as f64)
+        .sqrt();
+    let max_abs = offsets.iter().fold(offset.abs(), |m, o| m.max(o.abs()));
     let last_exceed = offsets.iter().rposition(|o| o.abs() >= 1_000.0);
-    let converged_at_step = match last_exceed {
-        None => Some(0),
-        Some(i) if i + 1 < steps => Some(i + 1),
-        Some(_) => None,
+    let converged_at_step = if offset.abs() >= 1_000.0 {
+        None
+    } else {
+        match last_exceed {
+            None => Some(0),
+            Some(i) => Some(i + 1),
+        }
     };
     Some(PtpServoReport {
         final_offset_ns: offset,
@@ -548,8 +556,10 @@ impl HoldoverModel {
             return None;
         }
         let freq = self.freq_offset_ppb + self.temp_coeff_ppb_per_c * self.temp_delta_c;
-        let aging_per_sec = self.aging_ppb_per_day / 86_400.0;
-        Some(self.initial_offset_ns + freq * secs + 0.5 * aging_per_sec * secs * secs)
+        // Order matters: aging/86400 underflows for tiny
+        // aging before secs^2 can re-amplify it.
+        let aging_term = self.aging_ppb_per_day * (secs / 86_400.0) * secs * 0.5;
+        Some(self.initial_offset_ns + freq * secs + aging_term)
     }
 
     /// First time (seconds) the absolute error exceeds
@@ -568,24 +578,68 @@ impl HoldoverModel {
         if self.error_at_ns(0.0)?.abs() > budget_ns {
             return Some(0.0);
         }
-        let scans = 4_096usize;
-        let mut prev_t = 0.0f64;
-        for i in 1..=scans {
-            let t = horizon_secs * i as f64 / scans as f64;
-            if self.error_at_ns(t)?.abs() > budget_ns {
-                let (mut lo, mut hi) = (prev_t, t);
-                for _ in 0..80 {
-                    let mid = (lo + hi) / 2.0;
-                    if self.error_at_ns(mid)?.abs() > budget_ns {
-                        hi = mid;
+        // Analytic quadratic solve: a scan can step over a
+        // narrow exceedance entirely (error peaking between
+        // scan points and back under budget at both).
+        let freq = self.freq_offset_ppb + self.temp_coeff_ppb_per_c * self.temp_delta_c;
+        // Solve in horizon-scaled time x = t/horizon with
+        // coefficients normalised by their largest
+        // magnitude: the raw quadratic coefficient
+        // 0.5*aging/86400 underflows for tiny aging, and
+        // the discriminant underflows with it.
+        let horizon = horizon_secs;
+        let big_a = 0.5 * (self.aging_ppb_per_day * (horizon / 86_400.0) * horizon);
+        let big_b = freq * horizon;
+        let c = self.initial_offset_ns;
+        let mut roots: Vec<f64> = Vec::new();
+        for target in [budget_ns, -budget_ns] {
+            let big_c = c - target;
+            let scale = big_a.abs().max(big_b.abs()).max(big_c.abs());
+            if scale == 0.0 {
+                continue;
+            }
+            let (a, b, cc) = (big_a / scale, big_b / scale, big_c / scale);
+            if a == 0.0 {
+                if b != 0.0 {
+                    roots.push(-cc / b * horizon);
+                }
+            } else {
+                let disc = b * b - 4.0 * a * cc;
+                if disc > 0.0 {
+                    let sqrt_disc = disc.sqrt();
+                    // Stable quadratic form.
+                    let q = if b >= 0.0 {
+                        -0.5 * (b + sqrt_disc)
                     } else {
-                        lo = mid;
+                        -0.5 * (b - sqrt_disc)
+                    };
+                    roots.push(q / a * horizon);
+                    if q != 0.0 {
+                        roots.push(cc / q * horizon);
                     }
                 }
-                return Some(hi);
             }
-            prev_t = t;
         }
+        // Root at 0 counts when the error starts exactly on
+        // budget and immediately moves outside it.
+        roots.retain(|t| t.is_finite() && *t >= 0.0 && *t < horizon_secs);
+        roots.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        roots.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
+        for (i, &root) in roots.iter().enumerate() {
+            let next = roots.get(i + 1).copied().unwrap_or(horizon_secs);
+            let probe = if next > root {
+                (root + next) / 2.0
+            } else {
+                root
+            };
+            if self.error_at_ns(probe)?.abs() > budget_ns {
+                return Some(root);
+            }
+        }
+        // Exceedance that begins before the horizon but
+        // whose crossing root is the horizon itself is not
+        // an exceedance inside it; a root-free exceedance
+        // would have shown at t=0.
         None
     }
 
@@ -811,15 +865,21 @@ fn phase_noise_at(points: &[PhaseNoisePoint15], freq_hz: f64) -> f64 {
     if freq_hz <= points[0].offset_hz {
         return points[0].dbc_per_hz;
     }
-    for pair in points.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if freq_hz <= b.offset_hz {
-            let t = (freq_hz.log10() - a.offset_hz.log10())
-                / (b.offset_hz.log10() - a.offset_hz.log10());
-            return a.dbc_per_hz + t * (b.dbc_per_hz - a.dbc_per_hz);
-        }
+    // Binary search for the bracketing pair (offsets are
+    // strictly increasing, checked by the caller): the
+    // integrator samples this ~20,000 times over a table
+    // of up to 1,024 points, so a linear scan made the
+    // total work quadratic in the table size.
+    let idx = points.partition_point(|p| p.offset_hz < freq_hz);
+    if idx >= points.len() {
+        return points[points.len() - 1].dbc_per_hz;
     }
-    points[points.len() - 1].dbc_per_hz
+    let (a, b) = (points[idx - 1], points[idx]);
+    // Log-ratio via ln_1p: log10 differences cancel
+    // for narrow spacing at large offsets.
+    let t = ((freq_hz - a.offset_hz) / a.offset_hz).ln_1p()
+        / ((b.offset_hz - a.offset_hz) / a.offset_hz).ln_1p();
+    a.dbc_per_hz + t * (b.dbc_per_hz - a.dbc_per_hz)
 }
 
 /// Integrate phase noise between `from_hz` and `to_hz` and
@@ -852,21 +912,47 @@ pub fn phase_noise_jitter15(
             return None;
         }
     }
-    // Simpson over u = ln f: ∫ g(f) df = ∫ g(e^u) e^u du.
-    let segments = 2_000usize;
-    let (u0, u1) = (from_hz.ln(), to_hz.ln());
-    let h = (u1 - u0) / segments as f64;
+    // Simpson over u = ln f: ∫ g(f) df = ∫ g(e^u) e^u du,
+    // split at every table breakpoint inside the band: a
+    // single fixed grid over a wide band steps over a
+    // narrow spike between breakpoints and reports only
+    // the baseline (proof 14). Sub-band widths use ln_1p:
+    // ln(to) - ln(from) cancels to 0 for a narrow band at
+    // a large offset, reporting zero power and -inf dBc.
+    let mut edges: Vec<f64> = vec![from_hz];
+    for p in points {
+        if p.offset_hz > from_hz && p.offset_hz < to_hz {
+            edges.push(p.offset_hz);
+        }
+    }
+    edges.push(to_hz);
     let integrand = |u: f64| {
         let f = u.exp();
         10f64.powf(phase_noise_at(points, f) / 10.0) * f
     };
-    let mut sum = integrand(u0) + integrand(u1);
-    for i in 1..segments {
-        let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
-        sum += weight * integrand(u0 + h * i as f64);
+    // Bounded total work: ~2,000 segments shared across
+    // sub-bands, but at least 20 per sub-band so each
+    // breakpoint region is actually sampled — with up to
+    // 1,023 sub-bands (the point cap) that floor, not the
+    // 2,000, is the real bound: ~20,000 segments, each an
+    // O(log points) interpolation.
+    let sub_bands = edges.len() - 1;
+    let segments = (2_000 / sub_bands.max(1)).clamp(20, 2_000) & !1;
+    let mut power = 0.0;
+    for band in edges.windows(2) {
+        let (lo, hi) = (band[0], band[1]);
+        let u0 = lo.ln();
+        let h = ((hi - lo) / lo).ln_1p() / segments as f64;
+        let mut sum = integrand(u0) + integrand(u0 + h * segments as f64);
+        for i in 1..segments {
+            let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+            sum += weight * integrand(u0 + h * i as f64);
+        }
+        power += sum * h / 3.0;
     }
-    let power = sum * h / 3.0;
-    if !power.is_finite() || power < 0.0 {
+    if !power.is_finite() || power <= 0.0 {
+        // Zero here is underflow, not silence: refuse
+        // rather than report -inf dBc inside Some.
         return None;
     }
     let rms_phase_rad = (2.0 * power).sqrt();
@@ -906,8 +992,8 @@ fn mask_at(mask: &[MaskPoint15], tau_secs: f64) -> f64 {
     for pair in mask.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         if tau_secs <= b.tau_secs {
-            let t =
-                (tau_secs.log10() - a.tau_secs.log10()) / (b.tau_secs.log10() - a.tau_secs.log10());
+            let t = ((tau_secs - a.tau_secs) / a.tau_secs).ln_1p()
+                / ((b.tau_secs - a.tau_secs) / a.tau_secs).ln_1p();
             return 10f64.powf(a.max_ns.log10() + t * (b.max_ns.log10() - a.max_ns.log10()));
         }
     }
@@ -1046,8 +1132,9 @@ pub fn tle_checksum15(line: &str) -> Option<u32> {
 
 fn tle_line_ok(line: &str, number: u8) -> bool {
     let bytes = line.as_bytes();
-    line.len() >= 69
-        && line.len() <= MAX_TLE_CHARS
+    // Exactly 69 columns: trailing garbage after the
+    // checksum is corrupt, not decoration (proof round 3).
+    line.len() == 69
         && bytes[0] == number
         && bytes[1] == b' '
         && bytes[68].is_ascii_digit()
@@ -1074,26 +1161,38 @@ pub fn tle_parse15(line1: &str, line2: &str) -> Option<Tle15> {
     let classification = tle_field(l1, 8, 8)?.chars().next()?;
     let epoch_year2 = tle_u32(l1, 19, 20)? as i64;
     let epoch_day = tle_f64(l1, 21, 32)?;
-    if !finite_in15(epoch_day, 1.0, 367.0) {
-        return None;
-    }
     let epoch_year = if epoch_year2 >= 57 {
         1900 + epoch_year2
     } else {
         2000 + epoch_year2
     };
+    // Day-of-year must exist in the epoch year: 367 never
+    // does, 366.x only in a leap year.
+    let max_epoch_day = if crate::time::is_leap_year(epoch_year) {
+        367.0
+    } else {
+        366.0
+    };
+    if !epoch_day.is_finite() || epoch_day < 1.0 || epoch_day >= max_epoch_day {
+        return None;
+    }
     let jan1_days = days_from_civil(epoch_year, 1, 1);
     let epoch_unix_secs = jan1_days as f64 * 86_400.0 + (epoch_day - 1.0) * 86_400.0;
-    let mean_motion_dot = tle_f64(l1, 34, 43).unwrap_or(0.0);
-    let bstar = tle_implied(l1, 54, 61).unwrap_or(0.0);
+    // Corrupt derivative/B* fields are refused, not
+    // fabricated as 0.0 (proof round 3).
+    let mean_motion_dot = tle_f64(l1, 34, 43)?;
+    let bstar = tle_implied(l1, 54, 61)?;
     let inclination_deg = tle_f64(l2, 9, 16)?;
     let raan_deg = tle_f64(l2, 18, 25)?;
     let ecc_text = tle_field(l2, 27, 33)?.trim();
+    if ecc_text.is_empty() || !ecc_text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let eccentricity: f64 = format!("0.{ecc_text}").parse().ok()?;
     let arg_perigee_deg = tle_f64(l2, 35, 42)?;
     let mean_anomaly_deg = tle_f64(l2, 44, 51)?;
     let mean_motion_rev_day = tle_f64(l2, 53, 63)?;
-    let rev_number = tle_u32(l2, 64, 68).unwrap_or(0);
+    let rev_number = tle_u32(l2, 64, 68)?;
     if !finite_in15(inclination_deg, 0.0, 180.0)
         || !finite_in15(raan_deg, 0.0, 360.0)
         || !finite_in15(eccentricity, 0.0, 0.95)
@@ -1204,6 +1303,21 @@ pub fn satellite_state15(
     if !bounded_unix15(unix_secs) {
         return None;
     }
+    // A hand-built TLE outside the parser's physical ranges
+    // must not propagate into Some(NaN/inf) state.
+    if !finite_in15(tle.mean_motion_rev_day, 0.1, 30.0)
+        || !finite_in15(tle.eccentricity, 0.0, 0.95)
+        || tle.eccentricity >= 0.95
+        || !finite_in15(tle.inclination_deg, 0.0, 180.0)
+        || !finite_in15(tle.raan_deg, 0.0, 360.0)
+        || !finite_in15(tle.arg_perigee_deg, 0.0, 360.0)
+        || !finite_in15(tle.mean_anomaly_deg, 0.0, 360.0)
+        || !tle.epoch_unix_secs.is_finite()
+        || !tle.mean_motion_dot.is_finite()
+        || !tle.bstar.is_finite()
+    {
+        return None;
+    }
     let dt = unix_secs as f64 - tle.epoch_unix_secs;
     if !finite_in15(dt, -3.16e8, 3.16e8) {
         return None;
@@ -1250,6 +1364,13 @@ pub fn satellite_state15(
     let speed = (eci_km_s[0].powi(2) + eci_km_s[1].powi(2) + eci_km_s[2].powi(2)).sqrt();
     let gmst = gmst_deg(unix_secs)?.to_radians();
     let lon_eci = eci_km[1].atan2(eci_km[0]);
+    if !eci_km.iter().chain(&eci_km_s).all(|v| v.is_finite())
+        || !radius.is_finite()
+        || radius <= 0.0
+        || !speed.is_finite()
+    {
+        return None;
+    }
     Some(SatelliteState15 {
         eci_km,
         eci_km_s,
@@ -1331,12 +1452,18 @@ pub fn satellite_look_angles15(
     let north = -lat.sin() * lon.cos() * d[0] - lat.sin() * lon.sin() * d[1] + lat.cos() * d[2];
     let up = lat.cos() * lon.cos() * d[0] + lat.cos() * lon.sin() * d[1] + lat.sin() * d[2];
     let range_km = (d[0].powi(2) + d[1].powi(2) + d[2].powi(2)).sqrt();
+    // Centred difference where both sides propagate;
+    // one-sided at the propagation boundary instead of a
+    // fabricated exact 0.0 for a moving satellite
+    // (proof 14).
     let range_rate_km_s = match (
         unix_secs.checked_add(1).and_then(range_at),
         unix_secs.checked_sub(1).and_then(range_at),
     ) {
         (Some(after), Some(before)) => (after - before) / 2.0,
-        _ => 0.0,
+        (Some(after), None) => after - range_km,
+        (None, Some(before)) => range_km - before,
+        (None, None) => return None,
     };
     Some(LookAngles15 {
         azimuth_deg: norm360_15(east.atan2(north).to_degrees()),
@@ -1388,7 +1515,9 @@ pub struct SatellitePass15 {
 /// `[start_unix, start_unix + window_secs]` by scanning at
 /// `step_secs` (≥ 5 s, window ≤ 7 days) and bisecting the
 /// horizon crossings to the second. A pass already in
-/// progress at the window start is reported from the start.
+/// progress at the window start is reported from the
+/// start, and one still in progress at the window end is
+/// reported clipped to the end.
 pub fn satellite_passes15(
     tle: &Tle15,
     observer: Observer15,
@@ -1471,6 +1600,39 @@ pub fn satellite_passes15(
         }
         prev_elev = elev;
         t = next;
+    }
+    // A pass still in progress at the window end is
+    // reported clipped to the end, symmetric with a pass
+    // already in progress at the start (proof 14: it
+    // previously vanished, falsely reporting no pass).
+    if let Some(aos_t) = aos {
+        if passes.len() < MAX_PASSES {
+            let los_t = end_unix;
+            let (mut a, mut b) = (aos_t as f64, los_t as f64);
+            let gr = (5.0f64.sqrt() - 1.0) / 2.0;
+            let mut c = b - gr * (b - a);
+            let mut d = a + gr * (b - a);
+            for _ in 0..48 {
+                if elevation(c.round() as i64)? < elevation(d.round() as i64)? {
+                    a = c;
+                    c = d;
+                    d = a + gr * (b - a);
+                } else {
+                    b = d;
+                    d = c;
+                    c = b - gr * (b - a);
+                }
+            }
+            let max_at = ((a + b) / 2.0).round() as i64;
+            passes.push(SatellitePass15 {
+                aos_unix: aos_t,
+                los_unix: los_t,
+                max_elevation_deg: elevation(max_at)?,
+                max_elevation_unix: max_at,
+                aos_azimuth_deg: satellite_look_angles15(tle, observer, aos_t)?.azimuth_deg,
+                los_azimuth_deg: satellite_look_angles15(tle, observer, los_t)?.azimuth_deg,
+            });
+        }
     }
     Some(passes)
 }
@@ -1728,6 +1890,38 @@ pub fn oncalendar_parse15(text: &str) -> Option<OnCalendar15> {
 }
 
 impl OnCalendar15 {
+    /// Fields are public, so readers revalidate a possibly
+    /// forged expression: times must be a strictly
+    /// increasing set of seconds-of-day (the binary search
+    /// in `matches`/`next_after` relies on it), the year
+    /// list must be within the parser's cap and sorted,
+    /// and some month/day must be selected.
+    fn valid15(&self) -> bool {
+        if self.times_of_day_secs.is_empty()
+            || self.times_of_day_secs.len() > 86_400
+            || self.times_of_day_secs.iter().any(|t| *t > 86_399)
+            || self.times_of_day_secs.windows(2).any(|w| w[1] <= w[0])
+        {
+            return false;
+        }
+        if let Some(years) = &self.years {
+            if years.is_empty()
+                || years.len() > MAX_ONCALENDAR_YEARS
+                || years.iter().any(|y| !(1970..=9999).contains(y))
+                || years.windows(2).any(|w| w[1] <= w[0])
+            {
+                return false;
+            }
+        }
+        if let Some(weekdays) = &self.weekdays {
+            if !weekdays.iter().any(|on| *on) {
+                return false;
+            }
+        }
+        self.months[1..].iter().any(|on| *on)
+            && (self.days[1..].iter().any(|on| *on) || self.last_days[1..].iter().any(|on| *on))
+    }
+
     fn date_matches(&self, date: CivilDate) -> bool {
         if let Some(years) = &self.years {
             if !years.contains(&date.year) {
@@ -1753,7 +1947,7 @@ impl OnCalendar15 {
     /// Whether the local time at `unix_secs` (fixed offset
     /// `offset_min` minutes east of UTC) matches.
     pub fn matches(&self, unix_secs: i64, offset_min: i32) -> bool {
-        if !bounded_unix15(unix_secs) || offset_min.unsigned_abs() > 14 * 60 {
+        if !self.valid15() || !bounded_unix15(unix_secs) || offset_min.unsigned_abs() > 14 * 60 {
             return false;
         }
         let local = unix_secs + offset_min as i64 * 60;
@@ -1770,7 +1964,7 @@ impl OnCalendar15 {
     /// `None` when nothing matches inside that horizon
     /// (e.g. a year set entirely in the past, or Feb 30).
     pub fn next_after(&self, after_unix: i64, offset_min: i32) -> Option<i64> {
-        if !bounded_unix15(after_unix) || offset_min.unsigned_abs() > 14 * 60 {
+        if !self.valid15() || !bounded_unix15(after_unix) || offset_min.unsigned_abs() > 14 * 60 {
             return None;
         }
         let offset_secs = offset_min as i64 * 60;
@@ -1785,10 +1979,15 @@ impl OnCalendar15 {
             if years.iter().all(|y| *y < current_year) {
                 return None;
             }
-            if let Some(first) = years.iter().find(|y| **y > current_year) {
-                let jump = days_from_civil(*first, 1, 1);
-                if jump > day_count {
-                    day_count = jump;
+            // Jump only when the current year itself is not
+            // listed; otherwise it may still hold matches
+            // (proof round 3: "2026,2028-12-25" skipped 2026).
+            if !years.contains(&current_year) {
+                if let Some(first) = years.iter().find(|y| **y > current_year) {
+                    let jump = days_from_civil(*first, 1, 1);
+                    if jump > day_count {
+                        day_count = jump;
+                    }
                 }
             }
         }
@@ -2114,7 +2313,20 @@ pub fn bahai_from_gregorian15(date: CivilDate) -> Option<BahaiDate15> {
 }
 
 pub fn gregorian_from_bahai15(date: BahaiDate15) -> Option<CivilDate> {
-    if date.month > 19 || date.day == 0 || date.day > 19 {
+    // Range-check before any year arithmetic: extreme
+    // forged years panicked on `date.year - 1` and
+    // `start_year + 1` (proof round 7). The Vahid /
+    // Kull-i-Shay fields must agree with the year, as
+    // `bahai_from_gregorian15` derives them.
+    let zero_based = date.year.checked_sub(1)?;
+    if date.year.unsigned_abs() > 20_000
+        || date.month > 19
+        || date.day == 0
+        || date.day > 19
+        || date.year_of_vahid != (zero_based.rem_euclid(19) + 1) as u32
+        || date.vahid != zero_based.rem_euclid(361) / 19 + 1
+        || date.kull_i_shay != zero_based.div_euclid(361) + 1
+    {
         return None;
     }
     // Intercalary length depends on the Gregorian span.
@@ -2401,7 +2613,7 @@ pub fn parse_go_duration15(text: &str) -> Option<i64> {
             }
             let frac_value: i128 = frac_part.parse().ok()?;
             let scale = 10i128.checked_pow(frac_part.len() as u32)?;
-            contribution += frac_value.checked_mul(unit_ns)? / scale;
+            contribution = contribution.checked_add(frac_value.checked_mul(unit_ns)? / scale)?;
         }
         total = total.checked_add(contribution)?;
         if total > MAX_DURATION_NS15 as i128 {
@@ -2511,33 +2723,43 @@ pub fn parse_verbose_duration15(text: &str) -> Option<i64> {
             if part.is_empty() {
                 continue;
             }
-            let mut words = part.split_whitespace();
-            let number: f64 = words.next()?.parse().ok()?;
-            let unit = words.next()?;
-            if words.next().is_some() || !number.is_finite() || number < 0.0 {
+            // A chunk is a sequence of `<number> <unit>`
+            // pairs, so the formatter's own space-joined
+            // output ("1 hour 30 minutes") parses back
+            // (proof 14); commas and "and" remain accepted
+            // separators between chunks.
+            let words: Vec<&str> = part.split_whitespace().collect();
+            if words.is_empty() || words.len() % 2 != 0 {
                 return None;
             }
-            let unit_ns: i128 = match unit {
-                "millisecond" | "milliseconds" | "ms" => 1_000_000,
-                "second" | "seconds" | "sec" | "secs" | "s" => NS_PER_SEC15,
-                "minute" | "minutes" | "min" | "mins" | "m" => 60 * NS_PER_SEC15,
-                "hour" | "hours" | "hr" | "hrs" | "h" => 3_600 * NS_PER_SEC15,
-                "day" | "days" | "d" => 86_400 * NS_PER_SEC15,
-                "week" | "weeks" | "w" => 604_800 * NS_PER_SEC15,
-                "fortnight" | "fortnights" => 1_209_600 * NS_PER_SEC15,
-                "month" | "months" => 2_629_746 * NS_PER_SEC15,
-                "year" | "years" | "y" => 31_557_600 * NS_PER_SEC15,
-                _ => return None,
-            };
-            let contribution = number * unit_ns as f64;
-            if !contribution.is_finite() || contribution > MAX_DURATION_NS15 as f64 {
-                return None;
+            for pair in words.chunks_exact(2) {
+                let number: f64 = pair[0].parse().ok()?;
+                let unit = pair[1];
+                if !number.is_finite() || number < 0.0 {
+                    return None;
+                }
+                let unit_ns: i128 = match unit {
+                    "millisecond" | "milliseconds" | "ms" => 1_000_000,
+                    "second" | "seconds" | "sec" | "secs" | "s" => NS_PER_SEC15,
+                    "minute" | "minutes" | "min" | "mins" | "m" => 60 * NS_PER_SEC15,
+                    "hour" | "hours" | "hr" | "hrs" | "h" => 3_600 * NS_PER_SEC15,
+                    "day" | "days" | "d" => 86_400 * NS_PER_SEC15,
+                    "week" | "weeks" | "w" => 604_800 * NS_PER_SEC15,
+                    "fortnight" | "fortnights" => 1_209_600 * NS_PER_SEC15,
+                    "month" | "months" => 2_629_746 * NS_PER_SEC15,
+                    "year" | "years" | "y" => 31_557_600 * NS_PER_SEC15,
+                    _ => return None,
+                };
+                let contribution = number * unit_ns as f64;
+                if !contribution.is_finite() || contribution > MAX_DURATION_NS15 as f64 {
+                    return None;
+                }
+                total += contribution.round() as i128;
+                if total > MAX_DURATION_NS15 as i128 {
+                    return None;
+                }
+                any = true;
             }
-            total += contribution.round() as i128;
-            if total > MAX_DURATION_NS15 as i128 {
-                return None;
-            }
-            any = true;
         }
     }
     if !any {

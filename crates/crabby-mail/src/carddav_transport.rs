@@ -25,9 +25,14 @@
 //!    conflicts, failures, skips or truncation), so the next
 //!    round replays idempotently instead of losing changes.
 //!
-//! Credentials: Basic or Bearer, held in memory only, sent
-//! only over HTTPS or to a loopback endpoint, redacted from
-//! `Debug` and from every error. Redirects are followed only
+//! Credentials: Basic, Digest (RFC 7616, see
+//! [`crate::dav_digest`]) or Bearer, held in memory only,
+//! sent only over HTTPS or to a loopback endpoint, redacted
+//! from `Debug` and from every error. A Basic session
+//! upgrades to Digest when a 401 offers it (Digest-only
+//! Radicale/DAViCal/Baikal servers); a Digest session never
+//! sends the password at all; a Bearer token is never
+//! downgraded into a Digest password hash. Redirects are followed only
 //! same-origin (a redirect cannot move credentials or card
 //! data to another host). Responses are bounded (header cap,
 //! body cap, chunked decoding with a total cap) and a reply
@@ -36,7 +41,8 @@
 //!
 //! Honest limits: no socket/TLS dialing here (host owns it, as
 //! with ManageSieve; the Mail GUI dials since Chunk 3), no
-//! Digest auth, no OAuth flow, and no real-server proof —
+//! OAuth flow (Bearer needs a host-obtained token), and
+//! no real-server proof —
 //! mock-stream tested only.
 
 use std::io::{Read, Write};
@@ -50,9 +56,15 @@ use crate::carddav::{
     DavRequest, Discovery, RemoteCard, MAX_CARDDAV_BYTES,
 };
 use crate::contacts::{write_vcards, AddressBook};
+use crate::dav_digest::{best_digest_challenge, parse_www_authenticate, DigestResponder};
 
 pub const MAX_DAV_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_DAV_REDIRECTS: usize = 5;
+/// Most Digest challenges answered for one request (initial
+/// answer plus `stale=true` re-challenges). A non-stale
+/// re-challenge after an answer means wrong password and is
+/// never retried.
+pub const MAX_DIGEST_ANSWERS: usize = 3;
 pub const MULTIGET_BATCH: usize = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,8 +277,22 @@ impl DavEndpoint {
 #[derive(Clone, PartialEq, Eq)]
 pub enum DavAuth {
     None,
-    Basic { username: String, password: String },
-    Bearer { token: String },
+    /// Preemptive Basic; upgrades to Digest for the rest of
+    /// the session when a 401 offers a usable Digest
+    /// challenge.
+    Basic {
+        username: String,
+        password: String,
+    },
+    /// Digest only: no preemptive header, the password
+    /// itself never crosses the wire.
+    Digest {
+        username: String,
+        password: String,
+    },
+    Bearer {
+        token: String,
+    },
 }
 
 impl std::fmt::Debug for DavAuth {
@@ -277,6 +303,12 @@ impl std::fmt::Debug for DavAuth {
                 write!(
                     f,
                     "DavAuth::Basic {{ username: {username:?}, password: <redacted> }}"
+                )
+            }
+            DavAuth::Digest { username, .. } => {
+                write!(
+                    f,
+                    "DavAuth::Digest {{ username: {username:?}, password: <redacted> }}"
                 )
             }
             DavAuth::Bearer { .. } => write!(f, "DavAuth::Bearer {{ token: <redacted> }}"),
@@ -292,11 +324,31 @@ impl DavAuth {
                 "Basic {}",
                 base64_encode(format!("{username}:{password}").as_bytes())
             )),
+            // Digest waits for the server's challenge.
+            DavAuth::Digest { .. } => None,
             DavAuth::Bearer { token } => Some(format!("Bearer {token}")),
         }
     }
     fn has_secret(&self) -> bool {
         !matches!(self, DavAuth::None)
+    }
+    /// Username/password when this auth can answer a Digest
+    /// challenge. Bearer deliberately returns `None`: an
+    /// OAuth token must never be hashed as a password.
+    fn password_credentials(&self) -> Option<(&str, &str)> {
+        match self {
+            DavAuth::Basic { username, password } | DavAuth::Digest { username, password } => {
+                Some((username, password))
+            }
+            DavAuth::None | DavAuth::Bearer { .. } => None,
+        }
+    }
+    fn preemptive_scheme(&self) -> Option<&'static str> {
+        match self {
+            DavAuth::Basic { .. } => Some("Basic"),
+            DavAuth::Bearer { .. } => Some("Bearer"),
+            DavAuth::None | DavAuth::Digest { .. } => None,
+        }
     }
 }
 
@@ -325,6 +377,13 @@ pub struct CardDavSession<S: Read + Write> {
     endpoint: DavEndpoint,
     auth: DavAuth,
     buffered: Vec<u8>,
+    /// Live Digest responder once a challenge has been
+    /// answered; reused (nonce-count incrementing) for
+    /// later requests in this session.
+    digest: Option<DigestResponder>,
+    /// Scheme the server last accepted (`Basic` / `Digest`
+    /// / `Bearer`), for honest status reporting.
+    auth_scheme: Option<&'static str>,
 }
 
 impl<S: Read + Write> std::fmt::Debug for CardDavSession<S> {
@@ -348,11 +407,21 @@ impl<S: Read + Write> CardDavSession<S> {
             endpoint,
             auth,
             buffered: Vec::new(),
+            digest: None,
+            auth_scheme: None,
         })
     }
 
     pub fn endpoint(&self) -> &DavEndpoint {
         &self.endpoint
+    }
+
+    /// Authentication scheme the server last accepted, once
+    /// a request has succeeded: `Basic`, `Digest`, or
+    /// `Bearer`. `None` before any success (or for
+    /// unauthenticated sessions).
+    pub fn auth_scheme(&self) -> Option<&'static str> {
+        self.auth_scheme
     }
 
     fn fill(&mut self) -> DavResult<usize> {
@@ -504,15 +573,34 @@ impl<S: Read + Write> CardDavSession<S> {
     }
 
     /// Execute one DAV request, following same-origin redirects
-    /// (method and body preserved, as DAV requires).
+    /// (method and body preserved, as DAV requires) and
+    /// answering Digest challenges (bounded; see
+    /// [`MAX_DIGEST_ANSWERS`]).
     pub fn execute(&mut self, request: &DavRequest) -> DavResult<DavResponse> {
         let mut path = self.endpoint.resolve_href(&request.href)?;
-        for _ in 0..=MAX_DAV_REDIRECTS {
+        let mut redirects = 0usize;
+        let mut digest_answers = 0usize;
+        loop {
+            // Authorization for this attempt: a live Digest
+            // responder wins over the preemptive header, and
+            // its response is recomputed for the exact
+            // method/uri/body being sent (redirects included).
+            let (authorization, sent_scheme) = match &mut self.digest {
+                Some(responder) => (
+                    Some(
+                        responder
+                            .authorization(&request.method, &path, &request.body)
+                            .map_err(DavTransportError::CardDav)?,
+                    ),
+                    Some("Digest"),
+                ),
+                None => (self.auth.header_value(), self.auth.preemptive_scheme()),
+            };
             let mut wire = format!("{} {} HTTP/1.1\r\n", request.method, path);
             wire.push_str(&format!("Host: {}\r\n", self.endpoint.host_header()));
             wire.push_str("User-Agent: CrabbyMail CardDAV\r\n");
             wire.push_str("Accept: application/xml, text/vcard, text/xml\r\n");
-            if let Some(value) = self.auth.header_value() {
+            if let Some(value) = authorization {
                 wire.push_str(&format!("Authorization: {value}\r\n"));
             }
             for (name, value) in &request.headers {
@@ -538,6 +626,12 @@ impl<S: Read + Write> CardDavSession<S> {
             let response = self.read_response()?;
             match response.status {
                 301 | 302 | 307 | 308 => {
+                    redirects += 1;
+                    if redirects > MAX_DAV_REDIRECTS {
+                        return Err(DavTransportError::MalformedResponse(format!(
+                            "more than {MAX_DAV_REDIRECTS} redirects"
+                        )));
+                    }
                     let location = response.header("location").ok_or_else(|| {
                         DavTransportError::MalformedResponse("redirect without Location".into())
                     })?;
@@ -547,20 +641,58 @@ impl<S: Read + Write> CardDavSession<S> {
                     continue;
                 }
                 401 => {
-                    let schemes: Vec<String> = response
+                    let header_values: Vec<&str> = response
                         .headers
                         .iter()
                         .filter(|(n, _)| n.eq_ignore_ascii_case("www-authenticate"))
-                        .filter_map(|(_, v)| v.split_whitespace().next().map(str::to_string))
+                        .map(|(_, v)| v.as_str())
                         .collect();
-                    return Err(DavTransportError::AuthRejected { schemes });
+                    let challenges = parse_www_authenticate(&header_values);
+                    let schemes: Vec<String> =
+                        challenges.iter().map(|c| c.scheme.clone()).collect();
+                    // Only password credentials may answer
+                    // Digest; Bearer/None never downgrade.
+                    let Some((username, password)) = self.auth.password_credentials() else {
+                        return Err(DavTransportError::AuthRejected { schemes });
+                    };
+                    let (username, password) = (username.to_string(), password.to_string());
+                    match best_digest_challenge(&challenges) {
+                        Some(Ok(challenge)) => {
+                            // A re-challenge after we already
+                            // answered Digest for this request
+                            // is a wrong password unless the
+                            // server marks the nonce stale.
+                            if digest_answers > 0 && !challenge.stale {
+                                return Err(DavTransportError::AuthRejected { schemes });
+                            }
+                            if digest_answers >= MAX_DIGEST_ANSWERS {
+                                return Err(DavTransportError::AuthRejected { schemes });
+                            }
+                            self.digest = Some(
+                                DigestResponder::new(challenge, &username, &password)
+                                    .map_err(DavTransportError::CardDav)?,
+                            );
+                            digest_answers += 1;
+                            continue;
+                        }
+                        Some(Err(reason)) => {
+                            return Err(DavTransportError::CardDav(format!(
+                                "server requires Digest authentication we cannot answer: {reason}"
+                            )));
+                        }
+                        None => {
+                            return Err(DavTransportError::AuthRejected { schemes });
+                        }
+                    }
                 }
-                _ => return Ok(response),
+                _ => {
+                    if sent_scheme.is_some() {
+                        self.auth_scheme = sent_scheme;
+                    }
+                    return Ok(response);
+                }
             }
         }
-        Err(DavTransportError::MalformedResponse(format!(
-            "more than {MAX_DAV_REDIRECTS} redirects"
-        )))
     }
 
     fn execute_ok(&mut self, request: &DavRequest) -> DavResult<DavResponse> {
@@ -1174,12 +1306,40 @@ mod tests {
             }),
             Err(DavTransportError::CrossOriginRedirect(_))
         ));
-        // 401 names schemes, never echoes credentials.
-        let mut s = session(vec![http(
-            401,
-            &[("WWW-Authenticate", "Digest realm=\"dav\", nonce=\"x\"")],
-            "",
-        )]);
+        // A Basic session upgrades to Digest on a 401 that
+        // offers it; the password stops crossing the wire.
+        let mut s = session(vec![
+            http(
+                401,
+                &[(
+                    "WWW-Authenticate",
+                    "Digest realm=\"dav\", nonce=\"x\", qop=\"auth\", algorithm=SHA-256",
+                )],
+                "",
+            ),
+            http(207, &[], "ok"),
+        ]);
+        let reply = s
+            .execute(&DavRequest {
+                method: "PROPFIND".into(),
+                href: "/books".into(),
+                headers: vec![],
+                body: String::new(),
+            })
+            .unwrap();
+        assert_eq!(reply.body, "ok");
+        assert_eq!(s.auth_scheme(), Some("Digest"));
+        let sent = String::from_utf8_lossy(&s.stream.sent).into_owned();
+        assert!(sent.contains("Authorization: Basic "), "{sent}");
+        assert!(
+            sent.contains("Authorization: Digest username=\"ada\""),
+            "{sent}"
+        );
+        assert!(sent.contains("algorithm=SHA-256"), "{sent}");
+        assert!(!sent.contains("secret-value"), "{sent}");
+        // 401 with no Digest offer names schemes, never
+        // echoes credentials.
+        let mut s = session(vec![http(401, &[("WWW-Authenticate", "Negotiate")], "")]);
         let err = s
             .execute(&DavRequest {
                 method: "PROPFIND".into(),
@@ -1188,8 +1348,188 @@ mod tests {
                 body: String::new(),
             })
             .unwrap_err();
-        assert!(err.to_string().contains("Digest"), "{err}");
+        assert!(err.to_string().contains("negotiate"), "{err}");
         assert!(!err.to_string().contains("secret-value"));
+    }
+
+    fn dav_request() -> DavRequest {
+        DavRequest {
+            method: "PROPFIND".into(),
+            href: "/books".into(),
+            headers: vec![],
+            body: String::new(),
+        }
+    }
+
+    fn digest_challenge_header(stale: bool) -> String {
+        format!(
+            "Digest realm=\"dav\", nonce=\"nonce-{}-\", qop=\"auth\", algorithm=SHA-256{}",
+            if stale { "fresh" } else { "one" },
+            if stale { ", stale=true" } else { "" }
+        )
+    }
+
+    #[test]
+    fn digest_session_never_sends_password_and_counts_nonce() {
+        let mut s = CardDavSession::new(
+            MockStream::new(vec![
+                http(
+                    401,
+                    &[("WWW-Authenticate", &digest_challenge_header(false))],
+                    "",
+                ),
+                http(207, &[], "ok"),
+                http(207, &[], "ok2"),
+            ]),
+            DavEndpoint::parse("https://dav.example.com/dav/").unwrap(),
+            DavAuth::Digest {
+                username: "ada".into(),
+                password: "secret-value".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(s.execute(&dav_request()).unwrap().body, "ok");
+        assert_eq!(s.auth_scheme(), Some("Digest"));
+        // Second request reuses the responder: nc increments,
+        // no fresh 401 round trip.
+        assert_eq!(s.execute(&dav_request()).unwrap().body, "ok2");
+        let sent = String::from_utf8_lossy(&s.stream.sent).into_owned();
+        assert!(!sent.contains("secret-value"), "{sent}");
+        assert!(!sent.contains("Authorization: Basic"), "{sent}");
+        assert!(sent.contains("nc=00000001"), "{sent}");
+        assert!(sent.contains("nc=00000002"), "{sent}");
+        assert_eq!(sent.matches("PROPFIND /books").count(), 3, "{sent}");
+    }
+
+    #[test]
+    fn digest_stale_retry_and_wrong_password_no_loop() {
+        // stale=true re-challenge is retried with the fresh
+        // nonce, then succeeds.
+        let mut s = CardDavSession::new(
+            MockStream::new(vec![
+                http(
+                    401,
+                    &[("WWW-Authenticate", &digest_challenge_header(false))],
+                    "",
+                ),
+                http(
+                    401,
+                    &[("WWW-Authenticate", &digest_challenge_header(true))],
+                    "",
+                ),
+                http(207, &[], "ok"),
+            ]),
+            DavEndpoint::parse("https://dav.example.com/dav/").unwrap(),
+            DavAuth::Digest {
+                username: "ada".into(),
+                password: "secret-value".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(s.execute(&dav_request()).unwrap().body, "ok");
+        let sent = String::from_utf8_lossy(&s.stream.sent).into_owned();
+        assert!(sent.contains("nonce=\"nonce-fresh-\""), "{sent}");
+
+        // Wrong password: non-stale re-challenge after the
+        // answer is rejected, exactly two requests sent.
+        let mut s = CardDavSession::new(
+            MockStream::new(vec![
+                http(
+                    401,
+                    &[("WWW-Authenticate", &digest_challenge_header(false))],
+                    "",
+                ),
+                http(
+                    401,
+                    &[("WWW-Authenticate", &digest_challenge_header(false))],
+                    "",
+                ),
+                http(207, &[], "must not be reached"),
+            ]),
+            DavEndpoint::parse("https://dav.example.com/dav/").unwrap(),
+            DavAuth::Digest {
+                username: "ada".into(),
+                password: "wrong".into(),
+            },
+        )
+        .unwrap();
+        let err = s.execute(&dav_request()).unwrap_err();
+        assert!(
+            matches!(err, DavTransportError::AuthRejected { .. }),
+            "{err}"
+        );
+        let sent = String::from_utf8_lossy(&s.stream.sent).into_owned();
+        assert_eq!(sent.matches("PROPFIND /books").count(), 2, "{sent}");
+        assert!(!err.to_string().contains("wrong"), "{err}");
+    }
+
+    #[test]
+    fn bearer_never_downgrades_and_unsupported_digest_is_named() {
+        // Bearer token is not a password: Digest challenge
+        // is an honest rejection, token never hashed/sent
+        // as Digest.
+        let mut s = CardDavSession::new(
+            MockStream::new(vec![http(
+                401,
+                &[("WWW-Authenticate", &digest_challenge_header(false))],
+                "",
+            )]),
+            DavEndpoint::parse("https://dav.example.com/dav/").unwrap(),
+            DavAuth::Bearer {
+                token: "token-value".into(),
+            },
+        )
+        .unwrap();
+        let err = s.execute(&dav_request()).unwrap_err();
+        assert!(
+            matches!(err, DavTransportError::AuthRejected { .. }),
+            "{err}"
+        );
+        let sent = String::from_utf8_lossy(&s.stream.sent).into_owned();
+        assert!(sent.contains("Authorization: Bearer token-value"), "{sent}");
+        assert!(!sent.contains("Authorization: Digest"), "{sent}");
+
+        // Digest offered but unusable (SHA-1): the error
+        // names the algorithm instead of a bare 401.
+        let mut s = session(vec![http(
+            401,
+            &[(
+                "WWW-Authenticate",
+                "Digest realm=\"dav\", nonce=\"x\", algorithm=SHA-1",
+            )],
+            "",
+        )]);
+        let err = s.execute(&dav_request()).unwrap_err();
+        assert!(err.to_string().contains("SHA-1"), "{err}");
+        assert!(!err.to_string().contains("secret-value"), "{err}");
+    }
+
+    #[test]
+    fn digest_response_recomputed_after_redirect() {
+        let mut s = CardDavSession::new(
+            MockStream::new(vec![
+                http(
+                    401,
+                    &[("WWW-Authenticate", &digest_challenge_header(false))],
+                    "",
+                ),
+                http(301, &[("Location", "/books/personal/")], ""),
+                http(207, &[], "ok"),
+            ]),
+            DavEndpoint::parse("https://dav.example.com/dav/").unwrap(),
+            DavAuth::Digest {
+                username: "ada".into(),
+                password: "secret-value".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(s.execute(&dav_request()).unwrap().body, "ok");
+        let sent = String::from_utf8_lossy(&s.stream.sent).into_owned();
+        // uri= must name the redirected target on the retry,
+        // with nc advanced.
+        assert!(sent.contains("uri=\"/books\""), "{sent}");
+        assert!(sent.contains("uri=\"/books/personal/\""), "{sent}");
+        assert!(sent.contains("nc=00000002"), "{sent}");
     }
 
     #[test]

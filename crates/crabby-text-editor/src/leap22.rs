@@ -1531,7 +1531,14 @@ pub fn fingerprint_message(message: &str) -> String {
         .any(|suffix| norm.len() > suffix.len() && norm.ends_with(suffix))
     }
     fn email_like(value: &str) -> bool {
-        let core = value.trim_matches(|c| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
+        // `<>` included: `<alice@example.com>` leaked because
+        // the angle brackets were not trimmed (proof15 review).
+        let core = value.trim_matches(|c| {
+            matches!(
+                c,
+                ',' | ';' | ':' | '(' | ')' | '[' | ']' | '<' | '>' | '{' | '}' | '"' | '\''
+            )
+        });
         match core.split_once('@') {
             Some((local, domain)) => {
                 !local.is_empty()
@@ -1663,15 +1670,91 @@ pub fn fingerprint_message(message: &str) -> String {
         }
         out
     }
+    // Auth scheme word, possibly wrapped/quoted: the scheme
+    // itself is not the secret, what follows it is.
+    fn scheme_word(value: &str) -> Option<&'static str> {
+        let core = value.trim_matches(|c| {
+            matches!(
+                c,
+                ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\''
+            )
+        });
+        if core.eq_ignore_ascii_case("bearer") {
+            Some("bearer")
+        } else if core.eq_ignore_ascii_case("basic") {
+            Some("basic")
+        } else {
+            None
+        }
+    }
+    // Quote opened by `value` and not closed within it
+    // (backslash-escaped quotes do not close): a quoted
+    // multi-word value continues into following tokens,
+    // whose words must not leak one by one.
+    fn open_quote(value: &str) -> Option<char> {
+        let mut chars = value.chars();
+        let quote = chars.next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let mut escaped = false;
+        for c in chars {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == quote {
+                return None;
+            }
+        }
+        Some(quote)
+    }
+    fn closes_quote(token: &str, quote: char) -> bool {
+        let mut escaped = false;
+        for c in token.chars() {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == quote {
+                return true;
+            }
+        }
+        false
+    }
+    fn wrapper(c: char) -> bool {
+        matches!(
+            c,
+            ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\''
+        )
+    }
+    fn key_shaped(key: &str) -> bool {
+        !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    }
     let mut out: Vec<String> = Vec::new();
     // Previous token was `key:` / `key=` with a sensitive
     // key (or `Bearer`/`Basic`): this token is the secret.
     let mut redact_next = false;
-    // Previous token was a bare sensitive key: a following
-    // `=`/`:` separator makes the token after it secret
-    // (`password = hunter2` leaked, proof16).
-    let mut pending_key = false;
+    // Inside a quoted sensitive value: swallow tokens until
+    // the closing quote (one `<redacted>` already emitted).
+    let mut redact_quote: Option<char> = None;
+    // Inside a generic double-quoted string: same, for
+    // `<str>`. (Single quotes are not continued generically:
+    // apostrophes would swallow the rest of the line.)
+    let mut str_quote: Option<char> = None;
+    // Bare sensitive key (`password`) awaiting a separator:
+    // `password = x` / `password : x` leaked because the
+    // spaced separator broke the key=value token shape. A
+    // following non-separator token flushes the key as an
+    // ordinary word (`password expired` stays readable).
+    let mut pending_key: Option<String> = None;
     for raw_t in truncate_to(message, MAX_LOG_LINE_BYTES).split_whitespace() {
+        // URL userinfo and query-string secrets (proof16:
+        // the key=value scan split on the scheme colon, so
+        // `https://alice:pw@host/?api_key=...` passed through).
         let owned;
         let t: &str = if raw_t.contains("://")
             || raw_t.contains('?')
@@ -1686,79 +1769,121 @@ pub fn fingerprint_message(message: &str) -> String {
         } else {
             raw_t
         };
-        if pending_key {
-            pending_key = false;
-            if t == "=" || t == ":" {
-                out.push(t.to_string());
-                redact_next = true;
-                continue;
+
+        if let Some(quote) = redact_quote {
+            if closes_quote(t, quote) {
+                redact_quote = None;
             }
+            continue;
+        }
+        if let Some(quote) = str_quote {
+            if closes_quote(t, quote) {
+                str_quote = None;
+            }
+            continue;
         }
         if redact_next {
+            if t == "=" || t == ":" {
+                continue; // separator noise; secret still next
+            }
             redact_next = false;
             // `Authorization: Bearer <secret>`: the scheme
             // word is not the secret; redact what follows.
-            let scheme = t
-                .trim_matches(|c| matches!(c, ',' | ';' | ':'))
-                .to_ascii_lowercase();
-            if scheme == "bearer" || scheme == "basic" {
-                out.push(scheme);
+            if let Some(scheme) = scheme_word(t) {
+                out.push(scheme.into());
                 redact_next = true;
             } else {
                 out.push("<redacted>".into());
+                redact_quote = open_quote(t);
             }
             continue;
         }
-        if t.starts_with(['"', '\'']) {
-            out.push("<str>".into());
-            continue;
+        if let Some(pending) = pending_key.take() {
+            if t == "=" || t == ":" {
+                out.push(format!("{pending}{t}"));
+                redact_next = true;
+                continue;
+            }
+            if let Some(value) = t.strip_prefix(['=', ':']) {
+                let sep = &t[..1];
+                if value.is_empty() {
+                    out.push(format!("{pending}{sep}"));
+                    redact_next = true;
+                } else if let Some(scheme) = scheme_word(value) {
+                    out.push(format!("{pending}{sep}{scheme}"));
+                    redact_next = true;
+                } else {
+                    out.push(format!("{pending}{sep}<redacted>"));
+                    redact_quote = open_quote(value);
+                }
+                continue;
+            }
+            out.push(pending); // not a separator: ordinary word
         }
-        // `key=value` / `key:value` / bare `key:` forms.
-        let sep = t.find(['=', ':']);
-        if let Some(sep) = sep {
+        // `key=value` / `key:value` / bare `key:` forms, with
+        // JSON-ish keys unwrapped: `{"password":"x"}` leaked
+        // because `{"password"` is not key-shaped.
+        if let Some(sep) = t.find(['=', ':']) {
             let (key, rest) = t.split_at(sep);
             let value = &rest[1..];
-            let key_core = key.trim_matches(|c| matches!(c, ',' | ';' | '(' | '['));
-            if !key_core.is_empty()
-                && key_core
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            {
+            let key_core = key.trim_matches(wrapper);
+            if key_shaped(key_core) {
                 if sensitive_key(key_core) {
                     if value.is_empty() {
-                        out.push(format!("{}{}", map_token(key), &rest[..1]));
+                        out.push(format!("{}{}", map_token(key_core), &rest[..1]));
+                        redact_next = true;
+                    } else if let Some(scheme) = scheme_word(value) {
+                        // `Authorization:Bearer <secret>`: the
+                        // non-empty scheme value used to clear
+                        // redaction and pass the secret through.
+                        out.push(format!("{}{}{scheme}", map_token(key_core), &rest[..1]));
                         redact_next = true;
                     } else {
-                        out.push(format!("{}{}<redacted>", map_token(key), &rest[..1]));
+                        out.push(format!("{}{}<redacted>", map_token(key_core), &rest[..1]));
+                        redact_quote = open_quote(value);
                     }
                     continue;
                 }
                 if email_like(value) {
-                    out.push(format!("{}{}<email>", map_token(key), &rest[..1]));
+                    out.push(format!("{}{}<email>", map_token(key_core), &rest[..1]));
                     continue;
                 }
             }
+        }
+        // Bare sensitive key: wait for a spaced separator.
+        // `Bearer`/`Basic` redact the next token directly.
+        let bare = t.trim_matches(wrapper);
+        // An unclosed quote (`"password is …`) is quoted
+        // prose, not a bare key: let `<str>` handling take it.
+        if key_shaped(bare) && sensitive_key(bare) && open_quote(t).is_none() {
+            if let Some(scheme) = scheme_word(bare) {
+                out.push(scheme.into());
+                redact_next = true;
+            } else {
+                pending_key = Some(map_token(bare));
+            }
+            continue;
+        }
+        if t.starts_with('"') {
+            out.push("<str>".into());
+            str_quote = open_quote(t);
+            continue;
+        }
+        if t.starts_with('\'') {
+            out.push("<str>".into());
+            continue;
         }
         if email_like(t) {
             out.push("<email>".into());
             continue;
         }
         let mapped = map_token(t);
-        if mapped == "bearer" || mapped == "basic" {
-            redact_next = true;
-        }
-        let bare = t.trim_matches(|c| matches!(c, ',' | ';' | '(' | '[' | ')' | ']'));
-        if !bare.contains(['=', ':'])
-            && bare
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            && sensitive_key(bare)
-        {
-            pending_key = true;
-        }
         if !mapped.is_empty() {
             out.push(mapped);
         }
+    }
+    if let Some(pending) = pending_key {
+        out.push(pending);
     }
     truncate_to(&out.join(" "), 1024).into()
 }

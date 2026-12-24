@@ -41,7 +41,19 @@ entries. Pure Rust on the Crabby UI engine, no frameworks.
   reads, truncation reported); enable/disable writes are atomic
   (unique temp, fsync, rename, preserved-or-owner-only
   permissions) and entries outside the expected startup
-  folders are refused.
+  folders are refused. Commands are parsed for display only
+  (XDG `Exec=` quoting/field codes, Windows Run-style quoting
+  with unquoted-path ambiguity flagged) and never executed or
+  environment-expanded; malformed entries stay listed with the
+  problem named, `TryExec` existence is not checked, and
+  dedupe/shadowing is deterministic regardless of listing
+  order. The Run-record parser is a pure model — the registry
+  itself is still not read. Binary LaunchAgent plists
+  (`bplist00`) parse and toggle in binary form, and `.lnk`
+  targets resolve for display (LinkInfo local/network,
+  environment-block verbatim, relative path) into the
+  command field; an unreadable shortcut stays listed and
+  labelled, never with a guessed target.
 - **Insights** — threshold health findings over the live
   snapshot (total CPU/memory/swap/load-per-core, pressure
   stall where PSI exists, single-process CPU/RSS hot spots,
@@ -203,9 +215,9 @@ entries. Pure Rust on the Crabby UI engine, no frameworks.
 
 Known limits unchanged: no pidfd (check-then-signal window
 narrowed, not eliminated), Windows/macOS start-time not
-mapped, registry Run keys/LaunchDaemons/Login Items not
-read, `.lnk` targets unresolved, binary plists counted as
-skipped. A state file swapped between the no-clobber check
+mapped, Login Items not read (LaunchDaemons are listed
+read-only; Windows registry Run/RunOnce + `StartupApproved`
+are read, legacy `RunServices` keys are not). A state file swapped between the no-clobber check
 and the atomic rename can still be replaced (rename is
 atomic; there is no compare-and-swap for files).
 
@@ -239,12 +251,31 @@ DEFLATE) is in the crate — no image dependencies.
   source is tracked separately: if one file is unreadable, only
   that half of the Resource Monitor reports unavailable.
 - **Windows**: Startup reads the user and common Startup
-  folders; only the user's own entries toggle, by moving the
-  file into/out of a `Disabled` subfolder (this tab's
-  convention, never overwriting), common entries are
-  read-only. Registry Run keys and `StartupApproved` are not
-  read, so an app Windows itself suppressed may show enabled
-  here, and `.lnk` targets are not resolved.
+  folders plus the registry Run/RunOnce keys (HKCU, HKLM and
+  the 32-bit HKLM WOW6432Node view), with the
+  `StartupApproved` state Task Manager writes (`Run`/`Run32`/
+  `StartupFolder`) applied to both — an app Windows
+  suppressed shows Disabled with the disable date when the
+  value carries one, and an unrecognised approval marker is
+  labelled unknown, never upgraded. Only the user's own
+  folder entries toggle, by moving the file into/out of a
+  `Disabled` subfolder (this tab's convention, never
+  overwriting; re-enabling a Windows-suppressed file also
+  rewrites its `StartupApproved` value), common entries are
+  read-only. Of the registry entries only HKCU Run toggles,
+  by writing `StartupApproved\Run` exactly as Task Manager
+  does (the Run value itself is never touched); HKLM and
+  RunOnce entries are read-only with the reason on the row.
+  Non-string registry values are counted and skipped, never
+  guessed; a missing key reads as empty and read errors ride
+  in the scan note. Legacy `RunServices` keys are not shown.
+  `.lnk` targets are resolved for display by the
+  MS-SHLLINK parser (`src/startup_binary.rs`): LinkInfo
+  local-base or network (UNC + mapped device) target plus
+  common suffix, environment-block target verbatim when
+  preferred/present, else the relative path; arguments are
+  redacted like any command line, and a malformed shortcut
+  stays listed as unreadable.
   Process/system sampler via
   `NtQuerySystemInformation`; network counters via IP Helper
   `GetIfTable2` (64-bit per-interface octets, loopback listed but
@@ -259,14 +290,23 @@ DEFLATE) is in the crate — no image dependencies.
   not yet verified on real Windows hardware.
 - **macOS**: Startup reads LaunchAgents
   (`~/Library/LaunchAgents`, `/Library/LaunchAgents`,
-  `/System/Library/LaunchAgents`) with a pure XML-plist parser;
+  `/System/Library/LaunchAgents`) with pure XML- and
+  binary-plist (`bplist00`) parsers;
   trigger keys (`RunAtLoad`, `KeepAlive`, intervals, calendar,
   watch paths) are reported as written and an agent with no
   trigger is labelled on-demand. Only the user's own agents
-  toggle (the `Disabled` key rewritten in place, atomically);
-  system agents are read-only here, duplicate labels are both
-  listed, and binary/malformed plists are counted as skipped.
-  LaunchDaemons and Login Items are not shown. Process sampler
+  toggle (the `Disabled` key rewritten in place, atomically,
+  in the file's own format — a binary plist stays binary
+  with every modelled value preserved); system agents are
+  read-only here, duplicate labels are both listed, and
+  malformed plists are counted as skipped. LaunchDaemons
+  (`/Library/LaunchDaemons`, `/System/Library/LaunchDaemons`)
+  are listed in the same tab with their kind labelled —
+  boot-time trigger wording, run-as identity (`UserName`, or
+  root when absent), duplicate agent/daemon labels both
+  listed — and are always read-only: changing one needs
+  administrator rights and a launchd reload. Login Items
+  are not shown. Process sampler
   via libproc (`proc_listpids` +
   `proc_pidinfo` `PROC_PIDTASKALLINFO`, executable path from
   `proc_pidpath`, usernames from `getpwuid_r`; CPU times are Mach
@@ -295,7 +335,16 @@ DEFLATE) is in the crate — no image dependencies.
 - `src/startup.rs` — Startup tab backend: XDG `.desktop`
   parsing/shadowing/override writes, macOS LaunchAgent XML-plist
   parsing (depth/element-capped, entities/CDATA) and `Disabled`
-  rewriting, honest unsupported/skipped reporting.
+  rewriting, Windows Startup folders + registry Run/RunOnce
+  (pure bounded `REG_SZ`/`REG_EXPAND_SZ` and `StartupApproved`
+  decoders over raw values from the capped `advapi32` FFI
+  reader/writer), honest unsupported/skipped reporting.
+- `src/startup_binary.rs` — binary startup formats: `bplist00`
+  reader/writer (budgeted, duplicate-key refusing, round-trip
+  verified) for binary LaunchAgents, and the MS-SHLLINK
+  `.lnk` parser (IDList, LinkInfo local/network, StringData,
+  extra-data environment/icon blocks) for Startup-folder
+  shortcut targets.
 - `src/resource.rs` — Resource Monitor model: strict
   `/proc/net/dev` + `/proc/diskstats` parsers (malformed rows drop
   whole), the Windows counter mapping, per-source availability
@@ -332,7 +381,8 @@ rates, unmeasured = null), `usage_history` (recorded
 per-app usage, names only) and `history_series` (recorded
 system series, gaps counted) are read-only bus verbs, as is
 `list_startup_apps` (Exec lines still need the cmdline
-grant). There is no agent verb to clear history or toggle
+grant; each row carries its mechanism `kind`, e.g.
+LaunchAgent vs LaunchDaemon vs Windows registry Run). There is no agent verb to clear history or toggle
 recording — that stays a human action in the History tab. Suspend/resume and priority set/step are separate
 default-off grants (`can_suspend`/`can_priority`; `can_kill`
 implies both, never the converse), each confirmation-gated

@@ -816,7 +816,15 @@ pub mod text_sizing {
         if payload.chars().count() > MAX_PAYLOAD_CHARS {
             return None;
         }
-        let rest = payload.strip_prefix("66;").unwrap_or(payload);
+        // One OSC grammar: `066;…` is OSC 66 (proof round
+        // 4); a bare metadata payload has no command number
+        // and is taken as-is, but a *different* command
+        // number is refused rather than reinterpreted.
+        let rest = match crate::proof2::split_osc_command(payload) {
+            Some((66, rest)) => rest,
+            Some(_) => return None,
+            None => payload,
+        };
         let (metadata, text) = rest.split_once(';')?;
         if metadata.chars().count() > MAX_METADATA_CHARS {
             return None;
@@ -824,7 +832,10 @@ pub mod text_sizing {
         if text.chars().count() > MAX_TEXT_CHARS {
             return None;
         }
-        if text.chars().any(|ch| ch.is_control()) {
+        if text
+            .chars()
+            .any(|ch| ch.is_control() || crate::proof3::is_spoof_format(ch))
+        {
             return None;
         }
         let mut sizing = TextSizing::default();
@@ -865,7 +876,9 @@ pub mod text_sizing {
     pub fn encode(sizing: &TextSizing, text: &str) -> Option<Vec<u8>> {
         if !sizing.validate()
             || text.chars().count() > MAX_TEXT_CHARS
-            || text.chars().any(|ch| ch.is_control())
+            || text
+                .chars()
+                .any(|ch| ch.is_control() || crate::proof3::is_spoof_format(ch))
         {
             return None;
         }
@@ -2727,9 +2740,14 @@ pub mod legacy_keys {
                 format!("\x1b[{code}~").into_bytes()
             });
         }
-        // Keypad.
+        // Keypad. Modified keypad keys have no legacy form:
+        // emitting the bare literal would drop the modifier
+        // (Ctrl+keypad-Enter became plain Enter, proof 12).
         if let Some(final_byte) = keypad_ss3(key) {
-            if modes.application_keypad && !modified {
+            if modified {
+                return None;
+            }
+            if modes.application_keypad {
                 return Some(vec![0x1b, b'O', final_byte]);
             }
             // Numeric keypad (or modified): the literal.

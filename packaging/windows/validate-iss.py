@@ -160,6 +160,40 @@ def unquote(value):
     return value
 
 
+def quote_problem(line):
+    """Why an entry line's double quotes break ISCC, or None.
+
+    Inno Setup has no backslash escape: a quote inside a quoted
+    value is written doubled (""Open with""), and \\" aborts
+    ISCC with "Mismatched or misplaced quotes" -- which broke
+    the Packaging workflow on main while this validator, whose
+    parser toggled on the stray quote and kept going, passed.
+    A backslash before a closing quote is a legitimate path
+    tail ("{app}\\"), so only \\" followed by value text is
+    the escape attempt. Unbalanced quotes (doubled pairs
+    excepted) are likewise an ISCC abort.
+    """
+    i = 0
+    while i < len(line):
+        if line[i:i + 2] == '\\"' and \
+                line[i + 2:i + 3] not in ("", ";", " ", "\t"):
+            return ('backslash-escaped quote; Inno doubles quotes '
+                    'inside a value (""...""), it does not '
+                    'backslash-escape them')
+        i += 1
+    in_quote, i = False, 0
+    while i < len(line):
+        if line[i] == '"':
+            if in_quote and line[i + 1:i + 2] == '"':
+                i += 2
+                continue
+            in_quote = not in_quote
+        i += 1
+    if in_quote:
+        return "unbalanced double quotes"
+    return None
+
+
 def parse_entry(line):
     """'Name: \"x\"; Flags: fixed' -> {'name': 'x', 'flags': 'fixed'}
 
@@ -208,6 +242,7 @@ class Validator:
         self.require_binaries = require_binaries
         self.problems = []
         self.defines = {}
+        self.define_lines = {}
         self.sections = {}      # name -> [(lineno, line)]
         self.section_order = []
         self.build_outputs = []  # repo-relative target/release paths
@@ -220,6 +255,7 @@ class Validator:
     # -- parsing -------------------------------------------------
     def parse(self, text):
         current = None
+        conditional_depth = 0
         for lineno, line in logical_lines(text):
             stripped = line.strip()
             if current == "Code":
@@ -227,10 +263,38 @@ class Validator:
                 continue
             if not stripped or stripped.startswith(";"):
                 continue
+            problem = quote_problem(stripped)
+            if problem:
+                self.err(f"line {lineno}: {problem}: {stripped!r}")
             if stripped.startswith(("#ifexist", "#ifndef",
-                                     "#endif", "#error")):
+                                     "#ifdef")):
+                conditional_depth += 1
+                continue
+            if stripped.startswith("#endif"):
+                conditional_depth -= 1
+                if conditional_depth < 0:
+                    self.err(f"line {lineno}: #endif without a "
+                             "conditional")
+                    conditional_depth = 0
+                continue
+            if stripped.startswith("#error"):
                 # Inno preprocessor directives (stub-marker
                 # guard); presence pinned in check_setup.
+                continue
+            if stripped.startswith("#") and \
+                    not stripped.startswith("#define"):
+                self.err(f"line {lineno}: unsupported preprocessor "
+                         f"directive {stripped.split()[0]!r}")
+                continue
+            if conditional_depth:
+                # An entry/section/#define inside #ifexist is
+                # conditional in ISCC; counting it as
+                # unconditional shipped an installer missing
+                # the wrapped binary. Only the stub-marker
+                # #error guard may live inside a conditional.
+                self.err(f"line {lineno}: conditional entry "
+                         f"inside a preprocessor conditional: "
+                         f"{stripped!r}")
                 continue
             if stripped.startswith("#define"):
                 m = re.match(r'#define\s+([A-Za-z_]\w*)\s+(.+)$', stripped)
@@ -241,6 +305,7 @@ class Validator:
                 if name in self.defines:
                     self.err(f"line {lineno}: duplicate #define {name}")
                 self.defines[name] = value
+                self.define_lines[name] = lineno
                 continue
             if stripped.startswith("[") and stripped.endswith("]"):
                 current = stripped[1:-1]
@@ -256,6 +321,9 @@ class Validator:
                          f"{stripped!r}")
                 continue
             self.sections[current].append((lineno, stripped))
+        if conditional_depth:
+            self.err("unclosed preprocessor conditional "
+                     "(missing #endif)")
         for required in ("Setup", "Types", "Components", "Files"):
             if required not in self.sections:
                 self.err(f"missing required section [{required}]")
@@ -271,6 +339,15 @@ class Validator:
             if m.group(1) not in self.defines:
                 self.err(f"line {lineno}: unknown define "
                          f"{{#{m.group(1)}}}")
+                return value
+            if self.define_lines.get(m.group(1), 0) > lineno:
+                # ISCC's preprocessor is sequential: collecting
+                # every #define first let use-before-define
+                # resolve from a later definition.
+                self.err(f"line {lineno}: define "
+                         f"{{#{m.group(1)}}} used before its "
+                         f"#define on line "
+                         f"{self.define_lines[m.group(1)]}")
                 return value
             value = value[:m.start()] + self.defines[m.group(1)] + \
                 value[m.end():]

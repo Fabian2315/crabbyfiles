@@ -1015,41 +1015,69 @@ pub fn redact_summary(text: &str) -> String {
         "authorization",
         "credential",
     ];
-    let mut out = String::with_capacity(text.len().min(200));
-    let mut words = text.split_whitespace().peekable();
-    while let Some(word) = words.next() {
+    // Find a secret key in a word (option `--password=`,
+    // JSON `{"password":"`, plain `password=`) and the byte
+    // index just past its `=`/`:` separator, if any.
+    fn secret_sep(word: &str) -> Option<usize> {
+        let lower = word.to_ascii_lowercase();
+        for key in SECRET_KEYS {
+            if let Some(pos) = lower.find(key) {
+                let rest = &word[pos + key.len()..];
+                let rest = rest.trim_start_matches(['"', '\'']);
+                if let Some(sep) = rest.chars().next().filter(|c| *c == '=' || *c == ':') {
+                    return Some(word.len() - rest.len() + sep.len_utf8());
+                }
+            }
+        }
+        None
+    }
+    fn is_secret_key_word(word: &str) -> bool {
+        let cleaned = word
+            .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | '[' | ']' | ',' | '-'))
+            .to_ascii_lowercase();
+        SECRET_KEYS.contains(&cleaned.as_str())
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+        i += 1;
         if !out.is_empty() {
             out.push(' ');
         }
-        let lower = word.to_ascii_lowercase();
-        if lower == "bearer" {
+        if word.eq_ignore_ascii_case("bearer") {
             out.push_str(word);
-            if words.next().is_some() {
+            if i < words.len() {
+                i += 1;
                 out.push_str(" [redacted]");
             }
             continue;
         }
-        let masked = SECRET_KEYS
-            .iter()
-            .any(|k| lower.starts_with(&format!("{k}=")) || lower.starts_with(&format!("{k}:")));
-        if masked {
-            let sep = word.find(['=', ':']).unwrap_or(word.len());
-            out.push_str(&word[..=sep.min(word.len().saturating_sub(1))]);
-            if word.ends_with(':') {
-                out.push_str(" [redacted]");
-                // `key: value` form: swallow the following value,
-                // including a `Bearer <token>` pair.
-                if let Some(next) = words.next() {
-                    if next.eq_ignore_ascii_case("bearer") {
-                        let _ = words.next();
-                    }
-                }
+        if let Some(sep_end) = secret_sep(word) {
+            out.push_str(&word[..sep_end]);
+            out.push_str(if sep_end == word.len() {
+                " [redacted]"
             } else {
-                out.push_str("[redacted]");
+                "[redacted]"
+            });
+            // `key:` / `key=` with the value as the next word.
+            if sep_end == word.len() && i < words.len() {
+                if words[i].eq_ignore_ascii_case("bearer") {
+                    i += 1;
+                }
+                i += 1;
             }
-        } else {
-            out.push_str(word);
+            continue;
         }
+        if is_secret_key_word(word) && i + 1 < words.len() && matches!(words[i], "=" | ":") {
+            // Spaced assignment: `password = hunter2`.
+            out.push_str(word);
+            out.push_str("=[redacted]");
+            i += 2;
+            continue;
+        }
+        out.push_str(word);
         if out.chars().count() >= 160 {
             break;
         }
@@ -2508,8 +2536,17 @@ impl PrivacySecuritySettings {
         self.activity.retention_days = self.activity.retention_days.clamp(1, 365);
         self.activity.max_entries = self.activity.max_entries.clamp(10, 5000);
         self.auto_lock_minutes = self.auto_lock_minutes.min(240);
-        // App grants: drop invalid ids, last duplicate wins, strip
-        // stray scopes, downgrade unscoped file allows to Ask.
+        // App grants: drop invalid ids, strip stray scopes,
+        // downgrade unscoped file allows to Ask. Duplicates
+        // merge most-restrictively: an appended `allow` must
+        // never override an earlier `deny` for the same grant.
+        fn rank(d: Decision) -> u8 {
+            match d {
+                Decision::Deny => 0,
+                Decision::Ask => 1,
+                Decision::Allow => 2,
+            }
+        }
         let mut kept: Vec<AppGrant> = Vec::new();
         for mut g in std::mem::take(&mut self.app_grants) {
             if !valid_app_id(&g.app_id) {
@@ -2523,20 +2560,41 @@ impl PrivacySecuritySettings {
             {
                 g.decision = Decision::Ask;
             }
-            kept.retain(|k: &AppGrant| !(k.app_id == g.app_id && k.kind == g.kind));
-            kept.push(g);
+            if let Some(existing) = kept
+                .iter_mut()
+                .find(|k| k.app_id == g.app_id && k.kind == g.kind)
+            {
+                if rank(g.decision) < rank(existing.decision) {
+                    *existing = g;
+                }
+            } else {
+                kept.push(g);
+            }
         }
         kept.sort_by(|a, b| a.app_id.cmp(&b.app_id).then(a.kind.key().cmp(b.kind.key())));
         self.app_grants = kept;
-        // Agent grants: last duplicate wins; critical standing
-        // allows downgrade to Ask.
+        // Agent grants: duplicates merge most-restrictively;
+        // critical standing allows downgrade to Ask.
+        fn agent_rank(d: AgentDecision) -> u8 {
+            match d {
+                AgentDecision::Deny => 0,
+                AgentDecision::Ask => 1,
+                AgentDecision::AllowOnce => 2,
+                AgentDecision::Allow => 3,
+            }
+        }
         let mut kept: Vec<AgentGrant> = Vec::new();
         for mut g in std::mem::take(&mut self.agent_grants) {
             if g.decision == AgentDecision::Allow && g.capability.standing_allow_forbidden() {
                 g.decision = AgentDecision::Ask;
             }
-            kept.retain(|k: &AgentGrant| k.capability != g.capability);
-            kept.push(g);
+            if let Some(existing) = kept.iter_mut().find(|k| k.capability == g.capability) {
+                if agent_rank(g.decision) < agent_rank(existing.decision) {
+                    *existing = g;
+                }
+            } else {
+                kept.push(g);
+            }
         }
         kept.sort_by_key(|g| g.capability.key());
         self.agent_grants = kept;
@@ -2582,7 +2640,10 @@ impl PrivacySecuritySettings {
     pub fn parse_config(text: &str, now_unix: i64) -> (Self, Vec<Issue>) {
         let mut s = Self::default();
         let mut issues = Vec::new();
-        for (lineno, raw) in text.lines().enumerate() {
+        // First value wins for scalar keys: an appended
+        // duplicate must not weaken an earlier strict value.
+        let mut seen_scalars: Vec<String> = Vec::new();
+        for (lineno, raw) in text.lines().take(8192).enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -2595,6 +2656,16 @@ impl PrivacySecuritySettings {
                 continue;
             };
             let (key, value) = (key.trim(), value.trim());
+            if key != "app_permission" && key != "agent_permission" {
+                if seen_scalars.iter().any(|k| k == key) {
+                    issues.push(Issue::warn(
+                        "config-duplicate-key",
+                        format!("duplicate {key} ignored; first value wins"),
+                    ));
+                    continue;
+                }
+                seen_scalars.push(key.to_string());
+            }
             let bool_field = |slot: &mut bool, issues: &mut Vec<Issue>| match parse_bool(value) {
                 Some(b) => *slot = b,
                 None => issues.push(Issue::warn(
@@ -2713,6 +2784,14 @@ impl PrivacySecuritySettings {
                         })
                     })();
                     match parsed {
+                        // A persisted allow_once would resurrect a
+                        // one-time grant on every reload; refuse it.
+                        Some(g) if g.decision == AgentDecision::AllowOnce => {
+                            issues.push(Issue::warn(
+                                "config-allow-once-not-persisted",
+                                format!("agent_permission={value:?} ignored: allow_once is never persisted"),
+                            ));
+                        }
                         Some(g) => s.agent_grants.push(g),
                         None => issues.push(Issue::warn(
                             "config-invalid-agent-permission",
@@ -3442,35 +3521,38 @@ not a config line
         assert_eq!(s.activity.retention_days, 1);
         assert_eq!(s.activity.max_entries, 10);
         assert_eq!(s.auto_lock_minutes, 240);
-        // Invalid app dropped; duplicate last-wins keeps full_disk
-        // (warned, not silently narrowed); stray scope stripped.
+        // Invalid app dropped; duplicate grants merge
+        // most-restrictively (proof12: appended full_disk
+        // cannot widen the first grant); stray scope stripped.
         assert_eq!(s.app_grants().len(), 2);
         let files = s
             .app_grants()
             .iter()
             .find(|g| g.app_id == "org.example.Files")
             .unwrap();
-        assert_eq!(files.scope, Some(FileScope::FullDisk));
+        assert_eq!(files.scope, None);
         let cam = s
             .app_grants()
             .iter()
             .find(|g| g.app_id == "org.example.Cam")
             .unwrap();
         assert_eq!(cam.scope, None);
-        // Critical standing allow downgraded to ask; allow_once kept.
+        // Critical standing allow downgraded to ask; persisted
+        // allow_once refused (proof12), so spend asks.
         assert_eq!(
             s.agent_decision(AgentCapability::DeleteFiles, NOW),
             AgentDecision::Ask
         );
         assert_eq!(
             s.agent_decision(AgentCapability::SpendMoney, NOW),
-            AgentDecision::AllowOnce
+            AgentDecision::Deny
         );
         for code in [
             "telemetry-locked",
             "config-invalid-bool",
             "invalid-app-id",
             "files-full-disk",
+            "config-allow-once-not-persisted",
             "agent-standing-allow-forbidden",
             "config-unknown-key",
             "config-malformed-line",
@@ -4339,5 +4421,47 @@ mod executor_tests {
         let out = apply_privacy_with(&MockRunner::new(), OsKind::Other, &s);
         assert_eq!(out.status, HostStatus::Refused);
         assert!(out.attempted.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_duplicate_grants_most_restrictive_and_allow_once_not_persisted() {
+        let text = "security.require_password_on_wake=true\nsecurity.require_password_on_wake=false\napp_permission=org.example.Cam:camera:deny\napp_permission=org.example.Cam:camera:allow\nagent_permission=network:deny\nagent_permission=network:allow\nagent_permission=spend_money:allow_once\n";
+        let (s, _) = PrivacySecuritySettings::parse_config(text, 1_700_000_000);
+        assert!(
+            s.require_password_on_wake,
+            "appended scalar weakened policy"
+        );
+        let cam = s
+            .app_grants()
+            .iter()
+            .find(|g| g.app_id == "org.example.Cam")
+            .unwrap();
+        assert_eq!(cam.decision, Decision::Deny, "appended grant overrode deny");
+        assert_eq!(
+            s.agent_decision(AgentCapability::NetworkAccess, 1_700_000_000),
+            AgentDecision::Deny
+        );
+        assert_ne!(
+            s.agent_decision(AgentCapability::SpendMoney, 1_700_000_000),
+            AgentDecision::AllowOnce,
+            "persisted allow_once resurrected"
+        );
+    }
+    #[test]
+    fn proof12_redact_summary_spaced_json_option_forms() {
+        for text in [
+            "password = hunter2",
+            "{\"password\":\"hunter2\"}",
+            "--password=hunter2",
+            "token: hunter2",
+        ] {
+            let out = redact_summary(text);
+            assert!(!out.contains("hunter2"), "{text:?} leaked as {out:?}");
+        }
     }
 }

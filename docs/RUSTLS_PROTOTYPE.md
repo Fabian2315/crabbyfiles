@@ -49,8 +49,8 @@ summary lives in `docs/DEPENDENCY_AUDIT.md` ("Step 2 status").
 - reuses the shipped client's trust anchors for parity:
   `roots_from_foundation`/`system_roots` convert
   `foundation::tls_client::RootStore` (same `$SSL_CERT_FILE` /
-  Unix bundle discovery), so the prototype trusts exactly what
-  the shipped path trusts;
+  Windows `ROOT` store / Unix bundle discovery), so the
+  prototype trusts exactly what the shipped path trusts;
 - includes a manual interop probe
   (`cargo run --manifest-path crates/tls-rustls/Cargo.toml
   --features prototype --example probe -- <host> <port> [ca.pem]`)
@@ -131,12 +131,13 @@ are C/assembly and out under ADR 0002. The pure-Rust options:
    own audit caveats in `docs/DEPENDENCY_AUDIT.md`. Gate: a
    non-pre release with the warning removed, or our own reviewed
    glue, plus a fuzzing pass over the handshake surface.
-2. **Root-store loading on Windows/macOS.** The prototype (like
-   the shipped client) only reads Unix PEM bundles /
-   `$SSL_CERT_FILE`. A default switch needs native root loading
-   (or a bundled-roots decision) per platform — this is also a
-   pre-existing shipped-client gap the migration should fix, not
-   inherit silently.
+2. **Root-store loading on macOS.** Windows now loads native
+   roots (the `ROOT` certificate store via CryptoAPI, in the
+   shipped client's `RootStore::from_system`, which the
+   prototype reuses). macOS still reads the Unix PEM bundle
+   paths / `$SSL_CERT_FILE` (`/etc/ssl/cert.pem` exists there
+   but is not the Keychain trust store); a default switch needs
+   native macOS root loading or a bundled-roots decision.
 3. **No post-quantum key exchange** (no X25519MLKEM768; groups
    are X25519/P-256/P-384). Browsers and aws-lc-rs rustls offer
    the hybrid by default now. Decide whether that is a launch

@@ -56,8 +56,8 @@ pub use widgets::{Button, ButtonState, Label, Node, TextField, Widget};
 
 pub use a11y_settings::{
     AccessibilitySettings, ContrastMode, FocusIndicator, HighContrastTheme, KeyFilter,
-    KeyFilterState, Modifier, Preference, SettingsChange, StickyKeys, StickyState,
-    SystemPreferences, TextSizePreset,
+    KeyFilterState, Modifier, Preference, ResolvedAccessibility, SettingsChange, StickyKeys,
+    StickyState, SystemPreferences, TextSizePreset,
 };
 pub use focus_nav::{
     FocusChange, FocusEntry, FocusModality, FocusReason, FocusRegistry, GroupId, NavDirection,

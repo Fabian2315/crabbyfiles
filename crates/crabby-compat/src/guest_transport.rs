@@ -1224,16 +1224,39 @@ pub fn bind_guest_socket(
     }
 }
 
-/// `(dev, ino)` identity of the plain socket at `path`, for
-/// pinning at bind time and proving at removal time that the
-/// path still names the socket this process bound.
+/// Identity of the plain socket at `path`, for pinning at
+/// bind time and proving at removal time that the path still
+/// names the socket this process bound:
+/// `(dev, ino, ctime, ctime_nsec, mtime, mtime_nsec, len,
+/// mode)`. `(dev, ino)` alone is not enough: filesystems
+/// such as ext4 promptly reuse a freed inode for the next
+/// file created in the same directory, so a foreign socket
+/// swapped onto the path can carry the very inode we pinned.
+/// The timestamps (nanosecond ctime/mtime of the original
+/// bind) distinguish that incarnation; any later chmod/touch
+/// of our own socket also changes them and simply leaves the
+/// socket in place, which is the safe direction.
 #[cfg(unix)]
-pub fn guest_socket_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+pub type GuestSocketIdentity = (u64, u64, i64, i64, i64, i64, u64, u32);
+
+#[cfg(unix)]
+pub fn guest_socket_identity(path: &std::path::Path) -> Option<GuestSocketIdentity> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     std::fs::symlink_metadata(path)
         .ok()
         .filter(|m| !m.file_type().is_symlink() && m.file_type().is_socket())
-        .map(|m| (m.dev(), m.ino()))
+        .map(|m| {
+            (
+                m.dev(),
+                m.ino(),
+                m.ctime(),
+                m.ctime_nsec(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.len(),
+                m.mode(),
+            )
+        })
 }
 
 /// Remove a socket this process bound, only while it still
@@ -1241,7 +1264,10 @@ pub fn guest_socket_identity(path: &std::path::Path) -> Option<(u64, u64)> {
 /// anything else) swapped onto the path during a long serve
 /// is left exactly as found.
 #[cfg(unix)]
-pub fn remove_guest_socket_if_unchanged(path: &std::path::Path, identity: Option<(u64, u64)>) {
+pub fn remove_guest_socket_if_unchanged(
+    path: &std::path::Path,
+    identity: Option<GuestSocketIdentity>,
+) {
     if identity.is_some() && guest_socket_identity(path) == identity {
         remove_guest_socket(path);
     }
