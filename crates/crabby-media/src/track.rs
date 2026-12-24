@@ -37064,4 +37064,347 @@ mod proof223b_tests {
             .collect();
         assert!(bad.is_empty(), "PNG eXIf JPEGTables cases wrong: {bad:?}");
     }
+    #[test]
+    fn proof284_heif_icc_private_mab_pseq_named_scrn_rcs2() {
+        // A private tag carrying a defined element
+        // type states that type's form (proof282/283):
+        // mAB/mBA as the transform tags state them
+        // (channels 1..=15, reserved zero, B curves
+        // always, A iff CLUT, M iff matrix, curve
+        // counts by stage, zero padding) with no
+        // channel agreement; pseq as the sequence tag
+        // states it; ncl2/ncol as the named-colour
+        // tags state them (ncl2 device coordinates
+        // for the profile's channels); scrn as the
+        // screening tag states it (the profile's
+        // channel count); rcs2 as resp states it
+        // (header channel count, at least one
+        // measurement type).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.push((b"zzzz", element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let ncol = |vendor: u32, count: u32, name: &[u8]| {
+            let mut e = b"ncol".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&vendor.to_be_bytes());
+            e.extend_from_slice(&count.to_be_bytes());
+            e.resize(80, 0);
+            e.extend_from_slice(name);
+            e.resize(80 + 38 * count as usize, 0);
+            e
+        };
+        let scrn = |flag: u32, count: u32, freq: u32, angle: u32, spot: u32| {
+            let mut e = b"scrn".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&flag.to_be_bytes());
+            e.extend_from_slice(&count.to_be_bytes());
+            for _ in 0..count {
+                e.extend_from_slice(&freq.to_be_bytes());
+                e.extend_from_slice(&angle.to_be_bytes());
+                e.extend_from_slice(&spot.to_be_bytes());
+            }
+            e
+        };
+        let rcs2 = |channels: u16, measurements: u16| {
+            let mut e = b"rcs2".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&channels.to_be_bytes());
+            e.extend_from_slice(&measurements.to_be_bytes());
+            e.extend_from_slice(&[0; 16]);
+            e
+        };
+        for (element, label) in [
+            (
+                p235_lut(b"mAB ", 2, 1, &[(0, p235_curves(1))]),
+                "pin: private mAB 2x1 no agreement",
+            ),
+            (
+                p235_lut(b"mBA ", 1, 2, &[(0, p235_curves(1))]),
+                "pin: private mBA 1x2 no agreement",
+            ),
+            (
+                p235_lut(
+                    b"mAB ",
+                    3,
+                    3,
+                    &[
+                        (0, p235_curves(3)),
+                        (3, p235_clut(&[2, 2, 2], 1, 3)),
+                        (4, p235_curves(3)),
+                    ],
+                ),
+                "pin: private mAB CLUT stages",
+            ),
+            (p236_pseq(), "pin: private pseq one entry"),
+            (p236_ncl2(), "pin: private ncl2 one colour"),
+            (ncol(0, 1, b"red"), "pin: private ncol one colour"),
+            (
+                scrn(1, 3, 0x3C_0000, 45 << 16, 2),
+                "pin: private scrn stated screens",
+            ),
+            (scrn(0, 3, 0, 0, 0), "pin: private scrn defaults"),
+            (rcs2(3, 1), "pin: private rcs2 header"),
+        ] {
+            add(&extra(element), true, label);
+        }
+        let mut mab_inputs_zero = p235_lut(b"mAB ", 3, 3, &[(0, p235_curves(3))]);
+        mab_inputs_zero[8] = 0;
+        let mut mab_outputs_16 = p235_lut(b"mAB ", 3, 3, &[(0, p235_curves(3))]);
+        mab_outputs_16[9] = 16;
+        let mut mab_reserved = p235_lut(b"mAB ", 3, 3, &[(0, p235_curves(3))]);
+        mab_reserved[10] = 1;
+        let mut mab_trailing = p235_lut(b"mAB ", 3, 3, &[(0, p235_curves(3))]);
+        mab_trailing.extend_from_slice(&[1, 0, 0, 0]);
+        let mut pseq_count_zero = p236_pseq();
+        pseq_count_zero[8..12].copy_from_slice(&0u32.to_be_bytes());
+        let mut pseq_count_two = p236_pseq();
+        pseq_count_two[8..12].copy_from_slice(&2u32.to_be_bytes());
+        let mut pseq_trailing = p236_pseq();
+        pseq_trailing.extend_from_slice(&[0; 4]);
+        let mut pseq_bad_tech = p236_pseq();
+        pseq_bad_tech[28..32].copy_from_slice(b"zzzz");
+        let mut ncl2_vendor = p236_ncl2();
+        ncl2_vendor[8..12].copy_from_slice(&2u32.to_be_bytes());
+        let mut ncl2_count_zero = p236_ncl2();
+        ncl2_count_zero[12..16].copy_from_slice(&0u32.to_be_bytes());
+        let mut ncl2_empty_name = p236_ncl2();
+        ncl2_empty_name[80..83].copy_from_slice(&[0; 3]);
+        let mut ncl2_truncated = p236_ncl2();
+        ncl2_truncated.truncate(ncl2_truncated.len() - 4);
+        let mut ncol_truncated = ncol(0, 1, b"red");
+        ncol_truncated.truncate(ncol_truncated.len() - 4);
+        let mut scrn_trailing = scrn(1, 3, 0x3C_0000, 45 << 16, 2);
+        scrn_trailing.extend_from_slice(&[0; 4]);
+        let mut rcs2_truncated = rcs2(3, 1);
+        rcs2_truncated.truncate(8);
+        for (element, label) in [
+            (mab_inputs_zero, "private mAB inputs zero"),
+            (mab_outputs_16, "private mAB outputs 16"),
+            (mab_reserved, "private mAB reserved byte"),
+            (p235_lut(b"mAB ", 3, 3, &[]), "private mAB no stages"),
+            (
+                p235_lut(b"mAB ", 3, 3, &[(0, p235_curves(2))]),
+                "private mAB two B curves for 3 outputs",
+            ),
+            (
+                p235_lut(b"mAB ", 3, 3, &[(0, p235_curves(3)), (4, p235_curves(3))]),
+                "private mAB A curves without CLUT",
+            ),
+            (
+                p235_lut(b"mBA ", 3, 3, &[(0, p235_curves(2))]),
+                "private mBA two B curves for 3 inputs",
+            ),
+            (mab_trailing, "private mAB trailing garbage"),
+            (pseq_count_zero, "private pseq count zero"),
+            (pseq_count_two, "private pseq count past entries"),
+            (pseq_trailing, "private pseq trailing bytes"),
+            (pseq_bad_tech, "private pseq unassigned technology"),
+            (ncl2_vendor, "private ncl2 vendor flag two"),
+            (ncl2_count_zero, "private ncl2 count zero"),
+            (ncl2_empty_name, "private ncl2 empty name"),
+            (ncl2_truncated, "private ncl2 truncated"),
+            (ncol(2, 1, b"red"), "private ncol vendor flag two"),
+            (ncol(0, 0, b""), "private ncol count zero"),
+            (ncol(0, 1, b""), "private ncol empty name"),
+            (ncol_truncated, "private ncol truncated"),
+            (scrn(2, 3, 0x3C_0000, 45 << 16, 2), "private scrn flag two"),
+            (scrn(1, 2, 0x3C_0000, 45 << 16, 2), "private scrn count two"),
+            (scrn(1, 3, 0, 45 << 16, 2), "private scrn stated freq zero"),
+            (
+                scrn(1, 3, 0x3C_0000, 360 << 16, 2),
+                "private scrn angle 360",
+            ),
+            (
+                scrn(1, 3, 0x3C_0000, 45 << 16, 8),
+                "private scrn spot eight",
+            ),
+            (scrn_trailing, "private scrn trailing bytes"),
+            (rcs2(2, 1), "private rcs2 channels two"),
+            (rcs2(3, 0), "private rcs2 no measurement types"),
+            (rcs2_truncated, "private rcs2 header truncated"),
+        ] {
+            add(&extra(element), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC private mAB/pseq/named/scrn/rcs2 cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof284_png_exif_jpeg_tables_segment_internals() {
+        // JPEGTables (proof283) segment payloads state
+        // the table forms a JPEG stream states
+        // (jpeg_value_exact): DQT whole tables (pq
+        // 0/1, tq 0..=3, 64 values of pq+1 bytes),
+        // DHT whole tables (class 0/1, id 0..=3, 16
+        // count bytes stating at most 256 symbols
+        // whole in the segment), DRI exactly its
+        // two-byte restart interval. DAC internals
+        // are not pinned anywhere in-repo and stay
+        // length-only.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let exif = |entries: &[Vec<u8>]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d
+        };
+        let seg = |marker: u8, payload: &[u8]| {
+            let mut s = vec![0xFF, marker];
+            s.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            s.extend_from_slice(payload);
+            s
+        };
+        let stream = |segments: &[Vec<u8>]| {
+            let mut t = vec![0xFF, 0xD8];
+            for s in segments {
+                t.extend_from_slice(s);
+            }
+            t.extend_from_slice(&[0xFF, 0xD9]);
+            t
+        };
+        let dqt = |head: u8, values: usize| {
+            let mut p = vec![head];
+            p.resize(1 + values, 16);
+            seg(0xDB, &p)
+        };
+        let dht = |head: u8, counts: [u8; 16], symbols: usize| {
+            let mut p = vec![head];
+            p.extend_from_slice(&counts);
+            p.resize(17 + symbols, 0);
+            seg(0xC4, &p)
+        };
+        let mut counts = [0u8; 16];
+        counts[1] = 2;
+        // One-entry IFD0 ends at 26.
+        let stated = |bytes: &[u8]| {
+            let mut d = exif(&[entry(0x015B, 7, bytes.len() as u32, 26u32.to_le_bytes())]);
+            d.extend_from_slice(bytes);
+            rgb(d)
+        };
+        for (bytes, label) in [
+            (stream(&[dqt(0x00, 64)]), "pin: JPEGTables DQT 8-bit"),
+            (stream(&[dqt(0x13, 128)]), "pin: JPEGTables DQT 16-bit tq3"),
+            (
+                stream(&[seg(
+                    0xDB,
+                    &[&[0u8][..], &[16u8; 64][..], &[1], &[16u8; 64][..]].concat(),
+                )]),
+                "pin: JPEGTables DQT two tables one segment",
+            ),
+            (stream(&[dht(0x00, counts, 2)]), "pin: JPEGTables DHT DC"),
+            (
+                stream(&[dht(0x13, counts, 2)]),
+                "pin: JPEGTables DHT AC id3",
+            ),
+            (
+                stream(&[seg(0xDD, &[0x00, 0x08]), dqt(0x00, 64)]),
+                "pin: JPEGTables DRI interval",
+            ),
+            (
+                stream(&[seg(0xCC, &[0x00, 0x10]), dqt(0x00, 64)]),
+                "pin: JPEGTables DAC length-only",
+            ),
+        ] {
+            add(&stated(&bytes), true, label);
+        }
+        let mut many_counts = [0u8; 16];
+        many_counts[0] = 255;
+        many_counts[1] = 2;
+        for (bytes, label) in [
+            (stream(&[dqt(0x20, 192)]), "JPEGTables DQT pq two"),
+            (stream(&[dqt(0x04, 64)]), "JPEGTables DQT tq four"),
+            (stream(&[dqt(0x00, 32)]), "JPEGTables DQT table truncated"),
+            (stream(&[dqt(0x00, 65)]), "JPEGTables DQT extra byte"),
+            (stream(&[seg(0xDB, &[])]), "JPEGTables DQT empty"),
+            (stream(&[dht(0x20, counts, 2)]), "JPEGTables DHT class two"),
+            (stream(&[dht(0x04, counts, 2)]), "JPEGTables DHT id four"),
+            (
+                stream(&[dht(0x00, counts, 1)]),
+                "JPEGTables DHT symbols truncated",
+            ),
+            (stream(&[dht(0x00, counts, 3)]), "JPEGTables DHT extra byte"),
+            (stream(&[seg(0xC4, &[])]), "JPEGTables DHT empty"),
+            (
+                stream(&[dht(0x00, many_counts, 257)]),
+                "JPEGTables DHT 257 symbols",
+            ),
+            (stream(&[seg(0xDD, &[0x08])]), "JPEGTables DRI one byte"),
+            (
+                stream(&[seg(0xDD, &[0x00, 0x08, 0x00, 0x08])]),
+                "JPEGTables DRI four bytes",
+            ),
+            (stream(&[seg(0xDD, &[])]), "JPEGTables DRI empty"),
+        ] {
+            add(&stated(&bytes), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf JPEGTables internals cases wrong: {bad:?}"
+        );
+    }
 }
