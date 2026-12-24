@@ -165,8 +165,9 @@ pub enum AdaptiveMethod {
 }
 
 /// Adaptive threshold: white where `luma > local_mean -
-/// offset`. `offset` may be negative (stricter). Radius is
-/// clamped to [`MAX_ADAPTIVE_RADIUS`]; windows shrink at
+/// offset`. `offset` may be negative (stricter). Radius
+/// must be in 1..=[`MAX_ADAPTIVE_RADIUS`] and offset in
+/// -255..=255 (out-of-range refuses); windows shrink at
 /// borders rather than padding.
 pub fn adaptive_threshold(
     canvas: &Canvas,
@@ -174,10 +175,10 @@ pub fn adaptive_threshold(
     offset: f32,
     method: AdaptiveMethod,
 ) -> Option<Canvas> {
-    if !usable(canvas) {
+    if !usable(canvas) || radius == 0 || radius > MAX_ADAPTIVE_RADIUS {
         return None;
     }
-    let radius = radius.clamp(1, MAX_ADAPTIVE_RADIUS) as i32;
+    let radius = radius as i32;
     // Gaussian path is O(pixels x radius) per axis; the
     // Mean path is O(pixels) via the summed-area table.
     if method == AdaptiveMethod::Gaussian
@@ -185,11 +186,9 @@ pub fn adaptive_threshold(
     {
         return None;
     }
-    let offset = if offset.is_finite() {
-        offset.clamp(-255.0, 255.0)
-    } else {
-        0.0
-    };
+    if !(-255.0..=255.0).contains(&offset) {
+        return None;
+    }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
     let lumas: Vec<f32> = canvas.pixels.iter().map(|&p| luma(p)).collect();
     let means: Vec<f32> = match method {
@@ -1024,7 +1023,7 @@ mod tests {
         assert!(connected_components(&bad, 1, false, Connectivity::Four).is_none());
         assert!(distance_transform(&bad, 1, false).is_none());
         let c = Canvas::new(4, 4, 0xffff_ffff);
-        assert!(adaptive_threshold(&c, u32::MAX, f32::NAN, AdaptiveMethod::Mean).is_some());
+        assert!(adaptive_threshold(&c, u32::MAX, f32::NAN, AdaptiveMethod::Mean).is_none());
         // All foreground: distance capped, not inf/nan.
         let (_, max_d) = distance_transform(&c, 128, false).unwrap();
         assert!(max_d.is_finite());

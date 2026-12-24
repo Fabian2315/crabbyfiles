@@ -1813,8 +1813,9 @@ pub fn tile_preview(canvas: &Canvas, cols: u32, rows: u32) -> Option<Canvas> {
     if !consistent(canvas) {
         return None;
     }
-    let cols = cols.clamp(1, 16);
-    let rows = rows.clamp(1, 16);
+    if cols == 0 || rows == 0 || cols > 16 || rows > 16 {
+        return None;
+    }
     let out_w = canvas.width.checked_mul(cols)?;
     let out_h = canvas.height.checked_mul(rows)?;
     if out_w > MAX_CANVAS_DIM

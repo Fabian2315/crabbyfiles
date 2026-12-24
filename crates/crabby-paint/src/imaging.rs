@@ -277,21 +277,25 @@ fn axis_contributions(
 /// transparent pixels can never bleed into the result, and
 /// negative kernel lobes clamp instead of wrapping).
 ///
-/// Returns `None` for an inconsistent source canvas or a
-/// destination/intermediate past [`MAX_RESAMPLE_PIXELS`];
-/// destination dimensions clamp to 1..=[`MAX_CANVAS_DIM`]
-/// as in `Canvas::scaled`.
+/// Returns `None` for an inconsistent source canvas, a
+/// destination outside 1..=[`MAX_CANVAS_DIM`] (refused, as
+/// in `Canvas::scaled`, not clamped), or a
+/// destination/intermediate past [`MAX_RESAMPLE_PIXELS`].
 pub fn scaled_with(
     canvas: &Canvas,
     width: u32,
     height: u32,
     kernel: ResampleKernel,
 ) -> Option<Canvas> {
-    if !is_consistent_canvas(canvas) {
+    if !is_consistent_canvas(canvas)
+        || width == 0
+        || height == 0
+        || width > MAX_CANVAS_DIM
+        || height > MAX_CANVAS_DIM
+    {
         return None;
     }
-    let dw = width.clamp(1, MAX_CANVAS_DIM);
-    let dh = height.clamp(1, MAX_CANVAS_DIM);
+    let (dw, dh) = (width, height);
     if dw as u64 * dh as u64 > MAX_RESAMPLE_PIXELS
         || dw as u64 * canvas.height as u64 > MAX_RESAMPLE_PIXELS
     {
