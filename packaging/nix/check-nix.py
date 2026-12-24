@@ -14,7 +14,18 @@ packaging/nix/package.nix, flake.nix, and the tree:
   X11/XWayland only), and the description makes no
   zero-dependency claim (audited RustCrypto/dalek deps exist);
 - flake.nix callPackages this derivation, exposes it as default,
-  and its app program path names the same binary.
+  and its app program path names the same binary;
+- comments cannot mask drift (every substring pin runs on
+  comment-stripped text: platforms = all with the linux line
+  left in a comment used to pass), src stays the in-tree
+  cleanSource (no fetchurl/fetchgit), doCheck stays on with
+  the workspace test flags, buildInputs/native inputs keep
+  libx11/makeWrapper/util-linux, every install/cp source in
+  postInstall exists whatever its flags, install destinations
+  stay the hicolor/applications/license paths, the wrapper
+  keeps its Vulkan/font/renice suffixes, no second
+  pname/version/mainProgram hides in meta, and the flake's
+  nixpkgs input stays the upstream flake.
 
 Still owed on a real Nix/NixOS host before any nixpkgs submission:
 `nix build` + `nix flake check` and a run of the wrapped binary.
@@ -71,6 +82,32 @@ def field(text, name):
     return m.group(1) if m else None
 
 
+def strip_comments(text):
+    """Drop Nix/shell # comments (outside double-quoted
+    strings) so a pinned line left in a comment cannot mask
+    the drifted line above it. The '' shell strings in
+    postInstall carry # comments too; stripping those is
+    exactly what the substring pins want."""
+    out = []
+    for line in text.splitlines():
+        in_str = False
+        cut = len(line)
+        i = 0
+        while i < len(line):
+            c = line[i]
+            if c == "\\" and in_str:
+                i += 2
+                continue
+            if c == '"':
+                in_str = not in_str
+            elif c == "#" and not in_str:
+                cut = i
+                break
+            i += 1
+        out.append(line[:cut])
+    return "\n".join(out)
+
+
 def main():
     ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--root", default=str(
@@ -96,8 +133,8 @@ def main():
     if errors:
         print("\n".join(errors))
         return 1
-    pkg = read_text_bounded(pkg_path)
-    flake = read_text_bounded(flake_path)
+    pkg = strip_comments(read_text_bounded(pkg_path))
+    flake = strip_comments(read_text_bounded(flake_path))
     cargo = read_text_bounded(cargo_path)
 
     def cargo_field(name):
@@ -117,6 +154,37 @@ def main():
         err(f"cargoBuildFlags {flags} != [--package {cargo_name}]")
     if "cargoLock.lockFile = ../../Cargo.lock;" not in pkg:
         err("cargoLock.lockFile must pin ../../Cargo.lock")
+    # Every pname/version/mainProgram occurrence, not the
+    # first: a second version hiding in meta used to pass.
+    for name, want in (("pname", cargo_name),
+                       ("version", cargo_version)):
+        values = re.findall(rf'^\s*{name}\s*=\s*"([^"]*)"\s*;',
+                            pkg, re.M)
+        if not values or any(v != want for v in values):
+            err(f"every {name} must be {want!r} (got {values})")
+    # Source is the tree itself; a fetched tarball would ship
+    # unaudited code behind the same pname/version.
+    if "src = lib.cleanSource ../..;" not in pkg:
+        err("src must stay lib.cleanSource ../..")
+    for fetcher in ("fetchurl", "fetchgit", "fetchFromGitHub",
+                    "fetchzip", "builtins.fetch"):
+        if fetcher in pkg or fetcher in flake:
+            err(f"{fetcher} fetches unaudited source")
+    # checkPhase must actually run the workspace tests.
+    if re.search(r"doCheck\s*=\s*false", pkg):
+        err("doCheck = false skips the workspace test suite")
+    m = re.search(r'cargoTestFlags\s*=\s*\[(.*?)\]', pkg, re.S)
+    test_flags = re.findall(r'"([^"]*)"', m.group(1)) if m else []
+    if test_flags != ["--workspace"]:
+        err(f"cargoTestFlags {test_flags} != [--workspace]")
+    # Inputs the build/wrapper/test phases rely on.
+    for name, want in (("buildInputs", "libx11"),
+                       ("nativeBuildInputs", "makeWrapper"),
+                       ("nativeCheckInputs", "util-linux")):
+        m = re.search(rf'{name}\s*=\s*\[(.*?)\]', pkg, re.S)
+        inputs = m.group(1).split() if m else []
+        if want not in inputs:
+            err(f"{name} must include {want} (got {inputs})")
 
     # Files postInstall installs must exist; expand the icon-size loop.
     sizes = []
@@ -125,7 +193,14 @@ def main():
         sizes = m.group(1).split()
     if not sizes:
         err("icon size loop not found in postInstall")
-    for src in re.findall(r'install -Dm644 (\S+)', pkg):
+    # Any install/cp, whatever its flags: install -Dm755 or
+    # cp of a missing/foreign file used to escape the
+    # -Dm644-only source scan entirely.
+    install_srcs = re.findall(
+        r'\b(?:install|cp)\s+(?:-\S+\s+)*(\S+)', pkg)
+    if not install_srcs:
+        err("postInstall installs nothing")
+    for src in install_srcs:
         expanded = [src.replace("$size", size) for size in sizes] \
             if "$size" in src else [src]
         for rel in expanded:
@@ -153,7 +228,37 @@ def main():
     desc = field(pkg, "description") or ""
     if re.search(r'zero[- ]depend|no dependencies', desc, re.I):
         err("description revives the false zero-dependency claim")
+    for value in re.findall(r'^\s*mainProgram\s*=\s*"([^"]*)"\s*;',
+                            pkg, re.M):
+        if value != wrapped:
+            err(f"mainProgram {value!r} != wrapped {wrapped!r}")
+    # Install destinations and wrapper suffixes: the desktop
+    # file in $out/bin, or a wrapper without the Vulkan loader
+    # / font / renice paths, is a broken Nix install that
+    # every source-exists check above still passed.
+    for dest in ("$out/share/applications/crabbyfiles.desktop",
+                 "$out/share/icons/hicolor/scalable/apps/"
+                 "crabbyfiles.svg",
+                 "$out/share/licenses/crabbyfiles/LICENSE"):
+        if dest not in pkg:
+            err(f"postInstall must install to {dest}")
+    if not re.search(r"hicolor/\S*size\S*x\S*size\S*/apps/"
+                     r"crabbyfiles\.png", pkg):
+        err("postInstall sized icons must land in "
+            "hicolor/<size>x<size>/apps")
+    for suffix in ("--prefix LD_LIBRARY_PATH",
+                   "vulkan-loader",
+                   "--suffix XDG_DATA_DIRS",
+                   "dejavu_fonts",
+                   "--suffix PATH",
+                   "util-linux"):
+        if suffix not in pkg:
+            err(f"wrapProgram must keep {suffix}")
 
+    if not re.search(r'nixpkgs\.url\s*=\s*'
+                     r'"github:NixOS/nixpkgs/[^"]+";', flake):
+        err("flake.nix nixpkgs input must stay upstream "
+            "github:NixOS/nixpkgs")
     if "callPackage ./packaging/nix/package.nix" not in flake:
         err("flake.nix must callPackage ./packaging/nix/package.nix")
     if "default = crabbyfiles;" not in flake:

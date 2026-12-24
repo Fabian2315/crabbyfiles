@@ -217,6 +217,7 @@ const CONFIG_ENV: &[&str] = &[
     "CRABBY_SESSION_FILE",
     "CRABBY_PLUGINS_DIR",
     "CRABBY_INDEX_FILE",
+    "CRABBY_JOURNAL_FILE",
 ];
 
 fn env_truthy(value: &str) -> bool {

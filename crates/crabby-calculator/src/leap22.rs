@@ -47,7 +47,7 @@
 //! roughly grid spacing rather than analytic; CDS protection is
 //! paid at period ends; image work is 8-bit grayscale only.
 
-use crate::analysis::normal_cdf;
+use crate::analysis::{normal_cdf, normal_inverse_cdf};
 use crate::leap8::SplitMix64;
 use crate::leap9::{window_coefficients, Window};
 use crate::numeric::{fft, Complex};
@@ -84,6 +84,122 @@ fn ok(x: f64) -> Option<f64> {
     fin(x).then_some(x)
 }
 
+/// `exp(log_value)` as a scaled float, so products like
+/// discount * forward mean stay representable when each
+/// factor separately over/underflows (rate = 1000: disc
+/// underflows, forward mean overflows, price is ~spot).
+fn exp_sf(log_value: f64) -> Option<crate::numeric::ScaledFloat> {
+    if log_value.is_nan() {
+        return None;
+    }
+    if log_value < -1e6 {
+        // Underflows past every compensating factor the
+        // callers multiply by (spot/strike/CDF terms).
+        return Some(crate::numeric::ScaledFloat::zero());
+    }
+    if log_value > 1e6 {
+        return Some(crate::numeric::ScaledFloat::from_f64(1.0).shifted(2_000_000));
+    }
+    let k = (log_value / std::f64::consts::LN_2).floor();
+    let mantissa = (log_value - k * std::f64::consts::LN_2).exp();
+    Some(crate::numeric::ScaledFloat::from_f64(mantissa).shifted(k as i64))
+}
+
+/// `exp(log_value)` for a scaled log: rate * years and
+/// log-CDF terms can each pass f64 range while their sum
+/// (the log of a representable price term) does not.
+fn exp_sf_scaled(log_value: crate::numeric::ScaledFloat) -> Option<crate::numeric::ScaledFloat> {
+    use crate::numeric::ScaledFloat;
+    if !log_value.is_finite() {
+        return None;
+    }
+    if log_value.cmp_abs(ScaledFloat::from_f64(1e6)) == std::cmp::Ordering::Less {
+        return exp_sf(log_value.to_f64()?);
+    }
+    if log_value.is_negative() {
+        Some(ScaledFloat::zero())
+    } else {
+        Some(ScaledFloat::from_f64(1.0).shifted(2_000_000))
+    }
+}
+
+/// `ln Phi(z)` as a scaled float. For z <= -10 the Mills
+/// asymptotic series (alternating, terms decreasing until
+/// far past f64 resolution at |z| >= 10) in scaled
+/// arithmetic: Phi(-40) ~ 3.7e-350 underflows f64, but a
+/// compensating discounted face e^800 makes the product
+/// an ordinary price term.
+fn log_normal_cdf_scaled(z: crate::numeric::ScaledFloat) -> crate::numeric::ScaledFloat {
+    use crate::numeric::ScaledFloat;
+    let z_f64 = z.to_f64().unwrap_or(if z.is_negative() {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    });
+    if z_f64 > -10.0 {
+        return ScaledFloat::from_f64(normal_cdf(z_f64.min(40.0)).ln());
+    }
+    // ln Phi(z) = -z^2/2 - ln|z| - (1/2) ln(2 pi)
+    //             + ln(1 - 1/z^2 + 3/z^4 - 15/z^6 + ...)
+    let inv2 = ScaledFloat::from_f64(1.0)
+        .div(z.mul(z))
+        .to_f64()
+        .unwrap_or(0.0);
+    let mut series = 1.0;
+    let mut term = 1.0;
+    for k in 1..100usize {
+        term *= -((2 * k - 1) as f64) * inv2;
+        series += term;
+        if term.abs() < 1e-18 {
+            break;
+        }
+    }
+    z.mul(z).mul_f64(-0.5).sub(ScaledFloat::from_f64(
+        z.ln_abs() + 0.5 * std::f64::consts::TAU.ln() - series.ln(),
+    ))
+}
+
+/// Phi(d2 + sd) - Phi(d2) by composite Simpson on the pdf,
+/// in scaled arithmetic so a pdf past f64 underflow can
+/// still compensate a huge discounted term. Callers gate
+/// on sd < 0.25 and sd * |d2| < 1, the regime where the
+/// two price terms cancel (ATM tiny vol) and where the
+/// pdf varies slowly enough across panels for Simpson.
+fn scaled_cdf_diff(
+    d2: crate::numeric::ScaledFloat,
+    sd: crate::numeric::ScaledFloat,
+) -> Option<crate::numeric::ScaledFloat> {
+    use crate::numeric::ScaledFloat;
+    let panels = 64usize;
+    let pdf = |z: ScaledFloat| {
+        exp_sf_scaled(
+            z.mul(z)
+                .mul_f64(-0.5)
+                .sub(ScaledFloat::from_f64(0.5 * std::f64::consts::TAU.ln())),
+        )
+    };
+    let mut sum = pdf(d2)?.add(pdf(d2.add(sd))?);
+    for i in 1..panels {
+        let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+        let z = d2.add(sd.mul_f64(i as f64 / panels as f64));
+        sum = sum.add(pdf(z)?.mul_f64(weight));
+    }
+    Some(sum.mul(sd).div_f64(3.0 * panels as f64))
+}
+
+/// exp(ln_ratio) - 1 as a scaled float, expm1-accurate
+/// when the ratio is near 1 (the ATM case, where the
+/// difference form's (r - 1) N(d2) term must not round
+/// to 0).
+fn scaled_expm1(ln_ratio: crate::numeric::ScaledFloat) -> Option<crate::numeric::ScaledFloat> {
+    use crate::numeric::ScaledFloat;
+    if ln_ratio.cmp_abs(ScaledFloat::from_f64(0.5)) == std::cmp::Ordering::Less {
+        Some(ScaledFloat::from_f64(ln_ratio.to_f64()?.exp_m1()))
+    } else {
+        Some(exp_sf_scaled(ln_ratio)?.sub(ScaledFloat::from_f64(1.0)))
+    }
+}
+
 fn all_finite(xs: &[f64]) -> bool {
     xs.iter().all(|v| v.is_finite())
 }
@@ -93,22 +209,50 @@ fn norm_pdf(z: f64) -> f64 {
     (-0.5 * z * z).exp() / std::f64::consts::TAU.sqrt()
 }
 
-/// Inverse normal CDF by bisection on [`normal_cdf`]; `p` in
-/// `(0, 1)`. Accurate to the CDF approximation (~1e-6 in `z`).
+/// Inverse normal CDF (Acklam's rational approximation via
+/// [`normal_inverse_cdf`]); `p` in `(0, 1)`. Bisection on the
+/// CDF over a (-10, 10) bracket silently clamped tail
+/// quantiles: z(5e-324) is about -38.3, not -8.4.
 fn norm_quantile(p: f64) -> Option<f64> {
-    if !fin(p) || p <= 0.0 || p >= 1.0 {
-        return None;
+    normal_inverse_cdf(p).filter(|z| fin(*z))
+}
+
+/// Standard normal survival function `Q(z) = 1 - CDF(z)`,
+/// with relative accuracy in the tail: for z >= 0 the Mills
+/// ratio continued fraction `Q(z) = pdf(z) / (z + 1/(z +
+/// 2/(z + 3/(...))))` (modified Lentz), never `1 - CDF`
+/// cancellation.
+fn norm_sf(z: f64) -> f64 {
+    if z < 0.0 {
+        return 1.0 - norm_sf(-z);
     }
-    let (mut lo, mut hi) = (-10.0f64, 10.0f64);
-    for _ in 0..120 {
-        let mid = 0.5 * (lo + hi);
-        if normal_cdf(mid) < p {
-            lo = mid;
-        } else {
-            hi = mid;
+    if z > 40.0 {
+        return 0.0;
+    }
+    if z < 2.0 {
+        // 0.5 * erfc(z/sqrt(2)) via the erf Taylor series.
+        let x = z / std::f64::consts::SQRT_2;
+        let mut term = x;
+        let mut sum = x;
+        for n in 1..=100u32 {
+            term *= -x * x / n as f64;
+            let add = term / (2 * n + 1) as f64;
+            sum += add;
+            if add.abs() <= sum.abs() * 1e-18 {
+                break;
+            }
         }
+        return 0.5 * (1.0 - (2.0 / std::f64::consts::PI.sqrt()) * sum);
     }
-    ok(0.5 * (lo + hi))
+    // Mills ratio R(z) = Q/pdf = 1/(z + 1/(z + 2/(z + ...)))
+    // by backward recurrence; at z >= 2 a hundred levels are
+    // far past f64 convergence.
+    let mut r = 0.0f64;
+    for k in (1..=100u32).rev() {
+        let a = if k == 1 { 1.0 } else { (k - 1) as f64 };
+        r = a / (z + r);
+    }
+    norm_pdf(z) * r
 }
 
 fn rng_below(rng: &mut SplitMix64, n: usize) -> usize {
@@ -132,8 +276,10 @@ pub enum TreeCriterion {
 /// Hyperparameters shared by the tree builders.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TreeParams {
-    /// Maximum depth (root is depth 0); `None` grows until the
-    /// other stopping rules or the node cap bite.
+    /// Maximum depth (root is depth 0); `None` grows to
+    /// [`MAX_TREE_DEPTH`], the same cap an explicit depth
+    /// is held to (unbounded depth memorises alternating
+    /// labels one sample per node).
     pub max_depth: Option<usize>,
     /// A node with fewer samples is not split.
     pub min_samples_split: usize,
@@ -155,6 +301,20 @@ impl Default for TreeParams {
             max_features: None,
             criterion: TreeCriterion::Gini,
         }
+    }
+}
+
+/// Split threshold between adjacent sorted values `v < next`.
+/// The midpoint can round onto `next` when the values are a
+/// few ulps apart (1+ulp and 1+2ulp), which put both rows on
+/// the `<=` side and discarded a perfect split; fall back to
+/// `v`, which partitions the training rows the same way.
+fn split_threshold(v: f64, next: f64) -> f64 {
+    let mid = v / 2.0 + next / 2.0;
+    if mid >= v && mid < next {
+        mid
+    } else {
+        v
     }
 }
 
@@ -268,7 +428,7 @@ impl ClsBuilder<'_> {
         let pure = counts.iter().filter(|c| **c > 0.0).count() <= 1;
         let stop = pure
             || idx.len() < self.params.min_samples_split
-            || self.params.max_depth.is_some_and(|d| depth >= d);
+            || depth >= self.params.max_depth.unwrap_or(MAX_TREE_DEPTH);
         // Reserve this node's slot before recursing.
         let slot = self.nodes.len();
         self.nodes.push(ClsNode::Leaf {
@@ -328,7 +488,7 @@ impl ClsBuilder<'_> {
                     / total;
                 let gain = parent_impurity - child;
                 if gain > 1e-12 && best.is_none_or(|(g, _, _)| gain > g) {
-                    best = Some((gain, feature, 0.5 * (v + next)));
+                    best = Some((gain, feature, split_threshold(v, next)));
                 }
             }
         }
@@ -380,7 +540,7 @@ impl DecisionTreeClassifier {
             return None;
         }
         check_tree_params(&params, features)?;
-        let n_classes = y.iter().max().map(|m| m + 1).unwrap_or(0);
+        let n_classes = y.iter().max().and_then(|m| m.checked_add(1)).unwrap_or(0);
         if n_classes == 0 || n_classes > MAX_TREE_CLASSES {
             return None;
         }
@@ -532,7 +692,10 @@ pub struct DecisionTreeRegressor {
 
 struct RegBuilder<'a> {
     x: &'a [Vec<f64>],
+    /// Targets in units of `y_scale`, so SSEs neither
+    /// underflow at tiny y scale nor overflow at huge.
     y: &'a [f64],
+    y_scale: f64,
     params: TreeParams,
     nodes: Vec<RegNode>,
     importances: Vec<f64>,
@@ -550,16 +713,16 @@ impl RegBuilder<'_> {
         if !fin(mean) {
             return None;
         }
-        // Sum of squared errors about the mean.
+        // Sum of squared errors about the mean (scaled units).
         let sse: f64 = idx.iter().map(|&i| (self.y[i] - mean).powi(2)).sum();
         let slot = self.nodes.len();
         self.nodes.push(RegNode::Leaf {
-            value: mean,
+            value: mean * self.y_scale,
             samples: idx.len(),
         });
         if sse <= 1e-300
             || idx.len() < self.params.min_samples_split
-            || self.params.max_depth.is_some_and(|d| depth >= d)
+            || depth >= self.params.max_depth.unwrap_or(MAX_TREE_DEPTH)
         {
             return Some(slot);
         }
@@ -598,8 +761,11 @@ impl RegBuilder<'_> {
                 let right_sum = total_sum - left_sum;
                 let right_sse = (total_sq - left_sq) - right_sum * right_sum / right_n as f64;
                 let reduction = sse - left_sse - right_sse;
-                if reduction > 1e-12 && best.is_none_or(|(g, _, _)| reduction > g) {
-                    best = Some((reduction, feature, 0.5 * (v + next)));
+                // Relative to this node's SSE: an absolute
+                // 1e-12 threshold refused a perfect split
+                // whose whole SSE was 5e-15.
+                if reduction > 1e-12 * sse && best.is_none_or(|(g, _, _)| reduction > g) {
+                    best = Some((reduction, feature, split_threshold(v, next)));
                 }
             }
         }
@@ -640,14 +806,22 @@ impl DecisionTreeRegressor {
             return None;
         }
         check_tree_params(&params, features)?;
-        let mean = y.iter().sum::<f64>() / rows as f64;
-        let total_sse: f64 = y.iter().map(|v| (v - mean).powi(2)).sum();
+        // Fit in units of the largest target: raw SSEs
+        // underflowed to zero at 1e-200 y scale (no split
+        // ever looked worthwhile) and overflowed at
+        // 1e200, refusing the fit outright.
+        let y_scale = y.iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
+        let y_scale = if y_scale == 0.0 { 1.0 } else { y_scale };
+        let scaled_y: Vec<f64> = y.iter().map(|v| v / y_scale).collect();
+        let mean = scaled_y.iter().sum::<f64>() / rows as f64;
+        let total_sse: f64 = scaled_y.iter().map(|v| (v - mean).powi(2)).sum();
         if !fin(total_sse) {
             return None;
         }
         let mut builder = RegBuilder {
             x,
-            y,
+            y: &scaled_y,
+            y_scale,
             params,
             nodes: Vec::new(),
             importances: vec![0.0; features],
@@ -711,12 +885,27 @@ impl DecisionTreeRegressor {
             return None;
         }
         let pred = self.predict(x)?;
-        let mean = y.iter().sum::<f64>() / y.len() as f64;
-        let ss_tot: f64 = y.iter().map(|v| (v - mean).powi(2)).sum();
+        // R^2 is scale-invariant: scale y and predictions by
+        // their max magnitude first (squares overflowed at
+        // 1e200 targets and underflowed at 1e-200).
+        let scale = y
+            .iter()
+            .chain(pred.iter())
+            .fold(0.0f64, |m, v| m.max(v.abs()));
+        if scale == 0.0 || !scale.is_finite() {
+            return None;
+        }
+        let ys: Vec<f64> = y.iter().map(|v| v / scale).collect();
+        let mean = ys.iter().sum::<f64>() / ys.len() as f64;
+        let ss_tot: f64 = ys.iter().map(|v| (v - mean).powi(2)).sum();
         if !(ss_tot > 0.0) {
             return None;
         }
-        let ss_res: f64 = y.iter().zip(&pred).map(|(a, b)| (a - b).powi(2)).sum();
+        let ss_res: f64 = ys
+            .iter()
+            .zip(&pred)
+            .map(|(a, b)| (a - b / scale).powi(2))
+            .sum();
         ok(1.0 - ss_res / ss_tot)
     }
 
@@ -774,7 +963,14 @@ impl RandomForestClassifier {
         let mut oob_votes = vec![vec![0usize; MAX_TREE_CLASSES]; rows];
         let mut oob_seen = vec![false; rows];
         let mut importances = vec![0.0; features];
-        let mut n_classes = 0usize;
+        // Class count comes from the full training labels,
+        // not the bootstrap trees: a class missing from
+        // every resample still exists in the model (it used
+        // to vanish, shrinking probability vectors).
+        let n_classes = y.iter().max().and_then(|m| m.checked_add(1)).unwrap_or(0);
+        if n_classes == 0 || n_classes > MAX_TREE_CLASSES {
+            return None;
+        }
         for _ in 0..n_trees {
             let sample: Vec<usize> = (0..rows).map(|_| rng_below(&mut rng, rows)).collect();
             let mut in_bag = vec![false; rows];
@@ -784,7 +980,6 @@ impl RandomForestClassifier {
             let bx: Vec<Vec<f64>> = sample.iter().map(|&i| x[i].clone()).collect();
             let by: Vec<usize> = sample.iter().map(|&i| y[i]).collect();
             let tree = DecisionTreeClassifier::fit(&bx, &by, params, rng.next_u64())?;
-            n_classes = n_classes.max(tree.n_classes());
             for (acc, v) in importances.iter_mut().zip(tree.feature_importances()) {
                 *acc += v / n_trees as f64;
             }
@@ -1502,7 +1697,10 @@ pub fn dare_solve(
             .zip(&p)
             .flat_map(|(rn, rp)| rn.iter().zip(rp).map(|(x, y)| (x - y).abs()))
             .fold(0.0f64, f64::max);
-        let scale = next.iter().flatten().fold(1.0f64, |s, v| s.max(v.abs()));
+        // No absolute floor: max(1, max|p|) made tol
+        // absolute and certified a gain 2.2% off at
+        // p ~ 1e-11 scale.
+        let scale = next.iter().flatten().fold(0.0f64, |s, v| s.max(v.abs()));
         p = next;
         if delta <= tol * scale {
             let gain = lqr_gain_from_p(a, b, r, &p, true)?;
@@ -1577,8 +1775,24 @@ pub fn care_solve(
     loop {
         let d = deriv(&p)?;
         let d_norm = d.iter().flatten().fold(0.0f64, |s, v| s.max(v.abs()));
-        let p_scale = p.iter().flatten().fold(1.0f64, |s, v| s.max(v.abs()));
-        if d_norm <= tol * p_scale && steps > 0 {
+        // No absolute floor (as in dare_solve): max(1, max|p|)
+        // made tol absolute and certified a gain 1e102 too
+        // small at q ~ 1e-200 scale after a single step. The
+        // derivative is scaled by the magnitudes of its own
+        // terms, not by max|p|: dP/dt / P is 1/timescale, so
+        // at timescale 1e100 that criterion certified a gain
+        // 8.7% high.
+        let p_scale = p.iter().flatten().fold(0.0f64, |s, v| s.max(v.abs()));
+        let term_scale = {
+            let atp = mat_mul(&at, &p)?;
+            let pa = mat_mul(&p, a)?;
+            let psp = mat_mul(&mat_mul(&p, &s_mat)?, &p)?;
+            [&atp, &pa, &psp, q]
+                .iter()
+                .flat_map(|m| m.iter().flatten())
+                .fold(0.0f64, |s, v| s.max(v.abs()))
+        };
+        if d_norm <= tol * term_scale && steps > 0 {
             let gain = lqr_gain_from_p(a, b, r, &p, false)?;
             let a_cl = closed_loop(a, b, &gain)?;
             let spectral = spectral_measure(&a_cl, false)?;
@@ -1610,7 +1824,13 @@ pub fn care_solve(
                     p = hf;
                     steps += 1;
                     if err < 1e-11 * p_scale {
-                        h = (h * 1.5).min(10.0);
+                        // No absolute h cap: a steady state at
+                        // timescale 1e100 (q ~ 1e-200) is
+                        // unreachable in the step cap with
+                        // h <= 10; the step-doubling error
+                        // test above guards accuracy/stability
+                        // and halves h on rejection.
+                        h = (h * 1.5).min(1e300);
                     }
                 } else {
                     h *= 0.5;
@@ -1704,18 +1924,63 @@ pub fn black76(
         });
     }
     let sqrt_t = years.sqrt();
-    let d1 = ((forward / strike).ln() + 0.5 * vol * vol * years) / (vol * sqrt_t);
-    let d2 = d1 - vol * sqrt_t;
-    if !fin(d1) || !fin(d2) {
+    // d1 = ln(F/K)/s + s/2 with s = vol*sqrt(T): forming the
+    // ratio F/K over/underflows at representable extremes and
+    // vol^2 overflows for huge vol, refusing quotes whose
+    // prices are perfectly representable.
+    let s = vol * sqrt_t;
+    if !fin(s) {
+        // Total volatility beyond f64: the vol -> inf limit,
+        // call -> discount*forward, put -> discount*strike.
+        let (price, delta) = match kind {
+            ExoticKind::Call => (discount * forward, discount),
+            ExoticKind::Put => (discount * strike, 0.0),
+        };
+        return if fin(price) && fin(delta) {
+            Some(ExoticQuote {
+                price,
+                delta,
+                vega: 0.0,
+            })
+        } else {
+            None
+        };
+    }
+    let d1 = (forward.ln() - strike.ln()) / s + 0.5 * s;
+    let d2 = d1 - s;
+    if d1.is_nan() || d2.is_nan() {
         return None;
     }
+    // CDF/pdf saturate far inside +-40; clamping keeps a
+    // subnormal total volatility (d1 = +-inf) answering the
+    // intrinsic limit instead of refusing.
+    let (d1, d2) = (d1.clamp(-40.0, 40.0), d2.clamp(-40.0, 40.0));
+    // Price in difference form: F*N(d1) - K*N(d2) cancels
+    // catastrophically at-the-money with tiny total vol
+    // (both CDFs round to 0.5, or approximation dust times a
+    // huge forward swamps the price). The CDF difference
+    // over the narrow interval [d2, d1] is integrated from
+    // the pdf directly when s is small.
+    let cdf_diff = if s < 0.25 {
+        // Composite Simpson, 64 panels over width s.
+        let panels = 64usize;
+        let h = (d1 - d2) / panels as f64;
+        let mut sum = norm_pdf(d2) + norm_pdf(d1);
+        for i in 1..panels {
+            let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+            sum += weight * norm_pdf(d2 + i as f64 * h);
+        }
+        sum * h / 3.0
+    } else {
+        normal_cdf(d1) - normal_cdf(d2)
+    };
     let (price, delta) = match kind {
         ExoticKind::Call => (
-            discount * (forward * normal_cdf(d1) - strike * normal_cdf(d2)),
+            discount * ((forward - strike) * normal_cdf(d2) + forward * cdf_diff),
             discount * normal_cdf(d1),
         ),
         ExoticKind::Put => (
-            discount * (strike * normal_cdf(-d2) - forward * normal_cdf(-d1)),
+            discount * ((strike - forward) * normal_cdf(-d1) + strike * cdf_diff),
             -discount * normal_cdf(-d1),
         ),
     };
@@ -1729,6 +1994,13 @@ pub fn black76(
 
 /// Annuity `sum accrual_i * discount_i` of a swap schedule.
 pub fn swap_annuity(accruals: &[f64], discounts: &[f64]) -> Option<f64> {
+    swap_annuity_scaled(accruals, discounts)?.to_f64()
+}
+
+/// Annuity in scaled arithmetic (validation shared with
+/// the par-rate / PV ratios, whose answers can be ordinary
+/// when the annuity itself overflows f64).
+fn swap_annuity_scaled(accruals: &[f64], discounts: &[f64]) -> Option<crate::numeric::ScaledFloat> {
     if accruals.is_empty()
         || accruals.len() > MAX_FINANCE_PERIODS
         || accruals.len() != discounts.len()
@@ -1737,14 +2009,32 @@ pub fn swap_annuity(accruals: &[f64], discounts: &[f64]) -> Option<f64> {
     {
         return None;
     }
-    ok(accruals.iter().zip(discounts).map(|(a, d)| a * d).sum())
+    use crate::numeric::ScaledFloat;
+    Some(
+        accruals
+            .iter()
+            .zip(discounts)
+            .fold(ScaledFloat::zero(), |acc, (a, d)| {
+                acc.add(ScaledFloat::from_f64(*a).mul(ScaledFloat::from_f64(*d)))
+            }),
+    )
 }
 
 /// Par swap rate for a spot-starting single-curve swap:
 /// `(1 - DF_last) / annuity`.
 pub fn par_swap_rate(accruals: &[f64], discounts: &[f64]) -> Option<f64> {
-    let annuity = swap_annuity(accruals, discounts)?;
-    ok((1.0 - discounts[discounts.len() - 1]) / annuity)
+    // Scaled annuity: accrual * discount overflowed
+    // although the par rate ratio is ordinary.
+    let annuity = swap_annuity_scaled(accruals, discounts)?;
+    if annuity.is_zero() {
+        return None;
+    }
+    crate::numeric::ScaledFloat::from_f64(1.0)
+        .sub(crate::numeric::ScaledFloat::from_f64(
+            discounts[discounts.len() - 1],
+        ))
+        .div(annuity)
+        .to_f64()
 }
 
 /// Present value to the fixed-rate payer of a spot-starting
@@ -1758,8 +2048,14 @@ pub fn swap_pv_payer(
     if !fin(notional) || notional <= 0.0 || !fin(fixed_rate) {
         return None;
     }
-    let annuity = swap_annuity(accruals, discounts)?;
-    ok(notional * ((1.0 - discounts[discounts.len() - 1]) - fixed_rate * annuity))
+    // Scaled arithmetic: K * annuity overflowed although a
+    // tiny notional brings the PV back into range.
+    use crate::numeric::ScaledFloat;
+    let annuity = swap_annuity_scaled(accruals, discounts)?;
+    let bracket = ScaledFloat::from_f64(1.0)
+        .sub(ScaledFloat::from_f64(discounts[discounts.len() - 1]))
+        .sub(ScaledFloat::from_f64(fixed_rate).mul(annuity));
+    ScaledFloat::from_f64(notional).mul(bracket).to_f64()
 }
 
 /// Black swaption price: payer (call on the swap rate) or
@@ -1788,6 +2084,10 @@ pub fn swaption_price(
 /// Geometric-average Asian option with `fixings` equally spaced
 /// fixings over `[0, years]` (fixing at each period end), exact
 /// lognormal formula. `rate`/`div_yield` are continuous.
+/// Mean/var of the log average and `rate * years` are scaled
+/// floats: each overflowed f64 (rate = 1e308, years = 2, or
+/// rate * years past f64 in the huge-vol limit) although the
+/// discounted forward mean and the price are ordinary.
 pub fn geometric_asian_option(
     kind: ExoticKind,
     spot: f64,
@@ -1802,42 +2102,102 @@ pub fn geometric_asian_option(
     if !fin(rate) || !fin(div_yield) || fixings == 0 || fixings > MAX_ASIAN_FIXINGS {
         return None;
     }
+    use crate::numeric::ScaledFloat;
+    let sf = ScaledFloat::from_f64;
     let n = fixings as f64;
-    // Mean and variance of log geometric average.
-    let mean_log = spot.ln() + (rate - div_yield - 0.5 * vol * vol) * years * (n + 1.0) / (2.0 * n);
-    let var_log = vol * vol * years * (n + 1.0) * (2.0 * n + 1.0) / (6.0 * n * n);
-    lognormal_payoff(kind, mean_log, var_log, strike, rate, years, spot)
+    let rate_years = sf(rate).mul(sf(years));
+    let total_vol = sf(vol).mul(sf(years.sqrt()));
+    if total_vol.cmp_abs(sf(50.0)) == std::cmp::Ordering::Greater {
+        // Huge total volatility: d1 -> +inf and d2 -> -inf,
+        // so the call tends to the discounted forward mean
+        // of the geometric average and the put to the
+        // discounted strike. E[G] = spot * exp((rate-div)*T*a
+        // + vol^2*T*c) with a = (n+1)/(2n) and
+        // c = (n+1)(1-n)/(12n^2) <= 0 (c = 0 for a single
+        // fixing, the vanilla limit).
+        let a = (n + 1.0) / (2.0 * n);
+        let c = (n + 1.0) * (1.0 - n) / (12.0 * n * n);
+        let log_mean = sf(spot.ln())
+            .add(sf(rate).sub(sf(div_yield)).mul(sf(years)).mul_f64(a))
+            .add(sf(vol).mul(sf(vol)).mul(sf(years)).mul_f64(c));
+        let disc_forward = exp_sf_scaled(log_mean.sub(rate_years))?;
+        let (price, delta) = match kind {
+            ExoticKind::Call => (disc_forward.to_f64()?, disc_forward.div_f64(spot).to_f64()?),
+            ExoticKind::Put => (
+                exp_sf_scaled(sf(strike.ln()).sub(rate_years))?.to_f64()?,
+                0.0,
+            ),
+        };
+        return if fin(price) && fin(delta) {
+            Some(ExoticQuote {
+                price,
+                delta,
+                vega: 0.0,
+            })
+        } else {
+            None
+        };
+    }
+    // Mean and variance of log geometric average, scaled.
+    let a = (n + 1.0) / (2.0 * n);
+    let b = (n + 1.0) * (2.0 * n + 1.0) / (6.0 * n * n);
+    let mean_log = sf(spot.ln()).add(
+        sf(rate)
+            .sub(sf(div_yield))
+            .sub(sf(vol).mul(sf(vol)).mul_f64(0.5))
+            .mul(sf(years))
+            .mul_f64(a),
+    );
+    let var_log = sf(vol).mul(sf(vol)).mul(sf(years)).mul_f64(b);
+    lognormal_payoff(
+        kind, mean_log, var_log, strike, rate_years, years, spot, a, b, vol,
+    )
 }
 
 /// Discounted payoff of a lognormal underlying with
-/// `log X ~ N(mean_log, var_log)`; delta/vega by the chain rule
-/// through `mean_log = ln(spot) + const`, `var_log ~ vol^2`
-/// (vega reported per unit vol via the variance derivative
-/// scaled by `2 * sqrt(var_log)` when variance is positive).
+/// `log X ~ N(mean_log, var_log)`, where
+/// `mean_log = ln(spot) + (drift - vol^2/2) * years * a` and
+/// `var_log = vol^2 * years * b` (a = b = 1 vanilla; the
+/// geometric-Asian coefficients otherwise). Delta/vega by
+/// the chain rule through both, so vega is per unit vol.
+/// Logs are scaled floats and price terms are formed as
+/// exp(log term + ln Phi(d)) so a CDF tail past f64
+/// underflow can still compensate a huge discounted
+/// forward/strike.
+#[allow(clippy::too_many_arguments)]
 fn lognormal_payoff(
     kind: ExoticKind,
-    mean_log: f64,
-    var_log: f64,
+    mean_log: crate::numeric::ScaledFloat,
+    var_log: crate::numeric::ScaledFloat,
     strike: f64,
-    rate: f64,
+    rate_years: crate::numeric::ScaledFloat,
     years: f64,
     spot: f64,
+    a: f64,
+    b: f64,
+    vol: f64,
 ) -> Option<ExoticQuote> {
-    if !fin(mean_log) || !fin(var_log) || var_log < 0.0 {
+    use crate::numeric::ScaledFloat;
+    let sf = ScaledFloat::from_f64;
+    if !mean_log.is_finite() || !var_log.is_finite() || var_log.is_negative() {
         return None;
     }
-    let disc = (-rate * years).exp();
-    let forward_mean = (mean_log + 0.5 * var_log).exp();
-    if !fin(disc) || !fin(forward_mean) {
-        return None;
-    }
-    if var_log == 0.0 {
+    let ln_disc_forward = mean_log.add(var_log.mul_f64(0.5)).sub(rate_years);
+    let ln_disc_strike = sf(strike.ln()).sub(rate_years);
+    let disc_forward = exp_sf_scaled(ln_disc_forward)?;
+    let disc_strike = exp_sf_scaled(ln_disc_strike)?;
+    if var_log.is_zero() {
         let intrinsic = match kind {
-            ExoticKind::Call => (forward_mean - strike).max(0.0),
-            ExoticKind::Put => (strike - forward_mean).max(0.0),
+            ExoticKind::Call => disc_forward.sub(disc_strike),
+            ExoticKind::Put => disc_strike.sub(disc_forward),
         };
-        let delta = if intrinsic > 0.0 {
-            disc * forward_mean / spot
+        let price = if intrinsic.is_negative() {
+            0.0
+        } else {
+            intrinsic.to_f64()?
+        };
+        let delta = if price > 0.0 {
+            disc_forward.div_f64(spot).to_f64()?
                 * match kind {
                     ExoticKind::Call => 1.0,
                     ExoticKind::Put => -1.0,
@@ -1846,29 +2206,83 @@ fn lognormal_payoff(
             0.0
         };
         return Some(ExoticQuote {
-            price: disc * intrinsic,
+            price,
             delta,
             vega: 0.0,
         });
     }
     let sd = var_log.sqrt();
-    let d1 = (mean_log - strike.ln() + var_log) / sd;
-    let d2 = d1 - sd;
-    let (price, delta) = match kind {
-        ExoticKind::Call => (
-            disc * (forward_mean * normal_cdf(d1) - strike * normal_cdf(d2)),
-            disc * forward_mean / spot * normal_cdf(d1),
-        ),
-        ExoticKind::Put => (
-            disc * (strike * normal_cdf(-d2) - forward_mean * normal_cdf(-d1)),
-            -disc * forward_mean / spot * normal_cdf(-d1),
-        ),
+    let d1_sf = mean_log.sub(sf(strike.ln())).add(var_log).div(sd);
+    let d2_sf = d1_sf.sub(sd);
+    let clamp40 = |z: ScaledFloat| {
+        z.to_f64()
+            .unwrap_or(if z.is_negative() { -40.0 } else { 40.0 })
+            .clamp(-40.0, 40.0)
     };
-    // d price / d sd = disc * forward_mean * pdf(d1) (holding
-    // mean_log fixed); convert to per-unit-vol approximately
-    // with d sd / d vol = sd / vol handled by callers' scale --
-    // here report per unit of sd, documented as vega proxy.
-    let vega = disc * forward_mean * norm_pdf(d1);
+    let d1 = clamp40(d1_sf);
+    // Price/delta terms in log form (CDF tails past f64
+    // underflow compensate huge discounted terms).
+    let term =
+        |ln_disc: ScaledFloat, z: ScaledFloat| exp_sf_scaled(ln_disc.add(log_normal_cdf_scaled(z)));
+    // Difference form when total vol is small: the two
+    // log-form terms are ~disc_strike/2 each at-the-money
+    // and their difference is ~disc_strike * sd / sqrt(2 pi),
+    // so mantissa rounding swamped the price (Asian spot
+    // 1e16, vol 1e-12 read 0.6% high; black76 already had
+    // this form). With r = disc_forward / disc_strike:
+    // call = disc_strike [(r - 1) N(d2) + r (N(d1) - N(d2))],
+    // put  = disc_strike [(1 - r) N(-d1) + (N(d1) - N(d2))].
+    // Gated on sd * |d2| < 1: past that the terms no longer
+    // cancel and Simpson would not resolve the pdf.
+    let small_vol = sd.cmp_abs(sf(0.25)) == std::cmp::Ordering::Less
+        && sd.mul(d2_sf.abs()).cmp_abs(sf(1.0)) == std::cmp::Ordering::Less;
+    let price = if small_vol {
+        let cdf_diff = scaled_cdf_diff(d2_sf, sd)?;
+        let r_minus_1 = scaled_expm1(ln_disc_forward.sub(ln_disc_strike))?;
+        let bracket = match kind {
+            ExoticKind::Call => r_minus_1
+                .mul(term(sf(0.0), d2_sf)?)
+                .add(sf(1.0).add(r_minus_1).mul(cdf_diff)),
+            ExoticKind::Put => r_minus_1
+                .neg()
+                .mul(term(sf(0.0), d1_sf.neg())?)
+                .add(cdf_diff),
+        };
+        disc_strike.mul(bracket).to_f64()?
+    } else {
+        match kind {
+            ExoticKind::Call => term(ln_disc_forward, d1_sf)?
+                .sub(term(ln_disc_strike, d2_sf)?)
+                .to_f64()?,
+            ExoticKind::Put => term(ln_disc_strike, d2_sf.neg())?
+                .sub(term(ln_disc_forward, d1_sf.neg())?)
+                .to_f64()?,
+        }
+    };
+    let delta = match kind {
+        ExoticKind::Call => term(ln_disc_forward.sub(sf(spot.ln())), d1_sf)?.to_f64()?,
+        ExoticKind::Put => -term(ln_disc_forward.sub(sf(spot.ln())), d1_sf.neg())?.to_f64()?,
+    };
+    // Chain rule through mean_log(vol) and var_log(vol):
+    // dP/dvol = disc * F * [pdf(d1) * sqrt(years*b)
+    //   +/- N(+/-d1) * vol * years * (b - a)] with the sign
+    // and CDF argument by kind. (Per-unit-sd vega, the old
+    // value, overstates a one-fixing Asian by 1/sqrt(years).)
+    // The bracket is scaled: vol * years overflowed although
+    // the discounted forward brings vega back into range.
+    let bracket = sf(norm_pdf(d1))
+        .mul(sf(years).mul_f64(b).sqrt())
+        .add(match kind {
+            ExoticKind::Call => sf(normal_cdf(d1))
+                .mul(sf(vol))
+                .mul(sf(years))
+                .mul_f64(b - a),
+            ExoticKind::Put => sf(normal_cdf(-d1))
+                .mul(sf(vol))
+                .mul(sf(years))
+                .mul_f64(a - b),
+        });
+    let vega = disc_forward.mul(bracket).to_f64()?;
     if fin(price) && fin(delta) && fin(vega) {
         Some(ExoticQuote { price, delta, vega })
     } else {
@@ -1883,6 +2297,89 @@ pub enum BarrierKind {
     DownAndIn,
     UpAndOut,
     UpAndIn,
+}
+
+/// Reflection-principle hitting probability
+/// `Phi(z1) + exp(e) * Phi(z2)`, evaluated without the
+/// overflow of the naive form: with a whisper of vol and
+/// drift through the barrier, `exp(e)` overflowed to inf
+/// while `Phi(z2)` underflowed to 0 and inf * 0 = NaN
+/// refused a probability of 1. When `z2` is very negative,
+/// use `e = (z2^2 - z1^2) / 2` (an identity for the barrier
+/// arguments) plus the Mills-ratio asymptotic for
+/// `log Phi(z2)`, giving `log term = -z1^2/2 - log|z2| -
+/// log(sqrt(2pi)) + log(1 - 1/z2^2 + 3/z2^4)`.
+fn barrier_reflection(z1: f64, z2: f64, e: f64) -> Option<f64> {
+    let reflected = if z2 < -10.0 {
+        let inv2 = 1.0 / (z2 * z2);
+        let log_term = -0.5 * z1 * z1 - (-z2).ln() - 0.5 * std::f64::consts::TAU.ln()
+            + (1.0 - inv2 + 3.0 * inv2 * inv2).ln();
+        log_term.exp()
+    } else {
+        (e + normal_cdf(z2).ln()).exp()
+    };
+    let p = normal_cdf(z1) + reflected;
+    if p.is_nan() {
+        None
+    } else {
+        ok(p.clamp(0.0, 1.0))
+    }
+}
+
+/// Shared barrier-hit computation. `b = ln(barrier/spot)`
+/// (negative down, positive up), drift `rate - div_yield`.
+/// Arguments are formed as `(b -/+ drift*T)/sd -/+ sd/2`
+/// so neither `vol^2` nor the spot/barrier ratio is ever
+/// materialised at overflowing scale.
+fn barrier_hit(
+    spot: f64,
+    barrier: f64,
+    rate: f64,
+    div_yield: f64,
+    vol: f64,
+    years: f64,
+    down: bool,
+) -> Option<f64> {
+    if years == 0.0 {
+        return Some(0.0);
+    }
+    // (rate - div) * years without overflowing the difference
+    // when years is small enough for the product to be finite.
+    let drift_total = if years <= 1.0 {
+        (rate / 2.0 - div_yield / 2.0) * (2.0 * years)
+    } else {
+        (rate - div_yield) * years
+    };
+    let sd = vol * years.sqrt();
+    if vol == 0.0 || sd == 0.0 {
+        // Deterministic (or indistinguishable from it) path:
+        // monotone, so it hits iff it ends past the barrier.
+        // Compare in logs so the end price need not overflow.
+        let end_log = spot.ln() + drift_total;
+        let hit = if down {
+            end_log <= barrier.ln()
+        } else {
+            end_log >= barrier.ln()
+        };
+        return Some(if hit { 1.0 } else { 0.0 });
+    }
+    let b = barrier.ln() - spot.ln();
+    // e = 2*nu*b/vol^2 = 2*drift_total*b/sd^2 - b, formed by
+    // sequential division so sd^2 itself never over/underflows.
+    let e = ((2.0 * drift_total * b) / sd) / sd - b;
+    let (z1, z2) = if down {
+        (
+            (b - drift_total) / sd + 0.5 * sd,
+            (b + drift_total) / sd - 0.5 * sd,
+        )
+    } else {
+        (
+            (-b + drift_total) / sd - 0.5 * sd,
+            (-b - drift_total) / sd + 0.5 * sd,
+        )
+    };
+    // (nu*T = drift_total - sd^2/2 in both branches.)
+    barrier_reflection(z1, z2, e)
 }
 
 /// Probability (risk-neutral) that GBM from `spot` with drift
@@ -1901,21 +2398,7 @@ pub fn barrier_hit_probability_down(
     if barrier >= spot || !fin(rate) || !fin(div_yield) {
         return None;
     }
-    if years == 0.0 {
-        return Some(0.0);
-    }
-    if vol == 0.0 {
-        // Deterministic path: hits iff it ends at/below barrier
-        // while drifting down (monotone).
-        let end = spot * ((rate - div_yield) * years).exp();
-        return Some(if end <= barrier { 1.0 } else { 0.0 });
-    }
-    let nu = rate - div_yield - 0.5 * vol * vol;
-    let b = (barrier / spot).ln();
-    let sd = vol * years.sqrt();
-    let p = normal_cdf((b - nu * years) / sd)
-        + (2.0 * nu * b / (vol * vol)).exp() * normal_cdf((b + nu * years) / sd);
-    ok(p.clamp(0.0, 1.0))
+    barrier_hit(spot, barrier, rate, div_yield, vol, years, true)
 }
 
 /// Probability GBM ever trades at or above `barrier`
@@ -1932,19 +2415,7 @@ pub fn barrier_hit_probability_up(
     if barrier <= spot || !fin(rate) || !fin(div_yield) {
         return None;
     }
-    if years == 0.0 {
-        return Some(0.0);
-    }
-    if vol == 0.0 {
-        let end = spot * ((rate - div_yield) * years).exp();
-        return Some(if end >= barrier { 1.0 } else { 0.0 });
-    }
-    let nu = rate - div_yield - 0.5 * vol * vol;
-    let b = (barrier / spot).ln();
-    let sd = vol * years.sqrt();
-    let p = normal_cdf((-b + nu * years) / sd)
-        + (2.0 * nu * b / (vol * vol)).exp() * normal_cdf((-b - nu * years) / sd);
-    ok(p.clamp(0.0, 1.0))
+    barrier_hit(spot, barrier, rate, div_yield, vol, years, false)
 }
 
 /// Single-barrier option price (zero rebate, continuous
@@ -1977,16 +2448,28 @@ pub fn barrier_option_price(
     {
         return None;
     }
-    let vanilla = lognormal_payoff(
-        kind,
-        spot.ln() + (rate - div_yield - 0.5 * vol * vol) * years,
-        vol * vol * years,
-        strike,
-        rate,
-        years,
-        spot,
-    )?
-    .price;
+    let vanilla = {
+        use crate::numeric::ScaledFloat;
+        let sf = ScaledFloat::from_f64;
+        lognormal_payoff(
+            kind,
+            sf(spot.ln()).add(
+                sf(rate)
+                    .sub(sf(div_yield))
+                    .sub(sf(vol).mul(sf(vol)).mul_f64(0.5))
+                    .mul(sf(years)),
+            ),
+            sf(vol).mul(sf(vol)).mul(sf(years)),
+            strike,
+            sf(rate).mul(sf(years)),
+            years,
+            spot,
+            1.0,
+            1.0,
+            vol,
+        )?
+        .price
+    };
     let down = matches!(
         barrier_kind,
         BarrierKind::DownAndOut | BarrierKind::DownAndIn
@@ -2136,6 +2619,19 @@ pub fn barrier_option_price(
     ok(price)
 }
 
+/// `B = (1 - e^{-kappa T}) / kappa`, stable at tiny kappa
+/// (where it tends to `T`, not 0) and huge kappa T.
+fn mean_reversion_b(kappa: f64, years: f64) -> f64 {
+    let x = kappa * years;
+    if x > 50.0 {
+        1.0 / kappa
+    } else if x == 0.0 {
+        years
+    } else {
+        years * (-(-x).exp_m1()) / x
+    }
+}
+
 /// Vasicek zero-coupon bond price: `dr = kappa(theta - r)dt +
 /// sigma dW`, price `exp(A - B r)` at horizon `years`.
 pub fn vasicek_bond_price(
@@ -2157,10 +2653,52 @@ pub fn vasicek_bond_price(
     if years == 0.0 {
         return Some(1.0);
     }
-    let b = (1.0 - (-kappa * years).exp()) / kappa;
-    let a = (theta - sigma * sigma / (2.0 * kappa * kappa)) * (b - years)
-        - sigma * sigma * b * b / (4.0 * kappa);
-    ok((a - b * short_rate).exp())
+    // A = theta (B - T) + sigma^2 T^3 C(kappa T) with
+    // B = (1 - e^-x)/kappa, x = kappa T, and C the series
+    // below. The textbook form is 0/0 at tiny kappa
+    // (sigma^2/kappa^2 with both squares underflowed) and
+    // B itself cancels to 0, pricing exp(-rT) as 1.
+    let x = kappa * years;
+    let b = mean_reversion_b(kappa, years);
+    let (b_minus_t, sigma_part) = if x < 0.5 {
+        // B - T = -T x (1/2 - x/6 + x^2/24 - ...),
+        // C = 1/6 - x/8 + 7x^2/120 - x^3/48 + ...
+        let bmt = -years
+            * x
+            * (0.5
+                + x * (-1.0 / 6.0
+                    + x * (1.0 / 24.0 + x * (-1.0 / 120.0 + x * (1.0 / 720.0 - x / 5040.0)))));
+        let c = 1.0 / 6.0
+            + x * (-1.0 / 8.0
+                + x * (7.0 / 120.0
+                    + x * (-1.0 / 48.0
+                        + x * (31.0 / 5040.0 + x * (-1.0 / 640.0 + x * 127.0 / 362_880.0)))));
+        let sigma_part = crate::numeric::ScaledFloat::from_f64(sigma)
+            .mul(crate::numeric::ScaledFloat::from_f64(sigma))
+            .mul(crate::numeric::ScaledFloat::from_f64(years))
+            .mul(crate::numeric::ScaledFloat::from_f64(years))
+            .mul(crate::numeric::ScaledFloat::from_f64(years))
+            .mul_f64(c)
+            .to_f64()?;
+        (bmt, sigma_part)
+    } else {
+        // sigma^2 T^3 C with C = (1-beta)/(2x^2) - beta^2/(4x),
+        // beta = B/T, x = kappa T, regrouped as
+        // (sigma/kappa)^2 T [(1-beta)/2 - x beta^2/4]: at
+        // kappa = sigma = 1e308 both terms of C underflowed
+        // to 0 although A = 1/2 and the price is e^0.5.
+        let beta = b / years;
+        let bracket = (1.0 - beta) / 2.0 - x * beta * beta / 4.0;
+        let ratio = crate::numeric::ScaledFloat::from_f64(sigma)
+            .div(crate::numeric::ScaledFloat::from_f64(kappa));
+        let sigma_part = ratio
+            .mul(ratio)
+            .mul(crate::numeric::ScaledFloat::from_f64(years))
+            .mul_f64(bracket)
+            .to_f64()?;
+        (b - years, sigma_part)
+    };
+    ok((theta * b_minus_t + sigma_part - b * short_rate).exp())
 }
 
 /// CIR zero-coupon bond price: `dr = kappa(theta - r)dt +
@@ -2186,21 +2724,29 @@ pub fn cir_bond_price(
     if years == 0.0 {
         return Some(1.0);
     }
-    if sigma == 0.0 {
-        // Deterministic mean reversion: r(t) path integral.
-        let integral =
-            theta * years + (short_rate - theta) * (1.0 - (-kappa * years).exp()) / kappa;
+    if sigma == 0.0 || sigma * sigma == 0.0 {
+        // Deterministic mean reversion: r(t) path integral
+        // (also the limit when sigma^2 underflows).
+        let integral = theta * years + (short_rate - theta) * mean_reversion_b(kappa, years);
         return ok((-integral).exp());
     }
     let h = (kappa * kappa + 2.0 * sigma * sigma).sqrt();
-    let exp_ht = (h * years).exp();
-    let denom = (kappa + h) * (exp_ht - 1.0) + 2.0 * h;
+    // exp(-hT) form: exp(hT) overflowed at long horizons,
+    // reading B as inf/inf = NaN instead of its finite
+    // limit 2/(kappa + h). With e = exp(-hT):
+    //   B = 2(1-e) / ((kappa+h)(1-e) + 2h e)
+    //   A = [2h exp((kappa+h)T/2) / denom']^pow, and
+    //   denom' = exp(hT) * denom_e, so the bracket is
+    //   2h exp(-(h-kappa)T/2) / denom_e.
+    let e = (-h * years).exp();
+    let one_minus_e = -(-h * years).exp_m1();
+    let denom = (kappa + h) * one_minus_e + 2.0 * h * e;
     if !(denom > 0.0) || !fin(denom) {
         return None;
     }
-    let b = 2.0 * (exp_ht - 1.0) / denom;
-    let a_factor = (2.0 * h * (0.5 * (kappa + h) * years).exp() / denom)
-        .powf(2.0 * kappa * theta / (sigma * sigma));
+    let b = 2.0 * one_minus_e / denom;
+    let a_base = 2.0 * h * (-0.5 * (h - kappa) * years).exp() / denom;
+    let a_factor = a_base.powf(2.0 * kappa * theta / (sigma * sigma));
     ok(a_factor * (-b * short_rate).exp())
 }
 
@@ -2228,18 +2774,48 @@ pub fn cds_legs(
     {
         return None;
     }
-    let (mut annuity, mut protection, mut survival) = (0.0, 0.0, 1.0);
+    let (annuity, protection) = cds_legs_scaled(accruals, discounts, hazards, recovery)?;
+    Some((annuity.to_f64()?, protection.to_f64()?))
+}
+
+/// CDS legs in scaled arithmetic: the premium annuity can
+/// overflow f64 while the par spread ratio is ordinary.
+fn cds_legs_scaled(
+    accruals: &[f64],
+    discounts: &[f64],
+    hazards: &[f64],
+    recovery: f64,
+) -> Option<(crate::numeric::ScaledFloat, crate::numeric::ScaledFloat)> {
+    use crate::numeric::ScaledFloat;
+    if accruals.is_empty()
+        || accruals.len() > MAX_FINANCE_PERIODS
+        || accruals.len() != discounts.len()
+        || accruals.len() != hazards.len()
+        || accruals.iter().any(|v| !fin(*v) || *v <= 0.0)
+        || discounts.iter().any(|v| !fin(*v) || *v <= 0.0)
+        || hazards.iter().any(|v| !fin(*v) || *v < 0.0)
+        || !fin(recovery)
+        || !(0.0..=1.0).contains(&recovery)
+    {
+        return None;
+    }
+    let (mut annuity, mut protection, mut survival) =
+        (ScaledFloat::zero(), ScaledFloat::zero(), 1.0);
     for i in 0..accruals.len() {
-        let next_survival = survival * (-hazards[i] * accruals[i]).exp();
-        annuity += accruals[i] * discounts[i] * next_survival;
-        protection += (1.0 - recovery) * discounts[i] * (survival - next_survival);
+        // expm1: exp(-1e-20) rounded to 1, zeroing the
+        // protection leg for tiny hazards.
+        let default_prob = survival * -(-hazards[i] * accruals[i]).exp_m1();
+        let next_survival = survival - default_prob;
+        annuity = annuity.add(
+            ScaledFloat::from_f64(accruals[i])
+                .mul(ScaledFloat::from_f64(discounts[i]))
+                .mul_f64(next_survival),
+        );
+        protection = protection
+            .add(ScaledFloat::from_f64(discounts[i]).mul_f64((1.0 - recovery) * default_prob));
         survival = next_survival;
     }
-    if fin(annuity) && fin(protection) {
-        Some((annuity, protection))
-    } else {
-        None
-    }
+    Some((annuity, protection))
 }
 
 /// CDS par spread (decimal) equating premium and protection.
@@ -2249,11 +2825,11 @@ pub fn cds_par_spread(
     hazards: &[f64],
     recovery: f64,
 ) -> Option<f64> {
-    let (annuity, protection) = cds_legs(accruals, discounts, hazards, recovery)?;
-    if !(annuity > 0.0) {
+    let (annuity, protection) = cds_legs_scaled(accruals, discounts, hazards, recovery)?;
+    if annuity.is_zero() || annuity.is_negative() {
         return None;
     }
-    ok(protection / annuity)
+    protection.div(annuity).to_f64()
 }
 
 /// Merton structural credit result.
@@ -2282,46 +2858,97 @@ pub fn merton_credit(
     years: f64,
 ) -> Option<MertonCredit> {
     check_option_inputs(asset_value, debt_face, asset_vol, years)?;
-    if !fin(rate) {
+    if !fin(rate) || asset_vol == 0.0 || years == 0.0 {
+        // Zero asset vol makes distance-to-default infinite;
+        // refuse rather than report it inside a result.
         return None;
     }
-    let quote = black76(
-        ExoticKind::Call,
-        asset_value * (rate * years).exp(),
-        debt_face,
-        asset_vol,
-        years,
-        (-rate * years).exp(),
-    )?;
-    let equity = quote.price;
-    let debt = asset_value - equity;
-    if !(debt > 0.0) || years == 0.0 {
-        return None;
-    }
-    let yield_to_maturity = (debt_face / debt).ln() / years;
-    let (d2, default_probability) = if asset_vol == 0.0 {
-        let solvent = asset_value * (rate * years).exp() >= debt_face;
-        (
-            if solvent {
-                f64::INFINITY
-            } else {
-                f64::NEG_INFINITY
-            },
-            if solvent { 0.0 } else { 1.0 },
+    // Equity/debt from d1/d2 in scaled arithmetic, never
+    // through forward = asset * exp(rate*years) (overflowed
+    // at rate*years ~ 710) and never debt = asset - equity
+    // (cancelled to 0 when equity rounds to the asset value,
+    // although the debt is exactly the discounted face).
+    // debt = A*N(-d1) + disc_face*N(d2) is a sum of
+    // positives; equity = A*N(d1) - disc_face*N(d2).
+    use crate::numeric::ScaledFloat;
+    let sqrt_years = years.sqrt();
+    let s = ScaledFloat::from_f64(asset_vol).mul_f64(sqrt_years);
+    let d2_sf = ScaledFloat::from_f64(asset_value.ln() - debt_face.ln())
+        .div(s)
+        .add(
+            ScaledFloat::from_f64(rate)
+                .div_f64(asset_vol)
+                .mul_f64(sqrt_years),
+        )
+        .sub(s.mul_f64(0.5));
+    let d2 = d2_sf.to_f64()?;
+    let d1_sf = d2_sf.add(s);
+    // Terms in log form: N(d2) underflows f64 at d2 = -40
+    // (and the old +-40 clamp zeroed it), but disc_face =
+    // e^800 compensates in scaled arithmetic, so
+    // disc_face * N(d2) is an ordinary term whose loss
+    // doubled the equity. ln disc_face is likewise scaled
+    // (rate * years itself can pass f64 range).
+    let sf = ScaledFloat::from_f64;
+    let ln_asset = sf(asset_value.ln());
+    let ln_disc_face = sf(debt_face.ln()).sub(sf(rate).mul(sf(years)));
+    let asset = sf(asset_value);
+    let term = |ln_coeff: ScaledFloat, z: ScaledFloat| {
+        exp_sf_scaled(ln_coeff.add(log_normal_cdf_scaled(z)))
+    };
+    let debt_sf = term(ln_asset, d1_sf.neg())?.add(term(ln_disc_face, d2_sf)?);
+    // Equity in difference form at small total vol, like
+    // the Asian payoff: asset = face = 100, vol 1e-12 has
+    // equity ~4e-11 from two ~50 terms.
+    let equity_sf = if s.cmp_abs(sf(0.25)) == std::cmp::Ordering::Less
+        && s.mul(d2_sf.abs()).cmp_abs(sf(1.0)) == std::cmp::Ordering::Less
+    {
+        let cdf_diff = scaled_cdf_diff(d2_sf, s)?;
+        let r_minus_1 = scaled_expm1(ln_asset.sub(ln_disc_face))?;
+        exp_sf_scaled(ln_disc_face)?.mul(
+            r_minus_1
+                .mul(term(sf(0.0), d2_sf)?)
+                .add(sf(1.0).add(r_minus_1).mul(cdf_diff)),
         )
     } else {
-        let d2 = ((asset_value / debt_face).ln() + (rate - 0.5 * asset_vol * asset_vol) * years)
-            / (asset_vol * years.sqrt());
-        (d2, normal_cdf(-d2))
+        term(ln_asset, d1_sf)?.sub(term(ln_disc_face, d2_sf)?)
     };
+    let debt = debt_sf.to_f64()?;
+    if !(debt > 0.0) {
+        return None;
+    }
+    let equity = if equity_sf.is_negative() {
+        // Rounding dust when equity is negligible next to
+        // both terms; a materially negative equity refuses.
+        if equity_sf.abs().cmp_abs(asset.mul_f64(1e-12)) == std::cmp::Ordering::Greater {
+            return None;
+        }
+        0.0
+    } else {
+        equity_sf.to_f64()?
+    };
+    // spread = -(ln debt - ln disc_face) / years, formed
+    // from scaled logs so it does not cancel against rate
+    // (and ln disc_face can itself pass f64 range).
+    let credit_spread = sf(debt_sf.ln_abs())
+        .sub(ln_disc_face)
+        .neg()
+        .div(sf(years))
+        .to_f64()
+        .unwrap_or(f64::INFINITY);
     let result = MertonCredit {
         equity,
         debt,
-        credit_spread: yield_to_maturity - rate,
-        default_probability,
+        credit_spread,
+        default_probability: normal_cdf(-d2.clamp(-40.0, 40.0)),
         distance_to_default: d2,
     };
-    if fin(result.credit_spread) && fin(result.default_probability) {
+    if fin(result.credit_spread)
+        && fin(result.default_probability)
+        && fin(result.distance_to_default)
+        && fin(result.equity)
+        && fin(result.debt)
+    {
         Some(result)
     } else {
         None
@@ -2347,6 +2974,9 @@ fn check_compartments(values: &[f64], dt: f64, steps: usize) -> Option<f64> {
         || !fin(dt)
         || dt <= 0.0
         || steps > MAX_MODEL_STEPS
+        // Trajectory times are step * dt: the final time
+        // must be representable, not inf in the output.
+        || !(dt * steps as f64).is_finite()
     {
         return None;
     }
@@ -2379,14 +3009,23 @@ pub fn sir_final_attack_rate(r0: f64, s0: f64, r0_frac: f64) -> Option<f64> {
     {
         return None;
     }
-    let i0 = 1.0 - s0 - r0_frac;
+    // s0 + r0_frac can round to <= 1 while the exact sum of
+    // the f64 inputs exceeds it by an ulp (0.9 + 0.1), making
+    // i0 a tiny negative: clamp to a zero seed rather than
+    // returning a negative attack rate. (A materially larger
+    // sum was refused above.)
+    let i0 = (1.0 - s0 - r0_frac).max(0.0);
     if s0 == 0.0 {
         return Some(i0);
     }
     // f(s) = s - s0 exp(-R0 (s0 + i0 - s)); f(0) < 0, f(s0) >= 0
-    // when i0 > 0 or R0 s0 > 1; otherwise s_inf = s0.
+    // when i0 > 0 or R0 s0 > 1; otherwise s_inf = s0. The
+    // endpoint value f(s0) = s0 (1 - exp(-R0 i0)) is formed
+    // with expm1: for a tiny seed (i0 ~ 1e-17) the direct
+    // form rounds to exactly 0 and a seeded epidemic read as
+    // no epidemic at all.
     let f = |s: f64| s - s0 * (-r0 * (s0 + i0 - s)).exp();
-    if f(s0) <= 0.0 {
+    if -s0 * (-r0 * i0).exp_m1() <= 0.0 {
         return Some(i0);
     }
     let (mut lo, mut hi) = (0.0, s0);
@@ -2440,8 +3079,14 @@ pub fn simulate_sir(
         s += dt / 6.0 * (k1s + 2.0 * k2s + 2.0 * k3s + k4s);
         i += dt / 6.0 * (k1i + 2.0 * k2i + 2.0 * k3i + k4i);
         r += dt / 6.0 * (k1r + 2.0 * k2r + 2.0 * k3r + k4r);
-        // Clamp RK4 dust; refuse genuine blow-up.
-        if ![s, i, r].iter().all(|v| fin(*v)) || s < -1e-6 * n || i < -1e-6 * n {
+        // Clamp RK4 dust; refuse genuine blow-up (any
+        // compartment materially negative or past the whole
+        // population means the step was unstable).
+        if ![s, i, r].iter().all(|v| fin(*v))
+            || [s, i, r]
+                .iter()
+                .any(|v| *v < -1e-6 * n || *v > n * (1.0 + 1e-6))
+        {
             return None;
         }
         s = s.max(0.0);
@@ -2505,7 +3150,15 @@ pub fn simulate_seir(
         e += dt / 6.0 * (k1.1 + 2.0 * k2.1 + 2.0 * k3.1 + k4.1);
         i += dt / 6.0 * (k1.2 + 2.0 * k2.2 + 2.0 * k3.2 + k4.2);
         r += dt / 6.0 * (k1.3 + 2.0 * k2.3 + 2.0 * k3.3 + k4.3);
-        if ![s, e, i, r].iter().all(|v| fin(*v)) {
+        // Same blow-up refusal as SIR: clamping a hugely
+        // negative infectious count to 0 while exposed
+        // explodes past the population dressed an unstable
+        // RK4 step up as a trajectory.
+        if ![s, e, i, r].iter().all(|v| fin(*v))
+            || [s, e, i, r]
+                .iter()
+                .any(|v| *v < -1e-6 * n || *v > n * (1.0 + 1e-6))
+        {
             return None;
         }
         s = s.max(0.0);
@@ -2534,11 +3187,19 @@ pub fn epidemic_peak(trajectory: &[CompartmentPoint]) -> Option<(f64, f64)> {
     if trajectory.is_empty() || trajectory.len() > MAX_MODEL_STEPS + 1 {
         return None;
     }
+    // Forged points (negative times or compartment counts,
+    // non-finite values) are not a trajectory.
+    if trajectory.iter().any(|p| {
+        [p.t, p.susceptible, p.exposed, p.infectious, p.recovered]
+            .iter()
+            .any(|v| !fin(*v) || *v < 0.0)
+    }) {
+        return None;
+    }
     trajectory
         .iter()
         .max_by(|a, b| a.infectious.total_cmp(&b.infectious))
         .map(|p| (p.t, p.infectious))
-        .filter(|(t, i)| fin(*t) && fin(*i))
 }
 
 /// Economic order quantity result.
@@ -2571,8 +3232,17 @@ pub fn eoq(
     {
         return None;
     }
-    let q = (2.0 * annual_demand * order_cost / holding_cost).sqrt();
-    if !(q > 0.0) {
+    // q = sqrt(2 * demand * order / holding), formed from
+    // square roots so the product cannot over/underflow when
+    // q itself is representable (2*1e-308*1e-308 underflowed
+    // to 0 although q ~ 1.4e-308).
+    if order_cost == 0.0 {
+        return None;
+    }
+    let q = (0.5
+        * (std::f64::consts::LN_2 + annual_demand.ln() + order_cost.ln() - holding_cost.ln()))
+    .exp();
+    if !(q > 0.0) || !fin(q) {
         return None;
     }
     let result = EoqResult {
@@ -2582,7 +3252,18 @@ pub fn eoq(
         annual_relevant_cost: (annual_demand / q) * order_cost + 0.5 * q * holding_cost,
         reorder_point: annual_demand * lead_time_years,
     };
-    fin(result.annual_relevant_cost).then_some(result)
+    // Every field, not just the cost: an infinite reorder
+    // point rode along whenever the cost stayed finite.
+    let all_finite = [
+        result.order_quantity,
+        result.orders_per_year,
+        result.cycle_years,
+        result.annual_relevant_cost,
+        result.reorder_point,
+    ]
+    .iter()
+    .all(|v| fin(*v));
+    all_finite.then_some(result)
 }
 
 /// Standard normal loss function `L(z) = E[(Z - z)+] =
@@ -2591,7 +3272,9 @@ pub fn normal_loss(z: f64) -> Option<f64> {
     if !fin(z) {
         return None;
     }
-    ok(norm_pdf(z) - z * (1.0 - normal_cdf(z)))
+    // Survival function directly: `1 - CDF(8)` cancellation
+    // made L(8) negative.
+    ok(norm_pdf(z) - z * norm_sf(z))
 }
 
 /// Newsvendor result for normal demand.
@@ -2615,6 +3298,7 @@ pub fn newsvendor_normal(
     salvage: f64,
 ) -> Option<NewsvendorResult> {
     if [mean, sd, price, cost, salvage].iter().any(|v| !fin(*v))
+        || mean < 0.0
         || sd < 0.0
         || price <= cost
         || cost < salvage
@@ -2624,18 +3308,46 @@ pub fn newsvendor_normal(
     }
     let underage = price - cost;
     let overage = cost - salvage;
-    let fractile = underage / (underage + overage);
+    // Scale by the larger: underage + overage overflowed
+    // to inf at 1e308-scale prices, zeroing the fractile.
+    let scale = underage.max(overage);
+    let fractile = if scale > 0.0 {
+        (underage / scale) / (underage / scale + overage / scale)
+    } else {
+        0.0
+    };
     if sd == 0.0 {
-        return Some(NewsvendorResult {
+        // Same finite invariant as the sd > 0 branch: this
+        // returned expected_profit = inf inside Some.
+        let result = NewsvendorResult {
             critical_fractile: fractile,
             order_quantity: mean.max(0.0),
             expected_sales: mean.max(0.0),
             expected_leftover: 0.0,
             expected_shortage: 0.0,
             expected_profit: (price - cost) * mean.max(0.0),
-        });
+        };
+        return [
+            result.critical_fractile,
+            result.order_quantity,
+            result.expected_sales,
+            result.expected_leftover,
+            result.expected_shortage,
+            result.expected_profit,
+        ]
+        .iter()
+        .all(|v| fin(*v))
+        .then_some(result);
     }
-    let z = norm_quantile(fractile)?;
+    // z from whichever tail is small: fractile = 1 - 1e-17
+    // rounds to exactly 1 and norm_quantile refused,
+    // although z ~ 8.49 from the overage tail ratio.
+    let z = if fractile <= 0.5 {
+        norm_quantile(fractile)?
+    } else {
+        let tail = (overage / scale) / (underage / scale + overage / scale);
+        -norm_quantile(tail)?
+    };
     let q = (mean + z * sd).max(0.0);
     let z_q = (q - mean) / sd;
     let shortage = sd * normal_loss(z_q)?;
@@ -2650,7 +3362,19 @@ pub fn newsvendor_normal(
         expected_shortage: shortage,
         expected_profit: profit,
     };
-    fin(result.expected_profit).then_some(result)
+    // Every field finite, not just profit: an infinite
+    // order quantity rode along when profit stayed finite.
+    [
+        result.critical_fractile,
+        result.order_quantity,
+        result.expected_sales,
+        result.expected_leftover,
+        result.expected_shortage,
+        result.expected_profit,
+    ]
+    .iter()
+    .all(|v| fin(*v))
+    .then_some(result)
 }
 
 /// Safety stock for a cycle service level with normally
@@ -2679,9 +3403,9 @@ pub fn reorder_point(
     {
         return None;
     }
-    let sd_lead = (lead_periods * sd_demand * sd_demand
-        + demand_rate * demand_rate * sd_lead_periods * sd_lead_periods)
-        .sqrt();
+    // hypot form: squaring sd_demand overflowed although the
+    // combined sd and reorder point are representable.
+    let sd_lead = (lead_periods.sqrt() * sd_demand).hypot(demand_rate * sd_lead_periods);
     ok(demand_rate * lead_periods + safety_stock(service_level, sd_lead)?)
 }
 
@@ -2733,6 +3457,12 @@ pub fn wagner_whitin(
         let i = parent[j];
         orders[i] = demand[i..j].iter().sum();
         j = i;
+    }
+    // Zero setup/holding costs keep the DP cost at 0 while a
+    // reconstructed order sums to inf: refuse a plan carrying
+    // a non-finite order quantity.
+    if orders.iter().any(|o| !fin(*o)) {
+        return None;
     }
     Some((cost[n], orders))
 }
@@ -3315,6 +4045,11 @@ pub fn gaussian_kernel_2d(sigma: f64) -> Option<Vec<Vec<f64>>> {
     if !fin(sigma) || sigma <= 0.0 {
         return None;
     }
+    // Bound sigma before the cast: 2 * radius + 1 overflowed
+    // usize (panic in overflow-checked builds) at sigma ~ 4e18.
+    if sigma > MAX_KERNEL_DIM as f64 / 3.0 {
+        return None;
+    }
     let radius = (3.0 * sigma).ceil() as usize;
     if radius == 0 || 2 * radius + 1 > MAX_KERNEL_DIM {
         return None;
@@ -3640,7 +4375,18 @@ pub fn coherence(
     if x.len() != y.len() {
         return None;
     }
-    let (freqs, _, coh) = welch_cross(x, Some(y), sample_rate, segment_len, overlap, window)?;
+    // Coherence is scale-invariant: normalise each signal
+    // so periodogram squares cannot overflow into inf/inf.
+    let normalize = |signal: &[f64]| -> Vec<f64> {
+        let scale = signal.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        if scale > 0.0 {
+            signal.iter().map(|v| v / scale).collect()
+        } else {
+            signal.to_vec()
+        }
+    };
+    let (x, y) = (normalize(x), normalize(y));
+    let (freqs, _, coh) = welch_cross(&x, Some(&y), sample_rate, segment_len, overlap, window)?;
     Some((freqs, coh?))
 }
 
@@ -3728,9 +4474,9 @@ fn welch_cross(
     let coh = if y.is_some() {
         let mut out = Vec::with_capacity(bins);
         for bin in 0..bins {
-            let denom = pxx[bin] * pyy[bin];
-            let value = if denom > 0.0 {
-                (pxy_re[bin] * pxy_re[bin] + pxy_im[bin] * pxy_im[bin]) / denom
+            let value = if pxx[bin] > 0.0 && pyy[bin] > 0.0 {
+                let ratio = pxy_re[bin].hypot(pxy_im[bin]) / pxx[bin].sqrt() / pyy[bin].sqrt();
+                ratio * ratio
             } else {
                 0.0
             };
@@ -3812,7 +4558,25 @@ fn check_spectrum(freqs: &[f64], psd: &[f64]) -> Option<()> {
 /// Spectral centroid (power-weighted mean frequency).
 pub fn spectral_centroid(freqs: &[f64], psd: &[f64]) -> Option<f64> {
     check_spectrum(freqs, psd)?;
-    ok(freqs.iter().zip(psd).map(|(f, p)| f * p).sum::<f64>() / psd.iter().sum::<f64>())
+    // Scale psd by its max and freqs by theirs: the raw sums
+    // over/underflowed (inf/inf, 0/0) at representable
+    // extremes although the centroid is a plain average.
+    let p_max = psd.iter().copied().fold(0.0f64, f64::max);
+    let f_max = freqs.iter().copied().fold(0.0f64, f64::max);
+    if !(p_max > 0.0) {
+        return None;
+    }
+    if f_max == 0.0 {
+        return Some(0.0);
+    }
+    let mut weight = 0.0;
+    let mut weighted = 0.0;
+    for (f, p) in freqs.iter().zip(psd) {
+        let w = p / p_max;
+        weight += w;
+        weighted += w * (f / f_max);
+    }
+    ok(f_max * (weighted / weight))
 }
 #[cfg(test)]
 mod tests {

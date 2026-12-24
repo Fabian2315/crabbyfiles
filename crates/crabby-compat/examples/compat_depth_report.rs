@@ -104,6 +104,11 @@ fn qcow2_bytes(virtual_gib: u64, backing: Option<&str>, snapshots: u32) -> Vec<u
         b[8..16].copy_from_slice(&512u64.to_be_bytes());
         b[16..20].copy_from_slice(&(backing.len() as u32).to_be_bytes());
         b[512..512 + backing.len()].copy_from_slice(backing.as_bytes());
+        // Backing-format extension, as qemu-img create -F
+        // writes it; without it the chain refuses to probe.
+        b[104..108].copy_from_slice(&0xe279_2acau32.to_be_bytes());
+        b[108..112].copy_from_slice(&5u32.to_be_bytes());
+        b[112..117].copy_from_slice(b"qcow2");
     }
     b
 }

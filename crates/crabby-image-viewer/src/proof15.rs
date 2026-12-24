@@ -1288,4 +1288,49 @@ mod tests {
             "insert attached to mutated duplicate"
         );
     }
+
+    #[test]
+    fn icc_profile_exact_shared_tags_and_gap_sweep() {
+        // 256 tags sharing/overlapping one body (shared TRC
+        // shape) plus a large zero gap: exact. One nonzero
+        // byte in the gap, before the body, or after the
+        // last range: inexact. Regression for the quadratic
+        // per-byte x per-range accounting (Glint #936).
+        let count = 256usize;
+        let table_end = 132 + count * 12;
+        let body_at = table_end + 1_000_000;
+        let mut profile = vec![0u8; body_at + 64];
+        profile[36..40].copy_from_slice(b"acsp");
+        profile[128..132].copy_from_slice(&(count as u32).to_be_bytes());
+        for i in 0..count {
+            let e = 132 + i * 12;
+            profile[e..e + 4].copy_from_slice(b"rTRC");
+            // Alternate identical shared body and a body
+            // overlapping its tail.
+            let (off, size) = if i % 2 == 0 {
+                (body_at, 64)
+            } else {
+                (body_at + 32, 32)
+            };
+            profile[e + 4..e + 8].copy_from_slice(&(off as u32).to_be_bytes());
+            profile[e + 8..e + 12].copy_from_slice(&(size as u32).to_be_bytes());
+        }
+        for b in &mut profile[body_at..] {
+            *b = 0xAB;
+        }
+        let size = profile.len() as u32;
+        profile[0..4].copy_from_slice(&size.to_be_bytes());
+        assert!(crate::metadata::profile_exact(&profile), "shared tags");
+        let mut gap = profile.clone();
+        gap[table_end + 500_000] = 1;
+        assert!(!crate::metadata::profile_exact(&gap), "nonzero gap");
+        let mut tail = profile;
+        tail.push(0);
+        let size = tail.len() as u32;
+        tail[0..4].copy_from_slice(&size.to_be_bytes());
+        assert!(crate::metadata::profile_exact(&tail), "zero tail pad");
+        let last = tail.len() - 1;
+        tail[last] = 1;
+        assert!(!crate::metadata::profile_exact(&tail), "nonzero tail");
+    }
 }

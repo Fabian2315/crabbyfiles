@@ -262,6 +262,28 @@ pub mod leap9;
 pub mod model;
 pub mod persist;
 pub mod planner;
+pub mod proof10;
+pub mod proof11;
+pub mod proof12;
+pub mod proof13;
+pub mod proof14;
+pub mod proof15;
+pub mod proof16;
+pub mod proof17;
+pub mod proof18;
+pub mod proof19;
+pub mod proof2;
+pub mod proof20;
+pub mod proof21;
+pub mod proof22;
+pub mod proof23;
+pub mod proof3;
+pub mod proof4;
+pub mod proof5;
+pub mod proof6;
+pub mod proof7;
+pub mod proof8;
+pub mod proof9;
 pub mod solar;
 pub mod strings;
 pub use crabby_suite_ui::png;
@@ -271,18 +293,20 @@ pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CityDetail, 
 pub use analytics::{
     add_business_minutes, breakdown_between, business_seconds_between, countdown_between,
     date_from_iso_week, date_from_julian_day_number, date_from_ordinal, decompose_duration_secs,
-    fairest_slot, humanize_duration_secs, julian_day_number, meeting_pain, modified_julian_date,
-    moon_phase, ordinal_date, pain_totals, plan_meetings, rolling_met_rate, season_event_unix,
-    season_events, summarize_adherence, summarize_sessions, sun_longitude_deg, AdherenceSummary,
-    DateBreakdown, DayLog, DurationParts, KindStats, MeetingSlot, MoonPhase, Participant,
-    ParticipantLocal, SeasonEvent, SessionKind, SessionRecord, SessionSummary, WorkSchedule,
+    fairest_slot, humanize_duration_secs, julian_day_number, julian_day_number_checked,
+    meeting_pain, modified_julian_date, moon_phase, ordinal_date, pain_totals, plan_meetings,
+    rolling_met_rate, season_event_unix, season_events, summarize_adherence, summarize_sessions,
+    sun_longitude_deg, AdherenceSummary, DateBreakdown, DayLog, DurationParts, KindStats,
+    MeetingSlot, MoonPhase, Participant, ParticipantLocal, SeasonEvent, SessionKind, SessionRecord,
+    SessionSummary, WorkSchedule,
 };
 pub use dst::{
     business_overlap, cities_by_offset, conversion_table, effective_offset,
     effective_offset_checked, is_dst, is_dst_checked, minutes_until_transition,
     next_business_overlap, next_transition, next_transitions, offset_difference_label,
-    offset_difference_min, resolve_local, resolve_local_checked, rule_for_city,
-    transitions_between, ConversionRow, DstRule, LocalResolution,
+    offset_difference_min, offset_difference_min_checked, resolve_local, resolve_local_checked,
+    rule_for_city, transitions_between, transitions_between_checked, ConversionRow, DstRule,
+    LocalResolution,
 };
 pub use leap6::{
     countdown_announcements, countdown_progress, covered_secs, days_until_month_day, earliest_slot,
@@ -308,19 +332,21 @@ pub use model::{
     WORLD_CITIES,
 };
 pub use persist::{
-    backup_path, deserialize_alarms, deserialize_store, deserialize_store_at, load_alarms,
+    backup_path, checked_serialize_alarms, checked_serialize_store_full, deserialize_alarms,
+    deserialize_alarms_at, deserialize_store, deserialize_store_at, load_alarms, load_alarms_at,
     load_store, load_store_at, save_alarms, save_store, save_store_full, serialize_alarms,
     serialize_store, serialize_store_full, ClockPrefs, Store, MAX_STORE_BYTES,
 };
 pub use planner::{
-    add_business_days, alarm_dst_days, alarm_dst_impacts, bedtime_for_alarm, bedtimes_for_wake,
-    business_days_between, daylight_change, daylight_year, dst_year_summary, is_business_day,
-    next_business_day, nth_weekday_of_month, offset_timeline, pace_plan, pace_plan_with_strategy,
-    parse_clock_time, parse_time_expression, summarize_sleep, timer_finish_timeline,
-    wake_times_for_bedtime, AlarmDstDay, AlarmDstKind, CivilDate, DaylightChange, DaylightYear,
-    DstYearSummary, MonthEndPolicy, OffsetSegment, PacePlan, PaceSplit, PaceStrategy, ParsedWhen,
-    ParsedWhenKind, Recurrence, SleepOption, SleepSummary, TimerFinish, MAX_PACE_LAPS,
-    MAX_RECURRENCE_OCCURRENCES, MAX_TIMER_TIMELINE_ENTRIES,
+    add_business_days, alarm_dst_days, alarm_dst_impacts, alarm_dst_impacts_checked,
+    bedtime_for_alarm, bedtimes_for_wake, business_days_between, daylight_change, daylight_year,
+    dst_year_summary, is_business_day, next_business_day, nth_weekday_of_month, offset_timeline,
+    offset_timeline_checked, pace_plan, pace_plan_with_strategy, parse_clock_time,
+    parse_time_expression, summarize_sleep, timer_finish_timeline, wake_times_for_bedtime,
+    AlarmDstDay, AlarmDstKind, CivilDate, DaylightChange, DaylightYear, DstYearSummary,
+    MonthEndPolicy, OffsetSegment, PacePlan, PaceSplit, PaceStrategy, ParsedWhen, ParsedWhenKind,
+    Recurrence, SleepOption, SleepSummary, TimerFinish, MAX_PACE_LAPS, MAX_RECURRENCE_OCCURRENCES,
+    MAX_TIMER_TIMELINE_ENTRIES,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use solar::{
@@ -532,18 +558,18 @@ pub use leap13::{
     french_republican_leap, galactic_to_equatorial, gregorian_from_bengali,
     gregorian_from_discordian, gregorian_from_french_republican, gregorian_from_saka, holiday_set,
     holidays_in_year, horizontal_to_equatorial, is_working_day13, kalman_clock_run, lilian_date,
-    local_sidereal_deg, long_weekends, mars_time, marzullo_intersection, mean_obliquity_deg,
-    merge_holiday_calendars, next_holiday, nth_working_day_of_month, ntp_estimate,
-    periodic_feasibility, position_angle_deg, precess_from_j2000, rata_die, refraction_arcmin,
-    resolve_holiday, rise_set, saka_from_gregorian, simulate_alarms, snooze_monte_carlo,
-    sols_to_earth_days, steering_plan, transit_times, visible_stars, working_days_between13,
-    AllanPoint, BengaliDate, BerkeleyResult, BridgeDay, BrightStar, ClockFilter, ClockNoise,
-    CristianEstimate, DiscordianDate, DozeWindow, EasterKind, Equatorial, EraYears13,
-    FilterSelection, FrenchRepublicanDate, Galactic, Holiday, HolidayDef, HolidayRule, Horizontal,
-    KalmanClock, LongWeekend, MarsTime, MarzulloResult, NtpEstimate, NtpSample, ObservedShift,
-    PeerInterval, PeriodicFeasibility, PeriodicTask, RiseSet, SakaDate, SimAlarm, SimEvent,
-    SimEventKind, SimPolicy, SimReport, SnoozeMonteCarlo, StarVisibility, SteeringPlan,
-    TransitTimes, BENGALI_MONTHS, BRIGHT_STARS, DISCORDIAN_SEASONS, ENGLAND_HOLIDAYS,
+    lilian_date_checked, local_sidereal_deg, long_weekends, mars_time, marzullo_intersection,
+    mean_obliquity_deg, merge_holiday_calendars, next_holiday, nth_working_day_of_month,
+    ntp_estimate, periodic_feasibility, position_angle_deg, precess_from_j2000, rata_die,
+    rata_die_checked, refraction_arcmin, resolve_holiday, rise_set, saka_from_gregorian,
+    simulate_alarms, snooze_monte_carlo, sols_to_earth_days, steering_plan, transit_times,
+    visible_stars, working_days_between13, AllanPoint, BengaliDate, BerkeleyResult, BridgeDay,
+    BrightStar, ClockFilter, ClockNoise, CristianEstimate, DiscordianDate, DozeWindow, EasterKind,
+    Equatorial, EraYears13, FilterSelection, FrenchRepublicanDate, Galactic, Holiday, HolidayDef,
+    HolidayRule, Horizontal, KalmanClock, LongWeekend, MarsTime, MarzulloResult, NtpEstimate,
+    NtpSample, ObservedShift, PeerInterval, PeriodicFeasibility, PeriodicTask, RiseSet, SakaDate,
+    SimAlarm, SimEvent, SimEventKind, SimPolicy, SimReport, SnoozeMonteCarlo, StarVisibility,
+    SteeringPlan, TransitTimes, BENGALI_MONTHS, BRIGHT_STARS, DISCORDIAN_SEASONS, ENGLAND_HOLIDAYS,
     FRENCH_REPUBLICAN_MONTHS, MAX_ALLAN_SAMPLES, MAX_DOZE_WINDOWS, MAX_HOLIDAY_RULES,
     MAX_HOLIDAY_YEARS, MAX_KALMAN_UPDATES, MAX_MONTE_CARLO_DAYS, MAX_PERIODIC_TASKS,
     MAX_SIM_ALARMS, MAX_SIM_EVENTS, MAX_SYNC_PEERS, SAKA_MONTHS, SOL_SECS, US_FEDERAL_HOLIDAYS,
@@ -551,18 +577,19 @@ pub use leap13::{
 
 pub use leap14::{
     accrued_interest, add_iso_weeks, adjust_date, asof_align, cron_fires_in_zone,
-    cron_next_in_zone, cutover_classify, cutover_preset, cutover_skipped_days,
-    date_from_iso_week_date, day_count_fraction, eclipse_season_centres, eclipse_series_members,
-    ewma, fill_gaps, format_iso_week_date, format_leap_seconds_file, format_posix_tz,
-    gregorian_from_islamic14, gregorian_from_julian14, gregorian_from_revised_julian,
-    hebrew_leap_year, hebrew_month_lengths, hebrew_new_year, hebrew_year_kind,
-    historical_to_gregorian14, islamic_from_gregorian14, islamic_year_length, iso_week_date,
-    iso_week_span, iso_weeks_in_year, julian_from_gregorian14, leap_days_between,
-    leap_file_expired, leap_second_info, leap_smear_offset_secs, leap_smear_ppm, lttb_downsample,
-    moon_quarters_between, moon_state14, next_conjunction, next_moon_quarter, parse_iso_week_date,
-    parse_leap_seconds_file, posix_next_transition, posix_offset_segments, posix_resolve_local,
-    resample_series, retrograde_intervals, revised_julian_from_gregorian, revised_julian_leap,
-    rolling_stat, series_diff, series_summary14, settlement_date, sidereal_period_days,
+    cron_next_in_zone, cutover_classify, cutover_classify_checked, cutover_preset,
+    cutover_skipped_days, date_from_iso_week_date, day_count_fraction, eclipse_season_centres,
+    eclipse_series_members, ewma, fill_gaps, format_iso_week_date, format_leap_seconds_file,
+    format_posix_tz, gregorian_from_islamic14, gregorian_from_julian14,
+    gregorian_from_revised_julian, hebrew_leap_year, hebrew_month_lengths, hebrew_new_year,
+    hebrew_year_kind, historical_to_gregorian14, islamic_from_gregorian14, islamic_year_length,
+    iso_week_date, iso_week_date_checked, iso_week_span, iso_weeks_in_year,
+    julian_from_gregorian14, leap_days_between, leap_file_expired, leap_second_info,
+    leap_smear_offset_secs, leap_smear_ppm, lttb_downsample, moon_quarters_between, moon_state14,
+    next_conjunction, next_moon_quarter, parse_iso_week_date, parse_leap_seconds_file,
+    posix_next_transition, posix_offset_segments, posix_resolve_local, resample_series,
+    retrograde_intervals, revised_julian_from_gregorian, revised_julian_leap, rolling_stat,
+    series_diff, series_summary14, settlement_date, sidereal_period_days,
     swedish_1712_feb30_gregorian, synodic_period_days, tai_minus_utc_from, tai_to_unix14,
     tz_write_zone_from_parsed, unix_to_tai14, utc_day_length_secs, utc_label_with_leap,
     validate_tz_write_zone, write_tzif, BucketAgg, BusinessCalendar14, CronDstPolicy,

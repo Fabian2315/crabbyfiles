@@ -31,9 +31,9 @@ use std::path::{Path, PathBuf};
 
 use crate::model::{
     clamp_timestamp, sanitize_text, AppPermission, Center, CloseReason, FocusMode, HistoryEntry,
-    Notification, NotificationAction, QuietHours, Source, Urgency, DEFAULT_MAX_HISTORY,
-    DEFAULT_MAX_ITEMS, MAX_ACTIONS, MAX_BODY_CHARS, MAX_NOTIFICATION_ID, MAX_PERMISSIONS,
-    MAX_TITLE_CHARS,
+    Notification, NotificationAction, QuietHours, SoundDecision, Source, Urgency,
+    DEFAULT_MAX_HISTORY, DEFAULT_MAX_ITEMS, MAX_ACTIONS, MAX_BODY_CHARS, MAX_NOTIFICATION_ID,
+    MAX_PERMISSIONS, MAX_TITLE_CHARS,
 };
 
 /// Hard cap on the shared store file; a hostile/corrupt store
@@ -43,6 +43,11 @@ pub const MAX_STORE_BYTES: u64 = 4 * 1024 * 1024;
 /// every other capped field) is well under this; longer lines
 /// are skipped without splitting/allocating their fields.
 pub const MAX_STORE_LINE_BYTES: usize = 16 * 1024;
+use crate::digest::{
+    merge_digest, DigestEntry, DigestPolicy, DigestQueue, MAX_DIGEST_ENTRIES,
+    MAX_DIGEST_INTERVAL_SECS, MAX_DIGEST_MAX_AGE_SECS, MAX_DIGEST_THRESHOLD,
+    MIN_DIGEST_INTERVAL_SECS, MIN_DIGEST_MAX_AGE_SECS,
+};
 use crate::schedule::{days_tag, parse_days, FocusSchedule, ScheduleSet};
 
 const HEADER: &str = "crabby-notifications 1";
@@ -58,10 +63,21 @@ fn esc(s: &str) -> String {
         .replace('=', "\\=")
 }
 
-/// Unescape at most `max_chars` output characters, so a hostile
-/// multi-megabyte field is never fully materialized just to be
-/// truncated by `sanitize_text` afterwards.
-fn unesc_bounded(s: &str, max_chars: usize) -> String {
+/// Strictly unescape at most `max_chars` output characters, so
+/// a hostile multi-megabyte field is never fully materialized
+/// just to be truncated by `sanitize_text` afterwards. Only
+/// the escapes `esc` emits (`\\ \t \n \r \, \=`) decode: a
+/// foreign escape (`ma\qil`) or trailing backslash is a forged
+/// or corrupt field, never silently rewritten into another
+/// app's identity. The whole field is validated even past the
+/// output bound (lines are capped, so this stays cheap).
+fn unesc_bounded(s: &str, max_chars: usize) -> Option<String> {
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && !matches!(chars.next(), Some('\\' | 't' | 'n' | 'r' | ',' | '=')) {
+            return None;
+        }
+    }
     let mut out = String::with_capacity(s.len().min(max_chars.saturating_mul(4)));
     let mut produced = 0usize;
     let mut chars = s.chars();
@@ -74,13 +90,32 @@ fn unesc_bounded(s: &str, max_chars: usize) -> String {
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
                 Some(other) => out.push(other),
-                None => out.push('\\'),
+                None => return None,
             }
         } else {
             out.push(c);
         }
     }
-    out
+    Some(out)
+}
+
+/// Strict-unescape then sanitize a stored text field; `None`
+/// (foreign escape) skips the whole row at the caller.
+fn clean(s: &str, bound: usize, max: usize, allow_newlines: bool) -> Option<String> {
+    Some(sanitize_text(
+        &unesc_bounded(s, bound)?,
+        max,
+        allow_newlines,
+    ))
+}
+
+/// Identity fields must already be in writer form: a stored
+/// app id/name that sanitize would rewrite (format-spoofed,
+/// padded, oversized) is foreign, not repaired into another
+/// app's identity.
+fn clean_exact(s: &str, bound: usize, max: usize) -> Option<String> {
+    let raw = unesc_bounded(s, bound)?;
+    (sanitize_text(&raw, max, false) == raw).then_some(raw)
 }
 
 fn opt(v: &Option<String>) -> String {
@@ -89,17 +124,43 @@ fn opt(v: &Option<String>) -> String {
         .unwrap_or_default()
 }
 
-fn parse_opt(s: &str) -> Option<String> {
+/// Outer `None` = foreign escape (skip row); inner `None` =
+/// legitimately absent optional field.
+fn parse_opt(s: &str) -> Option<Option<String>> {
     if s.is_empty() {
-        None
+        Some(None)
     } else {
-        Some(unesc_bounded(s, 512))
+        clean(s, 512, 128, false).map(|v| (!v.is_empty()).then_some(v))
     }
 }
 
+/// Canonical decimal as the writer emits it: optional `-`
+/// (signed only, never `-0`), digits, no `+`, no leading zeros.
+fn canonical_digits(s: &str, signed: bool) -> bool {
+    let digits = if signed {
+        match s.strip_prefix('-') {
+            Some(rest) if rest != "0" => rest,
+            Some(_) => return false,
+            None => s,
+        }
+    } else {
+        s
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits.len() == 1 || !digits.starts_with('0'))
+}
+
+fn parse_canon<T: std::str::FromStr>(s: &str) -> Option<T> {
+    canonical_digits(s, false).then(|| s.parse().ok()).flatten()
+}
+
 /// Parse a persisted timestamp, clamped into the sane range;
-/// `None`/garbage stays `None` for optional fields.
+/// `None`/garbage/non-canonical stays `None` for optional fields.
 fn parse_ts(s: &str) -> Option<i64> {
+    if !canonical_digits(s, true) {
+        return None;
+    }
     s.parse::<i64>().ok().map(clamp_timestamp)
 }
 
@@ -161,18 +222,24 @@ fn parse_bool(s: &str) -> Option<bool> {
     }
 }
 
-fn parse_reason(s: &str) -> CloseReason {
+fn parse_reason(s: &str) -> Option<CloseReason> {
+    // Unknown/empty reasons are forged or corrupt history, not
+    // a dismissal: defaulting them fabricates how an item
+    // closed. The row is skipped by the caller.
     if let Some(rest) = s.strip_prefix("action:") {
-        CloseReason::ActionInvoked(sanitize_text(&unesc_bounded(rest, 256), 64, false))
+        let id = clean(rest, 256, 64, false)?;
+        (!id.is_empty()).then_some(CloseReason::ActionInvoked(id))
     } else if let Some(rest) = s.strip_prefix("suppressed:") {
-        CloseReason::Suppressed(sanitize_text(&unesc_bounded(rest, 512), 128, false))
+        let why = clean(rest, 512, 128, false)?;
+        (!why.is_empty()).then_some(CloseReason::Suppressed(why))
     } else {
         match s {
-            "expired" => CloseReason::Expired,
-            "cleared" => CloseReason::Cleared,
-            "closed-by-call" => CloseReason::ClosedByCall,
-            "replaced" => CloseReason::Replaced,
-            _ => CloseReason::Dismissed,
+            "dismissed" => Some(CloseReason::Dismissed),
+            "expired" => Some(CloseReason::Expired),
+            "cleared" => Some(CloseReason::Cleared),
+            "closed-by-call" => Some(CloseReason::ClosedByCall),
+            "replaced" => Some(CloseReason::Replaced),
+            _ => None,
         }
     }
 }
@@ -202,6 +269,29 @@ pub fn serialize(center: &Center) -> String {
             u8::from(s.enabled)
         ));
     }
+    // Digest policy + queue: `digestcfg`/`digest` lines.
+    // Older binaries skip the unknown kinds; older stores
+    // have none and load with the default policy, empty queue.
+    // Title-only entries, capped like the loader accepts.
+    let policy = center.digest.policy;
+    out.push_str(&format!(
+        "digestcfg\t{}\t{}\t{}\t{}\n",
+        u8::from(policy.enabled),
+        policy.effective_interval_secs(),
+        policy.effective_threshold(),
+        policy.effective_max_age_secs()
+    ));
+    for e in center.digest.entries().iter().take(MAX_DIGEST_ENTRIES) {
+        out.push_str(&format!(
+            "digest\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            e.notification_id,
+            esc(&sanitize_text(&e.app_id, 128, false)),
+            esc(&sanitize_text(&e.app_name, 60, false)),
+            esc(&sanitize_text(&e.title, MAX_TITLE_CHARS, false)),
+            e.urgency.dbus_byte(),
+            clamp_timestamp(e.queued_unix)
+        ));
+    }
     for p in center.permissions.iter().take(MAX_PERMISSIONS) {
         out.push_str(&format!(
             "app\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -213,10 +303,41 @@ pub fn serialize(center: &Center) -> String {
             u8::from(p.keep_history)
         ));
     }
+    // Per-app digest opt-outs as their own line kind, so the
+    // `app` row shape older binaries parse is unchanged (they
+    // skip these lines and keep the permission row; the
+    // opt-out itself is the only thing a downgrade loses).
+    for p in center.permissions.iter().take(MAX_PERMISSIONS) {
+        if !p.digest {
+            out.push_str(&format!(
+                "digestoptout\t{}\n",
+                esc(&sanitize_text(&p.app_id, 128, false))
+            ));
+        }
+    }
+    // Per-app sound-off rows, same own-line-kind pattern as
+    // digest opt-outs: older binaries skip them and keep the
+    // permission row (a downgrade loses only the sound-off).
+    for p in center.permissions.iter().take(MAX_PERMISSIONS) {
+        if !p.sound {
+            out.push_str(&format!(
+                "soundoff\t{}\n",
+                esc(&sanitize_text(&p.app_id, 128, false))
+            ));
+        }
+    }
     // The store format itself is capped (deserialize enforces
     // the same counts): serializing a hand-grown center must
     // not produce a file `load` would then refuse.
-    for n in center.items().iter().take(DEFAULT_MAX_ITEMS) {
+    // Transient items are live-only: never written to the
+    // shared store, so a merge/save cannot resurrect content
+    // the sender asked not to persist.
+    for n in center
+        .items()
+        .iter()
+        .filter(|n| !n.transient)
+        .take(DEFAULT_MAX_ITEMS)
+    {
         let actions = n
             .actions
             .iter()
@@ -250,6 +371,30 @@ pub fn serialize(center: &Center) -> String {
             n.source.tag()
         ));
     }
+    // Recorded sound decisions for live items, own line kind
+    // so the `item` row shape older binaries parse is
+    // unchanged. Transient items are never written, sound
+    // included. A decision nobody recorded (restored from a
+    // pre-sound store) is not re-emitted as if it were real.
+    for n in center
+        .items()
+        .iter()
+        .filter(|n| !n.transient)
+        .take(DEFAULT_MAX_ITEMS)
+    {
+        let (play, reason) = match &n.sound {
+            SoundDecision::Play(_) => (1, String::new()),
+            SoundDecision::Silent(why) if why == "no sound decision recorded" => continue,
+            SoundDecision::Silent(why) => (0, esc(&sanitize_text(why, 128, false))),
+        };
+        out.push_str(&format!(
+            "itemsound\t{}\t{}\t{}\t{}\n",
+            n.id,
+            play,
+            opt(&n.sound_name),
+            reason
+        ));
+    }
     for h in center.history().iter().take(DEFAULT_MAX_HISTORY) {
         out.push_str(&format!(
             "hist\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -274,9 +419,12 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!("store text exceeds {MAX_STORE_BYTES} byte cap"));
     }
-    let mut lines = text.lines();
+    // Writer grammar is LF only: split on LF so a CRLF header
+    // fails exact match and CRLF rows keep their CR and are
+    // skipped as malformed instead of being repaired.
+    let mut lines = text.split('\n');
     match lines.next() {
-        Some(h) if h.trim() == HEADER => {}
+        Some(h) if h == HEADER => {}
         _ => return Err("not a crabby-notifications store (bad header)".into()),
     }
     let mut items = Vec::new();
@@ -286,6 +434,12 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     let mut quiet = QuietHours::default();
     let mut schedules = ScheduleSet::new();
     let mut seen_focus = false;
+    let mut digest_policy = DigestPolicy::default();
+    let mut seen_digestcfg = false;
+    let mut digest_entries: Vec<DigestEntry> = Vec::new();
+    let mut digest_optouts: Vec<String> = Vec::new();
+    let mut sound_offs: Vec<String> = Vec::new();
+    let mut item_sounds: Vec<(u64, SoundDecision, Option<String>)> = Vec::new();
     for line in lines {
         if line.len() > MAX_STORE_LINE_BYTES {
             continue; // hostile/corrupt line: skip, never split it
@@ -295,14 +449,23 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
         match f.first().copied() {
             Some("focus") if f.len() == 5 && !seen_focus => {
                 // First focus line wins; a later duplicate must
-                // not turn DND off. Malformed rows are skipped.
-                if let (Some(mode), Ok(start), Ok(end), Some(enabled)) = (
-                    FocusMode::parse(f[1]),
-                    f[2].parse::<u16>(),
-                    f[3].parse::<u16>(),
+                // not turn DND off. Malformed/non-canonical rows
+                // (alias mode tags, +/leading-zero minutes) are
+                // skipped, so a forged first row cannot shadow
+                // the genuine one either.
+                let mode = match f[1] {
+                    "off" => Some(FocusMode::Off),
+                    "dnd" => Some(FocusMode::DoNotDisturb),
+                    "focus" => Some(FocusMode::Focus),
+                    _ => None,
+                };
+                if let (Some(mode), Some(start), Some(end), Some(enabled)) = (
+                    mode,
+                    parse_canon::<u16>(f[2]),
+                    parse_canon::<u16>(f[3]),
                     parse_bool(f[4]),
                 ) {
-                    if start < 1440 && end < 1440 {
+                    if start < 1440 && end < 1440 && start != end {
                         seen_focus = true;
                         focus = mode;
                         quiet = QuietHours {
@@ -318,12 +481,22 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 // name, over cap) are skipped, never fatal,
                 // like every other malformed line.
                 let parsed = (|| {
-                    let mode = FocusMode::parse(f[2])?;
+                    let mode = match f[2] {
+                        "dnd" => FocusMode::DoNotDisturb,
+                        "focus" => FocusMode::Focus,
+                        _ => return None,
+                    };
                     let days = parse_days(f[3])?;
-                    let start: u16 = f[4].parse().ok()?;
-                    let end: u16 = f[5].parse().ok()?;
+                    // Store rows carry days_tag form only; the
+                    // lenient day-spec aliases are user input,
+                    // not writer output.
+                    if days_tag(days) != f[3] {
+                        return None;
+                    }
+                    let start: u16 = parse_canon(f[4])?;
+                    let end: u16 = parse_canon(f[5])?;
                     let mut schedule =
-                        FocusSchedule::new(unesc_bounded(f[1], 256), mode, days, start, end)
+                        FocusSchedule::new(unesc_bounded(f[1], 256)?, mode, days, start, end)
                             .ok()?;
                     schedule.enabled = parse_bool(f[6])?;
                     Some(schedule)
@@ -332,12 +505,132 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     let _ = schedules.add(schedule);
                 }
             }
+            Some("digestcfg") if f.len() == 5 && !seen_digestcfg => {
+                // First valid row wins (a later duplicate must
+                // not re-enable a disabled digest); values must
+                // be canonical and already inside the policy
+                // ranges the writer emits, never clamped into
+                // a policy nobody configured.
+                let parsed = (|| {
+                    let enabled = parse_bool(f[1])?;
+                    let interval: i64 = parse_canon(f[2])?;
+                    let threshold: usize = parse_canon(f[3])?;
+                    let max_age: i64 = parse_canon(f[4])?;
+                    ((MIN_DIGEST_INTERVAL_SECS..=MAX_DIGEST_INTERVAL_SECS).contains(&interval)
+                        && (1..=MAX_DIGEST_THRESHOLD).contains(&threshold)
+                        && (MIN_DIGEST_MAX_AGE_SECS..=MAX_DIGEST_MAX_AGE_SECS).contains(&max_age))
+                    .then_some(DigestPolicy {
+                        enabled,
+                        interval_secs: interval,
+                        flush_threshold: threshold,
+                        max_age_secs: max_age,
+                    })
+                })();
+                if let Some(policy) = parsed {
+                    seen_digestcfg = true;
+                    digest_policy = policy;
+                }
+            }
+            Some("digest") if f.len() == 7 && digest_entries.len() < MAX_DIGEST_ENTRIES => {
+                let parsed = (|| {
+                    let id: u64 = parse_canon(f[1])?;
+                    if id == 0
+                        || id > MAX_NOTIFICATION_ID
+                        || digest_entries
+                            .iter()
+                            .any(|e: &DigestEntry| e.notification_id == id)
+                    {
+                        return None;
+                    }
+                    let urgency_byte: u8 = parse_canon(f[5])?;
+                    if urgency_byte > 2 {
+                        return None;
+                    }
+                    let app_id = clean_exact(f[2], 512, 128)?;
+                    let app_name = clean_exact(f[3], 256, 60)?;
+                    let title = clean(f[4], 1024, MAX_TITLE_CHARS, false)?;
+                    if app_id.is_empty() || app_name.is_empty() || title.is_empty() {
+                        return None;
+                    }
+                    Some(DigestEntry {
+                        notification_id: id,
+                        app_id,
+                        app_name,
+                        title,
+                        urgency: Urgency::from_dbus_byte(urgency_byte),
+                        queued_unix: parse_ts(f[6])?,
+                    })
+                })();
+                if let Some(entry) = parsed {
+                    digest_entries.push(entry);
+                }
+            }
+            Some("digestoptout") if f.len() == 2 && digest_optouts.len() < MAX_PERMISSIONS => {
+                // Applied to existing permission rows only,
+                // after the whole file is read (line order is
+                // not trusted): a crafted opt-out for an app
+                // with no row creates nothing, and duplicates
+                // collapse. Opting out is restrictive, so a
+                // forged row can only suppress a summary.
+                if let Some(app_id) = clean_exact(f[1], 512, 128) {
+                    if !app_id.is_empty() && !digest_optouts.contains(&app_id) {
+                        digest_optouts.push(app_id);
+                    }
+                }
+            }
+            Some("soundoff") if f.len() == 2 && sound_offs.len() < MAX_PERMISSIONS => {
+                // Same rules as digestoptout: existing rows
+                // only, duplicates collapse, restrictive only
+                // (a forged row can only silence an app).
+                if let Some(app_id) = clean_exact(f[1], 512, 128) {
+                    if !app_id.is_empty() && !sound_offs.contains(&app_id) {
+                        sound_offs.push(app_id);
+                    }
+                }
+            }
+            Some("itemsound") if f.len() == 5 && item_sounds.len() < DEFAULT_MAX_ITEMS => {
+                // Applied to existing live items only, first
+                // row per id wins; malformed rows are skipped
+                // and the item keeps the honest unrecorded
+                // default. Play rows carry no reason, silent
+                // rows must carry one: anything else is not
+                // writer output.
+                let parsed = (|| {
+                    let id: u64 = parse_canon(f[1])?;
+                    if id == 0
+                        || id > MAX_NOTIFICATION_ID
+                        || item_sounds.iter().any(|(seen, _, _)| *seen == id)
+                    {
+                        return None;
+                    }
+                    // parse_opt already unescapes and bounds
+                    // the name exactly like category/group.
+                    let name = parse_opt(f[3])?.filter(|n| !n.is_empty());
+                    let decision = match (parse_bool(f[2])?, f[4].is_empty()) {
+                        (true, true) => SoundDecision::Play(name.clone()),
+                        (false, false) => SoundDecision::Silent(clean_exact(f[4], 512, 128)?),
+                        _ => return None,
+                    };
+                    if matches!(&decision, SoundDecision::Silent(why) if why.is_empty()) {
+                        return None;
+                    }
+                    Some((id, decision, name))
+                })();
+                if let Some(row) = parsed {
+                    item_sounds.push(row);
+                }
+            }
             Some("app") if f.len() == 7 && permissions.len() < MAX_PERMISSIONS => {
-                let app_id = sanitize_text(&unesc_bounded(f[1], 512), 128, false);
+                let (Some(app_id), Some(app_name)) =
+                    (clean_exact(f[1], 512, 128), clean_exact(f[2], 256, 60))
+                else {
+                    continue;
+                };
                 // Empty/duplicate permission rows are dropped: a
                 // later duplicate must not shadow the stored
                 // (possibly blocked) row for the same app.
                 if app_id.is_empty()
+                    || app_name.is_empty()
                     || permissions
                         .iter()
                         .any(|p: &AppPermission| p.app_id == app_id)
@@ -354,109 +647,163 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 };
                 permissions.push(AppPermission {
                     app_id,
-                    app_name: sanitize_text(&unesc_bounded(f[2], 256), 60, false),
+                    app_name,
                     allowed,
                     banners,
                     allow_in_focus,
                     keep_history,
+                    digest: true,
+                    sound: true,
                 })
             }
             Some("item") if f.len() == 15 && items.len() < DEFAULT_MAX_ITEMS => {
-                let actions = if f[9].is_empty() {
-                    Vec::new()
+                // Actions judged whole: a malformed, duplicate,
+                // foreign-escape or over-cap action list poisons
+                // the item rather than loading a silently
+                // reduced subset the sender never stored.
+                let actions: Option<Vec<NotificationAction>> = if f[9].is_empty() {
+                    Some(Vec::new())
                 } else {
-                    split_escaped(f[9], ',')
-                        .into_iter()
-                        .take(32)
-                        .filter_map(|pair| {
-                            let (id, label) = split_once_escaped(pair, '=')?;
-                            Some(NotificationAction::new(
-                                sanitize_text(&unesc_bounded(id, 256), 64, false),
-                                sanitize_text(&unesc_bounded(label, 256), 40, false),
-                            ))
-                        })
-                        .take(MAX_ACTIONS)
-                        .collect()
+                    let pairs = split_escaped(f[9], ',');
+                    if pairs.len() > MAX_ACTIONS {
+                        None
+                    } else {
+                        let mut out: Vec<NotificationAction> = Vec::new();
+                        let mut valid = true;
+                        for pair in pairs {
+                            let parsed = split_once_escaped(pair, '=').and_then(|(id, label)| {
+                                let id = clean_exact(id, 256, 64)?;
+                                let label = clean_exact(label, 256, 40)?;
+                                (!id.is_empty() && !label.is_empty())
+                                    .then(|| NotificationAction::new(id, label))
+                            });
+                            match parsed {
+                                Some(a) if !out.iter().any(|x| x.id == a.id) => out.push(a),
+                                _ => {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        valid.then_some(out)
+                    }
                 };
-                if let Ok(id) = f[1].parse::<u64>() {
+                let Some(actions) = actions else { continue };
+                if let Some(id) = parse_canon::<u64>(f[1]) {
                     if id == 0
                         || id > MAX_NOTIFICATION_ID
                         || items.iter().any(|n: &Notification| n.id == id)
                     {
                         continue;
                     }
-                    let (Ok(urgency_byte), Some(source), Some(read), Some(created)) = (
-                        f[6].parse::<u8>(),
+                    let (
+                        Some(urgency_byte),
+                        Some(source),
+                        Some(read),
+                        Some(created),
+                        Some(app_id),
+                        Some(app_name),
+                        Some(title),
+                        Some(body),
+                        Some(category),
+                        Some(group_key),
+                    ) = (
+                        parse_canon::<u8>(f[6]),
                         parse_source(f[14]),
                         parse_bool(f[12]),
                         parse_ts(f[10]),
-                    ) else {
+                        clean_exact(f[2], 512, 128),
+                        clean_exact(f[3], 256, 60),
+                        clean(f[4], 1024, MAX_TITLE_CHARS, false),
+                        clean(f[5], 8192, MAX_BODY_CHARS, true),
+                        parse_opt(f[7]),
+                        parse_opt(f[8]),
+                    )
+                    else {
                         continue;
                     };
                     if urgency_byte > 2
-                        || sanitize_text(&unesc_bounded(f[2], 512), 128, false).is_empty()
-                        || sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false)
-                            .is_empty()
+                        || app_id.is_empty()
+                        || app_name.is_empty()
+                        || title.is_empty()
                         || (!f[11].is_empty() && parse_ts(f[11]).is_none())
+                        || parse_ts(f[11]).is_some_and(|exp| exp < created)
                         || (!f[13].is_empty() && parse_ts(f[13]).is_none())
                     {
                         continue;
                     }
                     items.push(Notification {
                         id,
-                        app_id: sanitize_text(&unesc_bounded(f[2], 512), 128, false),
-                        app_name: sanitize_text(&unesc_bounded(f[3], 256), 60, false),
-                        title: sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false),
-                        body: sanitize_text(&unesc_bounded(f[5], 8192), MAX_BODY_CHARS, true),
+                        app_id,
+                        app_name,
+                        title,
+                        body,
                         urgency: Urgency::from_dbus_byte(urgency_byte),
-                        category: parse_opt(f[7])
-                            .map(|v| sanitize_text(&v, 128, false))
-                            .filter(|v| !v.is_empty()),
-                        group_key: parse_opt(f[8])
-                            .map(|v| sanitize_text(&v, 128, false))
-                            .filter(|v| !v.is_empty()),
+                        category,
+                        group_key,
                         actions,
                         created_unix: created,
                         expires_unix: parse_ts(f[11]),
                         read,
                         snoozed_until_unix: parse_ts(f[13]),
                         source,
+                        // Stored items are by definition not transient.
+                        transient: false,
+                        sound_name: None,
+                        sound: SoundDecision::Silent("no sound decision recorded".into()),
                     });
                 }
             }
             Some("hist") if f.len() == 11 && history.len() < DEFAULT_MAX_HISTORY => {
-                if let Ok(id) = f[1].parse::<u64>() {
+                if let Some(id) = parse_canon::<u64>(f[1]) {
                     if id == 0
                         || id > MAX_NOTIFICATION_ID
                         || history.iter().any(|h: &HistoryEntry| h.id == id)
                     {
                         continue;
                     }
-                    let (Ok(urgency_byte), Some(source), Some(created), Some(closed)) = (
-                        f[6].parse::<u8>(),
+                    let (
+                        Some(urgency_byte),
+                        Some(source),
+                        Some(created),
+                        Some(closed),
+                        Some(app_id),
+                        Some(app_name),
+                        Some(title),
+                        Some(body),
+                        Some(reason),
+                    ) = (
+                        parse_canon::<u8>(f[6]),
                         parse_source(f[10]),
                         parse_ts(f[7]),
                         parse_ts(f[8]),
-                    ) else {
+                        clean_exact(f[2], 512, 128),
+                        clean_exact(f[3], 256, 60),
+                        clean(f[4], 1024, MAX_TITLE_CHARS, false),
+                        clean(f[5], 8192, MAX_BODY_CHARS, true),
+                        parse_reason(f[9]),
+                    )
+                    else {
                         continue;
                     };
                     if urgency_byte > 2
-                        || sanitize_text(&unesc_bounded(f[2], 512), 128, false).is_empty()
-                        || sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false)
-                            .is_empty()
+                        || app_id.is_empty()
+                        || app_name.is_empty()
+                        || title.is_empty()
+                        || closed < created
                     {
                         continue;
                     }
                     history.push(HistoryEntry {
                         id,
-                        app_id: sanitize_text(&unesc_bounded(f[2], 512), 128, false),
-                        app_name: sanitize_text(&unesc_bounded(f[3], 256), 60, false),
-                        title: sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false),
-                        body: sanitize_text(&unesc_bounded(f[5], 8192), MAX_BODY_CHARS, true),
+                        app_id,
+                        app_name,
+                        title,
+                        body,
                         urgency: Urgency::from_dbus_byte(urgency_byte),
                         created_unix: created,
                         closed_unix: closed,
-                        reason: parse_reason(f[9]),
+                        reason,
                         source,
                     });
                 }
@@ -464,9 +811,33 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
             _ => {} // skip malformed/unknown lines
         }
     }
+    for perm in permissions.iter_mut() {
+        if digest_optouts.contains(&perm.app_id) {
+            perm.digest = false;
+        }
+        if sound_offs.contains(&perm.app_id) {
+            perm.sound = false;
+        }
+    }
+    for item in items.iter_mut() {
+        if let Some((_, decision, name)) = item_sounds.iter().find(|(id, _, _)| *id == item.id) {
+            item.sound = decision.clone();
+            item.sound_name = name.clone();
+        }
+    }
     let mut center = Center::default();
     center.restore(items, history, permissions, focus, quiet);
     center.schedules = schedules;
+    center.digest = DigestQueue::new(digest_policy);
+    // "Now" for the future-pin is the newest queued time
+    // itself: loading must not move entries, only sanitize.
+    let digest_now = digest_entries
+        .iter()
+        .map(|e| e.queued_unix)
+        .max()
+        .unwrap_or(0);
+    center.digest.restore(digest_entries, digest_now);
+    center.prune_digest_to_live();
     Ok(center)
 }
 
@@ -988,10 +1359,12 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
                 } else {
                     d.clone()
                 };
-                if l.created_unix == d.created_unix {
-                    chosen.read = l.read || d.read;
-                    chosen.snoozed_until_unix = l.snoozed_until_unix.max(d.snoozed_until_unix);
-                }
+                // Read/snooze merge regardless of which content
+                // won: a newer edit on one side must not
+                // un-read or un-snooze what the user already
+                // handled on the other (module contract above).
+                chosen.read = l.read || d.read;
+                chosen.snoozed_until_unix = l.snoozed_until_unix.max(d.snoozed_until_unix);
                 items.push(chosen);
             }
             _ => {}
@@ -1086,12 +1459,19 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
             banners: l.banners && d.banners,
             allow_in_focus: l.allow_in_focus && d.allow_in_focus,
             keep_history: l.keep_history && d.keep_history,
+            // An opt-out on either side wins a true conflict:
+            // a merge must never re-include an app's titles
+            // in a summary the user opted it out of.
+            digest: l.digest && d.digest,
+            // Sound off on either side wins a true conflict:
+            // a merge must never un-silence an app.
+            sound: l.sound && d.sound,
         },
     );
     if permissions.len() > MAX_PERMISSIONS {
         // Keep the most restrictive rows: dropping a blocked
         // row would silently unblock that app.
-        permissions.sort_by_key(|p| (p.allowed, p.banners, p.allow_in_focus));
+        permissions.sort_by_key(|p| (p.allowed, p.banners, p.allow_in_focus, p.digest, p.sound));
         permissions.truncate(MAX_PERMISSIONS);
     }
     permissions.sort_by(|a, b| {
@@ -1145,6 +1525,8 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
         let _ = set.add(schedule);
     }
     merged.schedules = set;
+    merged.digest = merge_digest(&base.digest, &local.digest, &disk.digest);
+    merged.prune_digest_to_live();
     merged
 }
 
@@ -1297,7 +1679,7 @@ mod tests {
             "{HEADER}\nschedule\tBad\toff\tmon\t60\t120\t1\n\
              schedule\tBad2\tfocus\tfunday\t60\t120\t1\n\
              schedule\tBad3\tfocus\tmon\t120\t120\t1\n\
-             schedule\tGood\tdnd\tmon-fri\t1320\t420\t1\n\
+             schedule\tGood\tdnd\tmon,tue,wed,thu,fri\t1320\t420\t1\n\
              schedule\tgood\tdnd\tmon\t60\t120\t1\n"
         );
         let back = deserialize(&text).unwrap();
@@ -1727,5 +2109,373 @@ mod tests {
         assert!(center.items().iter().any(|n| n.title == "Late post"));
         assert_eq!(center.focus, FocusMode::Focus);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof25_deserialize_rejects_forged_history_and_cross_id() {
+        // item: id app name title body urg cat group actions created expires read snoozed source
+        // hist: id app name title body urg created closed reason source
+        let text = format!(
+            "{HEADER}\n\
+             item\t1\tmail\tMail\tLive\tbody\t1\t\t\t\t1000\t\t0\t\tlocal\n\
+             item\t9\tmail\t\tNo App Name\tbody\t1\t\t\t\t1000\t\t0\t\tlocal\n\
+             hist\t1\tmail\tMail\tLive Copy\tbody\t1\t900\t1000\tdismissed\tlocal\n\
+             hist\t2\tmail\tMail\tForged\tbody\t1\t900\t1000\twhatever\tlocal\n\
+             hist\t3\tmail\tMail\tEmpty Action\tbody\t1\t900\t1000\taction:\tlocal\n\
+             hist\t4\tmail\tMail\tBackwards\tbody\t1\t1000\t900\tdismissed\tlocal\n\
+             hist\t5\tmail\t\tNo App Name\tbody\t1\t900\t1000\tdismissed\tlocal\n\
+             hist\t6\tmail\tMail\tReal\tbody\t1\t900\t1000\texpired\tlocal\n"
+        );
+        let c = deserialize(&text).unwrap();
+        assert_eq!(c.items().len(), 1, "items: {:?}", c.items());
+        assert_eq!(c.history().len(), 1, "history: {:?}", c.history());
+        assert_eq!(c.history()[0].id, 6);
+    }
+
+    #[test]
+    fn proof25_merge_both_modified_keeps_read_and_snooze() {
+        let item = |title: &str, created: i64, read: bool, snoozed: Option<i64>| Notification {
+            id: 1,
+            app_id: "mail".into(),
+            app_name: "Mail".into(),
+            title: title.into(),
+            body: "b".into(),
+            urgency: Urgency::Normal,
+            category: None,
+            group_key: None,
+            actions: Vec::new(),
+            created_unix: created,
+            expires_unix: None,
+            read,
+            snoozed_until_unix: snoozed,
+            source: Source::Local,
+            transient: false,
+            sound_name: None,
+            sound: SoundDecision::Silent("test".into()),
+        };
+        let center = |n: Notification| {
+            let mut c = Center::default();
+            c.restore(
+                vec![n],
+                Vec::new(),
+                Vec::new(),
+                FocusMode::Off,
+                QuietHours::default(),
+            );
+            c
+        };
+        let base = center(item("Base", 100, false, None));
+        let local = center(item("Local", 200, true, Some(9_999)));
+        let disk = center(item("Disk", 300, false, None));
+        let merged = merge_centers(&base, &local, &disk);
+        assert_eq!(merged.items()[0].title, "Disk");
+        assert!(merged.items()[0].read, "read state must merge");
+        assert_eq!(merged.items()[0].snoozed_until_unix, Some(9_999));
+    }
+
+    #[test]
+    fn proof35_strict_escapes_and_canonical_numerics() {
+        // Only escapes esc() emits (\\ \t \n \r \, \=) decode; a
+        // foreign escape must not rewrite an identity (ma\qil
+        // becoming the blocked/allowed "mail" row), and numeric
+        // fields are canonical decimal (no +/leading zeros).
+        let text = format!(
+            "{HEADER}\n\
+             focus\tDND\t01320\t420\t1\n\
+             focus\tfocus\t1320\t420\t1\n\
+             schedule\tNi\\qght\tdnd\tmon\t1320\t420\t1\n\
+             schedule\tNight\tdnd\tmon\t1320\t420\t1\n\
+             app\tma\\qil\tMail\t0\t0\t0\t0\n\
+             app\tmail\tMail\t1\t1\t0\t1\n\
+             item\t1\tma\\qil\tMail\tHi\tb\t1\t\t\t\t1000\t\t0\t\tlocal\n\
+             item\t2\tmail\tMail\tA\\,B\\=C\\\\D\tb\t1\t\t\topen=Open\t1000\t\t0\t\tlocal\n\
+             item\t+3\tmail\tMail\tPlus\tb\t1\t\t\t\t1000\t\t0\t\tlocal\n\
+             item\t004\tmail\tMail\tZeros\tb\t1\t\t\t\t1000\t\t0\t\tlocal\n\
+             item\t5\tmail\tMail\tUrg\tb\t02\t\t\t\t1000\t\t0\t\tlocal\n\
+             item\t6\tmail\tMail\tTs\tb\t1\t\t\t\t+1000\t\t0\t\tlocal\n\
+             item\t7\tmail\tMail\tTrail\\\tb\t1\t\t\t\t1000\t\t0\t\tlocal\n\
+             item\t8\tmail\tMail\tCat\tb\t1\tca\\qtegory\t\t\t1000\t\t0\t\tlocal\n\
+             hist\t9\tmail\tMail\tH\tb\t1\t900\t1000\taction:op\\qen\tlocal\n\
+             hist\t10\tmail\tMail\tH2\tb\t1\t900\t1000\texpired\tlocal\n"
+        );
+        let c = deserialize(&text).unwrap();
+        assert_eq!(c.focus, FocusMode::Focus, "non-canonical focus row skipped");
+        assert_eq!(c.schedules.len(), 1);
+        assert_eq!(c.permissions.len(), 1);
+        assert!(c.permission("mail").unwrap().allowed);
+        assert_eq!(c.items().len(), 1, "items: {:?}", c.items());
+        assert_eq!(c.items()[0].id, 2);
+        assert_eq!(c.items()[0].title, "A,B=C\\D");
+        assert_eq!(c.history().len(), 1);
+        assert_eq!(c.history()[0].id, 10);
+    }
+
+    #[test]
+    fn proof53_persist_coherence() {
+        // expires before created, duplicate action ids, empty
+        // app_name permission, duplicate schedule days.
+        let text = concat!(
+            "crabby-notifications 1\n",
+            "schedule\tWork\tfocus\tmon,mon\t540\t1020\t1\n",
+            "schedule\tNight\tdnd\tmon,tue\t1320\t420\t1\n",
+            "app\tmail\t\t1\t1\t0\t1\n",
+            "app\tchat\tChat\t1\t1\t0\t1\n",
+            "item\t1\tmail\tMail\tOld\tb\t1\t\t\topen=Open,open=Again\t1000\t900\t0\t\tlocal\n",
+            "item\t2\tmail\tMail\tLive\tb\t1\t\t\topen=Open,close=Close\t1000\t2000\t0\t\tlocal\n",
+        );
+        let c = deserialize(text).unwrap();
+        assert_eq!(c.schedules.len(), 1, "duplicate-days row must be skipped");
+        assert_eq!(c.permissions.len(), 1, "empty app_name row skipped");
+        assert_eq!(
+            c.items().len(),
+            1,
+            "expires<created dropped: {:?}",
+            c.items()
+        );
+        assert_eq!(c.items()[0].id, 2);
+        assert_eq!(c.items()[0].actions.len(), 2, "unique actions kept whole");
+        assert_eq!(c.items()[0].actions[0].label, "Open");
+    }
+}
+
+#[cfg(test)]
+mod proof141_tests {
+    use super::*;
+    const NOW: i64 = 1_797_372_330;
+    fn item(actions: &str) -> String {
+        format!("{HEADER}\nitem\t1\tmail\tMail\tHi\tbody\t1\t\t\t{actions}\t{NOW}\t\t0\t\tlocal\n")
+    }
+    #[test]
+    fn proof141_store_schedule_canonical_and_crlf_refused() {
+        // Writer emits days_tag form only; aliases/ranges/masks/
+        // padded names in a store row are foreign, not repaired.
+        for days in ["mon-fri", "31", "MON", "mon, tue", "weekdays", "tue,mon"] {
+            let text = format!("{HEADER}\nschedule\tWork\tfocus\t{days}\t540\t1020\t1\n");
+            assert!(deserialize(&text).unwrap().schedules.is_empty(), "{days:?}");
+        }
+        let text = format!("{HEADER}\nschedule\t Work\tfocus\tmon,tue\t540\t1020\t1\n");
+        assert!(deserialize(&text).unwrap().schedules.is_empty());
+        let text = format!("{HEADER}\nschedule\tWork\tfocus\tmon,tue\t540\t1020\t1\n");
+        assert_eq!(deserialize(&text).unwrap().schedules.len(), 1);
+        // CRLF is not the writer's LF grammar: header refused,
+        // CRLF rows skipped rather than repaired.
+        assert!(deserialize(&format!("{HEADER}\r\nfocus\tdnd\t1320\t420\t1\r\n")).is_err());
+        let text = format!("{HEADER}\nfocus\tdnd\t1320\t420\t1\r\n");
+        assert_eq!(deserialize(&text).unwrap().focus, FocusMode::Off);
+        // Empty quiet window (start == end) is not a real window.
+        let text = format!("{HEADER}\nfocus\tdnd\t1320\t1320\t1\n");
+        let c = deserialize(&text).unwrap();
+        assert_eq!(c.focus, FocusMode::Off);
+        assert!(!c.quiet_hours.enabled);
+    }
+    #[test]
+    fn proof141_actions_and_identity_judged_whole() {
+        // Malformed/duplicate/oversized action lists poison the
+        // item instead of loading a silently reduced subset.
+        for actions in [
+            "open=Open,broken",
+            "open=Open,open=Again",
+            "=Open",
+            "open=",
+            "a=1,b=2,c=3,d=4,e=5,f=6",
+            "op\\qen=Open",
+            " open=Open",
+        ] {
+            assert!(
+                deserialize(&item(actions)).unwrap().items().is_empty(),
+                "{actions:?}"
+            );
+        }
+        let c = deserialize(&item("open=Open,snooze=Snooze")).unwrap();
+        assert_eq!(c.items()[0].actions.len(), 2);
+        // Format-spoofed / padded app identity must not be
+        // sanitize-repaired into another app's row.
+        for app in ["ma\u{200d}il", " mail", "mail ", "ma\u{202e}il"] {
+            let text = format!("{HEADER}\napp\t{app}\tMail\t0\t1\t0\t1\n");
+            assert!(
+                deserialize(&text).unwrap().permissions.is_empty(),
+                "{app:?}"
+            );
+            let text =
+                format!("{HEADER}\nitem\t1\t{app}\tMail\tHi\tbody\t1\t\t\t\t{NOW}\t\t0\t\tlocal\n");
+            assert!(deserialize(&text).unwrap().items().is_empty(), "{app:?}");
+        }
+    }
+
+    #[test]
+    fn digest_roundtrip_and_hostile_rows() {
+        use crate::model::{FocusMode, NewNotification};
+        let mut c = Center::default();
+        c.focus = FocusMode::DoNotDisturb;
+        c.digest.policy.interval_secs = 1800;
+        c.post(NewNotification::new("mail", "Mail", "Invoice", "body"), NOW)
+            .unwrap();
+        assert_eq!(c.digest.len(), 1);
+        let back = deserialize(&serialize(&c)).unwrap();
+        assert_eq!(back.digest.len(), 1);
+        assert_eq!(back.digest.entries()[0].title, "Invoice");
+        assert_eq!(back.digest.policy.interval_secs, 1800);
+        // Duplicate digestcfg cannot re-enable; out-of-range
+        // policy and duplicate/orphan digest rows are skipped.
+        let text = format!(
+            "{HEADER}\n\
+             digestcfg\t0\t3600\t20\t604800\n\
+             digestcfg\t1\t60\t1\t3600\n\
+             digestcfg\t1\t99999999\t20\t604800\n\
+             item\t1\tmail\tMail\tHi\tbody\t1\t\t\t\t{NOW}\t\t0\t\tlocal\n\
+             digest\t1\tmail\tMail\tHi\t1\t{NOW}\n\
+             digest\t1\tevil\tEvil\tRelabel\t2\t{NOW}\n\
+             digest\t99\tmail\tMail\tOrphan\t1\t{NOW}\n\
+             digest\t2\tmail\tMail\tBad urgency\t9\t{NOW}\n"
+        );
+        let back = deserialize(&text).unwrap();
+        assert!(!back.digest.policy.enabled, "first digestcfg wins");
+        assert_eq!(back.digest.len(), 1);
+        assert_eq!(back.digest.entries()[0].app_id, "mail");
+        // Pre-digest store loads with default policy, empty queue.
+        let old = format!("{HEADER}\nfocus\toff\t1320\t420\t0\n");
+        let back = deserialize(&old).unwrap();
+        assert!(back.digest.is_empty());
+        assert!(back.digest.policy.enabled);
+    }
+
+    #[test]
+    fn sound_roundtrip_hostile_rows_and_merge() {
+        use crate::model::SoundDecision;
+        let mut c = Center::default();
+        let loud = c
+            .post(
+                crate::model::NewNotification::new("mail", "Mail", "Hi", "b")
+                    .sound_name("message-new-instant"),
+                NOW,
+            )
+            .unwrap();
+        c.set_app_sound("chat", "Chat", false).unwrap();
+        let quiet = c
+            .post(
+                crate::model::NewNotification::new("chat", "Chat", "Yo", "b"),
+                NOW,
+            )
+            .unwrap();
+        let text = serialize(&c);
+        assert!(text.contains("soundoff\tchat\n"), "{text}");
+        assert!(!text.contains("soundoff\tmail\n"));
+        assert!(text.contains(&format!(
+            "itemsound\t{}\t1\tmessage-new-instant\t\n",
+            loud.id.unwrap()
+        )));
+        let back = deserialize(&text).unwrap();
+        assert!(!back.permission("chat").unwrap().sound);
+        assert!(back.permission("mail").unwrap().sound);
+        assert_eq!(
+            back.get(loud.id.unwrap()).unwrap().sound,
+            SoundDecision::Play(Some("message-new-instant".into()))
+        );
+        assert!(matches!(
+            back.get(quiet.id.unwrap()).unwrap().sound,
+            SoundDecision::Silent(_)
+        ));
+        // Hostile rows: ghost/duplicate soundoff, duplicate
+        // itemsound, play-with-reason, silent-without-reason,
+        // unknown id, bad bool — all skipped, first wins.
+        let hostile = format!(
+            "{text}soundoff\tghost\nsoundoff\tchat\n\
+             itemsound\t{}\t0\t\tforged\n\
+             itemsound\t999\t1\tbell\t\n\
+             itemsound\t{}\t1\tbell\treason\n",
+            loud.id.unwrap(),
+            quiet.id.unwrap()
+        );
+        let back = deserialize(&hostile).unwrap();
+        assert!(back.permission("ghost").is_none());
+        assert!(back.get(loud.id.unwrap()).unwrap().sound.should_play());
+        assert!(matches!(
+            back.get(quiet.id.unwrap()).unwrap().sound,
+            SoundDecision::Silent(_)
+        ));
+        // Pre-sound store: items load unrecorded, never Play,
+        // and re-serializing does not invent a decision row.
+        let old: String = text
+            .lines()
+            .filter(|l| !l.starts_with("itemsound\t") && !l.starts_with("soundoff\t"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let back = deserialize(&old).unwrap();
+        assert_eq!(
+            back.get(loud.id.unwrap()).unwrap().sound,
+            SoundDecision::Silent("no sound decision recorded".into())
+        );
+        assert!(!serialize(&back).contains("itemsound\t"));
+        // Merge conflict: sound off on either side wins.
+        let base = deserialize(&text).unwrap();
+        let mut local = base.clone();
+        local.set_app_sound("mail", "Mail", false).unwrap();
+        let disk = base.clone();
+        let merged = merge_centers(&base, &local, &disk);
+        assert!(!merged.permission("mail").unwrap().sound);
+    }
+
+    #[test]
+    fn digest_optout_roundtrip_hostile_rows_and_merge() {
+        let mut c = Center::default();
+        c.focus = crate::model::FocusMode::DoNotDisturb;
+        c.post(
+            crate::model::NewNotification::new("mail", "Mail", "One", ""),
+            NOW,
+        )
+        .unwrap();
+        c.post(
+            crate::model::NewNotification::new("chat", "Chat", "Two", ""),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(c.set_app_digest("mail", "Mail", false).unwrap(), 1);
+        let text = serialize(&c);
+        assert!(text.contains("digestoptout\tmail\n"), "{text}");
+        assert!(!text.contains("digestoptout\tchat"));
+        let back = deserialize(&text).unwrap();
+        assert!(!back.permission("mail").unwrap().digest);
+        assert!(back.permission("chat").unwrap().digest);
+        assert_eq!(back.digest.len(), 1, "opted-out entry stays out");
+        // Crafted rows: opt-out for an app with no permission
+        // row creates nothing; duplicates collapse; a queued
+        // entry for an opted-out app is pruned on load.
+        let crafted =
+            format!("{text}digestoptout\tghost\ndigestoptout\tmail\ndigestoptout\tmail\n");
+        let back = deserialize(&crafted).unwrap();
+        assert!(back.permission("ghost").is_none());
+        assert!(!back.permission("mail").unwrap().digest);
+        // Merge conflict: opt-out on one side, other field
+        // changed on the other, opt-out wins.
+        let base = deserialize(&serialize(&{
+            let mut b = Center::default();
+            b.permission_mut("mail", "Mail");
+            b
+        }))
+        .unwrap();
+        let mut local = base.clone();
+        local.set_app_digest("mail", "Mail", false).unwrap();
+        let mut disk = base.clone();
+        disk.permission_mut("mail", "Mail").banners = false;
+        let merged = merge_centers(&base, &local, &disk);
+        assert!(!merged.permission("mail").unwrap().digest);
+        assert!(!merged.permission("mail").unwrap().banners);
+    }
+
+    #[test]
+    fn merge_digest_flush_on_disk_not_resurrected() {
+        use crate::model::{FocusMode, NewNotification};
+        let mut base = Center::default();
+        base.focus = FocusMode::DoNotDisturb;
+        base.post(NewNotification::new("mail", "Mail", "Invoice", ""), NOW)
+            .unwrap();
+        let local = base.clone();
+        let mut disk = base.clone();
+        assert!(disk.take_due_digest(NOW, true).is_some());
+        disk.post(NewNotification::new("chat", "Chat", "Ping", ""), NOW + 10)
+            .unwrap();
+        let merged = merge_centers(&base, &local, &disk);
+        assert_eq!(merged.digest.len(), 1);
+        assert_eq!(merged.digest.entries()[0].app_id, "chat");
     }
 }

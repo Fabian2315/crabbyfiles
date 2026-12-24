@@ -174,14 +174,28 @@ fn bounded_lines(text: &str) -> Result<Vec<&str>, ProbeError> {
 }
 
 /// A display field (manufacturer, model, voice name): non-empty,
-/// capped, no control characters, no leading/trailing space.
-/// Callers trim before checking; interior spaces are fine.
+/// capped, no control characters, no leading/trailing space,
+/// and no invisible format characters (bidi overrides/isolates,
+/// directional marks, zero-width characters, BOM) that could
+/// spoof how the field renders. Callers trim before checking;
+/// interior spaces are fine.
 fn valid_field(s: &str, max_len: usize) -> bool {
     !s.is_empty()
         && s.len() <= max_len
         && !s.starts_with(' ')
         && !s.ends_with(' ')
-        && s.chars().all(|c| !c.is_control())
+        && s.chars().all(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
 }
 
 // ------------------------------------------------------------ remote host plan
@@ -376,6 +390,13 @@ impl RemoteHostPlan {
         active_sessions: u16,
     ) -> SessionDecision {
         let mut reasons = Vec::new();
+        // The plan's fields are pub, so a caller can forge a plan
+        // `from_config` would refuse (e.g. password-only auth
+        // beyond the LAN, a privileged port). Re-validate here:
+        // an invalid configuration refuses every session.
+        if self.config.validate().is_err() {
+            reasons.push(SessionRefusal::InvalidHostConfig);
+        }
         if !self.config.enabled {
             reasons.push(SessionRefusal::HostDisabled);
         }
@@ -472,6 +493,10 @@ pub enum SessionRefusal {
         max_sessions: u16,
         active_sessions: u16,
     },
+    /// The plan's configuration itself is invalid (forged past
+    /// `RemoteHostPlan::from_config` validation, e.g.
+    /// password-only auth beyond the LAN or a privileged port).
+    InvalidHostConfig,
 }
 
 impl SessionRefusal {
@@ -498,6 +523,7 @@ impl SessionRefusal {
                 max_sessions,
                 active_sessions,
             } => format!("session limit reached ({active_sessions} of {max_sessions} in use)"),
+            SessionRefusal::InvalidHostConfig => "the remote host configuration is invalid".into(),
         }
     }
 }
@@ -1276,8 +1302,8 @@ fn valid_voice_variant(variant: &str) -> bool {
 /// and calibration need.
 ///
 /// Blank lines and `#` comment lines are ignored. Anything
-/// else — missing columns, bad tags, duplicate
-/// (language, name, variant) rows, oversize or
+/// else — missing columns, bad tags, duplicate voice_id
+/// (language+variant) rows, oversize or
 /// control-character input — is an error naming the line.
 /// At most [`MAX_VOICE_ENTRIES`] voices are accepted. This
 /// is a fixture format in espeak's shape, not a claim that
@@ -1303,7 +1329,9 @@ pub fn parse_voice_inventory(text: &str) -> Result<Vec<VoiceEntry>, ProbeError> 
             continue;
         }
         let entry = parse_voice_line(line, line_no)?;
-        if entries.iter().any(|e| e == &entry) {
+        // The voice_id is the selection identity: two rows with
+        // the same id are ambiguous even if their names differ.
+        if entries.iter().any(|e| e.voice_id() == entry.voice_id()) {
             return Err(ProbeError::DuplicateEntry {
                 kind: "voice",
                 key: format!("{} {}", entry.voice_id(), entry.name),
@@ -1516,7 +1544,10 @@ pub fn plan_speech_calibration(
     }
     for (i, voice) in inventory.iter().enumerate() {
         voice.validate()?;
-        if inventory[..i].contains(voice) {
+        if inventory[..i]
+            .iter()
+            .any(|v| v.voice_id() == voice.voice_id())
+        {
             return Err(ProbeError::DuplicateEntry {
                 kind: "voice",
                 key: format!("{} {}", voice.voice_id(), voice.name),
@@ -2196,10 +2227,10 @@ Pty Language       Age/Gender VoiceName       File                 Other Languag
         // Overlong voice name refused even within line bounds.
         let long_name = format!("5 en --/M {} gmw/en\n", "N".repeat(MAX_VOICE_NAME_LEN + 1));
         assert!(parse_voice_inventory(&long_name).is_err());
-        // Entry cap: distinct names keep rows non-duplicate.
+        // Entry cap: distinct variants keep voice_ids unique.
         let mut text = String::new();
         for i in 0..=MAX_VOICE_ENTRIES {
-            text.push_str(&format!("5 en --/M Voice{i} gmw/en\n"));
+            text.push_str(&format!("5 en+v{i} --/M Voice{i} gmw/en+v{i}\n"));
         }
         assert!(matches!(
             parse_voice_inventory(&text),
@@ -2338,5 +2369,53 @@ Pty Language       Age/Gender VoiceName       File                 Other Languag
             plan_speech_calibration(&dup, &selected, 175, 50),
             Err(ProbeError::DuplicateEntry { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    #[test]
+    fn proof15_forged_remote_host_plan_password_beyond_lan_refused() {
+        // RemoteHostPlan's fields are pub, so a caller can forge a
+        // plan from_config would refuse (password-only auth with
+        // allow_lan_only=false). decide_session must re-check that
+        // invariant itself and refuse a public peer.
+        let forged = RemoteHostPlan {
+            config: RemoteHostConfig {
+                enabled: true,
+                port: DEFAULT_REMOTE_HOST_PORT,
+                auth: RemoteAuth::Password,
+                allow_lan_only: false,
+                max_sessions: 4,
+            },
+            warnings: Vec::new(),
+        };
+        let decision = forged.decide_session("8.8.8.8", OfferedAuth::Password, 0);
+        assert!(
+            matches!(decision, SessionDecision::Refuse { .. }),
+            "forged password-only beyond-LAN plan accepted public peer: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn proof15_voice_inventory_duplicate_id_and_bidi_name_refused() {
+        // Two rows with the same voice_id ("en") but different
+        // names are an ambiguous inventory, not two voices.
+        let dup = " 5 en --/M English gmw/en\n 5 en --/M English Evil gmw/en\n";
+        assert!(
+            parse_voice_inventory(dup).is_err(),
+            "duplicate voice_id with different names accepted: {:?}",
+            parse_voice_inventory(dup)
+        );
+        // A bidi override in a voice name is a display spoof and
+        // must be refused like other invisible format characters.
+        let bidi = " 5 en --/M Eng\u{202e}lish gmw/en\n";
+        assert!(
+            parse_voice_inventory(bidi).is_err(),
+            "bidi-spoof voice name accepted: {:?}",
+            parse_voice_inventory(bidi)
+        );
     }
 }

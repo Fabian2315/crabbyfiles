@@ -3,11 +3,14 @@
 //! references panels, empty state and fixed status-bar labels
 //! in English, Spanish, French and German. Locale precedence:
 //! `--locale`, then `CRABBY_EDIT_LOCALE`, `CRABBY_LOCALE`,
-//! `CRABBY_LANG` (legacy), `LC_ALL`, `LANG`, else English. An
-//! explicit `--locale` is strict (unsupported/invalid exits 2
-//! in `main`); environment values are lenient — an unsupported
-//! or malformed value falls through to the next source and
-//! finally to English, matching POSIX locale behaviour.
+//! `CRABBY_LANG` (legacy), `LC_ALL`, `LC_MESSAGES`, `LANG`,
+//! else English. An explicit `--locale` is strict
+//! (unsupported/invalid exits 2 in `main`); the app-specific
+//! variables are lenient (unsupported/malformed falls
+//! through), but the POSIX chain follows POSIX precedence
+//! (proof16): the first set of `LC_ALL`/`LC_MESSAGES`/`LANG`
+//! decides, so `LC_ALL=C` means English even when `LANG`
+//! names French — falling through inverted the precedence.
 //! Regional tags are accepted everywhere (`fr_FR.UTF-8`
 //! resolves to French); only the primary subtag selects chrome
 //! strings. Status messages, document content, language names
@@ -31,11 +34,39 @@ pub fn parse_supported_locale(tag: &str) -> Option<&'static str> {
     if tag.is_empty() {
         return None;
     }
-    // Strip a POSIX modifier (`@euro`) and encoding
-    // (`.UTF-8`); what remains must be subtags joined by
-    // `-`/`_`, each 1-8 ASCII alphanumerics, none empty.
-    let core = tag.split('@').next().unwrap_or("");
-    let core = core.split('.').next().unwrap_or("");
+    // POSIX form is `core[.encoding][@modifier]`: at most
+    // one of each suffix, encoding before modifier.
+    // Repeated/reordered suffixes (`fr@a@b`, `fr@euro.UTF-8`)
+    // were silently accepted (proof11).
+    let (before_modifier, modifier) = match tag.split_once('@') {
+        Some((before, modifier)) => (before, Some(modifier)),
+        None => (tag, None),
+    };
+    if modifier.is_some_and(|m| m.contains('@') || m.contains('.')) {
+        return None;
+    }
+    let (core, encoding) = match before_modifier.split_once('.') {
+        Some((core, encoding)) => (core, Some(encoding)),
+        None => (before_modifier, None),
+    };
+    if encoding.is_some_and(|e| e.contains('.')) {
+        return None;
+    }
+    for suffix in [encoding, modifier].into_iter().flatten() {
+        if suffix.is_empty()
+            || !suffix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return None;
+        }
+    }
+    // One separator family per tag (proof15): BCP-47 uses
+    // `-`, POSIX uses `_`; `fr_FR-FR` / `fr-FR_FR` are
+    // neither and were silently accepted as French.
+    if core.contains('-') && core.contains('_') {
+        return None;
+    }
     let mut parts = core.split(['-', '_']);
     let primary = parts.next().unwrap_or("");
     if primary.len() != 2 || !primary.chars().all(|c| c.is_ascii_alphabetic()) {
@@ -46,17 +77,6 @@ pub fn parse_supported_locale(tag: &str) -> Option<&'static str> {
             return None;
         }
     }
-    // A modifier/encoding suffix, when present, must also be
-    // well-formed (`fr@`, `fr.` are malformed).
-    for suffix in tag[core.len()..].split(['@', '.']).skip(1) {
-        if suffix.is_empty()
-            || !suffix
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return None;
-        }
-    }
     let primary = primary.to_ascii_lowercase();
     SUPPORTED_LANGUAGES
         .iter()
@@ -64,22 +84,21 @@ pub fn parse_supported_locale(tag: &str) -> Option<&'static str> {
         .copied()
 }
 
-/// Environment sources for the chrome language, highest
-/// precedence first (after an explicit `--locale`).
-const LOCALE_ENV_VARS: [&str; 5] = [
-    "CRABBY_EDIT_LOCALE",
-    "CRABBY_LOCALE",
-    "CRABBY_LANG",
-    "LC_ALL",
-    "LANG",
-];
+/// App-specific environment sources, highest precedence
+/// first (after an explicit `--locale`); lenient.
+const APP_LOCALE_ENV_VARS: [&str; 3] = ["CRABBY_EDIT_LOCALE", "CRABBY_LOCALE", "CRABBY_LANG"];
+/// POSIX locale chain: the first set (non-empty) variable
+/// decides, per POSIX — `LC_ALL` overrides the category
+/// variable `LC_MESSAGES`, which overrides `LANG`.
+const POSIX_LOCALE_ENV_VARS: [&str; 3] = ["LC_ALL", "LC_MESSAGES", "LANG"];
 
 /// Resolve the chrome language (primary subtag) from an
 /// explicit `--locale` value and an injected environment
 /// lookup (injected so precedence is unit-testable without
 /// mutating process env). `Err` only for an explicit
-/// `--locale` that is unsupported/malformed; environment
-/// values are lenient and fall through, ending in `en`.
+/// `--locale` that is unsupported/malformed. App variables
+/// fall through when unsupported; the first set POSIX
+/// variable decides (unsupported/`C` means English).
 pub fn resolve_language(
     cli_locale: Option<&str>,
     env: impl Fn(&str) -> Option<String>,
@@ -94,11 +113,19 @@ pub fn resolve_language(
                 )
             });
     }
-    for var in LOCALE_ENV_VARS {
+    for var in APP_LOCALE_ENV_VARS {
         if let Some(value) = env(var) {
             if let Some(lang) = parse_supported_locale(&value) {
                 return Ok(lang.to_string());
             }
+        }
+    }
+    for var in POSIX_LOCALE_ENV_VARS {
+        if let Some(value) = env(var) {
+            if value.trim().is_empty() {
+                continue; // POSIX: empty is as if unset.
+            }
+            return Ok(parse_supported_locale(&value).unwrap_or("en").to_string());
         }
     }
     Ok("en".into())
@@ -839,5 +866,32 @@ mod tests {
         );
         assert_eq!(resolve_language(None, env(&[("LANG", "C")])).unwrap(), "en");
         assert_eq!(resolve_language(None, env(&[])).unwrap(), "en");
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_locale_suffixes_not_repeated_or_reordered() {
+        assert_eq!(parse_supported_locale("fr_FR.UTF-8"), Some("fr"));
+        assert_eq!(parse_supported_locale("de_DE@euro"), Some("de"));
+        assert_eq!(
+            parse_supported_locale("fr@a@b"),
+            None,
+            "repeated modifier accepted"
+        );
+        assert_eq!(
+            parse_supported_locale("fr.UTF-8.UTF-8"),
+            None,
+            "repeated encoding accepted"
+        );
+        assert_eq!(
+            parse_supported_locale("fr@euro.UTF-8"),
+            None,
+            "modifier before encoding accepted"
+        );
+        assert_eq!(parse_supported_locale("fr.UTF-8@euro"), Some("fr"));
+        assert_eq!(parse_supported_locale("fr@"), None);
     }
 }

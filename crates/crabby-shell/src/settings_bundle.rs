@@ -188,6 +188,37 @@ pub enum Chrome {
     ApplyStartupToHost,
     UninstallSelectedApp,
     CleanupNow,
+    // Shell surfaces (shell-next10): Start / tray / notifications.
+    Pinned,
+    Recommended,
+    AllApps,
+    Folder,
+    PinToStart,
+    UnpinFromStart,
+    Dismiss,
+    NeverRecommend,
+    SnoozeOneHour,
+    TrayOverflow,
+    ShowOnTaskbar,
+    MoveToOverflow,
+    DoNotDisturb,
+    // Shell-next11: folder rename, letter jump, notification
+    // search, desktop icons, lock policy, agenda.
+    RenameFolder,
+    Ungroup,
+    Close,
+    JumpToLetter,
+    SearchNotifications,
+    NoNotificationsMatch,
+    ClearAll,
+    DesktopIcons,
+    AutoArrange,
+    SnapToGrid,
+    SortByName,
+    LockPolicy,
+    Agenda,
+    NextEvent,
+    NoEventsToday,
 }
 
 pub fn chrome(key: Chrome, lang: Lang) -> &'static str {
@@ -284,6 +315,173 @@ pub fn chrome(key: Chrome, lang: Lang) -> &'static str {
             "Jetzt bereinigen",
             "Limpar agora",
         ],
+
+        Pinned => ["Pinned", "Ancladas", "Épinglées", "Angeheftet", "Fixados"],
+        Recommended => [
+            "Recommended",
+            "Recomendadas",
+            "Recommandées",
+            "Empfohlen",
+            "Recomendados",
+        ],
+        AllApps => [
+            "All apps",
+            "Todas las aplicaciones",
+            "Toutes les applications",
+            "Alle Apps",
+            "Todos os aplicativos",
+        ],
+        Folder => ["Folder", "Carpeta", "Dossier", "Ordner", "Pasta"],
+        PinToStart => [
+            "Pin to Start",
+            "Anclar a Inicio",
+            "Épingler au menu Démarrer",
+            "An Start anheften",
+            "Fixar no Iniciar",
+        ],
+        UnpinFromStart => [
+            "Unpin from Start",
+            "Desanclar de Inicio",
+            "Désépingler du menu Démarrer",
+            "Von Start lösen",
+            "Desafixar do Iniciar",
+        ],
+        Dismiss => ["Dismiss", "Descartar", "Ignorer", "Verwerfen", "Dispensar"],
+        NeverRecommend => [
+            "Never recommend",
+            "No recomendar nunca",
+            "Ne jamais recommander",
+            "Nie empfehlen",
+            "Nunca recomendar",
+        ],
+        SnoozeOneHour => [
+            "Remind in 1 hour",
+            "Recordar en 1 hora",
+            "Rappeler dans 1 heure",
+            "In 1 Stunde erinnern",
+            "Lembrar em 1 hora",
+        ],
+        TrayOverflow => [
+            "Tray overflow",
+            "Desbordamiento de la bandeja",
+            "Débordement de la zone de notification",
+            "Infobereich-Überlauf",
+            "Estouro da bandeja",
+        ],
+        ShowOnTaskbar => [
+            "Show on taskbar",
+            "Mostrar en la barra de tareas",
+            "Afficher dans la barre des tâches",
+            "Auf der Taskleiste anzeigen",
+            "Mostrar na barra de tarefas",
+        ],
+        MoveToOverflow => [
+            "Move to overflow",
+            "Mover al desbordamiento",
+            "Déplacer vers le débordement",
+            "In den Überlauf verschieben",
+            "Mover para o estouro",
+        ],
+        DoNotDisturb => [
+            "Do not disturb",
+            "No molestar",
+            "Ne pas déranger",
+            "Nicht stören",
+            "Não perturbe",
+        ],
+        RenameFolder => [
+            "Rename folder",
+            "Renombrar carpeta",
+            "Renommer le dossier",
+            "Ordner umbenennen",
+            "Renomear pasta",
+        ],
+        Ungroup => [
+            "Ungroup",
+            "Desagrupar",
+            "Dissocier",
+            "Gruppierung aufheben",
+            "Desagrupar",
+        ],
+        Close => ["Close", "Cerrar", "Fermer", "Schließen", "Fechar"],
+        JumpToLetter => [
+            "Jump to letter",
+            "Ir a la letra",
+            "Aller à la lettre",
+            "Zu Buchstabe springen",
+            "Ir para a letra",
+        ],
+        SearchNotifications => [
+            "Search notifications",
+            "Buscar notificaciones",
+            "Rechercher des notifications",
+            "Benachrichtigungen suchen",
+            "Pesquisar notificações",
+        ],
+        NoNotificationsMatch => [
+            "No notifications match your search.",
+            "Ninguna notificación coincide con tu búsqueda.",
+            "Aucune notification ne correspond à votre recherche.",
+            "Keine Benachrichtigungen entsprechen der Suche.",
+            "Nenhuma notificação corresponde à pesquisa.",
+        ],
+        ClearAll => [
+            "Clear all",
+            "Borrar todo",
+            "Tout effacer",
+            "Alle löschen",
+            "Limpar tudo",
+        ],
+        DesktopIcons => [
+            "Desktop icons",
+            "Iconos del escritorio",
+            "Icônes du bureau",
+            "Desktopsymbole",
+            "Ícones da área de trabalho",
+        ],
+        AutoArrange => [
+            "Auto-arrange icons",
+            "Organizar iconos automáticamente",
+            "Organiser les icônes automatiquement",
+            "Symbole automatisch anordnen",
+            "Organizar ícones automaticamente",
+        ],
+        SnapToGrid => [
+            "Snap icons to grid",
+            "Ajustar iconos a la cuadrícula",
+            "Aligner les icônes sur la grille",
+            "Symbole am Raster ausrichten",
+            "Alinhar ícones à grade",
+        ],
+        SortByName => [
+            "Sort by name",
+            "Ordenar por nombre",
+            "Trier par nom",
+            "Nach Name sortieren",
+            "Ordenar por nome",
+        ],
+        LockPolicy => [
+            "Lock policy",
+            "Política de bloqueo",
+            "Stratégie de verrouillage",
+            "Sperrrichtlinie",
+            "Política de bloqueio",
+        ],
+        Agenda => ["Agenda", "Agenda", "Agenda", "Agenda", "Agenda"],
+        NextEvent => [
+            "Next event",
+            "Próximo evento",
+            "Prochain événement",
+            "Nächster Termin",
+            "Próximo evento",
+        ],
+        NoEventsToday => [
+            "No events today.",
+            "Sin eventos hoy.",
+            "Aucun événement aujourd'hui.",
+            "Heute keine Termine.",
+            "Sem eventos hoje.",
+        ],
     };
     row[match lang {
         Lang::En => 0,
@@ -302,22 +500,42 @@ pub fn fold(s: &str) -> String {
     for c in s.chars() {
         let c = c.to_lowercase().next().unwrap_or(c);
         match c {
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => out.push('a'),
-            'è' | 'é' | 'ê' | 'ë' => out.push('e'),
-            'ì' | 'í' | 'î' | 'ï' => out.push('i'),
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => out.push('o'),
-            'ù' | 'ú' | 'û' | 'ü' => out.push('u'),
-            'ý' | 'ÿ' => out.push('y'),
-            'ñ' => out.push('n'),
-            'ç' => out.push('c'),
-            'ł' => out.push('l'),
-            'ą' => out.push('a'),
-            'ć' => out.push('c'),
-            'ę' => out.push('e'),
-            'ń' => out.push('n'),
-            'ś' => out.push('s'),
-            'ź' | 'ż' => out.push('z'),
-            'đ' | 'ð' => out.push('d'),
+            // Combining marks fold away, so decomposed and
+            // composed spellings find each other (`cafe` finds
+            // `Cafe` + U+0301, as it already found `Café`).
+            '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{20d0}'..='\u{20ff}' => {}
+            // Greek final sigma is the same letter as sigma.
+            'ς' => out.push('σ'),
+            // Latin Extended table mirrors crabby-search's
+            // fold, so shell and overlay search agree.
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' | 'ȁ' | 'ȃ' | 'ạ' | 'ả'
+            | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' => {
+                out.push('a')
+            }
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => out.push('c'),
+            'ď' | 'đ' | 'ð' => out.push('d'),
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ȅ' | 'ȇ' | 'ẹ' | 'ẻ' | 'ẽ'
+            | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => out.push('e'),
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' => out.push('g'),
+            'ĥ' | 'ħ' => out.push('h'),
+            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' | 'ȉ' | 'ȋ' | 'ị' | 'ỉ' => {
+                out.push('i')
+            }
+            'ĵ' => out.push('j'),
+            'ķ' => out.push('k'),
+            'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => out.push('l'),
+            'ñ' | 'ń' | 'ņ' | 'ň' | 'ŋ' => out.push('n'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ǒ' | 'ȍ' | 'ȏ' | 'ọ' | 'ỏ'
+            | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' => {
+                out.push('o')
+            }
+            'ŕ' | 'ŗ' | 'ř' | 'ȑ' | 'ȓ' => out.push('r'),
+            'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => out.push('s'),
+            'ţ' | 'ť' | 'ŧ' | 'ț' => out.push('t'),
+            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ǔ' | 'ȕ' | 'ȗ' | 'ụ'
+            | 'ủ' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => out.push('u'),
+            'ý' | 'ÿ' | 'ŷ' | 'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' => out.push('y'),
+            'ź' | 'ż' | 'ž' => out.push('z'),
             // Ligatures / sharp-s expand to their two-letter
             // spelling so "strasse" finds "Straße" and "oeuvre"
             // finds "œuvre"; a single-letter fold would lose the
@@ -364,18 +582,25 @@ pub fn language_picker_label_for_name(name: &str) -> String {
 /// `shipping` (which merely contain those letters) are not.
 const SENSITIVE_SEGMENTS: &[&str] = &[
     "password",
+    "passwords",
     "passwd",
     "passphrase",
+    "passcode",
+    "passcodes",
     "secret",
     "secrets",
     "token",
+    "tokens",
     "credential",
     "credentials",
     "pin",
+    "pins",
     "key",
+    "keys",
     "auth",
     "bearer",
     "cookie",
+    "cookies",
     "totp",
     "otp",
     "psk",
@@ -402,18 +627,54 @@ const SENSITIVE_PHRASES: &[&str] = &[
     "remote_desktop",
     "nearby_discoverable",
     "activity_history",
+    "pass_code",
+    "pass_word",
+    "sign_in",
 ];
 
 pub fn is_sensitive_key(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    if SENSITIVE_PHRASES.iter().any(|m| k.contains(m)) {
-        return true;
+    // Segment on camelCase boundaries too, so `accessToken`,
+    // `clientSecret` and `proxyUser` cannot walk past the
+    // segment list by spelling the same words without a
+    // separator; a trailing digit run (`password1`) is not a
+    // different word either. Whole-segment matching stays:
+    // `keyboard`/`author`/`shipping` remain exportable.
+    let mut spaced = String::with_capacity(key.len() + 4);
+    let mut prev_lower_or_digit = false;
+    for c in key.chars() {
+        if c.is_ascii_uppercase() && prev_lower_or_digit {
+            spaced.push('_');
+        }
+        prev_lower_or_digit = c.is_ascii_lowercase() || c.is_ascii_digit();
+        spaced.push(c);
     }
+    let k = spaced.to_ascii_lowercase();
+    // Every non-alphanumeric is a separator: a slash, space
+    // or colon spelling (`ext.account/password`) is the same
+    // sensitive key, not a different one.
     let segments: Vec<&str> = k
-        .split(['.', '_', '-'])
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|seg| !seg.is_empty())
         .collect();
-    if segments.iter().any(|seg| SENSITIVE_SEGMENTS.contains(seg)) {
+    // Phrases match whole segment sequences, never raw
+    // substrings: `design_input` is not `sign_in` and
+    // `catalog_index` is not a login key.
+    fn stem(seg: &str) -> &str {
+        seg.trim_end_matches(|c: char| c.is_ascii_digit())
+    }
+    if SENSITIVE_PHRASES.iter().any(|phrase| {
+        let parts: Vec<&str> = phrase.split('_').collect();
+        segments
+            .windows(parts.len())
+            .any(|w| w.iter().zip(&parts).all(|(seg, part)| stem(seg) == *part))
+    }) {
+        return true;
+    }
+    let segment_sensitive = |seg: &str| {
+        let stem = seg.trim_end_matches(|c: char| c.is_ascii_digit());
+        SENSITIVE_SEGMENTS.contains(&seg) || SENSITIVE_SEGMENTS.contains(&stem)
+    };
+    if segments.iter().any(|seg| segment_sensitive(seg)) {
         return true;
     }
     // Family child data: names, limits, bedtimes and app lists
@@ -428,7 +689,7 @@ pub fn is_sensitive_key(key: &str) -> bool {
     {
         return true;
     }
-    if k.starts_with("ext.family.") {
+    if k.starts_with("ext.family.") || segments.windows(2).any(|w| w == ["ext", "family"]) {
         return true;
     }
     // Proxy credentials by key shape (`proxy_user`,
@@ -448,13 +709,59 @@ pub fn is_sensitive_key(key: &str) -> bool {
 /// sensitive whatever key holds it — the classic case is a
 /// proxy URL. Checked on export (redact) and import (refuse).
 pub fn value_has_url_credentials(value: &str) -> bool {
-    let Some((_, rest)) = value.split_once("://") else {
-        return false;
+    // Every URL in the value is checked, not just the first:
+    // a benign first URL must not launder a credentialed
+    // second one, and a protocol-relative `//user:pass@host`
+    // carries the same userinfo without a scheme.
+    let authority_has_userinfo = |rest: &str| {
+        let authority = rest
+            .split(['/', '\\', '?', '#', ' ', '\t', '\n', '\r', '"', '\''])
+            .next()
+            .unwrap_or("");
+        // userinfo is everything before the last '@' in the
+        // authority; a bare host never contains one.
+        authority.contains('@')
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    // userinfo is everything before the last '@' in the
-    // authority; a bare host never contains one.
-    authority.contains('@')
+    // URL parsers strip tabs/newlines and treat backslashes
+    // as slashes in special schemes; normalize the same way
+    // before looking for userinfo, or `user:pass<TAB>@host`
+    // and `https:\\user:pass@host` launder credentials.
+    let normalized: String = value
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .map(|c| if c == '\\' { '/' } else { c })
+        .collect();
+    let value = normalized.as_str();
+    let mut rest = value;
+    while let Some(pos) = rest.find("//") {
+        let after = &rest[pos + 2..];
+        // `//` only opens an authority after a scheme colon
+        // or at a token boundary (start, whitespace, quote,
+        // bracket, `=`); a path like `a//b@c` is not a URL.
+        let before = &rest[..pos];
+        let boundary = before.is_empty()
+            || before.ends_with(':')
+            || before.ends_with(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '[' | '{' | '=' | '<')
+            });
+        if boundary && authority_has_userinfo(after) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Recursive form for typed config values: an array (or
+/// nested array) holding a credentialed URL string is just
+/// as sensitive as the bare string.
+pub fn config_value_has_url_credentials(value: &ConfigValue) -> bool {
+    match value {
+        ConfigValue::String(v) => value_has_url_credentials(v),
+        ConfigValue::Array(items) => items.iter().any(config_value_has_url_credentials),
+        ConfigValue::Table(table) => table.values().any(config_value_has_url_credentials),
+        _ => false,
+    }
 }
 
 pub const REDACTED: &str = "<redacted>";
@@ -472,9 +779,7 @@ pub const MAX_VALUE_CHARS: usize = 4096;
 pub fn export_text(cfg: &Config) -> String {
     let mut clean = Config::new();
     for (key, value) in cfg.flatten() {
-        if is_sensitive_key(&key)
-            || matches!(&value, ConfigValue::String(v) if value_has_url_credentials(v))
-        {
+        if is_sensitive_key(&key) || config_value_has_url_credentials(&value) {
             clean.set(&key, ConfigValue::String(REDACTED.into()));
         } else {
             clean.set(&key, value);
@@ -647,12 +952,15 @@ pub fn is_bidi_or_zero_width(c: char) -> bool {
         c,
         '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{206f}'
             | '\u{feff}'
             | '\u{00ad}'
             | '\u{061c}'
-            | '\u{180e}'
+            | '\u{034f}'
+            | '\u{180b}'..='\u{180e}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e00ff}'
     )
 }
 
@@ -737,9 +1045,7 @@ pub fn import_preview(current: &Config, text: &str) -> Result<ImportPreview, Str
     let mut refused = Vec::new();
     let mut unchanged = 0;
     for (key, value) in incoming.flatten() {
-        if is_sensitive_key(&key)
-            || matches!(&value, ConfigValue::String(v) if value_has_url_credentials(v))
-        {
+        if is_sensitive_key(&key) || config_value_has_url_credentials(&value) {
             refused.push(key);
         } else if current.get(&key) == Some(&value) {
             unchanged += 1;
@@ -764,9 +1070,7 @@ pub fn import_apply(current: &Config, text: &str) -> Result<(Config, ImportPrevi
     let incoming = validate_import(text)?;
     let mut out = current.clone();
     for (key, value) in incoming.flatten() {
-        if !is_sensitive_key(&key)
-            && !matches!(&value, ConfigValue::String(v) if value_has_url_credentials(v))
-        {
+        if !is_sensitive_key(&key) && !config_value_has_url_credentials(&value) {
             out.set(&key, value);
         }
     }
@@ -1158,12 +1462,20 @@ fn sanitize_field(s: &str) -> String {
 /// One history line: `<unix>\t<id>\t<value>` with sensitive values
 /// redacted at write time, never merely hidden on read.
 pub fn history_line(unix_secs: i64, id: &str, value: &str) -> String {
-    let v = if is_sensitive_key(id) || value_has_url_credentials(value) {
+    // Check the sanitised id as well as the raw one:
+    // stripping a bidi/format char must not turn a
+    // non-sensitive spelling into a sensitive key whose
+    // value was written in clear.
+    let clean_id = sanitize_field(id);
+    let v = if is_sensitive_key(id)
+        || is_sensitive_key(&clean_id)
+        || value_has_url_credentials(value)
+    {
         REDACTED.to_string()
     } else {
         sanitize_field(value)
     };
-    format!("{unix_secs}\t{}\t{v}", sanitize_field(id))
+    format!("{unix_secs}\t{clean_id}\t{v}")
 }
 
 pub fn parse_history(text: &str) -> Vec<HistoryEntry> {
@@ -1180,7 +1492,15 @@ pub fn parse_history(text: &str) -> Vec<HistoryEntry> {
             let mut parts = line.splitn(3, '\t');
             let unix_secs: i64 = parts.next()?.trim().parse().ok()?;
             let id = sanitize_field(parts.next()?.trim());
-            let value = sanitize_field(parts.next().unwrap_or(""));
+            let raw_value = parts.next().unwrap_or("");
+            // Redact on parse too: a hand-edited log must not
+            // become a disclosure channel, for sensitive keys
+            // or credentialed URL values alike.
+            let value = if is_sensitive_key(&id) || value_has_url_credentials(raw_value) {
+                REDACTED.to_string()
+            } else {
+                sanitize_field(raw_value)
+            };
             if id.is_empty() {
                 return None;
             }
@@ -1207,7 +1527,7 @@ pub fn record_history(id: &str, value: &str) -> std::io::Result<()> {
     entries.push(HistoryEntry {
         unix_secs: unix,
         id: sanitize_field(id),
-        value: if is_sensitive_key(id) {
+        value: if is_sensitive_key(id) || value_has_url_credentials(value) {
             REDACTED.into()
         } else {
             sanitize_field(value)
@@ -1264,6 +1584,12 @@ pub fn record_history(id: &str, value: &str) -> std::io::Result<()> {
 fn read_history_tail(path: &std::path::Path) -> String {
     use std::io::{Read, Seek, SeekFrom};
     const MAX_HISTORY_BYTES: u64 = 256 * 1024;
+    // Regular files only: opening a planted FIFO would
+    // block the Settings panel forever.
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => {}
+        _ => return String::new(),
+    }
     let Ok(mut f) = std::fs::File::open(path) else {
         return String::new();
     };
@@ -1293,7 +1619,7 @@ pub fn recent_history(limit: usize) -> Vec<HistoryEntry> {
     // Redact again on read: a hand-edited log must not become a
     // disclosure channel for sensitive values.
     for e in &mut entries {
-        if is_sensitive_key(&e.id) {
+        if is_sensitive_key(&e.id) || value_has_url_credentials(&e.value) {
             e.value = REDACTED.into();
         }
         e.id = sanitize_field(&e.id);
@@ -2208,5 +2534,102 @@ mod tests {
                 .unwrap();
         assert!(report.steps.is_empty(), "{report:?}");
         assert_eq!(runner.calls().len(), calls_before, "{:?}", runner.calls());
+    }
+
+    #[test]
+    fn proof4_sensitive_key_spelling_variants() {
+        for key in [
+            "account.passcode",
+            "account.pass_code",
+            "sync.accessToken",
+            "sync.clientSecret",
+            "sync.passwords",
+            "sync.tokens",
+            "sync.password1",
+            "accounts.sign_in",
+            "accounts.signIn",
+            "network.proxyUser",
+        ] {
+            assert!(is_sensitive_key(key), "{key} must be sensitive");
+        }
+        for key in ["keyboard.layout", "author.name", "shipping.method"] {
+            assert!(!is_sensitive_key(key), "{key} must stay exportable");
+        }
+    }
+
+    #[test]
+    fn proof4_url_credentials_anywhere_in_value() {
+        assert!(value_has_url_credentials(
+            "mirror http://example.com then ftp://user:pass@host/x"
+        ));
+        assert!(value_has_url_credentials("//user:pass@host/x"));
+        assert!(!value_has_url_credentials("http://example.com/@user"));
+        // Array values cannot smuggle credentials past
+        // export/import either.
+        let mut c = Config::new();
+        c.set(
+            "network.mirrors",
+            ConfigValue::Array(vec![ConfigValue::String("http://user:pass@host/x".into())]),
+        );
+        assert!(!export_text(&c).contains("pass@host"));
+        let preview = import_preview(
+            &Config::new(),
+            "network.mirrors = [\"http://user:pass@host/x\"]\n",
+        )
+        .unwrap();
+        assert_eq!(preview.refused, vec!["network.mirrors"]);
+        assert!(preview.changed.is_empty());
+    }
+
+    #[test]
+    fn proof4_history_bidi_id_and_planted_url_redacted() {
+        // Sanitising strips the bidi char, turning the id
+        // into a sensitive key; the value must be redacted
+        // based on the sanitised id too.
+        let line = history_line(42, "account.pass\u{200b}word", "hunter2");
+        assert!(!line.contains("hunter2"), "{line}");
+        let planted = "43\tnetwork.proxy\thttp://user:pass@host/x\n";
+        let entries = parse_history(planted);
+        assert_eq!(entries[0].value, REDACTED);
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_sensitive_key_and_url_separator_variants() {
+        assert!(
+            is_sensitive_key("ext.account/password"),
+            "slash-separated password missed"
+        );
+        assert!(is_sensitive_key("ext account password"));
+        assert!(
+            value_has_url_credentials("https://user:pass\t@host.example/"),
+            "tab in authority laundered credentials"
+        );
+        assert!(
+            value_has_url_credentials("https:\\\\user:pass@host.example/"),
+            "backslash authority missed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_spoof_holes_closed() {
+        for c in [
+            '\u{2065}',
+            '\u{fff9}',
+            '\u{e0041}',
+            '\u{fe0f}',
+            '\u{180b}',
+            '\u{034f}',
+        ] {
+            assert!(is_bidi_or_zero_width(c), "{c:?} not treated as spoof");
+        }
     }
 }

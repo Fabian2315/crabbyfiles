@@ -61,10 +61,15 @@ impl Entry {
         let shift = self.consecutive_failures.min(5);
         Some(base.saturating_mul(1u64 << shift).min(3600))
     }
-    fn due_at(&self) -> Option<i64> {
-        let interval = self.effective_interval()? as i64;
+    fn due_at(&self, now: i64) -> Option<i64> {
+        let interval = i64::try_from(self.effective_interval()?).unwrap_or(i64::MAX);
         match self.last_attempt {
             None => Some(i64::MIN),
+            // Future-dated attempt (clock step/forged): due
+            // now, not when wall time catches up.
+            // No `now >= 0` guard (proof21): a negative/hostile
+            // clock made a future attempt look merely scheduled.
+            Some(at) if at.saturating_sub(now) > 300 => Some(i64::MIN),
             // Saturating: a clock near i64::MAX must not wrap
             // a far-future due time into the distant past.
             Some(at) => Some(at.saturating_add(interval)),
@@ -76,11 +81,30 @@ impl Entry {
 pub const MAX_ERROR_CHARS: usize = 200;
 
 fn cap_error(error: &str) -> String {
+    // Bounded scan, and provider errors are display text:
+    // bidi/invisible format payload is stripped, not kept.
     let cleaned: String = error
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_ERROR_CHARS * 4 + 64)
+        .filter_map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                Some(' ')
+            } else if (c as u32 & 0xffff) >= 0xfffe || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+            {
+                None
+            } else {
+                Some(c)
+            }
+        })
         .collect();
-    let trimmed = cleaned.trim();
+    let trimmed = cleaned.trim_ascii();
     if trimmed.chars().count() <= MAX_ERROR_CHARS {
         trimmed.to_string()
     } else {
@@ -119,10 +143,29 @@ impl RefreshScheduler {
     /// (previously entries kept their first-seen order).
     pub fn sync_board(&mut self, board: &Board) {
         let old = std::mem::take(&mut self.entries);
-        self.entries = board
-            .widgets
-            .iter()
-            .map(|w| {
+        // Forged boards bypass Board::add (proof8: cap so
+        // sync stays linear-ish and due() never returns an
+        // id twice); a duplicated id must not double-due
+        // (proof176): identical duplicate collapses to one
+        // entry, differing kind under one id is ambiguous
+        // and neither copy is tracked.
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut poisoned: Vec<u64> = Vec::new();
+        for w in &board.widgets {
+            if poisoned.contains(&w.id) {
+                continue;
+            }
+            if let Some(i) = entries.iter().position(|e| e.widget_id == w.id) {
+                if entries[i].kind != w.kind {
+                    entries.remove(i);
+                    poisoned.push(w.id);
+                }
+                continue;
+            }
+            if entries.len() >= crate::model::MAX_WIDGETS {
+                continue;
+            }
+            entries.push(
                 old.iter()
                     .find(|e| e.widget_id == w.id && e.kind == w.kind)
                     .cloned()
@@ -134,9 +177,10 @@ impl RefreshScheduler {
                         last_attempt: None,
                         consecutive_failures: 0,
                         last_error: None,
-                    })
-            })
-            .collect();
+                    }),
+            );
+        }
+        self.entries = entries;
     }
 
     pub fn set_visible(&mut self, visible: bool) {
@@ -161,8 +205,10 @@ impl RefreshScheduler {
             if !self.visible && !Self::always_on(entry.kind) {
                 continue;
             }
-            if let Some(due_at) = entry.due_at() {
-                if now >= due_at {
+            if let Some(due_at) = entry.due_at(now) {
+                // A future last attempt must not suppress refresh
+                // until the skewed clock catches up.
+                if now >= due_at || entry.last_attempt.is_some_and(|at| at > now) {
                     out.push(entry.widget_id);
                 }
             }
@@ -208,8 +254,11 @@ impl RefreshScheduler {
     pub fn force_due(&mut self, widget_id: u64) -> bool {
         match self.entries.iter_mut().find(|e| e.widget_id == widget_id) {
             Some(e) if e.interval_secs.is_some() => {
+                // Due now via last_attempt, but keep the
+                // failure count: clearing it erased the Error
+                // freshness before any success (doc above
+                // promises freshness stays Error).
                 e.last_attempt = None;
-                e.consecutive_failures = 0;
                 true
             }
             _ => false,
@@ -251,8 +300,14 @@ impl RefreshScheduler {
             return Freshness::Error;
         }
         match (e.last_success, e.interval_secs) {
+            // A future success (clock skew/forged state) is not
+            // fresh data, mirroring RefreshState.
             (Some(at), Some(interval))
-                if now.saturating_sub(at) <= (interval as i64).saturating_mul(2) =>
+                if at <= now
+                    && now.saturating_sub(at)
+                        <= i64::try_from(interval)
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(2) =>
             {
                 Freshness::Fresh
             }
@@ -283,7 +338,7 @@ impl RefreshScheduler {
         self.entries
             .iter()
             .filter(|e| self.visible || Self::always_on(e.kind))
-            .filter_map(|e| e.due_at())
+            .filter_map(|e| e.due_at(now))
             .map(|due_at| due_at.saturating_sub(now).max(0))
             .min()
     }
@@ -291,6 +346,21 @@ impl RefreshScheduler {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_sync_board_caps_and_dedupes_forged_board() {
+        let board = Board {
+            widgets: (0..100)
+                .map(|_| crate::model::WidgetInstance::new(1, WidgetKind::Weather))
+                .collect(),
+            next_id: 2,
+        };
+        let mut sched = RefreshScheduler::new();
+        sched.sync_board(&board);
+        let due = sched.due(1_700_000_000);
+        assert_eq!(due.iter().filter(|id| **id == 1).count(), 1, "{due:?}");
+        assert!(sched.entries.len() <= crate::model::MAX_WIDGETS);
+    }
     use super::*;
     use crate::model::Board;
 
@@ -392,7 +462,7 @@ mod tests {
         assert!(!sched.due(2).contains(&id));
         assert!(sched.force_due(id));
         assert!(sched.due(2).contains(&id));
-        assert_eq!(sched.consecutive_failures(id), 0);
+        assert_eq!(sched.consecutive_failures(id), 2);
         assert_eq!(
             sched.last_error(id),
             Some("boom again"),
@@ -425,6 +495,26 @@ mod tests {
     }
 
     #[test]
+    fn proof75_future_success_not_fresh_and_error_sanitized() {
+        let (_board, mut sched) = scheduler();
+        let id = sched.due(0)[0];
+        assert!(sched.record_success(id, 10_000));
+        assert_eq!(
+            sched.freshness(id, 0),
+            Freshness::Stale,
+            "future success is Fresh"
+        );
+        assert!(sched.record_failure(id, 0, "bad\u{202e}err\u{200b}or\u{e0041}"));
+        let kept = sched.last_error(id).unwrap();
+        assert!(
+            !kept
+                .chars()
+                .any(|c| matches!(c, '\u{202e}' | '\u{200b}' | '\u{e0041}')),
+            "{kept:?}"
+        );
+    }
+
+    #[test]
     fn extreme_timestamps_saturate() {
         let (_board, mut sched) = scheduler();
         sched.max_per_tick = 64;
@@ -440,5 +530,146 @@ mod tests {
         assert_eq!(fresh + stale + error + statik, 8);
         assert_eq!(statik, 0, "every kind has a real source now");
         assert_eq!(error, 0);
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[test]
+    fn proof7_future_success_is_not_fresh() {
+        let board = Board::starter();
+        let mut sched = RefreshScheduler::new();
+        sched.sync_board(&board);
+        let id = board.widgets[0].id;
+        assert!(sched.record_success(id, 1_000_000));
+        assert_eq!(sched.freshness(id, 2_000), Freshness::Stale);
+        assert!(sched.due(2_000).contains(&id) || sched.next_due_in(2_000) == Some(0));
+    }
+}
+
+#[cfg(test)]
+mod proof108_tests {
+    use super::*;
+    #[test]
+    fn proof108_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters must not split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert_eq!(cap_error(&format!("a{c}b")), "ab", "{c:?} kept");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_force_due_keeps_error_freshness() {
+        let board = Board::starter();
+        let mut sched = RefreshScheduler::new();
+        sched.sync_board(&board);
+        let id = board
+            .widgets
+            .iter()
+            .find(|w| w.kind == WidgetKind::Weather)
+            .unwrap()
+            .id;
+        assert!(sched.record_success(id, 1000));
+        assert!(sched.record_failure(id, 1001, "boom"));
+        assert_eq!(sched.freshness(id, 1002), Freshness::Error);
+        assert!(sched.force_due(id));
+        assert!(sched.due(1002).contains(&id), "forced refresh not due");
+        assert_eq!(
+            sched.freshness(id, 1002),
+            Freshness::Error,
+            "force_due erased error state"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    use crate::model::{Board, WidgetInstance};
+    fn sched() -> RefreshScheduler {
+        let board = Board {
+            widgets: vec![WidgetInstance::new(1, WidgetKind::Weather)],
+            next_id: 2,
+        };
+        let mut s = RefreshScheduler::new();
+        s.sync_board(&board);
+        s
+    }
+    #[test]
+    fn proof21_future_success_not_fresh_under_negative_clock() {
+        let mut s = sched();
+        assert!(s.record_success(1, 1_700_000_000));
+        assert_eq!(
+            s.freshness(1, -1),
+            Freshness::Stale,
+            "future success fresh under negative clock"
+        );
+        assert!(
+            s.due(-1).contains(&1),
+            "future attempt not due under negative clock"
+        );
+    }
+    #[test]
+    fn proof21_provider_error_bidi_spoof_stripped() {
+        let mut s = sched();
+        assert!(s.record_failure(1, 100, "failed\u{202e}gnp.exe\u{200b}"));
+        let err = s.last_error(1).unwrap();
+        assert!(
+            !err.contains('\u{202e}') && !err.contains('\u{200b}'),
+            "spoof chars kept in error: {err:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof176_tests {
+    use super::*;
+    use crate::model::WidgetInstance;
+
+    #[test]
+    fn proof176_duplicate_widget_id_never_double_due() {
+        // Hand-built board with a duplicated id (validate()
+        // refuses it, but the scheduler must not double-due or
+        // record success against only the first copy).
+        let mut board = Board::new();
+        board
+            .widgets
+            .push(WidgetInstance::new(7, WidgetKind::Clock));
+        board
+            .widgets
+            .push(WidgetInstance::new(7, WidgetKind::Clock));
+        board
+            .widgets
+            .push(WidgetInstance::new(8, WidgetKind::Weather));
+        let mut sched = RefreshScheduler::new();
+        sched.max_per_tick = 64;
+        sched.sync_board(&board);
+        assert_eq!(sched.due(0), [7, 8], "identical duplicate id once");
+        // Differing kind under one id is ambiguous: neither copy.
+        board.widgets[1].kind = WidgetKind::System;
+        sched.sync_board(&board);
+        assert_eq!(sched.due(0), [8], "differing duplicate id dropped");
+        assert!(!sched.record_success(7, 0));
+        // Error text: NBSP padding is not ASCII whitespace to trim.
+        assert_eq!(cap_error("\u{a0}boom\u{a0}"), "\u{a0}boom\u{a0}");
+        assert_eq!(cap_error("  boom  "), "boom");
     }
 }
