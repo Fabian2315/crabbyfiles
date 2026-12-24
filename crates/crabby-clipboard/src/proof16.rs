@@ -264,14 +264,15 @@ mod tests {
             ),
             Err(_) => {}
         }
+        // FN may repeat (RFC 6350): both values kept,
+        // neither silently overwritten/dropped.
         let dup_fn = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bob\r\nFN:Alice\r\nEND:VCARD\r\n";
-        match crate::cards::parse_vcard(dup_fn) {
-            Ok(card) => assert!(
-                !card.warnings.is_empty(),
-                "duplicate FN silently overwritten"
-            ),
-            Err(_) => {}
-        }
+        let card = crate::cards::parse_vcard(dup_fn).unwrap();
+        assert!(
+            card.full_name.contains("Bob") && card.full_name.contains("Alice"),
+            "duplicate FN lost a value: {:?}",
+            card.full_name
+        );
         let ok = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bob\r\nEND:VCARD\r\n";
         let card = crate::cards::parse_vcard(ok).unwrap();
         assert!(
@@ -279,6 +280,41 @@ mod tests {
             "ordinary vCard flagged: {:?}",
             card.warnings
         );
+    }
+
+    #[test]
+    fn proof16_vcard_repeatable_properties_kept() {
+        // RFC 6350: FN/ORG/TITLE/NOTE may repeat (only
+        // VERSION/N are single-instance); repeats must not
+        // silently lose data.
+        let text = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Bob\r\nFN:Robert\r\nORG:Acme\r\nORG:Beta\r\nTITLE:Dev\r\nTITLE:Lead\r\nNOTE:first\r\nNOTE:second\r\nEND:VCARD\r\n";
+        let card = crate::cards::parse_vcard(text).unwrap();
+        assert!(
+            card.full_name.contains("Bob") && card.full_name.contains("Robert"),
+            "FN repeat lost: {:?}",
+            card.full_name
+        );
+        assert!(
+            card.org.contains("Acme") && card.org.contains("Beta"),
+            "ORG repeat lost: {:?}",
+            card.org
+        );
+        assert!(
+            card.title.contains("Dev") && card.title.contains("Lead"),
+            "TITLE repeat lost: {:?}",
+            card.title
+        );
+        assert!(
+            card.note.contains("first") && card.note.contains("second"),
+            "NOTE repeat lost: {:?}",
+            card.note
+        );
+        // VERSION/N duplicates still drop-on-duplicate + warn.
+        let dup = "BEGIN:VCARD\r\nVERSION:3.0\r\nVERSION:4.0\r\nFN:Bob\r\nN:Smith;Bob;;;\r\nN:Jones;Bobby;;;\r\nEND:VCARD\r\n";
+        let card = crate::cards::parse_vcard(dup).unwrap();
+        assert_eq!(card.version, "3.0");
+        assert_eq!(card.family_name, "Smith");
+        assert!(!card.warnings.is_empty(), "VERSION/N duplicate unwarned");
     }
 
     #[test]

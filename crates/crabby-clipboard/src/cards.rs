@@ -390,13 +390,11 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             return Err("card exceeds the property limit".into());
         }
         let prop = parse_property(line)?;
-        // Singleton properties (VERSION/FN/N/ORG/TITLE/
-        // NOTE): a duplicate must not silently overwrite
-        // the first value.
-        if matches!(
-            prop.name.as_str(),
-            "VERSION" | "FN" | "N" | "ORG" | "TITLE" | "NOTE"
-        ) {
+        // Singleton properties (VERSION/N only, RFC 6350):
+        // a duplicate must not silently overwrite the
+        // first value. FN/ORG/TITLE/NOTE may repeat; the
+        // match below keeps every value.
+        if matches!(prop.name.as_str(), "VERSION" | "N") {
             if seen_singletons.contains(&prop.name.as_str()) {
                 card.warnings
                     .push(format!("duplicate {} property", prop.name));
@@ -404,30 +402,37 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             }
             seen_singletons.push(match prop.name.as_str() {
                 "VERSION" => "VERSION",
-                "FN" => "FN",
-                "N" => "N",
-                "ORG" => "ORG",
-                "TITLE" => "TITLE",
-                _ => "NOTE",
+                _ => "N",
             });
+        }
+        // Repeatable single-string fields: append rather
+        // than drop/overwrite, bounded by the field cap.
+        fn keep_repeat(field: &mut String, value: String, sep: &str) {
+            if field.is_empty() {
+                *field = value;
+            } else if field.len() + sep.len() + value.len() <= MAX_CARD_FIELD_BYTES {
+                field.push_str(sep);
+                field.push_str(&value);
+            }
         }
         match prop.name.as_str() {
             "VERSION" => card.version = prop.value.trim().to_string(),
-            "FN" => card.full_name = prop.text(),
+            "FN" => keep_repeat(&mut card.full_name, prop.text(), ", "),
             "N" => {
                 let parts = prop.structured();
                 card.family_name = parts.first().cloned().unwrap_or_default();
                 card.given_name = parts.get(1).cloned().unwrap_or_default();
             }
             "ORG" => {
-                card.org = prop
+                let org = prop
                     .structured()
                     .into_iter()
                     .filter(|p| !p.is_empty())
                     .collect::<Vec<_>>()
                     .join(", ");
+                keep_repeat(&mut card.org, org, "; ");
             }
-            "TITLE" => card.title = prop.text(),
+            "TITLE" => keep_repeat(&mut card.title, prop.text(), ", "),
             "EMAIL" => {
                 let email = prop.text().trim().to_string();
                 if !looks_like_email(&email) {
@@ -453,7 +458,7 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
                     card.urls.push(prop.value.trim().to_string());
                 }
             }
-            "NOTE" => card.note = prop.text(),
+            "NOTE" => keep_repeat(&mut card.note, prop.text(), "\n"),
             _ => card.other_properties += 1,
         }
     }
