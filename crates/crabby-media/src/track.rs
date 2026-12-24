@@ -34617,4 +34617,261 @@ mod proof223b_tests {
             "PNG eXIf gray-response photometric-gating cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof278_heif_icc_pseq_link_only() {
+        // The profile sequence tag states the
+        // sequence of profiles a device link was
+        // built from: it is the device-link class's
+        // own required tag beside its one A2B0
+        // transform (proof277), and states nothing
+        // on a display, input, output, colour-space,
+        // abstract, or named-colour profile, whose
+        // transforms are not a built sequence. The
+        // named-colour list tags stay as stated on
+        // other classes (proof276 pins ncl2 beside a
+        // display LUT), and a complete matrix beside
+        // a link/named-colour transform stays
+        // unpinned (proof251).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let pseq = || vec![(b"pseq" as &'static [u8; 4], p236_pseq())];
+        let lut = || {
+            vec![
+                (b"A2B0" as &'static [u8; 4], p236_mft2(3, 3)),
+                (b"B2A0", p236_mft2(3, 3)),
+            ]
+        };
+        let link = p236_profile(
+            b"link",
+            b"RGB ",
+            &p236_joined(&[
+                vec![
+                    (b"desc" as &'static [u8; 4], p234_mluc()),
+                    (b"cprt", p234_mluc()),
+                    (b"A2B0", p236_mft2(3, 3)),
+                ],
+                pseq(),
+            ]),
+        );
+        add(&link, true, "pin: link pseq");
+        let mntr = |extra: Vec<(&'static [u8; 4], Vec<u8>)>| {
+            p236_profile(
+                b"mntr",
+                b"RGB ",
+                &p236_joined(&[p236_base(), p236_matrix(), extra]),
+            )
+        };
+        add(&mntr(vec![]), true, "pin: mntr matrix, no pseq");
+        let abst = |extra: Vec<(&'static [u8; 4], Vec<u8>)>| {
+            let mut p = p236_profile(
+                b"abst",
+                b"Lab ",
+                &p236_joined(&[p236_base(), vec![(b"A2B0", p236_mft2(3, 3))], extra]),
+            );
+            p[20..24].copy_from_slice(b"Lab ");
+            p
+        };
+        add(&abst(vec![]), true, "pin: abst A2B0, no pseq");
+        let nmcl = |extra: Vec<(&'static [u8; 4], Vec<u8>)>| {
+            p236_profile(
+                b"nmcl",
+                b"RGB ",
+                &p236_joined(&[p236_base(), vec![(b"ncl2", p236_ncl2())], extra]),
+            )
+        };
+        add(&nmcl(vec![]), true, "pin: nmcl ncl2, no pseq");
+        for (profile, label) in [
+            (mntr(pseq()), "mntr pseq"),
+            (
+                p236_profile(
+                    b"scnr",
+                    b"RGB ",
+                    &p236_joined(&[p236_base(), p236_matrix(), pseq()]),
+                ),
+                "scnr pseq",
+            ),
+            (
+                p236_profile(
+                    b"prtr",
+                    b"RGB ",
+                    &p236_joined(&[p236_base(), lut(), vec![(b"gamt", p236_mft2(3, 1))], pseq()]),
+                ),
+                "prtr pseq",
+            ),
+            (
+                p236_profile(
+                    b"spac",
+                    b"RGB ",
+                    &p236_joined(&[p236_base(), lut(), pseq()]),
+                ),
+                "spac pseq",
+            ),
+            (abst(pseq()), "abst pseq"),
+            (nmcl(pseq()), "nmcl pseq"),
+        ] {
+            add(&profile, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC pseq link-only cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof278_png_exif_t4_t6_options() {
+        // T4Options (0x0124) and T6Options (0x0125)
+        // follow the gray-response pair (proof276/
+        // 277): main-IFD LONG option words for the
+        // CCITT Group 3 / Group 4 encodings. T4
+        // states bits 0..=2 (2-D encoding,
+        // uncompressed allowed, fill bits added);
+        // T6 states only bit 1 (uncompressed
+        // allowed); every other bit is reserved
+        // zero. Each states its encoding, so beside
+        // a stated Compression that is not that
+        // encoding (the stated values here are 1
+        // uncompressed and 6 JPEG) it states
+        // nothing; with no compression stated it
+        // states alone, as the photometric-gated
+        // tags do. The fax line-count tags and
+        // HalftoneHints stay unpinned.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>]| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d
+        };
+        let exif = |entries: &[Vec<u8>]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd(entries));
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let single = |e: Vec<u8>| rgb(exif(&[e]));
+        let options = |tag: u16, value: u32| single(entry(tag, 4, 1, value.to_le_bytes()));
+        for (png, label) in [
+            (options(0x0124, 0), "pin: T4Options zero"),
+            (options(0x0124, 1), "pin: T4Options 2-D encoding"),
+            (options(0x0124, 2), "pin: T4Options uncompressed allowed"),
+            (options(0x0124, 4), "pin: T4Options fill bits"),
+            (options(0x0124, 7), "pin: T4Options all stated bits"),
+            (options(0x0125, 0), "pin: T6Options zero"),
+            (options(0x0125, 2), "pin: T6Options uncompressed allowed"),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (options(0x0124, 8), "T4Options reserved bit 3"),
+            (options(0x0124, 0x10), "T4Options reserved bit 4"),
+            (options(0x0124, 0x8000_0000), "T4Options reserved top bit"),
+            (options(0x0125, 1), "T6Options reserved bit 0"),
+            (options(0x0125, 4), "T6Options reserved bit 2"),
+            (options(0x0125, 8), "T6Options reserved bit 3"),
+            (options(0x0125, 0x8000_0000), "T6Options reserved top bit"),
+            (single(entry(0x0124, 3, 1, sh(1))), "T4Options SHORT form"),
+            (single(entry(0x0125, 3, 1, sh(2))), "T6Options SHORT form"),
+        ] {
+            add(&png, false, label);
+        }
+        // Count two states an external pair past the
+        // one-entry IFD0 ending at 26.
+        for (tag, label) in [
+            (0x0124u16, "T4Options count two"),
+            (0x0125, "T6Options count two"),
+        ] {
+            let mut data = exif(&[entry(tag, 4, 2, 26u32.to_le_bytes())]);
+            data.extend_from_slice(&[0; 8]);
+            add(&rgb(data), false, label);
+        }
+        // Beside a stated Compression that is not
+        // the CCITT encoding either option word
+        // states.
+        for (compression, tag, label) in [
+            (1u16, 0x0124u16, "T4Options uncompressed stated"),
+            (6, 0x0124, "T4Options JPEG stated"),
+            (1, 0x0125, "T6Options uncompressed stated"),
+            (6, 0x0125, "T6Options JPEG stated"),
+        ] {
+            add(
+                &rgb(exif(&[
+                    entry(0x0103, 3, 1, sh(compression)),
+                    entry(tag, 4, 1, 0u32.to_le_bytes()),
+                ])),
+                false,
+                label,
+            );
+        }
+        // Neither states in the Exif IFD: the
+        // pointer IFD0 ends at 26.
+        for (tag, label) in [
+            (0x0124u16, "T4Options in Exif IFD"),
+            (0x0125, "T6Options in Exif IFD"),
+        ] {
+            let mut data = exif(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())]);
+            data.extend_from_slice(&ifd(&[entry(tag, 4, 1, 0u32.to_le_bytes())]));
+            add(&rgb(data), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf T4/T6Options cases wrong: {bad:?}");
+    }
 }
