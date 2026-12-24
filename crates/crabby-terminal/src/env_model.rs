@@ -293,6 +293,39 @@ pub fn value_looks_secret(value: &str) -> bool {
             }
         }
     }
+    // Embedded credential assignments under an innocuous
+    // name (proof24): connection strings
+    // (AccountKey=...), presigned URLs
+    // (?X-Amz-Signature=...) and fragment tokens
+    // (#access_token=...) failed the entropy charset and
+    // their parameter names were not checked.
+    for pair in trimmed.split([';', '&', '#', '?']) {
+        if let Some((name, val)) = pair.split_once('=') {
+            let name = name
+                .trim()
+                .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_ascii_lowercase();
+            let credential_name = name == "key"
+                || name == "auth"
+                || name.ends_with("_key")
+                || [
+                    "password",
+                    "passwd",
+                    "secret",
+                    "token",
+                    "signature",
+                    "credential",
+                    "accountkey",
+                    "apikey",
+                    "api_key",
+                ]
+                .iter()
+                .any(|n| name.contains(n));
+            if credential_name && !val.trim().is_empty() {
+                return true;
+            }
+        }
+    }
     if value.len() < 32 || value.contains(char::is_whitespace) {
         return false;
     }

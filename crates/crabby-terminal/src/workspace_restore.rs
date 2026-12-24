@@ -272,7 +272,7 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
     if let Some(split) = &state.split {
         if !facts.installed_profiles.contains(&split.secondary.profile) {
             warnings.push("split pane skipped: its profile is not installed".into());
-        } else if split.secondary.cwd.as_os_str().is_empty()
+        } else if !split.secondary.cwd.is_absolute()
             || !facts.existing_dirs.contains(&split.secondary.cwd)
         {
             // The split step carries no cwd, so the executor
@@ -344,7 +344,11 @@ fn decide(
         ));
     }
     seen.push((tab.profile, tab.cwd.clone()));
-    if !tab.cwd.as_os_str().is_empty() && facts.existing_dirs.contains(&tab.cwd) {
+    // Absolute only, like the fallback (proof24): a
+    // relative saved cwd spawned wherever the process cwd
+    // happened to point while the plan claimed the saved
+    // directory.
+    if tab.cwd.is_absolute() && facts.existing_dirs.contains(&tab.cwd) {
         TabAction::SpawnNow {
             cwd: tab.cwd.clone(),
         }

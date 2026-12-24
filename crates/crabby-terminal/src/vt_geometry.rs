@@ -430,20 +430,41 @@ impl VtGeometry {
     /// pending wrap fires at the bottom of the scroll region.
     pub fn print_advance(&mut self, width: usize) -> Outcome {
         self.sanitize();
-        let width = width.clamp(1, 2);
+        if width == 0 {
+            // Combining mark: never moves the cursor and
+            // never fires/clears pending wrap, as in
+            // charset::PendingWrap (proof24; clamping to 1
+            // advanced and set pending wrap).
+            return Outcome::None;
+        }
+        if width > 2 {
+            self.ops_rejected = self.ops_rejected.saturating_add(1);
+            return Outcome::Rejected;
+        }
         let (_, r) = self.h_bounds();
+        // A wide char straddling the margin has not
+        // printed: refuse with state unchanged (mirroring
+        // PrintOutcome::DoesNotFit) instead of parking
+        // silently where the caller reads success and the
+        // next character wraps past it (proof24). Pending
+        // wrap firing first puts it at the left margin,
+        // where it fits unless the region is 1 cell wide.
+        let start_col = if self.pending_wrap && self.autowrap {
+            self.h_bounds().0
+        } else {
+            self.col
+        };
+        if start_col.saturating_add(width) > r.saturating_add(1) {
+            self.ops_rejected = self.ops_rejected.saturating_add(1);
+            return Outcome::Rejected;
+        }
         let mut outcome = Outcome::CursorMoved;
         if self.pending_wrap && self.autowrap {
             self.col = self.h_bounds().0;
             outcome = self.index();
         }
         self.pending_wrap = false;
-        if self.col.saturating_add(width) > r {
-            // Wide char straddling the margin: park in last cell
-            // with pending wrap (grid paints a blank + wraps).
-            self.col = r;
-            self.pending_wrap = self.autowrap;
-        } else if self.col.saturating_add(width) == r.saturating_add(1) {
+        if self.col.saturating_add(width) == r.saturating_add(1) {
             self.col = r;
             self.pending_wrap = self.autowrap;
         } else {
@@ -764,6 +785,12 @@ impl VtGeometry {
     /// Returns the last outcome; counts accumulate in the state.
     pub fn feed(&mut self, bytes: &[u8]) -> Outcome {
         self.sanitize();
+        // Truncation past the cap is signalled, never
+        // silent (proof24): the prefix is applied, but the
+        // outcome is Rejected and ops_rejected counts it,
+        // so a caller chunking PTY output cannot desync
+        // geometry believing the whole chunk landed.
+        let truncated = bytes.len() > MAX_FEED_BYTES;
         let bytes = &bytes[..bytes.len().min(MAX_FEED_BYTES)];
         let mut i = 0usize;
         let mut last = Outcome::None;
@@ -863,6 +890,10 @@ impl VtGeometry {
                     }
                 }
             }
+        }
+        if truncated {
+            self.ops_rejected = self.ops_rejected.saturating_add(1);
+            return Outcome::Rejected;
         }
         last
     }

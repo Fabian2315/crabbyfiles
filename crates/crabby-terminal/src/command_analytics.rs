@@ -713,7 +713,10 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
             total_ms: total,
             min_ms: durations[0],
             max_ms: durations[count - 1],
-            mean_ms: total / count as u64,
+            // u128 mean (proof24): saturating total halved
+            // the mean of maximal durations.
+            mean_ms: (durations.iter().map(|&d| u128::from(d)).sum::<u128>() / count as u128)
+                as u64,
             median_ms: quantile(500),
             p90_ms: quantile(900),
         });

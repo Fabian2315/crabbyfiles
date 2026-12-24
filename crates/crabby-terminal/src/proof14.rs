@@ -814,8 +814,10 @@ mod tests {
         }
         let (h0, p0) = block(0, b"a\n");
         let (h1, p1) = block(10, b"b\n");
-        let mut bytes = b"CSB1".to_vec();
+        let mut bytes = b"CSB2".to_vec();
         bytes.push(2);
+        bytes.push(0); // truncated_lines (proof24)
+        bytes.push(0); // dropped_lines
         bytes.extend_from_slice(&h0);
         bytes.extend_from_slice(&h1);
         bytes.extend_from_slice(&p0);
@@ -825,8 +827,10 @@ mod tests {
             "internal gap accepted"
         );
         let (h0, p0) = block(10, b"b\n");
-        let mut bytes = b"CSB1".to_vec();
+        let mut bytes = b"CSB2".to_vec();
         bytes.push(1);
+        bytes.push(0); // truncated_lines (proof24)
+        bytes.push(0); // dropped_lines
         bytes.extend_from_slice(&h0);
         bytes.extend_from_slice(&p0);
         let archive = Archive::from_bytes(&bytes).unwrap();

@@ -1303,6 +1303,19 @@ fn validate_kitty_chunk(cmd: &KittyCommand) -> Result<(), GraphicsError> {
             }
         }
     }
+    // A forged declared S= on a single-shot command was
+    // checked by the parser and on assembled chunks
+    // (proof23) but not here, so the assembler reported it
+    // ready (proof24). Chunked heads declare the total,
+    // verified on assembly; continuations refuse S= in
+    // validate_kitty_operands.
+    if let Some(declared) = cmd.declared_data_size {
+        if !cmd.more_chunks && !cmd.continuation && declared as usize != decoded {
+            return Err(GraphicsError::Malformed(
+                "kitty S= data size does not match payload",
+            ));
+        }
+    }
     validate_kitty_operands(cmd, &std::collections::HashSet::new())?;
     validate_png_payload(cmd)?;
     Ok(())
