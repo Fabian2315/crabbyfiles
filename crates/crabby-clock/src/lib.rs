@@ -277,6 +277,7 @@ pub mod proof20;
 pub mod proof21;
 pub mod proof22;
 pub mod proof23;
+pub mod proof24;
 pub mod proof3;
 pub mod proof4;
 pub mod proof5;
@@ -580,7 +581,7 @@ pub use leap14::{
     cron_next_in_zone, cutover_classify, cutover_classify_checked, cutover_preset,
     cutover_skipped_days, date_from_iso_week_date, day_count_fraction, eclipse_season_centres,
     eclipse_series_members, ewma, fill_gaps, format_iso_week_date, format_leap_seconds_file,
-    format_posix_tz, gregorian_from_islamic14, gregorian_from_julian14,
+    format_posix_tz, format_posix_tz_checked, gregorian_from_islamic14, gregorian_from_julian14,
     gregorian_from_revised_julian, hebrew_leap_year, hebrew_month_lengths, hebrew_new_year,
     hebrew_year_kind, historical_to_gregorian14, islamic_from_gregorian14, islamic_year_length,
     iso_week_date, iso_week_date_checked, iso_week_span, iso_weeks_in_year,
@@ -591,19 +592,19 @@ pub use leap14::{
     retrograde_intervals, revised_julian_from_gregorian, revised_julian_leap, rolling_stat,
     series_diff, series_summary14, settlement_date, sidereal_period_days,
     swedish_1712_feb30_gregorian, synodic_period_days, tai_minus_utc_from, tai_to_unix14,
-    tz_write_zone_from_parsed, unix_to_tai14, utc_day_length_secs, utc_label_with_leap,
-    validate_tz_write_zone, write_tzif, BucketAgg, BusinessCalendar14, CronDstPolicy,
-    CutoverPreset, CutoverSide14, DateAdjustment, DayCount, GapFoldPolicy, HebrewNewYear,
-    HebrewYearKind, IslamicVariant, IsoWeekDate, LeapSecondEntry, LeapSecondInfo, LeapSecondsFile,
-    LocalResolution14, MoonQuarter14, MoonState14, OffsetSegment14, RetrogradeInterval,
-    RollingStat, SeriesMember, SeriesSummary14, TsBucket, TsPoint, TzWriteType, TzWriteZone,
-    CUTOVER_PRESETS, INEX_DAYS, LEAP_SECOND_TABLE, MAX_BUSINESS_HOLIDAYS,
-    MAX_CONJUNCTION_SCAN_DAYS, MAX_CRON_DST_FIRES, MAX_CRON_DST_SEARCH_MINUTES,
-    MAX_CRON_DST_TOTAL_SEARCH_MINUTES, MAX_LEAP_FILE_CHARS, MAX_LEAP_FILE_ENTRIES,
-    MAX_OFFSET_SEGMENTS, MAX_RESAMPLE_BUCKETS, MAX_RETROGRADE_SCAN_DAYS, MAX_SERIES_MEMBERS,
-    MAX_SETTLE_DAYS, MAX_TS_POINTS, MAX_TZIF_ABBREV_CHARS, MAX_TZIF_WRITE_LEAPS,
-    MAX_TZIF_WRITE_TRANSITIONS, MAX_TZIF_WRITE_TYPES, MAX_UNIX_MAGNITUDE, SAROS_DAYS14,
-    TRITOS_DAYS,
+    tz_write_zone_from_parsed, tz_write_zone_from_parsed_checked, unix_to_tai14,
+    utc_day_length_secs, utc_label_with_leap, validate_tz_write_zone, write_tzif, BucketAgg,
+    BusinessCalendar14, CronDstPolicy, CutoverPreset, CutoverSide14, DateAdjustment, DayCount,
+    GapFoldPolicy, HebrewNewYear, HebrewYearKind, IslamicVariant, IsoWeekDate, LeapSecondEntry,
+    LeapSecondInfo, LeapSecondsFile, LocalResolution14, MoonQuarter14, MoonState14,
+    OffsetSegment14, RetrogradeInterval, RollingStat, SeriesMember, SeriesSummary14, TsBucket,
+    TsPoint, TzWriteType, TzWriteZone, CUTOVER_PRESETS, INEX_DAYS, LEAP_SECOND_TABLE,
+    MAX_BUSINESS_HOLIDAYS, MAX_CONJUNCTION_SCAN_DAYS, MAX_CRON_DST_FIRES,
+    MAX_CRON_DST_SEARCH_MINUTES, MAX_CRON_DST_TOTAL_SEARCH_MINUTES, MAX_LEAP_FILE_CHARS,
+    MAX_LEAP_FILE_ENTRIES, MAX_OFFSET_SEGMENTS, MAX_RESAMPLE_BUCKETS, MAX_RETROGRADE_SCAN_DAYS,
+    MAX_SERIES_MEMBERS, MAX_SETTLE_DAYS, MAX_TS_POINTS, MAX_TZIF_ABBREV_CHARS,
+    MAX_TZIF_WRITE_LEAPS, MAX_TZIF_WRITE_TRANSITIONS, MAX_TZIF_WRITE_TYPES, MAX_UNIX_MAGNITUDE,
+    SAROS_DAYS14, TRITOS_DAYS,
 };
 
 pub use leap15::{

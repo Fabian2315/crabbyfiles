@@ -689,8 +689,19 @@ impl Cosmology21 {
     }
 
     /// Curvature density parameter (positive = open).
+    /// Forged density parameters (non-finite or outside
+    /// their accepted ranges) read NaN, never a plausible
+    /// curvature or an infinity (proof 24); a finite
+    /// out-of-valid-range sum still reads its true value.
     pub fn omega_k21(&self) -> f64 {
-        1.0 - self.omega_m - self.omega_lambda - self.omega_r
+        if nonnegative21(self.omega_m, 2.0)
+            && nonnegative21(self.omega_lambda, 2.0)
+            && nonnegative21(self.omega_r, 0.1)
+        {
+            1.0 - self.omega_m - self.omega_lambda - self.omega_r
+        } else {
+            f64::NAN
+        }
     }
 }
 
@@ -2482,7 +2493,7 @@ pub fn baud_error_ppm21(actual_baud: f64, target_baud: f64) -> Option<f64> {
     if !positive21(actual_baud, 1.0e9) || !positive21(target_baud, 1.0e9) {
         return None;
     }
-    Some((actual_baud - target_baud) / target_baud * 1.0e6)
+    ok21((actual_baud - target_baud) / target_baud * 1.0e6)
 }
 
 /// Divider giving the closest baud to `target_baud` from
@@ -2586,7 +2597,7 @@ pub fn i2c_transfer_secs21(
         return None;
     }
     let clocks = 9.0 * (payload_bytes as f64 + address_bytes as f64) + overhead_clocks;
-    Some(clocks / clock_hz)
+    ok21(clocks / clock_hz)
 }
 
 /// I2C rise time in nanoseconds from pull-up resistance
@@ -2605,7 +2616,7 @@ pub fn i2c_max_pullup_ohms21(mode: I2cMode21, bus_capacitance_pf: f64) -> Option
     if !positive21(bus_capacitance_pf, 1.0e6) {
         return None;
     }
-    Some(mode.max_rise_ns21() * 1_000.0 / (0.8473 * bus_capacitance_pf))
+    ok21(mode.max_rise_ns21() * 1_000.0 / (0.8473 * bus_capacitance_pf))
 }
 
 /// Seconds for an SPI transfer of `bytes` at `clock_hz`,
@@ -2621,7 +2632,7 @@ pub fn spi_transfer_secs21(
     {
         return None;
     }
-    Some(bytes as f64 * 8.0 / clock_hz + chip_select_overhead_secs)
+    ok21(bytes as f64 * 8.0 / clock_hz + chip_select_overhead_secs)
 }
 
 /// Classic CAN data-frame length in bits for `payload`
@@ -2655,7 +2666,7 @@ pub fn can_bus_load21(frame_bits: u32, frames_per_sec: f64, bitrate: f64) -> Opt
     if !nonnegative21(frames_per_sec, 1.0e9) || !positive21(bitrate, 1.0e9) {
         return None;
     }
-    Some(frame_bits as f64 * frames_per_sec / bitrate)
+    ok21(frame_bits as f64 * frames_per_sec / bitrate)
 }
 
 /// LoRa radio configuration for airtime computation.
@@ -2688,7 +2699,14 @@ impl LoraConfig21 {
     /// 125 kHz bandwidth (symbol time over 16 ms), the
     /// usual Semtech rule.
     pub fn low_data_rate_optimise21(&self) -> bool {
-        self.symbol_ms21().map(|ms| ms > 16.0).unwrap_or(false)
+        // Compare without dividing: at minimum-positive
+        // bandwidth the symbol time overflowed to inf,
+        // symbol_ms21 refused, and the slowest possible
+        // symbol read as not low-data-rate (proof 24).
+        // Symbol ms = 2^SF / BW * 1000 > 16 exactly when
+        // 2^SF * 1000 > 16 * BW.
+        self.valid21()
+            && (1u32 << self.spreading_factor) as f64 * 1_000.0 > 16.0 * self.bandwidth_hz
     }
 
     /// Symbol duration in milliseconds, `2^SF / BW`.
@@ -2741,13 +2759,13 @@ pub fn duty_cycle_min_interval_ms21(airtime_ms: f64, duty_fraction: f64) -> Opti
     if !positive21(airtime_ms, 1.0e9) || !finite_in21(duty_fraction, f64::MIN_POSITIVE, 1.0) {
         return None;
     }
-    Some(airtime_ms / duty_fraction)
+    ok21(airtime_ms / duty_fraction)
 }
 
 /// Maximum messages per hour under a duty-cycle limit.
 pub fn duty_cycle_messages_per_hour21(airtime_ms: f64, duty_fraction: f64) -> Option<f64> {
     let interval = duty_cycle_min_interval_ms21(airtime_ms, duty_fraction)?;
-    Some(3_600_000.0 / interval)
+    ok21(3_600_000.0 / interval)
 }
 
 /// Charge per transmission in milliamp-hours from transmit
@@ -2795,7 +2813,11 @@ pub fn pwm_resolution_bits21(timer_clock_hz: f64, pwm_frequency_hz: f64) -> Opti
         return None;
     }
     let steps = timer_clock_hz / pwm_frequency_hz;
-    (steps >= 1.0).then_some(steps.log2())
+    if steps >= 1.0 {
+        ok21(steps.log2())
+    } else {
+        None
+    }
 }
 
 /// Hobby-servo pulse width in microseconds for an angle,
@@ -2836,7 +2858,7 @@ pub fn audio_buffer_latency_ms21(frames: u64, sample_rate_hz: f64) -> Option<f64
     if frames > 1_000_000_000 || !positive21(sample_rate_hz, 10.0e6) {
         return None;
     }
-    Some(frames as f64 / sample_rate_hz * 1_000.0)
+    ok21(frames as f64 / sample_rate_hz * 1_000.0)
 }
 
 /// Sample frames in a duration at a sample rate.
@@ -2874,7 +2896,7 @@ pub fn secs_per_sample_slip21(sample_rate_hz: f64, relative_ppm: f64) -> Option<
     if relative_ppm == 0.0 {
         return None;
     }
-    Some(1.0 / (sample_rate_hz * relative_ppm.abs() / 1.0e6))
+    ok21(1.0 / (sample_rate_hz * relative_ppm.abs() / 1.0e6))
 }
 
 /// PCM bitrate in bits per second:
@@ -2904,7 +2926,7 @@ pub fn resampled_frames21(input_frames: u64, from_rate_hz: f64, to_rate_hz: f64)
     {
         return None;
     }
-    Some(input_frames as f64 * to_rate_hz / from_rate_hz)
+    ok21(input_frames as f64 * to_rate_hz / from_rate_hz)
 }
 
 /// Video frame duration in milliseconds at `fps`.
