@@ -880,6 +880,12 @@ impl Archive {
                     .checked_add(line_count)
                     .ok_or(CodecError::TooLarge)?,
             );
+            // Absolute line indices live in the MAX_LINES
+            // domain ingest/eviction produce; a block
+            // starting past it is crafted (proof25).
+            if prev_end.is_some_and(|end| end > MAX_LINES) {
+                return Err(CodecError::TooLarge);
+            }
             total_lines = total_lines
                 .checked_add(line_count)
                 .ok_or(CodecError::TooLarge)?;

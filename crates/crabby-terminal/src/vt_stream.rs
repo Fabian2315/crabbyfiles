@@ -279,6 +279,13 @@ impl StreamEvent {
                 }
             }
             StreamEvent::Control(0x05) => SequenceKind::Query,
+            // ESC and the C1 CSI/string introducers start a
+            // sequence; presented as a completed control they
+            // are a forged shape, not a benign control
+            // (proof25).
+            StreamEvent::Control(0x1B | 0x90 | 0x98 | 0x9B | 0x9D | 0x9E | 0x9F) => {
+                SequenceKind::Malformed
+            }
             StreamEvent::Control(b) if *b < 0x20 || *b == 0x7F || (0x80..=0x9F).contains(b) => {
                 SequenceKind::Control
             }
@@ -314,7 +321,16 @@ impl StreamEvent {
                 payload,
                 ..
             } => {
-                if payload.len() > MAX_STRING_PENDING {
+                if payload.len() > MAX_STRING_PENDING
+                    // A payload carrying BEL/ESC/CAN/SUB/ST
+                    // contains the terminator/aborter that
+                    // would have ended the string; what
+                    // follows it is a second sequence smuggled
+                    // inside this one (proof25).
+                    || payload
+                        .iter()
+                        .any(|b| matches!(b, 0x07 | 0x18 | 0x1A | 0x1B | 0x9C))
+                {
                     return SequenceKind::Malformed;
                 }
                 match string_kind {
@@ -343,6 +359,11 @@ impl StreamEvent {
                 if intermediates.len() > MAX_ESC_INTERMEDIATES
                     || !intermediates.iter().all(|b| (0x20..=0x2F).contains(b))
                     || !(0x30..=0x7E).contains(final_byte)
+                    // ESC [ / ] / P / _ / ^ / X introduce a
+                    // CSI/string sequence; as a completed
+                    // escape they are forged (proof25).
+                    || (intermediates.is_empty()
+                        && matches!(final_byte, b'[' | b']' | b'P' | b'_' | b'^' | b'X'))
                 {
                     SequenceKind::Malformed
                 } else {

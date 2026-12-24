@@ -598,6 +598,16 @@ pub fn parse_da2(input: &[u8]) -> Option<SecondaryDa> {
 /// and conformance ≥ 62 implies alternate screen / cursor shape
 /// era behaviour. Deliberately conservative.
 pub fn apply_da1(caps: &mut Capabilities, da: &DeviceAttributes) {
+    // Conformance outside the modelled domain (61..=65,
+    // as vt_geometry::Conformance accepts) is not a
+    // response any terminal in the domain sent; it
+    // confirms nothing, features included (proof25).
+    if da
+        .conformance
+        .is_some_and(|level| !(61..=65).contains(&level))
+    {
+        return;
+    }
     if da.features.contains(&4) {
         caps.observe(Feature::Sixel, Support::Confirmed);
     }

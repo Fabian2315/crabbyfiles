@@ -618,7 +618,16 @@ impl JsonParser {
                                     }
                                 }
                             }
-                            out.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+                            // A lone surrogate is malformed
+                            // JSON, not U+FFFD: substituting
+                            // it imports a different command
+                            // from the one written (proof25;
+                            // recording's parser already
+                            // refuses lone surrogates).
+                            if (0xD800..0xE000).contains(&code) {
+                                return None;
+                            }
+                            out.push(char::from_u32(code)?);
                         }
                         _ => return None,
                     }

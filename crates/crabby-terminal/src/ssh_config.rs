@@ -517,12 +517,21 @@ pub fn host_patterns_match(patterns: &[String], alias: &str) -> bool {
 pub fn literal_hosts(config: &SshConfig) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    // Forged configs are bounded like parsed ones.
+    // Forged configs are bounded like parsed ones: block
+    // count, patterns per block (the parser refuses Host
+    // lines past MAX_PATTERNS), and no control/spoof-format
+    // names echoed into the completion list (proof25).
     for block in config.blocks.iter().take(MAX_BLOCKS) {
         if let BlockKind::Host(patterns) = &block.kind {
+            if patterns.len() > MAX_PATTERNS {
+                continue;
+            }
             for pattern in patterns {
                 if !pattern.starts_with('!')
                     && !pattern.contains(['*', '?'])
+                    && !pattern
+                        .chars()
+                        .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
                     && seen.insert(pattern.as_str())
                 {
                     out.push(pattern.clone());
@@ -1345,7 +1354,9 @@ fn parse_jump_element(element: &str) -> Option<(Option<String>, String, Option<u
         return Some((user, rest.to_string(), None));
     }
     let (host, port) = split_bind_port(rest)?;
-    if host.is_empty() {
+    // Port 0 is invalid for the target and for a jump hop
+    // alike; it planned into -J argv (proof25).
+    if host.is_empty() || port == 0 {
         return None;
     }
     Some((user, host, Some(port)))

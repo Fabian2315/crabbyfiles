@@ -827,6 +827,24 @@ pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if check_dim(w, h).is_err() {
         return None;
     }
+    // IHDR field domains + chunk CRC (proof25): a
+    // spec-invalid header is not a PNG header, and its
+    // dimensions must not cross-check an f=100 claim.
+    let (bit_depth, colour_type, compression, filter, interlace) =
+        (bytes[24], bytes[25], bytes[26], bytes[27], bytes[28]);
+    let depth_ok = match colour_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => false,
+    };
+    if !depth_ok || compression != 0 || filter != 0 || interlace > 1 {
+        return None;
+    }
+    let stored_crc = u32::from_be_bytes(bytes[29..33].try_into().ok()?);
+    if crate::grid_codec::crc32(&bytes[12..29]) != stored_crc {
+        return None;
+    }
     Some((w, h))
 }
 
@@ -1028,6 +1046,16 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
                 'O' | 'N' | 'w' | 'h' | 'U' | 'P' | 'Q' | 'H' | 'V' => {
                     let _ = num(u32::MAX / 2)?;
                 }
+                // t= transmission medium: only direct (d)
+                // is modelled. f/t/s name a file, temp file
+                // or shared-memory object as the payload;
+                // dropping the key parsed them as direct
+                // transmissions (proof25).
+                't' => {
+                    if value != "d" {
+                        return Err(GraphicsError::Unsupported("kitty transmission medium"));
+                    }
+                }
                 other => {
                     if cmd.unknown_keys.len() < 16 {
                         cmd.unknown_keys.push(other);
@@ -1111,11 +1139,19 @@ fn validate_kitty_operands(
         // keys) on one was silently swallowed.
         if cmd.delete.is_some()
             || cmd.declared_data_size.is_some()
+            // Forged chunks carry no seen_keys: id/number/
+            // placement operands are Options and check
+            // exactly; offsets/z are not (zero defaults).
+            || cmd.image_id.is_some()
+            || cmd.image_number.is_some()
+            || cmd.placement_id.is_some()
+            || !cmd.unknown_keys.is_empty()
             || seen_keys.iter().any(|k| {
-                matches!(
-                    k,
-                    'd' | 'a' | 'f' | 's' | 'v' | 'o' | 'q' | 'C' | 'c' | 'r' | 'S'
-                )
+                // Only m= (and t=d, the direct medium) may
+                // ride a continuation; every other semantic
+                // or unknown key is refused, not swallowed
+                // (proof25).
+                !matches!(k, 'm' | 't')
             })
         {
             return Err(GraphicsError::Malformed(
@@ -1778,7 +1814,12 @@ mod tests {
         let mut asm = KittyAssembler::new();
         let c1 = parse_kitty(b"Ga=T,s=2,v=1,i=5,m=1;AAAAAAAA").unwrap();
         asm.feed(c1).unwrap();
-        let c2 = parse_kitty(b"Gi=6,m=0;AAA=").unwrap();
+        // Continuation chunks carry only m= (proof25): an
+        // id operand is refused at parse, and a forged one
+        // abandons the assembly at feed.
+        assert!(parse_kitty(b"Gi=6,m=0;AAA=").is_err());
+        let mut c2 = parse_kitty(b"Gm=0;AAA=").unwrap();
+        c2.image_id = Some(6);
         assert!(asm.feed(c2).is_err());
         assert!(!asm.in_progress());
     }
@@ -1804,7 +1845,9 @@ mod tests {
         png.extend_from_slice(&640u32.to_be_bytes());
         png.extend_from_slice(&480u32.to_be_bytes());
         png.extend_from_slice(&[8, 6, 0, 0, 0]); // rest of IHDR
-        png.extend_from_slice(&[0, 0, 0, 0]); // CRC
+                                                 // Real IHDR CRC: the probe validates it (proof25).
+        let crc = crate::grid_codec::crc32(&png[12..29]);
+        png.extend_from_slice(&crc.to_be_bytes());
         assert_eq!(png_dimensions(&png), Some((640, 480)));
         assert_eq!(png_dimensions(b"not a png at all......"), None);
         assert_eq!(png_dimensions(&png[..10]), None);

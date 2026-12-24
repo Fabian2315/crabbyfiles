@@ -164,7 +164,11 @@ pub const REGISTRY: &[ModeInfo] = &[
     dec(47, "alternate screen", false, Mutable),
     dec(66, "application keypad", false, Mutable),
     dec(67, "backspace sends delete", false, Mutable),
-    dec(69, "left/right margin mode", false, PermanentlyReset),
+    // Mutable: VtGeometry honours DECSET 69 at VT420+
+    // conformance; reporting permanently reset while
+    // another layer enables it is a false DECRPM answer
+    // (proof25).
+    dec(69, "left/right margin mode", false, Mutable),
     dec(80, "sixel scrolling", true, Mutable),
     dec(95, "no clear on column change", false, PermanentlyReset),
     dec(1000, "mouse reporting (normal)", false, Mutable),

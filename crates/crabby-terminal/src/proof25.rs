@@ -550,7 +550,7 @@ mod tests {
                     rect: Rect {
                         x: 0,
                         y: 0,
-                        w: 40,
+                        w: 39,
                         h: 24,
                     },
                 },

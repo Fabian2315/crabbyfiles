@@ -1208,11 +1208,11 @@ pub fn swap_panes(root: &mut Node, a: u32, b: u32) -> Result<(), String> {
             return Err("swap involves a sub-minimum pane".into());
         }
     }
-    if a == b {
-        return Ok(());
-    }
     if root.find(a).is_none() || root.find(b).is_none() {
         return Err("swap needs two existing panes".into());
+    }
+    if a == b {
+        return Ok(());
     }
     fn rename(node: &mut Node, from: u32, to: u32) {
         match node {

@@ -188,7 +188,16 @@ impl PasteReport {
     }
 
     pub fn should_confirm(&self) -> bool {
-        self.effective_risk() == PasteRisk::Danger && self.submitting_lines > 0
+        // An AutoSubmits finding means lines submit in any
+        // real report; a forged submitting_lines = 0 must
+        // not talk the confirmation down (proof25).
+        let submitting = self.submitting_lines > 0
+            || self
+                .findings
+                .iter()
+                .take(4096)
+                .any(|f| f.kind == FindingKind::AutoSubmits);
+        self.effective_risk() == PasteRisk::Danger && submitting
     }
 
     /// Compact status-bar summary, e.g.
@@ -221,6 +230,11 @@ impl PasteReport {
             } else {
                 labels.push(FindingKind::AutoSubmits.label());
             }
+        }
+        // A forged report with risk but no findings still
+        // owes the user a reason (proof25).
+        if labels.is_empty() {
+            labels.push("suspicious content");
         }
         let head = match risk {
             PasteRisk::Danger => "paste warning",
@@ -402,11 +416,82 @@ fn command_words(line: &str) -> Vec<String> {
                 "timeout" => matches!(cur.as_str(), "-k" | "-s" | "--kill-after" | "--signal"),
                 "exec" => matches!(cur.as_str(), "-a"),
                 "time" => matches!(cur.as_str(), "-o" | "-f" | "--output" | "--format"),
+                // proof24's wrappers: their flag arguments
+                // are not the command word either (proof25).
+                "runuser" => matches!(
+                    cur.as_str(),
+                    "-u" | "-g" | "-G" | "-s" | "--user" | "--group" | "--supp-group" | "--shell"
+                ),
+                "pkexec" => matches!(cur.as_str(), "--user"),
+                "setpriv" => matches!(
+                    cur.as_str(),
+                    "--reuid"
+                        | "--regid"
+                        | "--groups"
+                        | "--inh-caps"
+                        | "--ambient-caps"
+                        | "--bounding-set"
+                        | "--securebits"
+                        | "--pdeathsig"
+                        | "--selinux-label"
+                        | "--apparmor-label"
+                ),
+                "taskset" => matches!(cur.as_str(), "-c" | "-p" | "--cpu-list" | "--pid"),
+                "ionice" => matches!(
+                    cur.as_str(),
+                    "-c" | "-n" | "-p" | "-u" | "--class" | "--data" | "--pid" | "--uid"
+                ),
+                "unshare" => matches!(
+                    cur.as_str(),
+                    "-S" | "-G"
+                        | "-R"
+                        | "-w"
+                        | "--setuid"
+                        | "--setgid"
+                        | "--map-user"
+                        | "--map-group"
+                        | "--map-users"
+                        | "--map-groups"
+                        | "--root"
+                        | "--wd"
+                        | "--propagation"
+                ),
+                "systemd-run" => matches!(
+                    cur.as_str(),
+                    "-u" | "--unit"
+                        | "-p"
+                        | "--property"
+                        | "-E"
+                        | "--setenv"
+                        | "--uid"
+                        | "--gid"
+                        | "--working-directory"
+                        | "--description"
+                        | "--slice"
+                        | "-M"
+                        | "--machine"
+                        | "-H"
+                        | "--host"
+                        | "--service-type"
+                        | "--timer-property"
+                        | "--on-active"
+                        | "--on-calendar"
+                ),
+                "flock" | "flock:lockfile" => {
+                    matches!(cur.as_str(), "-w" | "--wait" | "--timeout")
+                }
                 _ => false,
             };
             if flag_takes_arg {
                 *skip_wrapper_arg = true;
             }
+            cur.clear();
+            return;
+        }
+        // flock's first positional is the lockfile, not
+        // the command (`flock /tmp/lock sh`, proof25).
+        if *after_wrapper && wrapper_name.as_str() == "flock:lockfile" {
+            *wrapper_name = "flock".to_string();
             cur.clear();
             return;
         }
@@ -424,7 +509,11 @@ fn command_words(line: &str) -> Vec<String> {
         let base = basename(&word).to_ascii_lowercase();
         *after_wrapper = COMMAND_WRAPPERS.contains(&base.as_str());
         if *after_wrapper {
-            *wrapper_name = base;
+            *wrapper_name = if base == "flock" {
+                "flock:lockfile".to_string()
+            } else {
+                base
+            };
         }
         *at_command = *after_wrapper;
         words.push(word);

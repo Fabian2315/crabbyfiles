@@ -248,13 +248,14 @@ pub fn value_looks_secret(value: &str) -> bool {
         return true;
     }
     // An Authorization header value pasted into a profile.
-    if lower
-        .strip_prefix("bearer ")
-        .is_some_and(|rest| rest.trim().len() >= 8)
-        || lower
-            .strip_prefix("basic ")
-            .is_some_and(|rest| rest.trim().len() >= 8)
-    {
+    // Any whitespace after the scheme, not only a space:
+    // a tab evaded the check (proof25).
+    let auth_value = |scheme: &str| {
+        lower
+            .strip_prefix(scheme)
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace) && rest.trim().len() >= 8)
+    };
+    if auth_value("bearer") || auth_value("basic") {
         return true;
     }
     // A URL with a password in the userinfo
@@ -299,7 +300,11 @@ pub fn value_looks_secret(value: &str) -> bool {
     // (?X-Amz-Signature=...) and fragment tokens
     // (#access_token=...) failed the entropy charset and
     // their parameter names were not checked.
-    for pair in trimmed.split([';', '&', '#', '?']) {
+    // Comma (ADO.NET) and whitespace (libpq) are the
+    // other connection-string dialects (proof25).
+    for pair in
+        trimmed.split(|c: char| matches!(c, ';' | '&' | '#' | '?' | ',') || c.is_whitespace())
+    {
         if let Some((name, val)) = pair.split_once('=') {
             let name = name
                 .trim()

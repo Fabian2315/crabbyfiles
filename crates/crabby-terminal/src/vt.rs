@@ -553,6 +553,13 @@ impl Sequence {
     }
 
     fn csi_param_bytes(&self, input: &[u8]) -> Vec<u8> {
+        // The accessors share risk()'s forged-shape
+        // validation (proof25): a record whose kind/final/
+        // marker/intermediates disagree is malformed and
+        // hands out no parameters or payload.
+        if self.risk() == Risk::Malformed {
+            return Vec::new();
+        }
         // Only CSI kinds have CSI parameters; a forged Text
         // record pointing at CSI bytes gets none (proof 12).
         if !matches!(
@@ -645,6 +652,9 @@ impl Sequence {
     /// without introducer or terminator. Empty for other kinds.
     /// Lossy UTF-8 is the caller's choice; this returns bytes.
     pub fn string_payload<'a>(&self, input: &'a [u8]) -> &'a [u8] {
+        if self.risk() == Risk::Malformed {
+            return &[];
+        }
         let bytes = self.bytes(input);
         if !matches!(
             self.kind,

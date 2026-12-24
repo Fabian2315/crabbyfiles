@@ -212,6 +212,12 @@ impl VtGeometry {
         }
         self.col = self.col.min(self.cols - 1);
         self.row = self.row.min(self.rows - 1);
+        // Pending wrap is only meaningful at the right
+        // margin with autowrap on; a forged flag elsewhere
+        // wrapped/scrolled on the next printable (proof25).
+        if self.pending_wrap && (!self.autowrap || self.col != self.h_bounds().1) {
+            self.pending_wrap = false;
+        }
         if self.tab_stops.len() != self.cols {
             self.tab_stops.resize(self.cols, false);
         }
@@ -825,6 +831,19 @@ impl VtGeometry {
                                     j += 1;
                                     break;
                                 }
+                                // CAN/SUB abort the string;
+                                // ESC-not-ST starts a new
+                                // sequence. Skipping past them
+                                // swallowed the following CSI
+                                // whole (proof25; both shared
+                                // scanners abort here).
+                                if matches!(bytes[j], 0x18 | 0x1A) {
+                                    j += 1;
+                                    break;
+                                }
+                                if bytes[j] == 0x1B {
+                                    break;
+                                }
                                 j += 1;
                             }
                             self.ops_ignored = self.ops_ignored.saturating_add(1);
@@ -840,7 +859,24 @@ impl VtGeometry {
                                 inter.push(bytes[j]);
                                 j += 1;
                             }
-                            if j < bytes.len() {
+                            if j < bytes.len()
+                                && inter.len() >= 4
+                                && (0x20..=0x2F).contains(&bytes[j])
+                            {
+                                // Intermediate overflow:
+                                // consume the whole malformed
+                                // sequence, never print its
+                                // tail (proof25).
+                                while j < bytes.len() && (0x20..=0x2F).contains(&bytes[j]) {
+                                    j += 1;
+                                }
+                                if j < bytes.len() && (0x30..=0x7E).contains(&bytes[j]) {
+                                    j += 1;
+                                }
+                                self.ops_rejected = self.ops_rejected.saturating_add(1);
+                                last = Outcome::Rejected;
+                                i = j;
+                            } else if j < bytes.len() {
                                 last = self.apply_esc(&inter, bytes[j]);
                                 i = j + 1;
                             } else {
@@ -910,7 +946,16 @@ impl VtGeometry {
         let mut params: Vec<u32> = Vec::new();
         let mut current: Option<u32> = None;
         let mut poisoned = false;
-        while i < rest.len() && (0x30..=0x3F).contains(&rest[i]) {
+        // DEL is padding inside CSI (both scanners agree):
+        // rejecting at it printed the rest as text (proof25).
+        while i < rest.len() && rest[i] == 0x7F {
+            i += 1;
+        }
+        while i < rest.len() && ((0x30..=0x3F).contains(&rest[i]) || rest[i] == 0x7F) {
+            if rest[i] == 0x7F {
+                i += 1;
+                continue;
+            }
             match rest[i] {
                 b'0'..=b'9' => {
                     let v = current.unwrap_or(0);
@@ -936,10 +981,10 @@ impl VtGeometry {
                 // (params, intermediates, final) before
                 // refusing; returning mid-sequence resynced
                 // the remaining digits/final as printable text.
-                while i < rest.len() && (0x30..=0x3F).contains(&rest[i]) {
+                while i < rest.len() && ((0x30..=0x3F).contains(&rest[i]) || rest[i] == 0x7F) {
                     i += 1;
                 }
-                while i < rest.len() && (0x20..=0x2F).contains(&rest[i]) {
+                while i < rest.len() && ((0x20..=0x2F).contains(&rest[i]) || rest[i] == 0x7F) {
                     i += 1;
                 }
                 if i < rest.len() && (0x40..=0x7E).contains(&rest[i]) {
@@ -955,7 +1000,7 @@ impl VtGeometry {
         if poisoned || params.len() > MAX_PARAMS {
             // Consume intermediates + final to resynchronise,
             // then refuse whole.
-            while i < rest.len() && (0x20..=0x2F).contains(&rest[i]) {
+            while i < rest.len() && ((0x20..=0x2F).contains(&rest[i]) || rest[i] == 0x7F) {
                 i += 1;
             }
             if i < rest.len() && (0x40..=0x7E).contains(&rest[i]) {
@@ -965,10 +1010,21 @@ impl VtGeometry {
             return (Outcome::Rejected, i);
         }
         let mut inter = Vec::new();
-        while i < rest.len() && (0x20..=0x2F).contains(&rest[i]) {
-            inter.push(rest[i]);
+        while i < rest.len() && ((0x20..=0x2F).contains(&rest[i]) || rest[i] == 0x7F) {
+            if rest[i] != 0x7F {
+                inter.push(rest[i]);
+            }
             i += 1;
             if inter.len() > 4 {
+                // Consume the rest of the sequence before
+                // refusing: returning mid-sequence printed
+                // the remaining intermediates/final (proof25).
+                while i < rest.len() && ((0x20..=0x2F).contains(&rest[i]) || rest[i] == 0x7F) {
+                    i += 1;
+                }
+                if i < rest.len() && (0x40..=0x7E).contains(&rest[i]) {
+                    i += 1;
+                }
                 self.ops_rejected = self.ops_rejected.saturating_add(1);
                 return (Outcome::Rejected, i);
             }
@@ -1219,7 +1275,13 @@ mod tests {
     #[test]
     fn string_sequences_do_not_move_cursor() {
         let mut g = VtGeometry::new(80, 24);
-        g.feed(b"\x1b]0;title with \x1b[5;5H inside\x07ab");
+        g.feed(b"\x1b]0;title\x07ab");
         assert_eq!((g.col, g.row), (2, 0));
+        // ESC-not-ST inside a string aborts it (both shared
+        // scanners agree, proof25): the CSI after it is a
+        // real sequence, not title text.
+        let mut g = VtGeometry::new(80, 24);
+        g.feed(b"\x1b]0;title with \x1b[5;5H inside\x07ab");
+        assert_eq!((g.col, g.row), (13, 4));
     }
 }
