@@ -789,21 +789,19 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
             continue;
         }
         match ch {
+            // Quoted-pair first: the escaped char is data, not
+            // syntax, so `\\` does not leave the closing quote
+            // escaped (same rule as `strip_address_comments`).
+            _ if in_quotes && escaped => {
+                cur.push(ch);
+                escaped = false;
+            }
             '\\' if in_quotes => {
-                // Quoted-pair: the next char is data, not syntax.
                 cur.push(ch);
                 escaped = true;
             }
-            '"' if in_quotes && escaped => {
-                cur.push(ch);
-                escaped = false;
-            }
             '"' => {
                 in_quotes = !in_quotes;
-                cur.push(ch);
-                escaped = false;
-            }
-            _ if in_quotes && escaped => {
                 cur.push(ch);
                 escaped = false;
             }
@@ -826,9 +824,23 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
             }
             ':' if !in_quotes && depth <= 0 && literal_depth <= 0 && !in_group => {
                 // Group label (possibly quoted, handled above):
-                // discard it; members follow until ';'.
-                cur.clear();
-                in_group = true;
+                // discard it; members follow until ';'. Only a
+                // plausible display-name label qualifies: a colon
+                // after a real address, an empty label, or
+                // control/header-shaped text is data, so that
+                // entry fails parsing instead of being silently
+                // reinterpreted as a group.
+                let label = cur.trim();
+                let quoted = label.len() >= 2 && label.starts_with('"') && label.ends_with('"');
+                let plausible = !label.is_empty()
+                    && !label.chars().any(|c| c.is_control())
+                    && (quoted || !label.chars().any(|c| "@<>[]();,\"\\".contains(c)));
+                if plausible {
+                    cur.clear();
+                    in_group = true;
+                } else {
+                    cur.push(ch);
+                }
             }
             ';' if !in_quotes && depth <= 0 && literal_depth <= 0 => {
                 if !cur.trim().is_empty() {
@@ -10820,5 +10832,222 @@ mod chief0025_tests {
             "\u{fffd}\u{fffd}\u{fffd}\u{fffd} QUOTAROOT"
         )
         .is_none());
+    }
+}
+
+#[cfg(test)]
+mod address_list_corpus_912_tests {
+    use super::*;
+
+    fn emails(raw: &str) -> Vec<String> {
+        parse_address_list(raw)
+            .into_iter()
+            .map(|a| a.email)
+            .collect()
+    }
+
+    /// Issue #912 corpus. `parse_address_list` has no error
+    /// channel: an expected-empty / expected-partial row is the
+    /// documented explicit-error shape (invalid entries are
+    /// skipped, an unterminated tail is dropped, completed
+    /// entries before it are kept). It must never panic or hang.
+    #[test]
+    fn issue912_address_list_corpus() {
+        let cases: &[(&str, &[&str])] = &[
+            // Plain addresses and display names.
+            ("a@x.com", &["a@x.com"]),
+            ("a@x.com, b@y.com", &["a@x.com", "b@y.com"]),
+            (
+                "Maya Chen <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            ("<maya@example.com>", &["maya@example.com"]),
+            ("<a@x.com>, <b@y.com>", &["a@x.com", "b@y.com"]),
+            ("\ta@x.com\t,\tb@y.com\t", &["a@x.com", "b@y.com"]),
+            ("a@x.com,,b@y.com,", &["a@x.com", "b@y.com"]),
+            ("a@[127.0.0.1], b@y.com", &["a@[127.0.0.1]", "b@y.com"]),
+            (
+                "a@[IPv6:2001:db8::1], b@y.com",
+                &["a@[IPv6:2001:db8::1]", "b@y.com"],
+            ),
+            // Quoted display names: commas, escaped quotes,
+            // escaped backslash before the closing quote, and
+            // quoted local parts carrying list syntax as data.
+            (
+                "\"Chen, Maya\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                r#""Chen, \"Maya\"" <maya@example.com>, sam@example.com"#,
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                r#""Chen \\" <maya@example.com>, sam@example.com"#,
+                &["maya@example.com", "sam@example.com"],
+            ),
+            ("\"\" <a@x.com>, b@y.com", &["a@x.com", "b@y.com"]),
+            ("\"Re: hello\" <a@x.com>, b@y.com", &["a@x.com", "b@y.com"]),
+            ("\"a;b\" <a@x.com>; b@y.com", &["a@x.com", "b@y.com"]),
+            (
+                "\"a,b\"@example.com, c@y.com",
+                &["\"a,b\"@example.com", "c@y.com"],
+            ),
+            (
+                "\"a;b\"@example.com; c@y.com",
+                &["\"a;b\"@example.com", "c@y.com"],
+            ),
+            // Group syntax, empty groups, quoted group labels,
+            // groups beside plain addresses, Outlook ';'.
+            ("Team: a@x.com, b@y.com;", &["a@x.com", "b@y.com"]),
+            (
+                "Team: a@x.com, b@y.com;, c@z.com",
+                &["a@x.com", "b@y.com", "c@z.com"],
+            ),
+            ("Team:;", &[]),
+            ("undisclosed-recipients:;", &[]),
+            ("undisclosed-recipients:;, a@x.com", &["a@x.com"]),
+            ("a@x.com, Team:;", &["a@x.com"]),
+            ("Team: a@x.com, b@y.com", &["a@x.com", "b@y.com"]),
+            ("\"Team, Ops\": a@x.com, b@y.com;", &["a@x.com", "b@y.com"]),
+            ("\"a@b\": x@y.com;", &["x@y.com"]),
+            (
+                "Team: a@x.com; Team2: b@y.com; c@z.com",
+                &["a@x.com", "b@y.com", "c@z.com"],
+            ),
+            (
+                "a@x.com, Team: b@y.com, c@z.com;, d@w.com",
+                &["a@x.com", "b@y.com", "c@z.com", "d@w.com"],
+            ),
+            (
+                "Group: \"Chen, Maya\" <maya@example.com>, sam@example.com;",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            ("a@x.com; b@y.com", &["a@x.com", "b@y.com"]),
+            (
+                "a@x.com,b@y.com;c@z.com,d@w.com",
+                &["a@x.com", "b@y.com", "c@z.com", "d@w.com"],
+            ),
+            // A colon is group syntax only after a plausible
+            // display-name label: never after a real address,
+            // an empty label, or header-injection-shaped text.
+            ("a@x.com: b@y.com;", &[]),
+            (": a@x.com;", &[]),
+            ("a@x.com\r\nBcc: evil@x.com", &[]),
+            // Missing / mismatched angle brackets.
+            ("Maya maya@example.com", &[]),
+            ("Maya <maya@example.com", &[]),
+            ("Maya maya@example.com>", &[]),
+            (
+                "Maya <maya@example.com>>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            ("a@x.com, <b@y.com, c@z.com", &["a@x.com"]),
+            // Comments in parentheses (CFWS): leading, trailing,
+            // nested, escaped, carrying commas/semicolons.
+            ("(comment) a@x.com, b@y.com", &["a@x.com", "b@y.com"]),
+            ("a@x.com (Alice), b@y.com", &["a@x.com", "b@y.com"]),
+            (
+                "Alice (the boss) <alice@example.com>, b@y.com",
+                &["alice@example.com", "b@y.com"],
+            ),
+            ("(nested (inner) comment) a@x.com", &["a@x.com"]),
+            (
+                r"(escaped \) paren) a@x.com, b@y.com",
+                &["a@x.com", "b@y.com"],
+            ),
+            (
+                "a@x.com (comment, with comma), b@y.com",
+                &["a@x.com", "b@y.com"],
+            ),
+            ("(a;b) a@x.com; b@y.com", &["a@x.com", "b@y.com"]),
+            // Internationalized display names.
+            (
+                "José Müller <jose@example.com>, 李雷 <lilei@example.com>",
+                &["jose@example.com", "lilei@example.com"],
+            ),
+            ("\"Müller, José\" <jose@example.com>", &["jose@example.com"]),
+            // Empty and invalid entries are skipped, valid
+            // neighbours survive.
+            ("", &[]),
+            ("   ", &[]),
+            (",,,", &[]),
+            ("not-an-address, b@y.com", &["b@y.com"]),
+            ("a@x.com, garbage", &["a@x.com"]),
+            ("a@@x.com, b@y.com", &["b@y.com"]),
+            // Truncated / hostile tails: completed entries are
+            // kept, the unterminated tail is dropped whole.
+            ("\"unterminated <a@x.com>, b@y.com", &[]),
+            ("a@x.com, \"unterminated <b@y.com>", &["a@x.com"]),
+            ("(unterminated a@x.com, b@y.com", &[]),
+            ("a@x.com, (unterminated b@y.com", &["a@x.com"]),
+            (
+                "Maya <maya@example.com>, (unterminated",
+                &["maya@example.com"],
+            ),
+            ("((((a@x.com))))", &[]),
+            ("a@x.com)))), b@y.com", &["b@y.com"]),
+            ("a@x.com, <<<b@y.com>>>, c@z.com", &["a@x.com", "c@z.com"]),
+        ];
+        assert!(cases.len() >= 30, "corpus shrank: {}", cases.len());
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+        // Display names survive where the corpus pins them.
+        let list =
+            parse_address_list("\"Chen, Maya\" <maya@example.com>, José Müller <jose@example.com>");
+        assert_eq!(list[0].name.as_deref(), Some("Chen, Maya"));
+        assert_eq!(list[1].name.as_deref(), Some("José Müller"));
+    }
+
+    #[test]
+    fn issue912_long_list_is_capped_not_unbounded() {
+        let long = (0..300)
+            .map(|i| format!("u{i}@example.com"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let parsed = parse_address_list(&long);
+        assert_eq!(parsed.len(), MAX_ADDRESSES_PER_FIELD);
+        assert_eq!(parsed[0].email, "u0@example.com");
+        // Far past the 64Ki-char scan bound: still capped.
+        let huge = "a@x.com,".repeat(20_000);
+        assert_eq!(parse_address_list(&huge).len(), MAX_ADDRESSES_PER_FIELD);
+    }
+
+    #[test]
+    fn issue912_truncations_and_seeded_hostile_never_panic() {
+        let seed = "\"Chen, \\\"Maya\\\"\" <maya@example.com>, Team: a@[IPv6:2001:db8::1], \
+                    (note, x) sam@example.com; 李雷 <lilei@example.com>";
+        for end in 0..=seed.len() {
+            if !seed.is_char_boundary(end) {
+                continue;
+            }
+            let parsed = parse_address_list(&seed[..end]);
+            assert!(parsed.len() <= MAX_ADDRESSES_PER_FIELD);
+            assert!(parsed.iter().all(|a| is_valid_email(&a.email)));
+        }
+        // Deterministic seeded mutations of list syntax.
+        let alphabet: &[char] = &[
+            'a', '@', '.', ',', ';', ':', '<', '>', '(', ')', '[', ']', '"', '\\', ' ', '\t', '-',
+            'x',
+        ];
+        let mut state: u64 = 0x9120_2026_1224;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..2_000 {
+            let len = (next() % 96) as usize;
+            let raw: String = (0..len)
+                .map(|_| alphabet[(next() as usize) % alphabet.len()])
+                .collect();
+            let parsed = parse_address_list(&raw);
+            assert!(parsed.len() <= MAX_ADDRESSES_PER_FIELD, "{raw:?}");
+            assert!(
+                parsed.iter().all(|a| is_valid_email(&a.email)),
+                "{raw:?} -> {parsed:?}"
+            );
+        }
     }
 }
