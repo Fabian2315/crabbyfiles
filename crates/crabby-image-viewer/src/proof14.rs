@@ -387,7 +387,10 @@ mod tests {
         jpeg.extend(b"ICC_PROFILE\0");
         jpeg.extend([1, 1]);
         jpeg.extend_from_slice(&profile);
-        jpeg.extend([0xFF, 0xD9]);
+        jpeg.extend([
+            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
+            0x11, 0xFF, 0xD9,
+        ]);
         jpeg
     }
 
@@ -500,7 +503,7 @@ mod tests {
         // ICCP with no VP8X is illegal WebP; extraction
         // still claimed the sRGB profile.
         let profile_jpeg = icc_jpeg(vec![(b"desc", icc_desc("sRGB IEC61966-2.1"))]);
-        let profile = &profile_jpeg[20..profile_jpeg.len() - 2];
+        let profile = &profile_jpeg[20..profile_jpeg.len() - 26];
         let webp = webp_wrap(
             [
                 webp_chunk(b"ICCP", profile),

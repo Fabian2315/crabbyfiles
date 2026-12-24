@@ -1099,11 +1099,27 @@ impl PhotoLibrary {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "Library".to_string()),
             );
+            // Mirror albums(): reserved smart/month/user
+            // names also force qualification.
+            let reserved_base = ["all photos", "favorites", "top rated", "undated"]
+                .contains(&base.to_lowercase().as_str())
+                || self
+                    .user_albums
+                    .iter()
+                    .any(|a| a.name.trim().to_lowercase() == base.to_lowercase())
+                || self.photos.iter().any(|p| {
+                    p.taken_secs > 0 && {
+                        let (year, month) = year_month(p.taken_secs);
+                        format!("{} {}", month_name(month), year).to_lowercase()
+                            == base.to_lowercase()
+                    }
+                });
             let qualified = if basename_counts
                 .get(&base.to_lowercase())
                 .copied()
                 .unwrap_or(0)
                 > 1
+                || reserved_base
             {
                 format!("{base} ({})", clean_name(&parent.display().to_string()))
             } else {
