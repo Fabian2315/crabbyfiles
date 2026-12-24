@@ -1227,7 +1227,13 @@ pub fn decode_raw_data_block_with_state(
                 // field, the first nibble being extension_type.
                 let mut count = bits.get(4)? as usize;
                 if count == 15 {
-                    count += bits.get(8)? as usize - 1;
+                    // Extension byte 0 underflows `15 + ext - 1`
+                    // (non-canonical 14; see alac FIL).
+                    let ext = bits.get(8)? as usize;
+                    if ext == 0 {
+                        return Err(DecodeError::Invalid("AAC fill extension count 0".into()));
+                    }
+                    count += ext - 1;
                 }
                 if count == 0 {
                     return Err(DecodeError::Invalid("AAC fill element count 0".into()));

@@ -47,14 +47,16 @@ impl DetectedRuntimeSummary {
     }
 
     fn is_proton(&self) -> bool {
-        self.kind.to_ascii_lowercase().contains("proton")
+        // Exact family labels only (case-insensitive): a kind
+        // merely containing "proton" ("not-proton",
+        // "protonwine", padded) is not a detected Proton.
+        self.kind.eq_ignore_ascii_case("proton") || self.kind.eq_ignore_ascii_case("ge-proton")
     }
 
     fn is_wine(&self) -> bool {
-        // "wine-ge" style names contain neither "proton" nor a
-        // plain wine label check problem: they do contain
-        // "wine", and proton family wins first if both appear.
-        !self.is_proton() && self.kind.to_ascii_lowercase().contains("wine")
+        self.kind.eq_ignore_ascii_case("wine")
+            || self.kind.eq_ignore_ascii_case("wine-staging")
+            || self.kind.eq_ignore_ascii_case("wine-ge")
     }
 }
 
@@ -288,7 +290,8 @@ fn assess_prefix(
             ));
         }
         Some(PrefixCheck::Found { path, health }) => {
-            if !health.trim().eq_ignore_ascii_case("initialized") {
+            if health != "initialized" {
+                // exact label only, per PrefixCheck doc
                 status.problems.push(format!(
                     "pinned prefix {prefix_id:?} at {path} is not initialized \
                      (health: {health}); initialize or repair it before launch"
@@ -785,5 +788,58 @@ mod tests {
         );
         assert!(rendered.contains("\\u{202e}"), "{rendered:?}");
         assert_eq!(rendered.lines().last(), Some("ready: no"));
+    }
+
+    #[test]
+    fn proof162_runtime_kind_and_health_exact() {
+        let mut p = profile();
+        p.settings.runtime = Some(ProfileRuntime::ProtonOnly);
+        p.settings.prefix_id = None;
+        for kind in [
+            "not-proton",
+            "protonwine",
+            " proton",
+            "proton ",
+            "proton\n",
+            "xproton",
+        ] {
+            let fake = DetectedRuntimeSummary {
+                id: "x".into(),
+                kind: kind.into(),
+            };
+            assert!(
+                !assess_profile(&p, &[fake], None).is_ready(),
+                "kind {kind:?}"
+            );
+        }
+        for kind in ["proton", "ge-proton", "GE-Proton"] {
+            let real = DetectedRuntimeSummary {
+                id: "x".into(),
+                kind: kind.into(),
+            };
+            assert!(
+                assess_profile(&p, &[real], None).is_ready(),
+                "kind {kind:?}"
+            );
+        }
+        let mut p = profile();
+        for health in [
+            " initialized",
+            "initialized ",
+            "Initialized",
+            "INITIALIZED",
+            "initialized\n",
+        ] {
+            let check = PrefixCheck::Found {
+                path: "/p".into(),
+                health: health.into(),
+            };
+            assert!(
+                !assess_profile(&p, &[proton()], Some(&check)).is_ready(),
+                "health {health:?}"
+            );
+        }
+        p.settings.prefix_id = Some("starfall".into());
+        assert!(assess_profile(&p, &[proton()], Some(&found_healthy())).is_ready());
     }
 }

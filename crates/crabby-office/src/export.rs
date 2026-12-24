@@ -26,9 +26,12 @@
 //! chart part/object, and there are no transitions,
 //! animations or image shapes to write (the model has none). Merged cells and column widths are
 //! written to both `.xlsx` (`<mergeCells>` after `<sheetData>`,
-//! covered cells style-only) and `.ods`. XLSX formula text is written as typed in Sheets, so
-//! Crabby-only aliases (e.g. `AVG`) show `#NAME?` in Excel
-//! until edited; ODS formulas are converted to OpenFormula
+//! covered cells style-only) and `.ods`. XLSX formula text is
+//! translated to Excel's file spellings: the Crabby-only
+//! alias `AVG` becomes `AVERAGE` and post-2007 functions
+//! carry the `_xlfn.` future-function prefix Excel expects
+//! (bare names would show `#NAME?`); ODS formulas are
+//! converted to OpenFormula
 //! (`of:=SUM([.A1:.A3])`, `AVG` -> `AVERAGE`). Cached values
 //! are written alongside formulas in both formats, and
 //! `fullCalcOnLoad` asks Excel to recalculate. Cells past the
@@ -572,15 +575,30 @@ fn sheet_names(sheets: &[Sheet]) -> Vec<String> {
             .name
             .chars()
             .map(|c| {
-                if matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\') || (c as u32) < 0x20 {
+                if matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\')
+                    || (c as u32) < 0x20
+                    || matches!(
+                        c,
+                        '\u{200b}'..='\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'
+                            | '\u{feff}'
+                    )
+                {
                     '_'
                 } else {
                     c
                 }
             })
             .collect();
-        let mut base: String = cleaned.trim().chars().take(31).collect();
-        if base.is_empty() {
+        let mut base: String = cleaned
+            .trim()
+            .trim_matches('\'')
+            .trim()
+            .chars()
+            .take(31)
+            .collect();
+        if base.is_empty() || base.eq_ignore_ascii_case("History") {
             base = format!("Sheet{}", i + 1);
         }
         let mut name = base.clone();
@@ -1441,15 +1459,6 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
     out
 }
 
-/// Formula text for an XLSX `<f>` element. XLOOKUP, XMATCH and
-/// MAXIFS/MINIFS are post-2007 functions, so Excel stores
-/// (and expects) them with the `_xlfn.` future-function
-/// prefix; writing the bare name would show `#NAME?` in
-/// Excel. (COUNTIFS/SUMIFS/AVERAGEIFS are native to the
-/// format and stay bare.) The importer strips the prefix
-/// back off. Occurrences inside string literals and longer
-/// identifiers (e.g. `MYXLOOKUP`) are left alone.
-
 /// XLSX date-validation operand: an ISO date in the model
 /// becomes its Excel serial (formula1 must be a formula;
 /// `2026-01-01` bare would parse as arithmetic in Excel).
@@ -1482,6 +1491,17 @@ fn dv_date_operand(text: &str) -> String {
     text.to_string()
 }
 
+/// Formula text for an XLSX `<f>` element (also conditional-
+/// formatting and data-validation formulas). Post-2007
+/// functions are stored by Excel with the `_xlfn.`
+/// future-function prefix (dynamic arrays `_xlfn._xlws.`);
+/// writing the bare name would show `#NAME?` in Excel.
+/// (COUNTIFS/SUMIFS/AVERAGEIFS are native to the format and
+/// stay bare.) The Crabby-only alias `AVG` becomes Excel's
+/// `AVERAGE`. The importer strips the prefixes back off.
+/// Occurrences inside string literals, longer identifiers
+/// (e.g. `MYXLOOKUP`) and bare defined-name references
+/// (no following `(`) are left alone.
 fn xlsx_formula_text(body: &str) -> String {
     let chars: Vec<char> = body.chars().collect();
     let mut out = String::new();
@@ -1514,7 +1534,11 @@ fn xlsx_formula_text(body: &str) -> String {
                 }
                 let ident: String = chars[start..i].iter().collect();
                 let upper = ident.to_ascii_uppercase();
-                if matches!(
+                if upper == "AVG" && chars.get(i) == Some(&'(') {
+                    // Crabby-only alias; Excel's name is AVERAGE
+                    // (ODS conversion already did this).
+                    out.push_str("AVERAGE");
+                } else if matches!(
                     upper.as_str(),
                     "SORT" | "SORTBY" | "UNIQUE" | "FILTER" | "SEQUENCE"
                 ) && chars.get(i) == Some(&'(')
@@ -1537,6 +1561,9 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "NETWORKDAYS.INTL"
                         | "WORKDAY.INTL"
                         | "MODE.SNGL"
+                        | "MODE.MULT"
+                        | "UNICHAR"
+                        | "UNICODE"
                         | "PERCENTILE.INC"
                         | "PERCENTILE.EXC"
                         | "QUARTILE.INC"
@@ -1569,6 +1596,100 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "CHOOSECOLS"
                         | "CHOOSEROWS"
                         | "TEXTSPLIT"
+                        | "RANDARRAY"
+                        | "TEXTBEFORE"
+                        | "TEXTAFTER"
+                        | "VALUETOTEXT"
+                        | "ARRAYTOTEXT"
+                        | "REGEXTEST"
+                        | "REGEXEXTRACT"
+                        | "REGEXREPLACE"
+                        | "GROUPBY"
+                        | "PIVOTBY"
+                        | "PERCENTOF"
+                        | "LET"
+                        | "LAMBDA"
+                        | "MAP"
+                        | "REDUCE"
+                        | "SCAN"
+                        | "BYROW"
+                        | "BYCOL"
+                        | "MAKEARRAY"
+                        | "ISOMITTED"
+                        | "NORM.DIST"
+                        | "NORM.S.DIST"
+                        | "NORM.INV"
+                        | "NORM.S.INV"
+                        | "LOGNORM.DIST"
+                        | "LOGNORM.INV"
+                        | "EXPON.DIST"
+                        | "WEIBULL.DIST"
+                        | "BINOM.DIST"
+                        | "BINOM.INV"
+                        | "BINOM.DIST.RANGE"
+                        | "POISSON.DIST"
+                        | "HYPGEOM.DIST"
+                        | "NEGBINOM.DIST"
+                        | "GAMMA.DIST"
+                        | "GAMMA.INV"
+                        | "GAMMALN.PRECISE"
+                        | "BETA.DIST"
+                        | "BETA.INV"
+                        | "CHISQ.DIST"
+                        | "CHISQ.DIST.RT"
+                        | "CHISQ.INV"
+                        | "CHISQ.INV.RT"
+                        | "F.DIST"
+                        | "F.DIST.RT"
+                        | "F.INV"
+                        | "F.INV.RT"
+                        | "T.DIST"
+                        | "T.DIST.2T"
+                        | "T.DIST.RT"
+                        | "T.INV"
+                        | "T.INV.2T"
+                        | "CONFIDENCE.NORM"
+                        | "CONFIDENCE.T"
+                        | "ERF.PRECISE"
+                        | "ERFC.PRECISE"
+                        | "T.TEST"
+                        | "F.TEST"
+                        | "CHISQ.TEST"
+                        | "Z.TEST"
+                        // 2013 bitwise family (chief lane 4,
+                        // 2026-12-23); BESSEL* are legacy and
+                        // stay bare.
+                        | "BITAND"
+                        | "BITOR"
+                        | "BITXOR"
+                        | "BITLSHIFT"
+                        | "BITRSHIFT"
+                        | "ACOT"
+                        | "ACOTH"
+                        | "COT"
+                        | "COTH"
+                        | "CSC"
+                        | "CSCH"
+                        | "SEC"
+                        | "SECH"
+                        | "BASE"
+                        | "DECIMAL"
+                        | "FLOOR.PRECISE"
+                        | "CEILING.PRECISE"
+                        | "ISO.CEILING"
+                        | "ARABIC"
+                        | "COMBINA"
+                        | "PERMUTATIONA"
+                        | "AGGREGATE"
+                        | "MUNIT"
+                        // 2013 text/information names (chief
+                        // lane 4, 2026-12-23); ASC/DBCS/JIS/
+                        // BAHTTEXT/PHONETIC/CELL/ERROR.TYPE/
+                        // INFO/ISERR/ISEVEN/ISODD are legacy
+                        // and stay bare.
+                        | "NUMBERVALUE"
+                        | "SHEET"
+                        | "SHEETS"
                 ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -2012,6 +2133,7 @@ fn crabby_formula_to_odf(body: &str) -> String {
                         // spells them COM.MICROSOFT.* (unverified
                         // headless for this family, see GAPS.md).
                         "MODE.SNGL" => "COM.MICROSOFT.MODE.SNGL",
+                        "MODE.MULT" => "COM.MICROSOFT.MODE.MULT",
                         "PERCENTILE.INC" => "COM.MICROSOFT.PERCENTILE.INC",
                         "PERCENTILE.EXC" => "COM.MICROSOFT.PERCENTILE.EXC",
                         "QUARTILE.INC" => "COM.MICROSOFT.QUARTILE.INC",
@@ -2048,6 +2170,96 @@ fn crabby_formula_to_odf(body: &str) -> String {
                         "CHOOSECOLS" => "COM.MICROSOFT.CHOOSECOLS",
                         "CHOOSEROWS" => "COM.MICROSOFT.CHOOSEROWS",
                         "TEXTSPLIT" => "COM.MICROSOFT.TEXTSPLIT",
+                        "RANDARRAY" => "COM.MICROSOFT.RANDARRAY",
+                        "TEXTBEFORE" => "COM.MICROSOFT.TEXTBEFORE",
+                        "TEXTAFTER" => "COM.MICROSOFT.TEXTAFTER",
+                        "VALUETOTEXT" => "COM.MICROSOFT.VALUETOTEXT",
+                        "ARRAYTOTEXT" => "COM.MICROSOFT.ARRAYTOTEXT",
+                        "REGEXTEST" => "COM.MICROSOFT.REGEXTEST",
+                        "REGEXEXTRACT" => "COM.MICROSOFT.REGEXEXTRACT",
+                        "REGEXREPLACE" => "COM.MICROSOFT.REGEXREPLACE",
+                        "GROUPBY" => "COM.MICROSOFT.GROUPBY",
+                        "PIVOTBY" => "COM.MICROSOFT.PIVOTBY",
+                        "PERCENTOF" => "COM.MICROSOFT.PERCENTOF",
+                        "LET" => "COM.MICROSOFT.LET",
+                        "LAMBDA" => "COM.MICROSOFT.LAMBDA",
+                        "MAP" => "COM.MICROSOFT.MAP",
+                        "REDUCE" => "COM.MICROSOFT.REDUCE",
+                        "SCAN" => "COM.MICROSOFT.SCAN",
+                        "BYROW" => "COM.MICROSOFT.BYROW",
+                        "BYCOL" => "COM.MICROSOFT.BYCOL",
+                        "MAKEARRAY" => "COM.MICROSOFT.MAKEARRAY",
+                        "ISOMITTED" => "COM.MICROSOFT.ISOMITTED",
+                        "NORM.DIST" => "COM.MICROSOFT.NORM.DIST",
+                        "NORM.S.DIST" => "COM.MICROSOFT.NORM.S.DIST",
+                        "NORM.INV" => "COM.MICROSOFT.NORM.INV",
+                        "NORM.S.INV" => "COM.MICROSOFT.NORM.S.INV",
+                        "LOGNORM.DIST" => "COM.MICROSOFT.LOGNORM.DIST",
+                        "LOGNORM.INV" => "COM.MICROSOFT.LOGNORM.INV",
+                        "EXPON.DIST" => "COM.MICROSOFT.EXPON.DIST",
+                        "WEIBULL.DIST" => "COM.MICROSOFT.WEIBULL.DIST",
+                        "BINOM.DIST" => "COM.MICROSOFT.BINOM.DIST",
+                        "BINOM.INV" => "COM.MICROSOFT.BINOM.INV",
+                        "BINOM.DIST.RANGE" => "COM.MICROSOFT.BINOM.DIST.RANGE",
+                        "POISSON.DIST" => "COM.MICROSOFT.POISSON.DIST",
+                        "HYPGEOM.DIST" => "COM.MICROSOFT.HYPGEOM.DIST",
+                        "NEGBINOM.DIST" => "COM.MICROSOFT.NEGBINOM.DIST",
+                        "GAMMA.DIST" => "COM.MICROSOFT.GAMMA.DIST",
+                        "GAMMA.INV" => "COM.MICROSOFT.GAMMA.INV",
+                        "GAMMALN.PRECISE" => "COM.MICROSOFT.GAMMALN.PRECISE",
+                        "BETA.DIST" => "COM.MICROSOFT.BETA.DIST",
+                        "BETA.INV" => "COM.MICROSOFT.BETA.INV",
+                        "CHISQ.DIST" => "COM.MICROSOFT.CHISQ.DIST",
+                        "CHISQ.DIST.RT" => "COM.MICROSOFT.CHISQ.DIST.RT",
+                        "CHISQ.INV" => "COM.MICROSOFT.CHISQ.INV",
+                        "CHISQ.INV.RT" => "COM.MICROSOFT.CHISQ.INV.RT",
+                        "F.DIST" => "COM.MICROSOFT.F.DIST",
+                        "F.DIST.RT" => "COM.MICROSOFT.F.DIST.RT",
+                        "F.INV" => "COM.MICROSOFT.F.INV",
+                        "F.INV.RT" => "COM.MICROSOFT.F.INV.RT",
+                        "T.DIST" => "COM.MICROSOFT.T.DIST",
+                        "T.DIST.2T" => "COM.MICROSOFT.T.DIST.2T",
+                        "T.DIST.RT" => "COM.MICROSOFT.T.DIST.RT",
+                        "T.INV" => "COM.MICROSOFT.T.INV",
+                        "T.INV.2T" => "COM.MICROSOFT.T.INV.2T",
+                        "CONFIDENCE.NORM" => "COM.MICROSOFT.CONFIDENCE.NORM",
+                        "CONFIDENCE.T" => "COM.MICROSOFT.CONFIDENCE.T",
+                        "ERF.PRECISE" => "COM.MICROSOFT.ERF.PRECISE",
+                        "ERFC.PRECISE" => "COM.MICROSOFT.ERFC.PRECISE",
+                        "T.TEST" => "COM.MICROSOFT.T.TEST",
+                        "F.TEST" => "COM.MICROSOFT.F.TEST",
+                        "CHISQ.TEST" => "COM.MICROSOFT.CHISQ.TEST",
+                        "Z.TEST" => "COM.MICROSOFT.Z.TEST",
+                        // 2013 bitwise family, same rule
+                        // (recalculation unverified).
+                        "BITAND" => "COM.MICROSOFT.BITAND",
+                        "BITOR" => "COM.MICROSOFT.BITOR",
+                        "BITXOR" => "COM.MICROSOFT.BITXOR",
+                        "BITLSHIFT" => "COM.MICROSOFT.BITLSHIFT",
+                        "BITRSHIFT" => "COM.MICROSOFT.BITRSHIFT",
+                        "ACOT" => "COM.MICROSOFT.ACOT",
+                        "ACOTH" => "COM.MICROSOFT.ACOTH",
+                        "COT" => "COM.MICROSOFT.COT",
+                        "COTH" => "COM.MICROSOFT.COTH",
+                        "CSC" => "COM.MICROSOFT.CSC",
+                        "CSCH" => "COM.MICROSOFT.CSCH",
+                        "SEC" => "COM.MICROSOFT.SEC",
+                        "SECH" => "COM.MICROSOFT.SECH",
+                        "BASE" => "COM.MICROSOFT.BASE",
+                        "DECIMAL" => "COM.MICROSOFT.DECIMAL",
+                        "FLOOR.PRECISE" => "COM.MICROSOFT.FLOOR.PRECISE",
+                        "CEILING.PRECISE" => "COM.MICROSOFT.CEILING.PRECISE",
+                        "ISO.CEILING" => "COM.MICROSOFT.ISO.CEILING",
+                        "ARABIC" => "COM.MICROSOFT.ARABIC",
+                        "COMBINA" => "COM.MICROSOFT.COMBINA",
+                        "PERMUTATIONA" => "COM.MICROSOFT.PERMUTATIONA",
+                        "AGGREGATE" => "COM.MICROSOFT.AGGREGATE",
+                        "MUNIT" => "COM.MICROSOFT.MUNIT",
+                        // 2013 text/information names, same
+                        // rule (recalculation unverified).
+                        "NUMBERVALUE" => "COM.MICROSOFT.NUMBERVALUE",
+                        "SHEET" => "COM.MICROSOFT.SHEET",
+                        "SHEETS" => "COM.MICROSOFT.SHEETS",
                         _ => &upper,
                     });
                     i = next;
@@ -6703,6 +6915,125 @@ mod tests {
             "_xlfn.XMATCH(\"pear\",A1:A3)"
         );
         assert_eq!(xlsx_formula_text("MYXMATCH(A1)"), "MYXMATCH(A1)");
+        // Leap-48 text family: post-2007 names, _xlfn. in XLSX.
+        assert_eq!(
+            xlsx_formula_text("TEXTBEFORE(A1,\"-\")+TEXTAFTER(A1,\"-\")"),
+            "_xlfn.TEXTBEFORE(A1,\"-\")+_xlfn.TEXTAFTER(A1,\"-\")"
+        );
+        assert_eq!(
+            xlsx_formula_text("VALUETOTEXT(A1,1)&ARRAYTOTEXT(A1:B2,1)"),
+            "_xlfn.VALUETOTEXT(A1,1)&_xlfn.ARRAYTOTEXT(A1:B2,1)"
+        );
+        assert_eq!(xlsx_formula_text("MYTEXTBEFORE(A1)"), "MYTEXTBEFORE(A1)");
+        // Regex family: post-2007 names, _xlfn. in XLSX,
+        // COM.MICROSOFT.* in ODS.
+        assert_eq!(
+            xlsx_formula_text("REGEXTEST(A1,\"\\d+\")&REGEXEXTRACT(A1,\"\\d+\",1)&REGEXREPLACE(A1,\"\\d\",\"#\")"),
+            "_xlfn.REGEXTEST(A1,\"\\d+\")&_xlfn.REGEXEXTRACT(A1,\"\\d+\",1)&_xlfn.REGEXREPLACE(A1,\"\\d\",\"#\")"
+        );
+        assert_eq!(xlsx_formula_text("MYREGEXTEST(A1)"), "MYREGEXTEST(A1)");
+        // Securities/bond family: pre-2007 built-ins, bare
+        // in both .xlsx and .ods (no _xlfn. /
+        // COM.MICROSOFT. prefix).
+        assert_eq!(
+            xlsx_formula_text("PRICE(A1,B1,0.05,0.06,100,2)+DAYS360(A1,B1)"),
+            "PRICE(A1,B1,0.05,0.06,100,2)+DAYS360(A1,B1)"
+        );
+        // Probability-distribution family (chief lane 4,
+        // 2026-12-22 23:11 EST): dotted modern names are
+        // post-2007 (_xlfn. in XLSX, COM.MICROSOFT.* in
+        // ODS); legacy names (NORMSDIST, CHIDIST, ERF)
+        // stay bare in both.
+        assert_eq!(
+            xlsx_formula_text("NORM.DIST(A1,40,1.5,TRUE)+T.DIST.2T(A1,60)+NORMSDIST(A1)+CHIDIST(A1,10)+ERF(A1)"),
+            "_xlfn.NORM.DIST(A1,40,1.5,TRUE)+_xlfn.T.DIST.2T(A1,60)+NORMSDIST(A1)+CHIDIST(A1,10)+ERF(A1)"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("NORM.DIST(A1,40,1.5,1)+NORMSDIST(A1)"),
+            "COM.MICROSOFT.NORM.DIST([.A1];40;1.5;1)+NORMSDIST([.A1])"
+        );
+        // Hypothesis-test family (chief lane 4,
+        // 2026-12-23): dotted names post-2007, legacy
+        // TTEST/FTEST/CHITEST/ZTEST bare in both.
+        assert_eq!(
+            xlsx_formula_text("T.TEST(A1:A5,B1:B5,2,1)+F.TEST(A1:A5,B1:B5)+CHISQ.TEST(A1:B2,C1:D2)+Z.TEST(A1:A5,4)+TTEST(A1:A5,B1:B5,2,1)+ZTEST(A1:A5,4)"),
+            "_xlfn.T.TEST(A1:A5,B1:B5,2,1)+_xlfn.F.TEST(A1:A5,B1:B5)+_xlfn.CHISQ.TEST(A1:B2,C1:D2)+_xlfn.Z.TEST(A1:A5,4)+TTEST(A1:A5,B1:B5,2,1)+ZTEST(A1:A5,4)"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("T.TEST(A1:A5,B1:B5,2,1)+CHITEST(A1:B2,C1:D2)"),
+            "COM.MICROSOFT.T.TEST([.A1:.A5];[.B1:.B5];2;1)+CHITEST([.A1:.B2];[.C1:.D2])"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("COUPNUM(A1,B1,2,1)"),
+            "COUPNUM([.A1];[.B1];2;1)"
+        );
+        // GROUPBY/PIVOTBY/PERCENTOF family (Leap-50).
+        assert_eq!(
+            xlsx_formula_text("GROUPBY(A1:A6,C1:C6,SUM,3)+PIVOTBY(A1:A6,B1:B6,C1:C6,SUM)+PERCENTOF(C2,C2:C6)"),
+            "_xlfn.GROUPBY(A1:A6,C1:C6,SUM,3)+_xlfn.PIVOTBY(A1:A6,B1:B6,C1:C6,SUM)+_xlfn.PERCENTOF(C2,C2:C6)"
+        );
+        assert_eq!(xlsx_formula_text("MYGROUPBY(A1)"), "MYGROUPBY(A1)");
+        assert_eq!(
+            crabby_formula_to_odf("GROUPBY(A1:A6,C1:C6,SUM,3)"),
+            "COM.MICROSOFT.GROUPBY([.A1:.A6];[.C1:.C6];SUM;3)"
+        );
+        // Complex family: pre-2007 built-ins, bare in both
+        // .xlsx and .ods (no _xlfn. / COM.MICROSOFT. prefix).
+        assert_eq!(
+            xlsx_formula_text("IMABS(COMPLEX(3,4))+IMREAL(A1)"),
+            "IMABS(COMPLEX(3,4))+IMREAL(A1)"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("IMSUM(A1,\"1+i\")"),
+            "IMSUM([.A1];\"1+i\")"
+        );
+        // Engineering convert family: pre-2007 built-ins,
+        // bare in both .xlsx and .ods (no _xlfn. /
+        // COM.MICROSOFT. prefix).
+        assert_eq!(
+            xlsx_formula_text("BIN2DEC(A1)+CONVERT(1,\"mi\",\"km\")"),
+            "BIN2DEC(A1)+CONVERT(1,\"mi\",\"km\")"
+        );
+        assert_eq!(crabby_formula_to_odf("DEC2HEX(A1,4)"), "DEC2HEX([.A1];4)");
+        assert_eq!(
+            crabby_formula_to_odf("REGEXEXTRACT(A1,\"\\d+\")"),
+            "COM.MICROSOFT.REGEXEXTRACT([.A1];\"\\d+\")"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("TEXTAFTER(A1,\"-\")&VALUETOTEXT(B1,1)"),
+            "COM.MICROSOFT.TEXTAFTER([.A1];\"-\")&COM.MICROSOFT.VALUETOTEXT([.B1];1)"
+        );
+        // Leap-50 LET/LAMBDA family: post-2007 names,
+        // _xlfn. in XLSX, COM.MICROSOFT.* in ODS.
+        assert_eq!(
+            xlsx_formula_text("LET(x,5,LAMBDA(y,x+y)(2))"),
+            "_xlfn.LET(x,5,_xlfn.LAMBDA(y,x+y)(2))"
+        );
+        assert_eq!(
+            xlsx_formula_text("SUM(MAP(A1:A3,LAMBDA(x,x)))+REDUCE(0,A1:A3,LAMBDA(a,v,a+v))"),
+            "SUM(_xlfn.MAP(A1:A3,_xlfn.LAMBDA(x,x)))+_xlfn.REDUCE(0,A1:A3,_xlfn.LAMBDA(a,v,a+v))"
+        );
+        assert_eq!(
+            xlsx_formula_text("SCAN(0,A1:A3,LAMBDA(a,v,a+v))+BYROW(A1:B2,LAMBDA(rw,SUM(rw)))"),
+            "_xlfn.SCAN(0,A1:A3,_xlfn.LAMBDA(a,v,a+v))+_xlfn.BYROW(A1:B2,_xlfn.LAMBDA(rw,SUM(rw)))"
+        );
+        assert_eq!(
+            xlsx_formula_text("BYCOL(A1:B2,LAMBDA(cl,SUM(cl)))+MAKEARRAY(2,2,LAMBDA(rw,cl,rw+cl))"),
+            "_xlfn.BYCOL(A1:B2,_xlfn.LAMBDA(cl,SUM(cl)))+_xlfn.MAKEARRAY(2,2,_xlfn.LAMBDA(rw,cl,rw+cl))"
+        );
+        assert_eq!(
+            xlsx_formula_text("LAMBDA([x],ISOMITTED(x))()"),
+            "_xlfn.LAMBDA([x],_xlfn.ISOMITTED(x))()"
+        );
+        assert_eq!(xlsx_formula_text("MYLET(A1)"), "MYLET(A1)");
+        assert_eq!(
+            crabby_formula_to_odf("LET(x,5,x*2)"),
+            "COM.MICROSOFT.LET(x;5;x*2)"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("MAP(A1:A3,LAMBDA(x,x*x))"),
+            "COM.MICROSOFT.MAP([.A1:.A3];COM.MICROSOFT.LAMBDA(x;x*x))"
+        );
 
         let mut sheet = Sheet::from_csv("t", "apple,10\npear,4\n");
         sheet.set(
@@ -6853,6 +7184,116 @@ mod tests {
                 back[0].input(CellAddr::parse(addr).unwrap())
             );
         }
+    }
+
+    #[test]
+    fn avg_alias_and_mode_mult_unichar_excel_spellings_round_trip() {
+        use crate::import::import_ods_bytes;
+        // AVG is a Crabby-only alias: Excel has no such
+        // function, so the XLSX spelling must be AVERAGE
+        // (ODS conversion already did this; XLSX wrote AVG
+        // verbatim and Excel showed #NAME?).
+        assert_eq!(xlsx_formula_text("AVG(A1:A3)"), "AVERAGE(A1:A3)");
+        assert_eq!(
+            xlsx_formula_text("avg(A1,A2)+SUM(A1:A3)"),
+            "AVERAGE(A1,A2)+SUM(A1:A3)"
+        );
+        // String literals, longer identifiers and a bare
+        // defined-name reference named AVG are not calls.
+        assert_eq!(
+            xlsx_formula_text("CONCAT(\"AVG(\",A1)"),
+            "_xlfn.CONCAT(\"AVG(\",A1)"
+        );
+        assert_eq!(xlsx_formula_text("MYAVG(A1)"), "MYAVG(A1)");
+        assert_eq!(xlsx_formula_text("AVG+1"), "AVG+1");
+        // MODE.MULT (2010) and UNICHAR/UNICODE (2013) are
+        // implemented but were missing from the _xlfn. table
+        // in both directions: export wrote them bare and the
+        // importer refused Excel's prefixed spelling, keeping
+        // only the cached value. Legacy MODE stays bare.
+        assert_eq!(
+            xlsx_formula_text("MODE.MULT(A1:A4)+MODE(A1:A4)"),
+            "_xlfn.MODE.MULT(A1:A4)+MODE(A1:A4)"
+        );
+        assert_eq!(
+            xlsx_formula_text("UNICHAR(65)&UNICODE(\"A\")"),
+            "_xlfn.UNICHAR(65)&_xlfn.UNICODE(\"A\")"
+        );
+        assert_eq!(xlsx_formula_text("MYMODE.MULT(A1)"), "MYMODE.MULT(A1)");
+        // ODS: MODE.MULT joins MODE.SNGL under COM.MICROSOFT.
+        assert_eq!(
+            crabby_formula_to_odf("MODE.MULT(A1:A4)"),
+            "COM.MICROSOFT.MODE.MULT([.A1:.A4])"
+        );
+
+        let mut sheet = Sheet::from_csv("t", "10,5\n20,5\n30,9\n40,9\n");
+        for (addr, formula) in [
+            ("D1", "=AVG(A1:A3)"),
+            ("D2", "=UNICHAR(65)"),
+            ("D3", "=UNICODE(\"A\")"),
+            ("D4", "=MODE.MULT(B1:B4)"),
+        ] {
+            sheet.set(CellAddr::parse(addr).unwrap(), formula);
+        }
+        let bytes = export_xlsx(&[sheet.clone()], 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(xml.contains("AVERAGE(A1:A3)"), "{xml}");
+        assert!(!xml.contains(">AVG(") && !xml.contains("(AVG("), "{xml}");
+        assert!(xml.contains("_xlfn.MODE.MULT("), "{xml}");
+        assert!(xml.contains("_xlfn.UNICHAR("), "{xml}");
+        assert!(xml.contains("_xlfn.UNICODE("), "{xml}");
+        let (back, report) = import_xlsx_bytes(&bytes).expect("reimport spellings xlsx");
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("newer/external")),
+            "{:?}",
+            report.warnings
+        );
+        // AVG returns as its Excel name; the rest keep theirs,
+        // all as live formulas with recomputed values.
+        assert_eq!(
+            back[0].input(CellAddr::parse("D1").unwrap()),
+            "=AVERAGE(A1:A3)"
+        );
+        assert_eq!(
+            back[0].value(CellAddr::parse("D1").unwrap()),
+            CellValue::Number(20.0)
+        );
+        assert_eq!(
+            back[0].input(CellAddr::parse("D2").unwrap()),
+            "=UNICHAR(65)"
+        );
+        assert_eq!(
+            back[0].value(CellAddr::parse("D2").unwrap()),
+            CellValue::Text("A".into())
+        );
+        assert_eq!(
+            back[0].value(CellAddr::parse("D3").unwrap()),
+            CellValue::Number(65.0)
+        );
+        assert_eq!(
+            back[0].input(CellAddr::parse("D4").unwrap()),
+            "=MODE.MULT(B1:B4)"
+        );
+        assert_eq!(back[0].display(CellAddr::parse("D4").unwrap()), "5");
+        assert_eq!(back[0].display(CellAddr::parse("D5").unwrap()), "9");
+
+        // ODS round-trip: COM.MICROSOFT.MODE.MULT reads back
+        // as a live MODE.MULT, AVG as AVERAGE.
+        let bytes = export_ods(&[sheet], 0);
+        let content = part(&bytes, "content.xml");
+        assert!(content.contains("COM.MICROSOFT.MODE.MULT("), "{content}");
+        let (back, _) = import_ods_bytes(&bytes).expect("reimport spellings ods");
+        assert_eq!(
+            back[0].value(CellAddr::parse("D1").unwrap()),
+            CellValue::Number(20.0),
+            "ods D1 input {:?}",
+            back[0].input(CellAddr::parse("D1").unwrap())
+        );
+        assert_eq!(
+            back[0].input(CellAddr::parse("D4").unwrap()),
+            "=MODE.MULT(B1:B4)"
+        );
+        assert_eq!(back[0].display(CellAddr::parse("D4").unwrap()), "5");
     }
 
     #[test]

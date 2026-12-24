@@ -37,7 +37,7 @@ use crabby_login::discover::{discover_sessions, discover_users};
 use crabby_login::encode_png_argb;
 use crabby_login::live::{
     apply_keyboard, build_session_env, logind_power, parse_exec_argv, resolve_program,
-    A11yLauncher, A11yTool, GreetdSession, GreetdStep,
+    A11yLauncher, A11yTool, GreetdSession, GreetdStep, GreetdStream,
 };
 use crabby_login::model::{
     caps_lock_hint, load_family_gate, sample_sessions, sample_users, shake_offset_ms,
@@ -140,7 +140,9 @@ struct App {
     /// Real greeter mode (`--greetd`): PAM via greetd, session
     /// start, logind power. Never combined with demo/render.
     greetd: bool,
-    greetd_session: Option<GreetdSession<std::os::unix::net::UnixStream>>,
+    // UnixStream on Unix; on non-Unix a stub stream whose
+    // connect_env always refuses (greetd is Unix-only).
+    greetd_session: Option<GreetdSession<GreetdStream>>,
     /// Outstanding PAM prompt kind awaiting an answer.
     prompt: Option<AuthMessageKind>,
     a11y_launcher: A11yLauncher,
@@ -257,6 +259,10 @@ impl App {
                 .set_family_gate_load_error(Some(error), offset_min),
             None => app.controller.set_family_gate(family_gate, offset_min),
         }
+        // Lockout backoff + configured methods from the shell
+        // lock policy file (fail-closed defaults when absent).
+        // This never signs anyone in: no auth backend is wired.
+        app.controller.policy = crabby_auth::lock_policy::load_enforced().lockout_policy();
         if let Some(reason) = app.controller.family_blocked_reason(now) {
             app.status = format!("Family limits: {reason}");
             app.controller.announcement = format!("{reason}");
@@ -469,6 +475,7 @@ impl App {
                 self.controller.entry.kind.min_len()
             ),
             SubmitResult::NoUserSelected => "No user selected.".into(),
+            SubmitResult::NoSessionSelected => "No desktop session available.".into(),
             SubmitResult::AlreadySignedInDemo => {
                 "Already signed in (demo). Preview only: does not log you in.".into()
             }
@@ -642,6 +649,21 @@ impl App {
                     }
                 }
                 GreetdStep::Authenticated => {
+                    // Re-check family limits with a fresh
+                    // timestamp before starting the session:
+                    // the PAM prompt may have stayed open
+                    // across a bedtime/screen-time boundary
+                    // that began after the pre-auth check.
+                    if let Some(reason) =
+                        self.controller.greetd_blocked_reason(self.time.now_unix())
+                    {
+                        self.cancel_greetd("family limits at session start");
+                        self.controller.entry_clear();
+                        self.prompt = None;
+                        self.status = format!("Family limits: {reason}");
+                        self.controller.announcement = reason.into();
+                        return;
+                    }
                     let username = self
                         .controller
                         .current_user()
@@ -729,21 +751,42 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
-        let prefs_relevant = id.starts_with("user:")
-            || id.starts_with("session:")
-            || id.starts_with("locale-")
-            || id.starts_with("kb-")
-            || id.starts_with("a11y-");
-        if prefs_relevant {
-            self.prefs_dirty = true;
-        }
+        // Persist only when the click actually changed the
+        // persisted state (proof15, mirroring crabby-lock):
+        // a modal-blocked or invalid/out-of-range id changes
+        // nothing, and rewriting the prefs file then would
+        // clobber an external change with stale in-memory
+        // choices.
+        let before = (
+            self.controller.selected_user,
+            self.controller.selected_session,
+            self.locale,
+            self.a11y,
+        );
         self.activate_inner(id);
-        if prefs_relevant {
+        let after = (
+            self.controller.selected_user,
+            self.controller.selected_session,
+            self.locale,
+            self.a11y,
+        );
+        if after != before {
+            self.prefs_dirty = true;
             self.persist_prefs();
         }
     }
 
     fn activate_inner(&mut self, id: &str) {
+        // The power confirmation is modal: while it is up,
+        // only its own buttons act. Underlying user/session/
+        // sign-in/locale/keyboard/a11y/power hits must not
+        // cancel or retarget the greetd conversation, switch
+        // the pending action, or start PAM behind the dialog.
+        if self.power.phase != PowerPhase::Idle
+            && !matches!(id, "power-confirm" | "power-cancel" | "power-ok")
+        {
+            return;
+        }
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -2343,6 +2386,12 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     if a.greetd && (a.demo || a.render.is_some()) {
         return Err("--greetd cannot be combined with --demo/--state/--render".into());
     }
+    if a.greetd && a.now.is_some() {
+        // A frozen clock would freeze family-gate evaluation,
+        // lockout timing, and power-confirm deadlines in the
+        // real greeter.
+        return Err("--now cannot be combined with --greetd".into());
+    }
     Ok(a)
 }
 
@@ -2621,7 +2670,9 @@ fn main() {
                 key, pressed: true, ..
             }) => match key {
                 PKey::Backspace => {
-                    app.controller.entry_backspace();
+                    if app.power.phase == PowerPhase::Idle {
+                        app.controller.entry_backspace();
+                    }
                 }
                 PKey::Enter => {
                     if app.power.phase == PowerPhase::Idle
@@ -2642,9 +2693,11 @@ fn main() {
                     }
                 }
                 PKey::Tab => {
-                    let next =
-                        (app.controller.selected_user + 1) % app.controller.users.len().max(1);
-                    app.activate(&format!("user:{next}"));
+                    if app.power.phase == PowerPhase::Idle {
+                        let next =
+                            (app.controller.selected_user + 1) % app.controller.users.len().max(1);
+                        app.activate(&format!("user:{next}"));
+                    }
                 }
                 _ => {}
             },
@@ -2888,5 +2941,129 @@ mod utf8_args_tests {
         use std::os::unix::ffi::OsStringExt;
         let bad = OsString::from_vec(vec![0xff, 0xfe]);
         assert!(utf8_args([OsString::from("ok"), bad].into_iter()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof5_args_tests {
+    use super::parse_args;
+    #[test]
+    fn proof5_greetd_refuses_frozen_clock() {
+        let args = vec![
+            "--greetd".to_string(),
+            "--now".to_string(),
+            "1000".to_string(),
+        ];
+        assert!(
+            parse_args(args).is_err(),
+            "frozen clock in real greeter mode"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::{App, SeedState};
+    use crabby_login::model::PowerPhase;
+    use crabby_login::time::OffsetSource;
+
+    #[test]
+    fn proof6_power_dialog_is_modal_for_activate() {
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            true,
+            false,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            SeedState::Greeter,
+            None,
+        );
+        let user0 = app.controller.selected_user;
+        let session0 = app.controller.selected_session;
+        app.activate("power:shutdown");
+        assert!(matches!(app.power.phase, PowerPhase::Confirming(_)));
+        for id in [
+            "user:1",
+            "session:1",
+            "signin",
+            "kb-next",
+            "power:sleep",
+            "a11y-large",
+            "locale-next",
+        ] {
+            app.activate(id);
+        }
+        assert_eq!(
+            app.controller.selected_user, user0,
+            "user switched under dialog"
+        );
+        assert_eq!(app.controller.selected_session, session0);
+        assert!(
+            matches!(app.power.phase, PowerPhase::Confirming(a) if format!("{a:?}").contains("ShutDown")),
+            "pending action replaced: {:?}",
+            app.power.phase
+        );
+        // Cancel still works, then normal activation resumes.
+        app.activate("power-cancel");
+        assert_eq!(app.power.phase, PowerPhase::Idle);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    #[test]
+    fn proof15_modal_blocked_or_invalid_activate_does_not_rewrite_prefs() {
+        // Mirror lock proof5: an activation that changes
+        // nothing (blocked by the modal power dialog, or an
+        // invalid/out-of-range id) must not rewrite the
+        // prefs file with stale in-memory choices.
+        use super::{App, SeedState, DEMO_NOW_UNIX};
+        use crabby_login::persist::GreeterPrefs;
+        use crabby_login::time::OffsetSource;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-login-proof15-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("login-prefs.txt");
+        GreeterPrefs::default().save_to(&path).unwrap();
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            false,
+            false,
+            false,
+            0,
+            OffsetSource::Explicit,
+            Some(DEMO_NOW_UNIX),
+            SeedState::Greeter,
+            Some(path.clone()),
+        );
+        // External change after startup.
+        let mut external = GreeterPrefs::default();
+        external.last_user = Some("external-user".into());
+        external.save_to(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        // Modal-blocked prefs-relevant ids.
+        app.activate("power:shutdown");
+        for id in ["user:1", "session:1", "a11y-large", "locale-next"] {
+            app.activate(id);
+        }
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "modal-blocked activate rewrote prefs"
+        );
+        app.activate("power-cancel");
+        // Invalid / out-of-range prefs-relevant ids.
+        for id in ["user:999", "session:999", "a11y-bogus", "locale-bogus"] {
+            app.activate(id);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                before,
+                "invalid activate {id} rewrote prefs"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

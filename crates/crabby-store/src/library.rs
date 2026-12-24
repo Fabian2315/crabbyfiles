@@ -313,8 +313,10 @@ fn unknown_finding(
     }
 }
 
-/// Strict marker parse (same format `remote` writes): exact header,
-/// each field at most once, no unknown lines except `source:`.
+/// Strict marker parse (same format `remote` writes, same
+/// strictness as its parser): exact header, each field at most
+/// once, no unknown lines except `source:`, canonical
+/// version/size/hash spellings, bounded size.
 fn parse_marker(text: &str, header: &str) -> Result<(String, Version, String, u64), String> {
     let mut lines = text.lines();
     if lines.next() != Some(header) {
@@ -326,13 +328,24 @@ fn parse_marker(text: &str, header: &str) -> Result<(String, Version, String, u6
             app.replace(v.to_string()).map(|_| ())
         } else if let Some(v) = line.strip_prefix("version: ") {
             version
-                .replace(Version::parse(v).ok_or("bad version")?)
+                .replace(
+                    Version::parse(v)
+                        .filter(|parsed| parsed.raw == v)
+                        .ok_or("bad version")?,
+                )
                 .map(|_| ())
         } else if let Some(v) = line.strip_prefix("sha256: ") {
-            sha.replace(v.to_ascii_lowercase()).map(|_| ())
+            if v != v.to_ascii_lowercase() {
+                return Err("marker sha256 is not canonical".into());
+            }
+            sha.replace(v.to_string()).map(|_| ())
         } else if let Some(v) = line.strip_prefix("size: ") {
-            size.replace(v.parse::<u64>().map_err(|_| "bad size")?)
-                .map(|_| ())
+            size.replace(
+                crate::parse_canonical_u64(v)
+                    .filter(|n| *n <= MAX_ARTIFACT_BYTES)
+                    .ok_or("bad size")?,
+            )
+            .map(|_| ())
         } else if line.starts_with("source: ") {
             None
         } else {
@@ -344,7 +357,9 @@ fn parse_marker(text: &str, header: &str) -> Result<(String, Version, String, u6
     }
     match (app, version, sha, size) {
         (Some(a), Some(v), Some(s), Some(n))
-            if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            if crate::state::valid_app_id(&a)
+                && s.len() == 64
+                && s.bytes().all(|b| b.is_ascii_hexdigit()) =>
         {
             Ok((a, v, s, n))
         }

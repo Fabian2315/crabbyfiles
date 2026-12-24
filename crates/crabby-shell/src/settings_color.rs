@@ -142,7 +142,7 @@ fn valid_profile_file(file: &str) -> bool {
     let lower = file.to_ascii_lowercase();
     (lower.ends_with(".icc") || lower.ends_with(".icm"))
         && file.len() <= MAX_NAME_LEN
-        && !file.contains(['/', '\\'])
+        && !file.contains(['/', '\\', '=', ':'])
         && file.chars().all(|c| !c.is_control())
         && file.len() > 4
 }
@@ -171,7 +171,14 @@ impl ColorSettings {
         {
             return Err(ColorError::InvalidName(profile.file));
         }
-        if self.profiles.iter().any(|p| p.file == profile.file) {
+        // Case-insensitive: "sRGB.icc" and "SRGB.ICC" are the same
+        // file on case-insensitive filesystems and would make
+        // assignment lookup ambiguous.
+        if self
+            .profiles
+            .iter()
+            .any(|p| p.file.eq_ignore_ascii_case(&profile.file))
+        {
             return Err(ColorError::DuplicateProfile(profile.file));
         }
         if self.profiles.len() >= MAX_PROFILES {
@@ -224,10 +231,17 @@ impl ColorSettings {
                 device_class: class,
             });
         }
-        self.assignments.retain(|(d, _, _)| d != device);
-        if self.assignments.len() >= MAX_DEVICES {
+        // Capacity check BEFORE mutating: a failed assign must
+        // not destroy the device's prior assignment.
+        let existing = self
+            .assignments
+            .iter()
+            .filter(|(d, _, _)| d == device)
+            .count();
+        if self.assignments.len() - existing + 1 > MAX_DEVICES {
             return Err(ColorError::InventoryFull);
         }
+        self.assignments.retain(|(d, _, _)| d != device);
         self.assignments
             .push((device.to_string(), class, file.to_string()));
         Ok(())
@@ -255,13 +269,47 @@ impl ColorSettings {
     /// else the class default, else none (system sRGB assumed
     /// by the backend and the UI says so).
     pub fn effective_profile(&self, device: &str, class: DeviceClass) -> Option<&str> {
-        if let Some((_, _, file)) = self.assignments.iter().find(|(d, _, _)| d == device) {
-            return Some(file);
-        }
-        self.class_defaults
+        // The stored class must match the query: a display
+        // assignment must not serve a printer query for the
+        // same device id (class mismatch by the back door).
+        // Re-validate at use (proof16): forged pub-field
+        // assignments/defaults bypass assign()'s checks, so
+        // the referenced profile must exist and match the
+        // class; conflicting duplicates are ambiguous and
+        // serve nothing.
+        let valid = |file: &str| {
+            self.profiles
+                .iter()
+                .any(|p| p.file == file && p.class == class)
+        };
+        let mut assigned: Vec<&str> = self
+            .assignments
             .iter()
-            .find(|(c, _)| *c == class)
+            .filter(|(d, c, _)| d == device && *c == class)
+            .map(|(_, _, f)| f.as_str())
+            .collect();
+        assigned.sort_unstable();
+        assigned.dedup();
+        if assigned.len() > 1 {
+            return None;
+        }
+        if let Some(file) = assigned.first() {
+            if valid(file) {
+                return Some(file);
+            }
+        }
+        let mut defaults: Vec<&str> = self
+            .class_defaults
+            .iter()
+            .filter(|(c, _)| *c == class)
             .map(|(_, f)| f.as_str())
+            .collect();
+        defaults.sort_unstable();
+        defaults.dedup();
+        if defaults.len() > 1 {
+            return None;
+        }
+        defaults.first().copied().filter(|f| valid(f))
     }
 
     pub fn to_text(&self) -> String {
@@ -477,5 +525,95 @@ mod rows_tests {
             }
             other => panic!("intent must be a choice, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    fn profile(file: &str, class: DeviceClass) -> IccProfile {
+        IccProfile {
+            file: file.into(),
+            description: "d".into(),
+            class,
+        }
+    }
+    #[test]
+    fn proof7_failed_assign_keeps_prior_assignment() {
+        let mut s = ColorSettings::default();
+        s.install(profile("a.icc", DeviceClass::Display)).unwrap();
+        // Forge a full assignment table including our device, so
+        // the capacity check fires after the retain() removal.
+        for i in 0..MAX_DEVICES {
+            s.assignments
+                .push((format!("dev{i}"), DeviceClass::Display, "a.icc".into()));
+        }
+        s.assignments
+            .push(("mine".into(), DeviceClass::Display, "a.icc".into()));
+        let before = s.assignments.clone();
+        assert!(s.assign("mine", DeviceClass::Display, "a.icc").is_err());
+        assert_eq!(s.assignments, before, "failed assign destroyed prior state");
+    }
+    #[test]
+    fn proof7_effective_profile_respects_device_class() {
+        let mut s = ColorSettings::default();
+        s.install(profile("disp.icc", DeviceClass::Display))
+            .unwrap();
+        s.assign("Monitor 1", DeviceClass::Display, "disp.icc")
+            .unwrap();
+        // Same device id queried as a printer must not inherit a
+        // display profile (class mismatch by the back door).
+        assert_eq!(s.effective_profile("Monitor 1", DeviceClass::Printer), None);
+        assert_eq!(
+            s.effective_profile("Monitor 1", DeviceClass::Display),
+            Some("disp.icc")
+        );
+    }
+    #[test]
+    fn proof7_profile_file_with_equals_round_trips_or_rejected() {
+        let mut s = ColorSettings::default();
+        // '=' in the file name breaks the key=value text format;
+        // install must refuse it rather than emit unparseable text.
+        assert!(s.install(profile("a=b.icc", DeviceClass::Display)).is_err());
+        assert!(s.install(profile("a:b.icc", DeviceClass::Display)).is_err());
+        // Case-insensitive duplicate: same file on a
+        // case-insensitive filesystem, ambiguous assignment.
+        s.install(profile("sRGB.icc", DeviceClass::Display))
+            .unwrap();
+        assert!(s
+            .install(profile("SRGB.ICC", DeviceClass::Printer))
+            .is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_forged_assignment_and_default_revalidated_at_use() {
+        let mut s = ColorSettings::default();
+        s.install(IccProfile {
+            file: "CMYK.icc".into(),
+            description: "CMYK".into(),
+            class: DeviceClass::Printer,
+        })
+        .unwrap();
+        // Forged pub-field state bypassing assign()'s checks.
+        s.assignments
+            .push(("Monitor 1".into(), DeviceClass::Display, "CMYK.icc".into()));
+        assert_eq!(
+            s.effective_profile("Monitor 1", DeviceClass::Display),
+            None,
+            "printer profile served for display"
+        );
+        s.assignments.clear();
+        s.class_defaults
+            .push((DeviceClass::Display, "missing.icc".into()));
+        assert_eq!(
+            s.effective_profile("Monitor 1", DeviceClass::Display),
+            None,
+            "missing default profile served"
+        );
     }
 }

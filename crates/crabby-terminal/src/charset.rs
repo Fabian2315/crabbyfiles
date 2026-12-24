@@ -85,7 +85,13 @@ impl Charset {
     }
 
     /// Map one GL byte (`0x20..=0x7e`) through this set.
+    /// Out-of-domain bytes (controls, DEL, high bytes) map to
+    /// U+FFFD, never through as control characters a caller
+    /// might write back to the terminal.
     pub fn map_gl(self, byte: u8) -> char {
+        if !(0x20..=0x7e).contains(&byte) {
+            return '\u{fffd}';
+        }
         match self {
             Self::DecSpecial => dec_special_char(byte).unwrap_or(byte as char),
             Self::Uk => {
@@ -104,6 +110,9 @@ impl Charset {
     /// the printable range; other sets map the low 7 bits
     /// through their GL table (the common fallback).
     pub fn map_gr(self, byte: u8) -> char {
+        if byte < 0xa0 {
+            return '\u{fffd}';
+        }
         match self {
             Self::DecSupplemental => {
                 // 0xa0 is a blank in DEC Supplemental; the
@@ -349,12 +358,19 @@ impl CharsetState {
     /// *not* consume a single shift (SS2 followed by a
     /// control still applies to the next printable).
     pub fn translate(&mut self, byte: u8) -> Option<char> {
+        // gl/gr are pub fields: a forged slot must not index
+        // past the G array (proof round 4). Out-of-range
+        // falls back to the power-on slot for that side.
         match byte {
             0x20..=0x7e => {
                 let slot = self.single_shift.take().unwrap_or(self.gl);
+                let slot = if slot <= 3 { slot } else { 0 };
                 Some(self.g[slot].map_gl(byte))
             }
-            0xa0..=0xff => Some(self.g[self.gr].map_gr(byte)),
+            0xa0..=0xff => {
+                let slot = if self.gr <= 3 { self.gr } else { 1 };
+                Some(self.g[slot].map_gr(byte))
+            }
             _ => None,
         }
     }
@@ -442,15 +458,16 @@ impl PendingWrap {
 
     fn print_at_line_start(&mut self, width: usize) -> PrintOutcome {
         let last = self.cols - 1;
-        if self.col + width > self.cols {
-            // Wide char straddling the margin.
-            if self.autowrap && self.col == last {
-                self.pending = true;
-                return PrintOutcome::PendingWrap;
-            }
+        // col/width are caller-controlled: checked, never
+        // wrapping into a false "fits" (proof round 4).
+        if self.col > last || width > self.cols - self.col {
+            // Wide char straddling the margin: it has not
+            // printed, so PendingWrap ("printed into the
+            // last column") would lose it. Refuse with state
+            // unchanged; the caller pads/wraps and retries.
             return PrintOutcome::DoesNotFit;
         }
-        if self.col + width == self.cols {
+        if width == self.cols - self.col {
             self.col = last;
             if self.autowrap {
                 self.pending = true;
@@ -705,10 +722,10 @@ mod tests {
     fn wide_char_at_margin() {
         let mut wrap = PendingWrap::new(4, true);
         wrap.move_to(3);
-        // Width-2 in the last column: pending wrap, caller
-        // pads; next print wraps.
-        assert_eq!(wrap.print(2), PrintOutcome::PendingWrap);
-        assert_eq!(wrap.print(1), PrintOutcome::WrappedThenPrinted);
+        // Width-2 in the last column did not print: refuse
+        // (proof14 late audit), caller pads/wraps and retries.
+        assert_eq!(wrap.print(2), PrintOutcome::DoesNotFit);
+        assert!(!wrap.is_pending());
         // Width-2 exactly filling the last two columns.
         let mut wrap = PendingWrap::new(4, true);
         wrap.move_to(2);

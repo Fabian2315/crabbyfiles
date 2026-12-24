@@ -173,6 +173,10 @@ impl BigUint {
         b
     }
     pub fn shl_bits(&self, shift: usize) -> Self {
+        assert!(
+            shift <= 1 << 20,
+            "BigUint shift exceeds the supported bound"
+        );
         if self.is_zero() {
             return Self::zero();
         }
@@ -220,7 +224,10 @@ impl BigUint {
     }
     /// Division with remainder (Knuth Algorithm D, TAOCP vol. 2 §4.3.1).
     pub fn divmod(&self, divisor: &Self) -> (Self, Self) {
-        if divisor.is_zero() || self < divisor {
+        // Division by zero has no quotient/remainder pair; the
+        // old (0, self) return read as a successful result.
+        assert!(!divisor.is_zero(), "BigUint division by zero");
+        if self < divisor {
             return (Self::zero(), self.clone());
         }
         if divisor.limbs.len() == 1 {
@@ -304,6 +311,7 @@ impl BigUint {
         self.mul(other).rem(modulus)
     }
     pub fn modpow(&self, exponent: &Self, modulus: &Self) -> Self {
+        assert!(!modulus.is_zero(), "BigUint modpow with zero modulus");
         if modulus == &Self::one() {
             return Self::zero();
         }
@@ -447,7 +455,18 @@ impl RsaPublicKey {
     /// signature is not a valid representative (wrong length or >= n).
     fn public_op(&self, signature: &[u8]) -> Option<Vec<u8>> {
         let k = self.key_bytes();
-        if signature.len() != k || self.modulus.is_even() || self.modulus.bit_len() < 512 {
+        // Exponent sanity is load-bearing: e=1 makes the
+        // signature itself the encoded message (forgeable by
+        // anyone), even e has no inverse, and absurd modulus /
+        // exponent sizes are a verification DoS.
+        if signature.len() != k
+            || self.modulus.is_even()
+            || !(512..=8192).contains(&self.modulus.bit_len())
+            || self.exponent.bit_len() < 2
+            || self.exponent.bit_len() > 256
+            || self.exponent.is_even()
+            || self.exponent >= self.modulus
+        {
             return None;
         }
         let s = BigUint::from_be_bytes(signature);
@@ -506,7 +525,7 @@ impl RsaPublicKey {
         let (masked_db, rest) = em.split_at(em_len - h_len - 1);
         let h = &rest[..h_len];
         let top_bits = 8 * em_len - em_bits;
-        if masked_db[0] >> (8 - top_bits) != 0 {
+        if top_bits > 0 && masked_db[0] >> (8 - top_bits) != 0 {
             return false;
         }
         let mask = mgf1(mgf_hash, h, em_len - h_len - 1);
@@ -536,6 +555,7 @@ impl RsaPublicKey {
 
 /// MGF1 mask generation (RFC 8017 §B.2.1).
 pub fn mgf1(hash: HashAlg, seed: &[u8], len: usize) -> Vec<u8> {
+    assert!(len <= 1 << 20, "MGF1 output exceeds the supported bound");
     let mut out = Vec::with_capacity(len);
     let mut counter = 0u32;
     while out.len() < len {
@@ -735,6 +755,11 @@ impl P256PublicKey {
     /// as in TLS 1.3 CertificateVerify... which is DER too; raw is the
     /// JOSE form).
     pub fn verify(&self, hash: HashAlg, message: &[u8], signature: &[u8]) -> bool {
+        // Public fields: a directly-constructed off-curve point
+        // must never reach the group arithmetic.
+        if !self.on_curve() {
+            return false;
+        }
         let Some((r, s)) = parse_ecdsa_signature(signature) else {
             return false;
         };
@@ -789,9 +814,15 @@ fn parse_ecdsa_signature(signature: &[u8]) -> Option<(BigUint, BigUint)> {
     if r.0 != 0x02 || s.0 != 0x02 || inner != seq.1.len() {
         return None;
     }
-    // INTEGERs are non-negative here; a leading 0x00 is the sign pad.
+    // INTEGERs are canonical non-negative DER: a leading 0x00
+    // only as the sign pad for a high-bit next byte, at most
+    // 33 bytes for a P-256 scalar.
     let strip = |b: &[u8]| -> Option<BigUint> {
-        if b.is_empty() || b[0] & 0x80 != 0 {
+        if b.is_empty()
+            || b.len() > 33
+            || b[0] & 0x80 != 0
+            || (b.len() > 1 && b[0] == 0 && b[1] & 0x80 == 0)
+        {
             return None;
         }
         Some(BigUint::from_be_bytes(b))
@@ -1088,6 +1119,9 @@ fn der_read<'a>(input: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
         return None;
     }
     let tag = input[*pos];
+    if tag & 0x1f == 0x1f {
+        return None; // multi-byte tags are not DER here
+    }
     let first_len = input[*pos + 1];
     *pos += 2;
     let len = if first_len & 0x80 == 0 {
@@ -1097,9 +1131,17 @@ fn der_read<'a>(input: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
         if n == 0 || n > 4 || *pos + n > input.len() {
             return None;
         }
+        // DER length must be minimal: no leading zero length
+        // byte, and long form only for lengths >= 128.
+        if input[*pos] == 0 {
+            return None;
+        }
         let mut len = 0usize;
         for i in 0..n {
             len = (len << 8) | input[*pos + i] as usize;
+        }
+        if len < 128 {
+            return None;
         }
         *pos += n;
         len
@@ -1112,25 +1154,66 @@ fn der_read<'a>(input: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
     Some((tag, content))
 }
 
+/// Canonical non-negative DER INTEGER content -> value.
+/// Rejects empty, negative, and non-minimal leading-zero forms.
+fn der_uint(content: &[u8]) -> Option<u64> {
+    if content.is_empty() || content[0] & 0x80 != 0 {
+        return None;
+    }
+    if content.len() > 1 && content[0] == 0 && content[1] & 0x80 == 0 {
+        return None;
+    }
+    let digits = if content.len() > 1 && content[0] == 0 {
+        &content[1..]
+    } else {
+        content
+    };
+    if digits.len() > 8 {
+        return None;
+    }
+    Some(digits.iter().fold(0u64, |acc, &b| (acc << 8) | b as u64))
+}
+
 fn oid_to_string(content: &[u8]) -> Option<String> {
     if content.is_empty() {
         return None;
     }
-    let mut parts = vec![(content[0] / 40).to_string(), (content[0] % 40).to_string()];
-    let mut value = 0u64;
-    let mut in_arc = false;
-    for &byte in &content[1..] {
-        value = (value << 7) | (byte & 0x7f) as u64;
-        in_arc = true;
-        if byte & 0x80 == 0 {
-            parts.push(value.to_string());
-            value = 0;
-            in_arc = false;
+    // Base-128 subidentifiers, DER-minimal (no leading 0x80)
+    // and overflow-checked: a wrapping arc could alias a
+    // trusted OID (e.g. Ed25519) onto hostile parameters.
+    let mut subids: Vec<u64> = Vec::new();
+    let mut i = 0;
+    while i < content.len() {
+        if content[i] == 0x80 {
+            return None;
         }
+        let mut value = 0u64;
+        loop {
+            let byte = *content.get(i)?;
+            i += 1;
+            if value > (u64::MAX >> 7) {
+                return None;
+            }
+            value = (value << 7) | (byte & 0x7f) as u64;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            if i >= content.len() {
+                return None;
+            }
+        }
+        subids.push(value);
     }
-    if in_arc {
-        return None;
-    }
+    let first = subids[0];
+    let (arc0, arc1) = if first < 40 {
+        (0, first)
+    } else if first < 80 {
+        (1, first - 40)
+    } else {
+        (2, first - 80)
+    };
+    let mut parts = vec![arc0.to_string(), arc1.to_string()];
+    parts.extend(subids[1..].iter().map(|v| v.to_string()));
     Some(parts.join("."))
 }
 
@@ -1153,7 +1236,7 @@ pub fn parse_spki(der: &[u8]) -> Option<Spki> {
     let mut inner = 0;
     let (alg_tag, alg) = der_read(seq, &mut inner)?;
     let (key_tag, key) = der_read(seq, &mut inner)?;
-    if alg_tag != 0x30 || key_tag != 0x03 || inner != seq.len() || key.is_empty() || key[0] != 0 {
+    if alg_tag != 0x30 || key_tag != 0x03 || inner != seq.len() || key.len() < 2 || key[0] != 0 {
         return None;
     }
     let mut alg_pos = 0;
@@ -1191,6 +1274,27 @@ impl Spki {
         if n_tag != 0x02 || e_tag != 0x02 || inner != seq.len() {
             return None;
         }
+        // Canonical positive INTEGERs: empty/negative/non-minimal
+        // encodings must not be read as a different modulus.
+        for int in [n, e] {
+            if int.is_empty()
+                || int[0] & 0x80 != 0
+                || (int.len() > 1 && int[0] == 0 && int[1] & 0x80 == 0)
+            {
+                return None;
+            }
+        }
+        if self.algorithm_oid == "1.2.840.113549.1.1.1" {
+            // rsaEncryption parameters must be NULL or absent.
+            if let Some(params) = &self.parameters {
+                if params.as_slice() != [0x05, 0x00] {
+                    return None;
+                }
+            }
+        } else if let Some(params) = &self.parameters {
+            // RSASSA-PSS parameters must actually parse.
+            parse_pss_params(params)?;
+        }
         Some(RsaPublicKey::new(n, e))
     }
     pub fn p256_key(&self) -> Option<P256PublicKey> {
@@ -1201,13 +1305,19 @@ impl Spki {
         let params = self.parameters.as_ref()?;
         let mut pos = 0;
         let (tag, content) = der_read(params, &mut pos)?;
-        if tag != 0x06 || oid_to_string(content)?.as_str() != "1.2.840.10045.3.1.7" {
+        if tag != 0x06
+            || pos != params.len()
+            || oid_to_string(content)?.as_str() != "1.2.840.10045.3.1.7"
+        {
             return None;
         }
         P256PublicKey::from_uncompressed(&self.public_key)
     }
     pub fn ed25519_key(&self) -> Option<[u8; 32]> {
-        if self.algorithm_oid != "1.3.101.112" || self.public_key.len() != 32 {
+        if self.algorithm_oid != "1.3.101.112"
+            || self.public_key.len() != 32
+            || self.parameters.is_some()
+        {
             return None;
         }
         self.public_key.clone().try_into().ok()
@@ -1247,16 +1357,27 @@ pub fn parse_pss_params(der: &[u8]) -> Option<PssParams> {
     let mut hash = None;
     let mut mgf_hash = None;
     let mut salt_len = 20usize;
+    let mut seen: Vec<u8> = Vec::new();
     let mut inner = 0;
     while inner < seq.len() {
         let (ctx_tag, content) = der_read(seq, &mut inner)?;
+        // Fields are [0]..[3] in order, each at most once: a
+        // duplicate overwriting the first (hash downgrade) or an
+        // out-of-order field is not DER for this SEQUENCE.
+        if !(0xa0..=0xa3).contains(&ctx_tag)
+            || seen.contains(&ctx_tag)
+            || seen.last().is_some_and(|&last| ctx_tag < last)
+        {
+            return None;
+        }
+        seen.push(ctx_tag);
         match ctx_tag {
             0xa0 => hash = Some(parse_hash_algorithm_id(content)?),
             0xa1 => {
                 // maskGenAlgorithm: SEQUENCE { mgf1 OID, hash AlgorithmId }
                 let mut p = 0;
                 let (t, mgf_seq) = der_read(content, &mut p)?;
-                if t != 0x30 {
+                if t != 0x30 || p != content.len() {
                     return None;
                 }
                 let mut q = 0;
@@ -1270,12 +1391,22 @@ pub fn parse_pss_params(der: &[u8]) -> Option<PssParams> {
             0xa2 => {
                 let mut p = 0;
                 let (t, bytes) = der_read(content, &mut p)?;
-                if t != 0x02 || bytes.len() > 4 {
+                if t != 0x02 || p != content.len() {
                     return None;
                 }
-                salt_len = bytes.iter().fold(0usize, |acc, &b| (acc << 8) | b as usize);
+                salt_len = usize::try_from(der_uint(bytes)?).ok()?;
+                if salt_len > 1024 {
+                    return None;
+                }
             }
-            0xa3 => {} // trailerField, must be 1; ignore value check leniency
+            0xa3 => {
+                // trailerField must be exactly INTEGER 1.
+                let mut p = 0;
+                let (t, bytes) = der_read(content, &mut p)?;
+                if t != 0x02 || p != content.len() || der_uint(bytes)? != 1 {
+                    return None;
+                }
+            }
             _ => return None,
         }
     }
@@ -1289,12 +1420,16 @@ pub fn parse_pss_params(der: &[u8]) -> Option<PssParams> {
 fn parse_hash_algorithm_id(der: &[u8]) -> Option<HashAlg> {
     let mut pos = 0;
     let (tag, seq) = der_read(der, &mut pos)?;
-    if tag != 0x30 {
+    if tag != 0x30 || pos != der.len() {
         return None;
     }
     let mut inner = 0;
     let (oid_tag, oid_content) = der_read(seq, &mut inner)?;
     if oid_tag != 0x06 {
+        return None;
+    }
+    // Parameters, if present, must be exactly NULL and final.
+    if inner < seq.len() && &seq[inner..] != [0x05, 0x00] {
         return None;
     }
     HashAlg::from_oid(&oid_to_string(oid_content)?)
@@ -1654,5 +1789,27 @@ mod tests {
         let rsa = parse_certificate(&unhex(RSA_CERT_DER)).unwrap();
         let ec = parse_certificate(&unhex(EC_CERT_DER)).unwrap();
         assert!(!verify_certificate_signature(&ec, &rsa));
+    }
+
+    #[test]
+    fn proof77_ecdsa_der_canonical_and_point_checked() {
+        let spki = parse_spki(&unhex(EC_SPKI_DER)).unwrap();
+        let key = spki.p256_key().unwrap();
+        let sig = unhex(ECDSA_SHA256_SIG);
+        assert!(key.verify(HashAlg::Sha256, MSG, &sig));
+        // Non-minimal INTEGER (extra leading zero on r) is not DER.
+        assert_eq!(sig[0], 0x30);
+        let r_len = sig[3] as usize;
+        let mut bad = vec![0x30, sig[1] + 1, 0x02, sig[3] + 1, 0];
+        bad.extend_from_slice(&sig[4..]);
+        assert_eq!(bad.len(), sig.len() + 1);
+        let _ = r_len;
+        assert!(!key.verify(HashAlg::Sha256, MSG, &bad));
+        // A directly-constructed off-curve key never verifies.
+        let off = P256PublicKey {
+            x: BigUint::zero(),
+            y: BigUint::zero(),
+        };
+        assert!(!off.verify(HashAlg::Sha256, MSG, &sig));
     }
 }

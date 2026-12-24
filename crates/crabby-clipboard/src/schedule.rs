@@ -208,6 +208,13 @@ pub struct EntrySchedule {
 
 /// Is `unix` inside the quiet window (local time)?
 pub fn in_quiet_hours(policy: &SchedulePolicy, unix: i64) -> bool {
+    // Validate like the report paths: a degenerate
+    // window (start == end) is disabled, and an extreme
+    // UTC offset clamps instead of saturating into a
+    // wrong minute.
+    let Ok(policy) = policy.clone().validated() else {
+        return false;
+    };
     let Some((start, end)) = policy.quiet else {
         return false;
     };
@@ -223,6 +230,10 @@ pub fn in_quiet_hours(policy: &SchedulePolicy, unix: i64) -> bool {
 /// Defer an instant out of quiet hours: the end of the
 /// current quiet window (same or next local day).
 pub fn defer_out_of_quiet(policy: &SchedulePolicy, unix: i64) -> i64 {
+    let Ok(validated) = policy.clone().validated() else {
+        return unix;
+    };
+    let policy = &validated;
     let Some((_, end)) = policy.quiet else {
         return unix;
     };
@@ -249,7 +260,8 @@ pub fn schedule_entry(
     if entry.is_sensitive() {
         return Err("sensitive entry refused".into());
     }
-    Ok(schedule_entry_inner(policy, entry, now_unix))
+    let policy = policy.clone().validated()?;
+    Ok(schedule_entry_inner(&policy, entry, now_unix))
 }
 
 fn schedule_entry_inner(
@@ -489,6 +501,15 @@ pub fn compare_schedules(
     now_unix: i64,
     horizon_days: usize,
 ) -> Result<ScheduleComparison, String> {
+    // No truncation channel in the result: an over-cap
+    // history refuses whole instead of comparing a
+    // silent prefix.
+    if history.entries.len() > MAX_SCHEDULE_ENTRIES {
+        return Err(format!(
+            "history holds {} entries; the limit is {MAX_SCHEDULE_ENTRIES}",
+            history.entries.len()
+        ));
+    }
     let a = a.clone().validated()?;
     let b = b.clone().validated()?;
     let horizon = now_unix.saturating_add(horizon_days.min(MAX_PROJECTION_DAYS) as i64 * DAY_SECS);
@@ -513,6 +534,12 @@ pub fn next_prune_instants(
     now_unix: i64,
     count: usize,
 ) -> Result<Vec<i64>, String> {
+    if history.entries.len() > MAX_SCHEDULE_ENTRIES {
+        return Err(format!(
+            "history holds {} entries; the limit is {MAX_SCHEDULE_ENTRIES}",
+            history.entries.len()
+        ));
+    }
     let policy = policy.clone().validated()?;
     let count = count.clamp(1, 64);
     let mut instants: Vec<i64> = Vec::new();

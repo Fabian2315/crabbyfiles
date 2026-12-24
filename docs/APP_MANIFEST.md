@@ -15,8 +15,22 @@ Validate and generate with the stdlib-only tool:
 python3 tools/app-manifest/app_manifest.py check           # validate all 19 + drift gate + claims audit
 python3 tools/app-manifest/app_manifest.py check-generated # drift gate + claims audit only
 python3 tools/app-manifest/app_manifest.py summary         # one line per app
+python3 tools/app-manifest/app_manifest.py test            # seeded false-green suite
 python3 tools/app-manifest/app_manifest.py generate files
 ```
+
+`check` is validate + roster pin + drift gate + claims audit +
+README table; `check-generated` is the same minus the README table.
+The seeded suite (`tools/app-manifest/test_app_manifest.py`, also
+`app_manifest.py test`) is wired into both
+`.github/workflows/packaging.yml` (same step as
+`app_manifest.py check`) and `packaging/test-packaging.py` (proof19;
+it previously ran nowhere and could rot unwired). Both wirings pin
+a test-count floor (53) and a skip-free OK, because an emptied or
+all-skipped suite still exits 0 under unittest — rc0 alone would be
+false-green. `test-packaging.py` additionally pins every
+packaging.yml checker step as an exact uncommented `run:` command,
+so commenting a step out or suffixing `|| true` fails the pin.
 
 `generate <slug>` writes `apps/<slug>/generated/website-page.json` and
 `listing-metadata.json`. Generated output is never hand-edited; change
@@ -56,8 +70,8 @@ explicit status until Roshan fills them — silence is not a value.
 | `tier` | int | 1, 2 or 3 (see above). |
 | `pitch` | string | One line, 20–160 chars. Real capability only — no invented features. |
 | `category` | string | One of the validator's known categories (extend the set in the tool when adding an app). |
-| `accent` | string | `#RRGGBB`. Current values are **proposals** pending owner/brand confirmation (recorded in `[owner] todo`). |
-| `icon_master` | path | Repo-relative SVG master; must exist. ico/icns/png sizes are generated from it (generation owed, see below). |
+| `accent` | string | Canonical uppercase `#RRGGBB`, unique per app. Current values are **proposals** pending owner/brand confirmation (recorded in `[owner] todo`). |
+| `icon_master` | path | Canonical repo-relative SVG master, unique per app: script/style/processing-instruction-free, positive `viewBox` (or width/height), at least one drawing element, committed regular file (no symlink/hardlink). ico/icns/png sizes are generated from it (generation owed, see below). |
 
 ### `[binary]` — crate / package identity
 
@@ -86,14 +100,14 @@ exception left behind after a crate rename makes it stale.
 | `status` | string | `proposed-owner-confirm` until registered with an OS. |
 | `extensions` | string[] | Lowercase, no leading dot. Proposed set, from what the app actually opens. |
 | `mime_types` | string[] | Proposed MIME types. |
-| `default_for` | string[] | Types the app claims as **default** handler. Empty = claim nothing. Owner decision per platform; never claim by default in a manifest edit. |
+| `default_for` | string[] | Types the app claims as **default** handler. Pinned empty: owner decision per platform, unmade; a manifest edit alone must not claim it (update the pin in the tool and this doc when decided). |
 
 ### `[platforms]`
 
 | Field | Type | Notes |
 |---|---|---|
 | `targets` | string[] | Non-empty subset of `windows`, `linux`, `macos`. |
-| `status` | string | Honest release state, e.g. `released-prerelease-unsigned` (Files today) or `not-yet-standalone-released` (the other 18). |
+| `status` | string | Honest release state, pinned to reality: `released-prerelease-unsigned` (all 19 apps since v0.2.0, 2026-12-19, Windows+Linux), nothing `released-signed`. A manifest edit alone must not mint a release; update the pin and this doc when one ships. |
 
 ### `[listing]` — store/directory metadata
 
@@ -101,7 +115,7 @@ exception left behind after a crate rename makes it stale.
 |---|---|---|
 | `short_description` | string | Listing one-liner (defaults to the pitch). |
 | `long_description_status` | string | `owner-fill-in` until hand-written. Tier 1/2 long copy is real writing, never generated boilerplate. |
-| `long_description` | string, optional | The hand-written long copy (200–4000 chars). Required exactly when `long_description_status = "hand-written"`, forbidden while `owner-fill-in`. Included in generated listing/website JSON only when present. First completed: Store (Leap-1). |
+| `long_description` | string, optional | The hand-written long copy (200–4000 chars). Required exactly when `long_description_status = "hand-written"`, forbidden while `owner-fill-in`. Included in generated listing/website JSON only when present. Currently hand-written for 15 apps; still `owner-fill-in` for archive, files, media, office. |
 | `keywords` | string[] | Search keywords for listings/directories. |
 | `license` | string | `MIT`. |
 | `homepage` | URL | Suite hub. |
@@ -113,8 +127,8 @@ exception left behind after a crate rename makes it stale.
 | Field | Type | Notes |
 |---|---|---|
 | `path` | string | Must be `/apps/<slug>`. |
-| `screenshots_dir` | path | Existing gallery dir (Light/Dark/Glass). Missing dir is a validator warning, not silence. |
-| `page_status` | string | `live-as-homepage` (Files), `planned`, later `live`. |
+| `screenshots_dir` | path | One app's canonical gallery dir under `screenshots/` (not the `screenshots/apps` container, no ancestor/descendant overlap with another app's gallery). Must hold a real Light/Dark/Glass trio: every `*-light.png`/`*-dark.png`/`*-glass.png` under it is a regular, non-hardlinked PNG with a valid IHDR header. Missing/empty is an error, never a warning. |
+| `page_status` | string | Pinned: `live-as-homepage` (Files), `planned` (the other 18); no `/apps/<slug>` page is `live` yet. |
 
 ### `[release]` — version / update channel
 
@@ -135,10 +149,11 @@ an empty one fails validation.
 
 ### `[owner]` — decisions only Roshan can make
 
-`todo` (string[]): accent confirmation, package-id renames,
-default-handler claims, long-description writing, and anything else
-that must not be guessed. Generators surface this list; they never
-resolve it.
+`todo` (string[], non-empty, enforced): accent confirmation,
+package-id renames, default-handler claims, long-description
+writing, and anything else that must not be guessed. Generators
+surface this list; they never resolve it, and emptying it does not
+resolve it either.
 
 ## Validation rules (enforced by `app_manifest.py check`)
 
@@ -151,26 +166,45 @@ tool together.
 - `schema_version == 1`; every required section/key present; no
   unknown sections or keys; sections are tables, strings are
   strings, lists are lists of strings without duplicates.
-- Slugs unique, well-formed, and equal to their directory names;
-  display names unique.
+- The manifest set is exactly the documented 19-app roster above
+  (slug, tier, display name, category pinned in the tool): deleting
+  an app, swapping tiers, or renaming an app fails every command,
+  not just `check`. Slugs unique, well-formed, and equal to their
+  directory names; display names unique. Uniqueness is
+  case/Unicode-normalization-insensitive for names, icons,
+  galleries, and crate paths/names (aliases that are one file on
+  macOS/Windows count as duplicates), and gallery/crate claims may
+  not overlap ancestor/descendant.
 - `tier ∈ {1,2,3}`; name follows `Crabby X`; pitch 20–160 chars;
-  category known; accent `#RRGGBB`; icon master is an existing
-  repo-relative SVG (absolute or repo-escaping paths rejected —
-  same for `crate_path` and `screenshots_dir`).
+  category known; accent canonical uppercase `#RRGGBB`, unique;
+  icon master is an existing canonical repo-relative SVG as above
+  (absolute, repo-escaping, or aliased `./`/`../`/`//` paths
+  rejected — same for `crate_path` and `screenshots_dir`).
+- Human copy (pitch, descriptions, honest limits, owner todo) is
+  clean: no control/bidi/zero-width/NBSP masking, padding, doubled
+  spaces, emoji/symbol glyphs, or markdown/HTML metacharacters;
+  keywords are canonical lowercase, at most 12; platform targets
+  are in canonical windows/linux/macos order; a hand-written long
+  description has at least 30 distinct words (padded copy fails).
 - `package_id == binary_name == crabby-<slug>`; `crate_path` exists
   and is claimed by exactly one manifest; `crate_name` and
   `current_version` match the crate's `Cargo.toml`.
-- Status fields use fixed vocabularies, so a manifest cannot claim
-  a state the project has not reached: associations
-  `proposed-owner-confirm|registered`, platforms
-  `not-yet-standalone-released|released-prerelease-unsigned|released-signed`,
-  website `planned|live|live-as-homepage`, long description
-  `owner-fill-in|hand-written`.
+- Status fields use fixed vocabularies **and are pinned to the
+  state actually reached**: associations
+  `proposed-owner-confirm` only (nothing registered), platforms
+  all 19 `released-prerelease-unsigned` since v0.2.0 (nothing
+  signed), website Files
+  `live-as-homepage` / others `planned` (no app page live),
+  `default_for` empty, long description
+  `owner-fill-in|hand-written`. Reaching a new state updates the
+  pin in the tool and this doc together; vocabulary alone never
+  grants the claim.
 - Listing identity is pinned: license `MIT`, homepage the suite
   hub, `page_url` exactly `https://crabbyfiles.com/apps/<slug>`,
   support the one repo tracker. No free-form URLs into listings.
 - Platform targets valid; `website.path == /apps/<slug>`;
-  screenshots dir exists (warning if not yet).
+  screenshots gallery holds a real PNG Light/Dark/Glass trio
+  (error if not — there are no validator warnings left).
 - `tag_prefix == <slug>-v`; `update_channel == <slug>-stable`;
   `version_source == crate Cargo.toml`; version is strict semver;
   `honest_limits` is a non-empty list of non-empty strings.
@@ -186,10 +220,15 @@ tool together.
 - Claims audit against what actually ships: each manifest's
   `crate_name` must be the binary and package of its row in
   `packaging/suite-apps.tsv` (the single installer catalog; row id
-  is the slug except the four documented naming-drift apps), and
-  the crate must build that binary — an explicit `[[bin]]` of that
-  name with an existing in-crate path, or the implicit
-  `src/main.rs` entry point with autobins not disabled. Status and
+  is the slug except the four documented naming-drift apps; the
+  catalog display name equals the manifest name except those four,
+  whose display names are pinned), and the crate must build that
+  binary — an explicit `[[bin]]` of that name with an existing
+  in-crate entry file containing `fn main` and required-features
+  that are defined features (or optional dependencies) included in
+  `default`, or the implicit `src/main.rs` entry point (also
+  containing `fn main`) with autobins not disabled. The `fn main`
+  check is lexical, not rustc. Status and
   URL vocabularies, icon/crate existence, and association
   extension/MIME format are pinned by the schema rules above.
   What this cannot prove offline: that a pitch or association
@@ -201,6 +240,8 @@ tool together.
   against; no capability was invented to make this audit pass.
 - The README app table agrees with the manifests: one row per app,
   name/pitch/tier/status/icon/page slug exactly as manifested.
+  Rows hidden in HTML comments, `<pre>` blocks, or backtick/tilde
+  code fences do not count as published rows.
 
 ## What this does not do yet (owed, testing-at-end)
 
@@ -214,4 +255,8 @@ owed before the pipeline is called done:
 - Listing submission (winget/Store/AUR/Flathub/Homebrew) — gated on
   the signing/store-identity decision, as with Files today.
 - Owner fill-ins in each `[owner] todo` and `[listing]
-  long_description_status`.
+  long_description_status` (archive, files, media, office).
+- ~~Wiring `tools/app-manifest/test_app_manifest.py` into
+  `.github/workflows/packaging.yml` and `packaging/test-packaging.py`~~
+  done proof19, with test-count/skip floors; `check` alone still
+  does not run the seeded suite.
