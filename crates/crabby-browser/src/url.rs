@@ -235,6 +235,50 @@ pub fn percent_encode(s: &str) -> String {
     out
 }
 
+/// Decode one host spelling the WHATWG way: percent-decode
+/// once (UTF-8), then map ideographic dots (U+3002, U+FF0E,
+/// U+FF61) to `.`. `None` on a malformed escape, non-UTF-8,
+/// or a decoded character that would conjure authority
+/// structure (`/`, `@`, `:`, brackets, space, controls) --
+/// decoding must never change which host the authority
+/// named. A second layer of encoding stays encoded and is
+/// refused later by `host_is_valid`. Bracketed IPv6 hosts
+/// never pass through here (a `%` there is a zone id).
+fn decode_host_spelling(host: &str) -> Option<String> {
+    let bytes = host.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = host.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                ' ' | '#' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '|'
+            )
+    }) {
+        return None;
+    }
+    Some(
+        decoded
+            .chars()
+            .map(|c| match c {
+                '\u{3002}' | '\u{ff0e}' | '\u{ff61}' => '.',
+                c => c,
+            })
+            .collect(),
+    )
+}
+
 /// Loopback in every spelling a user can type: `localhost`
 /// and subdomains, the whole 127.0.0.0/8 block, `0.0.0.0`,
 /// IPv6 `::1` expanded or compressed, and the IPv4-mapped
@@ -244,11 +288,25 @@ pub fn percent_encode(s: &str) -> String {
 /// local dev server to https and break it) nor claim a public
 /// host is local (that would exempt it from HTTPS-only).
 pub fn is_local_host(host: &str) -> bool {
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = host.trim();
+    // IPv6 literals (bracketed or bare) keep their colons;
+    // every other spelling is percent/ideographic-decoded
+    // first so `%6cocalhost` and `127%2e0.0.1` classify the
+    // same as the host they name.
+    let decoded;
+    let host = if host.contains(':') {
+        host.trim_end_matches('.')
+    } else {
+        decoded = match decode_host_spelling(host) {
+            Some(d) => d.to_ascii_lowercase(),
+            None => return false,
+        };
+        decoded.trim_end_matches('.')
+    };
     let host = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(&host);
+        .unwrap_or(host);
     if host == "localhost" || host.ends_with(".localhost") {
         return true;
     }
@@ -610,7 +668,11 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
             (String::new(), format!("/{authority}{path}"))
         } else {
             (
-                canonicalize_ip_host(&authority.to_ascii_lowercase()),
+                canonicalize_ip_host(
+                    decode_host_spelling(authority)?
+                        .to_lowercase()
+                        .trim_end_matches('.'),
+                ),
                 path.to_string(),
             )
         };
@@ -650,6 +712,14 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
             Some(parse_port(p)?)
         };
         (h.to_string(), port)
+    };
+    // Bracketed IPv6 is already canonicalized below; other
+    // hosts percent/ideographic-decode first so every
+    // spelling of one host stores as that host.
+    let host = if host.contains(':') {
+        host
+    } else {
+        decode_host_spelling(&host)?
     };
     let host = canonicalize_ip_host(host.trim_end_matches('.').to_lowercase().as_str());
     if host.is_empty() && scheme != "file" {
@@ -1897,5 +1967,116 @@ mod tests {
         ] {
             assert!(parse_absolute(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn percent_and_ideographic_dot_hosts_canonicalize() {
+        // WHATWG host parsing percent-decodes and maps
+        // ideographic dots before IDNA/IP parsing (urlpattern
+        // already does), so these spellings are the same host
+        // as the plain form, not a different origin / refusal.
+        for (raw, host, display) in [
+            (
+                "https://%65xample.com/a",
+                "example.com",
+                "https://example.com/a",
+            ),
+            (
+                "https://%45XAMPLE.com/a",
+                "example.com",
+                "https://example.com/a",
+            ),
+            (
+                "https://example%2ecom/a",
+                "example.com",
+                "https://example.com/a",
+            ),
+            (
+                "https://example\u{3002}com/a",
+                "example.com",
+                "https://example.com/a",
+            ),
+            (
+                "https://example\u{ff0e}com/a",
+                "example.com",
+                "https://example.com/a",
+            ),
+            (
+                "https://example\u{ff61}com/a",
+                "example.com",
+                "https://example.com/a",
+            ),
+            (
+                "https://m%C3%BCnchen.de/a",
+                "m\u{fc}nchen.de",
+                "https://m\u{fc}nchen.de/a",
+            ),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+            assert_eq!(u.display(), display, "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Encoded loopback is loopback, in every spelling, and
+        // stores as the canonical address.
+        for raw in [
+            "http://%31%32%37.0.0.1/app",
+            "http://127%2e0%2e0%2e1/app",
+            "http://127\u{3002}0\u{3002}0\u{3002}1/app",
+            "http://%31%32%37%2e1/app",
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, "127.0.0.1", "{raw}");
+            assert_eq!(u.display(), "http://127.0.0.1/app", "{raw}");
+            assert!(u.is_local(), "{raw}");
+        }
+        assert!(is_local_host("%6cocalhost"));
+        assert!(is_local_host("dev%2elocalhost"));
+        assert!(is_local_host("localhost\u{3002}"));
+        assert!(is_local_host("%31%32%37.0.0.1"));
+        assert!(!is_local_host("%65xample.com"));
+        assert_eq!(
+            web("%6cocalhost:8080/app").display(),
+            "http://localhost:8080/app"
+        );
+        // file:// hosts decode the same way.
+        assert_eq!(
+            parse_absolute("file://127%2e1/share").unwrap().host,
+            "127.0.0.1"
+        );
+        assert_eq!(
+            parse_absolute("file://%6cocalhost/share").unwrap().host,
+            "localhost"
+        );
+        assert_eq!(
+            parse_absolute("file://localhost\u{3002}/share")
+                .unwrap()
+                .host,
+            "localhost"
+        );
+        // Decoding happens once and never conjures authority
+        // structure: encoded slash/@/colon/brackets/space/NUL,
+        // malformed escapes, non-UTF-8, and double-encoding
+        // are refused, not reinterpreted.
+        for bad in [
+            "https://example%2f.com/",
+            "https://example%40evil.example/",
+            "https://example%3a8080/",
+            "https://%5b::1%5d/",
+            "https://exa%20mple.com/",
+            "https://exa%00mple.com/",
+            "https://exa%zzmple.com/",
+            "https://example.com%/",
+            "https://%ff.com/",
+            "https://%2565xample.com/",
+            "https://%3a%3a1/",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+        assert!(!is_local_host("%zzlocalhost"));
+        assert!(!is_local_host("%3a%3a1"));
+        // Bracketed IPv6 classification is untouched.
+        assert!(is_local_host("[::ffff:7f00:1]"));
+        assert!(is_local_host("::ffff:127.0.0.1"));
     }
 }
