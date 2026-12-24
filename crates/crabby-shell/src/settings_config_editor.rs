@@ -24,6 +24,11 @@ pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 /// change is validated in context.
 pub const PROTECTED_PREFIXES: &[&str] = &["system.", "security.", "agent.permissions"];
 
+/// The settings wrapper's own serialized key. It must never
+/// also live in the tree: export would emit two lines with
+/// one key and import could not tell which owner meant it.
+pub const RESERVED_WRAPPER_KEY: &str = "config_editor.show_protected";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigValue {
     Str(String),
@@ -176,7 +181,7 @@ impl ConfigTree {
         if !valid_path(path) {
             return Err(ConfigError::InvalidPath(path.into()));
         }
-        if is_protected(path) {
+        if is_protected(path) || path == RESERVED_WRAPPER_KEY {
             return Err(ConfigError::Protected(path.into()));
         }
         validate_value(&value)?;
@@ -195,7 +200,10 @@ impl ConfigTree {
     /// Seed a system-owned value (backend only; the editor UI
     /// path goes through `set` and is refused for these).
     pub fn seed(&mut self, path: &str, value: ConfigValue) {
-        if valid_path(path) {
+        // Seeding is for system-owned subtrees, not for
+        // shadowing the wrapper's own key (same collision
+        // `set` refuses).
+        if valid_path(path) && path != RESERVED_WRAPPER_KEY {
             if let Some(slot) = self.entries.iter_mut().find(|(p, _)| p == path) {
                 slot.1 = value;
             } else if self.entries.len() < MAX_KEYS {
@@ -285,7 +293,10 @@ impl ConfigTree {
             .filter(|(p, v)| {
                 let first = !seen.contains(&p.as_str());
                 seen.push(p.as_str());
-                first && valid_path(p) && validate_value(v).is_ok()
+                first
+                    && valid_path(p)
+                    && p.as_str() != RESERVED_WRAPPER_KEY
+                    && validate_value(v).is_ok()
             })
             .take(MAX_KEYS)
             .map(|(p, v)| format!("{p}={}", v.to_text()))
@@ -386,12 +397,17 @@ impl ConfigEditorSettings {
         }
         let mut s = ConfigEditorSettings::default();
         let mut skipped = 0usize;
+        // Duplicate wrapper lines: first valid wins, later
+        // copies counted (an appended line must not flip it).
+        let mut seen_wrapper = false;
         let mut rest = Vec::new();
         for line in text.lines() {
             match line.trim().split_once('=') {
                 Some(("config_editor.show_protected", v)) => match v.trim() {
-                    "true" => s.show_protected = true,
-                    "false" => s.show_protected = false,
+                    "true" | "false" if !seen_wrapper => {
+                        seen_wrapper = true;
+                        s.show_protected = v.trim() == "true";
+                    }
                     _ => skipped += 1,
                 },
                 _ => rest.push(line),
@@ -579,5 +595,36 @@ mod integrity_tests {
         assert!(
             ConfigEditorSettings::from_text_counted(&"x".repeat(MAX_TEXT_BYTES + 4097)).is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_reserved_wrapper_key_and_duplicate_wrapper_first_wins() {
+        // `config_editor.show_protected` is the settings wrapper's
+        // own serialized key; storing it in the tree as well
+        // makes export/import ambiguous (two owners, one line).
+        let mut tree = ConfigTree::default();
+        assert!(
+            tree.set(
+                "config_editor.show_protected",
+                ConfigValue::Str("shadow".into())
+            )
+            .is_err(),
+            "reserved wrapper key accepted into tree: {:?}",
+            tree.get("config_editor.show_protected")
+        );
+        // Duplicate wrapper lines: first wins, later copy is
+        // counted skipped instead of silently flipping the pref.
+        let (s, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=false\n\
+             config_editor.show_protected=true\n",
+        )
+        .unwrap();
+        assert!(!s.show_protected, "duplicate wrapper line last-won");
+        assert!(skipped >= 1, "duplicate wrapper not counted: {skipped}");
     }
 }

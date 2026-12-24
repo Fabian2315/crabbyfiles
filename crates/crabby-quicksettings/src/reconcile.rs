@@ -93,7 +93,11 @@ impl DriftKind {
                 if *actual { "on" } else { "off" }
             ),
             DriftKind::Brightness { model, actual } => {
-                format!("Brightness: panel shows {model}%, hardware is {actual}%")
+                format!(
+                    "Brightness: panel shows {}%, hardware is {}%",
+                    (*model).min(100),
+                    (*actual).min(100)
+                )
             }
             DriftKind::PowerProfile { model, actual } => format!(
                 "Power profile: panel shows {}, governor implies {}",
@@ -172,6 +176,11 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
         // floor reported a model at the floor as in sync
         // with a dark screen.
         let actual = actual.min(100);
+        // Likewise the model side: a forged pub-field value
+        // over 100 must never be announced (or, under
+        // EnforceModel, enforced) raw (proof17). The slider
+        // accessor caps only the top, preserving the
+        // model-floor vs actual-0 distinction above.
         let model = state.slider(Slider::Brightness);
         if model.abs_diff(actual) > BRIGHTNESS_TOLERANCE_PCT {
             entries.push(DriftKind::Brightness { model, actual });
@@ -274,9 +283,10 @@ pub fn reconcile(
                     outcome.model_updated = true;
                 }
                 ReconcilePolicy::EnforceModel => {
-                    outcome
-                        .changes_to_confirm
-                        .push(Change::Slider(Slider::Brightness, state.brightness));
+                    outcome.changes_to_confirm.push(Change::Slider(
+                        Slider::Brightness,
+                        state.slider(Slider::Brightness),
+                    ));
                 }
             },
             DriftKind::PowerProfile { actual, .. } => match policy {
@@ -559,5 +569,39 @@ mod proof82_tests {
             detect_drift(&state, &probe, None).in_sync(),
             "adopted state must converge, not drift forever"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_forged_brightness_never_announced_or_enforced_raw() {
+        let mut state = QuickState::default();
+        state.brightness = 255;
+        let probe = Probe {
+            brightness_pct: Some(30),
+            ..Default::default()
+        };
+        let out = reconcile(&mut state, &probe, None, ReconcilePolicy::EnforceModel);
+        for entry in &out.report.entries {
+            assert!(
+                !entry.label().contains("255"),
+                "impossible percent announced: {}",
+                entry.label()
+            );
+        }
+        for change in &out.changes_to_confirm {
+            assert!(
+                !matches!(change, Change::Slider(_, v) if *v > 100),
+                "impossible percent enforced: {change:?}"
+            );
+            assert!(
+                !change.describe().contains("255"),
+                "impossible percent described: {}",
+                change.describe()
+            );
+        }
     }
 }

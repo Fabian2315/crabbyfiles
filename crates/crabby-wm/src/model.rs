@@ -1089,7 +1089,12 @@ impl Wm {
         });
         self.z_order.push(id);
         self.retile(workspace);
-        self.focus(id);
+        // Focus refuses a window on a workspace its monitor is
+        // not showing; the window still belongs in the MRU
+        // (least-recent end) so Alt-Tab/persist see it.
+        if !self.focus(id) && !self.mru.contains(&id) {
+            self.mru.push(id);
+        }
         Ok(id)
     }
 
@@ -1099,6 +1104,27 @@ impl Wm {
     /// sync layer sets it from the active window). Placement
     /// is Floating because we did not tile this window.
     pub fn upsert_external_window(&mut self, ext: ExternalWindow) {
+        // Refuse hostile records whole (no partial update):
+        // id 0 is the missing sentinel; an unknown workspace
+        // or monitor cannot be placed; more than one of
+        // minimized/maximized/fullscreen is a contradictory
+        // state the single-state machine cannot represent
+        // (priority-guessing would silently pick one); and
+        // ids share one allocation space, so an id colliding
+        // with a workspace or monitor is not a window id.
+        let state_flags = [ext.minimized, ext.maximized, ext.fullscreen]
+            .iter()
+            .filter(|f| **f)
+            .count();
+        if ext.id == 0
+            || self.workspace(ext.workspace).is_none()
+            || self.monitor(ext.monitor).is_none()
+            || state_flags > 1
+            || self.workspaces.iter().any(|w| w.id == ext.id)
+            || self.monitors.iter().any(|m| m.id == ext.id)
+        {
+            return;
+        }
         // Keep model-allocated ids clear of external ids.
         if ext.id >= self.next_id {
             self.next_id = ext.id.wrapping_add(1);
@@ -1529,6 +1555,20 @@ impl Wm {
         let Some(w) = self.window(id) else {
             return false;
         };
+        // Refuse a window on a workspace its monitor is not
+        // showing (sticky excepted, unknown monitor included):
+        // keyboard focus must not rest on an invisible window.
+        // Checked before any mutation, so state — including a
+        // minimized hidden window's state — is untouched.
+        // Callers that mean "go there" switch workspace first
+        // (Alt-Tab commit, shell adapter focus). A minimized
+        // window on the shown workspace still restores below.
+        let shown = self
+            .monitor(w.monitor)
+            .is_some_and(|m| w.sticky || m.workspace == w.workspace);
+        if !shown {
+            return false;
+        }
         if w.state == WindowState::Minimized {
             // Focusing a minimized window restores it (taskbar /
             // Alt-Tab convention).
@@ -2443,5 +2483,82 @@ mod proof170_tests {
         let ws4 = wm.create_workspace("4").unwrap();
         wm.delete_workspace(ws3).unwrap();
         assert_eq!(wm.monitor(mon3).unwrap().workspace, ws4);
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_focus_hidden_workspace_window_refused() {
+        // Discord sits on a workspace its monitor is not
+        // showing; focusing it would put keyboard focus on an
+        // invisible window. Focus must refuse and leave the
+        // current focus untouched.
+        let mut wm = demo_wm();
+        let discord = wm
+            .windows
+            .iter()
+            .find(|w| w.app == "Discord")
+            .expect("demo Discord window")
+            .id;
+        assert!(
+            !wm.is_visible(wm.window(discord).unwrap()),
+            "fixture: Discord should start hidden"
+        );
+        let before = wm.focused;
+        assert!(!wm.focus(discord), "hidden-workspace window focused");
+        assert_eq!(wm.focused, before, "focus moved to hidden window");
+    }
+
+    #[test]
+    fn proof17_upsert_external_window_hostile_refused() {
+        fn ext(workspace: u64, monitor: u64) -> ExternalWindow {
+            ExternalWindow {
+                id: 4242,
+                title: "Host window".into(),
+                app: "host".into(),
+                workspace,
+                monitor,
+                rect: None,
+                sticky: false,
+                urgent: false,
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                always_on_top: false,
+            }
+        }
+        // Positive control: a well-formed external window lands.
+        let mut wm = Wm::new();
+        let (ws, mon) = (wm.workspaces[0].id, wm.primary_monitor().unwrap().id);
+        wm.upsert_external_window(ext(ws, mon));
+        assert!(wm.window(4242).is_some(), "valid external window refused");
+        // Hostile records are refused whole: the model must
+        // not gain a window it cannot place or identify.
+        for case in 0..5 {
+            let mut wm = Wm::new();
+            let (ws, mon) = (wm.workspaces[0].id, wm.primary_monitor().unwrap().id);
+            let mut e = ext(ws, mon);
+            match case {
+                0 => e.id = 0,
+                1 => e.workspace = 999,
+                2 => e.monitor = 999,
+                3 => {
+                    e.minimized = true;
+                    e.maximized = true;
+                    e.fullscreen = true;
+                }
+                _ => e.id = ws,
+            }
+            let id = e.id;
+            wm.upsert_external_window(e);
+            assert!(
+                wm.windows.is_empty() && wm.window(id).is_none(),
+                "hostile external window case {case} added: {:?}",
+                wm.windows.iter().map(|w| w.id).collect::<Vec<_>>()
+            );
+        }
     }
 }

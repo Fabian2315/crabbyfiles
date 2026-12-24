@@ -298,6 +298,40 @@ fn fold_for_sensitivity(text: &str) -> String {
             'χ' | 'Χ' => 'x',
             _ => c,
         };
+        // Ligatures spell keywords visually (proof17: the
+        // fi ligature in "verification"), so expand them;
+        // U+2212 minus groups a digit code like a hyphen.
+        match c {
+            '\u{fb00}' => {
+                out.push_str("ff");
+                continue;
+            }
+            '\u{fb01}' => {
+                out.push_str("fi");
+                continue;
+            }
+            '\u{fb02}' => {
+                out.push_str("fl");
+                continue;
+            }
+            '\u{fb03}' => {
+                out.push_str("ffi");
+                continue;
+            }
+            '\u{fb04}' => {
+                out.push_str("ffl");
+                continue;
+            }
+            '\u{fb05}' | '\u{fb06}' => {
+                out.push_str("st");
+                continue;
+            }
+            '\u{2212}' => {
+                out.push('-');
+                continue;
+            }
+            _ => {}
+        }
         // Non-ASCII decimal digits (Arabic-Indic, Devanagari,
         // Thai, and the other decimal-digit blocks proof5
         // enumerated) are digit codes too; fold them to ASCII
@@ -660,8 +694,9 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
                 | '\u{a0}'
                 | '\u{b7}'
                 | '\u{2022}'
-                | '\u{2013}'
-                | '\u{2014}'
+                // Hyphen/dash family (incl. en/em dash and
+                // U+2212, folded to '-' above) groups codes.
+                | '\u{2010}'..='\u{2015}' | '\u{2212}'
                 // Unicode spaces (thin space proof15, and
                 // its kin) separate digit groups visually.
                 | '\u{1680}'
@@ -1097,7 +1132,11 @@ impl SecureEntry {
             // proof16's invisible-char list (soft hyphen, ALM,
             // MVS, variation selectors, CGJ, Khmer inherent,
             // tags), so this keeps both contracts.
-            CredentialKind::Password => !c.is_control() && !crabby_auth::is_format_spoof(c),
+            CredentialKind::Password => {
+                !c.is_control()
+                    && !crabby_auth::is_format_spoof(c)
+                    && !matches!(c, '\u{1d17b}'..='\u{1d182}')
+            }
         };
         if !ok || self.chars >= kind.max_len() {
             return false;
@@ -1746,9 +1785,12 @@ impl Default for AutoLockPolicy {
 
 impl AutoLockPolicy {
     pub fn idle_label(&self) -> String {
-        match self.idle_minutes {
+        // Label the policy that will actually be enforced:
+        // a forged 481 (or 0) is sanitised to 480 (or 1),
+        // so the label must not describe the raw value
+        // (proof17).
+        match self.sanitized().idle_minutes {
             None => "Never".into(),
-            Some(0) => "Immediately".into(),
             Some(1) => "1 minute".into(),
             Some(m) if m < 60 => format!("{m} minutes"),
             Some(m) if m % 60 == 0 => {
@@ -3327,5 +3369,65 @@ mod proof16_tests {
                 c as u32
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_secure_entry_refuses_extra_invisible_chars() {
+        // The display sanitiser strips these invisible /
+        // filler characters; a masked credential must not
+        // accept what the screen cannot show either.
+        let mut accepted = Vec::new();
+        for cp in [
+            0x180b, 0x180c, 0x180d, 0xfff9, 0xfffa, 0xfffb, 0x1bca0, 0x1d173, 0x13430, 0xfffc,
+            0x115f, 0x1160, 0x3164, 0xffa0, 0x2800,
+        ] {
+            let c = char::from_u32(cp).unwrap();
+            let mut e = SecureEntry::new();
+            if e.push(CredentialKind::Password, c) || e.char_len() != 0 {
+                accepted.push(cp);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "invisible chars accepted into secure entry: {accepted:04x?}"
+        );
+    }
+
+    #[test]
+    fn proof17_idle_label_matches_sanitized_policy() {
+        // 481 minutes is outside the sanitised 1..=480 range;
+        // the label must describe the policy that will
+        // actually be enforced (480 = 8 hours), not the
+        // forged raw value.
+        let policy = AutoLockPolicy {
+            idle_minutes: Some(481),
+            ..AutoLockPolicy::default()
+        };
+        assert_eq!(policy.idle_label(), policy.sanitized().idle_label());
+        assert_eq!(policy.idle_label(), "8 hours");
+    }
+
+    #[test]
+    fn proof17_sensitivity_unicode_minus_and_ligature() {
+        // A digit code grouped by U+2212 MINUS SIGN reads
+        // exactly like a hyphen-grouped code on screen.
+        let left: String = ['4', '8', '2'].into_iter().collect();
+        let right: String = ['9', '1', '7'].into_iter().collect();
+        let body = format!("{left}{}{right}", char::from_u32(0x2212).unwrap());
+        assert!(
+            notification_is_sensitive("Chat", "hi", &body, ""),
+            "unicode-minus digit code not sensitive: {body:?}"
+        );
+        // The fi ligature spells the keyword visually.
+        let title = format!("veri{}cation", char::from_u32(0xfb01).unwrap());
+        assert!(
+            notification_is_sensitive("Chat", &title, "hello", ""),
+            "ligature keyword spelling not sensitive: {title:?}"
+        );
     }
 }

@@ -213,7 +213,13 @@ impl SpeechProfile {
     /// backend supplies an engine: a chosen microphone that
     /// the backend reports as calibrated.
     pub fn has_calibrated_microphone(&self) -> bool {
-        self.microphone_name.is_some() && self.calibration == CalibrationState::Calibrated
+        // An empty/invalid microphone name (forged pub-field
+        // state) is not a calibrated microphone, however the
+        // calibration is labelled.
+        self.microphone_name
+            .as_deref()
+            .is_some_and(valid_microphone_name)
+            && self.calibration == CalibrationState::Calibrated
     }
 }
 
@@ -294,13 +300,19 @@ impl SpeechSettings {
     /// disables recognition, so the settings never claim to
     /// be enabled with nothing to recognize through.
     pub fn remove_profile(&mut self, name: &str) -> Result<SpeechProfile, SpeechError> {
+        // Lookup matches uniqueness (case-insensitive), as in
+        // `profile` below.
         let idx = self
             .profiles
             .iter()
-            .position(|p| p.name == name)
+            .position(|p| p.name.to_lowercase() == name.to_lowercase())
             .ok_or_else(|| SpeechError::UnknownProfile(name.into()))?;
         let removed = self.profiles.remove(idx);
-        if self.active_profile.as_deref() == Some(name) {
+        if self
+            .active_profile
+            .as_deref()
+            .is_some_and(|a| a.to_lowercase() == removed.name.to_lowercase())
+        {
             self.active_profile = None;
             self.enabled = false;
         }
@@ -308,7 +320,11 @@ impl SpeechSettings {
     }
 
     pub fn profile(&self, name: &str) -> Option<&SpeechProfile> {
-        self.profiles.iter().find(|p| p.name == name)
+        // Names are unique case-insensitively, so lookup is
+        // too: "sam" must find the profile stored as "Sam".
+        self.profiles
+            .iter()
+            .find(|p| p.name.to_lowercase() == name.to_lowercase())
     }
 
     pub fn active(&self) -> Option<&SpeechProfile> {
@@ -322,17 +338,26 @@ impl SpeechSettings {
     /// microphone (or to none) is refused rather than
     /// silently breaking the enabled state.
     pub fn set_active_profile(&mut self, name: Option<&str>) -> Result<(), SpeechError> {
-        if let Some(name) = name {
-            let profile = self
-                .profile(name)
-                .ok_or_else(|| SpeechError::UnknownProfile(name.into()))?;
-            if self.enabled && !profile.has_calibrated_microphone() {
-                return Err(SpeechError::ActiveProfileNotCalibrated(name.into()));
+        // Store the canonical spelling of the profile that
+        // actually exists, not the caller's case variant.
+        let canonical = match name {
+            Some(name) => {
+                let profile = self
+                    .profile(name)
+                    .ok_or_else(|| SpeechError::UnknownProfile(name.into()))?;
+                if self.enabled && !profile.has_calibrated_microphone() {
+                    return Err(SpeechError::ActiveProfileNotCalibrated(name.into()));
+                }
+                Some(profile.name.clone())
             }
-        } else if self.enabled {
-            return Err(SpeechError::NoActiveProfile);
-        }
-        self.active_profile = name.map(|n| n.to_string());
+            None => {
+                if self.enabled {
+                    return Err(SpeechError::NoActiveProfile);
+                }
+                None
+            }
+        };
+        self.active_profile = canonical;
         Ok(())
     }
 
@@ -852,5 +877,40 @@ mod proof14_tests {
                 .unwrap();
         assert!(s.push_to_talk, "{s:?}");
         assert!(skipped >= 2, "both lines not counted: {skipped}");
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_profile_lookup_case_insensitive_and_empty_mic_not_calibrated() {
+        // Profile names are unique case-insensitively, so
+        // lookup/selection must be too, storing the canonical
+        // spelling of the profile that actually exists.
+        let mut sam = SpeechProfile::new("Sam", "en-US").unwrap();
+        sam.microphone_name = Some("Desk Mic".into());
+        sam.calibration = CalibrationState::Calibrated;
+        let mut s = SpeechSettings::default();
+        s.add_profile(sam).unwrap();
+        assert!(s.profile("sam").is_some(), "profile lookup missed on case");
+        s.set_active_profile(Some("SAM"))
+            .expect("set_active_profile missed on case");
+        assert_eq!(
+            s.active_profile.as_deref(),
+            Some("Sam"),
+            "active profile not stored canonically"
+        );
+        // Forged pub-field state: an empty microphone name is
+        // not a calibrated microphone, however calibration is
+        // labelled.
+        let mut forged = SpeechProfile::new("Jo", "en-US").unwrap();
+        forged.microphone_name = Some(String::new());
+        forged.calibration = CalibrationState::Calibrated;
+        assert!(
+            !forged.has_calibrated_microphone(),
+            "empty microphone counted as calibrated"
+        );
     }
 }

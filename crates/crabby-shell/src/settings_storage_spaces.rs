@@ -122,6 +122,7 @@ pub enum SpacesError {
     PoolFull,
     NotFound(String),
     NotEnoughDisks { resiliency: Resiliency, have: usize },
+    ZeroByteSpace(String),
     ExceedsUsable { want: u64, usable: u64 },
     TextTooLong(usize),
 }
@@ -143,6 +144,9 @@ impl std::fmt::Display for SpacesError {
                 resiliency.label(),
                 resiliency.min_disks()
             ),
+            SpacesError::ZeroByteSpace(n) => {
+                write!(f, "space {n:?} has zero provisioned bytes")
+            }
             SpacesError::ExceedsUsable { want, usable } => {
                 write!(f, "space of {want} bytes exceeds usable {usable} bytes")
             }
@@ -221,7 +225,11 @@ impl StoragePool {
     }
 
     pub fn health(&self) -> DiskHealth {
-        if self.disks.iter().any(|d| d.health == DiskHealth::Failed) {
+        // No disks is not a healthy pool: nothing backs any
+        // space. Warning (not Failed: no disk has failed).
+        if self.disks.is_empty() {
+            DiskHealth::Warning
+        } else if self.disks.iter().any(|d| d.health == DiskHealth::Failed) {
             DiskHealth::Failed
         } else if self.disks.iter().any(|d| d.health == DiskHealth::Warning) {
             DiskHealth::Warning
@@ -268,13 +276,31 @@ impl StoragePool {
     }
 
     pub fn remove_disk(&mut self, id: &str) -> Result<PoolDisk, SpacesError> {
-        match self.disks.iter().position(|d| d.id == id) {
-            Some(i) => Ok(self.disks.remove(i)),
-            None => Err(SpacesError::NotFound(id.to_string())),
+        let Some(i) = self.disks.iter().position(|d| d.id == id) else {
+            return Err(SpacesError::NotFound(id.to_string()));
+        };
+        // Refuse to drop the pool below an existing space's
+        // resiliency minimum: the space would be left with
+        // fewer disks than its layout requires. (Removing a
+        // disk from a pool with no spaces is always fine.)
+        let remaining = self.disks.len() - 1;
+        if let Some(space) = self
+            .spaces
+            .iter()
+            .find(|s| remaining < s.resiliency.min_disks())
+        {
+            return Err(SpacesError::NotEnoughDisks {
+                resiliency: space.resiliency,
+                have: remaining,
+            });
         }
+        Ok(self.disks.remove(i))
     }
 
     pub fn add_space(&mut self, space: Space) -> Result<(), SpacesError> {
+        if space.provisioned_bytes == 0 {
+            return Err(SpacesError::ZeroByteSpace(space.name));
+        }
         if space.provisioned_bytes > MAX_DISK_BYTES {
             return Err(SpacesError::ExceedsUsable {
                 want: space.provisioned_bytes,
@@ -750,6 +776,61 @@ mod proof14_tests {
             ),
             "second fixed mirror overcommitted: {:?}",
             pool.spaces
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    // Same shape as the `tests` module helper (private there).
+    fn disk(id: &str, gib: u64) -> PoolDisk {
+        PoolDisk {
+            id: id.into(),
+            bytes: gib << 30,
+            health: DiskHealth::Healthy,
+        }
+    }
+
+    #[test]
+    fn proof17_empty_pool_health_and_resiliency_floor_and_zero_space() {
+        // No disks is not a healthy pool.
+        assert_ne!(
+            StoragePool::default().health(),
+            DiskHealth::Healthy,
+            "empty pool reported healthy"
+        );
+        // Removing disks must not drop a mirror space below
+        // its resiliency minimum: 3 -> 2 is fine, 2 -> 1 is not.
+        let mut pool = StoragePool::default();
+        for id in ["a", "b", "c"] {
+            pool.add_disk(disk(id, 100)).unwrap();
+        }
+        pool.add_space(Space {
+            name: "Data".into(),
+            resiliency: Resiliency::Mirror,
+            provisioned_bytes: 10 << 30,
+            thin: false,
+        })
+        .unwrap();
+        pool.remove_disk("c").unwrap();
+        assert!(
+            pool.remove_disk("b").is_err(),
+            "mirror left below its minimum disk count"
+        );
+        // A zero-byte space is not a space.
+        let mut pool = StoragePool::default();
+        pool.add_disk(disk("a", 100)).unwrap();
+        assert!(
+            pool.add_space(Space {
+                name: "Empty".into(),
+                resiliency: Resiliency::Simple,
+                provisioned_bytes: 0,
+                thin: false,
+            })
+            .is_err(),
+            "zero-byte space accepted"
         );
     }
 }

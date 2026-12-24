@@ -255,7 +255,7 @@ impl Change {
     pub fn describe(&self) -> String {
         match self {
             Change::Toggle(t, on) => format!("{} {}", t.label(), if *on { "on" } else { "off" }),
-            Change::Slider(s, v) => format!("{} {v}%", s.label()),
+            Change::Slider(s, v) => format!("{} {}%", s.label(), (*v).min(100)),
             Change::Muted(m) => {
                 if *m {
                     "Mute output".into()
@@ -1936,5 +1936,33 @@ mod proof175_tests {
         assert!(s.schedule_changes(1440 + 20 * 60).is_empty());
         // In-range behaviour unchanged.
         assert!(night.is_active(20 * 60) && night.label() == "19:00-07:00");
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_plan_text_never_prints_impossible_percents() {
+        let mut s = QuickState::default();
+        s.brightness = 255;
+        s.volume = 200;
+        s.muted = false;
+        for change in [
+            Change::Slider(Slider::Brightness, 30),
+            Change::Slider(Slider::Volume, 30),
+            Change::Muted(true),
+        ] {
+            let plan = s.plan(change).expect("plan");
+            let text = format!(
+                "{} {} {:?} {} {}",
+                plan.title, plan.summary, plan.steps, plan.command, plan.reversible
+            );
+            assert!(
+                !text.contains("255") && !text.contains("200"),
+                "impossible percent in plan text: {text}"
+            );
+        }
     }
 }

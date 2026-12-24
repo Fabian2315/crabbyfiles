@@ -240,7 +240,13 @@ impl ChildProfile {
     }
 
     pub fn is_category_blocked(&self, category: &str) -> bool {
-        self.blocked_categories.iter().any(|c| c == category)
+        // Case-insensitive: a category recorded as "Gambling"
+        // still blocks the lowercase spelling a store/backend
+        // reports (a case miss would unblock it).
+        let category = category.trim().to_lowercase();
+        self.blocked_categories
+            .iter()
+            .any(|c| c.trim().to_lowercase() == category)
     }
 
     /// Whether `app` may launch for this child. An empty
@@ -383,6 +389,10 @@ impl FamilySettings {
         }
         let mut settings = FamilySettings::default();
         let mut skipped = 0usize;
+        // Duplicate approval scalar: first valid wins, later
+        // copies counted (an appended line must not turn
+        // parent approval off).
+        let mut seen_approval = false;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -392,7 +402,11 @@ impl FamilySettings {
                 let (key, value) = line.split_once('=')?;
                 match key {
                     "family.require_parent_approval_for_purchases" => {
+                        if seen_approval {
+                            return None;
+                        }
                         settings.require_parent_approval_for_purchases = parse_bool(value)?;
+                        seen_approval = true;
                         Some(())
                     }
                     "family.child" => {
@@ -670,5 +684,36 @@ mod proof7b_tests {
         assert!(f.child("sam").is_some());
         assert_eq!(f.remaining_minutes("sam", 15).unwrap(), Some(45));
         assert!(f.remove_child("SAM").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_duplicate_approval_first_wins_and_blocked_category_case() {
+        // Duplicate approval lines: first wins and the later
+        // copy is counted, instead of a second line silently
+        // turning parent approval off.
+        let (s, skipped) = FamilySettings::from_text(
+            "family.require_parent_approval_for_purchases=true\n\
+             family.require_parent_approval_for_purchases=false\n",
+        )
+        .unwrap();
+        assert!(
+            s.require_parent_approval_for_purchases,
+            "duplicate approval line last-won"
+        );
+        assert!(skipped >= 1, "duplicate approval not counted: {skipped}");
+        // Blocked-category matching is case-insensitive: a
+        // category recorded as "Gambling" still blocks the
+        // lowercase spelling a store/backend reports.
+        let mut child = ChildProfile::new("Sam", AgeBand::Under13).unwrap();
+        child.blocked_categories = vec!["Gambling".into()];
+        assert!(
+            child.is_category_blocked("gambling"),
+            "blocked category missed on case"
+        );
     }
 }

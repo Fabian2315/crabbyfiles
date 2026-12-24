@@ -132,7 +132,9 @@ impl AgentApi {
                 .unwrap_or(false),
             battery_percent: match battery.state {
                 BatteryState::NoBattery => None,
-                _ => battery.percent.map(|p| p.min(100)),
+                // Forged out-of-range percent is unknown,
+                // not clamped to a plausible 100% (proof17).
+                _ => battery.percent.filter(|p| *p <= 100),
             },
             battery_charging: battery.state == BatteryState::Charging,
             network: match network.kind {
@@ -494,5 +496,47 @@ mod shell_depth_tests {
         }
         assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
         assert_eq!(api.audit_dropped(), 5);
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    use crate::model::CredentialKind;
+
+    #[test]
+    fn proof17_forged_battery_percent_is_unknown_not_clamped() {
+        // BatteryStatus::new treats out-of-range readings as
+        // unknown; a directly-constructed forged percent
+        // must not be clamped into a plausible 100% either.
+        let controller = LockController::new(vec![], CredentialKind::Pin);
+        let battery = BatteryStatus {
+            percent: Some(200),
+            state: BatteryState::Discharging,
+            minutes_remaining: None,
+        };
+        let network = NetworkStatus {
+            kind: NetworkKind::Offline,
+            ssid: None,
+            signal_bars: 0,
+            vpn_active: false,
+        };
+        let api = AgentApi::new(AgentPermissions::default());
+        let snap = api
+            .snapshot(
+                &controller,
+                0,
+                None,
+                &battery,
+                &network,
+                &AutoLockPolicy::default(),
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(
+            snap.battery_percent, None,
+            "forged 200% battery reported as {:?}",
+            snap.battery_percent
+        );
     }
 }

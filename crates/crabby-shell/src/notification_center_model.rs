@@ -30,9 +30,24 @@ pub const MAX_TOAST_TITLE_CHARS: usize = 256;
 pub const MAX_HISTORY_QUERY_CHARS: usize = 512;
 
 fn bounded_display(v: &str, max_chars: usize) -> String {
+    // Spoof set widened to the proof16 charmap set: bidi
+    // controls, zero-width/format chars, soft hyphen,
+    // combining grapheme joiner, fillers, interlinear
+    // anchors, tag chars and variation selectors all render
+    // invisibly or reorder text, so none may reach a banner.
     v.chars()
         .filter(|c| {
-            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}' | '\u{00ad}' | '\u{034f}'
+                        | '\u{180e}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
+                        | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{3164}'
+                        | '\u{ffa0}' | '\u{17b4}' | '\u{17b5}'
+                        | '\u{fff9}'..='\u{fffb}' | '\u{e0001}'
+                        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}'
+                )
         })
         .take(max_chars)
         .collect()
@@ -421,6 +436,14 @@ impl ToastQueue {
     }
 
     pub fn offer(&mut self, n: &Notification, now_unix: i64) -> ToastDecision {
+        // A spoof-only (or blank) app/title cleans to nothing:
+        // a blank banner is dropped whole, never shown, queued
+        // or coalesced over a real toast's title.
+        let clean_app = bounded_display(&n.app, MAX_TOAST_APP_CHARS);
+        let clean_title = bounded_display(&n.title, MAX_TOAST_TITLE_CHARS);
+        if clean_app.trim().is_empty() || clean_title.trim().is_empty() {
+            return ToastDecision::Dropped;
+        }
         if self.do_not_disturb && n.urgency != Urgency::Critical {
             return ToastDecision::SuppressedDnd;
         }
@@ -428,20 +451,20 @@ impl ToastQueue {
         // (critical always gets its own banner).
         if n.urgency != Urgency::Critical {
             if let Some(toast) = self.visible.iter_mut().find(|t| {
-                t.app == bounded_display(&n.app, MAX_TOAST_APP_CHARS)
+                t.app == clean_app
                     && t.urgency != Urgency::Critical
                     && (0..=COALESCE_WINDOW_SECS).contains(&now_unix.saturating_sub(t.shown_unix))
             }) {
                 toast.coalesced = toast.coalesced.saturating_add(1);
-                toast.title = bounded_display(&n.title, MAX_TOAST_TITLE_CHARS);
+                toast.title = clean_title.clone();
                 toast.notification_id = n.id;
                 return ToastDecision::Coalesced;
             }
         }
         let toast = Toast {
             notification_id: n.id,
-            app: bounded_display(&n.app, MAX_TOAST_APP_CHARS),
-            title: bounded_display(&n.title, MAX_TOAST_TITLE_CHARS),
+            app: clean_app,
+            title: clean_title,
             urgency: n.urgency,
             shown_unix: now_unix,
             coalesced: 0,
@@ -890,5 +913,31 @@ mod proof10_tests {
         }
         text.push_str("7\t100\n");
         assert_eq!(SnoozeStore::deserialize(&text).wake_at(7), Some(100));
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    // Same shape as the `tests` module helper (private there).
+    fn notif(id: u64, app: &str, title: &str, urgency: Urgency, at: i64) -> Notification {
+        Notification::new(id, app, title, "body", urgency, at)
+    }
+
+    #[test]
+    fn proof17_spoof_only_title_toast_is_dropped() {
+        // A title made only of bidi/zero-width spoof codepoints
+        // renders as a blank banner; it must be dropped, not
+        // shown (and not queued for later either).
+        let mut queue = ToastQueue::new();
+        let n = notif(1, "Mail", "\u{202e}\u{200b}", Urgency::Normal, 0);
+        assert_eq!(
+            queue.offer(&n, 100),
+            ToastDecision::Dropped,
+            "spoof-only title was not dropped"
+        );
+        assert!(queue.visible().is_empty(), "blank toast visible");
+        assert_eq!(queue.queued_len(), 0, "blank toast queued");
     }
 }

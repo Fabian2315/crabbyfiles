@@ -2164,6 +2164,15 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             Ok(())
         }
     }
+    // Canonical decimal only (proof17): no `+` sign, no
+    // leading zeros, no negative zero -- one spelling per
+    // value, whether inline (`--now=1`) or separate.
+    fn canonical_number(v: &str) -> bool {
+        let digits = v.strip_prefix('-').unwrap_or(v);
+        !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+            && ((digits == "0" && !v.starts_with('-')) || !digits.starts_with('0'))
+    }
     while let Some(arg) = it.next() {
         count += 1;
         let (key, inline) = match arg.split_once('=') {
@@ -2191,6 +2200,17 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             };
             if v.is_empty() {
                 return Err(format!("{name} needs a non-empty value"));
+            }
+            // Inline values get the same strictness as
+            // separate ones (proof17): `--render=--demo`
+            // is a missing value, not a flag-shaped path.
+            // A lone `-` and a negative number for the
+            // numeric flags stay accepted, as separate.
+            if v.starts_with('-')
+                && v != "-"
+                && !(neg && v.len() > 1 && v[1..].chars().all(|c| c.is_ascii_digit()))
+            {
+                return Err(format!("{name} needs a value"));
             }
             Ok(v)
         };
@@ -2230,7 +2250,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 dup(seen_state, "--state")?;
                 seen_state = true;
                 let v = value(&mut it, "--state", false)?;
-                a.state = match v.to_ascii_lowercase().as_str() {
+                // Documented lowercase state names only
+                // (proof17): no case-folded aliases.
+                a.state = match v.as_str() {
                     "locked" => SeedState::Locked,
                     "pin" => SeedState::Pin,
                     "password" => SeedState::Password,
@@ -2244,6 +2266,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--offset-min" => {
                 dup(a.offset_min.is_some(), "--offset-min")?;
                 let v = value(&mut it, "--offset-min", true)?;
+                if !canonical_number(&v) {
+                    return Err(format!("--offset-min needs minutes, got {v:?}"));
+                }
                 let n: i32 = v
                     .parse()
                     .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?;
@@ -2259,6 +2284,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--now" => {
                 dup(a.now.is_some(), "--now")?;
                 let v = value(&mut it, "--now", true)?;
+                if !canonical_number(&v) {
+                    return Err(format!("--now needs Unix seconds, got {v:?}"));
+                }
                 let n: i64 = v
                     .parse()
                     .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?;
@@ -2842,5 +2870,49 @@ mod proof5_tests {
         app.activate("a11y-bogus");
         assert_eq!(std::fs::read(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    fn p(v: &[&str]) -> Result<super::Args, String> {
+        super::parse_args(v.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn proof17_args_refuse_inline_flag_values_and_noncanonical_numbers() {
+        // Canonical forms stay accepted.
+        for good in [
+            vec!["--render=x.png"],
+            vec!["--offset-min=60"],
+            vec!["--offset-min=-60"],
+            vec!["--offset-min=0"],
+            vec!["--now=1"],
+            vec!["--state=locked"],
+        ] {
+            assert!(p(&good).is_ok(), "canonical {good:?} refused");
+        }
+        // Inline values get the same strictness as separate
+        // ones: a flag-shaped render path is a missing
+        // value, numbers are canonical decimal (no sign
+        // padding, leading zeros or negative zero), and
+        // state names are the documented lowercase forms.
+        let mut accepted = Vec::new();
+        for bad in [
+            vec!["--render=--demo"],
+            vec!["--offset-min=+60"],
+            vec!["--offset-min=060"],
+            vec!["--offset-min=-0"],
+            vec!["--now=0001"],
+            vec!["--state=LOCKED"],
+        ] {
+            if p(&bad).is_ok() {
+                accepted.push(bad);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "non-canonical args accepted: {accepted:?}"
+        );
     }
 }

@@ -836,11 +836,89 @@ fn parse_dtstart(params: &str, value: &str, offset_min: i32) -> Option<(i64, boo
     ))
 }
 
+/// Parse an ICS `DURATION` value: the canonical RFC 5545
+/// subset `P<n>W`, `P[<n>D][T[<n>H][<n>M][<n>S]]` (at least
+/// one component, in order, canonical numbers with no
+/// leading zeros or sign). Year/month components, fractions,
+/// lowercase units and out-of-order/duplicate components are
+/// not this subset: `None`, and the caller drops the event
+/// rather than guessing its end. Returns seconds.
+fn parse_ics_duration(value: &str) -> Option<i64> {
+    let rest = value.trim().strip_prefix('P')?;
+    if rest.is_empty() {
+        return None;
+    }
+    // One canonical number + unit at the head of `rest`.
+    fn component<'a>(rest: &'a str) -> Option<(i64, u8, &'a str)> {
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 || (digits > 1 && rest.starts_with('0')) {
+            return None;
+        }
+        let mut n: i64 = 0;
+        for b in rest[..digits].bytes() {
+            n = n.checked_mul(10)?.checked_add(i64::from(b - b'0'))?;
+        }
+        let unit = *rest.as_bytes().get(digits)?;
+        Some((n, unit, &rest[digits + 1..]))
+    }
+    // Week form stands alone: P<n>W and nothing else.
+    if rest.ends_with('W') {
+        let (n, unit, tail) = component(rest)?;
+        if unit != b'W' || !tail.is_empty() {
+            return None;
+        }
+        return n.checked_mul(7 * 86_400);
+    }
+    let mut rest = rest;
+    let mut total: i64 = 0;
+    let mut components = 0usize;
+    let mut in_time = false;
+    let mut time_components = 0usize;
+    // Component order rank: D < H < M < S, each at most once.
+    let mut last_rank: Option<u8> = None;
+    while !rest.is_empty() {
+        if let Some(after_t) = rest.strip_prefix('T') {
+            if in_time || after_t.is_empty() {
+                return None;
+            }
+            in_time = true;
+            rest = after_t;
+            continue;
+        }
+        let (n, unit, tail) = component(rest)?;
+        let (rank, secs) = match unit {
+            b'D' if !in_time => (0, 86_400),
+            b'H' if in_time => (1, 3_600),
+            b'M' if in_time => (2, 60),
+            b'S' if in_time => (3, 1),
+            _ => return None,
+        };
+        if last_rank.is_some_and(|last| rank <= last) {
+            return None;
+        }
+        last_rank = Some(rank);
+        total = total.checked_add(n.checked_mul(secs)?)?;
+        components += 1;
+        if in_time {
+            time_components += 1;
+        }
+        rest = tail;
+    }
+    if components == 0 || (in_time && time_components == 0) {
+        return None;
+    }
+    Some(total)
+}
+
 /// Parse an `.ics` file for the next upcoming events.
 /// Cancelled events are dropped; recurring series and
 /// named-TZID events are counted, not guessed (see module
 /// docs). An event that started within the last hour still
-/// counts as upcoming (it may be in progress).
+/// counts as upcoming (it may be in progress), unless its
+/// `DTEND`/`DURATION` says it already ended. Events sharing
+/// one `UID` are conflicting identity evidence and are all
+/// dropped (a cancelled event must not be resurrected by a
+/// live twin, nor a live one listed twice).
 pub fn parse_calendar_ics(
     text: &str,
     now_unix: i64,
@@ -913,10 +991,16 @@ pub fn parse_calendar_ics(
     if in_calendar {
         return Err("ics: unterminated VCALENDAR".into());
     }
-    let mut upcoming: Vec<UpcomingEvent> = Vec::new();
-    let mut recurring_series = 0usize;
-    let mut tz_unresolved = 0usize;
-    let mut total_events = 0usize;
+    // Per-event outcomes are collected first so duplicate
+    // UIDs can drop every twin, including one already seen.
+    struct EventOutcome {
+        uid: Option<String>,
+        counted: bool,
+        recurring: bool,
+        tz_unresolved: bool,
+        upcoming: Option<UpcomingEvent>,
+    }
+    let mut outcomes: Vec<EventOutcome> = Vec::new();
     let mut in_event = false;
     let mut title = String::new();
     let mut start: Option<(i64, bool)> = None;
@@ -928,6 +1012,10 @@ pub fn parse_calendar_ics(
     let mut rrule_seen = false;
     let mut end: Option<(i64, bool)> = None;
     let mut end_seen = false;
+    let mut duration_secs: Option<i64> = None;
+    let mut duration_seen = false;
+    let mut uid: Option<String> = None;
+    let mut uid_seen = false;
     // Subcomponent nesting inside a VEVENT (VALARM etc.):
     // nested fields are the subcomponent's, not the event's.
     let mut nested = 0usize;
@@ -949,6 +1037,10 @@ pub fn parse_calendar_ics(
             rrule_seen = false;
             end = None;
             end_seen = false;
+            duration_secs = None;
+            duration_seen = false;
+            uid = None;
+            uid_seen = false;
             nested = 0;
             ambiguous = false;
             continue;
@@ -975,39 +1067,54 @@ pub fn parse_calendar_ics(
             if in_event && nested > 0 {
                 return Err("ics: VEVENT closed inside a subcomponent".into());
             }
-            if in_event && !cancelled {
-                total_events += 1;
-                if recurring && !ambiguous {
-                    recurring_series += 1;
-                } else if let Some((start_unix, all_day)) = start.filter(|_| !ambiguous) {
-                    // All-day events start at local midnight and
-                    // stay upcoming through their day; the
-                    // one-hour in-progress grace hid them by
-                    // mid-morning. Ambiguous events stay excluded.
-                    let grace = if all_day { 86_400 } else { 3600 };
-                    // An event whose DTEND has passed (or
-                    // precedes its start) is over, however
-                    // recent its start (proof16).
-                    let ended = end
-                        .is_some_and(|(end_unix, _)| end_unix <= now_unix || end_unix < start_unix);
-                    if !ended && start_unix >= now_unix.saturating_sub(grace) {
-                        upcoming.push(UpcomingEvent {
-                            title: if title.is_empty() {
-                                "Untitled event".into()
-                            } else {
-                                title.clone()
-                            },
-                            start_unix,
-                            all_day,
-                        });
+            if in_event {
+                let mut outcome = EventOutcome {
+                    uid: uid.clone(),
+                    counted: !cancelled,
+                    recurring: false,
+                    tz_unresolved: false,
+                    upcoming: None,
+                };
+                if outcome.counted {
+                    if recurring && !ambiguous {
+                        outcome.recurring = true;
+                    } else if let Some((start_unix, all_day)) = start.filter(|_| !ambiguous) {
+                        // All-day events start at local midnight and
+                        // stay upcoming through their day; the
+                        // one-hour in-progress grace hid them by
+                        // mid-morning.
+                        let grace = if all_day { 86_400 } else { 3600 };
+                        // An event whose end (DTEND, or DTSTART +
+                        // DURATION) has passed or precedes its
+                        // start is over, however recent its start
+                        // (proof16/17). DTEND and DURATION never
+                        // coexist here: together they dropped the
+                        // event as conflicting evidence.
+                        let effective_end = end
+                            .map(|(end_unix, _)| end_unix)
+                            .or_else(|| duration_secs.map(|d| start_unix.saturating_add(d)));
+                        let ended = effective_end
+                            .is_some_and(|end_unix| end_unix <= now_unix || end_unix < start_unix);
+                        if !ended && start_unix >= now_unix.saturating_sub(grace) {
+                            outcome.upcoming = Some(UpcomingEvent {
+                                title: if title.is_empty() {
+                                    "Untitled event".into()
+                                } else {
+                                    title.clone()
+                                },
+                                start_unix,
+                                all_day,
+                            });
+                        }
+                    } else {
+                        // No DTSTART, unparseable/TZID start, or
+                        // ambiguous duplicate: counted
+                        // unresolved, never silently dropped.
+                        let _ = start_seen;
+                        outcome.tz_unresolved = true;
                     }
-                } else {
-                    // No DTSTART, an unparseable/TZID start, or a
-                    // duplicate SUMMARY: counted unresolved, never
-                    // silently dropped or last-wins guessed.
-                    let _ = start_seen;
-                    tz_unresolved += 1;
                 }
+                outcomes.push(outcome);
             }
             in_event = false;
             continue;
@@ -1051,6 +1158,11 @@ pub fn parse_calendar_ics(
             }
             "DTEND" if !end_seen => {
                 end_seen = true;
+                if duration_seen {
+                    // DTEND and DURATION together are
+                    // conflicting evidence (proof17).
+                    cancelled = true;
+                }
                 end = parse_dtstart(params, value, offset_min);
                 if end.is_none() {
                     // Present but unparseable end is
@@ -1064,6 +1176,40 @@ pub fn parse_calendar_ics(
             }
             // Duplicate DTEND is conflicting evidence.
             "DTEND" => {
+                cancelled = true;
+                ambiguous = true;
+            }
+            "DURATION" if !duration_seen => {
+                duration_seen = true;
+                if end_seen {
+                    cancelled = true;
+                    ambiguous = true;
+                }
+                match parse_ics_duration(value) {
+                    Some(secs) => duration_secs = Some(secs),
+                    // Present but invalid duration is
+                    // incoherent evidence: drop the event
+                    // rather than guess it is still running.
+                    None => cancelled = true,
+                }
+            }
+            // Duplicate DURATION is conflicting evidence.
+            "DURATION" => {
+                cancelled = true;
+                ambiguous = true;
+            }
+            "UID" if !uid_seen => {
+                uid_seen = true;
+                let value = value.trim();
+                // An empty UID is no identity, not an identity
+                // every such event shares.
+                if !value.is_empty() {
+                    uid = Some(value.to_string());
+                }
+            }
+            // Duplicate UID field within one event is
+            // conflicting identity evidence.
+            "UID" => {
                 cancelled = true;
                 ambiguous = true;
             }
@@ -1093,6 +1239,44 @@ pub fn parse_calendar_ics(
     }
     if in_event {
         return Err("ics: unterminated VEVENT".into());
+    }
+    // Duplicate UID across events (proof17): drop every
+    // event carrying it, counted or not, so a cancelled
+    // event cannot be resurrected by a live twin and a live
+    // event is never listed twice.
+    let mut seen_uids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut duplicate_uids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for outcome in &outcomes {
+        if let Some(uid) = &outcome.uid {
+            if !seen_uids.insert(uid.as_str()) {
+                duplicate_uids.insert(uid.clone());
+            }
+        }
+    }
+    let mut upcoming: Vec<UpcomingEvent> = Vec::new();
+    let mut recurring_series = 0usize;
+    let mut tz_unresolved = 0usize;
+    let mut total_events = 0usize;
+    for outcome in outcomes {
+        if outcome
+            .uid
+            .as_deref()
+            .is_some_and(|uid| duplicate_uids.contains(uid))
+        {
+            continue;
+        }
+        if outcome.counted {
+            total_events += 1;
+            if outcome.recurring {
+                recurring_series += 1;
+            }
+            if outcome.tz_unresolved {
+                tz_unresolved += 1;
+            }
+            if let Some(event) = outcome.upcoming {
+                upcoming.push(event);
+            }
+        }
     }
     upcoming.sort_by(|a, b| a.start_unix.cmp(&b.start_unix).then(a.title.cmp(&b.title)));
     upcoming.truncate(3);
@@ -1742,5 +1926,70 @@ mod proof16_tests {
                 "{note:?} loaded clean"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    const NOW: i64 = 1_797_372_330;
+    const OFFSET: i32 = -300;
+
+    #[test]
+    fn proof17_ics_duration_ended_duplicate_or_with_dtend_not_upcoming() {
+        // Still running via DURATION: stays upcoming.
+        let running = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Live\n\
+            DTSTART:20261215T220000Z\nDURATION:PT1H\nEND:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(running, NOW, OFFSET).expect("calendar");
+        assert_eq!(out.upcoming.len(), 1, "running event lost: {out:?}");
+        // Started 35 min ago (inside the in-progress grace)
+        // but its DURATION already elapsed: not upcoming.
+        let ended = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Done\n\
+            DTSTART:20261215T213000Z\nDURATION:PT1M\nEND:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(ended, NOW, OFFSET).expect("calendar");
+        assert!(out.upcoming.is_empty(), "duration-ended upcoming: {out:?}");
+        // Duplicate DURATION is conflicting evidence: drop.
+        let dup = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Dup\n\
+            DTSTART:20261220T120000Z\nDURATION:PT1H\nDURATION:PT2H\n\
+            END:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(dup, NOW, OFFSET).expect("calendar");
+        assert!(
+            out.upcoming.is_empty(),
+            "duplicate DURATION upcoming: {out:?}"
+        );
+        // DTEND and DURATION together are conflicting: drop.
+        let both = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Both\n\
+            DTSTART:20261220T120000Z\nDTEND:20261220T130000Z\nDURATION:PT1H\n\
+            END:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(both, NOW, OFFSET).expect("calendar");
+        assert!(out.upcoming.is_empty(), "DTEND+DURATION upcoming: {out:?}");
+    }
+
+    #[test]
+    fn proof17_ics_duplicate_uid_never_double_or_resurrected() {
+        // A cancelled and a live event sharing one UID: the
+        // cancellation must not be resurrected by its twin.
+        let cancelled_twin = "BEGIN:VCALENDAR\n\
+            BEGIN:VEVENT\nUID:proof17-shared\nSUMMARY:Gone\n\
+            DTSTART:20261220T120000Z\nSTATUS:CANCELLED\nEND:VEVENT\n\
+            BEGIN:VEVENT\nUID:proof17-shared\nSUMMARY:Gone\n\
+            DTSTART:20261220T120000Z\nEND:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(cancelled_twin, NOW, OFFSET).expect("calendar");
+        assert!(
+            out.upcoming.is_empty(),
+            "cancelled UID resurrected by live twin: {out:?}"
+        );
+        // Two live events sharing one UID are one event, not
+        // two upcoming entries.
+        let live_twins = "BEGIN:VCALENDAR\n\
+            BEGIN:VEVENT\nUID:proof17-shared\nSUMMARY:Meet\n\
+            DTSTART:20261220T120000Z\nEND:VEVENT\n\
+            BEGIN:VEVENT\nUID:proof17-shared\nSUMMARY:Meet\n\
+            DTSTART:20261220T120000Z\nEND:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(live_twins, NOW, OFFSET).expect("calendar");
+        assert!(
+            out.upcoming.len() <= 1,
+            "duplicate UID listed twice: {out:?}"
+        );
     }
 }

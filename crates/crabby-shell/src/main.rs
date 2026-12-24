@@ -27424,45 +27424,49 @@ fn main() {
         // QA seed: workspaces + Alt-Tab + toast with actions.
         track_window(
             &mut shell.workspaces,
-            1,
+            101,
             "Files - Documents",
             "crabbyfiles",
             Some(0),
         );
-        track_window(&mut shell.workspaces, 2, "Terminal", "xterm", Some(0));
+        track_window(&mut shell.workspaces, 102, "Terminal", "xterm", Some(0));
         track_window(
             &mut shell.workspaces,
-            3,
+            103,
             "Browser - CrabbyFiles",
             "firefox",
             Some(1),
         );
-        let _ = shell.workspaces.apply(WindowAction::Focus { id: 1 }, false);
         let _ = shell
             .workspaces
-            .apply(WindowAction::SetUrgent { id: 3 }, false);
+            .apply(WindowAction::Focus { id: 101 }, false);
+        let _ = shell
+            .workspaces
+            .apply(WindowAction::SetUrgent { id: 103 }, false);
         if std::env::var("CRABBY_SHELL_VIEW").as_deref() == Ok("alttab") {
             // Richer strip seed: same-app pair, minimized and
             // urgent windows, sticky window, second workspace.
             track_window(
                 &mut shell.workspaces,
-                4,
+                104,
                 "Files - Downloads",
                 "crabbyfiles",
                 Some(0),
             );
-            track_window(&mut shell.workspaces, 5, "Mail - Inbox", "mail", None);
+            track_window(&mut shell.workspaces, 105, "Mail - Inbox", "mail", None);
             track_window(
                 &mut shell.workspaces,
-                6,
+                106,
                 "Notes - Release plan",
                 "editor",
                 Some(1),
             );
             let _ = shell
                 .workspaces
-                .apply(WindowAction::Minimize { id: 6 }, false);
-            let _ = shell.workspaces.apply(WindowAction::Focus { id: 1 }, false);
+                .apply(WindowAction::Minimize { id: 106 }, false);
+            let _ = shell
+                .workspaces
+                .apply(WindowAction::Focus { id: 101 }, false);
             shell.begin_switcher(false, false, None);
             if let Ok(filter) = std::env::var("CRABBY_SWITCHER_FILTER") {
                 for c in filter.chars() {
@@ -29248,24 +29252,26 @@ mod layout_tests {
         let mut shell = Shell::new(View::Desktop);
         track_window(
             &mut shell.workspaces,
-            1,
+            101,
             "Files - Home",
             "crabbyfiles",
             Some(0),
         );
-        track_window(&mut shell.workspaces, 2, "Terminal", "terminal", Some(0));
+        track_window(&mut shell.workspaces, 102, "Terminal", "terminal", Some(0));
         track_window(
             &mut shell.workspaces,
-            3,
+            103,
             "Files - Downloads",
             "crabbyfiles",
             Some(0),
         );
-        let _ = shell.workspaces.apply(WindowAction::Focus { id: 1 }, false);
+        let _ = shell
+            .workspaces
+            .apply(WindowAction::Focus { id: 101 }, false);
         shell.begin_switcher(false, false, None);
         let session = shell.alt_tab.as_ref().expect("strip open");
         assert!(session.strip_shown());
-        assert_eq!(session.selected_tile().unwrap().window_id, 3);
+        assert_eq!(session.selected_tile().unwrap().window_id, 103);
         let layout = StripLayout::for_session(session, 1280.0, 800.0);
         let chips = switcher_chips(&layout);
         assert_eq!(chips.len(), 5);
@@ -29283,11 +29289,11 @@ mod layout_tests {
         shell.switcher_key(SwitcherKey::Escape);
         assert_eq!(shell.alt_tab.as_ref().unwrap().tiles().len(), 3);
         shell.switcher_key(SwitcherKey::Char('m'));
-        assert!(shell.workspaces.get(3).unwrap().minimized);
+        assert!(shell.workspaces.get(103).unwrap().minimized);
         assert!(shell.alt_tab.is_some(), "strip stays open");
         shell.switcher_key(SwitcherKey::Enter);
         assert!(shell.alt_tab.is_none());
-        assert_eq!(shell.workspaces.focused(), Some(3));
+        assert_eq!(shell.workspaces.focused(), Some(103));
         shell.begin_switcher(false, true, Some(SwitcherScope::App));
         let session = shell.alt_tab.as_ref().expect("app strip");
         assert_eq!(session.scope(), SwitcherScope::App);
@@ -29299,9 +29305,11 @@ mod layout_tests {
     #[test]
     fn multitasking_prefs_drive_switcher() {
         let mut shell = Shell::new(View::Desktop);
-        track_window(&mut shell.workspaces, 1, "Zeta", "beta", Some(0));
-        track_window(&mut shell.workspaces, 2, "Alpha", "alpha", Some(0));
-        let _ = shell.workspaces.apply(WindowAction::Focus { id: 1 }, false);
+        track_window(&mut shell.workspaces, 101, "Zeta", "crabbyfiles", Some(0));
+        track_window(&mut shell.workspaces, 103, "Alpha", "crabbyfiles", Some(0));
+        let _ = shell
+            .workspaces
+            .apply(WindowAction::Focus { id: 101 }, false);
         // Thumbnails off + alphabetical + no wrap, as stored
         // by Settings overrides.
         shell.alt_tab_prefs = AltTabPrefs {
@@ -29313,7 +29321,7 @@ mod layout_tests {
         shell.begin_switcher(false, false, None);
         let session = shell.alt_tab.as_ref().expect("strip open");
         assert!(!session.prefs().show_thumbnails);
-        assert_eq!(session.tiles()[0].window_id, 2, "alphabetical first");
+        assert_eq!(session.tiles()[0].window_id, 103, "alphabetical first");
         let gate = switcher::thumbnail_availability_for(
             switcher::probe_thumbnail_channel(switcher::ThumbnailProbe {
                 wayland_display: true,
@@ -29374,10 +29382,18 @@ mod layout_tests {
     #[test]
     fn external_edit_resizes_open_strip_live() {
         let mut shell = Shell::new(View::Desktop);
-        track_window(&mut shell.workspaces, 1, "Files", "crabbyfiles", Some(0));
-        track_window(&mut shell.workspaces, 2, "Terminal", "terminal", Some(0));
-        track_window(&mut shell.workspaces, 3, "Mail", "mail", Some(0));
-        let _ = shell.workspaces.apply(WindowAction::Focus { id: 1 }, false);
+        track_window(&mut shell.workspaces, 101, "Files", "crabbyfiles", Some(0));
+        track_window(&mut shell.workspaces, 102, "Terminal", "terminal", Some(0));
+        track_window(
+            &mut shell.workspaces,
+            103,
+            "Files - Downloads",
+            "crabbyfiles",
+            Some(0),
+        );
+        let _ = shell
+            .workspaces
+            .apply(WindowAction::Focus { id: 101 }, false);
         shell.viewport_w = 1280.0;
         shell.begin_switcher(false, false, None);
         let session = shell.alt_tab.as_ref().expect("strip open");

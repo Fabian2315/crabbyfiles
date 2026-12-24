@@ -313,6 +313,15 @@ impl PowerMenu {
                 .map(|deadline| now_unix > deadline)
                 .unwrap_or(false)
     }
+    /// True while a confirmation is still pending at
+    /// `now_unix`: confirming and not past its deadline.
+    /// A deadline-less legacy request stays pending (it
+    /// has no expiry to pass); an expired one is no
+    /// longer confirmable, so snapshot/diagnostics must
+    /// not report it as pending (proof17).
+    pub(crate) fn confirmation_pending(&self, now_unix: i64) -> bool {
+        matches!(self.phase, PowerPhase::Confirming(_)) && !self.confirmation_expired(now_unix)
+    }
     /// Confirm, honouring the deadline from `request_at`. An
     /// expired confirmation resets to idle and plans nothing.
     pub fn confirm_at(&mut self, now_unix: i64) -> Option<&'static str> {
@@ -682,7 +691,11 @@ impl SecureEntry {
             // of proof16's invisible-char list (soft hyphen,
             // ALM, MVS, variation selectors, CGJ, Khmer
             // inherent, tags), so this keeps both contracts.
-            CredentialKind::Password => !c.is_control() && !crabby_auth::is_format_spoof(c),
+            CredentialKind::Password => {
+                !c.is_control()
+                    && !crabby_auth::is_format_spoof(c)
+                    && !matches!(c, '\u{1d17b}'..='\u{1d182}')
+            }
         };
         if !ok || self.chars >= kind.max_len() {
             return false;
@@ -2260,6 +2273,33 @@ mod proof16_tests {
             q.locale,
             LOCALES.len() - 1,
             "backward step not from default"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_secure_entry_refuses_extra_invisible_chars() {
+        // The display sanitiser strips these invisible /
+        // filler characters; a masked credential must not
+        // accept what the screen cannot show either.
+        let mut accepted = Vec::new();
+        for cp in [
+            0x180b, 0x180c, 0x180d, 0xfff9, 0xfffa, 0xfffb, 0x1bca0, 0x1d173, 0x13430, 0xfffc,
+            0x115f, 0x1160, 0x3164, 0xffa0, 0x2800,
+        ] {
+            let c = char::from_u32(cp).unwrap();
+            let mut e = SecureEntry::new();
+            if e.push(CredentialKind::Password, c) || e.char_len() != 0 {
+                accepted.push(cp);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "invisible chars accepted into secure entry: {accepted:04x?}"
         );
     }
 }

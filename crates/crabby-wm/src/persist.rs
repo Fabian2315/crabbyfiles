@@ -796,30 +796,31 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     };
     wm.mru = clean_ids(mru, &mut report);
     wm.z_order = clean_ids(z, &mut report);
-    // Every window appears in z-order (append missing on top).
+    // Every window appears in z-order (append missing on top)
+    // and in the MRU. Each append is a repair and counted:
+    // blanked/truncated mru/z lists while windows exist are
+    // damage, never a clean restore.
     for id in &win_ids {
         if !wm.z_order.contains(id) {
             wm.z_order.push(*id);
+            report.dropped_refs += 1;
         }
         if !wm.mru.contains(id) {
             wm.mru.push(*id);
+            report.dropped_refs += 1;
         }
     }
     wm.focused = match focused {
-        Some(id)
-            if wm
-                .window(id)
-                .is_some_and(|w| w.state != WindowState::Minimized) =>
-        {
-            Some(id)
-        }
+        Some(id) if wm.window(id).is_some_and(|w| wm.is_visible(w)) => Some(id),
         Some(_) => {
-            // Missing or minimized: focus cannot rest there.
+            // Missing, minimized, or on a hidden workspace:
+            // focus cannot rest there. Repair to the most
+            // recent visible window (or none), counted.
             report.dropped_refs += 1;
-            wm.mru.iter().copied().find(|id| {
-                wm.window(*id)
-                    .is_some_and(|w| w.state != WindowState::Minimized)
-            })
+            wm.mru
+                .iter()
+                .copied()
+                .find(|id| wm.window(*id).is_some_and(|w| wm.is_visible(w)))
         }
         None => None,
     };
@@ -1512,6 +1513,76 @@ mod proof15_tests {
             assert!(
                 !report.is_clean(),
                 "{to:?} junk tokens dropped but restore reported clean"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    use crate::model::demo_wm;
+
+    #[test]
+    fn proof17_blank_mru_z_and_hidden_focus_not_clean() {
+        let wm = demo_wm();
+        let text = serialize_wm(&wm);
+        // Blanking the mru/z lists while windows exist is
+        // damage the restore repairs by re-appending every
+        // window; it must not report a clean restore.
+        let blanked: String = text
+            .lines()
+            .map(|l| {
+                if l.starts_with("mru\t") {
+                    "mru\t".to_string()
+                } else if l.starts_with("z\t") {
+                    "z\t".to_string()
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let (_back, report) = deserialize_wm(&blanked);
+        assert!(
+            !report.is_clean(),
+            "blanked mru/z restored clean: {report:?}"
+        );
+        // Focus persisted onto a hidden-workspace window is a
+        // repair, and restored focus must rest somewhere
+        // visible (or nowhere), never on the hidden window.
+        let discord = wm
+            .windows
+            .iter()
+            .find(|w| w.app == "Discord")
+            .expect("demo Discord window")
+            .id;
+        assert!(
+            !wm.is_visible(wm.window(discord).unwrap()),
+            "fixture: Discord should start hidden"
+        );
+        let refocused: String = text
+            .lines()
+            .map(|l| {
+                if l.starts_with("focused\t") {
+                    format!("focused\t{discord}")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let (back, report) = deserialize_wm(&refocused);
+        assert!(
+            !report.is_clean(),
+            "hidden-workspace focus restored clean: {report:?}"
+        );
+        if let Some(id) = back.focused {
+            assert!(
+                back.window(id).is_some_and(|w| back.is_visible(w)),
+                "restored focus on hidden window {id}"
             );
         }
     }

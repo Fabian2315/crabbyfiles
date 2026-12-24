@@ -619,13 +619,15 @@ fn config_from_json(json: Option<&Json>, kind: WidgetKind) -> Result<WidgetConfi
                 let text = t
                     .get("text")
                     .and_then(Json::as_str)
-                    .ok_or("to-do entry has no string text")?
-                    .to_string();
+                    .ok_or("to-do entry has no string text")?;
                 let done = match t.get("done") {
                     None => false,
                     Some(d) => d.as_bool().ok_or("to-do \"done\" is not a boolean")?,
                 };
-                parsed.push(TodoItem { text, done });
+                let text = crate::model::sanitised_todo_text(text);
+                if !text.is_empty() && parsed.len() < crate::model::MAX_TODOS {
+                    parsed.push(TodoItem { text, done });
+                }
             }
             cfg.todos = parsed;
         }
@@ -1481,5 +1483,44 @@ mod proof12_tests {
         ] {
             assert!(deserialize_board(text).is_err(), "accepted: {text}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_spoof_todos_do_not_crowd_out_real_todo() {
+        // Landing union: main (proof176) refuses an over-cap
+        // todos list whole as corruption, which supersedes
+        // proof17's filter-before-cap for over-cap lists; the
+        // proof17 crowd-out guard now applies within the cap
+        // (23 spoof-only to-dos before a real one at the cap).
+        let spoof = "{\"text\":\"\\u200b\"}";
+        let mut todos: Vec<&str> = vec![spoof; 96];
+        todos.push("{\"text\":\"real\"}");
+        let over_cap = format!(
+            "{{\"format\":\"crabby-widgets-board\",\"version\":1,\"widgets\":[{{\"id\":1,\"kind\":\"notes\",\"config\":{{\"todos\":[{}]}}}}]}}",
+            todos.join(",")
+        );
+        assert!(
+            deserialize_board(&over_cap).is_err(),
+            "over-cap spoof todos must refuse whole, not truncate"
+        );
+        let mut todos: Vec<&str> = vec![spoof; crate::model::MAX_TODOS - 1];
+        todos.push("{\"text\":\"real\"}");
+        let text = format!(
+            "{{\"format\":\"crabby-widgets-board\",\"version\":1,\"widgets\":[{{\"id\":1,\"kind\":\"notes\",\"config\":{{\"todos\":[{}]}}}}]}}",
+            todos.join(",")
+        );
+        let board = deserialize_board(&text).expect("board");
+        let texts: Vec<&str> = board.widgets[0]
+            .config
+            .todos
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect();
+        assert_eq!(texts, ["real"], "real to-do crowded out by spoof junk");
     }
 }

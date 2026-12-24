@@ -192,14 +192,19 @@ impl ColorSettings {
     /// defaults pointing at it, so no device is left assigned
     /// to a profile that no longer exists.
     pub fn remove(&mut self, file: &str) -> Result<IccProfile, ColorError> {
+        // Case-insensitive, matching install's uniqueness:
+        // "SRGB.ICC" is the installed "sRGB.icc". Assignments
+        // and defaults pointing at it under any case clear too.
         let idx = self
             .profiles
             .iter()
-            .position(|p| p.file == file)
+            .position(|p| p.file.eq_ignore_ascii_case(file))
             .ok_or_else(|| ColorError::UnknownProfile(file.into()))?;
         let removed = self.profiles.remove(idx);
-        self.assignments.retain(|(_, _, f)| f != file);
-        self.class_defaults.retain(|(_, f)| f != file);
+        self.assignments
+            .retain(|(_, _, f)| !f.eq_ignore_ascii_case(&removed.file));
+        self.class_defaults
+            .retain(|(_, f)| !f.eq_ignore_ascii_case(&removed.file));
         Ok(removed)
     }
 
@@ -222,7 +227,7 @@ impl ColorSettings {
         let profile = self
             .profiles
             .iter()
-            .find(|p| p.file == file)
+            .find(|p| p.file.eq_ignore_ascii_case(file))
             .ok_or_else(|| ColorError::UnknownProfile(file.into()))?;
         if profile.class != class {
             return Err(ColorError::ClassMismatch {
@@ -231,6 +236,8 @@ impl ColorSettings {
                 device_class: class,
             });
         }
+        // Store the installed spelling, not the caller's case.
+        let canonical_file = profile.file.clone();
         // Capacity check BEFORE mutating: a failed assign must
         // not destroy the device's prior assignment.
         let existing = self
@@ -243,7 +250,7 @@ impl ColorSettings {
         }
         self.assignments.retain(|(d, _, _)| d != device);
         self.assignments
-            .push((device.to_string(), class, file.to_string()));
+            .push((device.to_string(), class, canonical_file));
         Ok(())
     }
 
@@ -251,7 +258,7 @@ impl ColorSettings {
         let profile = self
             .profiles
             .iter()
-            .find(|p| p.file == file)
+            .find(|p| p.file.eq_ignore_ascii_case(file))
             .ok_or_else(|| ColorError::UnknownProfile(file.into()))?;
         if profile.class != class {
             return Err(ColorError::ClassMismatch {
@@ -260,8 +267,9 @@ impl ColorSettings {
                 device_class: class,
             });
         }
+        let canonical_file = profile.file.clone();
         self.class_defaults.retain(|(c, _)| *c != class);
-        self.class_defaults.push((class, file.to_string()));
+        self.class_defaults.push((class, canonical_file));
         Ok(())
     }
 
@@ -342,6 +350,12 @@ impl ColorSettings {
         }
         let mut s = ColorSettings::default();
         let mut skipped = 0usize;
+        // Duplicate intent/assign/default lines: first valid
+        // wins, later copies counted instead of silently
+        // re-pointing the intent, device or class default.
+        let mut seen_intent = false;
+        let mut seen_assigns: Vec<String> = Vec::new();
+        let mut seen_defaults: Vec<DeviceClass> = Vec::new();
         // Profiles first so assignments validate against them.
         for pass in 0..2 {
             for line in text.lines() {
@@ -365,13 +379,26 @@ impl ColorSettings {
                         .ok()?;
                     } else if let Some(device) = key.strip_prefix("color.assign.") {
                         let (class, file) = value.split_once(':')?;
-                        s.assign(&unesc(device), DeviceClass::from_slug(class)?, file)
+                        let device = unesc(device);
+                        if seen_assigns.contains(&device) {
+                            return None;
+                        }
+                        s.assign(&device, DeviceClass::from_slug(class)?, file)
                             .ok()?;
+                        seen_assigns.push(device);
                     } else if let Some(class) = key.strip_prefix("color.default.") {
-                        s.set_class_default(DeviceClass::from_slug(class)?, value)
-                            .ok()?;
+                        let class = DeviceClass::from_slug(class)?;
+                        if seen_defaults.contains(&class) {
+                            return None;
+                        }
+                        s.set_class_default(class, value).ok()?;
+                        seen_defaults.push(class);
                     } else if key == "color.intent" {
+                        if seen_intent {
+                            return None;
+                        }
                         s.intent = RenderingIntent::from_slug(value)?;
+                        seen_intent = true;
                     } else {
                         return None;
                     }
@@ -614,6 +641,63 @@ mod proof16_tests {
             s.effective_profile("Monitor 1", DeviceClass::Display),
             None,
             "missing default profile served"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    // Same shape as the `tests` module helper (private there).
+    fn profile(file: &str, class: DeviceClass) -> IccProfile {
+        IccProfile {
+            file: file.into(),
+            description: file.trim_end_matches(".icc").into(),
+            class,
+        }
+    }
+
+    #[test]
+    fn proof17_duplicate_intent_assign_first_wins_and_remove_case_insensitive() {
+        // Duplicate color.intent / color.assign lines: first
+        // wins and later copies are counted, instead of the
+        // second line silently re-pointing the device/intent.
+        let (s, skipped) = ColorSettings::from_text(
+            "color.profile.sRGB.icc=display:sRGB\n\
+             color.profile.Adobe.icc=display:Adobe\n\
+             color.intent=perceptual\n\
+             color.intent=saturation\n\
+             color.assign.Monitor 1=display:sRGB.icc\n\
+             color.assign.Monitor 1=display:Adobe.icc\n",
+        )
+        .unwrap();
+        assert_eq!(
+            s.intent,
+            RenderingIntent::Perceptual,
+            "duplicate intent last-won"
+        );
+        assert_eq!(
+            s.effective_profile("Monitor 1", DeviceClass::Display),
+            Some("sRGB.icc"),
+            "duplicate assign last-won"
+        );
+        assert!(skipped >= 1, "duplicates not counted: {skipped}");
+        // Install already treats file names case-insensitively;
+        // remove must find the same profile under another case
+        // (and clear assignments pointing at it).
+        let mut s = ColorSettings::default();
+        s.install(profile("sRGB.icc", DeviceClass::Display))
+            .unwrap();
+        s.assign("Monitor 1", DeviceClass::Display, "sRGB.icc")
+            .unwrap();
+        s.remove("SRGB.ICC")
+            .expect("remove missed installed profile on case");
+        assert!(s.profiles.is_empty(), "profile not removed");
+        assert_eq!(
+            s.effective_profile("Monitor 1", DeviceClass::Display),
+            None,
+            "assignment survived profile removal"
         );
     }
 }

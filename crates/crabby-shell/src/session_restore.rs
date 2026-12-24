@@ -1588,7 +1588,7 @@ mod tests {
         let mut wm = crabby_wm::Wm::new();
         let ws = wm.workspaces[0].id;
         let mon = wm.monitors[0].id;
-        for (id, app, title) in [(1u64, "editor", "A\nB"), (2, "browser", "Web")] {
+        for (id, app, title) in [(101u64, "editor", "A\nB"), (102, "browser", "Web")] {
             wm.upsert_external_window(crabby_wm::ExternalWindow {
                 id,
                 title: title.into(),
@@ -1604,7 +1604,7 @@ mod tests {
                 always_on_top: false,
             });
         }
-        wm.focus(2);
+        wm.focus(102);
         let s = capture_session_from_wm(&wm, NOW, true);
         assert_eq!(s.windows.len(), 2);
         assert!(

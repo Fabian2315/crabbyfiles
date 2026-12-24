@@ -709,6 +709,10 @@ Inter-|   Receive                                                |  Transmit
         assert!(!b.is_charging() && !b.is_full());
         // Out-of-range capacity is a broken source, not clamped
         // to a plausible-looking 100 (proof39).
+        // Over-100 capacity is refused, not clamped to a
+        // plausible full battery (proof17; this fixture
+        // previously encoded the loose clamp contract).
+        assert_eq!(parse_battery("BAT0", "Battery", "101", "Charging"), None);
         assert_eq!(parse_battery("BAT0", "Battery", "101", "Full"), None);
         // Mains adapters are not batteries; junk capacity is absent.
         assert_eq!(parse_battery("AC", "Mains", "100", "Full"), None);
@@ -1221,5 +1225,21 @@ mod proof16_tests {
             "path/bidi battery name accepted"
         );
         assert!(parse_battery("BAT0", "Battery", "50", "Full").is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_battery_capacity_over_100_refused() {
+        let full =
+            parse_battery("BAT0", "Battery", "100", "Discharging").expect("100% battery refused");
+        assert_eq!(full.percent, 100);
+        assert!(
+            parse_battery("BAT0", "Battery", "101", "Discharging").is_none(),
+            "101% capacity accepted as a real battery"
+        );
     }
 }

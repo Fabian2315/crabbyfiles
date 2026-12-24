@@ -245,15 +245,21 @@ impl WidgetConfig {
         self.title = cap(&clean_line(self.title.trim()), MAX_TITLE_CHARS);
         self.location = cap(&clean_line(self.location.trim()), MAX_LOCATION_CHARS);
         self.note = cap(&clean_note(self.note.trim()), MAX_NOTE_CHARS);
-        // Filter junk before capping: empty/spoof to-dos must
-        // not consume the budget and hide real ones. Scan is
-        // bounded well above the cap.
-        self.todos.truncate(MAX_TODOS * 16);
-        for t in &mut self.todos {
-            t.text = cap(&clean_line(t.text.trim()), MAX_TODO_CHARS);
+        // Filter junk before capping (proof17): empty/spoof
+        // to-dos must not consume the budget and hide real
+        // ones, however many precede them. Stops once the
+        // cap fills with kept to-dos.
+        let mut kept: Vec<TodoItem> = Vec::new();
+        for mut t in std::mem::take(&mut self.todos) {
+            t.text = sanitised_todo_text(&t.text);
+            if !t.text.is_empty() {
+                kept.push(t);
+                if kept.len() >= MAX_TODOS {
+                    break;
+                }
+            }
         }
-        self.todos.retain(|t| !t.text.is_empty());
-        self.todos.truncate(MAX_TODOS);
+        self.todos = kept;
         self
     }
 
@@ -284,6 +290,13 @@ impl WidgetConfig {
 /// store/agent paths apply via `WidgetConfig::sanitised`.
 pub fn sanitise_title(title: &str) -> String {
     cap(&clean_line(title.trim()), MAX_TITLE_CHARS)
+}
+
+/// Cleaned/capped form of one to-do's text: the single
+/// definition persistence, the board and the agent API's
+/// verbatim-or-refuse check all share.
+pub(crate) fn sanitised_todo_text(text: &str) -> String {
+    cap(&clean_line(text.trim()), MAX_TODO_CHARS)
 }
 
 fn cap(s: &str, max_chars: usize) -> String {
@@ -534,8 +547,17 @@ impl Board {
             .ok_or_else(|| format!("no widget with id {id}"))?;
         let mut copy = self.widgets[pos].clone();
         copy.id = self.alloc_id()?;
+        // Sanitise the copy (proof17): a forged spoof title
+        // (or note/to-dos) on the original must not be
+        // propagated into a fresh widget that then fails
+        // validate() on its own.
+        copy.config = copy.config.sanitised_for_kind(copy.kind);
         let base = copy.display_title().to_string();
-        copy.config.title = cap(&format!("{base} copy"), MAX_TITLE_CHARS);
+        // Keep the whole " copy" suffix inside the title cap
+        // so long titles stay distinguishable (and valid:
+        // no trailing-space truncation).
+        let base = cap(&base, MAX_TITLE_CHARS - " copy".len());
+        copy.config.title = format!("{} copy", base.trim_end());
         let new_id = copy.id;
         self.widgets.insert(pos + 1, copy);
         Ok(new_id)
@@ -610,7 +632,7 @@ impl Board {
         if w.config.todos.len() >= MAX_TODOS {
             return Err(format!("to-do list is full ({MAX_TODOS} items)"));
         }
-        let text = cap(&clean_line(text.trim()), MAX_TODO_CHARS);
+        let text = sanitised_todo_text(text);
         if text.is_empty() {
             return Err("to-do text is empty".into());
         }
@@ -1307,5 +1329,33 @@ mod proof108_tests {
         ] {
             assert!(is_forbidden_text_char(c), "{c:?} allowed");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_duplicate_of_spoof_titled_widget_sanitises_copy() {
+        let mut board = Board::starter();
+        let original = board.widgets[0].id;
+        board.widgets[0].config.title = "Evil\u{202e}Title".into();
+        let copy_id = board.duplicate(original).expect("duplicate");
+        let copy = board.get(copy_id).expect("copy present");
+        assert!(
+            !copy.config.title.contains('\u{202e}'),
+            "spoof char copied into duplicate title: {:?}",
+            copy.config.title
+        );
+        assert_eq!(copy.config.title, "EvilTitle copy");
+        // With the forged original gone, the copy alone must
+        // leave a board that validates.
+        board.remove(original).expect("remove original");
+        assert!(
+            board.validate().is_ok(),
+            "board with sanitised copy does not validate: {:?}",
+            board.validate()
+        );
     }
 }
