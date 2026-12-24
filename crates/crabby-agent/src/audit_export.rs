@@ -65,6 +65,11 @@ pub struct AuditFilter {
 
 impl AuditFilter {
     pub fn matches(&self, entry: &AuditEntry) -> bool {
+        let needle = self.query.to_lowercase();
+        self.matches_with_needle(entry, &needle)
+    }
+
+    fn matches_with_needle(&self, entry: &AuditEntry, needle: &str) -> bool {
         if let Some(actor) = &self.actor {
             if &entry.actor != actor {
                 return false;
@@ -96,8 +101,7 @@ impl AuditFilter {
         if self.max_seq.is_some_and(|max| entry.seq > max) {
             return false;
         }
-        if !self.query.is_empty() {
-            let needle = self.query.to_ascii_lowercase();
+        if !needle.is_empty() {
             let haystack = format!(
                 "{} {} {} {}",
                 entry.actor,
@@ -105,8 +109,8 @@ impl AuditFilter {
                 entry.outcome.label(),
                 entry.detail
             )
-            .to_ascii_lowercase();
-            if !haystack.contains(&needle) {
+            .to_lowercase();
+            if !haystack.contains(needle) {
                 return false;
             }
         }
@@ -114,7 +118,12 @@ impl AuditFilter {
     }
 
     pub fn apply<'a>(&self, entries: &'a [AuditEntry]) -> Vec<&'a AuditEntry> {
-        entries.iter().filter(|e| self.matches(e)).collect()
+        // Lowercase the needle once, not per entry.
+        let needle = self.query.to_lowercase();
+        entries
+            .iter()
+            .filter(|e| self.matches_with_needle(e, &needle))
+            .collect()
     }
 }
 
@@ -211,6 +220,27 @@ const SENSITIVE_KEYS: &[&str] = &[
     "credential",
     "credentials",
     "bearer",
+    "pass",
+    "privatekey",
+    "clientsecret",
+    "accesskey",
+    "secretkey",
+    // CamelCase squashes (the scan lowercases first, so
+    // `accessToken` arrives as `accesstoken`) and spaced
+    // prose forms: neither carried a separator the
+    // underscore/hyphen forms above could match.
+    "accesstoken",
+    "authtoken",
+    "refreshtoken",
+    "idtoken",
+    "sessionid",
+    "apitoken",
+    "api_token",
+    "api-token",
+    "api key",
+    "access key",
+    "secret key",
+    "private key",
 ];
 
 fn is_token_char(c: char) -> bool {
@@ -276,8 +306,15 @@ fn redact_credential_shapes(text: &str) -> String {
                 .iter()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
         if aws {
+            // A longer alphanumeric run is one credential,
+            // not a canonical 20-char id plus a leaked suffix.
+            let run_len = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .map(char::len_utf8)
+                .sum::<usize>();
             out.push_str("[redacted]");
-            i += 20;
+            i += run_len.max(20);
             continue;
         }
         if rest.starts_with("eyJ") {
@@ -287,9 +324,16 @@ fn redact_credential_shapes(text: &str) -> String {
                 .map(char::len_utf8)
                 .sum::<usize>();
             let body = &rest[..body_len];
-            if body_len >= 40 && body.matches('.').count() == 2 {
+            // A sentence-final period is punctuation, not a
+            // fourth segment: judge (and consume) the token
+            // without its trailing dots.
+            let token = body.trim_end_matches('.');
+            if token.len() >= 40
+                && token.matches('.').count() == 2
+                && token.split('.').all(|seg| !seg.is_empty())
+            {
                 out.push_str("[redacted]");
-                i += body_len;
+                i += token.len();
                 continue;
             }
         }
@@ -297,6 +341,101 @@ fn redact_credential_shapes(text: &str) -> String {
         out.push(c);
         i += c.len_utf8();
         let _ = bytes;
+    }
+    out
+}
+
+/// Replace PEM private-key blocks whole: the base64 body
+/// carries no sensitive key name for [`redact_key_values`]
+/// to key off, and a torn block (no END line, truncated
+/// detail) still redacts to end of text. Certificates are
+/// public material and survive.
+fn redact_pem_private_keys(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let Some(begin) = rest.find("-----BEGIN ") else {
+            out.push_str(rest);
+            break;
+        };
+        // Header is `-----BEGIN <label>-----`: the closing
+        // dashes are the next `-----` after the prefix.
+        let Some(rel) = rest[begin + 11..].find("-----") else {
+            out.push_str(rest);
+            break;
+        };
+        let header_end = begin + 11 + rel + 5;
+        let header = &rest[begin..header_end];
+        if !header.contains("PRIVATE KEY") {
+            out.push_str(&rest[..header_end]);
+            rest = &rest[header_end..];
+            continue;
+        }
+        out.push_str(&rest[..begin]);
+        out.push_str("[redacted]");
+        // Consume through the matching END line if present;
+        // an unterminated block consumes the rest (the body
+        // is the secret either way).
+        match rest[header_end..].find("-----END ") {
+            Some(rel) => {
+                let end_start = header_end + rel;
+                match rest[end_start + 9..].find("-----") {
+                    Some(rel2) => rest = &rest[end_start + 9 + rel2 + 5..],
+                    None => rest = "",
+                }
+            }
+            None => rest = "",
+        }
+    }
+    out
+}
+
+/// Replace provider token shapes that carry no key name:
+/// GitHub (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`/`github_pat_`),
+/// Slack (`xoxb-` etc.), GitLab (`glpat-`), OpenAI project
+/// keys (`sk-proj-`). A minimum body length keeps ordinary
+/// words sharing a prefix intact.
+fn redact_provider_tokens(text: &str) -> String {
+    const PREFIXES: &[(&str, usize)] = &[
+        ("github_pat_", 20),
+        ("ghp_", 20),
+        ("gho_", 20),
+        ("ghu_", 20),
+        ("ghs_", 20),
+        ("ghr_", 20),
+        ("glpat-", 20),
+        ("sk-proj-", 20),
+        ("xoxb-", 10),
+        ("xoxa-", 10),
+        ("xoxp-", 10),
+        ("xoxr-", 10),
+        ("xoxs-", 10),
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let hit = PREFIXES.iter().find(|(prefix, min_body)| {
+            rest.starts_with(prefix)
+                && rest[prefix.len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                    .count()
+                    >= *min_body
+        });
+        if let Some((prefix, _)) = hit {
+            let body_len: usize = rest[prefix.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .map(char::len_utf8)
+                .sum();
+            out.push_str("[redacted]");
+            i += prefix.len() + body_len;
+            continue;
+        }
+        let c = rest.chars().next().unwrap_or(' ');
+        out.push(c);
+        i += c.len_utf8();
     }
     out
 }
@@ -466,47 +605,46 @@ fn redact_key_values(text: &str) -> String {
 }
 
 fn redact_home_paths(text: &str) -> String {
-    let mut out = text.to_string();
-    for prefix in ["/home/", "/Users/"] {
-        loop {
-            let Some(idx) = out.find(prefix) else { break };
-            let after = &out[idx + prefix.len()..];
-            let user_len = after
-                .chars()
-                .take_while(|c| *c != '/' && !c.is_whitespace() && !matches!(c, '"' | '\'' | ','))
-                .map(char::len_utf8)
-                .sum::<usize>();
-            if user_len == 0 {
-                break;
-            }
-            out = format!("{}~{}", &out[..idx], &after[user_len..]);
-        }
-    }
-    // Windows: C:\Users\<user>\… and C:/Users/<user>/…
-    // (any drive letter, every occurrence).
-    for sep in ['\\', '/'] {
-        let needle = format!(":{sep}users{sep}");
-        loop {
-            let lower = out.to_ascii_lowercase();
-            let Some(idx) = lower.find(&needle) else {
-                break;
-            };
-            if idx < 1 {
-                break;
-            }
-            let after = &out[idx + needle.len()..];
+    // Single pass: reformatting/lowercasing the whole string
+    // per occurrence made many-home-path detail quadratic.
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let unix_prefix = ["/home/", "/Users/"]
+            .iter()
+            .find(|p| rest.starts_with(**p))
+            .map(|p| p.len());
+        // Windows C:\\Users\\<user>\\ or C:/Users/<user>/ (any drive).
+        let windows_prefix = {
+            let b = &bytes[i..];
+            let shape = b.len() >= 9
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && matches!(b[2], b'\\' | b'/')
+                && b[3..8].eq_ignore_ascii_case(b"users")
+                && matches!(b[8], b'\\' | b'/');
+            shape.then_some(9)
+        };
+        if let Some(prefix_len) = unix_prefix.or(windows_prefix) {
+            let after = &rest[prefix_len..];
             let user_len = after
                 .chars()
                 .take_while(|c| {
-                    *c != '\\' && *c != '/' && !c.is_whitespace() && !matches!(c, '"' | '\'')
+                    *c != '/' && *c != '\\' && !c.is_whitespace() && !matches!(c, '"' | '\'' | ',')
                 })
                 .map(char::len_utf8)
                 .sum::<usize>();
-            if user_len == 0 {
-                break;
+            if user_len > 0 {
+                out.push('~');
+                i += prefix_len + user_len;
+                continue;
             }
-            out = format!("{}~{}", &out[..idx - 1], &after[user_len..]);
         }
+        let c = rest.chars().next().unwrap_or(' ');
+        out.push(c);
+        i += c.len_utf8();
     }
     out
 }
@@ -515,6 +653,8 @@ fn redact_home_paths(text: &str) -> String {
 pub fn redact_text(text: &str, options: &ExportOptions) -> String {
     let mut out = text.to_string();
     if options.redact_secrets {
+        out = redact_pem_private_keys(&out);
+        out = redact_provider_tokens(&out);
         out = redact_prefixed_tokens(&out);
         out = redact_url_userinfo(&out);
         out = redact_credential_shapes(&out);
@@ -534,14 +674,22 @@ pub fn export_detail(entry: &AuditEntry, options: &ExportOptions) -> String {
         .iter()
         .any(|a| a == &entry.action_id)
     {
-        let detail = entry.detail.trim();
+        // Exact outcome-code token only (`ok`,
+        // `permission_denied`): arbitrary lowercase words
+        // are prose, and prose can carry a bare
+        // `password <value>` no key=value scan can see.
+        // No trim repair either: a padded code is not the
+        // writer's shape.
+        let detail = entry.detail.as_str();
         let code_shaped = !detail.is_empty()
             && detail.len() <= 64
-            && detail.chars().all(|c| {
-                c.is_ascii_lowercase()
-                    || c.is_ascii_digit()
-                    || matches!(c, '_' | ' ' | '(' | ')' | '-')
-            });
+            && detail
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase())
+            && detail
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
         if !code_shaped {
             return "[redacted: sensitive action detail]".into();
         }
@@ -549,25 +697,65 @@ pub fn export_detail(entry: &AuditEntry, options: &ExportOptions) -> String {
     redact_text(&entry.detail, options)
 }
 
+/// Undo ids / hashes export only in their canonical writer
+/// shapes (`undo_<32 lowercase hex>`, 64 lowercase hex).
+/// Anything else in those fields is foreign text riding an
+/// opaque-id column and must not bypass redaction. An
+/// explicit redact opt-out still exports raw, as recorded
+/// in the envelope.
+fn export_undo_id(entry: &AuditEntry, options: &ExportOptions) -> Option<String> {
+    entry.undo_id.as_ref().map(|id| {
+        let canonical = id.strip_prefix("undo_").is_some_and(|hex| {
+            hex.len() == 32
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+        if canonical || !options.redact_secrets {
+            id.clone()
+        } else {
+            "[redacted]".into()
+        }
+    })
+}
+
+fn export_hash(entry: &AuditEntry, options: &ExportOptions) -> Option<String> {
+    entry.hash.as_ref().map(|hash| {
+        let canonical = hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if canonical || !options.redact_secrets {
+            hash.clone()
+        } else {
+            "[redacted]".into()
+        }
+    })
+}
+
 fn entry_json(entry: &AuditEntry, options: &ExportOptions) -> Json {
     let mut pairs = vec![
         ("seq", Json::Num(entry.seq as f64)),
         ("unix_time", Json::Num(entry.unix_time as f64)),
         ("actor", Json::s(redact_text(&entry.actor, options))),
-        ("action", Json::s(&entry.action_id)),
+        ("action", Json::s(redact_text(&entry.action_id, options))),
         ("outcome", Json::s(entry.outcome.label())),
         ("detail", Json::s(export_detail(entry, options))),
     ];
     if options.include_undo_id {
         pairs.push((
             "undo_id",
-            entry.undo_id.as_ref().map(Json::s).unwrap_or(Json::Null),
+            export_undo_id(entry, options)
+                .map(Json::s)
+                .unwrap_or(Json::Null),
         ));
     }
     if options.include_hash {
         pairs.push((
             "hash",
-            entry.hash.as_ref().map(Json::s).unwrap_or(Json::Null),
+            export_hash(entry, options)
+                .map(Json::s)
+                .unwrap_or(Json::Null),
         ));
     }
     Json::obj(pairs)
@@ -578,6 +766,12 @@ fn entry_json(entry: &AuditEntry, options: &ExportOptions) -> Json {
 /// humans and auditors.
 pub fn pretty_json(value: &Json) -> String {
     fn write(value: &Json, indent: usize, out: &mut String) {
+        if indent > 128 {
+            // Programmatically deep value: compact form is
+            // iterative and cannot stack-overflow.
+            out.push_str(&value.to_string_compact());
+            return;
+        }
         match value {
             Json::Arr(items) if !items.is_empty() => {
                 out.push_str("[\n");
@@ -795,7 +989,24 @@ pub fn export_entries(
                 ("home_paths_redacted", Json::Bool(options.redact_home_paths)),
                 ("entries_total", Json::Num(entries.len() as f64)),
                 ("entries_exported", Json::Num(selected.len() as f64)),
-                ("summary", summarize(selected.iter().copied()).to_json()),
+                ("summary", {
+                    // Summary names are entry fields too: an
+                    // actor/action carrying a credential shape
+                    // must not bypass per-entry redaction here.
+                    let mut summary = summarize(selected.iter().copied());
+                    let redact_names = |names: Vec<(String, usize)>| {
+                        let mut merged: BTreeMap<String, usize> = BTreeMap::new();
+                        for (name, count) in names {
+                            *merged.entry(redact_text(&name, options)).or_default() += count;
+                        }
+                        let mut v: Vec<(String, usize)> = merged.into_iter().collect();
+                        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        v
+                    };
+                    summary.by_actor = redact_names(summary.by_actor);
+                    summary.by_app = redact_names(summary.by_app);
+                    summary.to_json()
+                }),
                 (
                     "entries",
                     Json::Arr(selected.iter().map(|e| entry_json(e, options)).collect()),
@@ -812,7 +1023,36 @@ fn csv_cell(raw: &str) -> String {
     // = + - @ (or tab/CR before them) executes as a formula
     // in Excel/Sheets. Audit detail is agent-influenced, so
     // neutralise with a leading apostrophe.
-    let trimmed = raw.trim_start_matches(['\t', '\r']);
+    // Unicode spaces/BOM/zero-width before a formula char are
+    // stripped by some spreadsheet importers too.
+    let trimmed = raw.trim_start_matches(|c: char| {
+        c.is_whitespace()
+            || (c as u32 & 0xffff) >= 0xfffe
+            || matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{034f}'
+                    | '\u{061c}'
+                    | '\u{115f}'
+                    | '\u{1160}'
+                    | '\u{17b4}'
+                    | '\u{17b5}'
+                    | '\u{180b}'..='\u{180f}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{2800}'
+                    | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{feff}'
+                    | '\u{ffa0}'
+                    | '\u{fff9}'..='\u{fffc}'
+                    | '\u{1bca0}'..='\u{1bca3}'
+                    | '\u{1d173}'..='\u{1d17a}'
+                    | '\u{e0000}'..='\u{e007f}'
+                    | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+            )
+    });
     let guarded = if trimmed.starts_with(['=', '+', '-', '@', '|', '%']) {
         format!("'{raw}")
     } else {
@@ -829,24 +1069,24 @@ fn export_csv(selected: &[&AuditEntry], options: &ExportOptions) -> String {
     let mut out = String::from("seq,unix_time,actor,action,outcome,detail,undo_id,hash\r\n");
     for entry in selected {
         let undo = if options.include_undo_id {
-            entry.undo_id.as_deref().unwrap_or("")
+            export_undo_id(entry, options).unwrap_or_default()
         } else {
-            ""
+            String::new()
         };
         let hash = if options.include_hash {
-            entry.hash.as_deref().unwrap_or("")
+            export_hash(entry, options).unwrap_or_default()
         } else {
-            ""
+            String::new()
         };
         let cells = [
             entry.seq.to_string(),
             entry.unix_time.to_string(),
             redact_text(&entry.actor, options),
-            entry.action_id.clone(),
+            redact_text(&entry.action_id, options),
             entry.outcome.label().to_string(),
             export_detail(entry, options),
-            undo.to_string(),
-            hash.to_string(),
+            undo,
+            hash,
         ];
         out.push_str(
             &cells
@@ -1229,6 +1469,34 @@ mod tests {
     }
 
     #[test]
+    fn proof69_csv_unicode_ws_formula_and_unicode_filter() {
+        for cell in [
+            "\u{feff}=2+2",
+            "\u{00a0}=2+2",
+            "\u{200b}@SUM(A1)",
+            "\u{2028}+2+2",
+        ] {
+            let out = csv_cell(cell);
+            assert!(out.starts_with('\''), "{cell:?} -> {out:?}");
+        }
+        let entry = AuditEntry {
+            seq: 1,
+            unix_time: 1,
+            actor: "\u{00c4}gent".into(),
+            action_id: "files.list".into(),
+            outcome: AuditOutcome::Completed,
+            detail: "ok".into(),
+            undo_id: None,
+            hash: None,
+        };
+        let filter = AuditFilter {
+            query: "\u{00e4}gent".into(),
+            ..Default::default()
+        };
+        assert!(filter.matches(&entry), "unicode case-insensitive query");
+    }
+
+    #[test]
     fn redacts_flag_style_and_hyphenated_secrets() {
         for (input, leaked) in [
             ("run --password hunter2secret now", "hunter2secret"),
@@ -1281,6 +1549,36 @@ mod tests {
         assert!(!out.contains("p@ss"), "{out}");
         assert!(!out.contains("word#1"), "{out}");
         assert!(out.ends_with("done"), "{out}");
+    }
+
+    #[test]
+    fn proof60_redacts_pem_blocks_and_provider_tokens() {
+        // A PEM private-key block carries no sensitive key
+        // name; its base64 body must not survive export.
+        let pem = "key -----BEGIN PRIVATE KEY-----\nMIIBVAIBADANBgkqhkiG9w0BAQEFAA==\n-----END PRIVATE KEY----- done";
+        let out = redacted(pem);
+        assert!(!out.contains("MIIBVAIBADAN"), "{out}");
+        assert!(out.contains("[redacted]"), "{out}");
+        assert!(out.ends_with("done"), "{out}");
+        // Unterminated PEM (torn detail) still redacts the body.
+        let torn = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAsecretbody";
+        assert!(!redacted(torn).contains("AAAAsecretbody"));
+        // Provider token shapes with no key name.
+        for (input, leaked) in [
+            ("tok ghp_0123456789abcdefghijABCDEFGHIJ end", "ghp_0123"),
+            (
+                "tok github_pat_11ABCDEFG0aBcDeFgHiJkLmNoPqRsTuV end",
+                "github_pat_11",
+            ),
+            ("tok xoxb-1234567890-abcdefghijkl end", "xoxb-1234"),
+            ("tok glpat-0123456789abcdefghij end", "glpat-0123"),
+        ] {
+            let out = redacted(input);
+            assert!(!out.contains(leaked), "{input} -> {out}");
+            assert!(out.ends_with("end"), "{input} -> {out}");
+        }
+        // Ordinary words sharing a prefix survive.
+        assert_eq!(redacted("ghp_short word"), "ghp_short word");
     }
 
     #[test]
@@ -1541,5 +1839,167 @@ mod tests {
             3,
             "{out}"
         );
+    }
+    #[test]
+    fn proof99_csv_cell_guards_formula_after_extended_format_chars() {
+        for c in [
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180b}',
+            '\u{202e}',
+            '\u{2065}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{e0041}',
+        ] {
+            let cell = format!("{c}=2+2");
+            let out = csv_cell(&cell);
+            assert!(out.starts_with('\''), "U+{:04X}: {out:?}", c as u32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof110_tests {
+    use super::*;
+    #[test]
+    fn proof110_canonical_parity_extra_format_set() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(
+                csv_cell(&format!("{c}=1")).starts_with('\''),
+                "{c:?} formula guard bypassed"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof169_tests {
+    use super::*;
+
+    fn redacted(text: &str) -> String {
+        redact_text(text, &ExportOptions::default())
+    }
+
+    fn entry(detail: &str) -> AuditEntry {
+        AuditEntry {
+            seq: 1,
+            unix_time: 1,
+            actor: "agent".into(),
+            action_id: "terminal.execute".into(),
+            outcome: AuditOutcome::Denied,
+            detail: detail.into(),
+            undo_id: None,
+            hash: None,
+        }
+    }
+
+    #[test]
+    fn proof169_sensitive_detail_is_exact_outcome_code_only() {
+        let options = ExportOptions {
+            sensitive_actions: vec!["terminal.execute".into()],
+            ..Default::default()
+        };
+        // Arbitrary lowercase words are not an outcome code:
+        // a bare sensitive key followed by its value leaked.
+        for detail in [
+            "denied password hunter2secret",
+            "password hunter2secret",
+            " ok",
+            "ok ",
+            "denied (permission)",
+            "search-like (detail 12 chars)",
+        ] {
+            assert_eq!(
+                export_detail(&entry(detail), &options),
+                "[redacted: sensitive action detail]",
+                "{detail:?}"
+            );
+        }
+        for detail in ["ok", "permission_denied", "not_available"] {
+            assert_eq!(export_detail(&entry(detail), &options), detail);
+        }
+    }
+
+    #[test]
+    fn proof169_camelcase_and_spaced_secret_keys_redact() {
+        for (input, leaked) in [
+            ("accessToken=tok-secret-1", "tok-secret-1"),
+            ("authToken: tok-secret-2", "tok-secret-2"),
+            ("refreshToken=tok-secret-3", "tok-secret-3"),
+            ("sessionId=tok-secret-4", "tok-secret-4"),
+            ("apiToken=tok-secret-5", "tok-secret-5"),
+            ("api key=tok-secret-6", "tok-secret-6"),
+            ("\"accessToken\": \"tok-secret-7\"", "tok-secret-7"),
+        ] {
+            let out = redacted(input);
+            assert!(!out.contains(leaked), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn proof169_jwt_sentence_period_and_long_aws_run_redact_whole() {
+        let jwt = format!(
+            "jwt eyJ{}.eyJ{}.{} end",
+            "a".repeat(20),
+            "b".repeat(20),
+            "c".repeat(10)
+        );
+        let jwt = jwt.replace(" end", ".");
+        let out = redacted(&jwt);
+        assert!(!out.contains("eyJ"), "{out}");
+        assert!(!out.contains(&"c".repeat(10)), "{out}");
+        // Longer than the canonical 20-char AWS id: the whole
+        // alphanumeric run is the credential, not a 20 prefix.
+        let out = redacted("key AKIAIOSFODNN7EXAMPLEEXTRA end");
+        assert!(!out.contains("EXAMPLEEXTRA"), "{out}");
+        assert!(!out.contains("AKIA"), "{out}");
+    }
+
+    #[test]
+    fn proof169_noncanonical_undo_and_hash_do_not_export_raw() {
+        let mut e = entry("ok");
+        e.undo_id = Some("undo_hunter2secret".into());
+        e.hash = Some("hunter2secret".into());
+        for format in [ExportFormat::Json, ExportFormat::Csv] {
+            let out = export_entries(
+                &[e.clone()],
+                &AuditFilter::default(),
+                format,
+                &ExportOptions::default(),
+                0,
+            );
+            assert!(!out.contains("hunter2secret"), "{format:?}: {out}");
+        }
+        // Canonical undo id / hash still export.
+        e.undo_id = Some(format!("undo_{}", "a".repeat(32)));
+        e.hash = Some("b".repeat(64));
+        let out = export_entries(
+            &[e],
+            &AuditFilter::default(),
+            ExportFormat::Json,
+            &ExportOptions::default(),
+            0,
+        );
+        assert!(out.contains(&format!("undo_{}", "a".repeat(32))), "{out}");
+        assert!(out.contains(&"b".repeat(64)), "{out}");
     }
 }

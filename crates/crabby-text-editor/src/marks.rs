@@ -23,13 +23,21 @@ pub const MAX_BOOKMARK_LABEL_CHARS: usize = 80;
 pub const MAX_JUMP_HISTORY: usize = 256;
 
 fn sanitise_label(label: &str) -> String {
+    // Bound the scan before filtering: `.filter(..).take(80)`
+    // scanned an unbounded hostile prefix looking for 80
+    // keepers (proof11).
+    // Trim before the cap: leading whitespace consumed the
+    // whole 80-char budget and stored an empty label
+    // (proof13). The scan stays bounded (proof11).
     label
         .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_BOOKMARK_LABEL_CHARS)
+        .take(MAX_BOOKMARK_LABEL_CHARS * 16)
+        .filter(|c| !crate::unicode_audit::is_display_hostile(*c))
         .collect::<String>()
         .trim()
-        .to_string()
+        .chars()
+        .take(MAX_BOOKMARK_LABEL_CHARS)
+        .collect()
 }
 
 fn shift_line(line: usize, start: usize, removed: usize, inserted: usize) -> usize {
@@ -40,7 +48,7 @@ fn shift_line(line: usize, start: usize, removed: usize, inserted: usize) -> usi
         // (or the first inserted line, same thing).
         start
     } else {
-        line - removed + inserted
+        line.saturating_sub(removed).saturating_add(inserted)
     }
 }
 
@@ -273,20 +281,30 @@ impl JumpHistory {
         let cursor = self.cursor;
         let mut kept: Vec<JumpLocation> = Vec::new();
         let mut new_cursor = None;
+        let mut kept_before = 0usize;
         for (i, entry) in self.entries.iter().enumerate() {
             if entry.line < line_count {
                 if Some(i) == cursor {
                     new_cursor = Some(kept.len());
+                }
+                if cursor.is_some_and(|c| i < c) {
+                    kept_before += 1;
                 }
                 kept.push(*entry);
             }
         }
         self.entries = kept;
         self.cursor = new_cursor.or_else(|| {
+            // Cursor entry dropped: land on the nearest
+            // surviving entry at or before it, never teleport
+            // forward to a later entry (proof13). `kept_before`
+            // counts survivors before the old cursor.
             if self.entries.is_empty() {
                 None
+            } else if kept_before > 0 {
+                Some(kept_before - 1)
             } else {
-                Some(self.entries.len() - 1)
+                Some(0)
             }
         });
     }
@@ -392,5 +410,66 @@ mod tests {
         assert_eq!(history.current().unwrap().line, MAX_JUMP_HISTORY + 49);
         // Oldest entries were dropped, back still works.
         assert!(history.back().is_some());
+    }
+    #[test]
+    fn proof4_hostile_edit_counts_saturate() {
+        let mut marks = Bookmarks::new();
+        marks.add(5, "x");
+        marks.apply_edit(0, 0, usize::MAX);
+        assert_eq!(marks.all()[0].line, usize::MAX);
+        let mut history = JumpHistory::new();
+        history.push(JumpLocation { line: 5, col: 0 });
+        history.apply_edit(0, 0, usize::MAX);
+        assert_eq!(history.current().unwrap().line, usize::MAX);
+    }
+    #[test]
+    fn proof9_bookmark_label_strips_format_spoofing() {
+        assert_eq!(sanitise_label("a\u{202e}b\u{e0041}c"), "abc");
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_label_scan_bounded_before_filtering() {
+        // Hostile chars are filtered, but the scan must be bounded:
+        // valid text after a huge hostile prefix is not reached.
+        let label = format!("{}hello", "\u{202e}".repeat(100_000));
+        let mut marks = Bookmarks::new();
+        assert!(marks.add(0, &label));
+        assert_eq!(
+            marks.get(0).unwrap().label,
+            "",
+            "unbounded scan reached text past hostile flood"
+        );
+        let mut marks = Bookmarks::new();
+        assert!(marks.add(0, "  hello\u{202e}world  "));
+        assert_eq!(marks.get(0).unwrap().label, "helloworld");
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_jump_clamp_cursor_stays_at_or_before() {
+        let mut history = JumpHistory::new();
+        for line in [5, 100, 6] {
+            history.push(JumpLocation { line, col: 0 });
+        }
+        assert_eq!(history.back().unwrap().line, 100);
+        history.clamp_to(50);
+        assert_eq!(
+            history.current().map(|l| l.line),
+            Some(5),
+            "cursor teleported to a later entry"
+        );
+    }
+    #[test]
+    fn proof13_label_cap_not_consumed_by_leading_space() {
+        let mut marks = Bookmarks::new();
+        assert!(marks.add(0, &format!("{}hello", " ".repeat(80))));
+        assert_eq!(marks.get(0).unwrap().label, "hello");
     }
 }

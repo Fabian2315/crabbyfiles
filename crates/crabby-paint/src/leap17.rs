@@ -163,8 +163,12 @@ fn field_ok(field: &[f32], width: usize, height: usize, lo: f32, hi: f32) -> boo
     field.iter().all(|&v| v.is_finite() && v >= lo && v <= hi)
 }
 
-/// Rec.601 luma in `0.0..=1.0`, alpha ignored.
+/// Rec.601 luma in `0.0..=1.0`. Fully transparent pixels
+/// are canonical transparent black (proof round 5).
 fn luma(px: u32) -> f32 {
+    if px >> 24 == 0 {
+        return 0.0;
+    }
     let r = ((px >> 16) & 0xff) as f32;
     let g = ((px >> 8) & 0xff) as f32;
     let b = (px & 0xff) as f32;
@@ -176,6 +180,9 @@ fn luma_field(canvas: &Canvas) -> Vec<f32> {
 }
 
 fn argb(alpha: u32, r: f32, g: f32, b: f32) -> u32 {
+    if alpha & 0xff == 0 {
+        return 0;
+    }
     let c = |v: f32| -> u32 {
         if v.is_finite() {
             (v.clamp(0.0, 1.0) * 255.0).round() as u32
@@ -371,15 +378,13 @@ impl Default for KeypointSpec {
 }
 
 impl KeypointSpec {
-    fn sanitised(self) -> Self {
-        Self {
-            octaves: self.octaves.clamp(1, MAX_KEYPOINT_OCTAVES),
-            scales_per_octave: self.scales_per_octave.clamp(1, MAX_SCALES_PER_OCTAVE),
-            base_sigma: sane(self.base_sigma, 0.8, 4.0, 1.6),
-            contrast_threshold: sane(self.contrast_threshold, 0.0, 0.5, 0.03),
-            edge_ratio: sane(self.edge_ratio, 1.0, 50.0, 10.0),
-            max_keypoints: self.max_keypoints.clamp(1, MAX_KEYPOINTS),
-        }
+    fn valid(self) -> bool {
+        (1..=MAX_KEYPOINT_OCTAVES).contains(&self.octaves)
+            && (1..=MAX_SCALES_PER_OCTAVE).contains(&self.scales_per_octave)
+            && (0.8..=4.0).contains(&self.base_sigma)
+            && (0.0..=0.5).contains(&self.contrast_threshold)
+            && (1.0..=50.0).contains(&self.edge_ratio)
+            && (1..=MAX_KEYPOINTS).contains(&self.max_keypoints)
     }
 }
 
@@ -495,10 +500,9 @@ fn dominant_orientations(
 /// orientation assignment. Strongest (largest |response|)
 /// first, deterministic tie-breaking.
 pub fn detect_keypoints(canvas: &Canvas, spec: KeypointSpec) -> Option<Vec<Keypoint>> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !spec.valid() {
         return None;
     }
-    let spec = spec.sanitised();
     let (width, height) = dims(canvas);
     if width < 8 || height < 8 {
         return Some(Vec::new());
@@ -723,12 +727,16 @@ fn descriptor_ok(d: &KeypointDescriptor) -> bool {
     }
     let mut norm2 = 0.0f64;
     for &v in &d.values {
-        if !v.is_finite() || v.abs() > 1.0 {
+        // Histogram descriptors are non-negative and
+        // (after normalise-clip-renormalise) near unit
+        // norm; an all-zero flat-patch descriptor matched
+        // itself at distance 0 (proof round 13).
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
             return false;
         }
         norm2 += v as f64 * v as f64;
     }
-    norm2 <= 1.02
+    (0.25..=1.02).contains(&norm2)
 }
 
 /// Compute SIFT-like descriptors for keypoints on a canvas.
@@ -823,6 +831,14 @@ pub fn describe_keypoints(
             *v = v.min(0.2);
         }
         normalise(&mut values);
+        // A flat patch yields the all-zero descriptor
+        // descriptor_ok refuses to match: the producer
+        // must not emit what its own validator rejects
+        // (proof round 15). Refuse the whole call, as
+        // with forged keypoints.
+        if values.iter().all(|&v| v == 0.0) {
+            return None;
+        }
         out.push(KeypointDescriptor {
             keypoint: *kp,
             values,
@@ -878,7 +894,9 @@ pub fn match_descriptors(
     if !query.iter().all(descriptor_ok) || !train.iter().all(descriptor_ok) {
         return None;
     }
-    let ratio = sane(ratio, 0.5, 0.99, 0.75);
+    if !(0.5..=0.99).contains(&ratio) {
+        return None;
+    }
     if query.is_empty() || train.len() < 2 {
         return Some(Vec::new());
     }
@@ -1013,29 +1031,67 @@ pub fn estimate_affine(pairs: &[((f32, f32), (f32, f32))]) -> Option<AffineModel
     {
         return None;
     }
-    // Normal matrix sum of [x y 1]^T [x y 1].
+    // Centre/scale-normalise both point sets before the
+    // normal equations (proof16): absolute pivot thresholds
+    // refused exact identity at 1e-7 scale, and singular
+    // destinations (all points one place, or one line)
+    // fitted a zero linear model reported as perfect.
+    let n = pairs.len() as f64;
+    let (mut cs, mut cd) = ([0.0f64; 2], [0.0f64; 2]);
+    for &((x, y), (u, v)) in pairs {
+        cs[0] += x as f64 / n;
+        cs[1] += y as f64 / n;
+        cd[0] += u as f64 / n;
+        cd[1] += v as f64 / n;
+    }
+    let (mut ss, mut sd) = (0.0f64, 0.0f64);
+    for &((x, y), (u, v)) in pairs {
+        ss += (x as f64 - cs[0]).powi(2) + (y as f64 - cs[1]).powi(2);
+        sd += (u as f64 - cd[0]).powi(2) + (v as f64 - cd[1]).powi(2);
+    }
+    let (ss, sd) = ((ss / n).sqrt(), (sd / n).sqrt());
+    if !(ss > 0.0) || !(sd > 0.0) || !ss.is_finite() || !sd.is_finite() {
+        return None;
+    }
+    // Normal matrix sum of [x y 1]^T [x y 1] on normalised
+    // coordinates.
     let mut ata = [[0.0f64; 3]; 3];
     let mut atx = [0.0f64; 3];
     let mut aty = [0.0f64; 3];
     for &((x, y), (u, v)) in pairs {
-        let row = [x as f64, y as f64, 1.0];
+        let row = [(x as f64 - cs[0]) / ss, (y as f64 - cs[1]) / ss, 1.0];
+        let (u, v) = ((u as f64 - cd[0]) / sd, (v as f64 - cd[1]) / sd);
         for i in 0..3 {
             for j in 0..3 {
                 ata[i][j] += row[i] * row[j];
             }
-            atx[i] += row[i] * u as f64;
-            aty[i] += row[i] * v as f64;
+            atx[i] += row[i] * u;
+            aty[i] += row[i] * v;
         }
     }
     let sol_x = solve3(ata, atx)?;
     let sol_y = solve3(ata, aty)?;
+    // Singular linear part (destinations on a line) is not
+    // an affine model of the plane.
+    let det = sol_x[0] * sol_y[1] - sol_x[1] * sol_y[0];
+    let det_scale = (sol_x[0] * sol_y[1]).abs() + (sol_x[1] * sol_y[0]).abs();
+    if !det.is_finite() || det.abs() <= 1.0e-9 * det_scale.max(1.0e-300) {
+        return None;
+    }
+    let ratio = sd / ss;
+    let (a, b, d, e) = (
+        sol_x[0] * ratio,
+        sol_x[1] * ratio,
+        sol_y[0] * ratio,
+        sol_y[1] * ratio,
+    );
     let model = AffineModel {
-        a: sol_x[0] as f32,
-        b: sol_x[1] as f32,
-        c: sol_x[2] as f32,
-        d: sol_y[0] as f32,
-        e: sol_y[1] as f32,
-        f: sol_y[2] as f32,
+        a: a as f32,
+        b: b as f32,
+        c: (cd[0] + sd * sol_x[2] - a * cs[0] - b * cs[1]) as f32,
+        d: d as f32,
+        e: e as f32,
+        f: (cd[1] + sd * sol_y[2] - d * cs[0] - e * cs[1]) as f32,
     };
     if affine_ok(&model) {
         Some(model)
@@ -1067,7 +1123,9 @@ pub fn ransac_affine(
     if pairs.len() < 3 || pairs.len() > MAX_AFFINE_POINTS {
         return None;
     }
-    let iterations = iterations.clamp(1, MAX_RANSAC_ITERATIONS_17);
+    if iterations == 0 || iterations > MAX_RANSAC_ITERATIONS_17 {
+        return None;
+    }
     if !work_ok(&[iterations as usize, pairs.len()]) {
         return None;
     }
@@ -1077,7 +1135,10 @@ pub fn ransac_affine(
     {
         return None;
     }
-    let threshold = sane(threshold, 0.01, 1.0e4, 3.0) as f64;
+    if !(0.01..=1.0e4).contains(&threshold) {
+        return None;
+    }
+    let threshold = threshold as f64;
     let error = |m: &AffineModel, pair: &((f32, f32), (f32, f32))| -> f64 {
         let (x, y) = pair.0;
         let (u, v) = pair.1;
@@ -1103,8 +1164,12 @@ pub fn ransac_affine(
         let (x0, y0) = sample[0].0;
         let (x1, y1) = sample[1].0;
         let (x2, y2) = sample[2].0;
-        let area2 = ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)).abs();
-        if area2 < 1.0e-3 {
+        let area2 =
+            ((x1 - x0) as f64 * (y2 - y0) as f64 - (x2 - x0) as f64 * (y1 - y0) as f64).abs();
+        let edge_scale = ((x1 - x0) as f64)
+            .hypot((y1 - y0) as f64)
+            .max(((x2 - x0) as f64).hypot((y2 - y0) as f64));
+        if area2 <= 1.0e-9 * edge_scale * edge_scale {
             continue;
         }
         let Some(model) = estimate_affine(&sample) else {
@@ -1238,13 +1303,10 @@ impl Default for HogSpec {
 }
 
 impl HogSpec {
-    fn sanitised(self) -> Self {
-        Self {
-            cell_size: self.cell_size.clamp(2, MAX_HOG_CELL),
-            block_cells: self.block_cells.clamp(1, 4),
-            bins: self.bins.clamp(4, 18),
-            signed: self.signed,
-        }
+    fn valid(self) -> bool {
+        (2..=MAX_HOG_CELL).contains(&self.cell_size)
+            && (1..=4).contains(&self.block_cells)
+            && (4..=18).contains(&self.bins)
     }
     /// Descriptor length for a canvas, checked; `None` when the
     /// canvas holds no whole block or the product caps trip.
@@ -1309,9 +1371,23 @@ fn hog_ok(h: &HogDescriptor) -> bool {
         Some(dim) if dim == h.values.len() => {}
         _ => return false,
     }
-    h.values
+    if !h
+        .values
         .iter()
         .all(|&v| v.is_finite() && (0.0..=1.0).contains(&v))
+    {
+        return false;
+    }
+    // Producer blocks are L2-Hys normalised: each block
+    // is either exactly zero (flat cells) or near unit
+    // norm. Per-entry bounds alone accepted all-ones /
+    // all-0.2 forged blocks with norm 6 / 1.2
+    // (proof round 15).
+    let block_len = h.block_cells * h.block_cells * h.bins;
+    h.values.chunks(block_len).all(|block| {
+        let norm2: f64 = block.iter().map(|&v| v as f64 * v as f64).sum();
+        norm2 <= 1.0e-12 || (0.25..=1.02).contains(&norm2)
+    })
 }
 
 /// Raw per-cell orientation histograms, row-major cells,
@@ -1319,10 +1395,9 @@ fn hog_ok(h: &HogDescriptor) -> bool {
 /// magnitude-weighted with linear interpolation between the
 /// two nearest orientation bins.
 pub fn hog_cell_histograms(canvas: &Canvas, spec: HogSpec) -> Option<Vec<f32>> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !spec.valid() {
         return None;
     }
-    let spec = spec.sanitised();
     let (width, height) = dims(canvas);
     spec.descriptor_dim(width, height)?;
     let cells_x = width / spec.cell_size;
@@ -1369,10 +1444,9 @@ pub fn hog_cell_histograms(canvas: &Canvas, spec: HogSpec) -> Option<Vec<f32>> {
 /// Full HOG descriptor: overlapping blocks of cells, each
 /// block L2-Hys normalised (normalise, clip 0.2, renormalise).
 pub fn hog_descriptor(canvas: &Canvas, spec: HogSpec) -> Option<HogDescriptor> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !spec.valid() {
         return None;
     }
-    let spec = spec.sanitised();
     let (width, height) = dims(canvas);
     let dim = spec.descriptor_dim(width, height)?;
     let cells = hog_cell_histograms(canvas, spec)?;
@@ -1426,6 +1500,12 @@ pub fn hog_distance(a: &HogDescriptor, b: &HogDescriptor) -> Option<f64> {
     if !hog_ok(a) || !hog_ok(b) {
         return None;
     }
+    // All-zero descriptors (flat canvases) are no
+    // evidence, not a perfect match (proof round 15,
+    // mirroring the keypoint-descriptor rule).
+    if a.values.iter().all(|&v| v == 0.0) || b.values.iter().all(|&v| v == 0.0) {
+        return None;
+    }
     if (
         a.width,
         a.height,
@@ -1459,10 +1539,9 @@ pub fn hog_distance(a: &HogDescriptor, b: &HogDescriptor) -> Option<f64> {
 /// its strongest orientation bin, length scaled by relative
 /// strength, white on black at canvas size.
 pub fn render_hog(canvas: &Canvas, spec: HogSpec) -> Option<Canvas> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !spec.valid() {
         return None;
     }
-    let spec = spec.sanitised();
     let (width, height) = dims(canvas);
     spec.descriptor_dim(width, height)?;
     let cells = hog_cell_histograms(canvas, spec)?;
@@ -1638,6 +1717,32 @@ fn integral_ok(ii: &IntegralImage) -> bool {
             }
         }
     }
+    // Per-cell increments: each pixel contributes v to
+    // sum and v^2 to sq_sum with v in 0..=1, so increments
+    // lie in 0..=1 and sq_increment <= sum_increment.
+    // Without this a forged table passed monotonicity and
+    // rect_mean returned 100 for a 0..=1 field.
+    for y in 0..ii.height {
+        for x in 0..ii.width {
+            let cell = |t: &[f64]| {
+                t[(y + 1) * stride + x + 1] - t[y * stride + x + 1] - t[(y + 1) * stride + x]
+                    + t[y * stride + x]
+            };
+            let (inc, sq_inc) = (cell(&ii.sum), cell(&ii.sq_sum));
+            // Defining identity (proof16): one pixel
+            // contributes v and v^2, so sq_inc == inc^2.
+            // Tolerance covers summed-area cancellation in
+            // large genuine tables.
+            let tol = 1.0e-6 + 1.0e-9 * pixels as f64;
+            if !(-1.0e-9..=1.0 + 1.0e-9).contains(&inc)
+                || !(-1.0e-9..=1.0 + 1.0e-9).contains(&sq_inc)
+                || sq_inc > inc + 1.0e-9
+                || (sq_inc - inc * inc).abs() > tol
+            {
+                return false;
+            }
+        }
+    }
     true
 }
 
@@ -1739,20 +1844,22 @@ pub fn rect_std(ii: &IntegralImage, x: usize, y: usize, w: usize, h: usize) -> O
 /// blurred independently through three integral tables
 /// (product-capped: pixels x channels).
 pub fn box_blur_integral(canvas: &Canvas, radius: u32) -> Option<Canvas> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || radius > MAX_LOCAL_RADIUS {
         return None;
     }
-    let radius = radius.min(MAX_LOCAL_RADIUS) as usize;
+    let radius = radius as usize;
     let (width, height) = dims(canvas);
     if !work_ok(&[width * height, 3]) {
         return None;
     }
     let mut channels: Vec<Vec<f32>> = Vec::with_capacity(3);
     for shift in [16u32, 8, 0] {
+        // Premultiplied: alpha-0 stored RGB must not
+        // bleed into visible neighbours.
         let field: Vec<f32> = canvas
             .pixels
             .iter()
-            .map(|&px| ((px >> shift) & 0xff) as f32 / 255.0)
+            .map(|&px| ((px >> shift) & 0xff) as f32 / 255.0 * ((px >> 24) as f32 / 255.0))
             .collect();
         let ii = integral_from_field(&field, width, height)?;
         let mut blurred = vec![0.0f32; width * height];
@@ -1771,7 +1878,16 @@ pub fn box_blur_integral(canvas: &Canvas, radius: u32) -> Option<Canvas> {
     let pixels: Vec<u32> = (0..width * height)
         .map(|i| {
             let alpha = (canvas.pixels[i] >> 24) & 0xff;
-            argb(alpha, channels[0][i], channels[1][i], channels[2][i])
+            if alpha == 0 {
+                return 0;
+            }
+            let a = alpha as f32 / 255.0;
+            argb(
+                alpha,
+                channels[0][i] / a,
+                channels[1][i] / a,
+                channels[2][i] / a,
+            )
         })
         .collect();
     Canvas::from_pixels(width as u32, height as u32, pixels)
@@ -1795,10 +1911,10 @@ fn local_stats_ok(stats: &LocalStats) -> bool {
 
 /// Local mean/std fields for a canvas at the given radius.
 pub fn local_stats(canvas: &Canvas, radius: u32) -> Option<LocalStats> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || radius > MAX_LOCAL_RADIUS {
         return None;
     }
-    let radius = radius.min(MAX_LOCAL_RADIUS) as usize;
+    let radius = radius as usize;
     let (width, height) = dims(canvas);
     let ii = integral_image(canvas)?;
     let mut mean = vec![0.0f32; width * height];
@@ -1843,7 +1959,9 @@ pub fn local_contrast_normalize(canvas: &Canvas, radius: u32, eps: f32) -> Optio
     if !canvas_ok(canvas) {
         return None;
     }
-    let eps = sane(eps, 1.0e-4, 1.0, 0.05);
+    if !(1.0e-4..=1.0).contains(&eps) {
+        return None;
+    }
     let (width, height) = dims(canvas);
     let stats = local_stats(canvas, radius)?;
     let pixels: Vec<u32> = canvas
@@ -1852,9 +1970,15 @@ pub fn local_contrast_normalize(canvas: &Canvas, radius: u32, eps: f32) -> Optio
         .enumerate()
         .map(|(i, &px)| {
             let alpha = (px >> 24) & 0xff;
+            if alpha == 0 {
+                return 0;
+            }
             let denom = stats.std[i] + eps;
             let channel = |shift: u32| -> f32 {
-                let v = ((px >> shift) & 0xff) as f32 / 255.0;
+                // Premultiplied, matching the luma stats:
+                // stored RGB under low alpha is mostly
+                // invisible and must not drive the z-score.
+                let v = ((px >> shift) & 0xff) as f32 / 255.0 * (alpha as f32 / 255.0);
                 0.5 + 0.25 * (v - stats.mean[i]) / denom
             };
             argb(alpha, channel(16), channel(8), channel(0))
@@ -2193,10 +2317,75 @@ fn moments_ok(m: &Moments) -> bool {
     if m.mu20 < 0.0 || m.mu02 < 0.0 {
         return false;
     }
+    // Central moments of a field on an 8192-capped grid:
+    // mu20 <= m00 * 8192^2 (likewise mu02, and third-order
+    // by 8192^3). Unbounded forged mu20 = 1e308 passed and
+    // shape_stats returned infinite axes.
+    let bound2 = m.m00 * 8192.0 * 8192.0;
+    let bound3 = bound2 * 8192.0;
+    if m.mu20 > bound2
+        || m.mu02 > bound2
+        || m.mu11.abs() > bound2
+        || m.mu30.abs() > bound3
+        || m.mu03.abs() > bound3
+        || m.mu21.abs() > bound3
+        || m.mu12.abs() > bound3
+    {
+        return false;
+    }
     if m.mu11 * m.mu11 > m.mu20 * m.mu02 * (1.0 + 1.0e-6) + 1.0e-9 {
         return false;
     }
-    m.hu.iter().all(|&h| h.is_finite() && h.abs() <= 1.0e6)
+    if !m.hu.iter().all(|&h| h.is_finite() && h.abs() <= 1.0e6) {
+        return false;
+    }
+    // Cross-field identities (proof16): centroid, central
+    // moments and Hu invariants are functions of the raw
+    // moments; forged combinations (m20 = 100 with zero
+    // central moments) reported zero axes.
+    let (cx, cy) = (m.m10 / m.m00, m.m01 / m.m00);
+    let mu20 = m.m20 - cx * m.m10;
+    let mu02 = m.m02 - cy * m.m01;
+    let mu11 = m.m11 - cx * m.m01;
+    let mu30 = m.m30 - 3.0 * cx * m.m20 + 2.0 * cx * cx * m.m10;
+    let mu03 = m.m03 - 3.0 * cy * m.m02 + 2.0 * cy * cy * m.m01;
+    let mu21 = m.m21 - 2.0 * cx * m.m11 - cy * m.m20 + 2.0 * cx * cx * m.m01;
+    let mu12 = m.m12 - 2.0 * cy * m.m11 - cx * m.m02 + 2.0 * cy * cy * m.m10;
+    let eta = |mu: f64, order: f64| mu / m.m00.powf(1.0 + order / 2.0);
+    let (e20, e02, e11) = (eta(mu20, 2.0), eta(mu02, 2.0), eta(mu11, 2.0));
+    let (e30, e03, e21, e12) = (
+        eta(mu30, 3.0),
+        eta(mu03, 3.0),
+        eta(mu21, 3.0),
+        eta(mu12, 3.0),
+    );
+    let hu = [
+        e20 + e02,
+        (e20 - e02).powi(2) + 4.0 * e11 * e11,
+        (e30 - 3.0 * e12).powi(2) + (3.0 * e21 - e03).powi(2),
+        (e30 + e12).powi(2) + (e21 + e03).powi(2),
+        (e30 - 3.0 * e12) * (e30 + e12) * ((e30 + e12).powi(2) - 3.0 * (e21 + e03).powi(2))
+            + (3.0 * e21 - e03) * (e21 + e03) * (3.0 * (e30 + e12).powi(2) - (e21 + e03).powi(2)),
+        (e20 - e02) * ((e30 + e12).powi(2) - (e21 + e03).powi(2))
+            + 4.0 * e11 * (e30 + e12) * (e21 + e03),
+        (3.0 * e21 - e03) * (e30 + e12) * ((e30 + e12).powi(2) - 3.0 * (e21 + e03).powi(2))
+            - (e30 - 3.0 * e12) * (e21 + e03) * (3.0 * (e30 + e12).powi(2) - (e21 + e03).powi(2)),
+    ];
+    let close = |got: f64, want: f64| {
+        got.is_finite()
+            && want.is_finite()
+            && (got - want).abs() <= 1.0e-6 * want.abs().max(1.0) + 1.0e-9
+    };
+    close(m.centroid.0, cx)
+        && close(m.centroid.1, cy)
+        && close(m.mu20, mu20)
+        && close(m.mu02, mu02)
+        && close(m.mu11, mu11)
+        && close(m.mu30, mu30)
+        && close(m.mu03, mu03)
+        && close(m.mu21, mu21)
+        && close(m.mu12, mu12)
+        && m.hu.iter().zip(&hu).all(|(&got, &want)| close(got, want))
 }
 
 /// Moments of a weight field (values 0..=1). Zero-mass fields
@@ -2305,7 +2494,9 @@ pub fn canvas_moments(canvas: &Canvas, level: f32) -> Option<Moments> {
     if !canvas_ok(canvas) {
         return None;
     }
-    let level = sane(level, 0.0, 1.0, 0.5);
+    if !(0.0..=1.0).contains(&level) {
+        return None;
+    }
     let (width, height) = dims(canvas);
     let field: Vec<f32> = canvas
         .pixels
@@ -2452,7 +2643,9 @@ pub fn zernike_moments(
         Some(n) if n == mask.len() && n <= MAX_LEAP17_PIXELS => {}
         _ => return None,
     }
-    let max_order = max_order.min(MAX_ZERNIKE_ORDER);
+    if max_order > MAX_ZERNIKE_ORDER {
+        return None;
+    }
     let mut specs: Vec<(u32, u32, Vec<(u32, f64)>)> = Vec::new();
     for n in 0..=max_order {
         let mut m = n % 2;
@@ -2721,14 +2914,20 @@ pub fn combine_saliency(
     if !field_ok(a, width, height, 0.0, 1.0) || !field_ok(b, width, height, 0.0, 1.0) {
         return None;
     }
-    let alpha = sane(alpha, 0.0, 1.0, 0.5);
-    let mut out: Vec<f32> = a
-        .iter()
-        .zip(b.iter())
-        .map(|(x, y)| alpha * x + (1.0 - alpha) * y)
-        .collect();
-    normalise_field(&mut out);
-    Some(out)
+    // A convex combination is the combination: the old
+    // renormalisation fabricated a maximally salient
+    // pixel (max 1.0) out of near-flat fields, and a
+    // non-finite/out-of-range alpha silently became
+    // 0.5 / clamped (proof round 11).
+    if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+        return None;
+    }
+    Some(
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| alpha * x + (1.0 - alpha) * y)
+            .collect(),
+    )
 }
 
 /// One saliency fixation peak.
@@ -2753,9 +2952,13 @@ pub fn saliency_peaks(
     if !field_ok(field, width, height, 0.0, 1.0) {
         return None;
     }
-    let max_peaks = max_peaks.clamp(1, MAX_SALIENCY_PEAKS);
-    let min_distance = sane(min_distance, 0.0, 4096.0, 8.0);
-    let threshold = sane(threshold, 0.0, 1.0, 0.5);
+    if max_peaks == 0
+        || max_peaks > MAX_SALIENCY_PEAKS
+        || !(0.0..=4096.0).contains(&min_distance)
+        || !(0.0..=1.0).contains(&threshold)
+    {
+        return None;
+    }
     // Product cap: candidates x accepted peaks in suppression.
     if !work_ok(&[field.len(), max_peaks]) {
         return None;
@@ -2834,7 +3037,10 @@ pub fn saliency_crop(
     if !field_ok(field, width, height, 0.0, 1.0) {
         return None;
     }
-    let fraction = sane(area_fraction, 0.01, 1.0, 0.5);
+    if !(0.01..=1.0).contains(&area_fraction) {
+        return None;
+    }
+    let fraction = area_fraction;
     let scale = fraction.sqrt();
     let window_width = ((width as f32 * scale).round() as usize).clamp(1, width);
     let window_height = ((height as f32 * scale).round() as usize).clamp(1, height);
@@ -3018,7 +3224,7 @@ mod tests {
     }
 
     #[test]
-    fn keypoint_spec_hostile_values_are_sanitised() {
+    fn keypoint_spec_hostile_values_are_refused() {
         let canvas = disc(64, 32.0, 32.0, 10.0, 0xffff_ffff, 0xff00_0000);
         let spec = KeypointSpec {
             octaves: usize::MAX,
@@ -3028,8 +3234,7 @@ mod tests {
             edge_ratio: -5.0,
             max_keypoints: usize::MAX,
         };
-        let keypoints = detect_keypoints(&canvas, spec).unwrap();
-        assert!(keypoints.len() <= MAX_KEYPOINTS);
+        assert!(detect_keypoints(&canvas, spec).is_none());
     }
 
     #[test]
@@ -3136,7 +3341,9 @@ mod tests {
             keypoint: good,
             values,
         };
-        let valid = forged(vec![0.0; DESCRIPTOR_DIM]);
+        let mut unit_values = vec![0.0; DESCRIPTOR_DIM];
+        unit_values[0] = 1.0;
+        let valid = forged(unit_values);
         assert!(descriptor_distance(&forged(vec![1.0; DESCRIPTOR_DIM]), &valid).is_none());
         assert!(descriptor_distance(&forged(vec![0.0; 64]), &valid).is_none());
         let mut nan_values = vec![0.0; DESCRIPTOR_DIM];
@@ -3429,7 +3636,8 @@ mod tests {
                 gradient.pixels[y * 64 + x] = 0xff00_0000 | (v << 16) | (v << 8) | v;
             }
         }
-        let normalised = local_contrast_normalize(&gradient, 8, f32::NAN).unwrap();
+        let normalised = local_contrast_normalize(&gradient, 8, 0.05).unwrap();
+        assert!(local_contrast_normalize(&gradient, 8, f32::NAN).is_none());
         assert_eq!(normalised.pixels.len(), 64 * 16);
     }
 
@@ -3637,9 +3845,9 @@ mod tests {
             .collect();
         let half_moments = zernike_moments(&half, size, size, 6).unwrap();
         assert!(zernike_distance(&moments, &half_moments).unwrap() > 0.3);
-        let clamped = zernike_moments(&disc_mask, size, size, 1000).unwrap();
-        assert!(clamped.iter().all(|z| z.order <= MAX_ZERNIKE_ORDER));
-        assert!(clamped.len() <= 91);
+        assert!(zernike_moments(&disc_mask, size, size, 1000).is_none());
+        let at_cap = zernike_moments(&disc_mask, size, size, MAX_ZERNIKE_ORDER).unwrap();
+        assert!(at_cap.len() <= 91);
         let mut parity = moments.clone();
         parity[1].order = 2;
         parity[1].repetition = 1;
@@ -3682,7 +3890,10 @@ mod tests {
             assert!(dist < 18.0, "peak at {argmax:?}");
         }
         let report = saliency_report(&canvas).unwrap();
-        assert!(report.max > 0.9);
+        // Proof round 11 (chief-call): the combined field
+        // is no longer renormalised to a fabricated max
+        // of 1.0; the honest peak still clears 0.5.
+        assert!(report.max > 0.5, "{report:?}");
         assert!(report.peak.is_some());
         assert!(report.centroid.0 > 32.0, "{report:?}");
         let (cx, cy, cw, ch) = report.crop;
@@ -3704,7 +3915,7 @@ mod tests {
         assert_eq!(peaks.len(), 2);
         assert_eq!((peaks[0].x, peaks[0].y), (5, 5));
         assert_eq!((peaks[1].x, peaks[1].y), (25, 25));
-        assert!(saliency_peaks(&field, w, h, usize::MAX, f32::NAN, f32::NAN).is_some());
+        assert!(saliency_peaks(&field, w, h, usize::MAX, f32::NAN, f32::NAN).is_none());
         let window = saliency_best_window(&field, w, h, 8, 8).unwrap();
         assert!(window.0 <= 5 && 5 < window.0 + 8);
         assert!(saliency_best_window(&field, w, h, 64, 8).is_none());
@@ -3718,7 +3929,11 @@ mod tests {
         assert!(saliency_best_window(&bad, w, h, 8, 8).is_none());
         assert!(combine_saliency(&field, &bad, w, h, 0.5).is_none());
         assert!(combine_saliency(&field, &field[..16], w, h, 0.5).is_none());
-        let combined = combine_saliency(&field, &field, w, h, f32::NAN).unwrap();
+        // Proof round 11 (chief-call): a non-finite alpha
+        // refuses instead of defaulting to 0.5, and the
+        // combination is not renormalised.
+        assert!(combine_saliency(&field, &field, w, h, f32::NAN).is_none());
+        let combined = combine_saliency(&field, &field, w, h, 0.5).unwrap();
         assert_eq!(combined[5 * w + 5], 1.0);
         let heat = saliency_canvas(&[0.0, 1.0], 2, 1).unwrap();
         assert_eq!(heat.pixels[0], 0xff00_0000);

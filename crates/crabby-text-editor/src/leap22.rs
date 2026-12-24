@@ -57,6 +57,25 @@ fn cap_output(mut s: String) -> String {
     s
 }
 fn collapse_ws(s: &str) -> String {
+    // Fast path: already collapsed ASCII (single spaces, no
+    // other whitespace, no leading/trailing space) is its
+    // own collapse. split_whitespace+join over a long field
+    // was a measurable per-entry cost in sort_entries'
+    // surname extraction (proof19); the `contains` probes
+    // are memchr-backed. Non-ASCII falls through, since
+    // Unicode whitespace is not just the ASCII set.
+    if s.is_ascii()
+        && !s.starts_with(' ')
+        && !s.ends_with(' ')
+        && !s.contains("  ")
+        && !s.contains('\t')
+        && !s.contains('\n')
+        && !s.contains('\u{b}')
+        && !s.contains('\u{c}')
+        && !s.contains('\r')
+    {
+        return s.to_string();
+    }
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 fn epoch_utc(year: i64, month: u32, day: u32, h: u32, m: u32, s: u32) -> Option<i64> {
@@ -66,44 +85,77 @@ fn epoch_utc(year: i64, month: u32, day: u32, h: u32, m: u32, s: u32) -> Option<
         .copied()
         .unwrap_or(0)
         + if month == 2 && is_leap { 1 } else { 0 };
-    if !(0..=9999).contains(&year) || day == 0 || day > dim || h > 23 || m > 59 || s > 60 {
+    if !(0..=9999).contains(&year) || day == 0 || day > dim || h > 23 || m > 59 || s > 59 {
         return None;
     }
     let y1 = year - 1;
     let cum = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
     let days = 365 * y1 + y1 / 4 - y1 / 100 + y1 / 400 + cum[(month - 1) as usize] + day as i64 - 1
         + if month > 2 && is_leap { 1 } else { 0 };
-    let secs = h as i64 * 3600 + m as i64 * 60 + s.min(59) as i64;
+    let secs = h as i64 * 3600 + m as i64 * 60 + s as i64;
     (days - 719_162).checked_mul(86_400)?.checked_add(secs)
 }
 fn month_from_name(name: &str) -> Option<u32> {
+    // Exact 3-letter match: searching a concatenated string
+    // matched boundary-crossing fragments ("nfe" -> a month).
     let lower = name.get(..3)?.to_ascii_lowercase();
-    "janfebmaraprmayjunjulaugsepoctnovdec"
-        .find(&lower)
-        .map(|i| (i / 3) as u32 + 1)
+    [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ]
+    .iter()
+    .position(|&m| m == lower)
+    .map(|i| i as u32 + 1)
 }
 fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
+    // Strict fields (proof20: `12:00:5x` parsed by
+    // taking leading digits and ignoring the rest, and a
+    // leap second 60 was silently clamped to 59).
+    fn field(text: &str) -> Option<u32> {
+        if text.is_empty() || text.len() > 2 || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    }
     let p: Vec<&str> = s.split(':').collect();
     if !(2..=3).contains(&p.len()) {
         return None;
     }
     let raw = p.get(2).copied().unwrap_or("0");
-    let digits: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let (h, m, sec): (u32, u32, u32) =
-        (p[0].parse().ok()?, p[1].parse().ok()?, digits.parse().ok()?);
-    (digits.len() <= 2 && h <= 23 && m <= 59 && sec <= 60).then_some((h, m, sec))
+    let (sec_text, frac) = match raw.split_once('.') {
+        Some((sec, frac)) => (sec, Some(frac)),
+        None => (raw, None),
+    };
+    if let Some(frac) = frac {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let (h, m, sec) = (field(p[0])?, field(p[1])?, field(sec_text)?);
+    (h <= 23 && m <= 59 && sec <= 59).then_some((h, m, sec))
 }
 fn parse_utc_offset(s: &str) -> Option<i64> {
     let (sign, rest) = match s.strip_prefix('-') {
         Some(r) => (-1i64, r),
         None => (1, s.strip_prefix('+')?),
     };
-    let digits: String = rest.chars().filter(|c| *c != ':').collect();
-    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    // `+HH`, `+HHMM`, or `+HH:MM` only (proof20:
+    // colon-stripping accepted `+1:2:3` / `+::12`, and
+    // right-padding turned `+1` into +10:00).
+    let digits: String = match rest.split_once(':') {
+        Some((h, m)) => {
+            if h.len() != 2 || m.len() != 2 {
+                return None;
+            }
+            format!("{h}{m}")
+        }
+        None if rest.len() == 2 => format!("{rest}00"),
+        None if rest.len() == 4 => rest.to_string(),
+        None => return None,
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let padded = format!("{digits:0<4}");
-    let (h, m): (i64, i64) = (padded[..2].parse().ok()?, padded[2..].parse().ok()?);
+    let (h, m): (i64, i64) = (digits[..2].parse().ok()?, digits[2..].parse().ok()?);
     (h <= 23 && m <= 59).then_some(sign * (h * 3600 + m * 60))
 }
 pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
@@ -126,7 +178,13 @@ pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
     }
     let (time, offset) = if let Some(t) = rest.strip_suffix(['Z', 'z']) {
         (t, 0)
-    } else if let Some(i) = rest[1..].find(['+', '-']).map(|i| i + 1) {
+    } else if let Some(i) = rest
+        .as_bytes()
+        .iter()
+        .skip(1)
+        .position(|b| *b == b'+' || *b == b'-')
+        .map(|i| i + 1)
+    {
         (&rest[..i], parse_utc_offset(&rest[i..])?)
     } else {
         (rest, 0)
@@ -144,8 +202,12 @@ pub struct BibEntry {
 }
 impl BibEntry {
     pub fn get(&self, field: &str) -> Option<&str> {
+        // Proof19: forged entries could carry unbounded
+        // field lists; every get() was an unbounded scan
+        // and validate/dedupe call it repeatedly.
         self.fields
             .iter()
+            .take(MAX_FIELDS_PER_ENTRY)
             .find(|(n, _)| n.eq_ignore_ascii_case(field))
             .map(|(_, v)| v.as_str())
     }
@@ -185,7 +247,7 @@ impl<'a> BibParser<'a> {
         self.take_while(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
         self.text[start..self.pos].to_ascii_lowercase()
     }
-    fn parse_delimited(&mut self, quoted: bool) -> Option<String> {
+    fn parse_delimited(&mut self, quoted: bool, diagnose_truncation: bool) -> Option<String> {
         let start = self.pos;
         let mut depth = if quoted { 0usize } else { 1 };
         self.pos += 1;
@@ -208,6 +270,11 @@ impl<'a> BibParser<'a> {
                     .replace("\\\\", "\\");
                 let out = out.replace('\u{e000}', "{").replace('\u{e001}', "}");
                 let collapsed = collapse_ws(&out);
+                if diagnose_truncation && collapsed.len() > MAX_FIELD_VALUE_BYTES {
+                    // Silent truncation is a false-ready
+                    // subset (proof16).
+                    self.error(start, "field value truncated at cap");
+                }
                 return Some(truncate_to(&collapsed, MAX_FIELD_VALUE_BYTES).to_string());
             }
             match b {
@@ -233,11 +300,19 @@ impl<'a> BibParser<'a> {
     }
     fn parse_value(&mut self) -> Option<String> {
         let mut out = String::new();
+        let mut truncated = false;
         loop {
             self.skip_ws();
-            let part = match self.peek()? {
-                b'{' => self.parse_delimited(false)?,
-                b'"' => self.parse_delimited(true)?,
+            // Borrow macro expansions instead of cloning
+            // them (proof16 candidate: a 16 KiB macro
+            // referenced per `#` segment was cloned in full
+            // before the cap check decided to drop it —
+            // gigabytes of copying for a capped value).
+            // Only the prefix that fits the remaining cap
+            // is appended.
+            let part: std::borrow::Cow<'_, str> = match self.peek()? {
+                b'{' => std::borrow::Cow::Owned(self.parse_delimited(false, true)?),
+                b'"' => std::borrow::Cow::Owned(self.parse_delimited(true, true)?),
                 _ => {
                     let start = self.pos;
                     self.take_while(|b| b.is_ascii_alphanumeric() || b"_-.:/+".contains(&b));
@@ -246,32 +321,46 @@ impl<'a> BibParser<'a> {
                         return None;
                     }
                     let token = &self.text[start..self.pos];
-                    let found = self
+                    if token.parse::<i64>().is_ok() {
+                        std::borrow::Cow::Owned(token.to_string())
+                    } else if let Some((_, expanded)) = self
                         .macros
                         .iter()
                         .rev()
-                        .find(|(n, _)| n.eq_ignore_ascii_case(token));
-                    match (token.parse::<i64>().is_ok(), found) {
-                        (true, _) => token.to_string(),
-                        (_, Some((_, expanded))) => expanded.clone(),
-                        _ => {
-                            self.error(start, format!("undefined macro '{token}'"));
-                            token.to_string()
-                        }
+                        .find(|(n, _)| n.eq_ignore_ascii_case(token))
+                    {
+                        std::borrow::Cow::Borrowed(expanded.as_str())
+                    } else {
+                        self.error(start, format!("undefined macro '{token}'"));
+                        std::borrow::Cow::Owned(token.to_string())
                     }
                 }
             };
-            if out.len() < MAX_FIELD_VALUE_BYTES {
-                if !out.is_empty() {
-                    out.push(' ');
+            if !part.is_empty() {
+                let separator = usize::from(!out.is_empty());
+                let remaining = MAX_FIELD_VALUE_BYTES.saturating_sub(out.len() + separator);
+                if remaining == 0 {
+                    truncated = true;
+                } else {
+                    if separator == 1 {
+                        out.push(' ');
+                    }
+                    let take = truncate_to(&part, remaining);
+                    if take.len() < part.len() {
+                        truncated = true;
+                    }
+                    out.push_str(take);
                 }
-                out.push_str(&part);
             }
+            drop(part);
             self.skip_ws();
             if self.peek() != Some(b'#') {
                 break;
             }
             self.pos += 1;
+        }
+        if truncated {
+            self.error(self.pos, "field value truncated at cap");
         }
         Some(truncate_to(&collapse_ws(&out), MAX_FIELD_VALUE_BYTES).to_string())
     }
@@ -308,7 +397,7 @@ pub fn parse_bibtex(input: &str) -> Result<BibDatabase, Leap22Error> {
             continue;
         }
         if entry_type == "comment" || entry_type == "preamble" {
-            let _ = p.parse_delimited(false);
+            let _ = p.parse_delimited(false, false);
             continue;
         }
         if entry_type == "string" {
@@ -324,7 +413,7 @@ pub fn parse_bibtex(input: &str) -> Result<BibDatabase, Leap22Error> {
             p.pos += 1;
             match p.parse_value() {
                 Some(value) if p.macros.len() < MAX_MACROS => p.macros.push((name, value)),
-                Some(_) => {}
+                Some(_) => p.error(at, "macro cap: @string dropped"),
                 None => {
                     p.recover();
                     continue;
@@ -386,6 +475,8 @@ pub fn parse_bibtex(input: &str) -> Result<BibDatabase, Leap22Error> {
                 p.error(field_at, format!("duplicate field '{field}'"));
             } else if entry.fields.len() < MAX_FIELDS_PER_ENTRY {
                 entry.fields.push((field, value));
+            } else {
+                p.error(field_at, format!("field cap: '{field}' dropped"));
             }
         }
         entries.push(entry);
@@ -403,40 +494,233 @@ pub fn parse_bibtex(input: &str) -> Result<BibDatabase, Leap22Error> {
     })
 }
 pub fn resolve_crossrefs(db: &mut BibDatabase) -> Diags {
-    let mut errors = Vec::new();
-    let index: HashMap<_, _> = db
+    // Proof19: each entry re-walked its whole crossref
+    // chain (lowercasing + hashing the target and
+    // re-scanning fields at every step), so a forged
+    // 6,000-entry chain was quadratic with allocations
+    // throughout. The crossref graph is functional (one
+    // outgoing edge per entry), so resolve it with
+    // memoised DP instead: each entry's inherited-field
+    // list is computed once from its parent's, shared by
+    // `Rc`, and capped at twice the per-entry field cap
+    // (enough that filtering out the entry's own names
+    // can still fill it to the cap, exactly as the
+    // chain-walking version did). Inherited names/values
+    // are truncated to the parser's field caps; a forged
+    // entry list longer than the parser's entry cap is
+    // still resolved in full, in linear time.
+    use std::rc::Rc;
+    // (lowercased name, name as written, value)
+    type Field = Rc<(String, String, String)>;
+    const MAX_INHERITED: usize = 2 * MAX_FIELDS_PER_ENTRY;
+    // Diagnostics were one duplicate per entry reaching a
+    // broken link, unbounded for a forged chain; cap them
+    // like the parser's other diagnostic lists.
+    const MAX_CROSSREF_ERRORS: usize = 256;
+    let n = db.entries.len();
+    let index: HashMap<String, usize> = db
         .entries
         .iter()
         .enumerate()
         .map(|(i, e)| (e.key.to_ascii_lowercase(), i))
         .collect();
-    let snapshot = db.entries.clone();
-    for i in 0..db.entries.len() {
-        let (mut chain, mut visited, mut current) = (Vec::new(), HashSet::from([i]), i);
-        while let Some(target) = snapshot[current].get("crossref") {
-            let Some(&next) = index.get(&target.to_ascii_lowercase()) else {
-                errors.push(err(0, format!("unknown crossref '{target}'")));
-                break;
-            };
-            if !visited.insert(next) {
-                let msg = format!("crossref cycle at '{}'", snapshot[next].key);
-                errors.push(err(0, msg));
+    // next[i]: resolved crossref target, or the diagnostic
+    // for i's own broken link.
+    let next: Vec<Option<Result<usize, String>>> = db
+        .entries
+        .iter()
+        .map(|e| {
+            e.get("crossref").map(|target| {
+                index
+                    .get(&target.to_ascii_lowercase())
+                    .copied()
+                    .ok_or_else(|| format!("unknown crossref '{}'", truncate_to(target, 128)))
+            })
+        })
+        .collect();
+    // Own inheritable fields, built only for entries some
+    // other entry actually references.
+    let mut targeted = vec![false; n];
+    for link in &next {
+        if let Some(Ok(parent)) = link {
+            targeted[*parent] = true;
+        }
+    }
+    let own_fields: Vec<Vec<Field>> = db
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            if !targeted[i] {
+                return Vec::new();
+            }
+            e.fields
+                .iter()
+                .take(MAX_FIELDS_PER_ENTRY)
+                .filter(|(name, _)| !name.eq_ignore_ascii_case("crossref"))
+                .map(|(name, value)| {
+                    let name = truncate_to(name, 256);
+                    Rc::new((
+                        name.to_ascii_lowercase(),
+                        name.to_string(),
+                        truncate_to(value, MAX_FIELD_VALUE_BYTES).to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .collect();
+    // Merge `head` fields (nearest ancestor) in front of
+    // the already-resolved `tail` list, first occurrence
+    // of each name wins, capped at MAX_INHERITED.
+    fn merge(head: &[Field], tail: &Rc<Vec<Field>>) -> Rc<Vec<Field>> {
+        if head.is_empty() {
+            return Rc::clone(tail);
+        }
+        let mut seen: HashSet<&str> = HashSet::with_capacity(head.len() + tail.len());
+        let mut out: Vec<Field> = Vec::with_capacity((head.len() + tail.len()).min(MAX_INHERITED));
+        for field in head.iter().chain(tail.iter()) {
+            if out.len() >= MAX_INHERITED {
                 break;
             }
-            chain.push(next);
-            current = next;
+            if seen.insert(field.0.as_str()) {
+                out.push(Rc::clone(field));
+            }
         }
-        for &ancestor in &chain {
-            for (name, value) in &snapshot[ancestor].fields {
-                if name == "crossref" {
-                    continue;
+        Rc::new(out)
+    }
+    #[derive(Clone)]
+    enum Status {
+        Ok,
+        Unknown(String),
+        // Node whose key the chain-walking version named
+        // as the repeated node.
+        Cycle(usize),
+    }
+    let empty: Rc<Vec<Field>> = Rc::new(Vec::new());
+    let mut inherited: Vec<Option<Rc<Vec<Field>>>> = vec![None; n];
+    let mut status: Vec<Option<Status>> = vec![None; n];
+    // Position of a node in the current DFS path, if any.
+    let mut path_pos: Vec<Option<usize>> = vec![None; n];
+    // Work budget for the per-cycle-node rotation merges
+    // below (the one place DP cannot share): a huge cycle
+    // whose fields never fill the inherited cap would
+    // otherwise be quadratic in the cycle length. Past
+    // the budget, cycle inheritance is partial rather
+    // than unbounded; the cycle diagnostic still reports.
+    let mut cycle_budget = 4_000_000usize;
+    for start in 0..n {
+        if inherited[start].is_some() {
+            continue;
+        }
+        let mut path: Vec<usize> = Vec::new();
+        let mut cur = start;
+        // Terminal state for the unwind: the inherited
+        // list/status the last path node's parent implies.
+        let (mut acc, acc_status, unwind_from) = loop {
+            if let Some(done) = &inherited[cur] {
+                // Parent already resolved.
+                let acc = merge(&own_fields[cur], done);
+                let st = status[cur].clone().unwrap_or(Status::Ok);
+                break (acc, st, path.len());
+            }
+            if let Some(pos) = path_pos[cur] {
+                // Cycle: path[pos..] in edge order. Each
+                // cycle node's inherited list is the other
+                // cycle nodes' fields in rotation order
+                // (its own fields excluded, as the visited
+                // set excluded them when walking).
+                let cycle = &path[pos..];
+                for (offset, &node) in cycle.iter().enumerate() {
+                    let mut seen: HashSet<String> = HashSet::new();
+                    let mut out: Vec<Field> = Vec::new();
+                    'rotation: for step in 1..cycle.len() {
+                        let ancestor = cycle[(offset + step) % cycle.len()];
+                        for field in &own_fields[ancestor] {
+                            if out.len() >= MAX_INHERITED {
+                                break 'rotation;
+                            }
+                            if cycle_budget == 0 {
+                                break 'rotation;
+                            }
+                            cycle_budget -= 1;
+                            if seen.insert(field.0.clone()) {
+                                out.push(Rc::clone(field));
+                            }
+                        }
+                    }
+                    inherited[node] = Some(Rc::new(out));
+                    status[node] = Some(Status::Cycle(node));
                 }
-                let inherit = name.as_str();
-                if db.entries[i].get(inherit).is_none()
-                    && db.entries[i].fields.len() < MAX_FIELDS_PER_ENTRY
-                {
-                    db.entries[i].fields.push((inherit.into(), value.clone()));
+                // Nodes before the cycle inherit the whole
+                // cycle starting at its entry node, and
+                // report that entry as the repeated node.
+                let entry = path[pos];
+                let acc = merge(
+                    &own_fields[entry],
+                    inherited[entry].as_ref().unwrap_or(&empty),
+                );
+                break (acc, Status::Cycle(entry), pos);
+            }
+            path_pos[cur] = Some(path.len());
+            path.push(cur);
+            match &next[cur] {
+                Some(Ok(parent)) => cur = *parent,
+                Some(Err(msg)) => {
+                    // Broken link: this node inherits
+                    // nothing; earlier path nodes inherit
+                    // through it and report the same error.
+                    break (Rc::clone(&empty), Status::Unknown(msg.clone()), path.len());
                 }
+                None => break (Rc::clone(&empty), Status::Ok, path.len()),
+            }
+        };
+        for &node in path[..unwind_from].iter().rev() {
+            inherited[node] = Some(Rc::clone(&acc));
+            status[node] = Some(acc_status.clone());
+            acc = merge(&own_fields[node], &acc);
+        }
+        for &node in &path {
+            path_pos[node] = None;
+        }
+    }
+    let mut errors = Vec::new();
+    for i in 0..n {
+        if errors.len() >= MAX_CROSSREF_ERRORS {
+            break;
+        }
+        match &status[i] {
+            Some(Status::Unknown(msg)) => errors.push(err(0, msg.clone())),
+            Some(Status::Cycle(node)) => {
+                let key = truncate_to(&db.entries[*node].key, 1024);
+                errors.push(err(0, format!("crossref cycle at '{key}'")));
+            }
+            _ => {}
+        }
+    }
+    for i in 0..n {
+        if db.entries[i].fields.len() >= MAX_FIELDS_PER_ENTRY {
+            continue;
+        }
+        let Some(fields) = &inherited[i] else {
+            continue;
+        };
+        if fields.is_empty() {
+            continue;
+        }
+        let mut present: HashSet<String> = db.entries[i]
+            .fields
+            .iter()
+            .take(MAX_FIELDS_PER_ENTRY)
+            .map(|(name, _)| truncate_to(name, 256).to_ascii_lowercase())
+            .collect();
+        for field in fields.iter() {
+            if db.entries[i].fields.len() >= MAX_FIELDS_PER_ENTRY {
+                break;
+            }
+            if present.insert(field.0.clone()) {
+                db.entries[i]
+                    .fields
+                    .push((field.1.clone(), field.2.clone()));
             }
         }
     }
@@ -465,7 +749,16 @@ pub fn parse_authors(field: &str) -> AuthorList {
         if part.is_empty() || list.authors.len() >= MAX_AUTHORS {
             continue;
         }
-        let name = collapse_ws(part).replace(['{', '}'], "");
+        // Char-array replace scans char by char even when
+        // no braces exist (the common case, and the proof19
+        // sort_entries hot spot on long author fields);
+        // probe first with memchr-backed contains.
+        let collapsed = collapse_ws(part);
+        let name = if collapsed.contains('{') || collapsed.contains('}') {
+            collapsed.replace(['{', '}'], "")
+        } else {
+            collapsed
+        };
         let author = if let Some((last, rest)) = name.split_once(',') {
             let first = rest.rsplit(',').next().unwrap_or(rest).trim();
             Author {
@@ -521,15 +814,24 @@ pub fn entry_year(entry: &BibEntry) -> Option<i32> {
         .filter(|y| (1000..=2999).contains(y))
 }
 pub fn validate_entry(entry: &BibEntry) -> Diags {
-    let required: &[&str] = match entry.entry_type.as_str() {
-        "article" => &["author", "title", "journal", "year"],
-        "book" => &["title", "publisher", "year"],
-        "inproceedings" | "conference" | "incollection" => {
-            &["author", "title", "booktitle", "year"]
-        }
-        "phdthesis" | "mastersthesis" => &["author", "title", "school", "year"],
-        "techreport" => &["author", "title", "institution", "year"],
-        _ => &[],
+    // Proof19: the parser lowercases types, but a forged
+    // `Article` silently required nothing (false-ready).
+    let ty = entry.entry_type.as_str();
+    let required: &[&str] = if ty.eq_ignore_ascii_case("article") {
+        &["author", "title", "journal", "year"]
+    } else if ty.eq_ignore_ascii_case("book") {
+        &["title", "publisher", "year"]
+    } else if ty.eq_ignore_ascii_case("inproceedings")
+        || ty.eq_ignore_ascii_case("conference")
+        || ty.eq_ignore_ascii_case("incollection")
+    {
+        &["author", "title", "booktitle", "year"]
+    } else if ty.eq_ignore_ascii_case("phdthesis") || ty.eq_ignore_ascii_case("mastersthesis") {
+        &["author", "title", "school", "year"]
+    } else if ty.eq_ignore_ascii_case("techreport") {
+        &["author", "title", "institution", "year"]
+    } else {
+        &[]
     };
     let errors: Diags = required
         .iter()
@@ -574,43 +876,88 @@ pub fn sort_entries(entries: &mut [BibEntry]) {
             .first()
             .map_or(String::new(), |a| a.last.to_ascii_lowercase())
     }
-    entries.sort_by(|a, b| {
-        surname(a)
-            .cmp(&surname(b))
-            .then(
-                entry_year(a)
-                    .unwrap_or(i32::MAX)
-                    .cmp(&entry_year(b).unwrap_or(i32::MAX)),
-            )
-            .then(a.key.to_ascii_lowercase().cmp(&b.key.to_ascii_lowercase()))
+    // Proof19: surname() re-ran parse_authors on both
+    // sides of every comparison (O(n log n) parses).
+    entries.sort_by_cached_key(|e| {
+        (
+            surname(e),
+            entry_year(e).unwrap_or(i32::MAX),
+            e.key.to_ascii_lowercase(),
+        )
     });
 }
 pub fn serialize_bibtex(entries: &[BibEntry]) -> String {
+    // Forged type/key/field names were interpolated raw
+    // (proof16: a key containing `}` + newline injected a
+    // whole second entry on reparse), and the output cap
+    // truncated the finished string mid-entry into invalid
+    // BibTeX. Validate names against the parser's grammar
+    // (skipping what cannot be represented) and budget
+    // each entry against the remaining output cap before
+    // escaping, always closing entries properly.
+    fn valid_name(name: &str) -> bool {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+    fn valid_key(key: &str) -> bool {
+        !key.is_empty()
+            && key.chars().all(|c| {
+                !c.is_whitespace()
+                    && !c.is_control()
+                    && !matches!(c, '{' | '}' | ',' | '=' | '"' | '#' | '%' | '(' | ')')
+            })
+    }
     let mut out = String::new();
     for entry in entries.iter().take(MAX_BIB_ENTRIES) {
         if out.len() >= MAX_OUTPUT_BYTES {
             break;
         }
-        out.push_str(&format!(
+        if !valid_name(&entry.entry_type) || !valid_key(&entry.key) {
+            continue;
+        }
+        let budget = MAX_OUTPUT_BYTES - out.len();
+        let mut text = format!(
             "@{}{{{},\n",
             entry.entry_type.to_ascii_lowercase(),
             entry.key
-        ));
+        );
+        if text.len() + 3 > budget {
+            break;
+        }
         for (name, value) in entry.fields.iter().take(MAX_FIELDS_PER_ENTRY) {
+            if !valid_name(name) {
+                continue;
+            }
+            // Reserve room for the closing "}\n\n".
+            let remaining = budget.saturating_sub(text.len() + 3);
+            let overhead = name.len() + 8; // "  name = {},\n"
+            if remaining <= overhead {
+                break;
+            }
+            // Escaping at most doubles a value; truncate
+            // before escaping so a forged huge value is
+            // never fully copied for a capped output.
+            let value = truncate_to(
+                value,
+                ((remaining - overhead) / 2).min(MAX_FIELD_VALUE_BYTES),
+            );
             let escaped = value.replace(['\n', '\r', '\t'], " ");
             let escaped = escaped
                 .replace('\\', "\\\\")
                 .replace('{', "\\{")
                 .replace('}', "\\}")
                 .replace('&', "\\&");
-            out.push_str(&format!(
+            text.push_str(&format!(
                 "  {} = {{{escaped}}},\n",
                 name.to_ascii_lowercase()
             ));
         }
-        out.push_str("}\n\n");
+        text.push_str("}\n\n");
+        out.push_str(&text);
     }
-    cap_output(out)
+    out
 }
 pub fn cite_author_year(entry: &BibEntry, narrative: bool) -> String {
     let field = entry
@@ -624,12 +971,15 @@ pub fn cite_author_year(entry: &BibEntry, narrative: bool) -> String {
         .map(|a| a.last.as_str())
         .filter(|n| !n.is_empty())
         .collect();
+    // Proof19: a forged megabyte key/surname was cloned
+    // whole into the citation; cap the rendered name.
+    let cap_name = |n: &str| truncate_to(n, 256).to_string();
     let who = match names.len() {
-        0 => entry.key.clone(),
-        1 if list.et_al => format!("{} et al.", names[0]),
-        1 => names[0].to_string(),
-        2 if !list.et_al => format!("{} & {}", names[0], names[1]),
-        _ => format!("{} et al.", names[0]),
+        0 => cap_name(&entry.key),
+        1 if list.et_al => format!("{} et al.", cap_name(names[0])),
+        1 => cap_name(names[0]),
+        2 if !list.et_al => format!("{} & {}", cap_name(names[0]), cap_name(names[1])),
+        _ => format!("{} et al.", cap_name(names[0])),
     };
     let year = entry_year(entry).map_or("n.d.".into(), |y| y.to_string());
     if narrative {
@@ -682,6 +1032,7 @@ impl LogRecord {
     pub fn field(&self, name: &str) -> Option<&str> {
         self.fields
             .iter()
+            .take(MAX_LOG_FIELDS)
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
@@ -708,27 +1059,73 @@ fn split_token(s: &str) -> (&str, &str) {
     }
 }
 fn scan_quoted(line: &str, i: &mut usize) -> Option<String> {
+    // Single-pass escape decoding (proof20: ordered
+    // replace() decoded `\\n` into backslash+newline and
+    // never decoded \uXXXX; invalid escapes passed through
+    // as data). JSON escape set; anything else refuses.
     let bytes = line.as_bytes();
     if bytes.get(*i) != Some(&b'"') {
         return None;
     }
     *i += 1;
-    let start = *i;
+    let mut out = String::new();
+    let push = |out: &mut String, c: char| {
+        if out.len() < MAX_FIELD_VALUE_BYTES {
+            out.push(c);
+        }
+    };
     while *i < bytes.len() {
         match bytes[*i] {
-            b'\\' => *i = (*i + 2).min(bytes.len()),
             b'"' => {
-                let raw = &line[start..*i];
                 *i += 1;
-                let out = raw
-                    .replace("\\n", "\n")
-                    .replace("\\t", "\t")
-                    .replace("\\r", "\r")
-                    .replace("\\\"", "\"")
-                    .replace("\\\\", "\\");
                 return Some(truncate_to(&out, MAX_FIELD_VALUE_BYTES).into());
             }
-            _ => *i += 1,
+            b'\\' => {
+                let esc = *bytes.get(*i + 1)?;
+                *i += 2;
+                match esc {
+                    b'n' => push(&mut out, '\n'),
+                    b't' => push(&mut out, '\t'),
+                    b'r' => push(&mut out, '\r'),
+                    b'b' => push(&mut out, '\u{0008}'),
+                    b'f' => push(&mut out, '\u{000c}'),
+                    b'"' => push(&mut out, '"'),
+                    b'\\' => push(&mut out, '\\'),
+                    b'/' => push(&mut out, '/'),
+                    b'u' => {
+                        let hex = |at: usize| -> Option<u32> {
+                            let text = line.get(at..at + 4)?;
+                            if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                return None;
+                            }
+                            u32::from_str_radix(text, 16).ok()
+                        };
+                        let mut unit = hex(*i)?;
+                        *i += 4;
+                        if (0xd800..0xdc00).contains(&unit) {
+                            // High surrogate: a low one must follow.
+                            if bytes.get(*i) != Some(&b'\\') || bytes.get(*i + 1) != Some(&b'u') {
+                                return None;
+                            }
+                            let low = hex(*i + 2)?;
+                            if !(0xdc00..0xe000).contains(&low) {
+                                return None;
+                            }
+                            *i += 6;
+                            unit = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
+                        } else if (0xdc00..0xe000).contains(&unit) {
+                            return None;
+                        }
+                        push(&mut out, char::from_u32(unit)?);
+                    }
+                    _ => return None,
+                }
+            }
+            _ => {
+                let c = line[*i..].chars().next()?;
+                push(&mut out, c);
+                *i += c.len_utf8();
+            }
         }
     }
     None
@@ -890,7 +1287,7 @@ fn record_from_pairs(pairs: Pairs) -> LogRecord {
     }
     record
 }
-fn parse_logfmt(line: &str) -> Option<LogRecord> {
+fn parse_logfmt(line: &str) -> Option<(LogRecord, bool)> {
     let bytes = line.as_bytes();
     let (mut pairs, mut i): (Pairs, usize) = (Vec::new(), 0);
     while i < bytes.len() && pairs.len() < MAX_LOG_FIELDS {
@@ -923,9 +1320,12 @@ fn parse_logfmt(line: &str) -> Option<LogRecord> {
         };
         pairs.push((key.into(), value));
     }
-    (pairs.len() >= 2).then(|| record_from_pairs(pairs))
+    // Field-cap subset is diagnosed by the caller
+    // (proof16: level/msg past the cap vanished silently).
+    let truncated = pairs.len() >= MAX_LOG_FIELDS && line[i..].chars().any(|c| !c.is_whitespace());
+    (pairs.len() >= 2).then(|| (record_from_pairs(pairs), truncated))
 }
-fn parse_json_line(line: &str) -> Option<LogRecord> {
+fn parse_json_line(line: &str) -> Option<(LogRecord, bool)> {
     let bytes = line.as_bytes();
     let mut i = 0usize;
     let skip_ws = |i: &mut usize| {
@@ -940,14 +1340,18 @@ fn parse_json_line(line: &str) -> Option<LogRecord> {
     }
     i += 1;
     let mut pairs: Pairs = Vec::new();
+    let mut truncated = false;
+    let mut after_comma = false;
     loop {
         skip_ws(&mut i);
         match bytes.get(i) {
-            Some(b'}') => break,
+            // Trailing comma (proof20) is not JSON.
+            Some(b'}') if !after_comma => break,
             Some(b'"') => {}
             _ => return None,
         }
         if pairs.len() >= MAX_LOG_FIELDS {
+            truncated = true;
             break;
         }
         let key = scan_quoted(line, &mut i)?;
@@ -960,22 +1364,47 @@ fn parse_json_line(line: &str) -> Option<LogRecord> {
         let value = match bytes.get(i) {
             Some(b'"') => scan_quoted(line, &mut i)?,
             Some(b'{') | Some(b'[') => {
-                let mut depth = 0usize;
+                // String-aware skip (proof16: braces inside
+                // nested strings broke the record, dropping
+                // level/msg to a generic fallback). Bracket
+                // TYPES must match (proof23 batch 2: `{]`
+                // closed cleanly by depth counting alone).
+                let mut stack: Vec<u8> = Vec::new();
                 while i < bytes.len() {
                     match bytes[i] {
-                        b'{' | b'[' => depth += 1,
-                        b'}' | b']' => depth -= 1,
+                        b'"' => {
+                            i += 1;
+                            loop {
+                                match bytes.get(i) {
+                                    None => return None,
+                                    Some(b'\\') => i += 2,
+                                    Some(b'"') => {
+                                        i += 1;
+                                        break;
+                                    }
+                                    Some(_) => i += 1,
+                                }
+                            }
+                            continue;
+                        }
+                        b'{' => stack.push(b'}'),
+                        b'[' => stack.push(b']'),
+                        b'}' | b']' => {
+                            if stack.pop() != Some(bytes[i]) {
+                                return None;
+                            }
+                        }
                         _ => {}
                     }
                     i += 1;
-                    if depth == 0 {
+                    if stack.is_empty() {
                         break;
                     }
-                    if depth > MAX_BRACE_DEPTH {
+                    if stack.len() > MAX_BRACE_DEPTH {
                         return None;
                     }
                 }
-                if depth != 0 {
+                if !stack.is_empty() {
                     return None;
                 }
                 "<nested>".into()
@@ -986,19 +1415,47 @@ fn parse_json_line(line: &str) -> Option<LogRecord> {
                     .iter()
                     .take_while(|&&b| b != b',' && b != b'}')
                     .count();
-                line[start..i].trim().into()
+                let scalar = line[start..i].trim();
+                // Scalars must be JSON scalars (proof23
+                // batch 2: empty/`nul`/`01` values presented
+                // as a clean structured record).
+                if !matches!(scalar, "true" | "false" | "null")
+                    && !crate::leap17::valid_json_number(scalar)
+                {
+                    return None;
+                }
+                scalar.into()
             }
             None => return None,
         };
         pairs.push((key, value));
         skip_ws(&mut i);
         match bytes.get(i) {
-            Some(b',') => i += 1,
+            Some(b',') => {
+                i += 1;
+                after_comma = true;
+            }
             Some(b'}') => break,
             _ => return None,
         }
     }
-    Some(record_from_pairs(pairs))
+    // The closing brace must end the line (proof20:
+    // trailing garbage was silently dropped and the line
+    // presented as a clean structured record). The
+    // field-cap break above also lands here with `i`
+    // mid-object; that subset is already diagnosed, so
+    // only check when the object actually closed.
+    if pairs.is_empty() {
+        return None;
+    }
+    if !truncated {
+        i += 1; // past '}'
+        skip_ws(&mut i);
+        if i != bytes.len() {
+            return None;
+        }
+    }
+    Some((record_from_pairs(pairs), truncated))
 }
 fn parse_generic(line: &str) -> LogRecord {
     let (mut rest, mut record) = (line.trim(), LogRecord::default());
@@ -1049,14 +1506,34 @@ pub fn parse_log(input: &str, default_year: i32) -> Result<LogParseOutcome, Leap
             trimmed
         };
         let record = if line.starts_with('{') {
-            parse_json_line(line).unwrap_or_else(|| parse_generic(line))
+            match parse_json_line(line) {
+                Some((record, truncated)) => {
+                    if truncated {
+                        outcome
+                            .diagnostics
+                            .push(err(line_offset, "log field cap: record is a subset"));
+                    }
+                    record
+                }
+                None => parse_generic(line),
+            }
         } else if line.starts_with('<') {
             parse_rfc5424(line, &mut outcome.diagnostics, line_offset)
                 .unwrap_or_else(|| parse_generic(line))
         } else {
             parse_apache(line)
                 .or_else(|| parse_syslog_bsd(line, default_year))
-                .or_else(|| parse_logfmt(line))
+                .or_else(|| match parse_logfmt(line) {
+                    Some((record, truncated)) => {
+                        if truncated {
+                            outcome
+                                .diagnostics
+                                .push(err(line_offset, "log field cap: record is a subset"));
+                        }
+                        Some(record)
+                    }
+                    None => None,
+                })
                 .unwrap_or_else(|| parse_generic(line))
         };
         outcome.records.push(record);
@@ -1090,6 +1567,36 @@ pub fn fingerprint_message(message: &str) -> String {
         if core.starts_with('/') && core.len() > 1 {
             return "<path>".into();
         }
+        // Bare JWT (proof22): three base64url segments, the
+        // header segment starting `eyJ` (base64 for `{"`).
+        // It is not hexish, so digit-masking left most of
+        // the payload verbatim.
+        // Sentence punctuation, wrapping parens and base64
+        // `=` padding are part of how JWTs appear in logs
+        // (proof23: each broke the exact charset check and
+        // the payload passed through).
+        let jwt = core
+            .trim_matches(|c| {
+                matches!(
+                    c,
+                    '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
+                )
+            })
+            .trim_end_matches('.');
+        if jwt.starts_with("eyJ") {
+            let segments: Vec<&str> = jwt.split('.').collect();
+            if segments.len() == 3
+                && segments.iter().all(|s| {
+                    let body = s.trim_end_matches('=');
+                    body.len() >= 8
+                        && body
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+            {
+                return "<id>".into();
+            }
+        }
         let (digit, alpha) = (
             core.chars().any(|c| c.is_ascii_digit()),
             core.chars().any(|c| c.is_ascii_alphabetic()),
@@ -1119,17 +1626,668 @@ pub fn fingerprint_message(message: &str) -> String {
         }
         out
     }
-    let out: Vec<String> = truncate_to(message, MAX_LOG_LINE_BYTES)
-        .split_whitespace()
-        .map(|t| {
-            if t.starts_with(['"', '\'']) {
-                "<str>".into()
+    // Secret/email redaction (proof15): fingerprints are
+    // for grouping/sharing log lines, but `password=…`,
+    // `api_key=…`, `Authorization: Bearer …` and email
+    // addresses passed through verbatim (digit runs aside).
+    fn sensitive_key(key: &str) -> bool {
+        // Normalise obfuscation first (proof22):
+        // percent-encoded bytes (`api%5Fkey`, `pass%77ord`),
+        // fullwidth ASCII, and zero-width/format chars
+        // between letters all hid the key from the scan.
+        let bytes = key.as_bytes();
+        let mut decoded = String::with_capacity(key.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit()
+            {
+                let hex = |b: u8| match b {
+                    b'0'..=b'9' => b - b'0',
+                    b'a'..=b'f' => b - b'a' + 10,
+                    _ => b - b'A' + 10,
+                };
+                decoded.push((hex(bytes[i + 1]) * 16 + hex(bytes[i + 2])) as char);
+                i += 3;
             } else {
-                map_token(t)
+                let ch_len = key[i..].chars().next().map_or(1, |c| c.len_utf8());
+                decoded.push_str(&key[i..i + ch_len]);
+                i += ch_len;
             }
-        })
-        .filter(|t| !t.is_empty())
-        .collect();
+        }
+        let norm: String = decoded
+            .chars()
+            .map(|c| match c {
+                // Fullwidth ASCII -> ASCII.
+                '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+                _ => c,
+            })
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        // Contains, not just suffix (proof22):
+        // `aws_secret_access_key`, `token_value`,
+        // `password_hash`, `private_key_id` and friends
+        // merely contain the sensitive word. Redaction
+        // errs on the safe side for grouping fingerprints.
+        [
+            "password",
+            "passwd",
+            "passphrase",
+            "passcode",
+            "secret",
+            "token",
+            "apikey",
+            "credential",
+            "privatekey",
+            "signingkey",
+            "encryptionkey",
+            "accesskey",
+            "masterkey",
+            "authkey",
+            "session",
+            "cookie",
+            "authorization",
+            "signature",
+            "otp",
+            // `private=`, `ssh_key=` and friends (proof23:
+            // only the privatekey/signingkey compounds were
+            // known, so these passed through).
+            "private",
+            "csrf",
+            "xsrf",
+            "jwt",
+            "sshkey",
+            "gpgkey",
+            "deploykey",
+            "rsakey",
+            "hostkey",
+        ]
+        .iter()
+        .any(|word| norm.contains(word))
+            || matches!(
+                norm.as_str(),
+                "pwd" | "auth" | "bearer" | "basic" | "key" | "pin" | "pass"
+            )
+            || ["pass", "pwd", "auth", "pin"]
+                .iter()
+                .any(|suffix| norm.len() > suffix.len() && norm.ends_with(suffix))
+    }
+    // HTTP auth schemes whose following token(s) are
+    // credentials (proof22: only Bearer/Basic were known,
+    // so Digest/Negotiate/AWS values passed through).
+    // Returns Some(true) for schemes taking `key=value`
+    // parameters, Some(false) for a single credential
+    // blob, None for non-schemes.
+    fn auth_scheme(word: &str) -> Option<bool> {
+        let scheme = word
+            .trim_matches(|c| matches!(c, ',' | ';' | ':' | '"' | '\'' | '<' | '>' | '(' | ')'))
+            .to_ascii_lowercase();
+        match scheme.as_str() {
+            // Token/ApiKey/HMAC are common real schemes
+            // (proof23 batch 2: unlisted schemes were
+            // redacted as if they were the secret, and the
+            // credential after them leaked).
+            "bearer" | "basic" | "negotiate" | "ntlm" | "oauth" | "oauth2" | "token" | "apikey"
+            | "api-key" | "hmac" | "signature" | "jwt" => Some(false),
+            "digest" | "hoba" | "mutual" | "vapid" | "aws4-hmac-sha256" | "scram-sha-1"
+            | "scram-sha-256" => Some(true),
+            _ => None,
+        }
+    }
+    // Bare (no `Authorization:` context) scheme words that
+    // arm redaction on their own. The ambiguous proof23
+    // additions (`token`, `signature`, `jwt`, …) are
+    // ordinary/sensitive words outside that context:
+    // `token bucket refilled` must stay readable
+    // (proof15 guard), while `Authorization: Token <x>`
+    // still redacts via `auth_scheme` above.
+    fn bare_auth_scheme(word: &str) -> Option<bool> {
+        let scheme = word.trim_matches(wrapper).to_ascii_lowercase();
+        match scheme.as_str() {
+            "bearer" | "basic" | "negotiate" | "ntlm" | "oauth" | "oauth2" => Some(false),
+            "digest" | "hoba" | "mutual" | "vapid" | "aws4-hmac-sha256" | "scram-sha-1"
+            | "scram-sha-256" => Some(true),
+            _ => None,
+        }
+    }
+    fn email_like(value: &str) -> bool {
+        // `<>`/`{}`/quotes included: `<alice@example.com>`
+        // leaked because the angle brackets were not trimmed
+        // (proof15 review); sentence-final
+        // `alice@example.com.` too (proof22).
+        let core = value
+            .trim_matches(|c| {
+                matches!(
+                    c,
+                    ',' | ';' | ':' | '(' | ')' | '[' | ']' | '<' | '>' | '{' | '}' | '"' | '\''
+                )
+            })
+            .trim_end_matches('.')
+            .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | '{' | '}' | ')' | ']'));
+        match core.split_once('@') {
+            Some((local, domain)) => {
+                // IP-literal (`alice@[127.0.0.1]`),
+                // internationalised and single-label
+                // intranet domains too (proof23: requiring
+                // an ASCII dotted domain leaked the local
+                // part). Redaction errs safe.
+                !local.is_empty()
+                    && domain.chars().any(|c| c.is_alphanumeric())
+                    && domain.chars().all(|c| {
+                        c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']' | ':')
+                    })
+                    && !domain.starts_with(['.', '-'])
+                    && !domain.ends_with(['.', '-'])
+            }
+            None => false,
+        }
+    }
+    // URL userinfo and query-string secrets (proof16: the
+    // key=value scan split on the scheme colon, so
+    // `https://alice:pw@host/?api_key=…` passed through).
+    fn redact_url_parts(token: &str) -> String {
+        let mut text = token.to_string();
+        // Scheme-relative `//alice:pw@host` too (proof22).
+        let authority_start = if let Some(scheme_end) = text.find("://") {
+            Some(scheme_end + 3)
+        } else if text.starts_with("//") {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(authority_start) = authority_start {
+            let authority_end = text[authority_start..]
+                .find(['/', '?', '#'])
+                .map(|i| authority_start + i)
+                .unwrap_or(text.len());
+            if let Some(at) = text[authority_start..authority_end].rfind('@') {
+                let at = authority_start + at;
+                text.replace_range(authority_start..at, "<redacted>");
+            }
+        }
+        // Query pairs (`?…&k=v`), fragment pairs
+        // (`#access_token=…`, proof19: the OAuth
+        // implicit-flow shape was never scanned), and bare
+        // `a=1&k=v` / `a=1;k=v` tokens.
+        fn redact_pairs(span: &str) -> String {
+            // Split on BOTH separators (proof20: choosing
+            // one let the pair after the other separator
+            // leak), preserving each separator as written.
+            let mut out = String::with_capacity(span.len());
+            let mut rest = span;
+            loop {
+                // Comma-joined pairs too (proof23 batch 2:
+                // `user=alice,password=…` in one token never
+                // reached this scanner).
+                let (pair, sep, tail) = match rest.find(['&', ';', ',']) {
+                    Some(i) => (&rest[..i], Some(&rest[i..i + 1]), &rest[i + 1..]),
+                    None => (rest, None, ""),
+                };
+                match pair.split_once(['=', ':']) {
+                    Some((key, _)) if sensitive_key(key) => {
+                        out.push_str(key);
+                        out.push_str("=<redacted>");
+                    }
+                    _ => out.push_str(pair),
+                }
+                match sep {
+                    Some(sep) => {
+                        out.push_str(sep);
+                        rest = tail;
+                    }
+                    None => break,
+                }
+            }
+            out
+        }
+        let query_start = match text.find('?') {
+            Some(i) => Some(i + 1),
+            None if (text.contains(['&', ';', ','])
+                && (text.contains('=') || text.contains(':'))) =>
+            {
+                Some(0)
+            }
+            None => None,
+        };
+        if let Some(start) = query_start {
+            let end = text[start..]
+                .find('#')
+                .map(|i| start + i)
+                .unwrap_or(text.len());
+            let redacted = redact_pairs(&text[start..end]);
+            text.replace_range(start..end, &redacted);
+        }
+        if let Some(hash) = text.find('#') {
+            let start = hash + 1;
+            if text[start..].contains('=') {
+                let redacted = redact_pairs(&text[start..]);
+                text.replace_range(start.., &redacted);
+            }
+        }
+        text
+    }
+    // JSON-like pairs in one token (`{"password":"…"}`,
+    // proof19): the key scan rejected the brace/quote
+    // prefix, so the secret passed through digit-masking
+    // verbatim. Redact sensitive quoted-key values.
+    fn redact_json_pairs(token: &str) -> String {
+        let bytes = token.as_bytes();
+        let mut out = String::with_capacity(token.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let quote = bytes[i];
+            if quote != b'"' && quote != b'\'' {
+                // Copy one char (UTF-8 safe via char_indices
+                // boundaries: token is a &str and i only
+                // advances by whole chars or ASCII spans).
+                let ch_len = token[i..].chars().next().map_or(1, |c| c.len_utf8());
+                out.push_str(&token[i..i + ch_len]);
+                i += ch_len;
+                continue;
+            }
+            let Some(rel_end) = token[i + 1..].find(quote as char) else {
+                out.push_str(&token[i..]);
+                break;
+            };
+            let key_end = i + 1 + rel_end;
+            let key = &token[i + 1..key_end];
+            let mut j = key_end + 1;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j >= bytes.len() || bytes[j] != b':' || !sensitive_key(key) {
+                out.push_str(&token[i..=key_end]);
+                i = key_end + 1;
+                continue;
+            }
+            j += 1;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            // Union with main's redact-next logic: when the
+            // value is not in this token (`"password":` then
+            // the secret as the next token), emitting a
+            // placeholder here would clear downstream
+            // redaction and leak that next token. Leave the
+            // key token unchanged so the caller's
+            // empty-value branch arms redact_next.
+            if j >= bytes.len() || matches!(bytes[j], b',' | b'}' | b']') {
+                out.push_str(&token[i..j]);
+                i = j;
+                continue;
+            }
+            out.push_str(&token[i..j]);
+            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                let vq = bytes[j];
+                match token[j + 1..].find(vq as char) {
+                    Some(rel) => {
+                        out.push(vq as char);
+                        out.push_str("<redacted>");
+                        out.push(vq as char);
+                        i = j + 1 + rel + 1;
+                    }
+                    None => {
+                        // Unterminated quoted value continues
+                        // into following tokens: keep the open
+                        // quote so the caller's redact_quote
+                        // swallows them instead of leaking.
+                        out.push(vq as char);
+                        out.push_str("<redacted>");
+                        i = bytes.len();
+                    }
+                }
+            } else {
+                let mut k = j;
+                while k < bytes.len() && !matches!(bytes[k], b',' | b'}' | b']') {
+                    k += 1;
+                }
+                out.push_str("<redacted>");
+                i = k;
+            }
+        }
+        out
+    }
+    // Quote opened by `value` and not closed within it
+    // (backslash-escaped quotes do not close): a quoted
+    // multi-word value continues into following tokens,
+    // whose words must not leak one by one.
+    fn open_quote(value: &str) -> Option<char> {
+        let mut chars = value.chars();
+        let quote = chars.next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let mut escaped = false;
+        for c in chars {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == quote {
+                return None;
+            }
+        }
+        Some(quote)
+    }
+    fn closes_quote(token: &str, quote: char) -> bool {
+        let mut escaped = false;
+        for c in token.chars() {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == quote {
+                return true;
+            }
+        }
+        false
+    }
+    fn wrapper(c: char) -> bool {
+        matches!(
+            c,
+            ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\''
+        )
+    }
+    fn key_shaped(key: &str) -> bool {
+        !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    }
+    let mut out: Vec<String> = Vec::new();
+    // Previous token was `key:` / `key=` with a sensitive
+    // key (or an auth scheme): this token is the secret.
+    let mut redact_next = false;
+    // Previous token was a parameter-taking auth scheme
+    // (Digest, AWS4-…, proof22): following `key=value`
+    // parameter tokens are credentials too, until a
+    // non-parameter token ends the header value.
+    let mut auth_params = false;
+    // Inside a quoted sensitive value: swallow tokens until
+    // the closing quote (one `<redacted>` already emitted).
+    let mut redact_quote: Option<char> = None;
+    // Inside a generic double-quoted string: same, for
+    // `<str>`. (Single quotes are not continued generically:
+    // apostrophes would swallow the rest of the line.)
+    let mut str_quote: Option<char> = None;
+    // Bare sensitive key (`password`) awaiting a separator:
+    // `password = x` / `password : x` leaked because the
+    // spaced separator broke the key=value token shape. A
+    // following non-separator token flushes the key as an
+    // ordinary word (`password expired` stays readable).
+    let mut pending_key: Option<String> = None;
+    // Spaced auth-parameter assignment stage (proof23:
+    // `Digest response = <secret>` ended parameter state
+    // at the bare key): 1 = saw key, 2 = saw `=`, the
+    // next token is the value.
+    let mut auth_param_stage = 0u8;
+    // Scheme name as printed (lowercased core) for a token
+    // `auth_scheme` recognised.
+    fn scheme_name(value: &str) -> String {
+        value
+            .trim_matches(|c| {
+                matches!(
+                    c,
+                    ',' | ';' | ':' | '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}'
+                )
+            })
+            .to_ascii_lowercase()
+    }
+    for raw_t in truncate_to(message, MAX_LOG_LINE_BYTES).split_whitespace() {
+        // Fullwidth separators (`password＝…`, `password：…`)
+        // hid the assignment from the ASCII scan (proof22).
+        let normalized;
+        let raw_t: &str = if raw_t.contains(['\u{ff1d}', '\u{ff1a}']) {
+            normalized = raw_t.replace('\u{ff1d}', "=").replace('\u{ff1a}', ":");
+            &normalized
+        } else {
+            raw_t
+        };
+        // URL userinfo and query-string secrets (proof16:
+        // the key=value scan split on the scheme colon, so
+        // `https://alice:pw@host/?api_key=...` passed through).
+        let owned;
+        let t: &str = if raw_t.contains("://")
+            || raw_t.starts_with("//")
+            || raw_t.contains('?')
+            || raw_t.contains('#')
+            || (raw_t.contains(['&', ';', ',']) && (raw_t.contains('=') || raw_t.contains(':')))
+        {
+            owned = redact_json_pairs(&redact_url_parts(raw_t));
+            &owned
+        } else if raw_t.contains("\":") || raw_t.contains("':") {
+            owned = redact_json_pairs(raw_t);
+            &owned
+        } else {
+            raw_t
+        };
+        // A sensitive assignment ending in an auth scheme
+        // (`/x?Authorization=Bearer …`) arms redaction for
+        // the next token, even when URL redaction already
+        // replaced the scheme in `t` (proof22).
+        let raw_arm = raw_t
+            .rsplit(['?', '&', ';', '#'])
+            .next()
+            .and_then(|segment| segment.split_once(['=', ':']))
+            .and_then(|(key, value)| {
+                if sensitive_key(key) {
+                    auth_scheme(value)
+                } else {
+                    None
+                }
+            });
+        if let Some(quote) = redact_quote {
+            if closes_quote(t, quote) {
+                redact_quote = None;
+            }
+            continue;
+        }
+        if let Some(quote) = str_quote {
+            if closes_quote(t, quote) {
+                str_quote = None;
+            }
+            continue;
+        }
+        if redact_next {
+            if (t == "=" || t == ":") && auth_param_stage != 1 {
+                continue; // separator noise; secret still next
+            }
+            // Auth-scheme parameters (`Digest username="…",
+            // response="…"`, AWS `Credential=…, Signature=…`)
+            // keep redacting while parameter-shaped.
+            if auth_params {
+                if auth_param_stage == 2 {
+                    // Spaced/`key=`-then-value parameter
+                    // value: redact it (quoted multiword
+                    // values swallow until the close).
+                    auth_param_stage = 0;
+                    redact_quote = open_quote(t);
+                    out.push("<redacted>".into());
+                    continue;
+                }
+                if auth_param_stage == 1 {
+                    if t == "=" {
+                        out.push("=".into());
+                        auth_param_stage = 2;
+                        continue;
+                    }
+                    // Bare key not followed by `=`: treat
+                    // this token as its value rather than
+                    // letting it through (err safe).
+                    auth_param_stage = 0;
+                    redact_quote = open_quote(t);
+                    out.push("<redacted>".into());
+                    continue;
+                }
+                if let Some((key, value)) = t.split_once('=') {
+                    let key_core = key.trim_matches(wrapper);
+                    if key_shaped(key_core) {
+                        if value.is_empty() {
+                            out.push(format!("{}=", map_token(key_core)));
+                            auth_param_stage = 2;
+                        } else {
+                            redact_quote = open_quote(value);
+                            out.push(format!("{}=<redacted>", map_token(key_core)));
+                        }
+                        continue;
+                    }
+                }
+                // Bare parameter key of a spaced assignment
+                // (`username = alice, …`).
+                let key_core = t.trim_matches(|c| matches!(c, ',' | ';' | '"' | '\'' | '(' | '['));
+                if key_shaped(key_core) {
+                    out.push(map_token(key_core));
+                    auth_param_stage = 1;
+                    continue;
+                }
+                auth_params = false;
+                redact_next = false;
+                // Fall through: this token is past the
+                // header value and is processed normally.
+            } else {
+                redact_next = false;
+                // `Authorization: Bearer <secret>` (quoted
+                // scheme included, proof22): the scheme
+                // word is not the secret; redact what
+                // follows it.
+                if let Some(params) = auth_scheme(t) {
+                    out.push(scheme_name(t));
+                    redact_next = true;
+                    auth_params = params;
+                } else {
+                    out.push("<redacted>".into());
+                    redact_quote = open_quote(t);
+                }
+                continue;
+            }
+        }
+        if let Some(pending) = pending_key.take() {
+            if t == "=" || t == ":" {
+                out.push(format!("{pending}{t}"));
+                redact_next = true;
+                continue;
+            }
+            if let Some(value) = t.strip_prefix(['=', ':']) {
+                let sep = &t[..1];
+                if value.is_empty() {
+                    out.push(format!("{pending}{sep}"));
+                    redact_next = true;
+                } else if let Some(params) = auth_scheme(value) {
+                    out.push(format!("{pending}{sep}{}", scheme_name(value)));
+                    redact_next = true;
+                    auth_params = params;
+                } else {
+                    out.push(format!("{pending}{sep}<redacted>"));
+                    redact_quote = open_quote(value);
+                }
+                continue;
+            }
+            out.push(pending); // not a separator: ordinary word
+        }
+        // `key=value` / `key:value` / bare `key:` forms, with
+        // JSON-ish keys unwrapped: `{"password":"x"}` leaked
+        // because `{"password"` is not key-shaped. The key
+        // charset is deliberately not restricted for
+        // sensitive keys (proof22): `{password}=…`,
+        // `api%5Fkey=…` and zero-width-joined keys are
+        // recognised through `sensitive_key` normalisation,
+        // while non-sensitive keys fall through unchanged.
+        if let Some(sep) = t.find(['=', ':']) {
+            let (key, rest) = t.split_at(sep);
+            let value = &rest[1..];
+            let key_core = key.trim_matches(wrapper);
+            if !key_core.is_empty() && sensitive_key(key_core) {
+                if value.is_empty() {
+                    out.push(format!("{}{}", map_token(key_core), &rest[..1]));
+                    redact_next = true;
+                } else if let Some(params) = auth_scheme(value) {
+                    // `Authorization=Bearer <secret>`: the
+                    // scheme is the value here and the
+                    // secret is the NEXT token (proof22);
+                    // redacting only the scheme cleared
+                    // state and leaked it.
+                    out.push(format!(
+                        "{}{}{}",
+                        map_token(key_core),
+                        &rest[..1],
+                        scheme_name(value)
+                    ));
+                    redact_next = true;
+                    auth_params = params;
+                } else {
+                    out.push(format!("{}{}<redacted>", map_token(key_core), &rest[..1]));
+                    redact_quote = open_quote(value);
+                    if let Some(params) = raw_arm {
+                        redact_next = true;
+                        auth_params = params;
+                    }
+                }
+                continue;
+            }
+            if !key_core.is_empty() && email_like(value) {
+                out.push(format!("{}{}<email>", map_token(key_core), &rest[..1]));
+                continue;
+            }
+        }
+        // Quoted scheme (`"Bearer" <secret>`) and quoted
+        // sensitive key (`"password" = …`) still arm
+        // redaction for what follows (proof22); other
+        // quoted tokens are generic strings.
+        if t.starts_with(['"', '\'']) {
+            let core = t.trim_matches(wrapper);
+            if let Some(params) = auth_scheme(core) {
+                out.push(scheme_name(core));
+                redact_next = true;
+                auth_params = params;
+            } else if sensitive_key(core) && open_quote(t).is_none() {
+                pending_key = Some("<str>".into());
+            } else {
+                out.push("<str>".into());
+                if t.starts_with('"') {
+                    str_quote = open_quote(t);
+                }
+            }
+            continue;
+        }
+        // Bare sensitive key: wait for a spaced separator.
+        // Bare auth schemes redact the next token directly.
+        // An unclosed quote (`"password is …`) is quoted
+        // prose, not a bare key: let `<str>` handling take
+        // it (handled above).
+        let bare = t.trim_matches(wrapper);
+        if let Some(params) = bare_auth_scheme(bare) {
+            out.push(scheme_name(bare));
+            redact_next = true;
+            auth_params = params;
+            continue;
+        }
+        if !bare.is_empty()
+            && !bare.contains(['=', ':'])
+            && sensitive_key(bare)
+            && open_quote(t).is_none()
+        {
+            pending_key = Some(map_token(bare));
+            continue;
+        }
+        if email_like(t) {
+            out.push("<email>".into());
+            continue;
+        }
+        let mapped = map_token(t);
+        if let Some(params) = raw_arm {
+            redact_next = true;
+            auth_params = params;
+        }
+        if !mapped.is_empty() {
+            out.push(mapped);
+        }
+    }
+    if let Some(pending) = pending_key {
+        out.push(pending);
+    }
     truncate_to(&out.join(" "), 1024).into()
 }
 pub fn top_fingerprints(rs: &[LogRecord], limit: usize, errors_only: bool) -> Vec<(String, usize)> {
@@ -1180,7 +2338,7 @@ pub fn detect_bursts(rs: &[LogRecord], bucket: i64, k: f64, min: usize) -> Vec<B
         .filter(|(_, &c)| c >= min.max(1) && c as f64 > threshold)
         .map(|(&i, &c)| Burst {
             start_epoch: i.saturating_mul(bucket),
-            end_epoch: (i + 1).saturating_mul(bucket),
+            end_epoch: i.saturating_add(1).saturating_mul(bucket),
             error_count: c,
         })
         .collect()
@@ -1192,19 +2350,32 @@ pub fn filter_records<'a>(
     to: Option<i64>,
     needle: Option<&str>,
 ) -> Vec<&'a LogRecord> {
+    // Proof19: every other log consumer caps at
+    // MAX_LOG_LINES; this scanned (and lowercased) the
+    // whole forged slice, however large.
+    if needle.is_some_and(|s| s.len() > MAX_LOG_LINE_BYTES) {
+        return Vec::new();
+    }
     let needle = needle.map(|s| s.to_ascii_lowercase());
     rs.iter()
+        .take(MAX_LOG_LINES)
         .filter(|r| {
             min.map_or(true, |m| r.level >= m)
                 && from.map_or(true, |f| r.epoch_seconds.map_or(false, |e| e >= f))
                 && to.map_or(true, |t| r.epoch_seconds.map_or(false, |e| e <= t))
                 && needle.as_ref().map_or(true, |n| {
-                    r.message.to_ascii_lowercase().contains(n.as_str())
+                    truncate_to(&r.message, MAX_LOG_LINE_BYTES)
+                        .to_ascii_lowercase()
+                        .contains(n.as_str())
                 })
         })
         .collect()
 }
 pub fn render_summary(rs: &[LogRecord]) -> String {
+    // Cap once (proof20): counts scanned the whole forged
+    // slice while top_fingerprints capped, so the summary
+    // claimed counts its fingerprints never covered.
+    let rs = &rs[..rs.len().min(MAX_LOG_LINES)];
     let errors = rs.iter().filter(|r| r.level.is_error()).count();
     let warnings = rs.iter().filter(|r| r.level == LogLevel::Warn).count();
     let mut lines = vec![format!(
@@ -1495,4 +2666,30 @@ mod tests {
             2026-01-02T15:04:07Z INFO done");
         assert!(out.records.len() == 4 && out.records[3].level == Info);
     });
+    #[test]
+    fn proof7_iso8601_multibyte_time_no_panic() {
+        // rest[1..] assumed byte 1 was a char boundary.
+        assert_eq!(parse_iso8601_epoch("2024-01-01Té+01:00"), None);
+        assert_eq!(parse_iso8601_epoch("2024-01-01T🦀"), None);
+        assert!(parse_iso8601_epoch("2024-01-01T01:00:00+01:00").is_some());
+    }
+    #[test]
+    fn proof7b_burst_and_month_edges() {
+        assert_eq!(month_from_name("nfe"), None);
+        assert_eq!(month_from_name("arf"), None);
+        assert_eq!(month_from_name("January"), Some(1));
+        let rec = |epoch: i64| LogRecord {
+            timestamp_raw: String::new(),
+            epoch_seconds: Some(epoch),
+            level: LogLevel::Error,
+            source: String::new(),
+            message: "boom".into(),
+            fields: Vec::new(),
+        };
+        let records = vec![rec(i64::MAX), rec(i64::MAX), rec(i64::MAX - 1), rec(0)];
+        let bursts = detect_bursts(&records, 1, 0.0, 1);
+        for b in &bursts {
+            assert!(b.end_epoch >= b.start_epoch || b.start_epoch == i64::MAX);
+        }
+    }
 }

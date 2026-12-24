@@ -35,11 +35,15 @@
 //! first verifies the canvas invariant (public fields can
 //! present dimensions that disagree with the pixel buffer).
 
-use crate::canvas::{blend_over, clamp_or, Canvas, MAX_CANVAS_DIM};
+use crate::canvas::{blend_over, Canvas, MAX_CANVAS_DIM};
 use crate::document::Selection;
 
 /// Most points one symmetric/smudge stroke will process.
 pub const MAX_STUDIO_POINTS: usize = 100_000;
+/// Most stamps one smudge stroke lays.
+pub const MAX_SMUDGE_STAMPS: usize = 262_144;
+/// Stamp-area budget for one smudge stroke.
+pub const MAX_SMUDGE_WORK: u64 = 268_435_456;
 /// Most guide lines scanned per axis in [`snap_point`].
 pub const MAX_GUIDES: usize = 4_096;
 /// Radial symmetry sector bounds.
@@ -84,8 +88,21 @@ pub enum SymmetryMode {
 }
 
 impl SymmetryMode {
+    /// True for `Radial(n)` with `n` in
+    /// `MIN_RADIAL_SECTORS..=MAX_RADIAL_SECTORS`, and for
+    /// every other mode. Consumers refuse an invalid mode
+    /// instead of applying the sanitised sector count
+    /// (proof21).
+    pub(crate) fn is_valid(self) -> bool {
+        match self {
+            SymmetryMode::Radial(n) => (MIN_RADIAL_SECTORS..=MAX_RADIAL_SECTORS).contains(&n),
+            _ => true,
+        }
+    }
+
     /// Sector count clamped into the supported range; other
-    /// modes pass through unchanged.
+    /// modes pass through unchanged. Explicit sanitising
+    /// for callers who want it; consumers refuse instead.
     pub fn sanitized(self) -> Self {
         match self {
             SymmetryMode::Radial(n) => {
@@ -120,7 +137,10 @@ impl SymmetryMode {
     /// Number of copies one input point produces (before
     /// de-duplication of points lying on an axis).
     pub fn copies(self) -> usize {
-        match self.sanitized() {
+        if !self.is_valid() {
+            return 0;
+        }
+        match self {
             SymmetryMode::Off => 1,
             SymmetryMode::Vertical | SymmetryMode::Horizontal => 2,
             SymmetryMode::Quad => 4,
@@ -139,7 +159,7 @@ fn symmetry_points_raw(
     y: f32,
 ) -> Vec<(f32, f32)> {
     let (dx, dy) = (x - axis_x, y - axis_y);
-    match mode.sanitized() {
+    match mode {
         SymmetryMode::Off => vec![(x, y)],
         SymmetryMode::Vertical => vec![(x, y), (axis_x - dx, y)],
         SymmetryMode::Horizontal => vec![(x, y), (x, axis_y - dy)],
@@ -162,7 +182,8 @@ fn symmetry_points_raw(
 /// All symmetric copies of `(x, y)` about the axis point
 /// `(axis_x, axis_y)`, de-duplicated (a point on the mirror
 /// line, or at the radial centre, yields one copy, so alpha
-/// does not pile up there). Non-finite input yields no points.
+/// does not pile up there). Non-finite input or an invalid
+/// radial sector count yields no points (proof21).
 pub fn symmetry_points(
     mode: SymmetryMode,
     axis_x: f32,
@@ -170,7 +191,7 @@ pub fn symmetry_points(
     x: f32,
     y: f32,
 ) -> Vec<(f32, f32)> {
-    if !finite2(axis_x, axis_y) || !finite2(x, y) {
+    if !mode.is_valid() || !finite2(axis_x, axis_y) || !finite2(x, y) {
         return Vec::new();
     }
     let raw = symmetry_points_raw(mode, axis_x, axis_y, x, y);
@@ -199,10 +220,13 @@ pub fn stamp_symmetric(
     color: u32,
     hardness: f32,
 ) -> usize {
-    if !consistent(canvas) || !radius.is_finite() {
+    if !consistent(canvas)
+        || !mode.is_valid()
+        || !(0.5..=MAX_STUDIO_RADIUS).contains(&radius)
+        || !(0.0..=1.0).contains(&hardness)
+    {
         return 0;
     }
-    let radius = radius.clamp(0.5, MAX_STUDIO_RADIUS);
     let pts = symmetry_points(mode, axis_x, axis_y, x, y);
     for (px, py) in &pts {
         canvas.stamp(*px, *py, radius, color, hardness);
@@ -214,9 +238,10 @@ pub fn stamp_symmetric(
 /// segment's endpoints are transformed together, so radial
 /// copies are true rotations of the stroke, not dot trails.
 /// Returns the number of segments drawn (input segments times
-/// copies, after axis de-duplication per segment). Point lists
-/// are capped at [`MAX_STUDIO_POINTS`]; segments touching a
-/// non-finite point are skipped.
+/// copies, after axis de-duplication per segment). An invalid
+/// mode/radius/hardness, a point list past
+/// [`MAX_STUDIO_POINTS`], or any non-finite point refuses
+/// whole and unmutated (proof21).
 pub fn stroke_symmetric(
     canvas: &mut Canvas,
     mode: SymmetryMode,
@@ -227,11 +252,41 @@ pub fn stroke_symmetric(
     color: u32,
     hardness: f32,
 ) -> usize {
-    if !consistent(canvas) || !radius.is_finite() || !finite2(axis_x, axis_y) {
+    if !consistent(canvas)
+        || !mode.is_valid()
+        || !(0.5..=MAX_STUDIO_RADIUS).contains(&radius)
+        || !(0.0..=1.0).contains(&hardness)
+        || !finite2(axis_x, axis_y)
+        || points.len() > MAX_STUDIO_POINTS
+        || points.iter().any(|&(x, y)| !finite2(x, y))
+    {
         return 0;
     }
-    let radius = radius.clamp(0.5, MAX_STUDIO_RADIUS);
-    let pts = &points[..points.len().min(MAX_STUDIO_POINTS)];
+    let pts = points;
+    // Work budget (proof round 7): segments x symmetry
+    // copies x steps x stamp area was uncharged (smudge
+    // already budgets this product). Refuse the whole
+    // stroke past the cap rather than drawing a prefix.
+    {
+        let copies = symmetry_points_raw(mode, axis_x, axis_y, 0.0, 0.0).len() as u64;
+        let stamp_area = ((2.0 * radius + 1.0) * (2.0 * radius + 1.0)) as u64;
+        let mut work: u64 = 0;
+        for pair in pts.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if !finite2(a.0, a.1) || !finite2(b.0, b.1) {
+                continue;
+            }
+            let len = (b.0 - a.0).hypot(b.1 - a.1) as u64;
+            let steps = (len / radius.max(1.0) as u64).max(1);
+            work = work.saturating_add(steps.saturating_mul(copies).saturating_mul(stamp_area));
+            if work > MAX_SMUDGE_WORK {
+                return 0;
+            }
+        }
+        if pts.len() == 1 && copies.saturating_mul(stamp_area) > MAX_SMUDGE_WORK {
+            return 0;
+        }
+    }
     if pts.len() == 1 {
         return stamp_symmetric(
             canvas, mode, axis_x, axis_y, pts[0].0, pts[0].1, radius, color, hardness,
@@ -285,7 +340,9 @@ pub enum ArrowHeads {
 /// pointing away from `(from_x, from_y)`: `[tip, base_left,
 /// base_right]`. `head_len` is tip-to-base distance along the
 /// shaft, `head_half_width` the half-width of the base.
-/// Returns `None` for a degenerate/non-finite direction.
+/// Returns `None` for a degenerate/non-finite direction,
+/// `head_len` outside `1..=1024` or longer than the shaft,
+/// or `head_half_width` outside `0.5..=512` (proof21).
 pub fn arrow_head_points(
     from_x: f32,
     from_y: f32,
@@ -302,8 +359,13 @@ pub fn arrow_head_points(
     if !len.is_finite() || len < 0.5 {
         return None;
     }
-    let head_len = clamp_or(head_len, 1.0, 1024.0, 14.0).min(len);
-    let half = clamp_or(head_half_width, 0.5, 512.0, 7.0);
+    if !(1.0..=1024.0).contains(&head_len)
+        || head_len > len
+        || !(0.5..=512.0).contains(&head_half_width)
+    {
+        return None;
+    }
+    let half = head_half_width;
     let (ux, uy) = (dx / len, dy / len);
     let (bx, by) = (tip_x - ux * head_len, tip_y - uy * head_len);
     let (px, py) = (-uy, ux);
@@ -315,9 +377,10 @@ pub fn arrow_head_points(
 }
 
 /// Draw an arrow from `(ax, ay)` to `(bx, by)`: a shaft of
-/// `width` plus filled head(s). Head length/width default from
-/// the shaft width when passed as `0`/non-finite. Returns
-/// false (drawing nothing) for a degenerate arrow.
+/// `width` (0.5..=256) plus filled head(s) of the given
+/// length/half-width (see [`arrow_head_points`]). Returns
+/// false (drawing nothing) for a degenerate arrow or any
+/// out-of-range parameter (proof21: no defaulted heads).
 #[allow(clippy::too_many_arguments)]
 pub fn arrow_shape(
     canvas: &mut Canvas,
@@ -331,23 +394,23 @@ pub fn arrow_shape(
     heads: ArrowHeads,
     color: u32,
 ) -> bool {
-    if !consistent(canvas) || !finite2(ax, ay) || !finite2(bx, by) {
+    if !consistent(canvas)
+        || !finite2(ax, ay)
+        || !finite2(bx, by)
+        || !(0.5..=256.0).contains(&width)
+    {
         return false;
     }
-    let width = clamp_or(width, 0.5, 256.0, 3.0);
-    let head_len = if head_len.is_finite() && head_len > 0.0 {
-        head_len
-    } else {
-        (width * 4.0).max(10.0)
+    let end_head = arrow_head_points(ax, ay, bx, by, head_len, head_half_width);
+    let start_head = arrow_head_points(bx, by, ax, ay, head_len, head_half_width);
+    // The requested head(s) must be drawable; a head that
+    // only fits by clamping refuses the whole arrow.
+    let heads_ok = match heads {
+        ArrowHeads::End => end_head.is_some(),
+        ArrowHeads::Start => start_head.is_some(),
+        ArrowHeads::Both => end_head.is_some() && start_head.is_some(),
     };
-    let head_half = if head_half_width.is_finite() && head_half_width > 0.0 {
-        head_half_width
-    } else {
-        (width * 2.0).max(5.0)
-    };
-    let end_head = arrow_head_points(ax, ay, bx, by, head_len, head_half);
-    let start_head = arrow_head_points(bx, by, ax, ay, head_len, head_half);
-    if end_head.is_none() && start_head.is_none() {
+    if !heads_ok {
         return false;
     }
     canvas.line_shape(ax, ay, bx, by, width, color);
@@ -366,7 +429,7 @@ pub fn arrow_shape(
 
 fn bezier_segments_auto(control_len: f32, requested: u32) -> u32 {
     if requested > 0 {
-        return requested.min(MAX_BEZIER_SEGMENTS);
+        return requested;
     }
     // Roughly one segment per 4px of control-polygon length.
     ((control_len / 4.0).ceil() as u32).clamp(8, MAX_BEZIER_SEGMENTS)
@@ -374,15 +437,19 @@ fn bezier_segments_auto(control_len: f32, requested: u32) -> u32 {
 
 /// Sampled points of a quadratic Bézier (`p0`, control `c`,
 /// `p1`), endpoints included. `segments` 0 = auto from length;
-/// clamped to [`MAX_BEZIER_SEGMENTS`]. Non-finite input yields
-/// no points.
+/// past [`MAX_BEZIER_SEGMENTS`] refuses (proof21).
+/// Non-finite input yields no points.
 pub fn quadratic_bezier_points(
     p0: (f32, f32),
     c: (f32, f32),
     p1: (f32, f32),
     segments: u32,
 ) -> Vec<(f32, f32)> {
-    if !finite2(p0.0, p0.1) || !finite2(c.0, c.1) || !finite2(p1.0, p1.1) {
+    if !finite2(p0.0, p0.1)
+        || !finite2(c.0, c.1)
+        || !finite2(p1.0, p1.1)
+        || segments > MAX_BEZIER_SEGMENTS
+    {
         return Vec::new();
     }
     let approx = ((c.0 - p0.0).hypot(c.1 - p0.1) + (p1.0 - c.0).hypot(p1.1 - c.1)).min(1e7);
@@ -409,7 +476,11 @@ pub fn cubic_bezier_points(
     p1: (f32, f32),
     segments: u32,
 ) -> Vec<(f32, f32)> {
-    if !finite2(p0.0, p0.1) || !finite2(c0.0, c0.1) || !finite2(c1.0, c1.1) || !finite2(p1.0, p1.1)
+    if !finite2(p0.0, p0.1)
+        || !finite2(c0.0, c0.1)
+        || !finite2(c1.0, c1.1)
+        || !finite2(p1.0, p1.1)
+        || segments > MAX_BEZIER_SEGMENTS
     {
         return Vec::new();
     }
@@ -437,7 +508,9 @@ pub fn cubic_bezier_points(
 }
 
 fn stroke_polyline(canvas: &mut Canvas, pts: &[(f32, f32)], width: f32, color: u32) -> usize {
-    let width = clamp_or(width, 0.5, 256.0, 3.0);
+    if !(0.5..=256.0).contains(&width) {
+        return 0;
+    }
     let mut drawn = 0usize;
     for pair in pts.windows(2) {
         canvas.line_shape(pair[0].0, pair[0].1, pair[1].0, pair[1].1, width, color);
@@ -491,7 +564,6 @@ fn falloff(dist: f32, radius: f32, hardness: f32) -> f32 {
     if dist > radius {
         return 0.0;
     }
-    let hardness = clamp_or(hardness, 0.0, 1.0, 0.85);
     let inner = radius * hardness.min(0.99);
     if dist <= inner {
         1.0
@@ -502,7 +574,10 @@ fn falloff(dist: f32, radius: f32, hardness: f32) -> f32 {
 
 fn scale_alpha(color: u32, factor: f32) -> u32 {
     let a = ((color >> 24) & 0xff) as f32;
-    let a = (a * clamp_or(factor, 0.0, 1.0, 0.0)).round() as u32;
+    let a = (a * factor).round() as u32;
+    if a == 0 {
+        return 0;
+    }
     (a << 24) | (color & 0x00ff_ffff)
 }
 
@@ -528,12 +603,12 @@ pub fn clone_stamp(
     if !consistent(canvas)
         || !finite2(src_x, src_y)
         || !finite2(dst_x, dst_y)
-        || !radius.is_finite()
+        || !(0.5..=MAX_STUDIO_RADIUS).contains(&radius)
+        || !(0.0..=1.0).contains(&opacity)
+        || !(0.0..=1.0).contains(&hardness)
     {
         return 0;
     }
-    let radius = radius.clamp(0.5, MAX_STUDIO_RADIUS);
-    let opacity = clamp_or(opacity, 0.0, 1.0, 1.0);
     if opacity <= 0.0 {
         return 0;
     }
@@ -574,9 +649,34 @@ pub fn clone_stamp(
 /// (0..=1) as it moves, continuously re-mixing the carried
 /// colour with what it passes over — the classic finger-smudge
 /// behaviour, with one carried colour rather than a per-pixel
-/// reservoir. Returns stamps laid. Point lists are capped;
-/// non-finite points break the stroke (the next finite point
-/// re-picks-up colour instead of dragging across the gap).
+/// reservoir. Returns stamps laid. Invalid parameters, an
+/// over-cap point list, or any non-finite point refuses
+/// whole and unmutated (proof21).
+/// Premultiplied colour lerp: straight interpolation
+/// lets a transparent pixel's stored RGB tint the mix.
+fn lerp_premultiplied(a: u32, b: u32, t: f32) -> u32 {
+    let premult = |c: u32| {
+        let alpha = (c >> 24) as f32 / 255.0;
+        [
+            (c >> 24) as f32,
+            ((c >> 16) & 0xff) as f32 * alpha,
+            ((c >> 8) & 0xff) as f32 * alpha,
+            (c & 0xff) as f32 * alpha,
+        ]
+    };
+    let (pa, pb) = (premult(a), premult(b));
+    let mut out = [0f32; 4];
+    for i in 0..4 {
+        out[i] = pa[i] + (pb[i] - pa[i]) * t;
+    }
+    if out[0] < 0.5 {
+        return 0;
+    }
+    let alpha = out[0] / 255.0;
+    let chan = |v: f32| ((v / alpha).round().clamp(0.0, 255.0)) as u32;
+    ((out[0].round() as u32) << 24) | (chan(out[1]) << 16) | (chan(out[2]) << 8) | chan(out[3])
+}
+
 pub fn smudge_stroke(
     canvas: &mut Canvas,
     points: &[(f32, f32)],
@@ -584,18 +684,52 @@ pub fn smudge_stroke(
     strength: f32,
     hardness: f32,
 ) -> usize {
-    if !consistent(canvas) || !radius.is_finite() {
+    if !consistent(canvas)
+        || !(0.5..=MAX_STUDIO_RADIUS).contains(&radius)
+        || !(0.0..=1.0).contains(&strength)
+        || !(0.0..=1.0).contains(&hardness)
+        || points.len() > MAX_STUDIO_POINTS
+        || points.iter().any(|&(x, y)| !finite2(x, y))
+    {
         return 0;
     }
-    let radius = radius.clamp(0.5, MAX_STUDIO_RADIUS);
-    let strength = clamp_or(strength, 0.0, 1.0, 0.5);
+    // Run on a probe: a stroke that exceeds a cap
+    // refuses whole and unmutated instead of painting
+    // a prefix and reporting its stamp count (proof 11).
+    let mut probe = canvas.clone();
+    let (stamps, completed) = smudge_stroke_inner(&mut probe, points, radius, strength, hardness);
+    if completed {
+        *canvas = probe;
+        stamps
+    } else {
+        0
+    }
+}
+
+fn smudge_stroke_inner(
+    canvas: &mut Canvas,
+    points: &[(f32, f32)],
+    radius: f32,
+    strength: f32,
+    hardness: f32,
+) -> (usize, bool) {
     if strength <= 0.0 {
-        return 0;
+        return (0, true);
     }
-    let pts = &points[..points.len().min(MAX_STUDIO_POINTS)];
+    let pts = points;
     let mut carry: Option<u32> = None;
     let mut prev: Option<(f32, f32)> = None;
     let mut stamps = 0usize;
+    // Total budget: points x steps-per-segment x stamp area
+    // is a product; each factor alone was capped, the
+    // product was not.
+    let stamp_cost = ((2.0 * radius + 1.0) * (2.0 * radius + 1.0)) as u64;
+    let mut work = 0u64;
+    // Interpolation steps are charged even when fully
+    // off-canvas: an alternating far-off-canvas zigzag
+    // ran millions of uncharged steps (proof round 11).
+    const MAX_SMUDGE_STEPS: u64 = 4_194_304;
+    let mut steps_total = 0u64;
     for &(x, y) in pts {
         if !finite2(x, y) {
             carry = None;
@@ -605,29 +739,53 @@ pub fn smudge_stroke(
         // Interpolate between samples so fast motion smudges
         // a continuous trail, at half-radius steps.
         let steps = match prev {
-            Some((px, py)) => (((x - px).hypot(y - py)) / (radius * 0.5).max(1.0))
-                .ceil()
-                .clamp(1.0, 4096.0) as u32,
+            Some((px, py)) => {
+                let needed = (((x - px).hypot(y - py)) / (radius * 0.5).max(1.0)).ceil();
+                // Past the per-segment cap the stamps would
+                // be sparse gaps reported as a continuous
+                // smudge: refuse whole (proof21).
+                if needed > 4096.0 {
+                    return (0, false);
+                }
+                (needed as u32).max(1)
+            }
             None => 1,
         };
+        steps_total += steps as u64;
+        if steps_total > MAX_SMUDGE_STEPS {
+            return (0, false);
+        }
         for i in 1..=steps {
             let t = i as f32 / steps as f32;
             let (sx, sy) = match prev {
                 Some((px, py)) => (px + (x - px) * t, py + (y - py) * t),
                 None => (x, y),
             };
-            let under = canvas.get(sx.floor() as i32, sy.floor() as i32);
+            // Canonicalise alpha-0: invisible stored RGB
+            // must not be picked up into the carry.
+            let under = canvas.get(sx.floor() as i32, sy.floor() as i32).map(|c| {
+                if c >> 24 == 0 {
+                    0
+                } else {
+                    c
+                }
+            });
             match (carry, under) {
                 (None, Some(c)) => carry = Some(c),
                 (Some(carried), Some(c)) => {
                     // Lay the carried colour down, then mix
                     // what is now underneath back into it.
+                    if stamps >= MAX_SMUDGE_STAMPS || work + stamp_cost > MAX_SMUDGE_WORK {
+                        return (0, false);
+                    }
+                    work += stamp_cost;
                     canvas.stamp(sx, sy, radius, scale_alpha(carried, strength), hardness);
                     stamps += 1;
                     let now = canvas
                         .get(sx.floor() as i32, sy.floor() as i32)
+                        .map(|c| if c >> 24 == 0 { 0 } else { c })
                         .unwrap_or(c);
-                    carry = Some(crate::canvas::lerp_color(carried, now, 0.5));
+                    carry = Some(lerp_premultiplied(carried, now, 0.5));
                 }
                 (Some(_), None) => {}
                 (None, None) => {}
@@ -635,7 +793,7 @@ pub fn smudge_stroke(
         }
         prev = Some((x, y));
     }
-    stamps
+    (stamps, true)
 }
 
 // ----------------------------------------------------------------
@@ -653,9 +811,15 @@ pub enum TrimMode {
 }
 
 fn is_empty_pixel(px: u32, mode: TrimMode) -> bool {
+    // Alpha-0 stored RGB is invisible on both sides:
+    // transparent-red margins are empty when the empty
+    // colour is transparent (proof round 11).
+    let canon = |c: u32| if c >> 24 == 0 { 0 } else { c };
+    let px = canon(px);
     match mode {
         TrimMode::Transparent => (px >> 24) & 0xff == 0,
         TrimMode::Color { color, tolerance } => [24u32, 16, 8, 0].iter().all(|shift| {
+            let color = canon(color);
             let a = ((px >> shift) & 0xff) as i32;
             let b = ((color >> shift) & 0xff) as i32;
             (a - b).abs() <= tolerance as i32
@@ -696,15 +860,19 @@ pub fn content_bounds(canvas: &Canvas, mode: TrimMode) -> Option<Selection> {
 
 /// Autocrop the canvas to its content bounds, keeping up to
 /// `padding` pixels of margin on each side (clamped to the
-/// canvas and to [`MAX_TRIM_PADDING`]). Returns true when the
+/// canvas; past [`MAX_TRIM_PADDING`] refuses, proof21).
+/// Returns true when the
 /// canvas changed size. An all-empty canvas is left untouched
 /// (trimming it to nothing would destroy the document size),
 /// as is a canvas whose content already fills it.
 pub fn trim(canvas: &mut Canvas, mode: TrimMode, padding: u32) -> bool {
+    if padding > MAX_TRIM_PADDING {
+        return false;
+    }
     let Some(bounds) = content_bounds(canvas, mode) else {
         return false;
     };
-    let pad = padding.min(MAX_TRIM_PADDING) as i32;
+    let pad = padding as i32;
     let x0 = (bounds.x - pad).max(0);
     let y0 = (bounds.y - pad).max(0);
     let x1 = (bounds.x + bounds.width as i32 - 1 + pad).min(canvas.width as i32 - 1);
@@ -754,6 +922,7 @@ pub fn add_border(
     if nw > MAX_CANVAS_DIM || nh > MAX_CANVAS_DIM {
         return false;
     }
+    let color = if color >> 24 == 0 { 0 } else { color };
     let mut out = Canvas::new(nw, nh, color);
     for y in 0..canvas.height as i32 {
         for x in 0..canvas.width as i32 {
@@ -783,10 +952,7 @@ fn snap_axis(value: f32, grid: Option<f32>, guides: &[f32], threshold: f32) -> (
     // Guides win over the grid: an explicit guide is a stronger
     // signal than the background grid.
     let mut best: Option<(f32, f32)> = None; // (distance, guide)
-    for &g in guides.iter().take(MAX_GUIDES) {
-        if !g.is_finite() {
-            continue;
-        }
+    for &g in guides {
         let d = (g - value).abs();
         if d <= threshold && best.map(|(bd, _)| d < bd).unwrap_or(true) {
             best = Some((d, g));
@@ -796,11 +962,9 @@ fn snap_axis(value: f32, grid: Option<f32>, guides: &[f32], threshold: f32) -> (
         return (g, true);
     }
     if let Some(spacing) = grid {
-        if spacing.is_finite() && spacing >= 1.0 {
-            let snapped = (value / spacing).round() * spacing;
-            if (snapped - value).abs() <= threshold {
-                return (snapped, true);
-            }
+        let snapped = (value / spacing).round() * spacing;
+        if (snapped - value).abs() <= threshold {
+            return (snapped, true);
         }
     }
     (value, false)
@@ -808,8 +972,11 @@ fn snap_axis(value: f32, grid: Option<f32>, guides: &[f32], threshold: f32) -> (
 
 /// Snap `(x, y)` to guide lines and/or a square grid.
 /// `threshold` is the maximum snap distance in pixels
-/// (clamped 0..=256; 0 disables snapping unless exactly on a
-/// guide/grid line). Non-finite input is returned unsnapped.
+/// (0..=256; 0 disables snapping unless exactly on a
+/// guide/grid line), grid spacing at least 1, at most
+/// [`MAX_GUIDES`] finite guides per axis. Anything else
+/// reads as the NaN refusal result (proof21) instead of
+/// clamping/truncating/skipping into a different snap.
 pub fn snap_point(
     x: f32,
     y: f32,
@@ -818,15 +985,21 @@ pub fn snap_point(
     guides_y: &[f32],
     threshold: f32,
 ) -> SnapResult {
-    if !finite2(x, y) {
+    let guides_ok =
+        |guides: &[f32]| guides.len() <= MAX_GUIDES && guides.iter().all(|g| g.is_finite());
+    if !finite2(x, y)
+        || !(0.0..=256.0).contains(&threshold)
+        || grid_spacing.is_some_and(|spacing| !spacing.is_finite() || spacing < 1.0)
+        || !guides_ok(guides_x)
+        || !guides_ok(guides_y)
+    {
         return SnapResult {
-            x,
-            y,
+            x: f32::NAN,
+            y: f32::NAN,
             snapped_x: false,
             snapped_y: false,
         };
     }
-    let threshold = clamp_or(threshold, 0.0, 256.0, 0.0);
     let (sx, snapped_x) = snap_axis(x, grid_spacing, guides_x, threshold);
     let (sy, snapped_y) = snap_axis(y, grid_spacing, guides_y, threshold);
     SnapResult {
@@ -869,8 +1042,8 @@ impl ExportPreset {
 /// Output dimensions for exporting a `width`x`height` canvas
 /// under `preset`. `None` for a zero/oversized source or a
 /// preset that cannot produce a legal size (zero target, or a
-/// result past [`MAX_CANVAS_DIM`]). Aspect-preserved modes
-/// round to the nearest pixel and never return a zero side.
+/// result past [`MAX_CANVAS_DIM`], or a side rounding to
+/// zero). Aspect-preserved modes round to the nearest pixel.
 pub fn export_size(width: u32, height: u32, preset: ExportPreset) -> Option<(u32, u32)> {
     if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
         return None;
@@ -881,17 +1054,12 @@ pub fn export_size(width: u32, height: u32, preset: ExportPreset) -> Option<(u32
         }
         let w = (width as f64 * factor).round();
         let h = (height as f64 * factor).round();
+        // A side rounding to 0 on an extreme aspect ratio
+        // refuses (proof21): clamping it to 1 distorts the
+        // aspect by an order of magnitude while reporting
+        // an aspect-preserved size.
         if w < 1.0 || h < 1.0 || w > MAX_CANVAS_DIM as f64 || h > MAX_CANVAS_DIM as f64 {
-            // A side rounding to 0 on an extreme aspect ratio
-            // clamps to 1 rather than failing the export.
-            let w = w.clamp(1.0, MAX_CANVAS_DIM as f64);
-            let h = h.clamp(1.0, MAX_CANVAS_DIM as f64);
-            if width as f64 * factor > MAX_CANVAS_DIM as f64
-                || height as f64 * factor > MAX_CANVAS_DIM as f64
-            {
-                return None;
-            }
-            return Some((w as u32, h as u32));
+            return None;
         }
         Some((w as u32, h as u32))
     };
@@ -995,16 +1163,16 @@ mod tests {
 
     #[test]
     fn symmetry_radial_rotates_and_clamps_sectors() {
+        // (Name kept; hostile sectors now refuse, proof21.)
         let pts = symmetry_points(SymmetryMode::Radial(4), 50.0, 50.0, 60.0, 50.0);
         assert_eq!(pts.len(), 4);
         assert!((pts[1].0 - 50.0).abs() < 0.01 && (pts[1].1 - 60.0).abs() < 0.01);
         assert!((pts[2].0 - 40.0).abs() < 0.01 && (pts[2].1 - 50.0).abs() < 0.01);
-        // Hostile sector counts clamp instead of exploding.
+        // Hostile sector counts refuse in consumers; the
+        // explicit sanitized() helper still clamps.
         assert_eq!(SymmetryMode::Radial(0).sanitized(), SymmetryMode::Radial(2));
-        assert_eq!(
-            SymmetryMode::Radial(255).copies(),
-            MAX_RADIAL_SECTORS as usize
-        );
+        assert_eq!(SymmetryMode::Radial(255).copies(), 0);
+        assert!(symmetry_points(SymmetryMode::Radial(255), 50.0, 50.0, 60.0, 50.0).is_empty());
         assert_eq!(SymmetryMode::Off.next(), SymmetryMode::Vertical);
         assert_eq!(SymmetryMode::Radial(6).next(), SymmetryMode::Off);
     }
@@ -1088,9 +1256,8 @@ mod tests {
         assert_eq!(tri[2], (80.0, 40.0));
         assert!(arrow_head_points(5.0, 5.0, 5.0, 5.0, 20.0, 10.0).is_none());
         assert!(arrow_head_points(f32::NAN, 0.0, 10.0, 0.0, 20.0, 10.0).is_none());
-        // Head longer than the shaft clamps to the shaft.
-        let tri = arrow_head_points(0.0, 0.0, 10.0, 0.0, 9999.0, 5.0).unwrap();
-        assert!(tri[1].0 >= 0.0);
+        // Head longer than the shaft refuses (proof21).
+        assert!(arrow_head_points(0.0, 0.0, 10.0, 0.0, 9999.0, 5.0).is_none());
     }
 
     #[test]
@@ -1152,10 +1319,9 @@ mod tests {
         assert_eq!(pts.len(), 5);
         assert!((pts[2].0 - 50.0).abs() < 0.01 && (pts[2].1 - 75.0).abs() < 0.01);
         assert!(quadratic_bezier_points((f32::NAN, 0.0), (0.0, 0.0), (1.0, 1.0), 4).is_empty());
-        // Segment requests clamp.
-        assert_eq!(
-            quadratic_bezier_points((0.0, 0.0), (50.0, 50.0), (100.0, 0.0), u32::MAX).len(),
-            MAX_BEZIER_SEGMENTS as usize + 1
+        // Segment requests past the cap refuse (proof21).
+        assert!(
+            quadratic_bezier_points((0.0, 0.0), (50.0, 50.0), (100.0, 0.0), u32::MAX).is_empty()
         );
     }
 
@@ -1318,9 +1484,12 @@ mod tests {
         let r = snap_point(44.0, 44.0, Some(10.0), &[48.0], &[], 2.0);
         assert_eq!((r.x, r.y), (44.0, 44.0));
         assert!(!r.snapped_x && !r.snapped_y);
-        // Nearest guide wins; non-finite guides ignored.
-        let r = snap_point(50.0, 0.0, None, &[f32::NAN, 44.0, 53.0], &[], 8.0);
+        // Nearest guide wins; a non-finite guide refuses
+        // the whole snap (proof21).
+        let r = snap_point(50.0, 0.0, None, &[44.0, 53.0], &[], 8.0);
         assert_eq!(r.x, 53.0);
+        let r = snap_point(50.0, 0.0, None, &[f32::NAN, 53.0], &[], 8.0);
+        assert!(r.x.is_nan() && r.y.is_nan());
         let r = snap_point(f32::NAN, 1.0, Some(10.0), &[], &[], 4.0);
         assert!(!r.snapped_x && r.x.is_nan());
     }
@@ -1370,11 +1539,9 @@ mod tests {
             ),
             Some((333, 222))
         );
-        // Extreme aspect: short side clamps to 1, not 0.
-        assert_eq!(
-            export_size(8000, 10, ExportPreset::MaxDimension(100)),
-            Some((100, 1))
-        );
+        // Extreme aspect: short side rounding to 0 refuses
+        // instead of clamping to a distorted 1 (proof21).
+        assert_eq!(export_size(8000, 10, ExportPreset::MaxDimension(100)), None);
     }
 
     #[test]

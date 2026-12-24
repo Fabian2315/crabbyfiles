@@ -59,15 +59,22 @@ fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 
 fn canvas_ok(canvas: &Canvas) -> bool {
     is_consistent_canvas(canvas)
+        && canvas.width as usize <= MAX_FFT_SIDE
+        && canvas.height as usize <= MAX_FFT_SIDE
         && next_pow2(canvas.width as usize) * next_pow2(canvas.height as usize) <= MAX_FFT_PIXELS
         && next_pow2(canvas.width as usize) <= MAX_FFT_SIDE
         && next_pow2(canvas.height as usize) <= MAX_FFT_SIDE
 }
 
-/// Smallest power of two >= `n` (at least 1, capped).
+/// Smallest power of two >= `n`. `0` for `n == 0` or
+/// `n` past [`MAX_FFT_SIDE`]: a capped answer claimed a
+/// 2048-wide field fit a 1024 FFT (proof20).
 pub fn next_pow2(n: usize) -> usize {
+    if n == 0 || n > MAX_FFT_SIDE {
+        return 0;
+    }
     let mut p = 1usize;
-    while p < n && p < MAX_FFT_SIDE {
+    while p < n {
         p <<= 1;
     }
     p
@@ -84,6 +91,21 @@ pub fn fft_1d(data: &mut [(f64, f64)], inverse: bool) -> bool {
     if n == 0 || !n.is_power_of_two() || n > MAX_FFT_SIDE * MAX_FFT_SIDE {
         return false;
     }
+    if data
+        .iter()
+        .any(|(re, im)| !re.is_finite() || !im.is_finite())
+    {
+        return false; // refused untouched, not smeared
+    }
+    if n == 1 {
+        return true; // identity (and inverse scale is 1)
+    }
+    // Compute on a copy and commit only a finite result:
+    // huge finite inputs overflowed the butterflies and
+    // returned true with inf/NaN bins (proof16).
+    let mut work = data.to_vec();
+    let original = data;
+    let data = &mut work[..];
     // Bit-reversal permutation.
     let bits = n.trailing_zeros();
     for i in 0..n {
@@ -120,6 +142,13 @@ pub fn fft_1d(data: &mut [(f64, f64)], inverse: bool) -> bool {
             sample.1 *= scale;
         }
     }
+    if data
+        .iter()
+        .any(|(re, im)| !re.is_finite() || !im.is_finite())
+    {
+        return false;
+    }
+    original.copy_from_slice(data);
     true
 }
 
@@ -149,6 +178,10 @@ impl Spectrum {
             && self.source_height >= 1
             && self.source_width <= self.width
             && self.source_height <= self.height
+            && self
+                .bins
+                .iter()
+                .all(|(re, im)| re.is_finite() && im.is_finite())
     }
 
     /// Magnitude of one bin (0 out of range).
@@ -156,8 +189,14 @@ impl Spectrum {
         if x >= self.width || y >= self.height {
             return 0.0;
         }
-        let (re, im) = self.bins[y * self.width + x];
-        (re * re + im * im).sqrt()
+        let Some(&(re, im)) = y
+            .checked_mul(self.width)
+            .and_then(|row| row.checked_add(x))
+            .and_then(|i| self.bins.get(i))
+        else {
+            return 0.0;
+        };
+        re.hypot(im)
     }
 
     /// Phase of one bin in radians (0 out of range).
@@ -165,7 +204,13 @@ impl Spectrum {
         if x >= self.width || y >= self.height {
             return 0.0;
         }
-        let (re, im) = self.bins[y * self.width + x];
+        let Some(&(re, im)) = y
+            .checked_mul(self.width)
+            .and_then(|row| row.checked_add(x))
+            .and_then(|i| self.bins.get(i))
+        else {
+            return 0.0;
+        };
         im.atan2(re)
     }
 
@@ -194,7 +239,13 @@ impl Spectrum {
         let mut out = Vec::with_capacity(self.source_width * self.source_height);
         for y in 0..self.source_height {
             for x in 0..self.source_width {
-                out.push(data[y * self.width + x].0 as f32);
+                let v = data[y * self.width + x].0;
+                // Past f32 range the cast is inf: refuse
+                // rather than report an infinite field.
+                if !v.is_finite() || v.abs() > f32::MAX as f64 {
+                    return None;
+                }
+                out.push(v as f32);
             }
         }
         Some(out)
@@ -311,7 +362,8 @@ pub enum BandKind {
 }
 
 /// Butterworth band-filter parameters. Cutoffs are in units
-/// of Nyquist (0.5 cycles/pixel = 1.0), sanitised.
+/// of Nyquist (0.5 cycles/pixel = 1.0). Out-of-range specs
+/// refuse (never sanitised into a different filter).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BandSpec {
     pub kind: BandKind,
@@ -346,23 +398,30 @@ impl BandSpec {
         }
     }
 
-    fn sanitised(&self) -> Self {
-        let low = sane(self.low_cutoff, 0.001, 2.0, 0.1);
-        let high = sane(self.high_cutoff, 0.001, 2.0, 0.5).max(low);
-        Self {
-            kind: self.kind,
-            low_cutoff: low,
-            high_cutoff: high,
-            order: self.order.clamp(1, 8),
-            keep_dc: self.keep_dc,
+    fn valid(&self) -> bool {
+        if !(1..=8).contains(&self.order)
+            || !(0.0..=2.0).contains(&self.low_cutoff)
+            || !(0.0..=2.0).contains(&self.high_cutoff)
+        {
+            return false;
+        }
+        match self.kind {
+            BandKind::LowPass => self.high_cutoff >= 0.001,
+            BandKind::HighPass => self.low_cutoff >= 0.001,
+            BandKind::BandPass | BandKind::BandStop => {
+                self.low_cutoff >= 0.001 && self.low_cutoff < self.high_cutoff
+            }
         }
     }
 
     /// Transfer value `0..1` at normalised radius `r`
-    /// (1.0 = Nyquist along an axis).
+    /// (1.0 = Nyquist along an axis). An invalid spec or
+    /// radius transfers nothing (0), never the DC value.
     pub fn transfer(&self, r: f32) -> f32 {
-        let spec = self.sanitised();
-        let r = sane(r, 0.0, 4.0, 0.0);
+        if !self.valid() || !r.is_finite() || r < 0.0 {
+            return 0.0;
+        }
+        let spec = self;
         let butter_low = |cutoff: f32| -> f32 {
             if r <= 1e-9 {
                 return 1.0;
@@ -385,8 +444,10 @@ impl BandSpec {
 }
 
 fn filter_field(field: &[f32], width: u32, height: u32, spec: &BandSpec) -> Option<Vec<f32>> {
+    if !spec.valid() {
+        return None;
+    }
     let mut spectrum = spectrum_of_field(field, width, height)?;
-    let spec = spec.sanitised();
     for y in 0..spectrum.height {
         let fy = Spectrum::bin_frequency(y, spectrum.height);
         for x in 0..spectrum.width {
@@ -409,22 +470,32 @@ fn filter_field(field: &[f32], width: u32, height: u32, spec: &BandSpec) -> Opti
 /// centres on black, so detail extraction usually sets
 /// `keep_dc` or adds the result over a mid-grey.
 pub fn frequency_filter(canvas: &Canvas, spec: &BandSpec) -> Option<Canvas> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !spec.valid() {
         return None;
     }
     let mut channels: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for (i, shift) in [16u32, 8, 0].iter().enumerate() {
+        // Premultiplied by alpha: alpha-0 stored RGB
+        // must not enter the spectrum and tint visible
+        // neighbours (proof round 7).
         let field: Vec<f32> = canvas
             .pixels
             .iter()
-            .map(|px| ((px >> shift) & 0xff) as f32 / 255.0)
+            .map(|px| ((px >> shift) & 0xff) as f32 / 255.0 * ((px >> 24) as f32 / 255.0))
             .collect();
         channels[i] = filter_field(&field, canvas.width, canvas.height, spec)?;
     }
     let mut pixels = Vec::with_capacity(canvas.pixels.len());
     for i in 0..canvas.pixels.len() {
-        let chan =
-            |c: usize| -> u32 { (sane(channels[c][i], 0.0, 1.0, 0.0) * 255.0).round() as u32 };
+        // Un-premultiply; alpha-0 outputs canonical.
+        let alpha = (canvas.pixels[i] >> 24) as f32 / 255.0;
+        if alpha == 0.0 {
+            pixels.push(0);
+            continue;
+        }
+        let chan = |c: usize| -> u32 {
+            (sane(channels[c][i] / alpha, 0.0, 1.0, 0.0) * 255.0).round() as u32
+        };
         pixels.push((canvas.pixels[i] & 0xff00_0000) | (chan(0) << 16) | (chan(1) << 8) | chan(2));
     }
     Canvas::from_pixels(canvas.width, canvas.height, pixels)
@@ -458,8 +529,16 @@ pub fn detect_spectral_peaks(
     if !spectrum.consistent() {
         return Vec::new();
     }
-    let max_peaks = max_peaks.clamp(1, MAX_SPECTRAL_PEAKS);
-    let min_radius = sane(min_radius, 1.0, 512.0, 4.0) as f64;
+    // Refuse, never clamp/sanitise (proof16): max_peaks 0
+    // returned a peak nobody asked for.
+    if max_peaks == 0
+        || max_peaks > MAX_SPECTRAL_PEAKS
+        || !min_radius.is_finite()
+        || !(1.0..=512.0).contains(&min_radius)
+    {
+        return Vec::new();
+    }
+    let min_radius = min_radius as f64;
     let (w, h) = (spectrum.width, spectrum.height);
     let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
     for y in 0..h {
@@ -518,14 +597,38 @@ pub fn notch_filter(canvas: &Canvas, peaks: &[SpectralPeak], radius: f32) -> Opt
     if !canvas_ok(canvas) {
         return None;
     }
-    let radius = sane(radius, 0.5, 64.0, 2.0) as f64;
-    let peaks: Vec<&SpectralPeak> = peaks.iter().take(MAX_SPECTRAL_PEAKS).collect();
+    // Refuse, never sanitise/drop (proof16): a forged
+    // non-finite peak notched nothing yet reported a
+    // cleaned canvas; peaks past the cap were dropped.
+    if !radius.is_finite() || !(0.5..=64.0).contains(&radius) {
+        return None;
+    }
+    if peaks.is_empty() || peaks.len() > MAX_SPECTRAL_PEAKS {
+        return None;
+    }
+    if peaks.iter().any(|p| {
+        !p.fx.is_finite()
+            || !p.fy.is_finite()
+            || p.fx.abs() > 0.5
+            || p.fy.abs() > 0.5
+            || !p.magnitude.is_finite()
+            || p.magnitude < 0.0
+            || !p.period_px.is_finite()
+            || p.period_px <= 0.0
+    }) {
+        return None;
+    }
+    let radius = radius as f64;
+    let peaks: Vec<&SpectralPeak> = peaks.iter().collect();
     let mut channels: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for (i, shift) in [16u32, 8, 0].iter().enumerate() {
+        // Premultiplied by alpha: alpha-0 stored RGB
+        // must not enter the spectrum and tint visible
+        // neighbours (proof round 7).
         let field: Vec<f32> = canvas
             .pixels
             .iter()
-            .map(|px| ((px >> shift) & 0xff) as f32 / 255.0)
+            .map(|px| ((px >> shift) & 0xff) as f32 / 255.0 * ((px >> 24) as f32 / 255.0))
             .collect();
         let mut spectrum = spectrum_of_field(&field, canvas.width, canvas.height)?;
         let (w, h) = (spectrum.width, spectrum.height);
@@ -558,8 +661,15 @@ pub fn notch_filter(canvas: &Canvas, peaks: &[SpectralPeak], radius: f32) -> Opt
     }
     let mut pixels = Vec::with_capacity(canvas.pixels.len());
     for i in 0..canvas.pixels.len() {
-        let chan =
-            |c: usize| -> u32 { (sane(channels[c][i], 0.0, 1.0, 0.0) * 255.0).round() as u32 };
+        // Un-premultiply; alpha-0 outputs canonical.
+        let alpha = (canvas.pixels[i] >> 24) as f32 / 255.0;
+        if alpha == 0.0 {
+            pixels.push(0);
+            continue;
+        }
+        let chan = |c: usize| -> u32 {
+            (sane(channels[c][i] / alpha, 0.0, 1.0, 0.0) * 255.0).round() as u32
+        };
         pixels.push((canvas.pixels[i] & 0xff00_0000) | (chan(0) << 16) | (chan(1) << 8) | chan(2));
     }
     Canvas::from_pixels(canvas.width, canvas.height, pixels)

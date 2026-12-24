@@ -127,19 +127,39 @@ pub fn break_lines_with<F: Fn(&str) -> f32>(
         }
     };
     let mut lines = Vec::new();
-    for paragraph in text.split('\n') {
-        break_paragraph(
-            paragraph.trim_end_matches('\r'),
-            max_width,
-            options,
-            &measure,
-            &mut lines,
-        );
+    for paragraph in split_paragraphs(text) {
+        break_paragraph(paragraph, max_width, options, &measure, &mut lines);
     }
     if lines.is_empty() {
         lines.push(String::new());
     }
     lines
+}
+
+/// Split on hard line/paragraph separators: LF, CR, CRLF (one
+/// break), VT, FF, NEL, U+2028, U+2029.
+fn split_paragraphs(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if matches!(
+            c,
+            '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+        ) {
+            out.push(&text[start..i]);
+            let mut end = i + c.len_utf8();
+            if c == '\r' {
+                if let Some(&(j, '\n')) = chars.peek() {
+                    chars.next();
+                    end = j + 1;
+                }
+            }
+            start = end;
+        }
+    }
+    out.push(&text[start..]);
+    out
 }
 
 /// Breakable tokens: split on ordinary whitespace (NOT no-break
@@ -188,6 +208,29 @@ fn tokenize(paragraph: &str, break_cjk: bool) -> Vec<(String, bool)> {
                     next,
                     '\u{3001}'
                         | '\u{3002}'
+                        | '\u{FF0C}'
+                        | '\u{FF0E}'
+                        | '\u{FF1A}'
+                        | '\u{FF1B}'
+                        | '\u{FF3D}'
+                        | '\u{FF5D}'
+                        | '\u{30FB}'
+                        | '\u{FF65}'
+                        | '\u{3005}'
+                        | '\u{3031}'
+                        | '\u{3032}'
+                        | '\u{3033}'
+                        | '\u{3034}'
+                        | '\u{3035}'
+                        | '\u{309D}'
+                        | '\u{309E}'
+                        | '\u{FF70}'
+                        | '\u{3015}'
+                        | '\u{3017}'
+                        | '\u{3019}'
+                        | '\u{301B}'
+                        | '\u{3009}'
+                        | '\u{300B}'
                         | '\u{FF01}'
                         | '\u{FF1F}'
                         | '\u{FF09}'
@@ -216,7 +259,18 @@ fn tokenize(paragraph: &str, break_cjk: bool) -> Vec<(String, bool)> {
                 );
                 let no_break_after = matches!(
                     c,
-                    '\u{FF08}' | '\u{3010}' | '\u{300C}' | '\u{300E}' | '\u{FF3B}'
+                    '\u{FF08}'
+                        | '\u{3010}'
+                        | '\u{300C}'
+                        | '\u{300E}'
+                        | '\u{FF3B}'
+                        | '\u{FF5B}'
+                        | '\u{3014}'
+                        | '\u{3016}'
+                        | '\u{3018}'
+                        | '\u{301A}'
+                        | '\u{3008}'
+                        | '\u{300A}'
                 );
                 if is_cjk(next) && !no_break_before && !no_break_after {
                     tokens.push((std::mem::take(&mut cur), space_before));
@@ -319,19 +373,40 @@ fn push_oversized<F: Fn(&str) -> f32>(
                 word = tail;
             }
             None => {
-                // Hard split at the last grapheme boundary that fits.
+                // Hard split at the last grapheme boundary that
+                // fits. Scan every boundary (a hostile measure need
+                // not be monotonic), and never cut adjacent to a
+                // no-break space / word joiner: that would isolate
+                // it or start/end a line with it.
                 let bounds = grapheme_boundaries(&word);
+                let no_break_adjacent = |cut: usize| {
+                    let before = word[..cut].chars().next_back();
+                    let after = word[cut..].chars().next();
+                    [before, after].iter().any(|c| {
+                        matches!(
+                            c,
+                            Some('\u{00A0}' | '\u{202F}' | '\u{2007}' | '\u{2060}' | '\u{FEFF}')
+                        )
+                    })
+                };
                 let mut cut = 0;
                 for &b in bounds.iter().skip(1) {
+                    if b < word.len() && no_break_adjacent(b) {
+                        continue;
+                    }
                     if measure(&word[..b]) <= max_width {
                         cut = b;
-                    } else {
-                        break;
                     }
                 }
                 if cut == 0 {
-                    // Even one grapheme overflows; emit it to make progress.
-                    cut = bounds.get(1).copied().unwrap_or(word.len());
+                    // Even the smallest allowed chunk overflows;
+                    // emit it whole to make progress.
+                    cut = bounds
+                        .iter()
+                        .skip(1)
+                        .copied()
+                        .find(|&b| b == word.len() || !no_break_adjacent(b))
+                        .unwrap_or(word.len());
                 }
                 let tail = word.split_off(cut);
                 lines.push(word);
@@ -357,9 +432,8 @@ fn split_word_to_fit<F: Fn(&str) -> f32>(
         let line = format!("{prefix}{separator}{head}-");
         if measure(&line) <= max_width {
             best = Some((head.to_string(), tail.to_string()));
-        } else {
-            break;
         }
+        // No early break: measure need not be monotonic.
     }
     best
 }
@@ -481,5 +555,50 @@ mod tests {
         );
         assert!(!lines.iter().any(|l| l.ends_with('-')));
         assert_eq!(lines.concat(), "hyphenation");
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    fn mono(s: &str) -> f32 {
+        s.chars().count() as f32
+    }
+    #[test]
+    fn proof82_paragraph_separators() {
+        assert_eq!(
+            break_lines("a\rb\u{2028}c\u{2029}d", 10.0, mono),
+            vec!["a", "b", "c", "d"]
+        );
+        assert_eq!(break_lines("a\r\nb", 10.0, mono), vec!["a", "b"]);
+    }
+    #[test]
+    fn proof82_kinsoku_and_nbsp() {
+        let lines = break_lines("\u{4E2D}\u{6587}\u{FF0C}\u{5B57}", 2.0, mono);
+        assert!(
+            !lines.iter().any(|l| l.starts_with('\u{FF0C}')),
+            "{lines:?}"
+        );
+        assert_eq!(break_lines("a\u{00A0}b", 1.0, mono), vec!["a\u{00A0}b"]);
+        let lines = break_lines("aaaa\u{00A0}bbbb", 4.0, mono);
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.starts_with('\u{00A0}') || l.ends_with('\u{00A0}')),
+            "{lines:?}"
+        );
+        assert_eq!(lines.concat(), "aaaa\u{00A0}bbbb");
+    }
+    #[test]
+    fn proof82_nonmonotonic_measure() {
+        let measure = |s: &str| {
+            if s.chars().count() == 2 {
+                100.0
+            } else {
+                s.chars().count() as f32
+            }
+        };
+        let lines = break_lines("abcdef", 3.0, measure);
+        assert_eq!(lines[0], "abc", "{lines:?}");
     }
 }

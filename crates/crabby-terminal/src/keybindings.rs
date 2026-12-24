@@ -34,15 +34,7 @@ pub const MAX_BINDING_LINE_CHARS: usize = 256;
 /// an error message (config text is untrusted input to the
 /// status bar / log).
 fn is_hidden_format(c: char) -> bool {
-    matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-        | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
-        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffb}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
-        | '\u{e0100}'..='\u{e01ef}')
+    crate::proof2::is_hidden_format(c)
 }
 
 /// Untrusted text quoted in an error: controls and format
@@ -127,14 +119,21 @@ impl Key {
             // '+' would read as a separator (and `Ctrl++` is
             // the '=' key), ' ' would be trimmed away.
             Key::Char('+') => "PlusKey".into(),
-            Key::Char(' ') => "U0020".into(),
+            // Char(' ') is non-canonical (Space is the
+            // key); label it as the chord it means.
+            Key::Char(' ') => "Space".into(),
             Key::Char(c) if c.is_control() || is_hidden_format(c) => {
                 format!("U{:04X}", c as u32)
             }
             Key::Char(c) if c.is_alphabetic() => {
                 let mut upper = c.to_uppercase();
                 match (upper.next(), upper.next()) {
-                    (Some(u), None) => u.to_string(),
+                    // Only use the uppercase spelling when it
+                    // parses back to this key: 'ı' uppercases
+                    // to 'I' (which parses as 'i') and 'ſ' to
+                    // 'S' ('s'), so those take the Uxxxx form.
+                    (Some(u), None) if u.to_lowercase().eq(std::iter::once(c)) => u.to_string(),
+                    (Some(_), None) => format!("U{:04X}", c as u32),
                     _ => c.to_string(),
                 }
             }
@@ -184,7 +183,31 @@ impl Key {
             "slash" => Key::Char('/'),
             "backslash" => Key::Char('\\'),
             "pluskey" => Key::Char('+'),
-            "u0020" => Key::Char(' '),
+            // U0020 is Space under another spelling
+            // (proof15): canonicalise, or Alt+U0020
+            // validates yet can never fire for a real
+            // Alt+Space event.
+            "u0020" => Key::Space,
+            _ if lower.len() > 1
+                && lower.starts_with('u')
+                && (4..=6).contains(&(lower.len() - 1))
+                && lower[1..].bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                // Uxxxx spelling (the label form for keys
+                // whose glyph is syntax or case-ambiguous).
+                // Controls/format/whitespace stay unbindable
+                // however they are spelled.
+                let value = u32::from_str_radix(&lower[1..], 16).ok()?;
+                let c = char::from_u32(value)?;
+                if c.is_control() || c.is_whitespace() || is_hidden_format(c) {
+                    return None;
+                }
+                let mut lower_chars = c.to_lowercase();
+                match (lower_chars.next(), lower_chars.next()) {
+                    (Some(l), None) => Key::Char(l),
+                    _ => Key::Char(c),
+                }
+            }
             _ => {
                 if let Some(rest) = lower.strip_prefix('f') {
                     // Canonical decimal only: F01 is not F1.
@@ -317,7 +340,9 @@ impl Chord {
     /// True for chords a shell program expects to receive:
     /// Ctrl+letter control codes (Ctrl+C interrupt, Ctrl+D
     /// EOF, Ctrl+Z suspend, …) and their punctuation kin
-    /// (Ctrl+[ Esc, Ctrl+@ NUL, Ctrl+/ US, Ctrl+? DEL),
+    /// (Ctrl+[ Esc, Ctrl+@ NUL, Ctrl+/ US, Ctrl+? DEL,
+    /// and Ctrl+2..8, the digit spellings of the same
+    /// control codes: NUL/ESC/FS/GS/RS/US/DEL, proof 20),
     /// unmodified keys (typing, editing, navigation, Escape —
     /// function keys excepted, terminals conventionally
     /// intercept those), and Shift-only typing keys
@@ -342,7 +367,11 @@ impl Chord {
             return match self.key {
                 Key::Char(c) => {
                     c.is_ascii_alphabetic()
-                        || matches!(c, '[' | '\\' | ']' | '^' | '_' | '@' | '/' | '?')
+                        // Char(' ') is Ctrl+Space (NUL) under
+                        // its U0020 spelling: reserved like
+                        // Key::Space below, or an override
+                        // could bind it dead-or-stealing.
+                        || matches!(c, ' ' | '[' | '\\' | ']' | '^' | '_' | '@' | '/' | '?' | '2'..='8')
                 }
                 Key::Space | Key::Enter | Key::Backspace | Key::Escape => true,
                 _ => false,
@@ -556,6 +585,10 @@ pub enum Conflict {
     /// The chord is one shell programs expect to receive
     /// (see [`Chord::is_shell_reserved`]).
     ShellReserved { action: Action, chord: Chord },
+    /// More bindings than conflicts() examines: the tail
+    /// was not checked, so the table must not read clean
+    /// (proof22, chief-call: new variant).
+    TooManyBindings { count: usize, examined: usize },
 }
 
 impl Conflict {
@@ -579,6 +612,9 @@ impl Conflict {
                 action.name(),
                 chord.label()
             ),
+            Conflict::TooManyBindings { count, examined } => {
+                format!("{count} bindings exceed the {examined} examined for conflicts")
+            }
         }
     }
 }
@@ -586,10 +622,26 @@ impl Conflict {
 /// Every conflict in `bindings`, in table order. The default
 /// table has none (pinned by test).
 pub fn conflicts(bindings: &[Binding]) -> Vec<Conflict> {
+    // Examine a bounded prefix, but never report clean
+    // past it (proof22: a shell-reserved binding at
+    // index 1024 was ignored). Output is capped too; a
+    // non-empty result already refuses false-ready.
+    const EXAMINED: usize = 8192;
+    let total = bindings.len();
+    let bindings = &bindings[..total.min(EXAMINED)];
     let mut out = Vec::new();
+    if total > EXAMINED {
+        out.push(Conflict::TooManyBindings {
+            count: total,
+            examined: EXAMINED,
+        });
+    }
     let mut first_by_chord: std::collections::HashMap<Chord, Action> =
         std::collections::HashMap::new();
     for b in bindings {
+        if out.len() >= 1024 {
+            break;
+        }
         if b.chord.is_shell_reserved() {
             out.push(Conflict::ShellReserved {
                 action: b.action,
@@ -617,6 +669,36 @@ pub fn conflicts(bindings: &[Binding]) -> Vec<Conflict> {
 /// Validate one proposed binding in isolation (the table-level
 /// checks are [`conflicts`]).
 pub fn validate_binding(binding: Binding) -> Result<(), String> {
+    // A hand-constructed chord must be in the domain the
+    // parser produces: F0/F25 and control/format character
+    // keys have labels that do not parse back and no key
+    // event can ever match them.
+    if let Action::JumpTab(n) = binding.action {
+        if !(1..=9).contains(&n) {
+            return Err(format!("jump-tab-{n} is outside jump-tab-1..=jump-tab-9"));
+        }
+    }
+    match binding.chord.key {
+        // Character keys are stored lowercase; an uppercase
+        // char's label parses back to a different chord, so
+        // the binding could never fire.
+        Key::Char(c)
+            if c.is_alphabetic()
+                && c.to_lowercase().count() == 1
+                && c.to_lowercase().next() != Some(c) =>
+        {
+            return Err(format!(
+                "character key '{c}' is not in canonical lowercase form"
+            ));
+        }
+        Key::F(n) if !(1..=24).contains(&n) => {
+            return Err(format!("function key F{n} is outside F1..=F24"));
+        }
+        Key::Char(c) if c.is_control() || c.is_whitespace() || is_hidden_format(c) => {
+            return Err(format!("character key U{:04X} cannot be bound", c as u32));
+        }
+        _ => {}
+    }
     if binding.chord.is_shell_reserved() {
         return Err(Conflict::ShellReserved {
             action: binding.action,
@@ -689,7 +771,19 @@ pub fn parse_overrides(text: &str) -> (ParsedBindings, Vec<Action>) {
     let mut parsed = ParsedBindings::default();
     let mut unbound = Vec::new();
     let mut seen = 0usize;
+    // Examined-input cap (proof23): comment/blank floods
+    // must not scan unbounded before the content cap.
+    let mut examined = 0usize;
     for (lineno, raw) in text.lines().enumerate() {
+        examined += 1;
+        if examined > MAX_BINDING_LINES * 4 {
+            parsed.errors.push(format!(
+                "line {}: more than {} examined lines; rest ignored",
+                lineno + 1,
+                MAX_BINDING_LINES * 4
+            ));
+            break;
+        }
         if raw.chars().take(MAX_BINDING_LINE_CHARS + 1).count() > MAX_BINDING_LINE_CHARS {
             seen += 1;
             if seen > MAX_BINDING_LINES {
@@ -734,7 +828,16 @@ pub fn parse_overrides(text: &str) -> (ParsedBindings, Vec<Action>) {
             continue;
         };
         let chord_text = chord_text.trim();
-        if chord_text.eq_ignore_ascii_case("none") || chord_text.is_empty() {
+        if chord_text.is_empty() {
+            // A truncated line is not an unbind: only the
+            // explicit `none` removes a default chord.
+            parsed.errors.push(format!(
+                "line {}: expected 'action = chord' (or 'action = none' to unbind)",
+                lineno + 1
+            ));
+            continue;
+        }
+        if chord_text.eq_ignore_ascii_case("none") {
             unbound.push(action);
             continue;
         }
@@ -1161,12 +1264,9 @@ jump-tab-3 = Alt+3
         }
         // Constructible char keys round-trip through labels,
         // including the ones whose glyph is syntax.
-        for key in [
-            Key::Char('+'),
-            Key::Char(' '),
-            Key::Char('#'),
-            Key::Char('='),
-        ] {
+        // Char(' ') is non-canonical: Space is the key
+        // (proof15), and its label parses back to Space.
+        for key in [Key::Char('+'), Key::Space, Key::Char('#'), Key::Char('=')] {
             let chord = Chord::new(Modifiers::CTRL, key);
             assert_eq!(
                 Chord::parse(&chord.label()).unwrap(),
@@ -1305,7 +1405,6 @@ jump-tab-3 = Alt+3
             Key::Char('-'),
             Key::Char('['),
             Key::Char(']'),
-            Key::Char(' '),
             Key::Char('é'),
             Key::Tab,
             Key::Enter,
@@ -1387,5 +1486,39 @@ jump-tab-3 = Alt+3
             assert!(problems.len() <= 8);
             assert_error_clean(&problems);
         }
+    }
+    #[test]
+    fn label_round_trip_case_ambiguous_keys() {
+        for spelling in ["Ctrl+\u{131}", "Ctrl+\u{17f}", "Ctrl+\u{df}", "Ctrl+\u{e9}"] {
+            let chord = Chord::parse(spelling).unwrap();
+            assert_eq!(
+                Chord::parse(&chord.label()).unwrap(),
+                chord,
+                "{spelling} via {}",
+                chord.label()
+            );
+        }
+        // Uxxxx cannot smuggle an unbindable key.
+        for bad in ["Ctrl+U001B", "Ctrl+U0009", "Ctrl+U202E", "Ctrl+U0000"] {
+            assert!(Chord::parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            Chord::parse("Ctrl+U0041").unwrap(),
+            Chord::parse("Ctrl+A").unwrap()
+        );
+    }
+
+    #[test]
+    fn validate_binding_rejects_out_of_domain_keys() {
+        let binding = |key: Key| Binding {
+            action: Action::Find,
+            chord: Chord::new(Modifiers::CTRL_SHIFT, key),
+        };
+        assert!(validate_binding(binding(Key::F(0))).is_err());
+        assert!(validate_binding(binding(Key::F(25))).is_err());
+        assert!(validate_binding(binding(Key::F(24))).is_ok());
+        assert!(validate_binding(binding(Key::Char('\u{1b}'))).is_err());
+        assert!(validate_binding(binding(Key::Char('\u{202e}'))).is_err());
+        assert!(validate_binding(binding(Key::Char('t'))).is_ok());
     }
 }

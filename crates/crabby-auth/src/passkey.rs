@@ -356,12 +356,21 @@ impl RelyingParty {
         // domain and cannot be an RP id; "localhost" is the one
         // single-label exception (development secure context).
         let labels: Vec<&str> = id.split('.').collect();
-        if id != "localhost"
-            && (labels.len() < 2
-                || labels
-                    .last()
-                    .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit())))
-        {
+        // The TLD must have a real TLD shape: at least two
+        // letters, or an xn-- punycode label. A one-letter or
+        // digit-bearing TLD ("example.c", "example.1a") is not
+        // a registrable domain a browser would scope to.
+        let tld_ok = labels.last().is_some_and(|tld| {
+            tld.len() >= 2
+                && (tld.bytes().all(|b| b.is_ascii_lowercase())
+                    || tld.strip_prefix("xn--").is_some_and(|rest| {
+                        !rest.is_empty()
+                            && rest
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    }))
+        });
+        if id != "localhost" && (labels.len() < 2 || !tld_ok) {
             return Err(PasskeyError::Validation(
                 "RP id must be a domain name, not an IP or single label".into(),
             ));
@@ -418,11 +427,18 @@ impl RelyingParty {
                 _ => return false,
             }
         }
-        if host.is_empty() || host.ends_with('.') || !host.is_ascii() {
+        // A serialized origin's host is lowercase canonical;
+        // an uppercase host is non-canonical input, refused
+        // rather than case-repaired into scope.
+        if host.is_empty()
+            || host.ends_with('.')
+            || !host.is_ascii()
+            || host.bytes().any(|b| b.is_ascii_uppercase())
+        {
             return false;
         }
-        let host = host.to_ascii_lowercase();
-        let rp = self.id.to_ascii_lowercase();
+        let host = host.to_string();
+        let rp = self.id.clone();
         if (RelyingParty {
             id: host.clone(),
             name: "x".into(),
@@ -469,7 +485,11 @@ fn validate_challenge(challenge: &[u8]) -> PasskeyResult<()> {
 }
 
 fn validate_display_name(name: &str, what: &str) -> PasskeyResult<()> {
-    if name.trim().is_empty()
+    // Canonical spacing: padded or double-spaced names are
+    // not the identity the user registered.
+    if name.trim() != name
+        || name.contains("  ")
+        || name.trim().is_empty()
         || name.len() > MAX_NAME_LEN
         || name
             .chars()
@@ -772,6 +792,15 @@ impl<'a> CborReader<'a> {
                 {
                     return Err(PasskeyError::Malformed("CBOR string overruns input".into()));
                 }
+                // CBOR text strings are UTF-8 by definition;
+                // invalid bytes are malformed, not opaque text
+                // another parser might read differently.
+                if major == 3 && std::str::from_utf8(&self.bytes[self.pos..self.pos + len]).is_err()
+                {
+                    return Err(PasskeyError::Malformed(
+                        "CBOR text string is not valid UTF-8".into(),
+                    ));
+                }
                 self.pos += len;
                 Ok(())
             }
@@ -788,8 +817,19 @@ impl<'a> CborReader<'a> {
                 if arg > 256 {
                     return Err(PasskeyError::Malformed("CBOR map too large".into()));
                 }
+                // Duplicate keys are ambiguous (first-wins vs
+                // last-wins parsers disagree). Encodings here
+                // are canonical (overlong refused), so raw key
+                // bytes identify the key exactly.
+                let mut keys: Vec<&[u8]> = Vec::new();
                 for _ in 0..arg {
+                    let start = self.pos;
                     self.skip(depth + 1)?;
+                    let key = &self.bytes[start..self.pos];
+                    if keys.contains(&key) {
+                        return Err(PasskeyError::Malformed("CBOR map has duplicate key".into()));
+                    }
+                    keys.push(key);
                     self.skip(depth + 1)?;
                 }
                 Ok(())
@@ -1611,7 +1651,7 @@ impl PasskeyRegistry {
     pub fn for_rp<'a>(&'a self, rp_id: &str) -> Vec<&'a RegisteredPasskey> {
         self.credentials
             .iter()
-            .filter(|c| c.rp_id.eq_ignore_ascii_case(rp_id))
+            .filter(|c| c.rp_id == rp_id)
             .collect()
     }
     pub fn register(&mut self, credential: RegisteredPasskey) -> PasskeyResult<()> {
@@ -2166,7 +2206,7 @@ mod tests {
         };
         registry.register(credential.clone()).unwrap();
         assert!(registry.register(credential).is_err(), "duplicate refused");
-        assert_eq!(registry.for_rp("EXAMPLE.com").len(), 1);
+        assert_eq!(registry.for_rp("example.com").len(), 1);
         assert_eq!(
             registry
                 .record_assertion(b"cred-1234567890", 5, 200)
@@ -2590,5 +2630,105 @@ mod tests {
             transports: vec![AuthenticatorTransport::Usb; 10_000],
         });
         assert!(request.validate().is_err(), "unbounded transports");
+    }
+    #[test]
+    fn proof140_origin_rp_and_names_are_canonical_case_and_spacing() {
+        assert!(rp().origin_in_scope("https://login.example.com"));
+        assert!(!rp().origin_in_scope("https://LOGIN.example.com"));
+        assert!(!rp().origin_in_scope("https://Login.Example.Com"));
+        for bad_name in [" Example", "Example ", "Ex  ample"] {
+            let candidate = RelyingParty {
+                id: "example.com".into(),
+                name: bad_name.into(),
+            };
+            assert!(candidate.validate().is_err(), "{bad_name:?}");
+        }
+        let mut registry = PasskeyRegistry::new();
+        registry
+            .register(RegisteredPasskey {
+                credential_id: vec![1, 2, 3],
+                rp_id: "example.com".into(),
+                user_name: "alice".into(),
+                algorithm: CoseAlgorithm::Es256,
+                transports: vec![],
+                discoverable: true,
+                backed_up: false,
+                sign_count: 0,
+                created_unix: 1,
+                last_used_unix: None,
+            })
+            .unwrap();
+        assert_eq!(registry.for_rp("example.com").len(), 1);
+        assert!(registry.for_rp("EXAMPLE.COM").is_empty());
+        assert!(registry.for_rp(" example.com").is_empty());
+    }
+
+    #[test]
+    fn proof140_cbor_extensions_refuse_duplicate_keys_and_bad_utf8() {
+        let mut auth = vec![0u8; 32];
+        auth.push(0x81); // UP + ED
+        auth.extend_from_slice(&[0, 0, 0, 1]);
+        // Extension map {"a": 1, "a": 2}: duplicate keys, ambiguous.
+        let mut dup = auth.clone();
+        dup.extend_from_slice(&[0xa2, 0x61, b'a', 0x01, 0x61, b'a', 0x02]);
+        assert!(
+            parse_authenticator_data(&dup).is_err(),
+            "duplicate extension key"
+        );
+        // Extension map {"a": <text 0xff>}: invalid UTF-8 text string.
+        let mut bad_utf8 = auth.clone();
+        bad_utf8.extend_from_slice(&[0xa1, 0x61, b'a', 0x61, 0xff]);
+        assert!(
+            parse_authenticator_data(&bad_utf8).is_err(),
+            "invalid UTF-8 extension text"
+        );
+        // Well-formed extension still parses.
+        let mut good = auth;
+        good.extend_from_slice(&[0xa1, 0x61, b'a', 0x01]);
+        assert!(parse_authenticator_data(&good).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof173_tests {
+    use super::*;
+    #[test]
+    fn proof173_rp_tld_is_a_real_tld_shape() {
+        for bad in [
+            "example.c",
+            "example.1a",
+            "example.a1",
+            "example.123abc",
+            "login.example.x",
+        ] {
+            assert!(
+                RelyingParty {
+                    id: bad.into(),
+                    name: "x".into()
+                }
+                .validate()
+                .is_err(),
+                "{bad} must be refused"
+            );
+            assert!(
+                !RelyingParty {
+                    id: "example.com".into(),
+                    name: "x".into()
+                }
+                .origin_in_scope(&format!("https://{bad}")),
+                "origin {bad} out of scope"
+            );
+        }
+        for good in ["example.com", "example.co.uk", "example.xn--p1ai"] {
+            assert!(
+                RelyingParty {
+                    id: good.into(),
+                    name: "x".into()
+                }
+                .validate()
+                .is_ok(),
+                "{good} must validate"
+            );
+        }
     }
 }

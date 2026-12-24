@@ -75,11 +75,24 @@ fn days_in_month(y: i64, m: u32) -> u32 {
 /// Parse a strict `YYYY-MM-DD` date to a day number, rejecting
 /// impossible dates (2026-02-30) rather than rolling over.
 pub fn parse_date(s: &str) -> Option<i64> {
-    let mut it = s.split('-');
-    let y: i64 = it.next()?.parse().ok()?;
-    let m: u32 = it.next()?.parse().ok()?;
-    let d: u32 = it.next()?.parse().ok()?;
-    if it.next().is_some() || !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) {
+    // Strict YYYY-MM-DD: exactly 4-2-2 ASCII digits. Signed,
+    // unpadded, or over-wide fields are not this format, and an
+    // unbounded year must not overflow the civil-date arithmetic.
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    if !b
+        .iter()
+        .enumerate()
+        .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    {
+        return None;
+    }
+    let y: i64 = s[..4].parse().ok()?;
+    let m: u32 = s[5..7].parse().ok()?;
+    let d: u32 = s[8..10].parse().ok()?;
+    if y == 0 || !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) {
         return None;
     }
     Some(days_from_civil(y, m, d))
@@ -879,9 +892,11 @@ pub fn grouped_grid_hit(
 
 // ---------------------------------------------------------------------
 // Local UTC offset (Modified buckets / structured-filter dates use
-// the local day, not the UTC day). Pure parsers: the app supplies
-// /etc/localtime bytes and/or the TZ environment value on Unix and
-// the Win32 timezone bias on Windows; no clock or file access here.
+// the local day, not the UTC day; trash DeletionDate is local time
+// per the freedesktop spec). The TZif/POSIX parsers below are pure;
+// `local_utc_offset_minutes` is the one resolver that reads the TZ
+// environment / zoneinfo files on Unix and the Win32 timezone bias
+// on Windows, so every caller agrees on what "local" means.
 // ---------------------------------------------------------------------
 
 /// UTC offset in minutes from TZif file bytes (`/etc/localtime`)
@@ -1022,6 +1037,106 @@ pub fn posix_tz_utc_offset_minutes(tz: &str) -> Option<i32> {
     }
     // POSIX: local + offset = UTC, so UTC offset = -offset.
     Some((-sign * (hours * 60 + minutes)) as i32)
+}
+
+/// Local UTC offset in minutes at `unix`. Unix: `TZ` fixed-offset
+/// form first, then its zoneinfo TZif file for a zone name
+/// (`America/New_York`, path escapes refused), then
+/// `/etc/localtime`. Windows: `GetTimeZoneInformation` bias + DST
+/// bias for the *current* rules — a historical timestamp across a
+/// DST change can be off by the DST delta there (no tz database
+/// walk); Unix resolves the offset at `unix` exactly. Falls back
+/// to 0 (UTC) when no source answers — never guesses. Zone files
+/// are cached; `TZ` is re-read per call so a changed environment
+/// is honoured.
+pub fn local_utc_offset_minutes(unix: i64) -> i32 {
+    #[cfg(windows)]
+    {
+        if let Some(offset) = windows_utc_offset_minutes() {
+            return offset;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(tz) = std::env::var("TZ") {
+            if let Some(offset) = posix_tz_utc_offset_minutes(&tz) {
+                return offset;
+            }
+            // Zone name: read its TZif file (reject path escapes).
+            let name = tz.trim().trim_start_matches(':');
+            if !name.is_empty()
+                && !name.contains("..")
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+' | '.'))
+            {
+                if let Some(bytes) = zoneinfo_bytes(name) {
+                    if let Some(offset) = tzif_utc_offset_minutes(&bytes, unix) {
+                        return offset;
+                    }
+                }
+            }
+        }
+        if let Some(bytes) = localtime_bytes() {
+            if let Some(offset) = tzif_utc_offset_minutes(bytes, unix) {
+                return offset;
+            }
+        }
+    }
+    let _ = unix;
+    0
+}
+
+#[cfg(not(windows))]
+fn localtime_bytes() -> Option<&'static [u8]> {
+    static CACHE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| std::fs::read("/etc/localtime").ok())
+        .as_deref()
+}
+
+#[cfg(not(windows))]
+fn zoneinfo_bytes(name: &str) -> Option<Vec<u8>> {
+    static CACHE: std::sync::Mutex<Option<(String, Vec<u8>)>> = std::sync::Mutex::new(None);
+    if let Ok(cache) = CACHE.lock() {
+        if let Some((cached_name, bytes)) = &*cache {
+            if cached_name == name {
+                return Some(bytes.clone());
+            }
+        }
+    }
+    for base in ["/usr/share/zoneinfo", "/usr/share/lib/zoneinfo"] {
+        if let Ok(bytes) = std::fs::read(format!("{base}/{name}")) {
+            if let Ok(mut cache) = CACHE.lock() {
+                *cache = Some((name.to_string(), bytes.clone()));
+            }
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn windows_utc_offset_minutes() -> Option<i32> {
+    // TIME_ZONE_INFORMATION: LONG bias, WCHAR[32] standard name,
+    // SYSTEMTIME (8 x WORD) standard date, LONG standard bias,
+    // WCHAR[32] daylight name, SYSTEMTIME daylight date, LONG
+    // daylight bias = 172 bytes. Returns 1 = standard, 2 =
+    // daylight, 0xFFFF_FFFF = failure. UTC = local + bias, so the
+    // UTC offset is the negated effective bias.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTimeZoneInformation(info: *mut u8) -> u32;
+    }
+    let mut info = [0u8; 172];
+    let rc = unsafe { GetTimeZoneInformation(info.as_mut_ptr()) };
+    if rc == 0xFFFF_FFFF {
+        return None;
+    }
+    let long_at = |at: usize| i32::from_ne_bytes(info[at..at + 4].try_into().ok()?);
+    let bias = long_at(0);
+    let extra = if rc == 2 { long_at(168) } else { long_at(84) };
+    Some(-(bias + extra))
 }
 
 /// Where folders sit relative to files.
@@ -1244,34 +1359,54 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
 pub fn parse_size(s: &str) -> Option<u64> {
     let s = s.trim();
     let Some(split) = s.find(|c: char| c.is_ascii_alphabetic()) else {
-        // Bare byte count.
+        // Bare byte count: canonical digits only (no sign).
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         return s.parse::<u64>().ok();
     };
     if split == 0 {
         return None;
     }
     let (num, unit) = (&s[..split], &s[split..]);
-    let value: f64 = num.parse().ok()?;
-    if !value.is_finite() || value < 0.0 {
+    // Documented decimal form only: digits with an optional
+    // fractional part. Scientific notation, signs, "inf"/"nan",
+    // and bare-dot forms are garbage here, not sizes.
+    let (int_part, frac_part) = match num.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (num, ""),
+    };
+    if int_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || frac_part.len() > 18
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        || (num.contains('.') && frac_part.is_empty())
+    {
         return None;
     }
-    let mult: f64 = match unit.to_ascii_lowercase().as_str() {
-        "b" => 1.0,
-        "kb" => 1e3,
-        "mb" => 1e6,
-        "gb" => 1e9,
-        "tb" => 1e12,
-        "k" | "kib" => 1024.0,
-        "m" | "mib" => 1024.0_f64.powi(2),
-        "g" | "gib" => 1024.0_f64.powi(3),
-        "t" | "tib" => 1024.0_f64.powi(4),
+    let mult: u128 = match unit.to_ascii_lowercase().as_str() {
+        "b" => 1,
+        "kb" => 1_000,
+        "mb" => 1_000_000,
+        "gb" => 1_000_000_000,
+        "tb" => 1_000_000_000_000,
+        "k" | "kib" => 1024,
+        "m" | "mib" => 1024u128.pow(2),
+        "g" | "gib" => 1024u128.pow(3),
+        "t" | "tib" => 1024u128.pow(4),
         _ => return None,
     };
-    let bytes = value * mult;
-    if bytes > u64::MAX as f64 {
-        return None;
+    // Exact integer arithmetic: a float round-trip saturates
+    // overflow to u64::MAX and loses low bits above 2^53, both of
+    // which would report a size the input never named.
+    let int_value: u128 = int_part.parse().ok()?;
+    let mut bytes = int_value.checked_mul(mult)?;
+    if !frac_part.is_empty() {
+        let frac_value: u128 = frac_part.parse().ok()?;
+        let denom = 10u128.pow(frac_part.len() as u32);
+        bytes = bytes.checked_add((frac_value * mult + denom / 2) / denom)?;
     }
-    Some(bytes.round() as u64)
+    u64::try_from(bytes).ok()
 }
 
 /// A structured filter over a folder listing. All set fields must
@@ -1945,6 +2080,43 @@ mod tests {
         assert!(!wildcard_match("?", ""));
         // Adversarial backtracking stays fast.
         assert!(!wildcard_match("*a*a*a*a*a*a*a*b", &"a".repeat(200)));
+    }
+
+    #[test]
+    fn proof68_date_and_size_hostile() {
+        for bad in [
+            "2026-1-01",
+            "2026-01-1",
+            "+2026-01-01",
+            "2026-+1-01",
+            "02026-01-01",
+            "0000-01-01",
+            "999999999999999999-01-01",
+            "2026-02-30",
+            " 2026-01-01",
+            "2026-01-01 ",
+        ] {
+            assert_eq!(parse_date(bad), None, "accepted {bad:?}");
+        }
+        assert!(parse_date("2026-01-01").is_some());
+        // Overflow must be None, not saturation to u64::MAX; only the
+        // documented decimal forms, no scientific/sign/plus forms.
+        for bad in [
+            "18446744073709551616b",
+            "18446744073709551616",
+            "99999999999999999999tb",
+            "1e3kb",
+            "+5kb",
+            "+5",
+            "5.kb",
+            ".5kb",
+            "infkb",
+            "nankb",
+            "0x10kb",
+        ] {
+            assert_eq!(parse_size(bad), None, "accepted {bad:?}");
+        }
+        assert_eq!(parse_size("1.5kb"), Some(1500));
     }
 
     #[test]
