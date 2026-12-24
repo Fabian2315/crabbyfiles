@@ -1304,6 +1304,8 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// FreeOffsets with matching FreeByteCounts naming
 /// free (unused) blocks inside the profile likewise,
 /// overlapping no live range or other free block;
+/// GrayResponseCurve states 2^BitsPerSample SHORT
+/// densities (agreeing with a stated BitsPerSample),
 /// Thresholding states 1..=3, CellWidth/CellLength
 /// state a positive dithering-matrix dimension
 /// together, FillOrder states 1 or 2, JPEGProc
@@ -1435,6 +1437,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut bear_ref, mut bear, mut dist_ref, mut dist) = (false, false, false, false);
         let (mut bps_count, mut spp_value) = (None::<u64>, None::<u16>);
         let (mut bps_values, mut cmap_count) = (None::<Vec<u16>>, None::<u64>);
+        let mut gray_curve_count: Option<u64> = None;
         let (mut image_width, mut image_length, mut rows_per_strip, mut planar) =
             (None::<u64>, None::<u64>, None::<u64>, None::<u16>);
         let (mut photometric, mut extra_count, mut transfer_count) =
@@ -1579,6 +1582,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0120
                     | 0x0121
                     | 0x0122
+                    | 0x0123
                     | 0x0128
                     | 0x0129
                     | 0x012D
@@ -1860,6 +1864,17 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x011A | 0x011B => ty == 5 && n == 1 && rats(value)[0].0 > 0,
                 0x011E | 0x011F => ty == 5 && n == 1,
                 0x0122 => ty == 3 && n == 1 && (1..=5).contains(&short1(value)),
+                // GrayResponseCurve: the optical density
+                // of each possible grayscale pixel value,
+                // one SHORT per value, so the count is
+                // 2^BitsPerSample (at least two, as a
+                // sample states at least one bit);
+                // agreement with a stated BitsPerSample
+                // is checked below.
+                0x0123 => {
+                    gray_curve_count = Some(n);
+                    ty == 3 && n >= 2 && n.is_power_of_two()
+                }
                 0x0129 => {
                     // PageNumber: page, then total pages
                     // (0 = total unknown).
@@ -2699,6 +2714,17 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // exponent, so only agreeing depths compare.
         if let (Some(cmap), Some(bps)) = (cmap_count, &bps_values) {
             if bps.iter().all(|v| *v == bps[0]) && 3u64.checked_shl(u32::from(bps[0])) != Some(cmap)
+            {
+                return false;
+            }
+        }
+        // GrayResponseCurve states 2^BitsPerSample
+        // densities; differing sample depths state no
+        // single exponent, as with ColorMap.
+        if let (Some(curve), Some(bps)) = (gray_curve_count, &bps_values) {
+            if !bps.is_empty()
+                && bps.iter().all(|v| *v == bps[0])
+                && 1u64.checked_shl(u32::from(bps[0])) != Some(curve)
             {
                 return false;
             }
@@ -4318,7 +4344,10 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// stated PCS coordinates in `clrt`/`clot`/`ncl2`/`ncol`
 /// are PCSLAB encodings, so their L* value is at
 /// most 65280 (L* 100); a*/b* span the whole u16
-/// range, as every PCSXYZ value does.
+/// range, as every PCSXYZ value does. In an XYZ
+/// PCS (`pcs_xyz`) those coordinates state a
+/// colour, so Y zero states X and Z zero too, as
+/// the bkpt/meas/view XYZ triples do.
 /// mAB/mBA stage contents are exact:
 /// B curves always, A curves iff CLUT, M curves iff
 /// matrix, curve arrays of their stage's channel
@@ -4377,6 +4406,7 @@ fn icc_tag_element_exact(
     expected: Option<(u8, u8)>,
     channels: u8,
     lab_pcs: bool,
+    pcs_xyz: bool,
 ) -> bool {
     let kind = &element[..4];
     let u32_at = |at: usize| u32::from_be_bytes(element[at..at + 4].try_into().unwrap());
@@ -4873,7 +4903,9 @@ fn icc_tag_element_exact(
             // then entries
             // of a distinct non-empty 32-byte name and
             // three PCS values (in a v4 Lab PCS the
-            // first is an L* encoding, at most 65280).
+            // first is an L* encoding, at most 65280;
+            // in an XYZ PCS, Y zero states X and Z
+            // zero too).
             if kind != b"clrt" || element.len() < 12 {
                 return false;
             }
@@ -4895,6 +4927,10 @@ fn icc_tag_element_exact(
                                 .try_into()
                                 .unwrap(),
                         ) > 65280)
+                    || (pcs_xyz
+                        && element[12 + 38 * i + 34..12 + 38 * i + 36] == [0, 0]
+                        && (element[12 + 38 * i + 32..12 + 38 * i + 34] != [0, 0]
+                            || element[12 + 38 * i + 36..12 + 38 * i + 38] != [0, 0]))
                 {
                     return false;
                 }
@@ -5247,12 +5283,17 @@ fn icc_tag_element_exact(
                 let name = &element[at..at + name_len];
                 // The PCS coordinates follow the name;
                 // in a v4 Lab PCS the first is an L*
-                // encoding, at most 65280.
+                // encoding, at most 65280; in an XYZ
+                // PCS, Y zero states X and Z zero too.
                 if name.is_empty()
                     || names.contains(&name)
                     || (lab_pcs
                         && u16::from_be_bytes(element[at + 32..at + 34].try_into().unwrap())
                             > 65280)
+                    || (pcs_xyz
+                        && element[at + 34..at + 36] == [0, 0]
+                        && (element[at + 32..at + 34] != [0, 0]
+                            || element[at + 36..at + 38] != [0, 0]))
                 {
                     return false;
                 }
@@ -5753,12 +5794,17 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         // link's PCS field states an output space, not
         // a PCS.
         let lab_pcs = class != b"link" && pcs == b"Lab " && profile[8] == 4;
+        // An XYZ PCS states PCSXYZ coordinates; a
+        // device link's PCS field states an output
+        // space, not a PCS.
+        let pcs_xyz = class != b"link" && pcs == b"XYZ ";
         if !icc_tag_element_exact(
             &sig,
             &profile[offset..offset + size],
             expected,
             channels,
             lab_pcs,
+            pcs_xyz,
         ) {
             return None;
         }
