@@ -82,7 +82,14 @@ pub fn family_gate_file(roots: &BackendRoots) -> PathBuf {
 }
 
 fn validate_name(what: &str, name: &str) -> Result<(), String> {
-    if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+    // Bidi/zero-width identity is refused like the family
+    // model refuses it (proof23).
+    if name.is_empty()
+        || name.len() > 64
+        || name
+            .chars()
+            .any(|c| c.is_control() || crate::settings_bundle::is_bidi_or_zero_width(c))
+    {
         return Err(format!(
             "invalid {what}: {name:?} (non-empty, at most 64 bytes, no control characters)"
         ));
@@ -92,7 +99,12 @@ fn validate_name(what: &str, name: &str) -> Result<(), String> {
 
 fn validate_app(app: Option<&str>) -> Result<(), String> {
     if let Some(app) = app {
-        if app.is_empty() || app.len() > 96 || app.chars().any(char::is_control) {
+        if app.is_empty()
+            || app.len() > 96
+            || app
+                .chars()
+                .any(|c| c.is_control() || crate::settings_bundle::is_bidi_or_zero_width(c))
+        {
             return Err(format!(
                 "invalid app: {app:?} (non-empty, at most 96 bytes, no control characters)"
             ));
@@ -898,5 +910,26 @@ mod tests {
             1_000_000,
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_bidi_identity_and_sentinel_bypass_refused() {
+        let d = FamilyDecision::Allowed {
+            remaining_mins: Some(30),
+        };
+        assert!(
+            render_family_gate_stamped("sam\u{202e}max", "2026-12-18", 12, &d, None, 0, 1_000_000)
+                .is_err(),
+            "bidi child name rendered into gate seam"
+        );
+        assert!(
+            validate_app(Some("none\u{200b}")).is_err(),
+            "zero-width sentinel bypass accepted"
+        );
+        assert!(validate_category(Some("games\u{202e}")).is_err());
     }
 }

@@ -483,6 +483,41 @@ impl ClockFilter {
     }
 }
 
+/// Split a positive finite `x` into `(mantissa, exponent)`
+/// with `x = mantissa * 2^exponent` and mantissa in
+/// `[1, 2)`. Subnormals are first scaled up by `2^64`
+/// (exact, and enough to reach the normal range).
+fn decompose_pow2(x: f64) -> (f64, i32) {
+    debug_assert!(x > 0.0 && x.is_finite());
+    let (x, adjust) = if x < f64::MIN_POSITIVE {
+        (x * 18_446_744_073_709_551_616.0, -64) // 2^64
+    } else {
+        (x, 0)
+    };
+    let bits = x.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+    (mantissa, exponent + adjust)
+}
+
+/// Multiply `v` by `2^exponent` in chunks, so a result
+/// that is representable (including as a subnormal) is
+/// reached without an overflowing/underflowing
+/// intermediate power.
+fn scale_pow2(mut v: f64, mut exponent: i32) -> f64 {
+    while exponent > 0 {
+        let step = exponent.min(512);
+        v *= 2.0f64.powi(step);
+        exponent -= step;
+    }
+    while exponent < 0 {
+        let step = exponent.max(-512);
+        v *= 2.0f64.powi(step);
+        exponent -= step;
+    }
+    v
+}
+
 /// One point of an Allan-deviation curve.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AllanPoint {
@@ -509,20 +544,59 @@ pub fn allan_deviation(phase_secs: &[f64], tau0_secs: f64) -> Option<Vec<AllanPo
     if phase_secs.iter().any(|v| !finite(*v)) {
         return None;
     }
-    let n = phase_secs.len();
+    // Scale the whole series by a power of two before any
+    // differencing or squaring: second differences of
+    // ~1e-200 underflowed when squared, and differences /
+    // tau^2 of ~1e200 overflowed to inf/inf. Power-of-two
+    // scaling is exact (bar values negligible next to the
+    // largest), and the scale is folded back into the
+    // deviation through its exponent, never as a squared
+    // or divided intermediate.
+    let max_phase = phase_secs.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    let phase_exponent = if max_phase == 0.0 {
+        0
+    } else {
+        decompose_pow2(max_phase).1
+    };
+    let scaled: Vec<f64> = phase_secs
+        .iter()
+        .map(|v| scale_pow2(*v, -phase_exponent))
+        .collect();
+    let n = scaled.len();
     let mut out = Vec::new();
     let mut m = 1usize;
     while n >= 2 * m + 8 {
         let terms = n - 2 * m;
-        let mut ss = 0.0f64;
+        // Second differences of scaled values lie in
+        // [-4, 4]; find the largest, then sum squares of
+        // ratios to it so no square can over/underflow.
+        let second_diff =
+            |i: usize| (scaled[i + 2 * m] - scaled[i + m]) + (scaled[i] - scaled[i + m]);
+        let mut max_diff = 0.0f64;
         for i in 0..terms {
-            let d = phase_secs[i + 2 * m] - 2.0 * phase_secs[i + m] + phase_secs[i];
-            ss += d * d;
+            max_diff = max_diff.max(second_diff(i).abs());
         }
         let tau = tau0_secs * m as f64;
-        let var = ss / (2.0 * terms as f64 * tau * tau);
-        let deviation = var.sqrt();
-        if !finite(tau) || !finite(deviation) {
+        if !finite(tau) {
+            return None;
+        }
+        let deviation = if max_diff == 0.0 {
+            0.0
+        } else {
+            let mut ss = 0.0f64;
+            for i in 0..terms {
+                let ratio = second_diff(i) / max_diff;
+                ss += ratio * ratio;
+            }
+            // deviation = sqrt(ss / (2*terms)) * max_diff
+            //             * 2^phase_exponent / tau, with the
+            // division done on mantissas and the powers of
+            // two combined as an exponent.
+            let (tau_mantissa, tau_exponent) = decompose_pow2(tau);
+            let mantissa = (ss / (2.0 * terms as f64)).sqrt() * max_diff / tau_mantissa;
+            scale_pow2(mantissa, phase_exponent - tau_exponent)
+        };
+        if !finite(deviation) {
             return None;
         }
         out.push(AllanPoint {
@@ -550,24 +624,43 @@ pub enum ClockNoise {
 }
 
 pub fn classify_allan_slope(points: &[AllanPoint]) -> ClockNoise {
-    if points.len() < 2 {
+    if points.len() < 2 || points.len() > 1024 {
         return ClockNoise::Indeterminate;
+    }
+    // Every point must be a real curve point, not just
+    // the endpoints: a forged middle (NaN, non-monotonic
+    // tau, non-positive deviation) classified from the
+    // endpoints alone (proof 22).
+    let mut prev_tau = 0.0f64;
+    for point in points {
+        if !finite(point.tau_secs)
+            || !finite(point.deviation)
+            || point.tau_secs <= prev_tau
+            || point.deviation <= 0.0
+        {
+            return ClockNoise::Indeterminate;
+        }
+        prev_tau = point.tau_secs;
     }
     let first = points[0];
     let last = points[points.len() - 1];
-    if !(finite(first.tau_secs)
-        && finite(last.tau_secs)
-        && finite(first.deviation)
-        && finite(last.deviation)
-        && first.tau_secs > 0.0
-        && last.tau_secs > first.tau_secs
-        && first.deviation > 0.0
-        && last.deviation > 0.0)
-    {
-        return ClockNoise::Indeterminate;
-    }
+    // ln(a) - ln(b) cancels catastrophically when a and b
+    // are near-equal but huge/tiny: ln(1e308) and
+    // ln(1.0000000000000002e308) round to the same f64, so
+    // the denominator vanished and the slope was NaN/0-div.
+    // Within a factor of two, a - b is exact (Sterbenz)
+    // and ln_1p((a - b) / b) keeps the small log ratio;
+    // outside that range the plain difference of logs is
+    // at least ln 2 in magnitude and cannot cancel away.
+    let log_ratio = |a: f64, b: f64| {
+        if a >= b * 0.5 && a <= b * 2.0 {
+            ((a - b) / b).ln_1p()
+        } else {
+            a.ln() - b.ln()
+        }
+    };
     let slope =
-        (last.deviation.ln() - first.deviation.ln()) / (last.tau_secs.ln() - first.tau_secs.ln());
+        log_ratio(last.deviation, first.deviation) / log_ratio(last.tau_secs, first.tau_secs);
     if slope < -0.75 {
         ClockNoise::WhitePhase
     } else if slope < -0.25 {
@@ -689,9 +782,19 @@ impl KalmanClock {
         let innovation = measured_offset - predicted_offset;
         let new_offset = predicted_offset + k0 * innovation;
         let new_drift = self.drift + k1 * innovation;
-        let new_p00 = (1.0 - k0) * np00;
-        let new_p01 = (1.0 - k0) * np01;
-        let new_p11 = np11 - k1 * np01;
+        // Joseph-form covariance update,
+        // P = (I-KH) P (I-KH)^T + K R K^T with H = [1, 0],
+        // instead of (1-k0)*np00: when the measurement
+        // variance is far below np00, k0 rounds to exactly
+        // 1 and the simple form collapses the posterior
+        // variance to 0 (true value ~meas_var), after
+        // which the filter ignores every later update.
+        // `a` is 1-k0 computed as meas_var/s, which keeps
+        // its value when k0 itself has rounded to 1.
+        let a = meas_var / s;
+        let new_p00 = a * a * np00 + k0 * k0 * meas_var;
+        let new_p01 = a * a * np01 + k0 * k1 * meas_var;
+        let new_p11 = np11 - 2.0 * k1 * np01 + k1 * k1 * s;
         if !finite(innovation)
             || !finite(new_offset)
             || !finite(new_drift)
@@ -873,8 +976,11 @@ pub struct SimReport {
     pub total_lateness_secs: i64,
     /// Seconds with at least one alarm ringing.
     pub speaker_busy_secs: i64,
-    /// True when the timeline hit [`MAX_SIM_EVENTS`] and was
-    /// truncated (totals still cover the whole run).
+    /// True when the timeline hit [`MAX_SIM_EVENTS`] or the
+    /// processed-event cap and was truncated. Totals then
+    /// cover only the processed prefix of the run, not the
+    /// whole horizon (proof round 3: the doc claimed
+    /// otherwise while the cap broke out mid-run).
     pub truncated: bool,
 }
 
@@ -925,6 +1031,15 @@ pub fn simulate_alarms(
         || policy.coalesce_window_secs > 86_400
         || policy.miss_grace_secs < 0
         || policy.miss_grace_secs > 7 * 86_400
+    {
+        return None;
+    }
+    // Duplicate ids make timeline entries
+    // indistinguishable (proof 22).
+    if alarms
+        .iter()
+        .enumerate()
+        .any(|(i, a)| alarms[..i].iter().any(|b| b.id == a.id))
     {
         return None;
     }
@@ -1156,13 +1271,20 @@ pub fn simulate_alarms(
                     })
                 {
                     report.coalesced += 1;
+                    // Coalescing is still starting late when
+                    // the fire was deferred/queued past its
+                    // scheduled time (proof 14).
+                    let lateness = now.saturating_sub(item.scheduled_fire).max(0);
+                    report.max_lateness_secs = report.max_lateness_secs.max(lateness);
+                    report.total_lateness_secs =
+                        report.total_lateness_secs.saturating_add(lateness);
                     record(
                         &mut report,
                         SimEvent {
                             at_unix: now,
                             alarm_id: alarms[idx].id,
                             kind: SimEventKind::Coalesced,
-                            lateness_secs: 0,
+                            lateness_secs: lateness,
                         },
                     );
                     finish_firing(
@@ -1273,16 +1395,20 @@ fn finish_firing(
                 lateness_secs: 0,
             },
         );
-        let refire = now.saturating_add(a.snooze_secs);
-        if refire <= horizon_end_unix {
-            heap.push(Reverse(QueueItem {
-                at: refire,
-                seq: *seq,
-                kind: QueueKind::Fire,
-                alarm: idx,
-                scheduled_fire: refire,
-            }));
-            *seq = seq.saturating_add(1);
+        // Checked, not saturating: a snooze that would
+        // refire past i64::MAX must not refire *at*
+        // i64::MAX instead.
+        if let Some(refire) = now.checked_add(a.snooze_secs) {
+            if refire <= horizon_end_unix {
+                heap.push(Reverse(QueueItem {
+                    at: refire,
+                    seq: *seq,
+                    kind: QueueKind::Fire,
+                    alarm: idx,
+                    scheduled_fire: refire,
+                }));
+                *seq = seq.saturating_add(1);
+            }
         }
         return;
     }
@@ -1300,20 +1426,26 @@ fn finish_firing(
     );
     if a.repeat_every_secs > 0 && states[idx].fires_done < a.max_fires {
         // Next repeat is anchored to the original schedule,
-        // not to when this firing happened to end.
-        let base = a
-            .fire_unix
-            .saturating_add((states[idx].fires_done as i64).saturating_mul(a.repeat_every_secs));
-        let next = base.max(now.saturating_add(1));
-        if next <= horizon_end_unix {
-            heap.push(Reverse(QueueItem {
-                at: next,
-                seq: *seq,
-                kind: QueueKind::Fire,
-                alarm: idx,
-                scheduled_fire: base,
-            }));
-            *seq = seq.saturating_add(1);
+        // not to when this firing happened to end. Checked
+        // arithmetic throughout: a repeat whose scheduled
+        // instant overflows i64 (or which could only fire
+        // after i64::MAX) does not exist, and must not be
+        // saturated into a fabricated firing at i64::MAX.
+        let base = (states[idx].fires_done as i64)
+            .checked_mul(a.repeat_every_secs)
+            .and_then(|offset| a.fire_unix.checked_add(offset));
+        if let (Some(base), Some(after_now)) = (base, now.checked_add(1)) {
+            let next = base.max(after_now);
+            if next <= horizon_end_unix {
+                heap.push(Reverse(QueueItem {
+                    at: next,
+                    seq: *seq,
+                    kind: QueueKind::Fire,
+                    alarm: idx,
+                    scheduled_fire: base,
+                }));
+                *seq = seq.saturating_add(1);
+            }
         }
     }
 }
@@ -1431,7 +1563,11 @@ pub struct PeriodicFeasibility {
 /// Rate-monotonic and EDF feasibility for periodic timers:
 /// utilization, the Liu–Layland bound, and exact
 /// response-time analysis `R = C + sum ceil(R/T_j) C_j`
-/// iterated to a fixed point per task.
+/// iterated to a fixed point per task. A task whose
+/// cumulative (itself plus higher-priority) utilization
+/// exceeds 1 is unschedulable outright; a set whose exact
+/// analysis would exceed the aggregate work budget is
+/// refused (`None`) instead of running unbounded.
 pub fn periodic_feasibility(tasks: &[PeriodicTask]) -> Option<PeriodicFeasibility> {
     if tasks.is_empty() || tasks.len() > MAX_PERIODIC_TASKS {
         return None;
@@ -1458,37 +1594,98 @@ pub fn periodic_feasibility(tasks: &[PeriodicTask]) -> Option<PeriodicFeasibilit
     order.sort_by_key(|&i| tasks[i].period_ms);
     let mut response: Vec<Option<i64>> = vec![None; tasks.len()];
     let mut rm_schedulable = true;
+    // Aggregate work budget across every task's analysis,
+    // counted in higher-priority interference terms (the
+    // i128 divisions). The per-task caps below (q and the
+    // fixed-point iteration) multiply by the number of
+    // higher-priority tasks, so on their own they allowed
+    // ~1e9 divisions for a 256-task set whose busy period
+    // grows without bound. A set too hard to analyse
+    // within the budget is refused (`None`) rather than
+    // burning unbounded time or guessing a verdict.
+    const MAX_RTA_TERMS: u64 = 2_000_000;
+    let mut rta_terms: u64 = 0;
+    // Cumulative utilization of the tasks at this rank and
+    // above. Above 1 the level-i busy period never ends
+    // and job response times grow without bound, so some
+    // job eventually misses any finite deadline: the task
+    // is unschedulable outright, with no q-loop to burn
+    // through first. (The epsilon keeps a set whose true
+    // utilization is exactly 1, summed in floating point,
+    // on the exact-analysis path; the work budget still
+    // bounds that path.)
+    let mut cumulative_utilization = 0.0f64;
     for (rank, &i) in order.iter().enumerate() {
+        cumulative_utilization += tasks[i].wcet_ms as f64 / tasks[i].period_ms as f64;
+        if cumulative_utilization > 1.0 + 1.0e-12 {
+            rm_schedulable = false;
+            continue;
+        }
         let higher = &order[..rank];
-        let mut r: i128 = tasks[i].wcet_ms as i128;
+        // Arbitrary-deadline analysis over the level-i busy
+        // period: check every job q released before the
+        // busy period ends, not just the first. With
+        // deadline > period and cumulative utilization over
+        // 1, the first job can meet a generous deadline
+        // while backlog grows without bound and later jobs
+        // miss it — the single-job test called that
+        // schedulable.
+        let mut worst: i128 = 0;
         let mut ok = true;
-        let mut converged = false;
-        for _ in 0..10_000 {
-            let mut next: i128 = tasks[i].wcet_ms as i128;
-            for &j in higher {
-                let tj = tasks[j].period_ms as i128;
-                next += ((r + tj - 1) / tj) * tasks[j].wcet_ms as i128;
-            }
-            if next > tasks[i].deadline_ms as i128 {
+        let mut q: i128 = 0;
+        loop {
+            if q > 100_000 {
                 ok = false;
                 break;
             }
-            if next == r {
-                converged = true;
+            let mut w: i128 = (q + 1) * tasks[i].wcet_ms as i128;
+            let mut converged = false;
+            for _ in 0..10_000 {
+                // Charge this fixed-point step (its own work
+                // plus one term per higher-priority task)
+                // against the aggregate budget before doing
+                // it, so the budget bounds the whole call,
+                // not just each task in isolation.
+                rta_terms += higher.len() as u64 + 1;
+                if rta_terms > MAX_RTA_TERMS {
+                    return None;
+                }
+                let mut next: i128 = (q + 1) * tasks[i].wcet_ms as i128;
+                for &j in higher {
+                    let tj = tasks[j].period_ms as i128;
+                    next += ((w + tj - 1) / tj) * tasks[j].wcet_ms as i128;
+                }
+                if next == w {
+                    converged = true;
+                    break;
+                }
+                if next < w {
+                    break;
+                }
+                w = next;
+                // Response of job q already past deadline;
+                // further growth only worsens it.
+                if w - q * tasks[i].period_ms as i128 > tasks[i].deadline_ms as i128 {
+                    break;
+                }
+            }
+            if !converged {
+                ok = false;
                 break;
             }
-            if next < r {
+            let r_q = w - q * tasks[i].period_ms as i128;
+            if r_q > tasks[i].deadline_ms as i128 {
+                ok = false;
                 break;
             }
-            r = next;
+            worst = worst.max(r_q);
+            if w <= (q + 1) * tasks[i].period_ms as i128 {
+                break; // busy period ends with job q
+            }
+            q += 1;
         }
-        // Exhausting the iteration cap without a fixed
-        // point is divergence, not schedulability: the
-        // response time is still growing past every bound
-        // tried, so report it unschedulable with no
-        // response time.
-        if ok && converged && r <= tasks[i].deadline_ms as i128 {
-            response[i] = Some(r as i64);
+        if ok {
+            response[i] = Some(worst as i64);
         } else {
             rm_schedulable = false;
         }
@@ -1750,7 +1947,13 @@ pub fn transit_times(
         RiseSet::RisesAndSets { half_arc_deg, .. } => {
             let half_secs = (half_arc_deg / RATE).round() as i64;
             (
-                transit.checked_sub(half_secs),
+                // Already risen at `from_unix`: the rise
+                // bracketing this transit is in the past and
+                // must not be reported as a following event
+                // (proof 14).
+                transit
+                    .checked_sub(half_secs)
+                    .filter(|&rise| rise >= from_unix),
                 transit.checked_add(half_secs),
             )
         }
@@ -2244,15 +2447,38 @@ pub struct FrenchRepublicanDate {
 }
 
 impl FrenchRepublicanDate {
+    /// Whether the fields form a date the calendar has
+    /// (same bounds as the Gregorian conversion).
+    fn is_valid(self) -> bool {
+        if !(1..=10_000).contains(&self.year) {
+            return false;
+        }
+        match self.month {
+            1..=12 => (1..=30).contains(&self.day),
+            13 => {
+                let max = if french_republican_leap(self.year) {
+                    6
+                } else {
+                    5
+                };
+                (1..=max).contains(&self.day)
+            }
+            _ => false,
+        }
+    }
+
     pub fn month_name(self) -> Option<&'static str> {
+        if !self.is_valid() {
+            return None;
+        }
         FRENCH_REPUBLICAN_MONTHS
             .get(self.month.checked_sub(1)? as usize)
             .copied()
     }
     /// Day within its décade, 1..=10 (complementary days
-    /// return their own day number).
+    /// return their own day number). 0 for a forged date.
     pub fn decade_day(self) -> u32 {
-        if self.day == 0 {
+        if !self.is_valid() || self.day == 0 {
             // Forged through the public fields; 0 is
             // outside the 1..=10 range, so it reads as
             // invalid instead of underflowing.
@@ -2375,8 +2601,16 @@ pub struct DiscordianDate {
 
 impl DiscordianDate {
     pub fn season_name(self) -> Option<&'static str> {
+        // Contradictory forged fields (St. Tib's flag with
+        // a season/day, or an impossible day) refuse
+        // instead of naming a season (proof 22).
         if self.is_st_tibs_day {
+            if self.season != 0 || self.day != 0 {
+                return None;
+            }
             Some("St. Tib's Day")
+        } else if !(1..=73).contains(&self.day) {
+            None
         } else {
             DISCORDIAN_SEASONS
                 .get(self.season.checked_sub(1)? as usize)
@@ -2428,6 +2662,11 @@ pub fn gregorian_from_discordian(dd: DiscordianDate) -> Option<CivilDate> {
         return None;
     }
     if dd.is_st_tibs_day {
+        // St. Tib's Day belongs to no season: contradictory
+        // season/day fields are forged, not ignored.
+        if dd.season != 0 || dd.day != 0 {
+            return None;
+        }
         return CivilDate::new(year, 2, 29);
     }
     if !(1..=5).contains(&dd.season) || !(1..=73).contains(&dd.day) {
@@ -2472,6 +2711,21 @@ pub struct SakaDate {
 
 impl SakaDate {
     pub fn month_name(self) -> Option<&'static str> {
+        // A forged day/year must not name a month as if
+        // the date existed (proof 22); same bounds as
+        // the Gregorian conversion.
+        if !(1..=12).contains(&self.month) || self.day == 0 {
+            return None;
+        }
+        let gy = self.year.checked_add(78)?;
+        if !(-9999..=9999).contains(&gy) {
+            return None;
+        }
+        let len = SAKA_LENGTHS[(self.month - 1) as usize]
+            + u32::from(self.month == 1 && is_leap_year(gy));
+        if self.day > len {
+            return None;
+        }
         SAKA_MONTHS
             .get(self.month.checked_sub(1)? as usize)
             .copied()
@@ -2569,6 +2823,17 @@ pub struct BengaliDate {
 
 impl BengaliDate {
     pub fn month_name(self) -> Option<&'static str> {
+        if !(1..=12).contains(&self.month) || self.day == 0 {
+            return None;
+        }
+        let gy = self.year.checked_add(594)?;
+        if !(-9999..=9999).contains(&gy) {
+            return None;
+        }
+        let lengths = bengali_lengths(is_leap_year(gy));
+        if self.day > lengths[(self.month - 1) as usize] {
+            return None;
+        }
         BENGALI_MONTHS
             .get(self.month.checked_sub(1)? as usize)
             .copied()
@@ -2749,6 +3014,13 @@ pub fn rata_die(date: CivilDate) -> i64 {
     date.to_days() - days_from_civil(1, 1, 1) + 1
 }
 
+/// [`rata_die`] refusing a forged date instead of merging
+/// it into the epoch's day count (proof 23, mirroring
+/// `CivilDate::to_days_checked`).
+pub fn rata_die_checked(date: CivilDate) -> Option<i64> {
+    date.is_valid().then(|| rata_die(date))
+}
+
 pub fn date_from_rata_die(rd: i64) -> Option<CivilDate> {
     if rd.unsigned_abs() > 3_650_000 {
         return None;
@@ -2760,6 +3032,11 @@ pub fn date_from_rata_die(rd: i64) -> Option<CivilDate> {
 /// reform; that day is Lilian 1).
 pub fn lilian_date(date: CivilDate) -> i64 {
     date.to_days() - days_from_civil(1582, 10, 15) + 1
+}
+
+/// [`lilian_date`] refusing a forged date (proof 23).
+pub fn lilian_date_checked(date: CivilDate) -> Option<i64> {
+    date.is_valid().then(|| lilian_date(date))
 }
 
 pub fn date_from_lilian(lilian: i64) -> Option<CivilDate> {
@@ -2851,10 +3128,21 @@ pub struct Holiday {
     pub shifted: bool,
 }
 
+/// Longest day a month can have in some year (Feb 29
+/// allowed, Feb 30 / Apr 31 structurally impossible).
+fn max_month_day(month: u32) -> u32 {
+    match month {
+        2 => 29,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => 0,
+    }
+}
+
 fn valid_rule(rule: &HolidayRule) -> bool {
     match *rule {
         HolidayRule::Fixed { month, day, .. } => {
-            (1..=12).contains(&month) && (1..=31).contains(&day)
+            (1..=12).contains(&month) && day >= 1 && day <= max_month_day(month)
         }
         // Weekday must be validated here: an unchecked
         // `u32::MAX` weekday overflowed the delta
@@ -2868,7 +3156,7 @@ fn valid_rule(rule: &HolidayRule) -> bool {
             month,
             day,
             weekday,
-        } => (1..=12).contains(&month) && (1..=31).contains(&day) && weekday <= 6,
+        } => (1..=12).contains(&month) && day >= 1 && day <= max_month_day(month) && weekday <= 6,
         HolidayRule::NthWeekday { month, weekday, n } => {
             (1..=12).contains(&month) && weekday <= 6 && (1..=5).contains(&n)
         }
@@ -2903,8 +3191,18 @@ fn apply_observed(date: CivilDate, shift: ObservedShift) -> CivilDate {
 /// fall in the neighbouring year (1 January on a Saturday
 /// is observed 31 December); the holiday still belongs to
 /// the requested year's list.
+/// A holiday definition a calendar could carry: clean
+/// name plus a structurally possible rule (proof 22).
+fn valid_def(def: &HolidayDef) -> bool {
+    !def.name.is_empty()
+        && def.name.trim() == def.name
+        && def.name.chars().count() <= 256
+        && !def.name.chars().any(|c| c.is_control())
+        && valid_rule(&def.rule)
+}
+
 pub fn resolve_holiday(def: HolidayDef, year: i64) -> Option<Holiday> {
-    if !valid_rule(&def.rule) || !(-9999..=9999).contains(&year) {
+    if !valid_def(&def) || !(-9999..=9999).contains(&year) {
         return None;
     }
     let (actual, observed) = match def.rule {
@@ -3393,7 +3691,7 @@ pub fn bridge_days(year: i64, defs: &[HolidayDef]) -> Option<Vec<BridgeDay>> {
     if !(-9999..=9999).contains(&year) {
         return None;
     }
-    let holidays = holiday_day_set(defs, year - 1, year + 1)?;
+    let holidays = holiday_day_set(defs, year - 2, year + 2)?;
     let is_off = |day: i64| {
         let wd = crate::time::weekday_from_days(day);
         wd == 0 || wd == 6 || holidays.binary_search(&day).is_ok()
@@ -3404,16 +3702,23 @@ pub fn bridge_days(year: i64, defs: &[HolidayDef]) -> Option<Vec<BridgeDay>> {
     let mut day = start;
     while day <= end {
         if !is_off(day) && is_off(day - 1) && is_off(day + 1) {
+            // Count the whole break, not a silently clamped
+            // 31: a holiday-dense calendar can sandwich a
+            // bridge day in a two-month break. Refuse if the
+            // run reaches the edge of the known holiday set.
             let mut length = 1u32;
             let mut d = day - 1;
-            while is_off(d) && length < 31 {
+            while is_off(d) && length < 1_000 {
                 length += 1;
                 d -= 1;
             }
             let mut d = day + 1;
-            while is_off(d) && length < 31 {
+            while is_off(d) && length < 1_000 {
                 length += 1;
                 d += 1;
+            }
+            if length >= 1_000 {
+                return None;
             }
             if let Some(date) = CivilDate::from_days(day) {
                 out.push(BridgeDay {
@@ -3429,7 +3734,10 @@ pub fn bridge_days(year: i64, defs: &[HolidayDef]) -> Option<Vec<BridgeDay>> {
 
 /// Long weekends in a year: runs of at least three
 /// consecutive non-working days that include a weekday
-/// holiday.
+/// holiday. A run is reported by the year it starts in,
+/// at its full length even when it crosses into the next
+/// year (proof 14: the 2023-12-30..2024-01-01 break was
+/// clipped away by both yearly queries).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LongWeekend {
     pub start: CivilDate,
@@ -3453,8 +3761,19 @@ pub fn long_weekends(year: i64, defs: &[HolidayDef]) -> Option<Vec<LongWeekend>>
     while day <= end {
         if is_off(day) {
             let run_start = day;
+            // A run continuing from before the year was
+            // reported (at full length) by the year it
+            // started in; skip it here.
+            let continuing = day == start && is_off(day - 1);
             let mut has_weekday_holiday = false;
-            while day <= end && is_off(day) {
+            // The run may cross into the next year; follow
+            // it to its true end, refusing if it outruns
+            // the known holiday set rather than reporting
+            // a clipped length.
+            while is_off(day) {
+                if day > end + 366 {
+                    return None;
+                }
                 let wd = crate::time::weekday_from_days(day);
                 if wd != 0 && wd != 6 && holidays.binary_search(&day).is_ok() {
                     has_weekday_holiday = true;
@@ -3462,7 +3781,7 @@ pub fn long_weekends(year: i64, defs: &[HolidayDef]) -> Option<Vec<LongWeekend>>
                 day += 1;
             }
             let length = (day - run_start) as u32;
-            if length >= 3 && has_weekday_holiday {
+            if !continuing && length >= 3 && has_weekday_holiday {
                 if let (Some(s), Some(e)) = (
                     CivilDate::from_days(run_start),
                     CivilDate::from_days(day - 1),
@@ -3481,16 +3800,27 @@ pub fn long_weekends(year: i64, defs: &[HolidayDef]) -> Option<Vec<LongWeekend>>
     Some(out)
 }
 
-/// Next holiday on or after a date, searching the given
-/// year and the next.
+/// Next holiday on or after a date, searching occurrences
+/// in the given year and the next. Nominal rule years
+/// from one before to two after are resolved, because an
+/// occurrence can spill across a year boundary in either
+/// direction: Easter + 366 days from last year's Easter
+/// lands in this year (and was missed when only this and
+/// next nominal year were searched, returning the
+/// following year's occurrence instead), while Easter
+/// − 366 days from the nominal year after next lands in
+/// next year. Occurrences are still only accepted
+/// through the end of next year, preserving the search
+/// horizon for sparse rules (a 29 February rule whose
+/// next occurrence is further out still reads `None`).
 pub fn next_holiday(from: CivilDate, defs: &[HolidayDef]) -> Option<(Holiday, i64)> {
     if !valid_civil(from) {
         return None;
     }
     let mut best: Option<Holiday> = None;
-    for year in from.year..=from.year + 1 {
+    for year in from.year - 1..=from.year + 2 {
         for h in holidays_in_year(defs, year)? {
-            if h.date >= from {
+            if h.date >= from && h.date.year <= from.year + 1 {
                 if best.map(|b| h.date < b.date).unwrap_or(true) {
                     best = Some(h);
                 }

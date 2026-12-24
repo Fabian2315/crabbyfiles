@@ -70,6 +70,9 @@ fn canvas_ok(canvas: &Canvas) -> bool {
 }
 
 fn rgb_f(px: u32) -> [f32; 3] {
+    // Alpha-0 stored RGB is invisible: boundary, source,
+    // matte and background colours all canonicalise here.
+    let px = if px >> 24 == 0 { 0 } else { px };
     [
         ((px >> 16) & 0xff) as f32,
         ((px >> 8) & 0xff) as f32,
@@ -208,6 +211,11 @@ pub fn seamless_clone(
     {
         return None;
     }
+    // All-masked has no Dirichlet boundary: the solve is
+    // unanchored yet reported converged (proof16).
+    if mask.iter().all(|&m| m) || max_iterations == 0 || max_iterations > MAX_POISSON_ITERATIONS {
+        return None;
+    }
     let (w, h) = (destination.width as usize, destination.height as usize);
     let boundary: Vec<[f32; 3]> = destination.pixels.iter().map(|p| rgb_f(*p)).collect();
     let src: Vec<[f32; 3]> = source.pixels.iter().map(|p| rgb_f(*p)).collect();
@@ -273,6 +281,9 @@ pub fn membrane_fill(
     if !canvas_ok(canvas) || mask.len() != canvas.pixels.len() {
         return None;
     }
+    if mask.iter().all(|&m| m) || max_iterations == 0 || max_iterations > MAX_POISSON_ITERATIONS {
+        return None;
+    }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
     let boundary: Vec<[f32; 3]> = canvas.pixels.iter().map(|p| rgb_f(*p)).collect();
     let guidance = vec![[0.0f32; 3]; w * h];
@@ -309,7 +320,11 @@ pub fn alpha_matte(
     trimap: &[Trimap],
     max_iterations: usize,
 ) -> Option<(Vec<f32>, PoissonReport)> {
-    if !canvas_ok(canvas) || trimap.len() != canvas.pixels.len() {
+    if !canvas_ok(canvas)
+        || trimap.len() != canvas.pixels.len()
+        || max_iterations == 0
+        || max_iterations > MAX_POISSON_ITERATIONS
+    {
         return None;
     }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
@@ -417,18 +432,16 @@ pub fn composite_matte(
     background: u32,
     spill: u32,
 ) -> Option<Canvas> {
-    if !canvas_ok(canvas) || alpha.len() != canvas.pixels.len() {
+    if !canvas_ok(canvas)
+        || alpha.len() != canvas.pixels.len()
+        || alpha.iter().any(|a| !(0.0..=1.0).contains(a))
+    {
         return None;
     }
     let bg = rgb_f(background);
     let spill_rgb = rgb_f(spill);
     let mut pixels = Vec::with_capacity(canvas.pixels.len());
-    for (px, a) in canvas.pixels.iter().zip(alpha) {
-        let a = if a.is_finite() {
-            a.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+    for (px, &a) in canvas.pixels.iter().zip(alpha) {
         let observed = rgb_f(*px);
         let mut out = [0.0f32; 3];
         for ch in 0..3 {

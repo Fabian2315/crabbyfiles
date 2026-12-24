@@ -261,21 +261,23 @@ impl StreamEvent {
     pub fn kind(&self) -> SequenceKind {
         match self {
             StreamEvent::Text(bytes) => {
-                // Char-wise, not byte-wise: legit multibyte
-                // text has UTF-8 continuation bytes in
-                // 0x80..=0x9F and classified Malformed
-                // (proof 17). Real C1 chars stay malformed.
-                if !bytes.is_empty()
-                    && bytes.len() <= MAX_TEXT_PENDING + 4
-                    && std::str::from_utf8(bytes).is_ok_and(|text| {
-                        text.chars().all(|c| {
-                            c >= ' ' && c != '\u{7f}' && !('\u{80}'..='\u{9f}').contains(&c)
-                        })
-                    })
-                {
-                    SequenceKind::Text
-                } else {
-                    SequenceKind::Malformed
+                // Validate per decoded char, not per byte:
+                // UTF-8 continuation bytes live in 0x80..=0xBF,
+                // so a byte-range C1 check misclassifies
+                // ordinary non-ASCII text (é, €) as Malformed.
+                // char::is_control still refuses C0, DEL, and
+                // the decoded C1 controls U+0080..=U+009F.
+                // Empty or over-cap forged Text is also
+                // Malformed: the stream never emits either.
+                match std::str::from_utf8(bytes) {
+                    Ok(s)
+                        if !bytes.is_empty()
+                            && bytes.len() <= MAX_TEXT_PENDING + 4
+                            && s.chars().all(|c| !c.is_control()) =>
+                    {
+                        SequenceKind::Text
+                    }
+                    _ => SequenceKind::Malformed,
                 }
             }
             StreamEvent::Control(0x05) => SequenceKind::Query,
@@ -1697,5 +1699,327 @@ mod tests {
         assert!(!events
             .iter()
             .any(|e| matches!(e, StreamEvent::Aborted { .. })));
+    }
+
+    // ---- #766: chunk-boundary equivalence of the full state ----
+
+    /// Everything observable about a stream after a feed
+    /// schedule: the event stream with adjacent text runs
+    /// coalesced (segmentation is the only thing allowed to
+    /// differ), the stats minus `chunks_fed`, and the internal
+    /// pending state before `finish`.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Observed {
+        events: Vec<StreamEvent>,
+        stats: StreamStats,
+        state_before_finish: State,
+        text_before_finish: Vec<u8>,
+        tail_before_finish: Vec<u8>,
+        pending_before_finish: bool,
+    }
+
+    fn coalesce(events: Vec<StreamEvent>) -> Vec<StreamEvent> {
+        let mut out: Vec<StreamEvent> = Vec::new();
+        for e in events {
+            if let (Some(StreamEvent::Text(prev)), StreamEvent::Text(b)) = (out.last_mut(), &e) {
+                prev.extend_from_slice(b);
+                continue;
+            }
+            out.push(e);
+        }
+        out
+    }
+
+    /// Feed `input` cut at the given (sorted) split offsets.
+    fn observe(input: &[u8], cuts: &[usize]) -> Observed {
+        let mut s = VtStream::new();
+        let mut events = Vec::new();
+        let mut start = 0;
+        for cut in cuts.iter().copied().chain(std::iter::once(input.len())) {
+            let report = s.feed(&input[start..cut]);
+            assert_eq!(report.events_dropped, 0);
+            assert_eq!(report.dropped_chunk_bytes, 0);
+            assert_eq!(report.pending, s.is_pending());
+            events.extend(report.events);
+            start = cut;
+        }
+        let state_before_finish = s.state.clone();
+        let text_before_finish = s.text.clone();
+        let tail_before_finish = s.utf8_tail.clone();
+        let pending_before_finish = s.is_pending();
+        let fin = s.finish();
+        assert!(!fin.pending && !s.is_pending());
+        events.extend(fin.events);
+        let mut stats = s.stats();
+        stats.chunks_fed = 0;
+        Observed {
+            events: coalesce(events),
+            stats,
+            state_before_finish,
+            text_before_finish,
+            tail_before_finish,
+            pending_before_finish,
+        }
+    }
+
+    fn byte_at_a_time(len: usize) -> Vec<usize> {
+        (1..len).collect()
+    }
+
+    /// ≥20 sequences covering CSI (incl. C1, private, flood,
+    /// DEL padding), OSC (BEL/ST/C1 ST, clipboard, hyperlink),
+    /// DCS/APC/PM/SOS, ESC intermediates, aborts, UTF-8 of
+    /// every length and grapheme clusters (ZWJ, combining
+    /// marks, regional-indicator flags, VS16, skin tone).
+    fn corpus() -> Vec<Vec<u8>> {
+        let mut c: Vec<Vec<u8>> = vec![
+            b"\x1b[31m".to_vec(),
+            b"\x1b[38;2;255;128;0mX\x1b[0m".to_vec(),
+            b"\x1b[?1049h\x1b[?25l".to_vec(),
+            b"\x9b1;2H".to_vec(),
+            b"\x1b[5 q".to_vec(),
+            b"\x1b[$p\x1b[6n\x1b[c".to_vec(),
+            b"\x1b[3\x7f1m".to_vec(),
+            b"\x1b]0;title\x07".to_vec(),
+            b"\x1b]2;window\x1b\\".to_vec(),
+            b"\x1b]52;c;QUJDREVG\x07".to_vec(),
+            b"\x9d52;c;QUJD\x9c".to_vec(),
+            b"\x1b]8;id=1;https://x.example/\x1b\\link\x1b]8;;\x1b\\".to_vec(),
+            b"\x1bP1$r0m\x1b\\".to_vec(),
+            b"\x1bPq#0;2;0;0;0#0~~@@\x1b\\".to_vec(),
+            b"\x1b_Gf=24,s=1,v=1;AAAA\x1b\\".to_vec(),
+            b"\x1b^privacy\x1b\\\x1bXsos\x1b\\".to_vec(),
+            b"\x1b(B\x1b)0\x1b#8\x1bc\x1b7\x1b8".to_vec(),
+            b"\x1b[31\x18ok\x1b]0;t\x1a!".to_vec(),
+            b"\x1b]0;abc\x1b[32mgreen".to_vec(),
+            b"\x1b\x1b[1m\x1b\x01".to_vec(),
+            "caf\u{e9} \u{20ac} \u{1f600}".as_bytes().to_vec(),
+            // Family (ZWJ), e + combining acute, flag, VS16,
+            // skin tone, Hangul jamo cluster.
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}e\u{301}\u{1f1f9}\u{1f1f7}\u{2764}\u{fe0f}\u{1f44d}\u{1f3fd}\u{1100}\u{1161}\u{11a8}"
+                .as_bytes()
+                .to_vec(),
+            "\u{100}\u{420}\u{800}\u{10000}\u{10ffff}".as_bytes().to_vec(),
+            b"a\xff\xfeb\xc3(c\xe2\x82d\xf0\x9f\x98".to_vec(),
+            b"\xc3\x1b[31m\xa9".to_vec(),
+            b"\x1b]0;\xc3\xa9t\xff\xe2\x82\x07".to_vec(),
+            b"\x1b[3\xff1m".to_vec(),
+            b"\x1b(\xc3\xa9".to_vec(),
+        ];
+        // Caps crossed mid-corpus: CSI param flood, ESC
+        // intermediate flood, OSC payload past the string cap.
+        let mut flood = b"\x1b[".to_vec();
+        flood.extend(std::iter::repeat(b'9').take(MAX_CSI_PENDING + 10));
+        flood.push(b'm');
+        c.push(flood);
+        let mut esc = vec![0x1B];
+        esc.extend(std::iter::repeat(b'(').take(MAX_ESC_INTERMEDIATES + 4));
+        esc.push(b'B');
+        c.push(esc);
+        c
+    }
+
+    #[test]
+    fn corpus_every_split_point_is_state_equal() {
+        let corpus = corpus();
+        assert!(corpus.len() >= 20);
+        for seq in &corpus {
+            // Each sequence alone, and wrapped in text so the
+            // split also lands next to coalescible runs.
+            let mut wrapped = b"pre ".to_vec();
+            wrapped.extend_from_slice(seq);
+            wrapped.extend_from_slice(" post\u{e9}".as_bytes());
+            for input in [seq.clone(), wrapped] {
+                let whole = observe(&input, &[]);
+                for cut in 1..input.len() {
+                    assert_eq!(observe(&input, &[cut]), whole, "cut={cut} input={input:?}");
+                }
+                assert_eq!(
+                    observe(&input, &byte_at_a_time(input.len())),
+                    whole,
+                    "byte-at-a-time input={input:?}"
+                );
+                // A text event is never invalid UTF-8.
+                for e in &whole.events {
+                    if let StreamEvent::Text(b) = e {
+                        assert!(std::str::from_utf8(b).is_ok(), "{input:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corpus_concatenation_seeded_multi_split_is_state_equal() {
+        // Whole-corpus soup with several random cuts per round
+        // (in-test xorshift, fixed seed): boundaries between
+        // sequences and inside them at once.
+        let corpus = corpus();
+        let mut seed = 0x766_0766_d1ce_5eedu64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _round in 0..60 {
+            let mut input = Vec::new();
+            for _ in 0..12 {
+                input.extend_from_slice(&corpus[(next() as usize) % corpus.len()]);
+            }
+            let whole = observe(&input, &[]);
+            for _ in 0..8 {
+                let k = (next() % 6) as usize + 1;
+                let mut cuts: Vec<usize> = (0..k)
+                    .map(|_| (next() as usize) % input.len().max(1))
+                    .filter(|&c| c > 0)
+                    .collect();
+                cuts.sort_unstable();
+                cuts.dedup();
+                assert_eq!(observe(&input, &cuts), whole, "cuts={cuts:?}");
+            }
+            assert_eq!(observe(&input, &byte_at_a_time(input.len())), whole);
+        }
+    }
+
+    #[test]
+    fn oversized_string_split_everywhere_near_the_cap() {
+        // The string cap is the one boundary where a pending
+        // counter, not just a byte, carries across chunks.
+        let mut input = b"\x1b]52;c;".to_vec();
+        input.extend(std::iter::repeat(b'A').take(MAX_STRING_PENDING + 3));
+        input.extend_from_slice(b"\x1b\\tail");
+        let whole = observe(&input, &[]);
+        assert_eq!(whole.stats.oversized, 1);
+        assert_eq!(whole.stats.dropped_payload_bytes, 5 + 3);
+        let cap_at = 7 + MAX_STRING_PENDING;
+        for cut in cap_at.saturating_sub(8)..input.len() {
+            assert_eq!(observe(&input, &[cut]), whole, "cut={cut}");
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_mid_sequence_has_defined_behaviour() {
+        // Inside a string payload, bytes are opaque: invalid
+        // UTF-8 is kept verbatim (the consumer decides), never
+        // counted as ground-state invalid bytes, and does not
+        // terminate the string.
+        let input = b"\x1b]0;\xc3\xa9t\xff\xe2\x82\x07";
+        let o = observe(input, &byte_at_a_time(input.len()));
+        assert_eq!(
+            o.events,
+            vec![StreamEvent::Str {
+                kind: SequenceKind::Title,
+                string_kind: StringKind::Osc,
+                osc_command: Some(0),
+                payload: b"0;\xc3\xa9t\xff\xe2\x82".to_vec(),
+                dropped: 0,
+            }]
+        );
+        assert_eq!(o.stats.invalid_bytes, 0);
+        // Inside CSI parameters, a non-ASCII byte aborts the
+        // CSI as InvalidByte and is then judged in ground state
+        // (0xFF: one invalid byte); the rest is plain text.
+        let input = b"\x1b[3\xff1m";
+        let o = observe(input, &byte_at_a_time(input.len()));
+        assert_eq!(
+            o.events,
+            vec![
+                StreamEvent::Aborted {
+                    what: "csi",
+                    reason: AbortReason::InvalidByte,
+                    buffered: 1,
+                },
+                StreamEvent::InvalidBytes(1),
+                StreamEvent::Text(b"1m".to_vec()),
+            ]
+        );
+        // Inside ESC (after the introducer), a UTF-8 lead byte
+        // aborts the escape and starts a character in ground.
+        let input = b"\x1b(\xc3\xa9";
+        let o = observe(input, &byte_at_a_time(input.len()));
+        assert_eq!(
+            o.events,
+            vec![
+                StreamEvent::Aborted {
+                    what: "escape",
+                    reason: AbortReason::InvalidByte,
+                    buffered: 1,
+                },
+                StreamEvent::Text("\u{e9}".as_bytes().to_vec()),
+            ]
+        );
+        // A split character interrupted by a sequence: the held
+        // lead is invalid before the CSI, the stray
+        // continuation after it is invalid too.
+        let input = b"\xc3\x1b[31m\xa9";
+        let o = observe(input, &byte_at_a_time(input.len()));
+        let kinds: Vec<SequenceKind> = o.events.iter().map(|e| e.kind()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                SequenceKind::InvalidBytes,
+                SequenceKind::Sgr,
+                SequenceKind::InvalidBytes
+            ]
+        );
+    }
+
+    #[test]
+    fn every_truncated_final_sequence_finishes_without_panic() {
+        // Every proper prefix of every corpus entry, fed whole
+        // and byte-at-a-time, then `finish`: no panic, nothing
+        // left pending, and an open unit at the cut is reported
+        // as exactly one EndOfStream abort or as the held UTF-8
+        // tail's invalid bytes, never silently dropped.
+        for seq in corpus() {
+            for end in 0..seq.len() {
+                let prefix = &seq[..end];
+                let whole = observe(prefix, &[]);
+                assert_eq!(observe(prefix, &byte_at_a_time(prefix.len())), whole);
+                let eos = whole
+                    .events
+                    .iter()
+                    .filter(|e| {
+                        matches!(
+                            e,
+                            StreamEvent::Aborted {
+                                reason: AbortReason::EndOfStream,
+                                ..
+                            }
+                        )
+                    })
+                    .count();
+                let open_seq = whole.state_before_finish != State::Ground;
+                assert_eq!(eos, usize::from(open_seq), "prefix={prefix:?}");
+                if !whole.tail_before_finish.is_empty() {
+                    assert!(
+                        whole
+                            .events
+                            .contains(&StreamEvent::InvalidBytes(whole.tail_before_finish.len())),
+                        "prefix={prefix:?}"
+                    );
+                }
+                // Proof 13: buffered text also counts as pending.
+                assert_eq!(
+                    whole.pending_before_finish,
+                    open_seq
+                        || !whole.tail_before_finish.is_empty()
+                        || !whole.text_before_finish.is_empty()
+                );
+                // Reusable after finish: a fresh unit parses.
+                let mut s = VtStream::new();
+                s.feed(prefix);
+                s.finish();
+                let after = s.feed(b"\x1b[1m");
+                assert!(matches!(
+                    after.events.as_slice(),
+                    [StreamEvent::Csi {
+                        kind: SequenceKind::Sgr,
+                        ..
+                    }]
+                ));
+            }
+        }
     }
 }

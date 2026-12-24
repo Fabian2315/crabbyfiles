@@ -99,6 +99,7 @@ impl Source {
 /// Unicode tag characters (invisible instruction smuggling).
 fn is_stripped(c: char) -> bool {
     c.is_control()
+        || crate::model::is_format_char(c)
         || matches!(c,
             '\u{00ad}' | '\u{061c}' | '\u{180e}'
             | '\u{200b}'..='\u{200f}'
@@ -114,7 +115,11 @@ fn is_stripped(c: char) -> bool {
 /// all whitespace runs to one space, cap length. Returns
 /// `None` when nothing printable remains.
 pub fn sanitize_label(raw: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
     let mut out = String::new();
+    let mut out_chars = 0usize;
     let mut pending_space = false;
     for c in raw.chars() {
         if c.is_whitespace() {
@@ -125,11 +130,16 @@ pub fn sanitize_label(raw: &str, max_chars: usize) -> Option<String> {
             continue;
         }
         if pending_space {
+            if out_chars + 2 > max_chars {
+                break; // no room for space + char; no trailing space
+            }
             out.push(' ');
+            out_chars += 1;
             pending_space = false;
         }
         out.push(c);
-        if out.chars().count() >= max_chars {
+        out_chars += 1;
+        if out_chars >= max_chars {
             break;
         }
     }
@@ -551,6 +561,9 @@ pub fn plan_federation(
     let query = sanitize_query(raw_query);
     let caps = caps.clamped();
     let browse = query.tokens.is_empty();
+    // A token that folds away entirely (combining marks only)
+    // is not a prefix of everything: it matches nothing.
+    let has_empty_fold = query.tokens.iter().any(|t| fold(t).is_empty());
     let query_fold = fold(&query.text);
     let tokens_fold: Vec<String> = query.tokens.iter().map(|t| fold(t)).collect();
 
@@ -586,7 +599,9 @@ pub fn plan_federation(
         let subtitle = sanitize_label(&cand.subtitle, MAX_FED_LABEL_CHARS).unwrap_or_default();
         let title_f = fold(&title);
 
-        let tier = if browse {
+        let tier = if has_empty_fold {
+            continue;
+        } else if browse {
             // Start home: pinned items and recents only.
             if cand.pinned || cand.source == Source::Recent {
                 Tier::Browse
@@ -719,6 +734,9 @@ pub fn plan_federation(
     }
     let total_flat = flat.len();
     for (i, r) in flat.iter_mut().enumerate() {
+        // Reserve room for the rank suffix: truncating the
+        // whole label used to cut ", i of n" off long rows.
+        let suffix = format!(", {} of {}", i + 1, total_flat);
         let mut label = format!("{}, {}", r.title, r.source.label());
         if !r.subtitle.is_empty() {
             label.push_str(&format!(", {}", r.subtitle));
@@ -726,9 +744,9 @@ pub fn plan_federation(
         if r.pinned {
             label.push_str(", pinned");
         }
-        label.push_str(&format!(", {} of {}", i + 1, total_flat));
-        r.accessibility_label =
-            sanitize_label(&label, MAX_FED_LABEL_CHARS * 2).unwrap_or_else(|| r.title.clone());
+        let budget = (MAX_FED_LABEL_CHARS * 2).saturating_sub(suffix.chars().count());
+        let head = sanitize_label(&label, budget).unwrap_or_else(|| r.title.clone());
+        r.accessibility_label = format!("{head}{suffix}");
     }
 
     let groups = Source::ALL
@@ -849,16 +867,25 @@ impl NavState {
             }
             _ if count == 0 => self.selected = None,
             NavKey::Down => {
-                self.selected = Some(self.selected.map_or(0, |s| (s + 1) % count));
+                self.selected = Some(self.selected.map_or(0, |s| (s % count + 1) % count));
             }
             NavKey::Up => {
-                self.selected = Some(self.selected.map_or(count - 1, |s| (s + count - 1) % count));
+                self.selected = Some(
+                    self.selected
+                        .map_or(count - 1, |s| (s % count + count - 1) % count),
+                );
             }
             NavKey::PageDown => {
-                self.selected = Some(self.selected.map_or(0, |s| (s + 10).min(count - 1)));
+                self.selected = Some(
+                    self.selected
+                        .map_or(0, |s| s.saturating_add(10).min(count - 1)),
+                );
             }
             NavKey::PageUp => {
-                self.selected = Some(self.selected.map_or(0, |s| s.saturating_sub(10)));
+                self.selected = Some(
+                    self.selected
+                        .map_or(0, |s| s.saturating_sub(10).min(count - 1)),
+                );
             }
             NavKey::Home => self.selected = Some(0),
             NavKey::End => self.selected = Some(count - 1),
@@ -984,9 +1011,10 @@ pub fn plan_forget(scope: &ForgetScope) -> ForgetPlan {
 
 // ---------------------------------------------------------------- engine adapter
 
-/// Map engine items to federation candidates. Clipboard and
-/// calculator items have no federation source (clipboard is
-/// private by default and never federated); sensitive items
+/// Map engine items to federation candidates. Clipboard,
+/// calculator and saved-search items have no federation
+/// source (clipboard and saved queries are private by
+/// default and never federated); sensitive items
 /// map to `private` so the planner excludes them by count
 /// only. History signals attach by item id.
 pub fn candidates_from_search_items(
@@ -1002,7 +1030,7 @@ pub fn candidates_from_search_items(
                 Category::File => Source::Files,
                 Category::Setting => Source::Settings,
                 Category::Action => Source::Commands,
-                Category::Calculator | Category::Clipboard => return None,
+                Category::Calculator | Category::Clipboard | Category::SavedSearch => return None,
             };
             let entry = history.get(&item.id);
             Some(Candidate {
@@ -1421,5 +1449,67 @@ impl Candidate {
     fn with_keywords(mut self, keywords: &[&str]) -> Candidate {
         self.keywords = keywords.iter().map(|k| k.to_string()).collect();
         self
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_empty_fold_nav_overflow_and_label_bounds() {
+        // A combining-mark-only token folds to "" and must match
+        // nothing, not prefix-match every candidate.
+        let cands = vec![Candidate::new(Source::Apps, "a", "Terminal")];
+        let p = plan_federation(
+            "\u{301}",
+            &cands,
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            1_700_000_000,
+        );
+        assert!(p.flat.is_empty(), "{:?}", p.flat);
+        let p = plan_federation(
+            "terminal \u{301}",
+            &cands,
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            1_700_000_000,
+        );
+        assert!(p.flat.is_empty(), "{:?}", p.flat);
+        // Hostile selected index must not overflow-panic.
+        let plan = plan_federation(
+            "terminal",
+            &cands,
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            1_700_000_000,
+        );
+        for key in [NavKey::Down, NavKey::Up, NavKey::PageDown, NavKey::PageUp] {
+            let nav = NavState {
+                selected: Some(usize::MAX),
+                filter: None,
+            }
+            .apply(key, &plan);
+            assert_eq!(nav.selected, Some(0), "{key:?}");
+        }
+        assert_eq!(sanitize_label("hello", 0), None);
+        assert_eq!(sanitize_label("\u{fe0f}\u{3164}\u{2800}", 160), None);
+        // Accessibility label keeps its rank suffix even when
+        // title+subtitle fill the cap.
+        let mut long = Candidate::new(Source::Apps, "long", "t".repeat(300));
+        long.subtitle = "s".repeat(300);
+        let p = plan_federation(
+            &"t".repeat(60),
+            &[long],
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            1_700_000_000,
+        );
+        assert_eq!(p.flat.len(), 1);
+        assert!(
+            p.flat[0].accessibility_label.ends_with("1 of 1"),
+            "{}",
+            p.flat[0].accessibility_label
+        );
     }
 }

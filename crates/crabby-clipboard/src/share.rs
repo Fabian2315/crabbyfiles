@@ -88,10 +88,16 @@ pub enum RedactionCategory {
     /// Hex string of 32+ characters (hashes, ids, keys that
     /// did not trip sensitive detection).
     LongHex,
+    /// MAC address (`aa:bb:cc:dd:ee:ff`, hyphen or Cisco
+    /// dotted form): a stable device identifier.
+    MacAddress,
+    /// Latitude/longitude pair (`51.5074,-0.1278`) with
+    /// at least three decimal places: precise location.
+    Coordinates,
 }
 
 impl RedactionCategory {
-    pub const ALL: [RedactionCategory; 8] = [
+    pub const ALL: [RedactionCategory; 10] = [
         RedactionCategory::Email,
         RedactionCategory::Phone,
         RedactionCategory::Ipv4,
@@ -100,6 +106,8 @@ impl RedactionCategory {
         RedactionCategory::HomePathUser,
         RedactionCategory::Uuid,
         RedactionCategory::LongHex,
+        RedactionCategory::MacAddress,
+        RedactionCategory::Coordinates,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -111,6 +119,8 @@ impl RedactionCategory {
             RedactionCategory::HomePathUser => "home-path-user",
             RedactionCategory::Uuid => "uuid",
             RedactionCategory::LongHex => "long-hex",
+            RedactionCategory::MacAddress => "mac-address",
+            RedactionCategory::Coordinates => "coordinates",
         }
     }
 }
@@ -141,6 +151,8 @@ pub struct RedactionPolicy {
     pub home_path_user: bool,
     pub uuid: bool,
     pub long_hex: bool,
+    pub mac_address: bool,
+    pub coordinates: bool,
 }
 
 impl Default for RedactionPolicy {
@@ -157,6 +169,8 @@ impl Default for RedactionPolicy {
             home_path_user: true,
             uuid: true,
             long_hex: true,
+            mac_address: true,
+            coordinates: true,
         }
     }
 }
@@ -172,6 +186,8 @@ impl RedactionPolicy {
             RedactionCategory::HomePathUser => self.home_path_user,
             RedactionCategory::Uuid => self.uuid,
             RedactionCategory::LongHex => self.long_hex,
+            RedactionCategory::MacAddress => self.mac_address,
+            RedactionCategory::Coordinates => self.coordinates,
         }
     }
 }
@@ -186,7 +202,18 @@ pub struct RedactionSpan {
 }
 
 /// Result of a redaction pass.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for RedactionReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedactionReport")
+            .field("text_bytes", &self.text.len())
+            .field("spans", &self.spans.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct RedactionReport {
     pub text: String,
     pub spans: Vec<RedactionSpan>,
@@ -313,8 +340,56 @@ fn is_ipv4(token: &str) -> bool {
 fn is_ipv6(token: &str) -> bool {
     // Conservative: must contain "::" or exactly 7 colons,
     // every group 1-4 hex digits (empty only around "::").
-    if !token.contains(':') || token.chars().any(|c| !(c.is_ascii_hexdigit() || c == ':')) {
+    // An embedded IPv4 tail (`::ffff:192.0.2.1`,
+    // `2001:db8::192.0.2.1`) counts as the last two
+    // groups and must itself be a valid IPv4.
+    if !token.contains(':')
+        || token
+            .chars()
+            .any(|c| !(c.is_ascii_hexdigit() || c == ':' || c == '.'))
+    {
         return false;
+    }
+    if token.contains('.') {
+        let Some((head, tail)) = token.rsplit_once(':') else {
+            return false;
+        };
+        if !is_ipv4(tail) {
+            return false;
+        }
+        // `ffff::192.0.2.1` splits to head `ffff:` and
+        // `::192.0.2.1` to head `:`: a trailing colon on
+        // the head is the second half of the `::`, and
+        // then no second `::` may remain in the head.
+        let (head, compressed, trailing) = match head.strip_suffix(':') {
+            Some(stripped) => (stripped, true, true),
+            None => (head, head.contains("::"), false),
+        };
+        // One compression total: a trailing-colon `::`
+        // plus another `::` in the head is two.
+        if head.matches("::").count() > usize::from(!trailing) {
+            return false;
+        }
+        let groups: Vec<&str> = head.split(':').filter(|g| !g.is_empty()).collect();
+        let groups_ok = groups
+            .iter()
+            .all(|g| g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()));
+        // No empty group except the one `::` compression.
+        let empties = head.split(':').filter(|g| g.is_empty()).count();
+        let empties_ok = if head.is_empty() {
+            compressed
+        } else if compressed {
+            empties <= 2
+        } else {
+            empties == 0
+        };
+        return groups_ok
+            && empties_ok
+            && if compressed {
+                groups.len() <= 5
+            } else {
+                groups.len() == 6
+            };
     }
     if let Some((left, right)) = token.split_once("::") {
         if right.contains("::") {
@@ -347,6 +422,97 @@ fn is_uuid(token: &str) -> bool {
             .all(|(len, g)| g.len() == *len && g.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+fn is_mac_address(token: &str) -> bool {
+    // Colon/hyphen form: six groups of two hex digits
+    // with one consistent separator.
+    for sep in [':', '-'] {
+        if token.contains(sep) {
+            let groups: Vec<&str> = token.split(sep).collect();
+            return groups.len() == 6
+                && groups
+                    .iter()
+                    .all(|g| g.len() == 2 && g.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+    // Cisco dotted form: three groups of four hex digits.
+    let groups: Vec<&str> = token.split('.').collect();
+    groups.len() == 3
+        && groups
+            .iter()
+            .all(|g| g.len() == 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+        && token.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// Parse one coordinate component at `bytes[start..]`:
+/// optional `-`, 1-3 integer digits, `.`, at least three
+/// fraction digits. Returns (end, value).
+fn parse_coordinate(bytes: &[u8], start: usize) -> Option<(usize, f64)> {
+    let mut i = start;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    let int_start = i;
+    // Bounded scan: a coordinate has at most three
+    // integer digits, so a long digit run refuses in
+    // O(1) instead of rescanning the run.
+    while i - int_start <= 3 && bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+        i += 1;
+    }
+    if !(1..=3).contains(&(i - int_start)) || bytes.get(i) != Some(&b'.') {
+        return None;
+    }
+    i += 1;
+    let frac_start = i;
+    while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+        i += 1;
+    }
+    if i - frac_start < 3 {
+        return None;
+    }
+    let value: f64 = std::str::from_utf8(&bytes[start..i]).ok()?.parse().ok()?;
+    Some((i, value))
+}
+
+/// Embedded `lat,lon` pairs in a token (`pos=51.5074,
+/// -0.1278` without the space). Precision-gated (>= 3
+/// decimal places, in-range values) so ratios and plain
+/// decimal pairs stay visible.
+fn coordinate_spans(token: &str, out: &mut Vec<(usize, usize)>) {
+    let bytes = token.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let boundary = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'.' | b'-'));
+        if boundary && (bytes[i].is_ascii_digit() || bytes[i] == b'-') {
+            if let Some((mid, lat)) = parse_coordinate(bytes, i) {
+                if bytes.get(mid) == Some(&b',') {
+                    // Glued (`51.5074,-0.1278`) or spaced
+                    // (`51.5074, -0.1278`) pair.
+                    let lon_start = if bytes.get(mid + 1) == Some(&b' ') {
+                        mid + 2
+                    } else {
+                        mid + 1
+                    };
+                    if let Some((end, lon)) = parse_coordinate(bytes, lon_start) {
+                        let tail_ok = bytes
+                            .get(end)
+                            .is_none_or(|b| !(b.is_ascii_digit() || *b == b'.'));
+                        if tail_ok
+                            && (-90.0..=90.0).contains(&lat)
+                            && (-180.0..=180.0).contains(&lon)
+                        {
+                            out.push((i, end));
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
 fn is_long_hex(token: &str) -> bool {
     token.len() >= 32
         && token.bytes().all(|b| b.is_ascii_hexdigit())
@@ -354,37 +520,15 @@ fn is_long_hex(token: &str) -> bool {
         && token.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
-/// Phone-shaped: optional leading `+`, then digits with
-/// space/`-`/`.`/`(`/`)` separators, 7–15 digits total,
-/// and at least one separator or `+` (a bare digit run is
-/// a number, not a phone number). Dates (`2026-12-18`,
-/// 8 digits with dashes) are explicitly not phones.
-fn is_phone(token: &str) -> bool {
-    let digits = token.bytes().filter(|b| b.is_ascii_digit()).count();
-    if !(7..=15).contains(&digits) {
-        return false;
-    }
-    if !token.starts_with('+') && !token.contains([' ', '-', '.', '(', ')']) {
-        return false;
-    }
-    if !token
-        .chars()
-        .all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '-' | '.' | '(' | ')'))
-    {
-        return false;
-    }
-    // ISO-date shape YYYY-MM-DD / YYYY/MM/DD is not a phone.
-    let b = token.as_bytes();
-    if b.len() == 10 && b[4] == b'-' && b[7] == b'-' && b[..4].iter().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    token.starts_with('+') || token.starts_with('(') || token.as_bytes()[0].is_ascii_digit()
-}
-
 /// Collect candidate spans for one whitespace-delimited
 /// token. A token may yield a URL-query span (the query
 /// part only) or a home-path-user span (the user segment
-/// only) rather than masking the whole token.
+/// only) rather than masking the whole token. Embedded
+/// shapes count too: `mailto:alice@example.com`,
+/// `host=10.0.0.1:8080`, `path=/home/alice/notes`, an
+/// email in a URL path, and `addr=[2001:db8::1]:443` must
+/// not leak just because the whole token is not itself
+/// the personal shape.
 fn token_spans(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan>) {
     let (s, e) = trim_token(text, start, end);
     if s >= e {
@@ -392,52 +536,299 @@ fn token_spans(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan
     }
     let token = &text[s..e];
     let lower = token.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        if let Some(q) = token.find(['?', '#']) {
-            if q + 1 < token.len() {
+    let push =
+        |category: RedactionCategory, start: usize, end: usize, out: &mut Vec<RedactionSpan>| {
+            if start < end {
                 out.push(RedactionSpan {
-                    category: RedactionCategory::UrlQuery,
-                    start: s + q,
-                    end: e,
+                    category,
+                    start: s + start,
+                    end: s + end,
                 });
             }
-        }
-        return;
-    }
-    for prefix in ["/home/", "/Users/"] {
-        if let Some(rest) = token.strip_prefix(prefix) {
-            let user_len = rest.find('/').unwrap_or(rest.len());
-            if user_len > 0 {
-                out.push(RedactionSpan {
-                    category: RedactionCategory::HomePathUser,
-                    start: s + prefix.len(),
-                    end: s + prefix.len() + user_len,
-                });
+        };
+    // URL query/fragment, wherever the URL sits in the
+    // token: bare, markdown-wrapped (`[docs](https://…)`)
+    // or attribute-wrapped (`href="https://…"`) alike.
+    // The query span ends at a wrapper delimiter so the
+    // closing quote/bracket survives the mask.
+    for scheme in ["https://", "http://"] {
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(scheme) {
+            let url_start = from + at;
+            let rest = &token[url_start..];
+            let url_end = rest
+                .find(|c: char| matches!(c, '"' | '<' | '>'))
+                .unwrap_or(rest.len());
+            if let Some(q) = rest[..url_end].find(['?', '#']) {
+                if q + 1 < url_end {
+                    push(
+                        RedactionCategory::UrlQuery,
+                        url_start + q,
+                        url_start + url_end,
+                        out,
+                    );
+                }
             }
-            return;
+            from = url_start + scheme.len();
         }
     }
-    if token.len() > 9
-        && token.is_char_boundary(1)
-        && token[1..].to_ascii_lowercase().starts_with(":\\users\\")
+    // Scheme-less `www.` host with a query: the same
+    // tracking/signed material rides there.
     {
-        let rest = &token[9..];
+        let mut from = 0;
+        while let Some(at) = lower[from..].find("www.") {
+            let host_start = from + at;
+            let boundary = host_start == 0
+                || !matches!(token.as_bytes()[host_start - 1], b if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'/'));
+            if boundary {
+                let rest = &token[host_start..];
+                let host_end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')))
+                    .unwrap_or(rest.len());
+                let host = rest[..host_end].split(':').next().unwrap_or("");
+                // `www.example.com`: a real dotted host
+                // with an alphabetic TLD, not `www.` prose.
+                let dotted = host.rsplit_once('.').is_some_and(|(before, tld)| {
+                    before.contains('.')
+                        && tld.len() >= 2
+                        && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                });
+                if dotted {
+                    let url_end = rest
+                        .find(|c: char| matches!(c, '"' | '<' | '>' | ')'))
+                        .unwrap_or(rest.len());
+                    if let Some(q) = rest[..url_end].find(['?', '#']) {
+                        if q + 1 < url_end {
+                            push(
+                                RedactionCategory::UrlQuery,
+                                host_start + q,
+                                host_start + url_end,
+                                out,
+                            );
+                        }
+                    }
+                }
+            }
+            from = host_start + 4;
+        }
+    }
+    // Tilde home path (`~alice/notes.txt`): the user
+    // segment is the same datum as `/home/alice/…`.
+    {
+        let bytes = token.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'~'
+                && (i == 0
+                    || matches!(
+                        bytes[i - 1],
+                        b'=' | b':' | b'"' | b'\'' | b'(' | b'[' | b'<' | b'`'
+                    ))
+            {
+                let user_start = i + 1;
+                let mut j = user_start;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'_' | b'-'))
+                {
+                    j += 1;
+                }
+                // Require the path slash: a bare `~alice`
+                // mention or `~5` approximation is not a
+                // home path.
+                if j > user_start && bytes.get(j) == Some(&b'/') {
+                    push(RedactionCategory::HomePathUser, i, j, out);
+                }
+                i = j.max(i + 1);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    // Embedded UUID (`urn:uuid:550e8400-…`): the segment
+    // scan below sees one colon-joined segment, so scan
+    // for the 8-4-4-4-12 shape directly, bounded by
+    // non-hex/non-hyphen so a longer hex run is not
+    // carved up.
+    {
+        let bytes = token.as_bytes();
+        let mut i = 0;
+        while i + 36 <= bytes.len() {
+            let boundary = i == 0 || !(bytes[i - 1].is_ascii_hexdigit() || bytes[i - 1] == b'-');
+            let tail_ok = bytes
+                .get(i + 36)
+                .is_none_or(|b| !(b.is_ascii_hexdigit() || *b == b'-'));
+            if boundary && tail_ok && token.get(i..i + 36).is_some_and(is_uuid) {
+                push(RedactionCategory::Uuid, i, i + 36, out);
+                i += 36;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    // Home-path user, anywhere in the token.
+    for prefix in ["/home/", "/users/"] {
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(prefix) {
+            let user_start = from + at + prefix.len();
+            let rest = &token[user_start..];
+            let user_len = rest
+                .find(|c: char| matches!(c, '/' | '\\' | '?' | '#' | '"' | '\''))
+                .unwrap_or(rest.len());
+            if user_len > 0 {
+                push(
+                    RedactionCategory::HomePathUser,
+                    user_start,
+                    user_start + user_len,
+                    out,
+                );
+            }
+            from = user_start;
+        }
+    }
+    if let Some(at) = lower.find(":\\users\\") {
+        let user_start = at + 8;
+        let rest = &token[user_start..];
         let user_len = rest.find('\\').unwrap_or(rest.len());
         if user_len > 0 {
-            out.push(RedactionSpan {
-                category: RedactionCategory::HomePathUser,
-                start: s + 9,
-                end: s + 9 + user_len,
-            });
+            push(
+                RedactionCategory::HomePathUser,
+                user_start,
+                user_start + user_len,
+                out,
+            );
         }
-        return;
     }
+    // Embedded email around each '@'.
+    for (at, _) in token.match_indices('@') {
+        let mut lo = at;
+        while lo > 0 {
+            let c = token[..lo].chars().next_back().unwrap_or(' ');
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '%') {
+                lo -= c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let mut hi = at + 1;
+        while hi < token.len() {
+            let c = token[hi..].chars().next().unwrap_or(' ');
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-') {
+                hi += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        while hi > at + 1 && matches!(&token[hi - 1..hi], "." | "-") {
+            hi -= 1;
+        }
+        if is_email(&token[lo..hi]) {
+            push(RedactionCategory::Email, lo, hi, out);
+        }
+    }
+    // Embedded IPv4: any four consecutive dotted groups in
+    // a digit/dot run (`999.1.1.1` stays: its only
+    // four-group window is invalid).
+    {
+        let bytes = token.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if !bytes[i].is_ascii_digit() {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let run = &token[run_start..i];
+            let groups: Vec<(usize, &str)> = {
+                let mut v = Vec::new();
+                let mut off = 0;
+                for g in run.split('.') {
+                    v.push((off, g));
+                    off += g.len() + 1;
+                }
+                v
+            };
+            for w in groups.windows(4) {
+                let cand_start = run_start + w[0].0;
+                let cand_end = run_start + w[3].0 + w[3].1.len();
+                if is_ipv4(&token[cand_start..cand_end]) {
+                    push(RedactionCategory::Ipv4, cand_start, cand_end, out);
+                    break;
+                }
+            }
+        }
+    }
+    // Embedded UUID / IPv6 / long-hex segments, split on
+    // delimiters such as `=`, `[`, `]`, `/`.
+    {
+        let bytes = token.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if !(bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b':' | b'.' | b'-')) {
+                i += 1;
+                continue;
+            }
+            let seg_start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b':' | b'.' | b'-'))
+            {
+                i += 1;
+            }
+            let mut lo = seg_start;
+            let mut hi = i;
+            // Trim edge punctuation, but keep a leading or
+            // trailing `::`: it is the IPv6 compression
+            // (`::ffff:192.0.2.1`, `2001:db8::`), not
+            // punctuation around the address.
+            while lo < hi
+                && (matches!(bytes[lo], b'.' | b'-')
+                    || (bytes[lo] == b':' && bytes.get(lo + 1) != Some(&b':')))
+            {
+                lo += 1;
+            }
+            while hi > lo
+                && (matches!(bytes[hi - 1], b'.' | b'-')
+                    || (bytes[hi - 1] == b':' && (hi < 2 || bytes[hi - 2] != b':')))
+            {
+                hi -= 1;
+            }
+            let segment = &token[lo..hi];
+            let category = if is_uuid(segment) {
+                Some(RedactionCategory::Uuid)
+            } else if is_mac_address(segment) {
+                Some(RedactionCategory::MacAddress)
+            } else if is_ipv6(segment) {
+                Some(RedactionCategory::Ipv6)
+            } else if is_long_hex(segment) {
+                Some(RedactionCategory::LongHex)
+            } else {
+                None
+            };
+            if let Some(category) = category {
+                push(category, lo, hi, out);
+            }
+        }
+    }
+    // Embedded coordinate pairs.
+    {
+        let mut coords = Vec::new();
+        coordinate_spans(token, &mut coords);
+        for (lo, hi) in coords {
+            push(RedactionCategory::Coordinates, lo, hi, out);
+        }
+    }
+    // Whole-token shape (covers e.g. `+`-tagged emails the
+    // segment scan splits).
     let category = if is_email(token) {
         Some(RedactionCategory::Email)
     } else if is_uuid(token) {
         Some(RedactionCategory::Uuid)
     } else if is_ipv4(token) {
         Some(RedactionCategory::Ipv4)
+    } else if is_mac_address(token) {
+        Some(RedactionCategory::MacAddress)
     } else if is_ipv6(token) {
         Some(RedactionCategory::Ipv6)
     } else if is_long_hex(token) {
@@ -446,47 +837,164 @@ fn token_spans(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan
         None
     };
     if let Some(category) = category {
-        out.push(RedactionSpan {
-            category,
-            start: s,
-            end: e,
-        });
+        push(category, 0, token.len(), out);
     }
 }
 
 /// Phone numbers can contain spaces, so they are scanned
 /// over the whole text rather than per token: maximal runs
 /// of phone characters starting at a digit/`+`/`(` boundary.
+///
+/// Linear time: a digit prefix-count makes each candidate
+/// start O(1). Rescanning the run from every boundary
+/// start was quadratic on phone-character soup (`+ `
+/// repeated to the entry cap took minutes).
 fn phone_spans(text: &str, out: &mut Vec<RedactionSpan>) {
     let bytes = text.as_bytes();
+    let is_phone_char = |b: u8| {
+        b.is_ascii_digit() || matches!(b, b'+' | b' ' | b'\t' | b'-' | b'.' | b'/' | b'(' | b')')
+    };
     let mut i = 0;
     while i < bytes.len() {
-        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric());
-        if boundary && (bytes[i].is_ascii_digit() || bytes[i] == b'+' || bytes[i] == b'(') {
-            let mut j = i;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_digit()
-                    || matches!(bytes[j], b'+' | b' ' | b'-' | b'.' | b'(' | b')'))
+        if !is_phone_char(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        // Maximal phone-character run [i, j).
+        let mut j = i;
+        while j < bytes.len() && is_phone_char(bytes[j]) {
+            j += 1;
+        }
+        let mut e = j;
+        while e > i && matches!(bytes[e - 1], b' ' | b'\t' | b'-' | b'.' | b'/') {
+            e -= 1;
+        }
+        phone_spans_in_run(text, i, e, out);
+        i = j;
+    }
+}
+
+/// Segment one phone-character run into phone numbers.
+/// Adjacent numbers (`+1 415-555-0132 +44 20 7946 0958`)
+/// form a single run; taking the first candidate that
+/// reaches the run end masked only the last number and
+/// left the first in a "redacted" report. A bounded DP
+/// over digit-group atoms maximises covered digits:
+/// each candidate is 7-15 digits, so transitions from an
+/// atom reach only a constant number of atoms ahead and
+/// the scan stays linear on phone-character soup.
+fn phone_spans_in_run(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan>) {
+    let bytes = text.as_bytes();
+    // Atoms: digit groups and single separator chars.
+    #[derive(Clone, Copy)]
+    struct Atom {
+        start: usize,
+        end: usize,
+        digits: usize,
+    }
+    let mut atoms: Vec<Atom> = Vec::new();
+    let mut pos = start;
+    while pos < end {
+        if bytes[pos].is_ascii_digit() {
+            let mut q = pos;
+            while q < end && bytes[q].is_ascii_digit() {
+                q += 1;
+            }
+            atoms.push(Atom {
+                start: pos,
+                end: q,
+                digits: q - pos,
+            });
+            pos = q;
+        } else {
+            atoms.push(Atom {
+                start: pos,
+                end: pos + 1,
+                digits: 0,
+            });
+            pos += 1;
+        }
+    }
+    let n = atoms.len();
+    // best[k] = most phone digits coverable from atom k;
+    // choice[k] = end atom of the phone starting at k.
+    let mut best = vec![0usize; n + 1];
+    let mut choice: Vec<Option<usize>> = vec![None; n + 1];
+    for k in (0..n).rev() {
+        // Skip this atom.
+        best[k] = best[k + 1];
+        let atom = atoms[k];
+        // A glued letter prefix (`x415-555-0132`, an
+        // extension marker) does not make the number any
+        // less a phone; only a preceding digit (mid-number)
+        // bars a start.
+        let boundary = atom.start == 0 || !bytes[atom.start - 1].is_ascii_digit();
+        let starts = atom.digits > 0 || matches!(bytes[atom.start], b'+' | b'(');
+        if !boundary || !starts {
+            continue;
+        }
+        let mut digits = 0usize;
+        let mut has_separator = bytes[atom.start] == b'+';
+        for m in k..n {
+            let a = atoms[m];
+            // A phone candidate is short: cap the atom
+            // window so separator soup (`+ ` repeated)
+            // cannot make every start scan the whole run.
+            if m - k > 48 || a.end - atom.start > 64 {
+                break;
+            }
+            digits += a.digits;
+            if digits > 15 {
+                break;
+            }
+            if a.digits == 0
+                && matches!(
+                    bytes[a.start],
+                    b' ' | b'\t' | b'-' | b'.' | b'/' | b'(' | b')'
+                )
             {
-                j += 1;
+                has_separator = true;
             }
-            // Trim trailing separators from the run.
-            let mut e = j;
-            while e > i && matches!(bytes[e - 1], b' ' | b'-' | b'.') {
-                e -= 1;
-            }
-            if e > i && is_phone(&text[i..e]) {
-                out.push(RedactionSpan {
-                    category: RedactionCategory::Phone,
-                    start: i,
-                    end: e,
-                });
-                i = j;
+            // A candidate ends after a digit group or `)`.
+            if a.digits == 0 && bytes[a.start] != b')' {
                 continue;
             }
+            if !(7..=15).contains(&digits) || !has_separator {
+                continue;
+            }
+            let (s, e) = (atom.start, a.end);
+            let token = &bytes[s..e];
+            // A date is not a phone: ISO `2026-12-18`,
+            // slash `2026/12/18` or `18/12/2026`.
+            if token.len() == 10
+                && ((token[4] == b'-' && token[7] == b'-')
+                    || (token[4] == b'/' && token[7] == b'/')
+                    || (token[2] == b'/' && token[5] == b'/'))
+                && token
+                    .iter()
+                    .all(|c| c.is_ascii_digit() || matches!(c, b'-' | b'/'))
+            {
+                continue;
+            }
+            let covered = digits + best[m + 1];
+            if covered > best[k] {
+                best[k] = covered;
+                choice[k] = Some(m + 1);
+            }
         }
-        // Advance one UTF-8 char.
-        i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    let mut k = 0;
+    while k < n {
+        if let Some(next) = choice[k] {
+            out.push(RedactionSpan {
+                category: RedactionCategory::Phone,
+                start: atoms[k].start,
+                end: atoms[next - 1].end,
+            });
+            k = next;
+        } else {
+            k += 1;
+        }
     }
 }
 
@@ -526,6 +1034,20 @@ pub fn redact_text(text: &str, policy: RedactionPolicy) -> Result<RedactionRepor
     }
     if policy.phone {
         phone_spans(text, &mut spans);
+    }
+    if policy.coordinates {
+        // Spaced pairs (`51.5074, -0.1278`) cross token
+        // boundaries, so scan the whole text too;
+        // duplicates of glued pairs resolve as overlaps.
+        let mut coords = Vec::new();
+        coordinate_spans(text, &mut coords);
+        for (start, end) in coords {
+            spans.push(RedactionSpan {
+                category: RedactionCategory::Coordinates,
+                start,
+                end,
+            });
+        }
     }
     spans.retain(|s| policy.enabled(s.category));
     // Resolve overlaps: earliest start wins, longest span
@@ -892,7 +1414,21 @@ impl TargetCaps {
 
 /// The negotiated payload plus why: rejected alternatives
 /// and fidelity notes are reported, not hidden.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for NegotiatedPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NegotiatedPayload")
+            .field("format", &self.format)
+            .field("body_bytes", &self.body.len())
+            .field("truncated", &self.truncated)
+            .field("notes", &self.notes.len())
+            .field("rejected", &self.rejected.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct NegotiatedPayload {
     pub format: ShareFormat,
     pub body: String,
@@ -922,6 +1458,12 @@ fn escape_html(text: &str) -> String {
 /// sensitive entries.
 fn render_format(entry: &Entry, format: ShareFormat) -> Result<(String, Option<String>), String> {
     let text = entry.text.trim_end_matches('\n');
+    // `Entry.kind` is a pub field: a forged kind=Url over
+    // `javascript:…` text must not become a clickable
+    // href or a Markdown link. Reclassify from the text
+    // (classify only calls http/https/ftp/file and bare
+    // domains Url, and only real addresses Email).
+    let kind = crate::model::classify(&entry.text);
     match format {
         ShareFormat::Plain => Ok((entry.text.clone(), None)),
         ShareFormat::Rtf => Ok((
@@ -929,7 +1471,7 @@ fn render_format(entry: &Entry, format: ShareFormat) -> Result<(String, Option<S
             Some("RTF carries text only; kind-specific structure is flattened".into()),
         )),
         ShareFormat::Html => {
-            let body = match entry.kind {
+            let body = match kind {
                 EntryKind::Url => format!(
                     "<a href=\"{}\">{}</a>",
                     escape_html(text.trim()),
@@ -947,9 +1489,28 @@ fn render_format(entry: &Entry, format: ShareFormat) -> Result<(String, Option<S
             Ok((body, None))
         }
         ShareFormat::Markdown => {
-            let body = match entry.kind {
-                EntryKind::Url => format!("[{}]({})", text.trim(), text.trim()),
-                EntryKind::Email => format!("[{}](mailto:{})", text.trim(), text.trim()),
+            // Escape the label and refuse link rendering
+            // for destinations with Markdown structure:
+            // `[x](evil) [y](…)` injection must not ride
+            // out as a link the user never copied.
+            let linkable = |t: &str| {
+                !t.is_empty()
+                    && !t.chars().any(|c| {
+                        c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>')
+                    })
+            };
+            let escape_label = |t: &str| {
+                t.replace('\\', "\\\\")
+                    .replace('[', "\\[")
+                    .replace(']', "\\]")
+            };
+            let body = match kind {
+                EntryKind::Url if linkable(text.trim()) => {
+                    format!("[{}]({})", escape_label(text.trim()), text.trim())
+                }
+                EntryKind::Email if linkable(text.trim()) => {
+                    format!("[{}](mailto:{})", escape_label(text.trim()), text.trim())
+                }
                 EntryKind::Code => {
                     // Fence must outrun any backtick run in
                     // the code itself.
@@ -971,7 +1532,7 @@ fn render_format(entry: &Entry, format: ShareFormat) -> Result<(String, Option<S
 /// Preference order for an entry kind under these caps.
 fn preference(entry: &Entry, caps: &TargetCaps) -> Vec<ShareFormat> {
     use ShareFormat::*;
-    let rich_first: &[ShareFormat] = match entry.kind {
+    let rich_first: &[ShareFormat] = match crate::model::classify(&entry.text) {
         EntryKind::Url | EntryKind::Email => &[Markdown, Html, Plain, Rtf],
         EntryKind::Code => &[Markdown, Html, Rtf, Plain],
         _ if entry.text.contains('\n') => &[Html, Markdown, Rtf, Plain],
@@ -995,6 +1556,11 @@ const TRUNCATION_MARKER: &str = "\n[truncated]";
 /// with its reason and the next preference is tried; if
 /// nothing fits, that is an error listing why.
 pub fn negotiate_format(entry: &Entry, caps: TargetCaps) -> Result<NegotiatedPayload, String> {
+    // Length first: an over-cap forged entry is refused
+    // from its size alone, never scanned or rendered.
+    if entry.text.len() > MAX_ENTRY_BYTES {
+        return Err("refused: entry exceeds the size limit".into());
+    }
     if entry.is_sensitive() {
         return Err("refused: sensitive entries are never shared".into());
     }
@@ -1062,7 +1628,7 @@ pub fn negotiate_format(entry: &Entry, caps: TargetCaps) -> Result<NegotiatedPay
 /// One candidate offered for import (e.g. parsed from an
 /// export file by the exchange layer, or supplied by a
 /// host). The plan built from these never echoes `text`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ImportCandidate {
     pub text: String,
     pub pinned: bool,
@@ -1070,6 +1636,19 @@ pub struct ImportCandidate {
     /// Original creation time if known; clamped to
     /// `0..=now` at apply time, like exchange import.
     pub created_unix: Option<i64>,
+}
+
+/// Hand-written `Debug`: candidate text is clipboard
+/// content and must not ride a `{:?}` into logs.
+impl std::fmt::Debug for ImportCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportCandidate")
+            .field("text_bytes", &self.text.len())
+            .field("pinned", &self.pinned)
+            .field("copy_count", &self.copy_count)
+            .field("created_unix", &self.created_unix)
+            .finish()
+    }
 }
 
 impl ImportCandidate {
@@ -1100,8 +1679,9 @@ pub enum NearDuplicateAction {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImportConflictPolicy {
     pub near_duplicates: NearDuplicateAction,
-    /// Similarity threshold, clamped to `0.5..=1.0`;
-    /// non-finite uses the insights default.
+    /// Similarity threshold, `0.5..=1.0`; anything else
+    /// (including non-finite) is refused, not clamped or
+    /// defaulted.
     pub similarity_threshold: f64,
 }
 
@@ -1234,11 +1814,12 @@ pub fn plan_import_conflicts(
             candidates.len()
         ));
     }
-    let threshold = if policy.similarity_threshold.is_finite() {
-        policy.similarity_threshold.clamp(0.5, 1.0)
-    } else {
-        crate::insights::DEFAULT_SIMILARITY_THRESHOLD
-    };
+    if !policy.similarity_threshold.is_finite()
+        || !(0.5..=1.0).contains(&policy.similarity_threshold)
+    {
+        return Err("similarity threshold must be within 0.5..=1.0".into());
+    }
+    let threshold = policy.similarity_threshold;
     // Non-sensitive history view for near matching, capped.
     let mut examined_entries: Vec<&Entry> = Vec::new();
     let mut unexamined = 0usize;
@@ -1410,6 +1991,9 @@ pub struct ImportApplyReport {
     /// apply time (history changed between plan and
     /// apply) and were reclassified on the spot.
     pub reclassified: usize,
+    /// Pre-existing entries the history cap evicted while
+    /// applying the plan.
+    pub evicted_existing: usize,
 }
 
 /// Apply a plan built by [`plan_import_conflicts`].
@@ -1435,7 +2019,28 @@ pub fn apply_import_plan(
             candidates.len()
         ));
     }
+    // A forged or stale plan must be refused whole,
+    // before anything is applied: an out-of-range index
+    // panicked, and a duplicate index applied one
+    // candidate twice while ignoring another.
+    {
+        let mut seen = vec![false; candidates.len()];
+        for planned in &plan.candidates {
+            match seen.get_mut(planned.index) {
+                Some(slot) if !*slot => *slot = true,
+                _ => {
+                    return Err(format!(
+                        "plan candidate index {} is duplicated or out of range",
+                        planned.index
+                    ));
+                }
+            }
+        }
+    }
     let mut report = ImportApplyReport::default();
+    let pre_existing_ids: std::collections::HashSet<u64> =
+        history.entries.iter().map(|e| e.id).collect();
+    let mut added_ids: Vec<u64> = Vec::new();
     for planned in plan.candidates.iter().rev() {
         let candidate = &candidates[planned.index];
         // Re-validate: the plan is advice, not authority.
@@ -1461,11 +2066,23 @@ pub fn apply_import_plan(
                     _ => None,
                 };
                 // Resolve by id, but only merge into a
-                // still-non-sensitive entry; if it vanished
-                // or turned sensitive, skip honestly.
+                // still-non-sensitive entry that actually
+                // duplicates the candidate: a forged plan
+                // must not merge metadata (pin, copy count)
+                // into an arbitrary unrelated entry.
+                if !plan.policy.similarity_threshold.is_finite()
+                    || !(0.5..=1.0).contains(&plan.policy.similarity_threshold)
+                {
+                    return Err("similarity threshold must be within 0.5..=1.0".into());
+                }
+                let threshold = plan.policy.similarity_threshold;
                 let merged = target_id
                     .and_then(|id| history.entries.iter_mut().find(|e| e.id == id))
                     .filter(|e| !e.is_sensitive())
+                    .filter(|e| {
+                        e.text == candidate.text
+                            || similarity_score(&candidate.text, &e.text) >= threshold
+                    })
                     .map(|e| {
                         e.pinned |= candidate.pinned;
                         e.copy_count = e.copy_count.max(candidate.copy_count);
@@ -1514,6 +2131,7 @@ pub fn apply_import_plan(
                             e.pinned = candidate.pinned;
                             e.copy_count = candidate.copy_count;
                         }
+                        added_ids.push(id);
                         report.added += 1;
                     }
                     AddOutcome::Deduped(_) => {
@@ -1525,6 +2143,18 @@ pub fn apply_import_plan(
             }
         }
     }
+    // Later candidates can evict earlier ones (and
+    // pre-existing entries) under the cap.
+    let retained = added_ids
+        .iter()
+        .filter(|id| history.get(**id).is_some())
+        .count();
+    report.skipped += report.added - retained;
+    report.added = retained;
+    report.evicted_existing = pre_existing_ids
+        .iter()
+        .filter(|id| history.get(**id).is_none())
+        .count();
     Ok(report)
 }
 

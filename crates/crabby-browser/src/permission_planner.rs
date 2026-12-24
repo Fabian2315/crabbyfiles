@@ -246,17 +246,6 @@ pub fn canonical_origin(input: &str) -> Option<CanonicalOrigin> {
     })
 }
 
-/// Two-label public suffixes inheritance must never reach.
-/// A small built-in guard list, not the full PSL (labeled
-/// gap): the `labels > 2` rule already stops at registrable
-/// domains for ordinary suffixes, and this list covers the
-/// common multi-label ones.
-const PUBLIC_SUFFIXES: &[&str] = &[
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz", "org.nz", "co.jp",
-    "or.jp", "com.br", "com.cn", "com.tw", "co.in", "firm.in", "co.kr", "com.mx", "com.sg",
-    "com.hk", "com.ar", "com.co", "co.za", "com.pl", "com.tr",
-];
-
 /// Parent origins a host could inherit from, nearest first:
 /// `a.b.example.com` -> `b.example.com`, `example.com`.
 /// Empty for IPs, localhost, single labels and public
@@ -275,12 +264,27 @@ pub fn parent_origins(origin: &CanonicalOrigin) -> Vec<String> {
     if labels.len() < 3 || labels.iter().any(|l| l.is_empty()) {
         return Vec::new();
     }
+    // Inheritance must stop at the registrable domain: a
+    // parent at or above the host's public suffix (co.uk,
+    // github.io, a wildcard suffix like example.ck) is
+    // shared by unrelated registrants, so a decision
+    // planted there must never widen to this host. The
+    // curated PSL subset in public_suffix covers exact,
+    // private, wildcard and exception rules; comparing
+    // label counts against the host's suffix handles all
+    // of them (city.kobe.jp stays inheritable, kobe.jp
+    // does not). Unlisted suffixes keep the last-two-labels
+    // behaviour: parents still end at two labels.
+    let suffix_labels = crate::public_suffix::public_suffix(host)
+        .map(|s| s.matches('.').count() + 1)
+        .unwrap_or(1);
     let mut parents = Vec::new();
     for start in 1..labels.len() - 1 {
-        let parent = labels[start..].join(".");
-        if PUBLIC_SUFFIXES.contains(&parent.as_str()) {
+        let parent_labels = labels.len() - start;
+        if parent_labels <= suffix_labels {
             break;
         }
+        let parent = labels[start..].join(".");
         let port = origin.port.map(|p| format!(":{p}")).unwrap_or_default();
         parents.push(format!("{}://{}{}", origin.scheme, parent, port));
     }
@@ -601,6 +605,9 @@ impl SessionPermissionPlanner {
             Some(0) => return false,
             Some(ttl) => ttl.min(MAX_ONCE_TTL_SECS),
         };
+        if now.saturating_add(ttl) <= now {
+            return false;
+        }
         self.one_time
             .retain(|d| !(d.origin == origin.origin && d.kind == kind));
         self.prune_expired(now);
@@ -843,22 +850,33 @@ impl SessionPermissionPlanner {
 
         // Embedded (third-party) restriction: an allow must
         // hold for the top-level origin too.
+        // A supplied top level that cannot be canonicalized
+        // is an unknown embedder, not a top-level request:
+        // fail closed rather than reading it as "not
+        // embedded" and letting the requester's Allow stand.
+        let top = request
+            .top_level_origin
+            .as_deref()
+            .and_then(canonical_origin);
         let embedded = request.embedded
-            || request
-                .top_level_origin
-                .as_deref()
-                .and_then(canonical_origin)
-                .is_some_and(|top| top.origin != origin.origin);
+            || request.top_level_origin.is_some()
+                && top.as_ref().is_none_or(|top| top.origin != origin.origin);
         if embedded && self.policy.embedded_requires_top_level_allow {
-            let top_decision = request
-                .top_level_origin
-                .as_deref()
-                .and_then(canonical_origin)
-                .map(|top| {
-                    let mut top_steps = Vec::new();
-                    self.resolve_layers(store, &top, kind, request.now, false, &mut top_steps)
-                        .decision
-                });
+            let top_decision = top.as_ref().map(|top| {
+                let mut top_steps = Vec::new();
+                let decision = self
+                    .resolve_layers(store, top, kind, request.now, false, &mut top_steps)
+                    .decision;
+                // An insecure top level cannot supply (or
+                // prompt for) a powerful capability, so its
+                // Allow/Ask never satisfies the embedded
+                // check.
+                if kind.requires_secure_context() && !top.secure_context {
+                    Decision::Block
+                } else {
+                    decision
+                }
+            });
             let restricted = match top_decision {
                 Some(Decision::Allow) => false,
                 // A top-level Block also turns a requester
@@ -870,11 +888,7 @@ impl SessionPermissionPlanner {
             if restricted {
                 steps.push(ResolutionStep {
                     layer: "embedded",
-                    origin: request
-                        .top_level_origin
-                        .as_deref()
-                        .and_then(canonical_origin)
-                        .map(|top| top.origin),
+                    origin: top.as_ref().map(|top| top.origin.clone()),
                     decision: Some(Decision::Block),
                     note: "embedded request without a top-level allow",
                 });
@@ -1078,11 +1092,22 @@ pub fn plan_reset(
         .store_kind()
         .and_then(|k| store.entry(&origin.origin, k))
         .is_some_and(|e| !e.is_expired(now));
-    // Fallback: parent inheritance (when enabled), else the
-    // default, with the secure-context floor applied.
-    let mut fallback = None;
-    let mut fallback_source = PermissionSource::Default;
-    if planner.policy.allow_parent_inheritance {
+    // Fallback: a live one-time decision first (it is what
+    // the next request would actually use, and resetting
+    // the stored decision does not consume it), then parent
+    // inheritance (when enabled), else the default, with
+    // the secure-context floor applied.
+    let mut fallback = planner
+        .one_time
+        .iter()
+        .find(|d| d.origin == origin.origin && d.kind == kind && now < d.expires_unix)
+        .map(|d| d.decision);
+    let mut fallback_source = if fallback.is_some() {
+        PermissionSource::OneTime
+    } else {
+        PermissionSource::Default
+    };
+    if fallback.is_none() && planner.policy.allow_parent_inheritance {
         if let Some(store_kind) = kind.store_kind() {
             for parent in parent_origins(&origin) {
                 if let Some(entry) = store.entry(&parent, store_kind) {
@@ -1691,5 +1716,138 @@ mod tests {
             planner.plan(&store, &request).source,
             PermissionSource::OneTime
         );
+    }
+
+    #[test]
+    fn chief0100_parent_inheritance_never_reaches_public_suffix() {
+        let parents = |url: &str| parent_origins(&canonical_origin(url).unwrap());
+        // Private suffix: alice.github.io is registrable, so
+        // nothing above it may be inherited from.
+        assert!(parents("https://alice.github.io").is_empty());
+        assert_eq!(
+            parents("https://www.alice.github.io"),
+            vec!["https://alice.github.io"]
+        );
+        // Wildcard suffix: example.ck is itself a suffix.
+        assert!(parents("https://app.example.ck").is_empty());
+        assert_eq!(
+            parents("https://www.app.example.ck"),
+            vec!["https://app.example.ck"]
+        );
+        // Exception rule: city.kobe.jp is registrable,
+        // kobe.jp above it is not an inheritable parent.
+        assert_eq!(
+            parents("https://www.city.kobe.jp"),
+            vec!["https://city.kobe.jp"]
+        );
+        assert!(parents("https://b.c.kobe.jp").is_empty());
+        // A planted Allow on the suffix itself must not widen.
+        let mut store = SitePermissions::new();
+        assert!(store.set(
+            "https://github.io",
+            PermissionKind::Camera,
+            Decision::Allow,
+            NOW,
+            None
+        ));
+        let planner = SessionPermissionPlanner::with_policy(PermissionPlannerPolicy {
+            allow_parent_inheritance: true,
+            ..PermissionPlannerPolicy::default()
+        });
+        let plan = planner.plan(&store, &req("https://alice.github.io", Capability::Camera));
+        assert_eq!(plan.outcome, PermissionOutcome::Prompt);
+        assert_eq!(plan.source, PermissionSource::Default);
+    }
+
+    #[test]
+    fn chief0100_embedded_invalid_or_insecure_top_fails_closed() {
+        let planner = SessionPermissionPlanner::new();
+        let mut store = SitePermissions::new();
+        assert!(store.set(
+            "https://embed.example",
+            PermissionKind::Camera,
+            Decision::Allow,
+            NOW,
+            None
+        ));
+        // A supplied top level that cannot be canonicalized is
+        // an unknown embedder, not a top-level request.
+        for top in ["javascript:alert(1)", "not a url", "https://exa mple.com"] {
+            let mut request = req("https://embed.example", Capability::Camera);
+            request.top_level_origin = Some(top.into());
+            let plan = planner.plan(&store, &request);
+            assert_eq!(plan.outcome, PermissionOutcome::Block, "{top}");
+            assert_eq!(plan.source, PermissionSource::EmbeddedRestriction);
+        }
+        // An insecure top level cannot supply the Allow an
+        // embedded powerful capability needs, even when the
+        // stored/default decision for it says Allow/Ask.
+        store.set_default(PermissionKind::Camera, Decision::Allow);
+        let mut request = req("https://embed.example", Capability::Camera);
+        request.top_level_origin = Some("http://news.example/article".into());
+        let plan = planner.plan(&store, &request);
+        assert_eq!(plan.outcome, PermissionOutcome::Block);
+        assert_eq!(plan.source, PermissionSource::EmbeddedRestriction);
+    }
+
+    #[test]
+    fn chief0100_reset_plan_and_grant_once_ceiling() {
+        // Reset fallback must account for a live one-time
+        // decision: it is what the next request would use.
+        let mut planner = SessionPermissionPlanner::new();
+        let mut store = SitePermissions::new();
+        assert!(store.set(
+            "https://example.com",
+            PermissionKind::Camera,
+            Decision::Block,
+            NOW,
+            None
+        ));
+        assert!(planner.grant_once(
+            "https://example.com",
+            Capability::Camera,
+            Decision::Allow,
+            NOW,
+            Some(600)
+        ));
+        let reset = plan_reset(
+            &planner,
+            &store,
+            "https://example.com",
+            Capability::Camera,
+            NOW,
+        );
+        assert_eq!(reset.fallback, Decision::Allow);
+        assert_eq!(reset.fallback_source, PermissionSource::OneTime);
+        assert!(reset.exposes_allow);
+        // One-time Block likewise hides a default Allow.
+        let mut planner = SessionPermissionPlanner::new();
+        store.set_default(PermissionKind::Camera, Decision::Allow);
+        assert!(planner.grant_once(
+            "https://example.com",
+            Capability::Camera,
+            Decision::Block,
+            NOW,
+            Some(600)
+        ));
+        let reset = plan_reset(
+            &planner,
+            &store,
+            "https://example.com",
+            Capability::Camera,
+            NOW,
+        );
+        assert_eq!(reset.fallback, Decision::Block);
+        assert!(!reset.exposes_allow);
+        // Grant at the clock ceiling would already be lapsed.
+        let mut planner = SessionPermissionPlanner::new();
+        assert!(!planner.grant_once(
+            "https://example.com",
+            Capability::Camera,
+            Decision::Allow,
+            u64::MAX,
+            Some(60)
+        ));
+        assert_eq!(planner.one_time_count(), 0);
     }
 }

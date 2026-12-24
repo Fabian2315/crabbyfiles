@@ -178,11 +178,13 @@ impl EventSort {
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "newest" | "newest first" => Some(Self::Newest),
-            "oldest" | "oldest first" => Some(Self::Oldest),
-            "severity" => Some(Self::Severity),
-            "provider" => Some(Self::Provider),
+        // Exact writer label only (proof168): saved-views files
+        // carry label(); aliases/casing are not that shape.
+        match s {
+            "Newest first" => Some(Self::Newest),
+            "Oldest first" => Some(Self::Oldest),
+            "Severity" => Some(Self::Severity),
+            "Provider" => Some(Self::Provider),
             _ => None,
         }
     }

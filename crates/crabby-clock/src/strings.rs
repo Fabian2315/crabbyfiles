@@ -18,12 +18,13 @@
 //! legacy `--lang` spelling is kept and equally strict),
 //! then `CRABBY_CLOCK_LOCALE`, legacy `CRABBY_CLOCK_LANG`,
 //! `CRABBY_LOCALE`, then the persisted preference, then
-//! `LC_ALL`/`LANG`, then English. Environment values are
+//! the system locale (`LC_ALL`, `LANGUAGE`, `LC_MESSAGES`,
+//! `LANG`), then English. Environment values are
 //! lenient: unknown values fall through instead of failing
 //! startup. Regional tags (`fr_FR.UTF-8`, `pt-BR`) reduce
 //! to the primary language.
 
-use crate::time::Civil;
+use crate::time::{format_year, is_valid_date, weekday_of_civil, Civil};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Locale {
@@ -33,6 +34,67 @@ pub enum Locale {
     De,
     Fr,
     Pt,
+}
+
+/// Locale suffix grammar after the primary subtag:
+/// region (`-FR`, `-419`), script (`-Hans`), variant
+/// (`-valencia`, `-1901`), charset (`.UTF-8`) and
+/// modifier (`@euro`) components with their real shapes,
+/// not any alphanumeric run (`fr-12345678`, `en-XXXX-1`
+/// are malformed, proof 19). Empty components and
+/// trailing separators are malformed.
+fn valid_locale_suffix(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let sep = bytes[i] as char;
+        if !matches!(sep, '-' | '_' | '.' | '@') {
+            return false;
+        }
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        let component = &rest[start..i];
+        if component.is_empty() {
+            return false;
+        }
+        let alpha = component.bytes().all(|b| b.is_ascii_alphabetic());
+        let digit = component.bytes().all(|b| b.is_ascii_digit());
+        let ok = match sep {
+            // Charset: UTF-8 / UTF8 / ISO8859-1 style; a
+            // trailing -<digits> belongs to the charset.
+            '.' => {
+                if i < bytes.len() && bytes[i] == b'-' {
+                    let tail_start = i + 1;
+                    let mut j = tail_start;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j == tail_start {
+                        return false;
+                    }
+                    i = j;
+                }
+                component.len() >= 2 && component.as_bytes()[0].is_ascii_alphabetic()
+            }
+            // Modifier: @euro and friends.
+            '@' => (2..=8).contains(&component.len()) && alpha,
+            // Region/script/variant.
+            _ => {
+                (component.len() == 2 && alpha)
+                    || (component.len() == 3 && digit)
+                    || (component.len() == 4 && alpha)
+                    || (component.len() == 4 && component.as_bytes()[0].is_ascii_digit())
+                    || (5..=8).contains(&component.len())
+            }
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 impl Locale {
@@ -50,12 +112,22 @@ impl Locale {
     /// `pt-BR` or `de_DE@euro`. Returns None for languages
     /// Clock does not carry (caller falls back).
     pub fn parse(tag: &str) -> Option<Locale> {
-        let lang: String = tag
-            .trim()
-            .chars()
-            .take_while(|c| c.is_ascii_alphabetic())
-            .collect::<String>()
-            .to_ascii_lowercase();
+        // Bounded and canonical: a glued tag (`en123`,
+        // `fr!!!`) is not the language it starts with, and
+        // a hostile megabyte tag is not copied first.
+        let tag = tag.trim();
+        if tag.len() > 64 {
+            return None;
+        }
+        let primary = tag.split(['-', '_', '.', '@']).next().unwrap_or("");
+        if primary.len() != 2 || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        // Suffix grammar, as in parse_strict.
+        if !valid_locale_suffix(&tag[primary.len()..]) {
+            return None;
+        }
+        let lang = primary.to_ascii_lowercase();
         match lang.as_str() {
             "en" => Some(Locale::En),
             "es" => Some(Locale::Es),
@@ -74,7 +146,11 @@ impl Locale {
     /// unsupported language is refused so the caller can exit
     /// 2 instead of silently starting in English.
     pub fn parse_strict(tag: &str) -> Option<Locale> {
-        let tag = tag.trim();
+        // Strict means strict: surrounding whitespace is a
+        // malformed flag value, not decoration (proof 16).
+        if tag.len() > 64 || tag.trim() != tag {
+            return None;
+        }
         let (primary, rest) = match tag.find(['-', '_', '.', '@']) {
             Some(i) => (&tag[..i], &tag[i..]),
             None => (tag, ""),
@@ -82,9 +158,10 @@ impl Locale {
         if primary.len() != 2 || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
             return None;
         }
-        // Suffix, when present, must carry something after
-        // its separator (`fr-` is malformed, not French).
-        if !rest.is_empty() && rest[1..].trim_matches(['-', '_', '.', '@']).is_empty() {
+        // Suffix grammar: no empty/trailing components
+        // (`fr-`, `fr--FR`, `fr-FR-` are malformed, not
+        // French with decoration).
+        if !valid_locale_suffix(rest) {
             return None;
         }
         Locale::parse(primary)
@@ -101,7 +178,16 @@ impl Locale {
         if v.is_empty() {
             return None;
         }
-        if v.eq_ignore_ascii_case("c") || v.eq_ignore_ascii_case("posix") {
+        // C/POSIX with any suffix (C.UTF-8 is the common
+        // modern spelling) still mean English explicitly;
+        // a longer primary (cs_CZ) is a different language.
+        let primary = v.split(['-', '_', '.', '@']).next().unwrap_or("");
+        if primary.eq_ignore_ascii_case("c") || primary.eq_ignore_ascii_case("posix") {
+            // The suffix must still be well-formed:
+            // `C-!!!` is not explicit English.
+            if v.len() > 64 || !valid_locale_suffix(&v[primary.len()..]) {
+                return None;
+            }
             return Some(Locale::En);
         }
         Locale::parse(v)
@@ -149,14 +235,113 @@ impl Locale {
         Locale::from_env_values(system_env)
     }
 
+    /// System locale from the POSIX/gettext variables:
+    /// `LC_ALL` wins outright; otherwise `LANGUAGE` (a
+    /// colon list, first supported entry) beats
+    /// `LC_MESSAGES`, which beats `LANG`. `LANGUAGE` is
+    /// ignored when the effective category is `C`/`POSIX`
+    /// (gettext rule), so `LANG=C LANGUAGE=fr` is English.
+    /// Ignoring `LC_MESSAGES`/`LANGUAGE` silently chose
+    /// `LANG` over the user's message locale (proof 17).
+    pub fn from_system_env(
+        lc_all: Option<&str>,
+        lc_messages: Option<&str>,
+        language: Option<&str>,
+        lang: Option<&str>,
+    ) -> Locale {
+        // A non-empty LC_ALL decides alone: an unsupported
+        // value is English, not a fall-through to
+        // LANGUAGE/LANG (proof 18).
+        if let Some(value) = lc_all.filter(|v| !v.trim().is_empty()) {
+            return Locale::env_locale(value).unwrap_or(Locale::En);
+        }
+        // The effective category is LC_MESSAGES if set,
+        // else LANG; LANGUAGE is ignored only when that
+        // category is C/POSIX (an LC_MESSAGES=it_IT with
+        // LANG=C still honours LANGUAGE).
+        // A malformed category value (e.g. LC_MESSAGES=C-)
+        // is no choice, not a shield that lets LANGUAGE
+        // win over LANG=C (proof 19). A well-formed but
+        // unsupported value (it_IT) still counts as the
+        // category, so LANGUAGE is honoured over LANG=C.
+        let well_formed = |v: &str| {
+            let v = v.trim();
+            let primary = v.split(['-', '_', '.', '@']).next().unwrap_or("");
+            (primary.eq_ignore_ascii_case("c") || primary.eq_ignore_ascii_case("posix"))
+                && valid_locale_suffix(&v[primary.len()..])
+                || (primary.len() == 2
+                    && primary.bytes().all(|b| b.is_ascii_alphabetic())
+                    && valid_locale_suffix(&v[primary.len()..]))
+        };
+        let category = [lc_messages, lang]
+            .into_iter()
+            .flatten()
+            .find(|v| !v.trim().is_empty() && well_formed(v));
+        let category_c = category.is_some_and(|v| {
+            let primary = v.trim().split(['-', '_', '.', '@']).next().unwrap_or("");
+            (primary.eq_ignore_ascii_case("c") || primary.eq_ignore_ascii_case("posix"))
+                && Locale::env_locale(v) == Some(Locale::En)
+        });
+        if !category_c {
+            if let Some(list) = language {
+                // Bounded: a hostile megabyte list is not
+                // walked entry by entry (proof 19).
+                for entry in list.split(':').take(64) {
+                    // English is a supported entry and wins
+                    // in order (en_US:fr_FR is English).
+                    if let Some(locale) = Locale::env_locale(entry) {
+                        return locale;
+                    }
+                }
+            }
+        }
+        Locale::from_env_values(&[lc_messages.map(str::to_string), lang.map(str::to_string)])
+    }
+
+    /// [`Self::resolve`] with the system locale already
+    /// resolved by [`Self::from_system_env`].
+    pub fn resolve_with_system(
+        flag: Option<Locale>,
+        app_env: &[Option<String>],
+        persisted: Option<Locale>,
+        system: Locale,
+    ) -> Locale {
+        if let Some(locale) = flag {
+            return locale;
+        }
+        for value in app_env.iter().flatten() {
+            if let Some(locale) = Locale::env_locale(value) {
+                return locale;
+            }
+        }
+        persisted.unwrap_or(system)
+    }
+
     pub fn detect() -> Locale {
-        Locale::from_env_values(&[
+        let app = Locale::from_env_values(&[
             std::env::var("CRABBY_CLOCK_LOCALE").ok(),
             std::env::var("CRABBY_CLOCK_LANG").ok(),
             std::env::var("CRABBY_LOCALE").ok(),
-            std::env::var("LC_ALL").ok(),
-            std::env::var("LANG").ok(),
-        ])
+        ]);
+        // from_env_values defaults to English when nothing
+        // is set; only an explicit app value beats system.
+        let app_set = ["CRABBY_CLOCK_LOCALE", "CRABBY_CLOCK_LANG", "CRABBY_LOCALE"]
+            .iter()
+            .any(|name| {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|v| Locale::env_locale(&v))
+                    .is_some()
+            });
+        if app_set {
+            return app;
+        }
+        Locale::from_system_env(
+            std::env::var("LC_ALL").ok().as_deref(),
+            std::env::var("LC_MESSAGES").ok().as_deref(),
+            std::env::var("LANGUAGE").ok().as_deref(),
+            std::env::var("LANG").ok().as_deref(),
+        )
     }
 
     /// Default 12/24-hour choice for a fresh profile: only
@@ -176,26 +361,59 @@ impl Locale {
     }
 
     pub fn weekday_name(self, weekday: u32) -> &'static str {
-        self.strings().weekdays[(weekday % 7) as usize]
+        // Out-of-range does not wrap/clamp into a real name.
+        self.strings()
+            .weekdays
+            .get(weekday as usize)
+            .copied()
+            .unwrap_or("")
     }
 
     pub fn month_name(self, month: u32) -> &'static str {
-        self.strings().months[((month.max(1).min(12)) - 1) as usize]
+        month
+            .checked_sub(1)
+            .and_then(|m| self.strings().months.get(m as usize).copied())
+            .unwrap_or("")
     }
 
     /// Long date in locale order, e.g. EN "Tuesday,
     /// December 15, 2026", ES "martes, 15 de diciembre de
     /// 2026", DE "Dienstag, 15. Dezember 2026".
     pub fn format_date_long(self, civil: &Civil) -> String {
+        // Refuse a hand-built civil whose date is invalid or
+        // whose weekday disagrees with the date, instead of
+        // clamping the month/weekday into a plausible-looking
+        // wrong date (matching `time::format_date_long`).
+        if !is_valid_date(civil.year, civil.month, civil.day)
+            || civil.weekday != weekday_of_civil(civil.year, civil.month, civil.day)
+        {
+            return "Invalid date".to_string();
+        }
         let weekday = self.weekday_name(civil.weekday);
         let month = self.month_name(civil.month);
         match self {
-            Locale::En => format!("{weekday}, {month} {}, {}", civil.day, civil.year),
+            Locale::En => format!(
+                "{weekday}, {month} {}, {}",
+                civil.day,
+                format_year(civil.year)
+            ),
             Locale::Es | Locale::Pt => {
-                format!("{weekday}, {} de {month} de {}", civil.day, civil.year)
+                format!(
+                    "{weekday}, {} de {month} de {}",
+                    civil.day,
+                    format_year(civil.year)
+                )
             }
-            Locale::De => format!("{weekday}, {}. {month} {}", civil.day, civil.year),
-            Locale::Fr => format!("{weekday} {} {month} {}", civil.day, civil.year),
+            Locale::De => format!(
+                "{weekday}, {}. {month} {}",
+                civil.day,
+                format_year(civil.year)
+            ),
+            Locale::Fr => format!(
+                "{weekday} {} {month} {}",
+                civil.day,
+                format_year(civil.year)
+            ),
         }
     }
 }

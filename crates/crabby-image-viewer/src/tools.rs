@@ -101,11 +101,14 @@ impl PhotoFacts {
         img: &Image,
     ) -> Self {
         let a = analyze(img);
+        // Mismatched dims/pixels: analysis reports 0x0,
+        // and the facts must not claim the geometry.
+        let consistent = img.pixels.len() as u64 == img.width as u64 * img.height as u64;
         Self {
             index,
             name,
-            width: img.width,
-            height: img.height,
+            width: if consistent { img.width } else { 0 },
+            height: if consistent { img.height } else { 0 },
             bytes,
             dhash: a.dhash,
             ahash: a.ahash,
@@ -163,8 +166,33 @@ pub struct DuplicateGroup {
     pub reclaimable_bytes: u64,
 }
 
+fn facts_consistent(f: &PhotoFacts) -> bool {
+    f.width > 0
+        && f.height > 0
+        && (0.0..=1.0).contains(&f.sharpness)
+        && (0.0..=8.0).contains(&f.entropy_bits)
+        && f.mean_rgb.iter().all(|v| (0.0..=255.0).contains(v))
+}
+
 fn exact_match(a: &PhotoFacts, b: &PhotoFacts) -> bool {
-    a.bytes > 0 && a.bytes == b.bytes && a.exact_hash != 0 && a.exact_hash == b.exact_hash
+    // Forged facts (0x0 dims, NaN stats) grouped as "exact
+    // copies" with reclaimable bytes, bypassing near-match's
+    // finite checks; identical bytes also imply identical
+    // dimensions.
+    facts_consistent(a)
+        && facts_consistent(b)
+        && a.width == b.width
+        && a.height == b.height
+        && a.bytes > 0
+        && a.bytes == b.bytes
+        && a.exact_hash != 0
+        && a.exact_hash == b.exact_hash
+        // Identical bytes imply identical derived stats.
+        && a.dhash == b.dhash
+        && a.ahash == b.ahash
+        && a.sharpness == b.sharpness
+        && a.entropy_bits == b.entropy_bits
+        && a.mean_rgb == b.mean_rgb
 }
 
 fn near_match(a: &PhotoFacts, b: &PhotoFacts, max_distance: u32) -> bool {
@@ -181,25 +209,73 @@ fn near_match(a: &PhotoFacts, b: &PhotoFacts, max_distance: u32) -> bool {
         return false;
     }
     // Flat-image guard: solid colours all hash to 0, so colour
-    // itself must agree before two flat frames group.
-    if a.is_flat() && b.is_flat() {
+    // itself must agree before a flat frame groups with
+    // anything. Either side flat: black (entropy 0) grouped
+    // with a white-mean entropy-1.0 frame when the guard
+    // required both.
+    if a.is_flat() || b.is_flat() {
         let dist = (0..3)
             .map(|i| (a.mean_rgb[i] - b.mean_rgb[i]).powi(2))
             .sum::<f32>()
             .sqrt();
-        if dist > 24.0 {
+        // NaN mean colour: `dist > 24.0` is false for NaN,
+        // which grouped black and white flat frames.
+        if !dist.is_finite() || dist > 24.0 {
             return false;
         }
+    }
+    if !facts_consistent(a) || !facts_consistent(b) {
+        return false;
     }
     true
 }
 
 /// Group duplicate photos (union-find over exact + near
 /// matches). Only groups of 2+ return, ordered by first member.
+/// Like [`find_duplicate_groups`], but an error when the
+/// input exceeds the pairwise cap instead of silently
+/// grouping only the first [`MAX_TOOL_PHOTOS`] facts
+/// ("scanned N, 0 groups" was false past the cap).
+pub fn find_duplicate_groups_checked(
+    facts: &[PhotoFacts],
+    max_distance: u32,
+) -> Result<Vec<DuplicateGroup>, String> {
+    if facts.len() > MAX_TOOL_PHOTOS {
+        return Err(format!(
+            "{} photos exceeds the {MAX_TOOL_PHOTOS}-photo duplicate-grouping cap",
+            facts.len()
+        ));
+    }
+    if max_distance > 64 {
+        return Err(format!(
+            "max_distance {max_distance} exceeds the 64-bit hash width"
+        ));
+    }
+    let mut by_index: std::collections::HashMap<usize, &PhotoFacts> = Default::default();
+    for f in facts {
+        if by_index.insert(f.index, f).is_some_and(|prev| prev != f) {
+            return Err(format!(
+                "duplicate gallery index {} with conflicting facts",
+                f.index
+            ));
+        }
+    }
+    Ok(find_duplicate_groups(facts, max_distance))
+}
+
 pub fn find_duplicate_groups(facts: &[PhotoFacts], max_distance: u32) -> Vec<DuplicateGroup> {
     // Pairwise grouping is O(n^2); bound it at the tool cap even
     // for direct callers (scan_paths already caps its input).
     let facts = &facts[..facts.len().min(MAX_TOOL_PHOTOS)];
+    // A repeated gallery index is one photo, not a group
+    // with itself double-counting reclaimable bytes.
+    let mut seen_index = std::collections::HashSet::new();
+    let deduped: Vec<PhotoFacts> = facts
+        .iter()
+        .filter(|f| seen_index.insert(f.index))
+        .cloned()
+        .collect();
+    let facts = &deduped[..];
     let n = facts.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -260,7 +336,7 @@ pub fn find_duplicate_groups(facts: &[PhotoFacts], max_distance: u32) -> Vec<Dup
                 .iter()
                 .filter(|&&i| i != keeper_pos)
                 .map(|&i| facts[i].bytes)
-                .sum();
+                .fold(0u64, u64::saturating_add);
             DuplicateGroup {
                 members: members.iter().map(|&i| facts[i].index).collect(),
                 keeper: facts[keeper_pos].index,
@@ -284,7 +360,18 @@ pub fn find_duplicate_groups(facts: &[PhotoFacts], max_distance: u32) -> Vec<Dup
 pub fn group_signature(names: &[String]) -> String {
     let mut sorted: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
     sorted.sort_unstable();
-    format!("{:016x}", fnv1a64(sorted.join("\n").as_bytes()))
+    sorted.dedup();
+    // Length-framed: joining with "\n" made ["a\nb","c"]
+    // and ["a","b\nc"] the same group, so dismissing one
+    // dismissed the other. (Signatures change vs the old
+    // framing: prior dismissals simply stop matching, the
+    // safe direction.)
+    let mut framed = Vec::new();
+    for name in sorted {
+        framed.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        framed.extend_from_slice(name.as_bytes());
+    }
+    format!("{:016x}", fnv1a64(&framed))
 }
 
 /// Groups the user marked "not duplicates", persisted in
@@ -298,13 +385,28 @@ pub struct DismissedGroups {
 impl DismissedGroups {
     pub fn to_text(&self) -> String {
         let mut out = String::from("# Crabby Image Viewer dismissed duplicate groups\n");
-        for sig in &self.signatures {
+        // Forged signatures are not serialized into a
+        // sidecar the strict loader would reject.
+        for sig in self
+            .signatures
+            .iter()
+            .filter(|sig| {
+                sig.len() == 16
+                    && sig
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+            })
+            .take(MAX_DISMISSED_GROUPS)
+        {
             out.push_str(&format!("dismissed {sig}\n"));
         }
         out
     }
 
     pub fn from_text(text: &str) -> Self {
+        if text.len() as u64 > safeio::MAX_LIBRARY_SIDECAR_BYTES {
+            return Self::default();
+        }
         let mut signatures = BTreeSet::new();
         for line in text.lines() {
             if let Some(sig) = line.trim().strip_prefix("dismissed ") {
@@ -345,6 +447,9 @@ impl DismissedGroups {
     /// exact header, only `dismissed <16 lowercase hex>` lines,
     /// no duplicates, within the signature cap.
     pub fn from_text_checked(text: &str) -> Result<Self, String> {
+        if text.len() as u64 > safeio::MAX_LIBRARY_SIDECAR_BYTES {
+            return Err("duplicates sidecar: exceeds size cap".into());
+        }
         let mut lines = text.lines();
         match lines.next() {
             Some("# Crabby Image Viewer dismissed duplicate groups") => {}
@@ -373,19 +478,65 @@ impl DismissedGroups {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        safeio::write_sidecar_atomic(path, &self.to_text())
+        // Public-field signatures could serialize into a
+        // sidecar the strict loader rejects (newline
+        // injection, over-cap count): refuse instead of
+        // reporting a save that will not load. Validate
+        // the state itself, not the sanitized text:
+        // to_text filters/truncates first, so forged and
+        // over-cap signatures dropped silently under Ok.
+        let valid = |sig: &String| {
+            sig.len() == 16
+                && sig
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        };
+        if self.signatures.len() > MAX_DISMISSED_GROUPS || !self.signatures.iter().all(valid) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "duplicates sidecar: forged or over-cap signatures; refusing to save a truncated sidecar",
+            ));
+        }
+        let text = self.to_text();
+        Self::from_text_checked(&text)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        safeio::write_sidecar_atomic(path, &text)
     }
 
-    pub fn dismiss(&mut self, names: &[String]) {
-        // Bounded so the serialized sidecar stays loadable; at
-        // the cap new dismissals simply do not persist.
+    /// Record a dismissal; false when the cap is reached
+    /// and the dismissal did not persist (callers must not
+    /// report it saved).
+    pub fn dismiss(&mut self, names: &[String]) -> bool {
+        // A group has at least two distinct members;
+        // dismissing a non-group must not report success.
+        let distinct: BTreeSet<&str> = names.iter().map(|n| n.as_str()).collect();
+        if distinct.len() < 2 {
+            return false;
+        }
+        // Forged existing signatures make save() refuse;
+        // reporting this dismissal persisted would be false.
+        let valid = |sig: &String| {
+            sig.len() == 16
+                && sig
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        };
+        // Over-cap state cannot save either: reporting
+        // this dismissal persisted would be false.
+        if self.signatures.len() > MAX_DISMISSED_GROUPS || !self.signatures.iter().all(valid) {
+            return false;
+        }
         if self.signatures.len() < MAX_DISMISSED_GROUPS {
             self.signatures.insert(group_signature(names));
+            true
+        } else {
+            self.is_dismissed(names)
         }
     }
 
     pub fn is_dismissed(&self, names: &[String]) -> bool {
-        self.signatures.contains(&group_signature(names))
+        let distinct: BTreeSet<&str> = names.iter().map(|n| n.as_str()).collect();
+        distinct.len() >= 2 && self.signatures.contains(&group_signature(names))
     }
 }
 
@@ -482,7 +633,12 @@ impl BatchReport {
 /// Filter named by an edit sidecar's `filter <label>` line
 /// (labels as the Edit panel writes them).
 pub fn filter_from_label(label: &str) -> Filter {
-    match label.trim() {
+    // Internal whitespace is not significant: the sidecar
+    // parser validates the whitespace-joined label, so
+    // "Gaussian  Blur" must resolve here too instead of
+    // making the photo editable-but-unexportable.
+    let normalized = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    match normalized.as_str() {
         "Blur" | "Gaussian Blur" => Filter::GaussianBlur { sigma: 2.0 },
         "Sharpen" => Filter::Sharpen {
             amount: 1.2,
@@ -504,15 +660,23 @@ pub fn filter_from_label(label: &str) -> Filter {
 /// file is never modified.
 pub fn load_for_export(path: &Path) -> Result<Image, String> {
     let data = safeio::read_bounded(path, safeio::MAX_IMAGE_BYTES, "image file")
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let img = crate::decode_still(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| format!("{}: {e}", safeio::display_sanitized(path)))?;
+    let img = crate::decode_still(&data)
+        .map_err(|e| format!("{}: {e}", safeio::display_sanitized(path)))?;
     let img = match parse_orientation(&data) {
         Some(o) if o != 1 => apply_orientation(img, o),
         _ => img,
     };
-    let sidecar = format!("{}.crabbyedit", path.display());
+    // OsString append, not display(): a non-UTF8 filename
+    // lossy-mangled to a different sidecar path, silently
+    // exporting unedited (or with another file's edit).
+    let sidecar = {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".crabbyedit");
+        PathBuf::from(os)
+    };
     match safeio::read_text_bounded_nofollow(
-        Path::new(&sidecar),
+        &sidecar,
         safeio::MAX_EDIT_SIDECAR_BYTES,
         "edit sidecar",
     ) {
@@ -521,20 +685,21 @@ pub fn load_for_export(path: &Path) -> Result<Image, String> {
             // photo by name: silently exporting the unedited
             // original would claim an edit that never applied.
             let stack = EditStack::from_sidecar(&text).ok_or_else(|| {
-                format!("{}: edit sidecar is corrupt/unsupported", path.display())
+                format!(
+                    "{}: edit sidecar is corrupt/unsupported",
+                    safeio::display_sanitized(path)
+                )
             })?;
-            let filter = match text
-                .lines()
-                .find_map(|l| l.strip_prefix("filter "))
-                .map(|label| label.trim())
-            {
+            let filter = match crate::edit::sidecar_filter_label(&text) {
                 None => Filter::None,
                 Some(label) => {
                     let filter = filter_from_label(label);
-                    if filter.is_none() && label != "None" {
+                    if filter.is_none()
+                        && label.split_whitespace().collect::<Vec<_>>().join(" ") != "None"
+                    {
                         return Err(format!(
                             "{}: edit sidecar names unknown filter {label:?}",
-                            path.display()
+                            safeio::display_sanitized(path)
                         ));
                     }
                     filter
@@ -544,15 +709,19 @@ pub fn load_for_export(path: &Path) -> Result<Image, String> {
             Ok(crate::filters::apply_filter(&edited, filter))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(img),
-        Err(e) => Err(format!("{}: edit sidecar unreadable: {e}", path.display())),
+        Err(e) => Err(format!(
+            "{}: edit sidecar unreadable: {e}",
+            safeio::display_sanitized(path)
+        )),
     }
 }
 
 /// Facts for one file (decode + hash of the raw bytes).
 pub fn facts_for_path(index: usize, path: &Path) -> Result<PhotoFacts, String> {
     let data = safeio::read_bounded(path, safeio::MAX_IMAGE_BYTES, "image file")
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let img = crate::decode_still(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| format!("{}: {e}", safeio::display_sanitized(path)))?;
+    let img = crate::decode_still(&data)
+        .map_err(|e| format!("{}: {e}", safeio::display_sanitized(path)))?;
     let img = match parse_orientation(&data) {
         Some(o) if o != 1 => apply_orientation(img, o),
         _ => img,
@@ -580,15 +749,132 @@ pub struct DuplicateScan {
 }
 
 impl DuplicateScan {
+    /// Groups that agree with the scan's facts: at least
+    /// two distinct members, keeper among them, every
+    /// member backed by a fact, and no member claimed by
+    /// an earlier group. Forged/duplicate/overlapping
+    /// groups double-counted reclaimable bytes and named
+    /// non-keepers no scan produced.
+    fn valid_groups(&self) -> Vec<&DuplicateGroup> {
+        // Grouping caps at MAX_TOOL_PHOTOS; a forged scan
+        // past the cap validated pairwise (quadratic)
+        // and counted groups no scan could produce.
+        if self.facts.len() > MAX_TOOL_PHOTOS {
+            return Vec::new();
+        }
+        let backed: std::collections::HashMap<usize, &PhotoFacts> =
+            self.facts.iter().map(|f| (f.index, f)).collect();
+        let mut claimed: std::collections::HashSet<usize> = Default::default();
+        let mut out = Vec::new();
+        for group in &self.groups {
+            if group.members.len() > MAX_TOOL_PHOTOS {
+                continue;
+            }
+            let distinct: std::collections::HashSet<usize> =
+                group.members.iter().copied().collect();
+            if distinct.len() < 2
+                || distinct.len() != group.members.len()
+                || !distinct.contains(&group.keeper)
+                || !distinct.iter().all(|m| backed.contains_key(m))
+                || distinct.iter().any(|m| claimed.contains(m))
+            {
+                continue;
+            }
+            // Fact-backed is not enough: a forged group of
+            // provably-unrelated photos (opposite hashes,
+            // different dims) still counted reclaimable
+            // bytes. The members must actually connect by
+            // exact/near matches at the claimed distance,
+            // and an Exact claim must be exact throughout.
+            let members: Vec<&PhotoFacts> = group.members.iter().map(|m| backed[m]).collect();
+            if group.kind == DuplicateKind::Exact
+                && !members[1..].iter().all(|f| exact_match(members[0], f))
+            {
+                continue;
+            }
+            // max_distance is the largest pairwise hash
+            // distance: past 64 it is impossible, not a
+            // threshold to clamp. Keeper must be the
+            // recommended one (most pixels, sharpest,
+            // largest, earliest); a forged keeper marked
+            // the best photo reclaimable.
+            // A Near claim past the product's scan cap
+            // (the agent clamps distance to 20) cannot
+            // certify itself: the claimed distance doubled
+            // as the near-match threshold below, so two
+            // opposite-hash photos forged at distance 64
+            // counted reclaimable bytes.
+            if group.max_distance > 64
+                || (group.kind == DuplicateKind::Near && group.max_distance > 20)
+            {
+                continue;
+            }
+            let recommended = members
+                .iter()
+                .max_by(|a, b| {
+                    a.pixels()
+                        .cmp(&b.pixels())
+                        .then_with(|| {
+                            a.sharpness
+                                .partial_cmp(&b.sharpness)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .then_with(|| a.bytes.cmp(&b.bytes))
+                        .then_with(|| b.index.cmp(&a.index))
+                })
+                .map(|f| f.index);
+            if recommended != Some(group.keeper) {
+                continue;
+            }
+            // Claimed distance must match the facts too.
+            let actual_max = members
+                .iter()
+                .flat_map(|a| members.iter().map(move |b| hamming(a.dhash, b.dhash)))
+                .max()
+                .unwrap_or(0);
+            if actual_max != group.max_distance {
+                continue;
+            }
+            let threshold = group.max_distance;
+            let mut reached = vec![false; members.len()];
+            reached[0] = true;
+            let mut frontier = vec![0usize];
+            while let Some(i) = frontier.pop() {
+                for j in 0..members.len() {
+                    if !reached[j]
+                        && (exact_match(members[i], members[j])
+                            || near_match(members[i], members[j], threshold))
+                    {
+                        reached[j] = true;
+                        frontier.push(j);
+                    }
+                }
+            }
+            if !reached.iter().all(|r| *r) {
+                continue;
+            }
+            claimed.extend(distinct);
+            out.push(group);
+        }
+        out
+    }
+
     pub fn reclaimable_bytes(&self) -> u64 {
-        self.groups.iter().map(|g| g.reclaimable_bytes).sum()
+        // Recompute from facts: a forged group total
+        // (u64::MAX) was reported as reclaimable space.
+        let bytes: std::collections::HashMap<usize, u64> =
+            self.facts.iter().map(|f| (f.index, f.bytes)).collect();
+        self.valid_groups()
+            .iter()
+            .flat_map(|g| g.members.iter().filter(move |m| **m != g.keeper))
+            .filter_map(|m| bytes.get(m))
+            .fold(0u64, |acc, b| acc.saturating_add(*b))
     }
     /// Gallery indices that are non-keeper duplicate members.
     pub fn non_keepers(&self) -> BTreeSet<usize> {
-        self.groups
+        self.valid_groups()
             .iter()
-            .flat_map(|g| g.members.iter().copied())
-            .filter(|i| !self.groups.iter().any(|g| g.keeper == *i))
+            .flat_map(|g| g.members.iter().copied().filter(|m| *m != g.keeper))
             .collect()
     }
 }
@@ -604,7 +890,24 @@ pub fn scan_paths(paths: &[PathBuf], max_distance: u32) -> DuplicateScan {
     }
     let total = paths.len().min(MAX_TOOL_PHOTOS);
     let (mut bytes_seen, mut pixels_seen) = (0u64, 0u64);
+    // Same-inode aliases (hardlink/symlink to a photo
+    // already scanned) are one file, not a reclaimable
+    // copy: deleting the alias frees nothing.
+    let mut seen_files: std::collections::HashSet<(u64, u64)> = Default::default();
     for (index, path) in paths.iter().take(MAX_TOOL_PHOTOS).enumerate() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                if !seen_files.insert((meta.dev(), meta.ino())) {
+                    scan.failures.push(format!(
+                        "{}: same file as an earlier gallery entry (alias skipped)",
+                        safeio::display_sanitized(path)
+                    ));
+                    continue;
+                }
+            }
+        }
         // Pre-check the aggregate byte budget from metadata so
         // an over-budget file is not even read; the pixel budget
         // is checked on the decoded facts (one photo of overshoot
@@ -623,11 +926,18 @@ pub fn scan_paths(paths: &[PathBuf], max_distance: u32) -> DuplicateScan {
         }
         match facts_for_path(index, path) {
             Ok(f) => {
-                bytes_seen = bytes_seen.saturating_add(f.bytes);
+                bytes_seen = bytes_seen.saturating_add(size.max(f.bytes));
                 pixels_seen = pixels_seen.saturating_add(f.pixels());
                 scan.facts.push(f);
             }
-            Err(e) => scan.failures.push(e),
+            Err(e) => {
+                // Charge the attempted bytes: the budget only
+                // counted successes, so a gallery of 512 MiB
+                // undecodable files was read whole, file after
+                // file, and the aggregate cap never tripped.
+                bytes_seen = bytes_seen.saturating_add(size);
+                scan.failures.push(e);
+            }
         }
     }
     scan.groups = find_duplicate_groups(&scan.facts, max_distance);
@@ -645,7 +955,7 @@ pub fn ensure_export_dir(base: &Path) -> std::io::Result<PathBuf> {
                 std::io::ErrorKind::InvalidData,
                 format!(
                     "refusing export folder {} (not a real directory)",
-                    dir.display()
+                    safeio::display_sanitized(dir)
                 ),
             ));
         }
@@ -667,6 +977,22 @@ pub fn ensure_export_dir(base: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
+/// Failure-list name: filesystem-controlled, so no
+/// control/bidi injection into reports/logs.
+fn display_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                        | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                )
+        })
+        .take(256)
+        .collect()
+}
+
 fn sanitize_stem(name: &str) -> String {
     let stem = Path::new(name)
         .file_stem()
@@ -686,7 +1012,17 @@ fn sanitize_stem(name: &str) -> String {
     if cleaned.is_empty() {
         "photo".into()
     } else {
-        cleaned.chars().take(80).collect()
+        // Byte cap, not char cap: 80 four-byte chars plus
+        // suffix/extension exceeded the 255-byte component
+        // limit and the export failed ENAMETOOLONG.
+        let mut out = String::new();
+        for c in cleaned.chars() {
+            if out.len() + c.len_utf8() > 180 {
+                break;
+            }
+            out.push(c);
+        }
+        out
     }
 }
 
@@ -700,7 +1036,7 @@ pub fn export_batch(
     settings: &BatchSettings,
 ) -> BatchReport {
     let mut written_total = 0u64;
-    export_batch_budgeted(entries, out_dir, settings, &mut written_total)
+    export_batch_budgeted(entries, out_dir, settings, &mut written_total).0
 }
 
 fn export_batch_budgeted(
@@ -708,7 +1044,8 @@ fn export_batch_budgeted(
     out_dir: &Path,
     settings: &BatchSettings,
     written_total: &mut u64,
-) -> BatchReport {
+) -> (BatchReport, bool) {
+    let mut budget_exceeded = false;
     let settings = settings.clamped();
     let mut report = BatchReport::default();
     if entries.len() > MAX_TOOL_PHOTOS {
@@ -736,11 +1073,22 @@ fn export_batch_budgeted(
         let bytes = settings
             .format
             .encode_with_quality(&resized, settings.jpeg_quality);
+        if bytes.is_empty() {
+            // Empty encode (mismatched/empty image) used to
+            // write a 0-byte file counted as written.
+            report.failures.push(format!(
+                "{}: could not encode (empty or inconsistent image)",
+                display_name(name)
+            ));
+            continue;
+        }
         if written_total.saturating_add(bytes.len() as u64) > MAX_EXPORT_TOTAL_BYTES {
             report.failures.push(format!(
-                "{name}: export budget exceeded (aggregate {} GiB cap); remaining photos skipped",
+                "{}: export budget exceeded (aggregate {} GiB cap); remaining photos skipped",
+                display_name(name),
                 MAX_EXPORT_TOTAL_BYTES / (1024 * 1024 * 1024)
             ));
+            budget_exceeded = true;
             break;
         }
         let desired = out_dir.join(format!(
@@ -753,10 +1101,10 @@ fn export_batch_budgeted(
                 *written_total = written_total.saturating_add(bytes.len() as u64);
                 report.written.push(path);
             }
-            Err(e) => report.failures.push(format!("{name}: {e}")),
+            Err(e) => report.failures.push(format!("{}: {e}", display_name(name))),
         }
     }
-    report
+    (report, budget_exceeded)
 }
 
 /// Batch-export files by path (edits/orientation applied).
@@ -783,10 +1131,17 @@ pub fn export_batch_paths(
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let mut one =
+                let (mut one, budget_exceeded) =
                     export_batch_budgeted(&[(name, img)], out_dir, settings, &mut written_total);
                 report.written.append(&mut one.written);
                 report.failures.append(&mut one.failures);
+                if budget_exceeded {
+                    // Stop: the old loop kept decoding and
+                    // encoding every remaining photo after
+                    // the budget message claimed they were
+                    // skipped.
+                    break;
+                }
             }
             Err(e) => report.failures.push(e),
         }
@@ -873,6 +1228,44 @@ fn draw_label(pixels: &mut [u32], sheet_w: u32, x0: u32, y0: u32, text: &str, co
 /// a filename label under each, on a dark background. Cell
 /// size is fixed (320x240 thumb + 28 label) so sheets print
 /// predictably; empty input yields a 1x1 image.
+/// How many entries a contact sheet at `cols` columns can
+/// hold within the pixel cap.
+pub fn contact_sheet_capacity(cols: u32) -> usize {
+    let cols = cols.clamp(1, 8);
+    let (cell_w, cell_h, pad, label_h) = (320u32, 240u32, 12u32, 28u32);
+    let sheet_w = pad + cols * (cell_w + pad);
+    let max_rows = ((MAX_SHEET_PIXELS / sheet_w as u64).saturating_sub(pad as u64)
+        / (cell_h + label_h + pad) as u64)
+        .max(1) as usize;
+    (max_rows * cols as usize).min(MAX_TOOL_PHOTOS)
+}
+
+/// Like [`contact_sheet`], but an error when entries would
+/// be silently dropped past the sheet capacity.
+pub fn contact_sheet_checked(entries: &[(String, Image)], cols: u32) -> Result<Image, String> {
+    // A sheet of blank labelled cells is not a successful
+    // contact sheet: inconsistent/empty entry images are an
+    // error on the checked path (the unchecked painter
+    // still blanks them rather than panicking).
+    if let Some((name, _)) = entries.iter().find(|(_, img)| {
+        img.width == 0
+            || img.height == 0
+            || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+    }) {
+        return Err(format!(
+            "contact-sheet entry {name:?} has no consistent image data"
+        ));
+    }
+    let capacity = contact_sheet_capacity(cols);
+    if entries.len() > capacity {
+        return Err(format!(
+            "{} entries exceeds the {capacity}-entry contact-sheet capacity",
+            entries.len()
+        ));
+    }
+    Ok(contact_sheet(entries, cols))
+}
+
 pub fn contact_sheet(entries: &[(String, Image)], cols: u32) -> Image {
     let cols = cols.clamp(1, 8);
     if entries.is_empty() {
@@ -882,10 +1275,9 @@ pub fn contact_sheet(entries: &[(String, Image)], cols: u32) -> Image {
     let sheet_w = pad + cols * (cell_w + pad);
     // Truncate entries so the composed sheet stays within the
     // pixel cap regardless of caller-supplied entry count.
-    let max_rows = ((MAX_SHEET_PIXELS / sheet_w as u64).saturating_sub(pad as u64)
-        / (cell_h + label_h + pad) as u64)
-        .max(1) as usize;
-    let max_entries = (max_rows * cols as usize).min(MAX_TOOL_PHOTOS);
+    // (Checked callers use contact_sheet_checked /
+    // write_contact_sheet, which refuse instead.)
+    let max_entries = contact_sheet_capacity(cols);
     let entries = &entries[..entries.len().min(max_entries)];
     let rows = (entries.len() as u32).div_ceil(cols);
     let sheet_h = pad + rows * (cell_h + label_h + pad);
@@ -893,7 +1285,13 @@ pub fn contact_sheet(entries: &[(String, Image)], cols: u32) -> Image {
     for (i, (name, img)) in entries.iter().enumerate() {
         let cx = pad + (i as u32 % cols) * (cell_w + pad);
         let cy = pad + (i as u32 / cols) * (cell_h + label_h + pad);
-        if img.width > 0 && img.height > 0 {
+        // A mismatched hand-built image resizes to 0x0; paint
+        // a blank cell instead of indexing the empty thumb
+        // over the requested thumbnail size.
+        if img.width > 0
+            && img.height > 0
+            && img.pixels.len() as u64 == img.width as u64 * img.height as u64
+        {
             let (tw, th) = fit_dims(img.width, img.height, cell_w, cell_h, true);
             let thumb = resize_image(img, tw, th, Resample::Bicubic);
             let ox = cx + (cell_w - tw) / 2;
@@ -935,7 +1333,10 @@ pub fn write_contact_sheet(
         return Err("no photos for a contact sheet".into());
     }
     let settings = settings.clamped();
-    let sheet = contact_sheet(entries, settings.contact_cols);
+    // Refuse rather than silently dropping entries past
+    // the sheet capacity and reporting success.
+    let sheet = contact_sheet_checked(entries, settings.contact_cols)
+        .map_err(|e| format!("contact sheet: {e}"))?;
     let bytes = settings
         .format
         .encode_with_quality(&sheet, settings.jpeg_quality);
@@ -1082,7 +1483,7 @@ mod tests {
         assert_eq!(groups[0].members.len(), MAX_TOOL_PHOTOS);
         let mut d = DismissedGroups::default();
         for i in 0..(MAX_DISMISSED_GROUPS + 5) {
-            d.dismiss(&[format!("p{i}.jpg")]);
+            d.dismiss(&[format!("p{i}.jpg"), format!("q{i}.jpg")]);
         }
         assert_eq!(d.signatures.len(), MAX_DISMISSED_GROUPS);
         // Serialized form stays within the sidecar load cap.

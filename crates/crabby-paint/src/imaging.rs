@@ -49,7 +49,7 @@
 use std::collections::HashMap;
 
 use crate::canvas::{clamp_or, Canvas, MAX_CANVAS_DIM};
-use crate::document::{sanitized_opacity, Selection};
+use crate::document::Selection;
 use crate::paint_ops::StrokePoint;
 use crate::palette::{color_distance, rgb_to_hsl};
 
@@ -277,21 +277,25 @@ fn axis_contributions(
 /// transparent pixels can never bleed into the result, and
 /// negative kernel lobes clamp instead of wrapping).
 ///
-/// Returns `None` for an inconsistent source canvas or a
-/// destination/intermediate past [`MAX_RESAMPLE_PIXELS`];
-/// destination dimensions clamp to 1..=[`MAX_CANVAS_DIM`]
-/// as in `Canvas::scaled`.
+/// Returns `None` for an inconsistent source canvas, a
+/// destination outside 1..=[`MAX_CANVAS_DIM`] (refused, as
+/// in `Canvas::scaled`, not clamped), or a
+/// destination/intermediate past [`MAX_RESAMPLE_PIXELS`].
 pub fn scaled_with(
     canvas: &Canvas,
     width: u32,
     height: u32,
     kernel: ResampleKernel,
 ) -> Option<Canvas> {
-    if !is_consistent_canvas(canvas) {
+    if !is_consistent_canvas(canvas)
+        || width == 0
+        || height == 0
+        || width > MAX_CANVAS_DIM
+        || height > MAX_CANVAS_DIM
+    {
         return None;
     }
-    let dw = width.clamp(1, MAX_CANVAS_DIM);
-    let dh = height.clamp(1, MAX_CANVAS_DIM);
+    let (dw, dh) = (width, height);
     if dw as u64 * dh as u64 > MAX_RESAMPLE_PIXELS
         || dw as u64 * canvas.height as u64 > MAX_RESAMPLE_PIXELS
     {
@@ -494,17 +498,16 @@ fn set_sat(rgb: [f32; 3], s: f32) -> [f32; 3] {
 }
 
 /// The blended RGB (0..=1 per channel) of `src` over `dst`
-/// under `mode`, before alpha compositing. Inputs clamp to
-/// 0..=1; non-finite inputs are treated as 0.
+/// under `mode`, before alpha compositing. Inputs outside
+/// 0..=1 read `[NaN; 3]` instead of clamping (proof21).
 pub fn extra_blend_rgb(mode: ExtraBlendMode, dst: [f32; 3], src: [f32; 3]) -> [f32; 3] {
-    let clean = |v: [f32; 3]| {
-        [
-            clamp_or(v[0], 0.0, 1.0, 0.0),
-            clamp_or(v[1], 0.0, 1.0, 0.0),
-            clamp_or(v[2], 0.0, 1.0, 0.0),
-        ]
-    };
-    let (dst, src) = (clean(dst), clean(src));
+    if dst
+        .iter()
+        .chain(src.iter())
+        .any(|v| !(0.0..=1.0).contains(v))
+    {
+        return [f32::NAN; 3];
+    }
     match mode {
         ExtraBlendMode::Hue => set_lum(
             set_sat(
@@ -536,11 +539,15 @@ pub fn extra_blend_rgb(mode: ExtraBlendMode, dst: [f32; 3], src: [f32; 3]) -> [f
 /// and the pixel's own alpha with the same W3C
 /// premultiplied formula as `document::blend_layer_pixel`
 /// (a transparent backdrop's stored RGB cannot contaminate
-/// the result; non-finite opacity means invisible).
+/// the result; opacity outside 0..=1 reads transparent
+/// black, proof21).
 pub fn blend_extra_pixel(dst: u32, src: u32, opacity: f32, mode: ExtraBlendMode) -> u32 {
-    let src_a = ((src >> 24) & 0xff) as f32 * sanitized_opacity(opacity);
+    if !(0.0..=1.0).contains(&opacity) {
+        return 0;
+    }
+    let src_a = ((src >> 24) & 0xff) as f32 * opacity;
     if src_a <= 0.5 {
-        return dst;
+        return if dst >> 24 == 0 { 0 } else { dst };
     }
     let a_s = src_a / 255.0;
     let a_b = ((dst >> 24) & 0xff) as f32 / 255.0;
@@ -606,8 +613,18 @@ impl FillMetric {
 }
 
 fn luma_of(px: u32) -> f32 {
-    let [_, r, g, b] = channels(px);
-    0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32
+    // Alpha-weighted: invisible stored RGB has no luma.
+    let [a, r, g, b] = channels(px);
+    (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) * a as f32 / 255.0
+}
+
+/// Canonical form for matching: alpha 0 erases stored RGB.
+fn canonical(px: u32) -> u32 {
+    if px >> 24 == 0 {
+        0
+    } else {
+        px
+    }
 }
 
 /// Does `px` match `seed` within `tolerance` under `metric`?
@@ -617,6 +634,7 @@ fn luma_of(px: u32) -> f32 {
 /// Larger tolerances simply match everything.
 pub fn color_matches(seed: u32, px: u32, tolerance: u16, metric: FillMetric) -> bool {
     let tol = tolerance as f32;
+    let (seed, px) = (canonical(seed), canonical(px));
     let (s, p) = (channels(seed), channels(px));
     match metric {
         FillMetric::Chebyshev => (0..4).all(|i| s[i].abs_diff(p[i]) as f32 <= tol),
@@ -709,7 +727,8 @@ fn report_from_mask(canvas: &Canvas, seed_color: u32, mask: &[bool]) -> WandRepo
     let mut matched = 0u64;
     let mut perimeter = 0u64;
     let mut touches_border = false;
-    let mut sums = [0u64; 4];
+    // Premultiplied sums: mean RGB is over visible colour.
+    let mut sums = [0f64; 4];
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, -1i32, -1i32);
     for y in 0..h {
         for x in 0..w {
@@ -726,8 +745,9 @@ fn report_from_mask(canvas: &Canvas, seed_color: u32, mask: &[bool]) -> WandRepo
                 touches_border = true;
             }
             let ch = channels(canvas.pixels[i]);
-            for c in 0..4 {
-                sums[c] += ch[c] as u64;
+            sums[0] += ch[0] as f64;
+            for c in 1..4 {
+                sums[c] += ch[c] as f64 * ch[0] as f64 / 255.0;
             }
             for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
                 if nx < 0 || ny < 0 || nx >= w || ny >= h || !mask[(ny * w + nx) as usize] {
@@ -738,7 +758,7 @@ fn report_from_mask(canvas: &Canvas, seed_color: u32, mask: &[bool]) -> WandRepo
     }
     let total = canvas.pixels.len() as u64;
     WandReport {
-        seed_color,
+        seed_color: canonical(seed_color),
         matched,
         fraction: if total == 0 {
             0.0
@@ -755,12 +775,14 @@ fn report_from_mask(canvas: &Canvas, seed_color: u32, mask: &[bool]) -> WandRepo
                 height: (max_y - min_y + 1) as u32,
             })
         },
-        mean_color: if matched == 0 {
+        mean_color: if matched == 0 || sums[0] <= 0.0 {
             0
         } else {
-            let mut px = 0u32;
-            for c in 0..4 {
-                px |= (((sums[c] + matched / 2) / matched) as u32) << (24 - 8 * c as u32);
+            let mean_a = sums[0] / matched as f64;
+            let mut px = (mean_a.round().clamp(0.0, 255.0) as u32) << 24;
+            for c in 1..4 {
+                let straight = (sums[c] / matched as f64) * 255.0 / mean_a;
+                px |= (straight.round().clamp(0.0, 255.0) as u32) << (24 - 8 * c as u32);
             }
             px
         },
@@ -879,7 +901,12 @@ fn entropy_bits(bins: &[u32; 256], counted: u64) -> f32 {
 
 /// Smallest bin whose cumulative count reaches `q`
 /// (0..=1) of `counted`. `q` sanitises into range.
-pub fn histogram_percentile(bins: &[u32; 256], counted: u64, q: f32) -> u8 {
+pub fn histogram_percentile(bins: &[u32; 256], _counted: u64, q: f32) -> u8 {
+    // The bins are the data (proof round 12): a `counted`
+    // that disagrees with their sum fabricated a
+    // percentile no bin reached (255) or cut the
+    // distribution short, so the sum wins.
+    let counted = bins.iter().map(|&c| c as u64).sum::<u64>();
     if counted == 0 {
         return 0;
     }
@@ -896,13 +923,13 @@ pub fn histogram_percentile(bins: &[u32; 256], counted: u64, q: f32) -> u8 {
 }
 
 /// Compute [`ImageStats`], returning at most `top_n`
-/// dominant colours (clamped to [`MAX_DOMINANT_COLORS`]).
+/// dominant colours (at most [`MAX_DOMINANT_COLORS`]; past
+/// it, `None` rather than a clamped count, proof24).
 /// `None` for an inconsistent canvas.
 pub fn image_stats(canvas: &Canvas, top_n: usize) -> Option<ImageStats> {
-    if !is_consistent_canvas(canvas) {
+    if !is_consistent_canvas(canvas) || top_n > MAX_DOMINANT_COLORS {
         return None;
     }
-    let top_n = top_n.min(MAX_DOMINANT_COLORS);
     let mut counted = 0u64;
     let mut transparent = 0u64;
     let mut alpha_sum_all = 0u64;
@@ -1058,9 +1085,19 @@ pub fn delta_e_76(a: Lab, b: Lab) -> f32 {
 
 /// CIEDE2000 ΔE, the perceptual difference palette tooling
 /// actually wants (~1.0 is a just-noticeable difference).
-/// Non-finite components yield `f32::INFINITY`.
+/// Non-finite or out-of-gamut components (L outside
+/// `0..=100`, a/b beyond ±512) yield `f32::INFINITY`:
+/// huge finite values overflowed `c^7` to inf/inf = NaN,
+/// which the final `.max(0.0)` turned into a false 0.0
+/// ("identical") for maximally different colours.
 pub fn delta_e_2000(a: Lab, b: Lab) -> f32 {
-    if ![a.l, a.a, a.b, b.l, b.a, b.b].iter().all(|v| v.is_finite()) {
+    let in_range = |c: Lab| {
+        [c.l, c.a, c.b].iter().all(|v| v.is_finite())
+            && (0.0..=100.0).contains(&c.l)
+            && c.a.abs() <= 512.0
+            && c.b.abs() <= 512.0
+    };
+    if !in_range(a) || !in_range(b) {
         return f32::INFINITY;
     }
     let (l1, a1, b1) = (a.l as f64, a.a as f64, a.b as f64);
@@ -1068,7 +1105,9 @@ pub fn delta_e_2000(a: Lab, b: Lab) -> f32 {
     let c1 = (a1 * a1 + b1 * b1).sqrt();
     let c2 = (a2 * a2 + b2 * b2).sqrt();
     let c_mean = (c1 + c2) / 2.0;
-    let g = 0.5 * (1.0 - (c_mean.powi(7) / (c_mean.powi(7) + 25f64.powi(7))).sqrt());
+    // Stable form of c^7/(c^7+25^7): no overflow at large c.
+    let ratio = |c: f64| 1.0 / (1.0 + (25.0 / c.max(1e-12)).powi(7));
+    let g = 0.5 * (1.0 - ratio(c_mean).sqrt());
     let a1p = a1 * (1.0 + g);
     let a2p = a2 * (1.0 + g);
     let c1p = (a1p * a1p + b1 * b1).sqrt();
@@ -1110,7 +1149,7 @@ pub fn delta_e_2000(a: Lab, b: Lab) -> f32 {
         + 0.32 * (3.0 * h_mean + 6.0).to_radians().cos()
         - 0.20 * (4.0 * h_mean - 63.0).to_radians().cos();
     let d_theta = 30.0 * (-((h_mean - 275.0) / 25.0).powi(2)).exp();
-    let r_c = 2.0 * (c_mean_p.powi(7) / (c_mean_p.powi(7) + 25f64.powi(7))).sqrt();
+    let r_c = 2.0 * ratio(c_mean_p).sqrt();
     let s_l = 1.0 + 0.015 * (l_mean - 50.0).powi(2) / (20.0 + (l_mean - 50.0).powi(2)).sqrt();
     let s_c = 1.0 + 0.045 * c_mean_p;
     let s_h = 1.0 + 0.015 * c_mean_p * t;
@@ -1169,6 +1208,11 @@ pub fn analyze_palette(colors: &[u32]) -> Option<PaletteReport> {
     if colors.len() < 2 || colors.len() > MAX_PALETTE_ANALYSIS {
         return None;
     }
+    // Alpha-0 stored RGB is not a colour (proof round
+    // 12): canonicalise to black, as access/palette do,
+    // instead of analysing hidden RGB as a real entry.
+    let colors: Vec<u32> = colors.iter().map(|&c| canonical(c) | 0xff00_0000).collect();
+    let colors = &colors[..];
     let labs: Vec<Lab> = colors.iter().map(|&c| argb_to_lab(c)).collect();
     let (mut min_de, mut max_de, mut sum_de, mut pairs, mut near_dup) =
         (f32::INFINITY, 0f32, 0f64, 0u64, 0usize);
@@ -1231,10 +1275,13 @@ pub fn nearest_palette_color(color: u32, palette: &[u32]) -> Option<(u32, f32)> 
     if palette.is_empty() || palette.len() > MAX_PALETTE_ANALYSIS {
         return None;
     }
-    let target = argb_to_lab(color);
+    let target = argb_to_lab(canonical(color));
     palette
         .iter()
-        .map(|&c| (c, delta_e_2000(target, argb_to_lab(c))))
+        .map(|&c| {
+            let c = canonical(c) | 0xff00_0000;
+            (c, delta_e_2000(target, argb_to_lab(c)))
+        })
         .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
 }
 
@@ -1255,11 +1302,11 @@ pub enum PressureCurve {
     Firm,
     /// Smoothstep: gentle at both ends, steep in the middle.
     SCurve,
-    /// Explicit gamma, clamped to 0.1..=10.
+    /// Explicit gamma, 0.1..=10.
     Gamma(f32),
     /// Cubic-Bézier easing with control points (x1, y1),
     /// (x2, y2), endpoints fixed at (0,0)/(1,1). Controls
-    /// clamp into the unit square, which keeps the curve
+    /// must lie in the unit square, which keeps the curve
     /// a monotonic function.
     Bezier {
         x1: f32,
@@ -1281,10 +1328,26 @@ impl PressureCurve {
         }
     }
 
-    /// Effective pressure for raw `pressure` (sanitised to
-    /// 0..=1; NaN reads as no pressure).
+    /// True when the curve parameters are inside their
+    /// documented ranges.
+    pub(crate) fn is_valid(self) -> bool {
+        match self {
+            PressureCurve::Gamma(g) => (0.1..=10.0).contains(&g),
+            PressureCurve::Bezier { x1, y1, x2, y2 } => {
+                [x1, y1, x2, y2].iter().all(|v| (0.0..=1.0).contains(v))
+            }
+            _ => true,
+        }
+    }
+
+    /// Effective pressure for raw `pressure` (0..=1). An
+    /// invalid curve or pressure refuses as NaN instead of
+    /// clamping/defaulting into a different curve (proof24).
     pub fn apply(self, pressure: f32) -> f32 {
-        let p = clamp_or(pressure, 0.0, 1.0, 0.0);
+        if !self.is_valid() || !(0.0..=1.0).contains(&pressure) {
+            return f32::NAN;
+        }
+        let p = pressure;
         if p <= 0.0 {
             return 0.0;
         }
@@ -1296,10 +1359,8 @@ impl PressureCurve {
             PressureCurve::Soft => p.powf(0.5),
             PressureCurve::Firm => p.powf(2.0),
             PressureCurve::SCurve => p * p * (3.0 - 2.0 * p),
-            PressureCurve::Gamma(g) => p.powf(clamp_or(g, 0.1, 10.0, 1.0)),
+            PressureCurve::Gamma(g) => p.powf(g),
             PressureCurve::Bezier { x1, y1, x2, y2 } => {
-                let (x1, y1) = (clamp_or(x1, 0.0, 1.0, 0.0), clamp_or(y1, 0.0, 1.0, 0.0));
-                let (x2, y2) = (clamp_or(x2, 0.0, 1.0, 1.0), clamp_or(y2, 0.0, 1.0, 1.0));
                 // Solve x(t) = p by bisection: x is monotonic
                 // for controls in the unit square.
                 let bez = |t: f32, c1: f32, c2: f32| {
@@ -1360,10 +1421,12 @@ fn next_rand(state: &mut u64) -> f32 {
 /// a jittered stroke still starts/ends where the pen did);
 /// the same `seed` reproduces the same stroke.
 ///
-/// Non-finite points are skipped (segments touching them
-/// contribute nothing), spacing sanitises to 0.5..=1024,
-/// jitter to 0..=256, input walk and output are capped
-/// ([`MAX_STROKE_INPUT_POINTS`]/[`MAX_STAMP_SAMPLES`]).
+/// A non-finite or forged-pressure point, spacing outside
+/// 0.5..=1024, jitter outside 0..=256, an invalid curve, or
+/// input/output past the caps
+/// ([`MAX_STROKE_INPUT_POINTS`]/[`MAX_STAMP_SAMPLES`])
+/// refuses empty whole instead of dropping/clamping/
+/// truncating into a different stroke (proof24).
 pub fn sample_stroke(
     points: &[StrokePoint],
     spacing_px: f32,
@@ -1371,15 +1434,32 @@ pub fn sample_stroke(
     seed: u64,
     curve: PressureCurve,
 ) -> Vec<StampSample> {
-    let spacing = clamp_or(spacing_px, 0.5, 1024.0, 4.0) as f64;
-    let jitter = clamp_or(jitter_px, 0.0, 256.0, 0.0);
-    let pts: Vec<StrokePoint> = points
-        .iter()
-        .take(MAX_STROKE_INPUT_POINTS)
-        .copied()
-        .filter(|p| p.x.is_finite() && p.y.is_finite())
-        .collect();
+    if !(0.5..=1024.0).contains(&spacing_px)
+        || !(0.0..=256.0).contains(&jitter_px)
+        || !curve.is_valid()
+        || points.len() > MAX_STROKE_INPUT_POINTS
+        || points
+            .iter()
+            .any(|p| !p.x.is_finite() || !p.y.is_finite() || !(0.0..=1.0).contains(&p.pressure))
+    {
+        return Vec::new();
+    }
+    let spacing = spacing_px as f64;
+    let jitter = jitter_px;
+    let pts: Vec<StrokePoint> = points.to_vec();
     if pts.is_empty() {
+        return Vec::new();
+    }
+    // Charge the output count before sampling: a truncated
+    // stamp list reported a partial stroke as complete.
+    let total_arc: f64 = pts
+        .windows(2)
+        .map(|w| {
+            ((w[1].x as f64 - w[0].x as f64).powi(2) + (w[1].y as f64 - w[0].y as f64).powi(2))
+                .sqrt()
+        })
+        .sum();
+    if total_arc / spacing + 2.0 > MAX_STAMP_SAMPLES as f64 {
         return Vec::new();
     }
     let mut out: Vec<StampSample> = Vec::new();
@@ -1421,8 +1501,8 @@ pub fn sample_stroke(
             let t = (next_at - arc) / len;
             let x = a.x as f64 + (b.x as f64 - a.x as f64) * t;
             let y = a.y as f64 + (b.y as f64 - a.y as f64) * t;
-            let pa = clamp_or(a.pressure, 0.0, 1.0, 0.0);
-            let pb = clamp_or(b.pressure, 0.0, 1.0, 0.0);
+            let pa = a.pressure;
+            let pb = b.pressure;
             // The exact stroke end is an endpoint, not
             // interior: it gets its own un-jittered stamp
             // below, so skip jitter only there.
@@ -1472,26 +1552,42 @@ pub fn draw_jittered_stroke(
     seed: u64,
     curve: PressureCurve,
 ) -> usize {
-    if !is_consistent_canvas(canvas) {
+    if !is_consistent_canvas(canvas)
+        || !(0.5..=256.0).contains(&radius)
+        || !(0.0..=1.0).contains(&hardness)
+    {
+        // Invalid radius/hardness refuse unmutated instead
+        // of painting the sanitised different brush
+        // (proof24). sample_stroke validates the rest.
         return 0;
     }
-    let radius = clamp_or(radius, 0.5, 256.0, 6.0);
-    let hardness = clamp_or(hardness, 0.0, 1.0, 0.85);
     let base_a = ((color >> 24) & 0xff) as f32;
-    let mut laid = 0usize;
+    // Plan and charge stamps x clipped stamp area before
+    // painting (proof round 8): sample count and radius
+    // were capped separately, their product was not.
+    // Over-budget strokes refuse whole and unmutated.
+    let (cw, ch) = (canvas.width as f64, canvas.height as f64);
+    let mut plan: Vec<(f32, f32, f32, u32)> = Vec::new();
+    let mut work = 0u64;
     for s in sample_stroke(points, spacing_px, jitter_px, seed, curve) {
         let a = (base_a * s.pressure).round() as u32;
         if a == 0 {
             continue;
         }
-        canvas.stamp(
-            s.x,
-            s.y,
-            (radius * (0.1 + 0.9 * s.pressure)).max(0.4),
-            (color & 0x00ff_ffff) | (a << 24),
-            hardness,
-        );
-        laid += 1;
+        let r = (radius * (0.1 + 0.9 * s.pressure)).max(0.4);
+        let x0 = (s.x as f64 - r as f64).floor().max(0.0);
+        let x1 = (s.x as f64 + r as f64).ceil().min(cw);
+        let y0 = (s.y as f64 - r as f64).floor().max(0.0);
+        let y1 = (s.y as f64 + r as f64).ceil().min(ch);
+        work = work.saturating_add(((x1 - x0).max(0.0) * (y1 - y0).max(0.0)) as u64);
+        if work > crate::paint_ops::MAX_STROKE_WORK {
+            return 0;
+        }
+        plan.push((s.x, s.y, r, (color & 0x00ff_ffff) | (a << 24)));
+    }
+    let laid = plan.len();
+    for (x, y, r, stamp_color) in plan {
+        canvas.stamp(x, y, r, stamp_color, hardness);
     }
     laid
 }
@@ -1638,10 +1734,11 @@ mod tests {
             blend_extra_pixel(0xffc0c0c0, 0xff202020, 1.0, ExtraBlendMode::PinLight),
             0xff404040
         );
-        // Opacity 0 / NaN / transparent source: backdrop kept.
+        // Opacity 0 / transparent source: backdrop kept.
+        // NaN opacity refuses (proof21).
         for mode in ExtraBlendMode::ALL {
             assert_eq!(blend_extra_pixel(dst, 0xff00ff00, 0.0, mode), dst);
-            assert_eq!(blend_extra_pixel(dst, 0xff00ff00, f32::NAN, mode), dst);
+            assert_eq!(blend_extra_pixel(dst, 0xff00ff00, f32::NAN, mode), 0);
             assert_eq!(blend_extra_pixel(dst, 0x0000ff00, 1.0, mode), dst);
         }
         // Half opacity lands between backdrop and full blend.
@@ -1670,9 +1767,9 @@ mod tests {
         // Color with grey src desaturates to dst luminance.
         let out = extra_blend_rgb(ExtraBlendMode::Color, dst, [0.5, 0.5, 0.5]);
         assert!((out[0] - out[1]).abs() < 0.01 && (out[1] - out[2]).abs() < 0.01);
-        // Non-finite inputs never produce NaN channels.
+        // Out-of-range inputs refuse as NaN (proof21).
         let out = extra_blend_rgb(ExtraBlendMode::Hue, [f32::NAN, 2.0, -1.0], src);
-        assert!(out.iter().all(|c| c.is_finite()));
+        assert!(out.iter().all(|c| c.is_nan()));
     }
 
     #[test]
@@ -1846,18 +1943,11 @@ mod tests {
             PressureCurve::Firm,
             PressureCurve::SCurve,
             PressureCurve::Gamma(0.3),
-            PressureCurve::Gamma(f32::NAN),
             PressureCurve::Bezier {
                 x1: 0.1,
                 y1: 0.9,
                 x2: 0.9,
                 y2: 0.1,
-            },
-            PressureCurve::Bezier {
-                x1: -5.0,
-                y1: 99.0,
-                x2: f32::NAN,
-                y2: -1.0,
             },
         ];
         for curve in curves {
@@ -1869,8 +1959,18 @@ mod tests {
                 assert!(v >= prev - 1e-6, "{} not monotonic at {i}", curve.label());
                 prev = v;
             }
-            assert_eq!(curve.apply(f32::NAN), 0.0);
+            assert!(curve.apply(f32::NAN).is_nan());
         }
+        // Invalid curves refuse as NaN (proof24).
+        assert!(PressureCurve::Gamma(f32::NAN).apply(0.5).is_nan());
+        assert!(PressureCurve::Bezier {
+            x1: -5.0,
+            y1: 99.0,
+            x2: f32::NAN,
+            y2: -1.0,
+        }
+        .apply(0.5)
+        .is_nan());
         assert!(PressureCurve::Soft.apply(0.25) > 0.25);
         assert!(PressureCurve::Firm.apply(0.25) < 0.25);
         assert!((PressureCurve::SCurve.apply(0.5) - 0.5).abs() < 1e-6);
@@ -1902,13 +2002,11 @@ mod tests {
         assert_eq!((a[0].x, a[0].y), (0.0, 0.0));
         let last = a[a.len() - 1];
         assert_eq!((last.x, last.y), (30.0, 40.0));
-        // Hostile inputs: empty, non-finite, absurd spacing.
+        // Hostile inputs refuse empty whole (proof24).
         assert!(sample_stroke(&[], 5.0, 0.0, 1, PressureCurve::Linear).is_empty());
         let bad = [StrokePoint::new(f32::NAN, 0.0), StrokePoint::new(10.0, 0.0)];
-        assert_eq!(
-            sample_stroke(&bad, f32::NAN, f32::INFINITY, 1, PressureCurve::Linear).len(),
-            1
-        );
+        assert!(sample_stroke(&bad, 5.0, 0.0, 1, PressureCurve::Linear).is_empty());
+        assert!(sample_stroke(&pts, f32::NAN, f32::INFINITY, 1, PressureCurve::Linear).is_empty());
         // Drawing lays stamps and respects an inconsistent canvas.
         let mut cv = Canvas::new(40, 40, 0xffffffff);
         let laid = draw_jittered_stroke(

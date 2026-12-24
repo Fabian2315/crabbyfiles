@@ -31,7 +31,7 @@ use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_lock::encode_png_argb;
 use crabby_lock::live::{
     discover_users, mpris_control, mpris_refresh, mpris_set_volume, read_battery, read_network,
-    read_notifications, request_system_lock, session_bus, UnixChkpwdAuthenticator,
+    read_notifications, request_system_lock, session_bus, Connection, UnixChkpwdAuthenticator,
 };
 use crabby_lock::model::{
     caps_lock_hint, format_media_time, load_family_gate, preview_notification, relative_age,
@@ -41,7 +41,6 @@ use crabby_lock::model::{
     SubmitResult, UnavailableAuthenticator, UserAccount,
 };
 use crabby_lock::persist::{default_path, LockPrefs};
-use platform::dbus_client::Connection;
 
 /// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set:
 /// `(gate, load_error)`. An explicitly configured file that
@@ -253,6 +252,7 @@ impl App {
                     can_next: true,
                     can_previous: true,
                     can_play_pause: true,
+                    can_control: true,
                 }),
                 "Sample media (demo)".to_string(),
                 BatteryStatus::new(82, BatteryState::Discharging, Some(215)),
@@ -337,7 +337,27 @@ impl App {
             last_media_refresh: Instant::now(),
             battery,
             network,
-            policy: AutoLockPolicy::default(),
+            policy: {
+                // Enforce the shell lock policy file (Settings):
+                // idle/lock-on-sleep/preview/media come from the
+                // same file shell.lock_policy_* writes; missing
+                // or forged file = restrictive defaults. A
+                // present policy file is re-applied after
+                // apply_prefs() below so local prefs cannot
+                // weaken it.
+                let enforced = crabby_auth::lock_policy::load_enforced();
+                AutoLockPolicy {
+                    idle_minutes: if enforced.idle_timeout_secs == 0 {
+                        None
+                    } else {
+                        Some(((enforced.idle_timeout_secs + 59) / 60) as u32)
+                    },
+                    lock_on_suspend: enforced.lock_on_sleep,
+                    privacy: enforced.preview_mode.notification_privacy(),
+                    show_media_controls: enforced.media_controls_on_lock,
+                    ..AutoLockPolicy::default()
+                }
+            },
             a11y: AccessibilitySettings::default(),
             reject_demo: false,
             last_media_tick: now,
@@ -357,6 +377,24 @@ impl App {
                 .set_family_gate_load_error(Some(error), offset_min),
             None => app.controller.set_family_gate(family_gate, offset_min),
         }
+        // Lockout backoff from the enforced policy file. When a
+        // Settings policy file is actually present it also wins
+        // over the local prefs apply_prefs() just loaded for the
+        // enforced fields (idle/lock-on-sleep/preview/media);
+        // prefs still supply accessibility and the remaining
+        // policy fields. No policy file = prefs/defaults stand.
+        let enforced = crabby_auth::lock_policy::load_enforced();
+        if enforced.from_file {
+            app.policy.idle_minutes = if enforced.idle_timeout_secs == 0 {
+                None
+            } else {
+                Some(((enforced.idle_timeout_secs + 59) / 60) as u32)
+            };
+            app.policy.lock_on_suspend = enforced.lock_on_sleep;
+            app.policy.privacy = enforced.preview_mode.notification_privacy();
+            app.policy.show_media_controls = enforced.media_controls_on_lock;
+        }
+        app.controller.policy = enforced.lockout_policy();
         if let Some(reason) = app.controller.family_blocked_reason(now) {
             app.status = format!("Family limits: {reason}");
             app.controller.announcement =
@@ -475,23 +513,14 @@ impl App {
     /// user by id. Demo data is never refreshed from the OS.
     fn refresh_feeds(&mut self) {
         self.last_feed_refresh = Instant::now();
-        let selected_id = self.controller.current_user().map(|u| u.id.clone());
         let (users, users_source, current_user) = discover_users();
         self.users_source = users_source;
         self.current_user = current_user;
-        if users.iter().map(|u| &u.id).collect::<Vec<_>>()
-            != self
-                .controller
-                .users
-                .iter()
-                .map(|u| &u.id)
-                .collect::<Vec<_>>()
-        {
-            self.controller.users = users;
-            self.controller.selected = selected_id
-                .and_then(|id| self.controller.users.iter().position(|u| u.id == id))
-                .unwrap_or(0);
-        }
+        // Always reconcile full rows; if the selected
+        // identity vanished, the controller clears the
+        // typed secret and relocks instead of transferring
+        // them to whoever is now first.
+        self.controller.reconcile_users(users);
         let (notifications, source) = read_notifications();
         self.notifications = notifications;
         self.notifications_source = source;
@@ -561,11 +590,15 @@ impl App {
             }
             return;
         }
+        let Some(session) = self.media.clone() else {
+            self.status = "No MPRIS player to control.".into();
+            return;
+        };
         let (Some(conn), Some(bus)) = (&mut self.dbus, self.mpris_bus.clone()) else {
             self.status = "No MPRIS player to control.".into();
             return;
         };
-        match mpris_control(conn, &bus, method) {
+        match mpris_control(conn, &bus, &session, method) {
             Ok(()) => {
                 self.status = format!("Sent {method} to the MPRIS player.");
                 self.refresh_media();
@@ -586,11 +619,15 @@ impl App {
             }
             return;
         }
+        let Some(session) = self.media.clone() else {
+            self.status = "No MPRIS player to control.".into();
+            return;
+        };
         let (Some(conn), Some(bus)) = (&mut self.dbus, self.mpris_bus.clone()) else {
             self.status = "No MPRIS player to control.".into();
             return;
         };
-        match mpris_set_volume(conn, &bus, next) {
+        match mpris_set_volume(conn, &bus, &session, next) {
             Ok(()) => {
                 self.status = format!("MPRIS volume set to {next}%.");
                 self.refresh_media();
@@ -686,22 +723,15 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
-        let prefs_relevant = matches!(
-            id,
-            "privacy-cycle"
-                | "idle-prev"
-                | "idle-next"
-                | "toggle-suspend"
-                | "toggle-lid"
-                | "grace-cycle"
-                | "toggle-media"
-                | "toggle-switching"
-        ) || id.starts_with("a11y-");
-        if prefs_relevant {
-            self.prefs_dirty = true;
-        }
+        // Persist only when the click actually changed the
+        // persisted state. A refused policy click while
+        // locked (or an unknown a11y id) changes nothing, and
+        // rewriting the prefs file then would clobber an
+        // external change with stale in-memory state.
+        let before = (self.policy, self.a11y);
         self.activate_inner(id);
-        if prefs_relevant {
+        if (self.policy, self.a11y) != before {
+            self.prefs_dirty = true;
             self.persist_prefs();
         }
     }
@@ -2134,6 +2164,15 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             Ok(())
         }
     }
+    // Canonical decimal only (proof17): no `+` sign, no
+    // leading zeros, no negative zero -- one spelling per
+    // value, whether inline (`--now=1`) or separate.
+    fn canonical_number(v: &str) -> bool {
+        let digits = v.strip_prefix('-').unwrap_or(v);
+        !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+            && ((digits == "0" && !v.starts_with('-')) || !digits.starts_with('0'))
+    }
     while let Some(arg) = it.next() {
         count += 1;
         let (key, inline) = match arg.split_once('=') {
@@ -2161,6 +2200,17 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             };
             if v.is_empty() {
                 return Err(format!("{name} needs a non-empty value"));
+            }
+            // Inline values get the same strictness as
+            // separate ones (proof17): `--render=--demo`
+            // is a missing value, not a flag-shaped path.
+            // A lone `-` and a negative number for the
+            // numeric flags stay accepted, as separate.
+            if v.starts_with('-')
+                && v != "-"
+                && !(neg && v.len() > 1 && v[1..].chars().all(|c| c.is_ascii_digit()))
+            {
+                return Err(format!("{name} needs a value"));
             }
             Ok(v)
         };
@@ -2200,7 +2250,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 dup(seen_state, "--state")?;
                 seen_state = true;
                 let v = value(&mut it, "--state", false)?;
-                a.state = match v.to_ascii_lowercase().as_str() {
+                // Documented lowercase state names only
+                // (proof17): no case-folded aliases.
+                a.state = match v.as_str() {
                     "locked" => SeedState::Locked,
                     "pin" => SeedState::Pin,
                     "password" => SeedState::Password,
@@ -2214,11 +2266,14 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--offset-min" => {
                 dup(a.offset_min.is_some(), "--offset-min")?;
                 let v = value(&mut it, "--offset-min", true)?;
+                if !canonical_number(&v) {
+                    return Err(format!("--offset-min needs minutes, got {v:?}"));
+                }
                 let n: i32 = v
                     .parse()
                     .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?;
-                if !(-840..=840).contains(&n) {
-                    return Err(format!("--offset-min out of range -840..=840, got {n}"));
+                if !(-720..=840).contains(&n) {
+                    return Err(format!("--offset-min out of range -720..=840, got {n}"));
                 }
                 a.offset_min = Some(n);
             }
@@ -2229,6 +2284,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--now" => {
                 dup(a.now.is_some(), "--now")?;
                 let v = value(&mut it, "--now", true)?;
+                if !canonical_number(&v) {
+                    return Err(format!("--now needs Unix seconds, got {v:?}"));
+                }
                 let n: i64 = v
                     .parse()
                     .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?;
@@ -2739,7 +2797,6 @@ mod proof5_policy_tests {
     #[test]
     fn proof5_locked_live_policy_controls_refuse() {
         use super::{App, SeedState, DEMO_NOW_UNIX};
-        use crabby_lock::model::NotificationPrivacy;
         use crabby_lock::time::OffsetSource;
         let mut app = App::new(
             ui::ThemeKind::Light,
@@ -2762,11 +2819,111 @@ mod proof5_policy_tests {
         ] {
             app.activate(id);
         }
-        assert_eq!(app.policy.privacy, NotificationPrivacy::HideBody);
+        // Privacy starts at the enforced policy value (HideAll
+        // restrictive default when no Settings policy file is
+        // present); locked controls must not move it.
+        assert_eq!(app.policy.privacy, before.privacy);
         assert_eq!(app.policy.idle_minutes, before.idle_minutes);
         assert_eq!(app.policy.lock_on_suspend, before.lock_on_suspend);
         assert_eq!(app.policy.lock_on_lid_close, before.lock_on_lid_close);
         assert_eq!(app.policy.grace_secs, before.grace_secs);
         assert_eq!(app.policy.allow_user_switching, before.allow_user_switching);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    #[test]
+    fn proof5_refused_policy_click_does_not_rewrite_prefs() {
+        use super::{App, SeedState, DEMO_NOW_UNIX};
+        use crabby_lock::persist::LockPrefs;
+        use crabby_lock::time::OffsetSource;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-proof5-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock-prefs.txt");
+        LockPrefs::default().save_to(&path).unwrap();
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            false,
+            false,
+            0,
+            OffsetSource::Explicit,
+            Some(DEMO_NOW_UNIX),
+            SeedState::Locked,
+            Some(path.clone()),
+        );
+        // External change after startup; a refused click while
+        // locked must not overwrite it with stale in-memory prefs.
+        let mut external = LockPrefs::default();
+        external.policy.idle_minutes = Some(7);
+        external.save_to(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        app.activate("privacy-cycle");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "refused click rewrote prefs"
+        );
+        // An unknown a11y id is likewise not a prefs change.
+        app.activate("a11y-bogus");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    fn p(v: &[&str]) -> Result<super::Args, String> {
+        super::parse_args(v.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn proof17_args_refuse_inline_flag_values_and_noncanonical_numbers() {
+        // Canonical forms stay accepted.
+        for good in [
+            vec!["--render=x.png"],
+            vec!["--offset-min=60"],
+            vec!["--offset-min=-60"],
+            vec!["--offset-min=0"],
+            vec!["--now=1"],
+            vec!["--state=locked"],
+        ] {
+            assert!(p(&good).is_ok(), "canonical {good:?} refused");
+        }
+        // Inline values get the same strictness as separate
+        // ones: a flag-shaped render path is a missing
+        // value, numbers are canonical decimal (no sign
+        // padding, leading zeros or negative zero), and
+        // state names are the documented lowercase forms.
+        let mut accepted = Vec::new();
+        for bad in [
+            vec!["--render=--demo"],
+            vec!["--offset-min=+60"],
+            vec!["--offset-min=060"],
+            vec!["--offset-min=-0"],
+            vec!["--now=0001"],
+            vec!["--state=LOCKED"],
+        ] {
+            if p(&bad).is_ok() {
+                accepted.push(bad);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "non-canonical args accepted: {accepted:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    #[test]
+    fn proof23_offset_below_minus_twelve_hours_refused() {
+        let p = |v: &[&str]| super::parse_args(v.iter().map(|s| s.to_string()).collect());
+        assert!(p(&["--offset-min", "-800"]).is_err());
+        assert!(p(&["--offset-min", "-720"]).is_ok());
+        assert!(p(&["--offset-min", "840"]).is_ok());
     }
 }

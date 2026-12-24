@@ -47,7 +47,9 @@ pub struct ImageAnalysis {
     /// Fraction of sampled pixels at luma <= 2 / >= 253.
     pub clipped_black: f32,
     pub clipped_white: f32,
-    /// Fraction of sampled pixels with alpha < 250.
+    /// Fraction of sampled pixels with alpha == 0
+    /// (fully transparent; semi-transparent pixels are
+    /// visible and count in the colour statistics).
     pub transparent_fraction: f32,
     /// Variance of the discrete Laplacian over a sampled grid,
     /// normalised to 0..=1-ish (flat = 0, busy/edge-rich -> 1).
@@ -64,22 +66,33 @@ pub struct ImageAnalysis {
 }
 
 fn luma(px: u32) -> f32 {
-    0.299 * ((px >> 16) & 0xff) as f32
+    // Alpha-weighted (premultiplied over black): a fully
+    // transparent pixel displays as nothing whatever its RGB
+    // payload, so transparent white and transparent black
+    // must hash and average identically.
+    let a = ((px >> 24) & 0xff) as f32 / 255.0;
+    a * (0.299 * ((px >> 16) & 0xff) as f32
         + 0.587 * ((px >> 8) & 0xff) as f32
-        + 0.114 * (px & 0xff) as f32
+        + 0.114 * (px & 0xff) as f32)
 }
 
 /// Box-averaged luma grid `gw x gh` over the whole image. Each
 /// cell averages a bounded sample of its rectangle so huge
 /// images stay cheap and small images stay exact-ish.
 fn luma_grid(img: &Image, gw: u32, gh: u32) -> Vec<f32> {
-    let mut out = Vec::with_capacity((gw * gh) as usize);
+    let mut out = Vec::with_capacity((gw as u64 * gh as u64) as usize);
     for gy in 0..gh {
-        let y0 = gy * img.height / gh;
-        let y1 = (((gy + 1) * img.height) / gh).max(y0 + 1).min(img.height);
+        // u64 cell math: a 1 x 100M image (inside the decoder
+        // pixel cap) overflowed u32 in `gy * img.height`.
+        let y0 = (gy as u64 * img.height as u64 / gh as u64) as u32;
+        let y1 = (((gy as u64 + 1) * img.height as u64 / gh as u64) as u32)
+            .max(y0 + 1)
+            .min(img.height);
         for gx in 0..gw {
-            let x0 = gx * img.width / gw;
-            let x1 = (((gx + 1) * img.width) / gw).max(x0 + 1).min(img.width);
+            let x0 = (gx as u64 * img.width as u64 / gw as u64) as u32;
+            let x1 = (((gx as u64 + 1) * img.width as u64 / gw as u64) as u32)
+                .max(x0 + 1)
+                .min(img.width);
             let step_x = ((x1 - x0) / 16).max(1);
             let step_y = ((y1 - y0) / 16).max(1);
             let (mut sum, mut n) = (0f64, 0u64);
@@ -146,6 +159,7 @@ pub fn hamming(a: u64, b: u64) -> u32 {
 /// perceptual-hash rules of thumb, labelled as estimates.
 pub fn similarity_label(distance: u32) -> &'static str {
     match distance {
+        65.. => "unknown",
         0 => "identical hash",
         1..=5 => "near-duplicate",
         6..=10 => "very similar",
@@ -158,10 +172,47 @@ pub fn similarity_label(distance: u32) -> &'static str {
 /// other (union-find, so chains group together). Only groups of
 /// 2+ are returned, each sorted, groups ordered by first id.
 /// Input is capped by the caller; this is O(n^2) pairwise.
+/// Like [`duplicate_groups`], but an error past the pairwise
+/// cap instead of silently grouping only the first 5000
+/// pairs ("0 groups" was false past the cap).
+pub fn duplicate_groups_checked(
+    ids_hashes: &[(u64, u64)],
+    max_distance: u32,
+) -> Result<Vec<Vec<u64>>, String> {
+    if ids_hashes.len() > 5_000 {
+        return Err(format!(
+            "{} pairs exceeds the 5000-pair duplicate-grouping cap",
+            ids_hashes.len()
+        ));
+    }
+    if max_distance > 64 {
+        return Err(format!(
+            "max_distance {max_distance} exceeds the 64-bit hash width"
+        ));
+    }
+    // One id with two hashes is conflicting input, not a
+    // first-wins coin flip.
+    let mut by_id: HashMap<u64, u64> = HashMap::new();
+    for &(id, hash) in ids_hashes {
+        if by_id.insert(id, hash).is_some_and(|prev| prev != hash) {
+            return Err(format!("duplicate id {id} with conflicting hashes"));
+        }
+    }
+    Ok(duplicate_groups(ids_hashes, max_distance))
+}
+
 pub fn duplicate_groups(ids_hashes: &[(u64, u64)], max_distance: u32) -> Vec<Vec<u64>> {
     // O(n^2) pairwise: enforce the cap here, not just in
     // callers, so a direct call cannot force unbounded work.
     let ids_hashes = &ids_hashes[..ids_hashes.len().min(5_000)];
+    // A repeated id is one photo, not a group with itself.
+    let mut seen_ids = std::collections::HashSet::new();
+    let deduped: Vec<(u64, u64)> = ids_hashes
+        .iter()
+        .copied()
+        .filter(|(id, _)| seen_ids.insert(*id))
+        .collect();
+    let ids_hashes = &deduped[..];
     let n = ids_hashes.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -198,7 +249,9 @@ pub fn duplicate_groups(ids_hashes: &[(u64, u64)], max_distance: u32) -> Vec<Vec
 }
 
 pub fn sharpness_label(sharpness: f32) -> &'static str {
-    if sharpness < 0.02 {
+    if !sharpness.is_finite() || !(0.0..=1.0).contains(&sharpness) {
+        "unknown"
+    } else if sharpness < 0.02 {
         "soft / flat"
     } else if sharpness < 0.10 {
         "moderate detail"
@@ -210,7 +263,32 @@ pub fn sharpness_label(sharpness: f32) -> &'static str {
 }
 
 pub fn exposure_label(mean_luma: f32, clipped_black: f32, clipped_white: f32) -> &'static str {
-    if clipped_white > 0.25 {
+    if !(0.0..=255.0).contains(&mean_luma)
+        || !(0.0..=1.0).contains(&clipped_black)
+        || !(0.0..=1.0).contains(&clipped_white)
+        // The fractions share one denominator: past 100%
+        // together is forged, not clipped both ways.
+        || clipped_black + clipped_white > 1.000_001
+        // Mean/clipping consistency: clipped-black pixels
+        // are luma <= 2, clipped-white >= 253, the rest in
+        // between. Mean 255 with 100% shadows is forged.
+        || mean_luma > 2.0 * clipped_black + 255.0 * (1.0 - clipped_black) + 0.01
+        || mean_luma < 253.0 * clipped_white - 0.01
+        // Non-clipped pixels are 3..=252: with no clipping
+        // the mean cannot sit in the clipped bands.
+        || mean_luma < 3.0 * (1.0 - clipped_black) - 0.01
+        || mean_luma > 252.0 * (1.0 - clipped_white) + 255.0 * clipped_white + 0.01
+        // Endpoints: mean 0 is every pixel black (all
+        // clipped), mean 255 every pixel white; the
+        // inequalities above let (0,0,0)/(255,0,0) through
+        // as merely dark/bright.
+        || (mean_luma <= 0.01 && clipped_black < 0.999)
+        || (mean_luma >= 254.99 && clipped_white < 0.999)
+    {
+        // NaN comparisons are all false: NaN exposure
+        // fell through to "balanced".
+        "unknown"
+    } else if clipped_white > 0.25 {
         "highlights clipped"
     } else if clipped_black > 0.25 {
         "shadows clipped"
@@ -227,9 +305,11 @@ pub fn exposure_label(mean_luma: f32, clipped_black: f32, clipped_white: f32) ->
 pub fn analyze(img: &Image) -> ImageAnalysis {
     let (w, h) = (img.width, img.height);
     if w == 0 || h == 0 || img.pixels.is_empty() || !pixels_match_dims(img) {
+        // Forged dims with no matching pixels report 0x0,
+        // not the claimed geometry with 0 megapixels.
         return ImageAnalysis {
-            width: w,
-            height: h,
+            width: 0,
+            height: 0,
             megapixels: 0.0,
             aspect_ratio: 0.0,
             orientation: "empty",
@@ -246,9 +326,11 @@ pub fn analyze(img: &Image) -> ImageAnalysis {
         };
     }
     let total = img.pixels.len();
-    let stride = (total / MAX_SAMPLES).max(1);
+    // Ceiling division: total/MAX sampled nearly twice
+    // the cap just under 2x it.
+    let stride = total.div_ceil(MAX_SAMPLES).max(1);
     let mut samples = 0u64;
-    let mut opaque = 0u64;
+    let mut visible = 0u64;
     let mut sum_rgb = [0f64; 3];
     let mut sum_luma = 0f64;
     let (mut black, mut white, mut transparent) = (0u64, 0u64, 0u64);
@@ -266,23 +348,29 @@ pub fn analyze(img: &Image) -> ImageAnalysis {
             px & 0xff,
         );
         samples += 1;
-        if a < 250 {
+        if a == 0 {
             transparent += 1;
         }
-        let l = luma(px);
-        sum_luma += l as f64;
-        sum_rgb[0] += r as f64;
-        sum_rgb[1] += g as f64;
-        sum_rgb[2] += b as f64;
-        if l <= 2.0 {
-            black += 1;
-        }
-        if l >= 253.0 {
-            white += 1;
-        }
-        hist[(l.round() as usize).min(255)] += 1;
-        if a >= 128 {
-            opaque += 1;
+        // Fully transparent pixels contribute nothing visible:
+        // counting their RGB payload reported transparent
+        // white as clipped highlights with a white mean.
+        // Semi-transparent pixels count at their premultiplied
+        // (over-black) colour, matching the hashes.
+        if a > 0 {
+            visible += 1;
+            let (r, g, b) = (r * a / 255, g * a / 255, b * a / 255);
+            let l = luma(px);
+            sum_luma += l as f64;
+            sum_rgb[0] += r as f64;
+            sum_rgb[1] += g as f64;
+            sum_rgb[2] += b as f64;
+            if l <= 2.0 {
+                black += 1;
+            }
+            if l >= 253.0 {
+                white += 1;
+            }
+            hist[(l.round() as usize).min(255)] += 1;
             let key = (((r >> 4) as u16) << 8) | (((g >> 4) as u16) << 4) | (b >> 4) as u16;
             let entry = buckets.entry(key).or_insert((0, [0; 3]));
             entry.0 += 1;
@@ -292,14 +380,16 @@ pub fn analyze(img: &Image) -> ImageAnalysis {
         }
         i += stride;
     }
-    let n = samples.max(1) as f64;
+    // Visible-sample denominator for colour statistics;
+    // transparent_fraction keeps the all-samples one below.
+    let n = visible.max(1) as f64;
     let mut palette: Vec<PaletteColor> = buckets
         .into_values()
         .map(|(count, sums)| PaletteColor {
             r: (sums[0] / count.max(1)) as u8,
             g: (sums[1] / count.max(1)) as u8,
             b: (sums[2] / count.max(1)) as u8,
-            share: count as f32 / opaque.max(1) as f32,
+            share: count as f32 / visible.max(1) as f32,
         })
         .collect();
     palette.sort_by(|a, b| {
@@ -365,7 +455,7 @@ pub fn analyze(img: &Image) -> ImageAnalysis {
         ],
         clipped_black: black as f32 / n as f32,
         clipped_white: white as f32 / n as f32,
-        transparent_fraction: transparent as f32 / n as f32,
+        transparent_fraction: transparent as f32 / samples.max(1) as f32,
         sharpness,
         entropy_bits,
         palette,
@@ -377,24 +467,74 @@ pub fn analyze(img: &Image) -> ImageAnalysis {
 impl ImageAnalysis {
     /// One-line accessible summary (Info panel / AT label).
     pub fn summary(&self) -> String {
-        if self.orientation == "empty" {
+        // Forged fields (pub struct) must not reach the
+        // panel/agent verbatim: geometry and orientation
+        // are derived from the dimensions, fractions are
+        // range-checked.
+        if self.width == 0 || self.height == 0 {
             return "No image to analyse".to_string();
         }
-        let palette = self
+        let orientation = if self.width > self.height {
+            "landscape"
+        } else if self.height > self.width {
+            "portrait"
+        } else {
+            "square"
+        };
+        let megapixels = self.width as f64 * self.height as f64 / 1_000_000.0;
+        if self.transparent_fraction == 1.0 {
+            return format!(
+                "{} {}x{} ({:.1} MP), fully transparent",
+                orientation, self.width, self.height, megapixels
+            );
+        }
+        // Forged palette totals must agree: shares are
+        // fractions of one denominator (sum <= 1), the
+        // palette is capped and share-sorted, colours are
+        // distinct. Anything else is not a palette.
+        // Invalid entries (NaN/0/past-1 shares) drop out
+        // first, as before; the survivors must still agree
+        // as fractions of one denominator.
+        let entries: Vec<&PaletteColor> = self
             .palette
             .iter()
-            .take(3)
-            .map(|c| c.hex())
-            .collect::<Vec<_>>()
-            .join(", ");
+            .filter(|c| c.share.is_finite() && c.share > 0.0 && c.share <= 1.0)
+            .collect();
+        let palette_valid = entries.len() <= PALETTE_SIZE
+            && entries.iter().map(|c| c.share).sum::<f32>() <= 1.000_001
+            && entries.windows(2).all(|w| w[0].share >= w[1].share)
+            && {
+                let mut seen = std::collections::HashSet::new();
+                entries.iter().all(|c| seen.insert((c.r, c.g, c.b)))
+            };
+        let palette = if palette_valid {
+            entries
+                .iter()
+                .take(3)
+                .map(|c| c.hex())
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            String::new()
+        };
+        let palette = if palette.is_empty() {
+            String::new()
+        } else {
+            format!(", palette {palette}")
+        };
+        let mean_luma = if (0.0..=255.0).contains(&self.mean_luma) {
+            format!("{:.0}", self.mean_luma)
+        } else {
+            "unknown".to_string()
+        };
         format!(
-            "{} {}x{} ({:.1} MP), {}, mean luma {:.0}, {}, palette {}",
-            self.orientation,
+            "{} {}x{} ({:.1} MP), {}, mean luma {}, {}{}",
+            orientation,
             self.width,
             self.height,
-            self.megapixels,
+            megapixels,
             sharpness_label(self.sharpness),
-            self.mean_luma,
+            mean_luma,
             exposure_label(self.mean_luma, self.clipped_black, self.clipped_white),
             palette
         )

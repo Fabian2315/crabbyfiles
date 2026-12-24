@@ -499,7 +499,7 @@ pub fn parse_check_path(spec: &str) -> Result<(String, bool)> {
     if spec.len() > MAX_EXCLUDE_CHECK_PATH_LEN {
         return Err(invalid("path is too long"));
     }
-    if spec.chars().any(|c| c.is_control()) {
+    if spec.chars().any(|c| c.is_control()) || crate::has_invisible_format(spec) {
         return Err(invalid("path contains a control character"));
     }
     if spec.contains('\\') {
@@ -552,7 +552,7 @@ impl ExcludePattern {
                 "pattern is longer than {MAX_EXCLUDE_PATTERN_LEN} bytes"
             ));
         }
-        if raw.chars().any(|c| c.is_control()) {
+        if raw.chars().any(|c| c.is_control()) || crate::has_invisible_format(raw) {
             return Err("pattern contains a control character".into());
         }
         let (negated, body) = if let Some(rest) = raw.strip_prefix("\\!") {
@@ -826,6 +826,234 @@ mod tests {
 
     fn set(patterns: &[&str]) -> ExcludeSet {
         ExcludeSet::parse_all(&patterns.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn glob_match_corpus() {
+        // A trailing slash on a fixture path marks a directory entry.
+        let corpus = [
+            ("src/*.rs", "src/main.rs", true),
+            ("src/*.rs", "tmp/src/lib.rs", true),
+            ("src/*.rs", "src/sub/main.rs", false),
+            ("src/*.rs", "source/main.rs", false),
+            ("src/**/mod.rs", "src/mod.rs", true),
+            ("src/**/mod.rs", "src/a/b/mod.rs", true),
+            ("src/**/mod.rs", "w/src/a/mod.rs", true),
+            ("src/**/mod.rs", "src/a/module.rs", false),
+            ("/src/**/mod.rs", "src/mod.rs", true),
+            ("/src/**/mod.rs", "src/a/b/mod.rs", true),
+            ("/src/**/mod.rs", "w/src/a/mod.rs", false),
+            ("/src/**/mod.rs", "src/a/module.rs", false),
+            ("file?.txt", "file1.txt", true),
+            ("file?.txt", "file🦀.txt", true),
+            ("file?.txt", "file.txt", false),
+            ("file?.txt", "fileab.txt", false),
+            ("v[0-9][0-9]", "v00", true),
+            ("v[0-9][0-9]", "releases/v99/index", true),
+            ("v[0-9][0-9]", "v9", false),
+            ("v[0-9][0-9]", "v１２", false),
+            ("file[!0-9].txt", "fileé.txt", true),
+            ("file[!0-9].txt", "file-.txt", true),
+            ("file[!0-9].txt", "file7.txt", false),
+            ("file[!0-9].txt", "fileéé.txt", false),
+            ("build/", "build/", true),
+            ("build/", "build", false),
+            ("build/", "src/build/a.o", true),
+            ("build/", "src/builds/a.o", false),
+            ("/build/", "build/", true),
+            ("/build/", "build/a.o", true),
+            ("/build/", "src/build/", false),
+            ("/build/", "build", false),
+            ("*.tmp", ".tmp", true),
+            ("*.tmp", ".cache/file.tmp", true),
+            ("*.tmp", "sub/.scratch.tmp/index", true),
+            ("*.tmp", ".tmpfile", false),
+            (".cache/*", "x/.cache/.key", true),
+            (".cache/*", ".cache/junk/data", true),
+            (".cache/*", "cache/.key", false),
+            (".cache/*", ".cache/", false),
+            ("/café/?.txt", "café/中.txt", true),
+            ("/café/?.txt", "café/é.txt", true),
+            ("/café/?.txt", "café/e\u{301}.txt", false),
+            ("/café/?.txt", "cafe\u{301}/中.txt", false),
+            ("nothing-to-back-up", "anything", false),
+            ("nothing-to-back-up", "nested/anything", false),
+            ("nothing-to-back-up", "Nothing-to-back-up/", false),
+            ("nothing-to-back-up", "nothing-to-back-up.bak", false),
+        ];
+        for (pattern, fixture, expected) in corpus {
+            let directory = fixture.strip_suffix('/');
+            assert_eq!(
+                set(&[pattern]).is_excluded(directory.unwrap_or(fixture), directory.is_some()),
+                expected,
+                "{pattern:?} against {fixture:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_malformed_and_literal_backslash() {
+        for (pattern, reason) in [
+            ("", "pattern is empty"),
+            ("[", "unterminated character class"),
+            ("file[!0-9", "unterminated character class"),
+            ("file[!0-9!.txt", "unterminated character class"),
+            ("[z-a]", "reversed character range"),
+            ("name**", "`**` must be a whole segment"),
+        ] {
+            let err = ExcludeSet::parse_all(&[pattern.to_owned()]).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains(&format!("exclude pattern {pattern:?}: {reason}")),
+                "unexpected error for {pattern:?}: {err}"
+            );
+        }
+
+        // A trailing backslash is a literal in the glob dialect.
+        let excludes = set(&[r"file\"]);
+        assert!(excludes.is_excluded(r"nested/file\", false));
+        assert!(!excludes.is_excluded("nested/file", false));
+        assert!(!excludes.is_excluded("file/child", false));
+    }
+
+    enum ModelAtom {
+        Literal(char),
+        Any,
+        Star,
+        Class {
+            members: &'static str,
+            negated: bool,
+        },
+    }
+
+    // Enumerate every possible split at a star. The generator keeps segments
+    // short enough for this deliberately unoptimized reference matcher.
+    fn model_match_name(atoms: &[ModelAtom], name: &[char]) -> bool {
+        use ModelAtom::*;
+        match atoms.split_first() {
+            None => name.is_empty(),
+            Some((Star, rest)) => (0..=name.len()).any(|n| model_match_name(rest, &name[n..])),
+            Some((atom, rest)) => name.split_first().is_some_and(|(&ch, suffix)| {
+                let matches = match atom {
+                    Literal(expected) => ch == *expected,
+                    Any => true,
+                    Class { members, negated } => members.contains(ch) != *negated,
+                    Star => unreachable!(),
+                };
+                matches && model_match_name(rest, suffix)
+            }),
+        }
+    }
+
+    // None represents a segment-wide wildcard (**).
+    fn model_match_path(pattern: &[Option<&[ModelAtom]>], path: &[&str]) -> bool {
+        match pattern.split_first() {
+            None => path.is_empty(),
+            Some((None, rest)) => (0..=path.len()).any(|n| model_match_path(rest, &path[n..])),
+            Some((Some(atoms), rest)) => path.split_first().is_some_and(|(name, suffix)| {
+                model_match_name(atoms, &name.chars().collect::<Vec<_>>())
+                    && model_match_path(rest, suffix)
+            }),
+        }
+    }
+
+    #[test]
+    fn glob_matches_naive_model_on_seeded_paths() {
+        use ModelAtom::*;
+
+        // Pair raw globs with handwritten model atoms and example matches.
+        // The reference matcher never calls the production glob parser.
+        let segments: [(&str, Option<&[ModelAtom]>, &str); 8] = [
+            ("**", None, ""),
+            ("a", Some(&[Literal('a')]), "a"),
+            (".é", Some(&[Literal('.'), Literal('é')]), ".é"),
+            ("*", Some(&[Star]), ".foo"),
+            ("*a*", Some(&[Star, Literal('a'), Star]), "baaa"),
+            ("?中", Some(&[Any, Literal('中')]), "🦀中"),
+            (
+                "[a-c]?",
+                Some(&[
+                    Class {
+                        members: "abc",
+                        negated: false,
+                    },
+                    Any,
+                ]),
+                "cé",
+            ),
+            (
+                "[!0-9]",
+                Some(&[Class {
+                    members: "0123456789",
+                    negated: true,
+                }]),
+                "中",
+            ),
+        ];
+        let names = ["a", "b", "1", ".é", "aaa", "🦀中", "cé", "中", "nested"];
+
+        for seed in [917_u32, 0x4a9d_26b3, 0x8e03_175f] {
+            let mut state = seed;
+            let mut choose = |limit: usize| {
+                // xorshift32 with nonzero seeds and no external state.
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as usize % limit
+            };
+            let mut matches = 0;
+            for case in 0..512 {
+                let anchored = choose(2) == 0;
+                let dir_only = choose(2) == 0;
+                let is_dir = choose(2) == 0;
+                let mut raw = Vec::new();
+                let mut model = Vec::new();
+                let mut path = Vec::new();
+                if !anchored {
+                    model.push(None);
+                }
+                if choose(4) == 0 {
+                    path.push(names[choose(names.len())]);
+                }
+                for _ in 0..1 + choose(4) {
+                    let (glob, atoms, witness) = segments[choose(segments.len())];
+                    raw.push(glob);
+                    model.push(atoms);
+                    if atoms.is_none() {
+                        for _ in 0..choose(3) {
+                            path.push(names[choose(names.len())]);
+                        }
+                    } else if choose(4) == 0 {
+                        path.push(names[choose(names.len())]);
+                    } else {
+                        path.push(witness);
+                    }
+                }
+                if path.is_empty() || choose(4) == 0 {
+                    path.push(names[choose(names.len())]);
+                }
+
+                let leading = if anchored { "/" } else { "" };
+                let trailing = if dir_only { "/" } else { "" };
+                let pattern = format!("{leading}{}{trailing}", raw.join("/"));
+                // Any matching ancestor excludes the entry. Only the
+                // entry itself needs a kind check for directory-only globs.
+                let eligible_depth = path.len() - usize::from(dir_only && !is_dir);
+                let expected =
+                    (1..=eligible_depth).any(|end| model_match_path(&model, &path[..end]));
+                matches += usize::from(expected);
+                let relative = path.join("/");
+                assert_eq!(
+                    set(&[&pattern]).is_excluded(&relative, is_dir),
+                    expected,
+                    "seed {seed:#010x}, case {case}: {pattern:?} against {relative:?} (directory: {is_dir})"
+                );
+            }
+            assert!(
+                (64..=448).contains(&matches),
+                "seed {seed:#010x}: {matches} matches out of 512"
+            );
+        }
     }
 
     #[test]

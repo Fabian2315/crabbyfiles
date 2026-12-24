@@ -89,6 +89,10 @@ pub enum SplitError {
     SplitAtFirstOccurrence,
     /// An override component sits exactly at the split point.
     OverrideAtSplitPoint(DateTime),
+    /// The series already carries a RANGE=THISANDFUTURE tail;
+    /// splitting would leave the tail suppressing the truncated
+    /// original while the new series shows alongside it.
+    HasFutureTail(DateTime),
     NewIdEmpty,
     NewIdTaken(String),
     InvalidId(String),
@@ -117,6 +121,11 @@ impl std::fmt::Display for SplitError {
             Self::OverrideAtSplitPoint(dt) => write!(
                 f,
                 "an override exists at {}; restore it before splitting there",
+                dt.iso()
+            ),
+            Self::HasFutureTail(dt) => write!(
+                f,
+                "series already has a this-and-following-events tail from {}; edit that component instead of splitting",
                 dt.iso()
             ),
             Self::NewIdEmpty => write!(f, "new series id must not be empty"),
@@ -300,6 +309,9 @@ fn prepare(
         if rid == split_at {
             return Err(SplitError::OverrideAtSplitPoint(split_at));
         }
+        if e.recurrence_id_range_future {
+            return Err(SplitError::HasFutureTail(rid));
+        }
         if rid > split_at {
             override_moves.push((e.id.clone(), rid));
         } else {
@@ -343,6 +355,7 @@ fn prepare(
     new_event.id = new_id.to_string();
     new_event.uid = new_id.to_string();
     new_event.recurrence_id = None;
+    new_event.recurrence_id_range_future = false;
     new_event.start = new_start;
     new_event.end = new_end;
     new_event.sequence = 0;

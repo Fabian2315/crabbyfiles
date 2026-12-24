@@ -39,7 +39,7 @@
 //! canvases refused, total matching work capped at
 //! [`MAX_REGISTER_WORK`] sample comparisons (larger requests
 //! return `None` rather than running for minutes), shifts
-//! and counts clamped, no panics.
+//! and counts refused past their caps, no panics.
 
 use crate::canvas::{blend_over, Canvas};
 use crate::imaging::is_consistent_canvas;
@@ -54,10 +54,12 @@ pub const MAX_SHIFT: i32 = 8_192;
 pub const MAX_CORNERS: usize = 4_096;
 
 fn luma(px: u32) -> f32 {
+    // Alpha-weighted: invisible stored RGB must not match.
+    let a = ((px >> 24) & 0xff) as f32 / 255.0;
     let r = ((px >> 16) & 0xff) as f32;
     let g = ((px >> 8) & 0xff) as f32;
     let b = (px & 0xff) as f32;
-    0.299 * r + 0.587 * g + 0.114 * b
+    (0.299 * r + 0.587 * g + 0.114 * b) * a
 }
 
 fn luma_field(canvas: &Canvas) -> Option<Vec<f32>> {
@@ -116,7 +118,8 @@ pub struct TemplateMatch {
     /// Score at the best position (see [`MatchMetric`]).
     pub score: f32,
     /// Best score at any *other* position: a near-tie means
-    /// the match is ambiguous (repeated texture).
+    /// the match is ambiguous (repeated texture). NaN when
+    /// only one position was evaluated.
     pub runner_up: f32,
     /// Positions evaluated.
     pub positions: usize,
@@ -175,9 +178,12 @@ fn score_at(
             }
             let denom = (di * dt).sqrt();
             if denom <= f64::EPSILON {
-                // Flat template or flat patch: identical flats
-                // correlate perfectly, anything else not at all.
-                if (mi - mt).abs() < 0.5 {
+                // Only two identical flats correlate perfectly.
+                // Exactly one flat side has undefined (zero)
+                // correlation however close the means are: a
+                // flat template does not match a checkerboard
+                // whose mean happens to equal it.
+                if di <= f64::EPSILON && dt <= f64::EPSILON && (mi - mt).abs() < 0.5 {
                     1.0
                 } else {
                     0.0
@@ -235,8 +241,11 @@ pub fn template_match(
         }
     }
     let (x, y, score) = best?;
-    if !runner_up.is_finite() {
-        runner_up = score;
+    // A single evaluated position has no runner-up: NaN,
+    // not the best score repeated as a fabricated tie
+    // (proof21).
+    if positions_x * positions_y == 1 {
+        runner_up = f32::NAN;
     }
     Some(TemplateMatch {
         x: x as u32,
@@ -279,19 +288,15 @@ pub fn match_score_map(
 /// Parabolic sub-pixel peak offset from a 3×3 score
 /// neighbourhood (row-major, centre = peak). `higher_is_better`
 /// selects peak vs valley fitting. Each axis fits a parabola
-/// through the centre and its two neighbours; the vertex
-/// offset is clamped to ±1. Flat/degenerate input gives
-/// `(0, 0)`; non-finite samples are treated as the centre.
+/// through the centre and its two neighbours. Flat input
+/// gives `(0, 0)`; a non-finite sample, or a vertex outside
+/// the neighbourhood (the centre was not the peak), reads
+/// `(NaN, NaN)` instead of a clamped offset (proof21).
 pub fn subpixel_offset(neighbourhood: &[f32; 9], higher_is_better: bool) -> (f32, f32) {
+    if neighbourhood.iter().any(|v| !v.is_finite()) {
+        return (f32::NAN, f32::NAN);
+    }
     let centre = neighbourhood[4];
-    let get = |i: usize| {
-        let v = neighbourhood[i];
-        if v.is_finite() {
-            v
-        } else {
-            centre
-        }
-    };
     let sign = if higher_is_better { 1.0 } else { -1.0 };
     let axis = |minus: f32, plus: f32| -> f32 {
         let (m, c, p) = (sign * minus, sign * centre, sign * plus);
@@ -299,10 +304,17 @@ pub fn subpixel_offset(neighbourhood: &[f32; 9], higher_is_better: bool) -> (f32
         if denom.abs() < f32::EPSILON {
             0.0
         } else {
-            (0.5 * (m - p) / denom).clamp(-1.0, 1.0)
+            0.5 * (m - p) / denom
         }
     };
-    (axis(get(3), get(5)), axis(get(1), get(7)))
+    let (x, y) = (
+        axis(neighbourhood[3], neighbourhood[5]),
+        axis(neighbourhood[1], neighbourhood[7]),
+    );
+    if !(-1.0..=1.0).contains(&x) || !(-1.0..=1.0).contains(&y) {
+        return (f32::NAN, f32::NAN);
+    }
+    (x, y)
 }
 
 /// Outcome of [`align_translation`].
@@ -323,8 +335,8 @@ pub struct Alignment {
 
 /// Estimate the integer translation aligning `moving` onto
 /// `reference` by maximising luma NCC over the overlap,
-/// searching shifts within ±`max_shift` (clamped to
-/// `0..=512`). Shifts whose overlap is under 25% of the
+/// searching shifts within ±`max_shift` (`0..=512`, else
+/// refused, proof21). Shifts whose overlap is under 25% of the
 /// smaller canvas are rejected. `None` on inconsistent
 /// canvases, no admissible shift, or work over the cap.
 pub fn align_translation(reference: &Canvas, moving: &Canvas, max_shift: i32) -> Option<Alignment> {
@@ -332,7 +344,9 @@ pub fn align_translation(reference: &Canvas, moving: &Canvas, max_shift: i32) ->
     let mov_l = luma_field(moving)?;
     let (rw, rh) = (reference.width as i32, reference.height as i32);
     let (mw, mh) = (moving.width as i32, moving.height as i32);
-    let max_shift = max_shift.clamp(0, 512);
+    if !(0..=512).contains(&max_shift) {
+        return None;
+    }
     let smaller = (rw * rh).min(mw * mh) as f64;
     let min_overlap = (smaller * 0.25).ceil() as usize;
     // Work estimate: shifts × overlap.
@@ -376,7 +390,7 @@ pub fn align_translation(reference: &Canvas, moving: &Canvas, max_shift: i32) ->
             }
             let denom = (dr * dm).sqrt();
             let score = if denom <= f64::EPSILON {
-                if (mr - mm).abs() < 0.5 {
+                if dr <= f64::EPSILON && dm <= f64::EPSILON && (mr - mm).abs() < 0.5 {
                     1.0
                 } else {
                     0.0
@@ -412,14 +426,17 @@ pub enum ShiftFill {
 }
 
 /// Shift canvas content by `(dx, dy)` (positive = right /
-/// down), same size out. Shifts clamp to ±[`MAX_SHIFT`].
-/// `None` on an inconsistent canvas.
+/// down), same size out. Shifts past ±[`MAX_SHIFT`] refuse
+/// (proof21), as does an inconsistent canvas. Alpha-0
+/// pixels canonicalise in the output.
 pub fn shift_canvas(canvas: &Canvas, dx: i32, dy: i32, fill: ShiftFill) -> Option<Canvas> {
-    if !is_consistent_canvas(canvas) || canvas.pixels.len() > MAX_REGISTER_PIXELS {
+    if !is_consistent_canvas(canvas)
+        || canvas.pixels.len() > MAX_REGISTER_PIXELS
+        || !(-MAX_SHIFT..=MAX_SHIFT).contains(&dx)
+        || !(-MAX_SHIFT..=MAX_SHIFT).contains(&dy)
+    {
         return None;
     }
-    let dx = dx.clamp(-MAX_SHIFT, MAX_SHIFT);
-    let dy = dy.clamp(-MAX_SHIFT, MAX_SHIFT);
     let (w, h) = (canvas.width as i32, canvas.height as i32);
     let mut out = Canvas::new(canvas.width, canvas.height, 0);
     for y in 0..h {
@@ -443,7 +460,7 @@ pub fn shift_canvas(canvas: &Canvas, dx: i32, dy: i32, fill: ShiftFill) -> Optio
                     }
                 }
             };
-            out.pixels[(y * w + x) as usize] = px;
+            out.pixels[(y * w + x) as usize] = if px >> 24 == 0 { 0 } else { px };
         }
     }
     Some(out)
@@ -451,7 +468,9 @@ pub fn shift_canvas(canvas: &Canvas, dx: i32, dy: i32, fill: ShiftFill) -> Optio
 
 /// Onion-skin: `moving` shifted by `(dx, dy)` composited
 /// over `reference` at `alpha` (0..=1) of its own alpha.
-/// Output is reference-sized. `None` on inconsistent input.
+/// Output is reference-sized. `None` on inconsistent input,
+/// a shift past ±[`MAX_SHIFT`], or alpha outside 0..=1
+/// (proof21).
 pub fn overlay_shifted(
     reference: &Canvas,
     moving: &Canvas,
@@ -463,17 +482,18 @@ pub fn overlay_shifted(
         || !is_consistent_canvas(moving)
         || reference.pixels.len() > MAX_REGISTER_PIXELS
         || moving.pixels.len() > MAX_REGISTER_PIXELS
+        || !(-MAX_SHIFT..=MAX_SHIFT).contains(&dx)
+        || !(-MAX_SHIFT..=MAX_SHIFT).contains(&dy)
+        || !(0.0..=1.0).contains(&alpha)
     {
         return None;
     }
-    let alpha = if alpha.is_finite() {
-        alpha.clamp(0.0, 1.0)
-    } else {
-        0.5
-    };
-    let dx = dx.clamp(-MAX_SHIFT, MAX_SHIFT);
-    let dy = dy.clamp(-MAX_SHIFT, MAX_SHIFT);
     let mut out = reference.clone();
+    for px in &mut out.pixels {
+        if *px >> 24 == 0 {
+            *px = 0;
+        }
+    }
     for y in 0..reference.height as i32 {
         for x in 0..reference.width as i32 {
             let (sx, sy) = (x - dx, y - dy);
@@ -495,7 +515,8 @@ pub fn overlay_shifted(
 /// Pixel-difference summary of two same-sized canvases.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DiffStats {
-    /// Mean absolute per-channel error (RGB), 0..=255.
+    /// Mean absolute per-channel error (premultiplied
+    /// RGBA), 0..=255.
     pub mae: f32,
     /// Mean squared per-channel error (RGB).
     pub mse: f32,
@@ -505,7 +526,8 @@ pub struct DiffStats {
     pub psnr_db: Option<f32>,
     /// Largest single channel error, 0..=255.
     pub max_abs: u32,
-    /// Fraction of pixels differing in any RGB channel.
+    /// Fraction of pixels differing in any premultiplied
+    /// RGBA channel.
     pub changed_fraction: f32,
     /// Global SSIM on luma, -1..=1 (1 = identical). Global
     /// (single-window) form: fast and honest for whole-image
@@ -530,14 +552,27 @@ pub fn difference_stats(a: &Canvas, b: &Canvas) -> Option<DiffStats> {
     let mut changed = 0usize;
     let (mut la_sum, mut lb_sum) = (0f64, 0f64);
     let mut lumas: Vec<(f32, f32)> = Vec::with_capacity(a.pixels.len());
+    // Premultiplied RGBA (proof16): alpha-0 stored RGB is
+    // invisible, and an alpha change is a visible change.
+    // Straight-RGB metrics contradicted the alpha-weighted
+    // SSIM in the same report.
+    let premul = |px: u32| -> [f64; 4] {
+        let a = (px >> 24) as f64;
+        [
+            a,
+            ((px >> 16) & 0xff) as f64 * a / 255.0,
+            ((px >> 8) & 0xff) as f64 * a / 255.0,
+            (px & 0xff) as f64 * a / 255.0,
+        ]
+    };
     for (&pa, &pb) in a.pixels.iter().zip(b.pixels.iter()) {
         let mut differs = false;
-        for shift in [16u32, 8, 0] {
-            let d = (((pa >> shift) & 0xff) as i32 - ((pb >> shift) & 0xff) as i32).abs();
-            abs_sum += d as f64;
-            sq_sum += (d * d) as f64;
-            max_abs = max_abs.max(d as u32);
-            differs |= d != 0;
+        for (ca, cb) in premul(pa).iter().zip(premul(pb).iter()) {
+            let d = (ca - cb).abs();
+            abs_sum += d;
+            sq_sum += d * d;
+            max_abs = max_abs.max(d.round() as u32);
+            differs |= d != 0.0;
         }
         if differs {
             changed += 1;
@@ -547,8 +582,8 @@ pub fn difference_stats(a: &Canvas, b: &Canvas) -> Option<DiffStats> {
         lb_sum += lb as f64;
         lumas.push((la, lb));
     }
-    let mae = (abs_sum / (3.0 * n)) as f32;
-    let mse = (sq_sum / (3.0 * n)) as f32;
+    let mae = (abs_sum / (4.0 * n)) as f32;
+    let mse = (sq_sum / (4.0 * n)) as f32;
     let (ma, mb) = (la_sum / n, lb_sum / n);
     let (mut va, mut vb, mut cov) = (0f64, 0f64, 0f64);
     for &(la, lb) in &lumas {
@@ -591,17 +626,17 @@ pub fn difference_canvas(a: &Canvas, b: &Canvas, gain: f32) -> Option<Canvas> {
     {
         return None;
     }
-    let gain = if gain.is_finite() {
-        gain.clamp(0.0, 64.0)
-    } else {
-        1.0
-    };
+    if !gain.is_finite() || !(0.0..=64.0).contains(&gain) {
+        return None;
+    }
+    let premul =
+        |px: u32, shift: u32| -> f32 { ((px >> shift) & 0xff) as f32 * (px >> 24) as f32 / 255.0 };
     let mut out = Canvas::new(a.width, a.height, 0xff00_0000);
     for (i, (&pa, &pb)) in a.pixels.iter().zip(b.pixels.iter()).enumerate() {
         let mut px = 0xff00_0000u32;
         for shift in [16u32, 8, 0] {
-            let d = (((pa >> shift) & 0xff) as i32 - ((pb >> shift) & 0xff) as i32).abs();
-            let v = ((d as f32 * gain).round() as u32).min(255);
+            let d = (premul(pa, shift) - premul(pb, shift)).abs();
+            let v = ((d * gain).round() as u32).min(255);
             px |= v << shift;
         }
         out.pixels[i] = px;
@@ -624,8 +659,9 @@ pub struct Corner {
 /// `det - 0.04·trace²`, then 3×3 non-maximum suppression and
 /// a relative threshold (`threshold` is a fraction 0..=1 of
 /// the strongest response). Returns at most `max_corners`
-/// (clamped to [`MAX_CORNERS`]) strongest-first. Flat or
-/// tiny (<3×3) canvases return an empty vec.
+/// (1..=[`MAX_CORNERS`]) strongest-first; threshold or count
+/// out of range, flat, or tiny (<3×3) canvases return an
+/// empty vec (proof21).
 pub fn harris_corners(canvas: &Canvas, threshold: f32, max_corners: usize) -> Vec<Corner> {
     let Some(field) = luma_field(canvas) else {
         return Vec::new();
@@ -634,12 +670,12 @@ pub fn harris_corners(canvas: &Canvas, threshold: f32, max_corners: usize) -> Ve
     if w < 3 || h < 3 {
         return Vec::new();
     }
-    let threshold = if threshold.is_finite() {
-        threshold.clamp(0.0, 1.0)
-    } else {
-        0.01
-    };
-    let max_corners = max_corners.clamp(1, MAX_CORNERS);
+    // Out-of-range threshold/count refuse (empty, proof21)
+    // instead of clamping/defaulting into a different
+    // corner search.
+    if !(0.0..=1.0).contains(&threshold) || !(1..=MAX_CORNERS).contains(&max_corners) {
+        return Vec::new();
+    }
     // Structure tensor components per pixel.
     let mut sxx = vec![0f64; w * h];
     let mut syy = vec![0f64; w * h];
@@ -867,10 +903,12 @@ mod tests {
         let black = Canvas::new(16, 16, 0xff00_0000);
         let white = Canvas::new(16, 16, 0xffff_ffff);
         let bw = difference_stats(&black, &white).unwrap();
-        assert!((bw.mae - 255.0).abs() < 0.01);
+        // Premultiplied RGBA mean (proof16): alpha channel
+        // agrees, RGB channels differ by 255.
+        assert!((bw.mae - 191.25).abs() < 0.01);
         assert_eq!(bw.max_abs, 255);
         assert_eq!(bw.changed_fraction, 1.0);
-        assert!(bw.psnr_db.unwrap() < 0.01);
+        assert!((bw.psnr_db.unwrap() - 1.2494).abs() < 0.01); // 10*log10(4/3), RGBA mean
         assert!(bw.ssim < 0.01);
         let diff = difference_canvas(&black, &white, 1.0).unwrap();
         assert!(diff.pixels.iter().all(|&p| p == 0xffff_ffff));

@@ -17,8 +17,11 @@
 //! Library facade only, not a network service; see README.
 
 use crate::model::{
-    AccessibilitySettings, GreeterController, GreeterPhase, LocalePicker, PowerMenu, PowerPhase,
+    AccessibilitySettings, GreeterController, GreeterPhase, LocalePicker, PowerMenu,
 };
+// Tests construct PowerMenu phases directly via `super::*`.
+#[cfg(test)]
+use crate::model::PowerPhase;
 use crate::shell::{self, AccessNode, Diagnostic};
 
 /// Bound so refusal-spam cannot grow the audit trail without
@@ -112,7 +115,12 @@ impl AgentApi {
 
     /// Audit entries dropped because the trail hit its bound.
     pub fn audit_dropped(&self) -> usize {
-        self.audit_dropped
+        // Audit is a read like any other (proof22).
+        if self.permissions.can_read {
+            self.audit_dropped
+        } else {
+            0
+        }
     }
 
     pub fn snapshot(
@@ -143,7 +151,7 @@ impl AgentApi {
             lockout_remaining_secs: lockout.remaining_secs(now_unix),
             failed_attempts: lockout.consecutive_failures,
             accessibility_active: a11y.active_count(),
-            power_confirmation_pending: matches!(power.phase, PowerPhase::Confirming(_)),
+            power_confirmation_pending: power.confirmation_pending(now_unix),
             preview_only: true,
         })
     }
@@ -316,7 +324,11 @@ impl AgentApi {
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
 }
 
@@ -481,5 +493,58 @@ mod shell_depth_tests {
         }
         assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
         assert_eq!(api.audit_dropped(), 10);
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    use crate::model::{sample_sessions, sample_users, PowerAction};
+
+    #[test]
+    fn proof17_expired_power_confirmation_is_not_pending() {
+        // A confirmation whose deadline has passed is no
+        // longer confirmable (confirm_at resets it), so
+        // neither the snapshot nor diagnostics may report
+        // it as still pending.
+        let controller =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        let power = PowerMenu {
+            phase: PowerPhase::Confirming(PowerAction::Restart),
+            other_sessions: 0,
+            confirm_deadline_unix: Some(100),
+        };
+        let api = AgentApi::new(AgentPermissions::default());
+        let snap = api
+            .snapshot(
+                &controller,
+                &LocalePicker::default(),
+                &AccessibilitySettings::default(),
+                &power,
+                1_000,
+            )
+            .unwrap();
+        let diags = api
+            .diagnostics(&controller, &LocalePicker::default(), &power, 1_000)
+            .unwrap();
+        let diag_pending = diags.iter().any(|d| d.code == "power-confirmation-pending");
+        assert!(
+            !snap.power_confirmation_pending && !diag_pending,
+            "expired confirmation still pending: snapshot={}, diagnostics={}",
+            snap.power_confirmation_pending,
+            diag_pending
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_audit_reads_gated_by_can_read() {
+        let mut api = AgentApi::new(AgentPermissions { can_read: false });
+        let _ = api.attempt_login(1_000);
+        assert!(api.audit().is_empty(), "audit readable without can_read");
+        assert_eq!(api.audit_dropped(), 0);
     }
 }

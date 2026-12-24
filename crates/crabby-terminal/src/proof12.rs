@@ -290,6 +290,24 @@ mod tests {
             StreamEvent::Text(vec![0xff]).kind(),
             SequenceKind::Malformed
         );
+        // Ordinary non-ASCII text is Text: its UTF-8
+        // continuation bytes fall in the C1 byte range, so
+        // validation must be per decoded char. Decoded C1
+        // controls and DEL stay Malformed.
+        for text in ["é", "€", "héllo — wörld ✓"] {
+            assert_eq!(
+                StreamEvent::Text(text.as_bytes().to_vec()).kind(),
+                SequenceKind::Text,
+                "{text:?} misclassified"
+            );
+        }
+        for text in ["a\u{85}b", "a\u{9f}b", "a\u{7f}b", "a\tb"] {
+            assert_eq!(
+                StreamEvent::Text(text.as_bytes().to_vec()).kind(),
+                SequenceKind::Malformed,
+                "{text:?} accepted as text"
+            );
+        }
         assert_eq!(StreamEvent::Control(b'a').risk(), Risk::Malformed);
         assert_eq!(StreamEvent::InvalidBytes(0).risk(), Risk::Malformed);
     }
