@@ -4567,7 +4567,7 @@ fn icc_tag_element_exact(
 /// multiple of four), a defined profile class and
 /// colour space, an XYZ/Lab PCS (a device link
 /// states its output colour space there instead; an
-/// abstract profile's data space is XYZ/Lab, and a
+/// abstract profile's data space is its PCS, and a
 /// matrix/TRC model states PCSXYZ), a known major
 /// version
 /// with reserved bytes zero, a plausible creation date
@@ -4600,8 +4600,9 @@ fn icc_tag_element_exact(
 /// whole matrix model (r/g/b XYZ and TRC tags) or a
 /// LUT model, gray profiles a `kTRC` or LUT, other
 /// spaces a LUT; output profiles also carry `gamt`,
-/// and only input profiles may omit the B2A
-/// direction. A partial matrix, matrix tags in a
+/// the gamut and preview tags state an output
+/// profile only, and only input profiles may omit
+/// the B2A direction. A partial matrix, matrix tags in a
 /// non-RGB space, or a `kTRC` in a non-gray space is
 /// inconsistent. No size cap applies beyond the tag
 /// count: a legitimate large LUT element (a grid-17
@@ -4669,13 +4670,14 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
     // whose PCS field states the output device's
     // colour space (any defined signature). An
     // abstract profile transforms PCS to PCS, so
-    // its data colour space is XYZ or Lab.
+    // its data colour space is its PCS (both XYZ
+    // or both Lab), not the other PCS.
     let pcs = &profile[20..24];
     let Some(pcs_channels) = channels_of(pcs) else {
         return None;
     };
     if (class != b"link" && !matches!(pcs, b"XYZ " | b"Lab "))
-        || (class == b"abst" && !matches!(&profile[16..20], b"XYZ " | b"Lab "))
+        || (class == b"abst" && &profile[16..20] != pcs)
     {
         return None;
     }
@@ -4855,6 +4857,13 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         _ => model_ok,
     };
     if !class_ok {
+        return None;
+    }
+    // The gamut and preview tags are output-profile
+    // tags: they state the output gamut and a preview
+    // of the output device, so no other class carries
+    // them.
+    if class != b"prtr" && (has(b"gamt") || has(b"pre0") || has(b"pre1") || has(b"pre2")) {
         return None;
     }
     // A matrix/TRC model states PCSXYZ: the matrix
@@ -25588,10 +25597,11 @@ mod proof223b_tests {
         // device channels in, one out. The output
         // colorant table (clot) is a colorantTableType
         // (clrt) element, as the input table (clrt) is.
-        // Whether preview/gamut tags are restricted to
-        // output profiles, and whether an abstract
-        // profile's data space must equal its PCS
-        // (proof248), stay unpinned here.
+        // Preview/gamut tags on this display profile
+        // are pinned by proof250 (output profiles
+        // only); the pins below state direction and
+        // channel counts, on an output profile where
+        // the tag is a preview/gamut tag.
         let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
         let items = [
             (1u16, b"hvc1" as &[u8; 4], 0u8),
@@ -25635,10 +25645,6 @@ mod proof223b_tests {
             (b"B2A2", lut(b"mBA ", 3, 3), "pin: B2A2 mBA"),
             (b"A2B0", p236_mft2(3, 3), "pin: A2B0 mft2"),
             (b"B2A0", p236_mft2(3, 3), "pin: B2A0 mft2"),
-            (b"gamt", lut(b"mAB ", 3, 1), "pin: gamt mAB"),
-            (b"gamt", p236_mft2(3, 1), "pin: gamt mft2"),
-            (b"pre0", lut(b"mBA ", 3, 3), "pin: pre0 mBA"),
-            (b"pre0", p236_mft2(3, 3), "pin: pre0 mft2"),
         ] {
             add(&with(sig, element), true, label);
         }
@@ -25825,6 +25831,221 @@ mod proof223b_tests {
         assert!(
             bad.is_empty(),
             "PNG eXIf SensingMethod cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof250_heif_icc_preview_gamut_class_abstract_pcs() {
+        // The gamut and preview tags are output-profile
+        // tags: a gamut tag states whether a device
+        // colour is in the output gamut, and a preview
+        // transform previews the output device from the
+        // PCS, so neither states anything on an input,
+        // display, colour-space, device-link, abstract,
+        // or named-colour profile. An abstract profile
+        // transforms PCS to PCS, so its data colour
+        // space is its PCS (both PCSXYZ or both PCSLAB),
+        // not the other PCS. SensitivityType already
+        // states exactly its assigned values 0..=7, and
+        // any required pairing with the parameter tags
+        // it names stays unpinned (proof249).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let base = p236_base();
+        let lut = vec![
+            (b"A2B0" as &[u8; 4], p236_mft2(3, 3)),
+            (b"B2A0", p236_mft2(3, 3)),
+        ];
+        let gamt = (b"gamt" as &[u8; 4], p236_mft2(3, 1));
+        let pre = |sig: &'static [u8; 4]| (sig, p236_mft2(3, 3));
+        let classed = |class: &[u8; 4], parts: &[Vec<(&'static [u8; 4], Vec<u8>)>]| {
+            p236_profile(class, b"RGB ", &p236_joined(parts))
+        };
+        // Pins: an output profile carries gamut and
+        // preview tags; a display profile without them
+        // and abstract profiles whose data space is
+        // their PCS are exact.
+        add(
+            &classed(
+                b"prtr",
+                &[base.clone(), lut.clone(), vec![gamt.clone(), pre(b"pre0")]],
+            ),
+            true,
+            "pin: prtr gamt+pre0",
+        );
+        add(
+            &classed(
+                b"prtr",
+                &[
+                    base.clone(),
+                    lut.clone(),
+                    vec![
+                        gamt.clone(),
+                        (b"pre1", p235_lut(b"mBA ", 3, 3, &[(0, p235_curves(3))])),
+                    ],
+                ],
+            ),
+            true,
+            "pin: prtr pre1 mBA",
+        );
+        add(
+            &classed(
+                b"prtr",
+                &[base.clone(), lut.clone(), vec![gamt.clone(), pre(b"pre2")]],
+            ),
+            true,
+            "pin: prtr pre2",
+        );
+        add(
+            &classed(b"mntr", &[base.clone(), p236_matrix()]),
+            true,
+            "pin: mntr matrix, no gamt/preview",
+        );
+        let abst = |space: &[u8; 4], pcs: &[u8; 4]| {
+            let mut p = p236_profile(
+                b"abst",
+                space,
+                &[
+                    (b"desc", p234_mluc()),
+                    (b"wtpt", p234_d50()),
+                    (b"cprt", p234_mluc()),
+                    (b"A2B0", p236_mft2(3, 3)),
+                ],
+            );
+            p[20..24].copy_from_slice(pcs);
+            p
+        };
+        add(&abst(b"XYZ ", b"XYZ "), true, "pin: abst XYZ data, XYZ PCS");
+        add(&abst(b"Lab ", b"Lab "), true, "pin: abst Lab data, Lab PCS");
+        // Gamut/preview tags on non-output classes.
+        for (profile, label) in [
+            (
+                classed(b"mntr", &[base.clone(), p236_matrix(), vec![gamt.clone()]]),
+                "mntr gamt",
+            ),
+            (
+                classed(b"mntr", &[base.clone(), p236_matrix(), vec![pre(b"pre0")]]),
+                "mntr pre0",
+            ),
+            (
+                classed(b"scnr", &[base.clone(), vec![lut[0].clone(), gamt.clone()]]),
+                "scnr gamt",
+            ),
+            (
+                classed(b"scnr", &[base.clone(), vec![lut[0].clone(), pre(b"pre1")]]),
+                "scnr pre1",
+            ),
+            (
+                classed(b"spac", &[base.clone(), lut.clone(), vec![gamt.clone()]]),
+                "spac gamt",
+            ),
+            (
+                classed(b"spac", &[base.clone(), lut.clone(), vec![pre(b"pre2")]]),
+                "spac pre2",
+            ),
+            (
+                classed(
+                    b"link",
+                    &[vec![
+                        (b"desc" as &[u8; 4], p234_mluc()),
+                        (b"cprt", p234_mluc()),
+                        (b"A2B0", p236_mft2(3, 3)),
+                        (b"pseq", p236_pseq()),
+                        gamt.clone(),
+                    ]],
+                ),
+                "link gamt",
+            ),
+            (
+                classed(
+                    b"link",
+                    &[vec![
+                        (b"desc" as &[u8; 4], p234_mluc()),
+                        (b"cprt", p234_mluc()),
+                        (b"A2B0", p236_mft2(3, 3)),
+                        (b"pseq", p236_pseq()),
+                        pre(b"pre0"),
+                    ]],
+                ),
+                "link pre0",
+            ),
+            (
+                classed(
+                    b"nmcl",
+                    &[
+                        base.clone(),
+                        vec![(b"ncl2" as &[u8; 4], p236_ncl2()), gamt.clone()],
+                    ],
+                ),
+                "nmcl gamt",
+            ),
+            (
+                classed(
+                    b"nmcl",
+                    &[base, vec![(b"ncl2" as &[u8; 4], p236_ncl2()), pre(b"pre0")]],
+                ),
+                "nmcl pre0",
+            ),
+        ] {
+            add(&profile, false, label);
+        }
+        // Direction pins on an output profile, where
+        // the class rule does not decide them.
+        add(
+            &classed(
+                b"prtr",
+                &[
+                    p236_base(),
+                    lut.clone(),
+                    vec![
+                        gamt.clone(),
+                        (b"pre0", p235_lut(b"mAB ", 3, 3, &[(0, p235_curves(3))])),
+                    ],
+                ],
+            ),
+            false,
+            "pin: prtr pre0 mAB direction",
+        );
+        add(
+            &classed(
+                b"prtr",
+                &[
+                    p236_base(),
+                    lut,
+                    vec![(b"gamt", p235_lut(b"mBA ", 3, 1, &[(0, p235_curves(3))]))],
+                ],
+            ),
+            false,
+            "pin: prtr gamt mBA direction",
+        );
+        // Abstract data space is the other PCS.
+        add(&abst(b"Lab ", b"XYZ "), false, "abst Lab data, XYZ PCS");
+        add(&abst(b"XYZ ", b"Lab "), false, "abst XYZ data, Lab PCS");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC preview/gamut class + abstract PCS cases wrong: {bad:?}"
         );
     }
 }
