@@ -7,6 +7,16 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### PDF: outline/bookmark hostile-case tests (2026-12-23)
+
+- Added deterministic hostile-input tests in
+  `crates/crabby-pdf/src/outline_nav.rs` covering self-references,
+  `Next`/`First`/parent cycles, shared DAG nodes, depth (16) and sibling
+  count (>4096) caps, dangling destinations and missing object refs,
+  PDFDocEncoding/UTF-16BE/raw-byte title decoding, and a full byte-prefix
+  truncation sweep
+  ([#854](https://github.com/crabbyfiles/crabbyfiles/issues/854)).
+
 ### Terminal: OSC 8 hostile-URI corpus (2026-12-23)
 
 - Added a deterministic OSC 8 URI/parameter corpus in
