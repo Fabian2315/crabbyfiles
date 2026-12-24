@@ -2283,6 +2283,62 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                         whole = false;
                                         break;
                                     }
+                                    // Segment payloads state the
+                                    // table forms a JPEG stream
+                                    // states: DQT whole tables
+                                    // (pq 0/1, tq 0..=3), DHT
+                                    // whole tables (class 0/1,
+                                    // id 0..=3, at most 256
+                                    // symbols), DRI exactly its
+                                    // two-byte interval; DAC
+                                    // internals stay unpinned.
+                                    let payload = &body[marker_at + 3..marker_at + 1 + len];
+                                    let payload_exact = match marker {
+                                        0xDB => {
+                                            let mut rest = payload;
+                                            !rest.is_empty()
+                                                && loop {
+                                                    if rest.is_empty() {
+                                                        break true;
+                                                    }
+                                                    let (pq, tq) = (rest[0] >> 4, rest[0] & 0x0F);
+                                                    let table = 1 + 64 * (pq as usize + 1);
+                                                    if pq > 1 || tq > 3 || rest.len() < table {
+                                                        break false;
+                                                    }
+                                                    rest = &rest[table..];
+                                                }
+                                        }
+                                        0xC4 => {
+                                            let mut rest = payload;
+                                            !rest.is_empty()
+                                                && loop {
+                                                    if rest.is_empty() {
+                                                        break true;
+                                                    }
+                                                    if rest.len() < 17
+                                                        || rest[0] >> 4 > 1
+                                                        || rest[0] & 0x0F > 3
+                                                    {
+                                                        break false;
+                                                    }
+                                                    let symbols: usize = rest[1..17]
+                                                        .iter()
+                                                        .map(|c| *c as usize)
+                                                        .sum();
+                                                    if symbols > 256 || rest.len() < 17 + symbols {
+                                                        break false;
+                                                    }
+                                                    rest = &rest[17 + symbols..];
+                                                }
+                                        }
+                                        0xDD => payload.len() == 2,
+                                        _ => true,
+                                    };
+                                    if !payload_exact {
+                                        whole = false;
+                                        break;
+                                    }
                                     at = marker_at + 1 + len;
                                 }
                                 whole && at == body.len()
@@ -4714,7 +4770,8 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// defined tag type signature states that type's
 /// form (XYZ/sig/dtim, the fixed-point arrays,
 /// text/desc/mluc, data, curv/para, dict, psei,
-/// mft1/mft2 with no channel agreement); only an
+/// mft1/mft2 and mAB/mBA with no channel
+/// agreement, pseq, ncl2/ncol, scrn, rcs2); only an
 /// undefined element type is opaque beyond its
 /// trailing-space-padded signature.
 fn icc_tag_element_exact(
@@ -5250,6 +5307,297 @@ fn icc_tag_element_exact(
                 })
             })
     };
+    // lutAtoB/lutBtoA (mAB/mBA), wherever stated:
+    // a transform tag (channel agreement stated
+    // in `expected`), or a private tag (none).
+    let lut_exact = |expected: Option<(u8, u8)>| -> bool {
+        let to_pcs = kind == b"mAB ";
+        let (inputs, outputs) = (element[8], element[9]);
+        if element.len() < 32
+            || inputs == 0
+            || inputs > 15
+            || outputs == 0
+            || outputs > 15
+            || element[10..12] != [0, 0]
+            || expected.is_some_and(|want| want != (inputs, outputs))
+        {
+            return false;
+        }
+        // Stage offsets: B curves, matrix, M
+        // curves, CLUT, A curves.
+        let offsets: Vec<usize> = (0..5).map(|i| u32_at(12 + 4 * i) as usize).collect();
+        let (b_off, matrix_off, m_off, clut_off, a_off) =
+            (offsets[0], offsets[1], offsets[2], offsets[3], offsets[4]);
+        // The four legal stage combinations: B;
+        // M+matrix+B; A+CLUT+B; all five.
+        if b_off == 0 || (a_off == 0) != (clut_off == 0) || (m_off == 0) != (matrix_off == 0) {
+            return false;
+        }
+        let mut present: Vec<usize> = offsets.iter().copied().filter(|o| *o != 0).collect();
+        present.sort_unstable();
+        if present
+            .iter()
+            .any(|o| *o < 32 || o % 4 != 0 || *o >= element.len())
+            || present.windows(2).any(|pair| pair[0] == pair[1])
+            || element[32..present[0]].iter().any(|b| *b != 0)
+        {
+            return false;
+        }
+        // Each stage lies in its extent (to the
+        // next stage or the element end), with
+        // only zero padding past its content.
+        let extent = |offset: usize| {
+            let end = present
+                .iter()
+                .copied()
+                .filter(|o| *o > offset)
+                .min()
+                .unwrap_or(element.len());
+            &element[offset..end]
+        };
+        let curves_exact = |offset: usize, count: u8| {
+            let stage = extent(offset);
+            let mut at = 0usize;
+            for _ in 0..count {
+                let Some(head) = stage.get(at..at + 12) else {
+                    return false;
+                };
+                if head[4..8] != [0, 0, 0, 0] {
+                    return false;
+                }
+                let size = match &head[..4] {
+                    b"curv" => {
+                        let n = u32::from_be_bytes(head[8..12].try_into().unwrap()) as usize;
+                        match n.checked_mul(2).and_then(|b| b.checked_add(12)) {
+                            Some(size) => size,
+                            None => return false,
+                        }
+                    }
+                    b"para" => match para_size(&stage[at..]) {
+                        Some(size) => size,
+                        None => return false,
+                    },
+                    _ => return false,
+                };
+                let aligned = (size + 3) & !3;
+                if at + aligned > stage.len()
+                    || stage[at + size..at + aligned].iter().any(|b| *b != 0)
+                {
+                    return false;
+                }
+                // A curv gamma form (count 1)
+                // states a positive gamma, as in a
+                // TRC; a para curve is already
+                // exact by para_size above.
+                let gamma_ok = &head[..4] != b"curv"
+                    || u32::from_be_bytes(head[8..12].try_into().unwrap()) != 1
+                    || stage[at + 12..at + 14] != [0, 0];
+                if !gamma_ok {
+                    return false;
+                }
+                at += aligned;
+            }
+            stage[at..].iter().all(|b| *b == 0)
+        };
+        if !curves_exact(b_off, if to_pcs { outputs } else { inputs }) {
+            return false;
+        }
+        if matrix_off != 0 {
+            let stage = extent(matrix_off);
+            if stage.len() < 48 || stage[48..].iter().any(|b| *b != 0) {
+                return false;
+            }
+            if !curves_exact(m_off, 3) {
+                return false;
+            }
+        }
+        if clut_off != 0 {
+            if !curves_exact(a_off, if to_pcs { inputs } else { outputs }) {
+                return false;
+            }
+            let stage = extent(clut_off);
+            if stage.len() < 20 {
+                return false;
+            }
+            let dims = if to_pcs { inputs } else { 3 } as usize;
+            if stage[..dims].iter().any(|d| *d < 2)
+                || stage[dims..16].iter().any(|d| *d != 0)
+                || !matches!(stage[16], 1 | 2)
+                || stage[17..20] != [0, 0, 0]
+            {
+                return false;
+            }
+            // CLUT output feeds the M/matrix/B
+            // stage (3 channels) when present,
+            // else the tag's output channels.
+            let values = if to_pcs && matrix_off != 0 {
+                3
+            } else {
+                outputs
+            } as u64;
+            let nodes = stage[..dims]
+                .iter()
+                .try_fold(1u64, |acc, d| acc.checked_mul(*d as u64));
+            let Some(data) = nodes
+                .and_then(|n| n.checked_mul(values))
+                .and_then(|n| n.checked_mul(stage[16] as u64))
+            else {
+                return false;
+            };
+            let used = 20 + data as usize;
+            if used > stage.len() || stage[used..].iter().any(|b| *b != 0) {
+                return false;
+            }
+        }
+        true
+    };
+    // profileSequenceType (pseq), wherever stated:
+    // the sequence tag, or a private tag.
+    let pseq_exact = || -> bool {
+        if kind != b"pseq" || element.len() < 12 {
+            return false;
+        }
+        // Manufacturer/model signatures: zero when
+        // unstated, else trailing-space padded,
+        // as in the header.
+        let sig_ok = |field: &[u8]| {
+            field == [0, 0, 0, 0]
+                || (field[0] != b' '
+                    && field.iter().all(|b| (0x20..=0x7E).contains(b))
+                    && !field.iter().skip_while(|b| **b != b' ').any(|b| *b != b' '))
+        };
+        let count = u32_at(8) as usize;
+        if count == 0 {
+            return false;
+        }
+        let mut at = 12usize;
+        for _ in 0..count {
+            // Manufacturer, model, attributes (8),
+            // technology, then two descriptions.
+            let Some(head) = element.get(at..at + 20) else {
+                return false;
+            };
+            // Attributes state bits 0..=3 only,
+            // reserved bits zero, as in the header;
+            // technology is an assigned signature.
+            if !sig_ok(&head[..4])
+                || !sig_ok(&head[4..8])
+                || head[8..15].iter().any(|b| *b != 0)
+                || head[15] & !0x0F != 0
+                || !technology_exact(&head[16..20])
+            {
+                return false;
+            }
+            at += 20;
+            for _ in 0..2 {
+                let Some(len) = mluc_len(at) else {
+                    return false;
+                };
+                at += len;
+            }
+        }
+        at == element.len()
+    };
+    // namedColor2Type/namedColorType (ncl2/ncol),
+    // wherever stated: the named-colour tags, or
+    // a private tag.
+    let named_exact = || -> bool {
+        // Named colours: ncl2 (namedColor2Type)
+        // entries state PCS and device coordinates
+        // for the profile's channels; the v2 ncol
+        // (namedColorType) entries state the PCS
+        // coordinates only. Both state a vendor
+        // flag, prefix/suffix fields, and distinct
+        // non-empty names, consumed whole.
+        if !matches!(kind, b"ncl2" | b"ncol") || element.len() < 80 || u32_at(8) > 1 {
+            return false; // vendor-specific flag is 0 or 1
+        }
+        // A 32-byte field: printable text, then NUL
+        // padding only.
+        let field32 = |field: &[u8]| -> Option<usize> {
+            let text_len = field.iter().position(|b| *b == 0).unwrap_or(32);
+            (field[..text_len].iter().all(|b| (0x20..=0x7E).contains(b))
+                && field[text_len..].iter().all(|b| *b == 0))
+            .then_some(text_len)
+        };
+        let count = u32_at(12) as usize;
+        let entry = if kind == b"ncol" {
+            32 + 6
+        } else {
+            32 + 6 + 2 * channels as usize
+        };
+        if count == 0
+            || element.len() != 80 + count * entry
+            || field32(&element[16..48]).is_none()
+            || field32(&element[48..80]).is_none()
+        {
+            return false;
+        }
+        let mut names: Vec<&[u8]> = Vec::new();
+        for i in 0..count {
+            let at = 80 + i * entry;
+            let Some(name_len) = field32(&element[at..at + 32]) else {
+                return false;
+            };
+            let name = &element[at..at + name_len];
+            // The PCS coordinates follow the name;
+            // in a v4 Lab PCS the first is an L*
+            // encoding, at most 65280; in an XYZ
+            // PCS, Y zero states X and Z zero too.
+            if name.is_empty()
+                || names.contains(&name)
+                || (lab_pcs
+                    && u16::from_be_bytes(element[at + 32..at + 34].try_into().unwrap()) > 65280)
+                || (pcs_xyz
+                    && element[at + 34..at + 36] == [0, 0]
+                    && (element[at + 32..at + 34] != [0, 0] || element[at + 36..at + 38] != [0, 0]))
+            {
+                return false;
+            }
+            names.push(name);
+        }
+        true
+    };
+    // responseCurveSet16Type (rcs2), wherever
+    // stated: resp, or a private tag.
+    let rcs2_exact = || -> bool {
+        // Output response: an rcs2 response-curve
+        // set whose header states the number of
+        // channels (the profile's channels) and
+        // the count of measurement types (at least
+        // one). Its measurement signatures and
+        // curve layout are not confirmable here
+        // and stay unpinned.
+        kind == b"rcs2"
+            && element.len() >= 12
+            && u16::from_be_bytes(element[8..10].try_into().unwrap()) == u16::from(channels)
+            && u16::from_be_bytes(element[10..12].try_into().unwrap()) >= 1
+    };
+    // screeningType (scrn), wherever stated: the
+    // screening tag, or a private tag.
+    let scrn_exact = || -> bool {
+        // screeningType: a screening flag (0
+        // printer-default screens, 1 the screens
+        // stated), the profile's channel count,
+        // then per channel a frequency
+        // (u16Fixed16, positive for a stated
+        // screen), a screen angle (u16Fixed16
+        // degrees, under 360), and a spot
+        // function (0 unknown, 1 printer default,
+        // 2 round, 3 diamond, 4 ellipse, 5 line,
+        // 6 square, 7 cross), consumed whole.
+        if kind != b"scrn" || element.len() < 16 {
+            return false;
+        }
+        let (flag, count) = (u32_at(8), u32_at(12) as usize);
+        flag <= 1
+            && count == channels as usize
+            && element.len() == 16 + 12 * count
+            && (0..count).all(|i| {
+                let at = 16 + 12 * i;
+                (flag == 0 || u32_at(at) > 0) && u32_at(at + 4) < 360 << 16 && u32_at(at + 8) <= 7
+            })
+    };
     match sig {
         b"desc" => match kind {
             b"mluc" => mluc_exact(element),
@@ -5496,258 +5844,12 @@ fn icc_tag_element_exact(
             }
             b"mBA " if matches!(sig, b"A2B0" | b"A2B1" | b"A2B2" | b"gamt") => false,
             b"mft1" | b"mft2" => mft_exact(expected),
-            b"mAB " | b"mBA " => {
-                let to_pcs = kind == b"mAB ";
-                let (inputs, outputs) = (element[8], element[9]);
-                if element.len() < 32
-                    || inputs == 0
-                    || inputs > 15
-                    || outputs == 0
-                    || outputs > 15
-                    || element[10..12] != [0, 0]
-                    || expected.is_some_and(|want| want != (inputs, outputs))
-                {
-                    return false;
-                }
-                // Stage offsets: B curves, matrix, M
-                // curves, CLUT, A curves.
-                let offsets: Vec<usize> = (0..5).map(|i| u32_at(12 + 4 * i) as usize).collect();
-                let (b_off, matrix_off, m_off, clut_off, a_off) =
-                    (offsets[0], offsets[1], offsets[2], offsets[3], offsets[4]);
-                // The four legal stage combinations: B;
-                // M+matrix+B; A+CLUT+B; all five.
-                if b_off == 0
-                    || (a_off == 0) != (clut_off == 0)
-                    || (m_off == 0) != (matrix_off == 0)
-                {
-                    return false;
-                }
-                let mut present: Vec<usize> = offsets.iter().copied().filter(|o| *o != 0).collect();
-                present.sort_unstable();
-                if present
-                    .iter()
-                    .any(|o| *o < 32 || o % 4 != 0 || *o >= element.len())
-                    || present.windows(2).any(|pair| pair[0] == pair[1])
-                    || element[32..present[0]].iter().any(|b| *b != 0)
-                {
-                    return false;
-                }
-                // Each stage lies in its extent (to the
-                // next stage or the element end), with
-                // only zero padding past its content.
-                let extent = |offset: usize| {
-                    let end = present
-                        .iter()
-                        .copied()
-                        .filter(|o| *o > offset)
-                        .min()
-                        .unwrap_or(element.len());
-                    &element[offset..end]
-                };
-                let curves_exact = |offset: usize, count: u8| {
-                    let stage = extent(offset);
-                    let mut at = 0usize;
-                    for _ in 0..count {
-                        let Some(head) = stage.get(at..at + 12) else {
-                            return false;
-                        };
-                        if head[4..8] != [0, 0, 0, 0] {
-                            return false;
-                        }
-                        let size = match &head[..4] {
-                            b"curv" => {
-                                let n =
-                                    u32::from_be_bytes(head[8..12].try_into().unwrap()) as usize;
-                                match n.checked_mul(2).and_then(|b| b.checked_add(12)) {
-                                    Some(size) => size,
-                                    None => return false,
-                                }
-                            }
-                            b"para" => match para_size(&stage[at..]) {
-                                Some(size) => size,
-                                None => return false,
-                            },
-                            _ => return false,
-                        };
-                        let aligned = (size + 3) & !3;
-                        if at + aligned > stage.len()
-                            || stage[at + size..at + aligned].iter().any(|b| *b != 0)
-                        {
-                            return false;
-                        }
-                        // A curv gamma form (count 1)
-                        // states a positive gamma, as in a
-                        // TRC; a para curve is already
-                        // exact by para_size above.
-                        let gamma_ok = &head[..4] != b"curv"
-                            || u32::from_be_bytes(head[8..12].try_into().unwrap()) != 1
-                            || stage[at + 12..at + 14] != [0, 0];
-                        if !gamma_ok {
-                            return false;
-                        }
-                        at += aligned;
-                    }
-                    stage[at..].iter().all(|b| *b == 0)
-                };
-                if !curves_exact(b_off, if to_pcs { outputs } else { inputs }) {
-                    return false;
-                }
-                if matrix_off != 0 {
-                    let stage = extent(matrix_off);
-                    if stage.len() < 48 || stage[48..].iter().any(|b| *b != 0) {
-                        return false;
-                    }
-                    if !curves_exact(m_off, 3) {
-                        return false;
-                    }
-                }
-                if clut_off != 0 {
-                    if !curves_exact(a_off, if to_pcs { inputs } else { outputs }) {
-                        return false;
-                    }
-                    let stage = extent(clut_off);
-                    if stage.len() < 20 {
-                        return false;
-                    }
-                    let dims = if to_pcs { inputs } else { 3 } as usize;
-                    if stage[..dims].iter().any(|d| *d < 2)
-                        || stage[dims..16].iter().any(|d| *d != 0)
-                        || !matches!(stage[16], 1 | 2)
-                        || stage[17..20] != [0, 0, 0]
-                    {
-                        return false;
-                    }
-                    // CLUT output feeds the M/matrix/B
-                    // stage (3 channels) when present,
-                    // else the tag's output channels.
-                    let values = if to_pcs && matrix_off != 0 {
-                        3
-                    } else {
-                        outputs
-                    } as u64;
-                    let nodes = stage[..dims]
-                        .iter()
-                        .try_fold(1u64, |acc, d| acc.checked_mul(*d as u64));
-                    let Some(data) = nodes
-                        .and_then(|n| n.checked_mul(values))
-                        .and_then(|n| n.checked_mul(stage[16] as u64))
-                    else {
-                        return false;
-                    };
-                    let used = 20 + data as usize;
-                    if used > stage.len() || stage[used..].iter().any(|b| *b != 0) {
-                        return false;
-                    }
-                }
-                true
-            }
+            b"mAB " | b"mBA " => lut_exact(expected),
             _ => false,
         },
         b"psid" => psei_exact(),
-        b"pseq" => {
-            if kind != b"pseq" || element.len() < 12 {
-                return false;
-            }
-            // Manufacturer/model signatures: zero when
-            // unstated, else trailing-space padded,
-            // as in the header.
-            let sig_ok = |field: &[u8]| {
-                field == [0, 0, 0, 0]
-                    || (field[0] != b' '
-                        && field.iter().all(|b| (0x20..=0x7E).contains(b))
-                        && !field.iter().skip_while(|b| **b != b' ').any(|b| *b != b' '))
-            };
-            let count = u32_at(8) as usize;
-            if count == 0 {
-                return false;
-            }
-            let mut at = 12usize;
-            for _ in 0..count {
-                // Manufacturer, model, attributes (8),
-                // technology, then two descriptions.
-                let Some(head) = element.get(at..at + 20) else {
-                    return false;
-                };
-                // Attributes state bits 0..=3 only,
-                // reserved bits zero, as in the header;
-                // technology is an assigned signature.
-                if !sig_ok(&head[..4])
-                    || !sig_ok(&head[4..8])
-                    || head[8..15].iter().any(|b| *b != 0)
-                    || head[15] & !0x0F != 0
-                    || !technology_exact(&head[16..20])
-                {
-                    return false;
-                }
-                at += 20;
-                for _ in 0..2 {
-                    let Some(len) = mluc_len(at) else {
-                        return false;
-                    };
-                    at += len;
-                }
-            }
-            at == element.len()
-        }
-        b"ncl2" | b"ncol" => {
-            // Named colours: ncl2 (namedColor2Type)
-            // entries state PCS and device coordinates
-            // for the profile's channels; the v2 ncol
-            // (namedColorType) entries state the PCS
-            // coordinates only. Both state a vendor
-            // flag, prefix/suffix fields, and distinct
-            // non-empty names, consumed whole.
-            if kind != sig || element.len() < 80 || u32_at(8) > 1 {
-                return false; // vendor-specific flag is 0 or 1
-            }
-            // A 32-byte field: printable text, then NUL
-            // padding only.
-            let field32 = |field: &[u8]| -> Option<usize> {
-                let text_len = field.iter().position(|b| *b == 0).unwrap_or(32);
-                (field[..text_len].iter().all(|b| (0x20..=0x7E).contains(b))
-                    && field[text_len..].iter().all(|b| *b == 0))
-                .then_some(text_len)
-            };
-            let count = u32_at(12) as usize;
-            let entry = if sig == b"ncol" {
-                32 + 6
-            } else {
-                32 + 6 + 2 * channels as usize
-            };
-            if count == 0
-                || element.len() != 80 + count * entry
-                || field32(&element[16..48]).is_none()
-                || field32(&element[48..80]).is_none()
-            {
-                return false;
-            }
-            let mut names: Vec<&[u8]> = Vec::new();
-            for i in 0..count {
-                let at = 80 + i * entry;
-                let Some(name_len) = field32(&element[at..at + 32]) else {
-                    return false;
-                };
-                let name = &element[at..at + name_len];
-                // The PCS coordinates follow the name;
-                // in a v4 Lab PCS the first is an L*
-                // encoding, at most 65280; in an XYZ
-                // PCS, Y zero states X and Z zero too.
-                if name.is_empty()
-                    || names.contains(&name)
-                    || (lab_pcs
-                        && u16::from_be_bytes(element[at + 32..at + 34].try_into().unwrap())
-                            > 65280)
-                    || (pcs_xyz
-                        && element[at + 34..at + 36] == [0, 0]
-                        && (element[at + 32..at + 34] != [0, 0]
-                            || element[at + 36..at + 38] != [0, 0]))
-                {
-                    return false;
-                }
-                names.push(name);
-            }
-            true
-        }
+        b"pseq" => pseq_exact(),
+        b"ncl2" | b"ncol" => kind == sig && named_exact(),
         b"vcgt" => {
             // The Apple video-card gamma tag states its
             // own element: gammaType 0 a formula
@@ -5819,44 +5921,8 @@ fn icc_tag_element_exact(
             b"desc" => desc_exact(element),
             _ => false,
         },
-        b"resp" => {
-            // Output response: an rcs2 response-curve
-            // set whose header states the number of
-            // channels (the profile's channels) and
-            // the count of measurement types (at least
-            // one). Its measurement signatures and
-            // curve layout are not confirmable here
-            // and stay unpinned.
-            kind == b"rcs2"
-                && element.len() >= 12
-                && u16::from_be_bytes(element[8..10].try_into().unwrap()) == u16::from(channels)
-                && u16::from_be_bytes(element[10..12].try_into().unwrap()) >= 1
-        }
-        b"scrn" => {
-            // screeningType: a screening flag (0
-            // printer-default screens, 1 the screens
-            // stated), the profile's channel count,
-            // then per channel a frequency
-            // (u16Fixed16, positive for a stated
-            // screen), a screen angle (u16Fixed16
-            // degrees, under 360), and a spot
-            // function (0 unknown, 1 printer default,
-            // 2 round, 3 diamond, 4 ellipse, 5 line,
-            // 6 square, 7 cross), consumed whole.
-            if kind != b"scrn" || element.len() < 16 {
-                return false;
-            }
-            let (flag, count) = (u32_at(8), u32_at(12) as usize);
-            flag <= 1
-                && count == channels as usize
-                && element.len() == 16 + 12 * count
-                && (0..count).all(|i| {
-                    let at = 16 + 12 * i;
-                    (flag == 0 || u32_at(at) > 0)
-                        && u32_at(at + 4) < 360 << 16
-                        && u32_at(at + 8) <= 7
-                })
-        }
+        b"resp" => rcs2_exact(),
+        b"scrn" => scrn_exact(),
         b"devs" | b"bfd " => {
             // Device settings and UCR/BG tags state
             // their own element types; their
@@ -5900,9 +5966,12 @@ fn icc_tag_element_exact(
         // text forms, dataType its ASCII/binary
         // flag, curv/para their curve forms, dict
         // its records, psei its profile IDs with
-        // descriptions, and mft1/mft2 their LUT
-        // tables/CLUT (no channel agreement: a
-        // private tag states no direction).
+        // descriptions, mft1/mft2 their LUT
+        // tables/CLUT and mAB/mBA their stages (no
+        // channel agreement: a private tag states
+        // no direction), pseq its profile entries,
+        // ncl2/ncol their named colours, scrn its
+        // screens, and rcs2 its header.
         // Only an undefined element type is opaque
         // beyond its trailing-space-padded signature.
         _ => match kind {
@@ -5955,6 +6024,11 @@ fn icc_tag_element_exact(
             b"dict" => dict_exact(),
             b"psei" => psei_exact(),
             b"mft1" | b"mft2" => mft_exact(None),
+            b"mAB " | b"mBA " => lut_exact(None),
+            b"pseq" => pseq_exact(),
+            b"ncl2" | b"ncol" => named_exact(),
+            b"scrn" => scrn_exact(),
+            b"rcs2" => rcs2_exact(),
             _ => {
                 kind[0] != b' '
                     && kind.iter().all(|b| (0x20..=0x7E).contains(b))
