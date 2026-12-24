@@ -1494,7 +1494,7 @@ const STRINGS: &[(&str, [&str; 7])] = &[
         "checksum.exists",
         [
             "{name} already exists here; verify it or remove it first",
-            "{name} ya existe aquí; verifíquelo o elimínelo primero",
+            "{name} ya existe aquí; verifícalo o elimínalo primero",
             "{name} existe déjà ici ; vérifiez-le ou supprimez-le d'abord",
             "{name} ist hier bereits vorhanden. Die Datei zuerst prüfen oder entfernen.",
             "{name} уже существует здесь; сначала проверьте или удалите его",
