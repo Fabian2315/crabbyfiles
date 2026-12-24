@@ -73,16 +73,35 @@ fn valid_code(text: &str, len: usize, what: &str) -> Result<(), String> {
 }
 fn valid_date(text: &str) -> Result<(), String> {
     let parts: Vec<&str> = text.split('-').collect();
-    let ok = parts.len() == 3
+    let shape_ok = parts.len() == 3
         && parts[0].len() == 4
         && parts[1].len() == 2
         && parts[2].len() == 2
-        && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit()))
-        && (1..=12).contains(&parts[1].parse::<u64>().unwrap_or(0))
-        && (1..=31).contains(&parts[2].parse::<u64>().unwrap_or(0));
-    if !ok {
+        && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit()));
+    let (year, month, day) = if shape_ok {
+        (
+            parts[0].parse::<u64>().unwrap_or(0),
+            parts[1].parse::<u64>().unwrap_or(0),
+            parts[2].parse::<u64>().unwrap_or(0),
+        )
+    } else {
+        (0, 0, 0)
+    };
+    // Proleptic Gregorian calendar: February has 29 days only
+    // in leap years (divisible by 4, except century years not
+    // divisible by 400); April, June, September and November
+    // have 30 days. Impossible dates refuse, never clamp.
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    if !shape_ok || day == 0 || day > days_in_month {
         return Err(format!(
-            "region pricing rate date {text:?} wants YYYY-MM-DD; refusing"
+            "region pricing rate date {text:?} wants a real YYYY-MM-DD calendar date; refusing"
         ));
     }
     Ok(())
@@ -617,6 +636,40 @@ mod tests {
             "a|US|USD|100|no|yes|1000"
         )
         .is_err());
+    }
+    #[test]
+    fn impossible_calendar_dates_refuse() {
+        for date in [
+            "2026-02-31",
+            "2026-02-29",
+            "1900-02-29",
+            "2026-04-31",
+            "2026-06-31",
+            "2026-09-31",
+            "2026-11-31",
+        ] {
+            assert!(valid_date(date).is_err(), "{date} must refuse");
+            assert!(
+                RegionPricingBook::parse_spec(
+                    "USD",
+                    &format!("src|{date}"),
+                    "a|US|USD|100|no|yes|1000"
+                )
+                .is_err(),
+                "{date} must refuse via parse_spec"
+            );
+        }
+        for date in [
+            "2024-02-29",
+            "2000-02-29",
+            "2026-02-28",
+            "1900-02-28",
+            "2026-04-30",
+            "2026-01-31",
+            "2026-12-31",
+        ] {
+            assert!(valid_date(date).is_ok(), "{date} must accept");
+        }
     }
     #[test]
     fn encode_decode_corrupt_and_persistence_0600() {
