@@ -1464,6 +1464,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut number_of_inks, mut dot_range_count) = (None::<u64>, None::<u64>);
         let mut ink_names_count: Option<u64> = None;
         let mut indexed_value: Option<u16> = None;
+        let mut component_values: Vec<u16> = Vec::new();
         let (mut jpeg_proc, mut jpeg_tag) = (None::<u16>, false);
         let (mut jpeg_lossless_tag, mut jpeg_table_tag) = (false, false);
         let mut jpeg_component_counts: Vec<u64> = Vec::new();
@@ -2096,7 +2097,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // levels the halftone function should
                 // retain tonal detail between (their
                 // ordering stays unpinned).
-                0x0141 => ty == 3 && n == 2,
+                0x0141 => {
+                    if ty == 3 {
+                        component_values.extend(shorts(value));
+                    }
+                    ty == 3 && n == 2
+                }
                 // BadFaxLines/ConsecutiveBadFaxLines:
                 // one LONG fax line count each, the
                 // consecutive run among the bad lines.
@@ -2155,13 +2161,18 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         })
                 }
                 // DotRange: per ink, the component
-                // values for a 0% dot and a 100% dot,
+                // values for a 0% dot and a 100% dot
+                // (fitting a stated BitsPerSample depth,
+                // checked below),
                 // the 0% value below the 100% value;
                 // one pair, or one pair per ink (the
                 // count agreement with a stated
                 // NumberOfInks is checked below).
                 0x0150 => {
                     dot_range_count = Some(n);
+                    if ty == 3 {
+                        component_values.extend(shorts(value));
+                    }
                     ty == 3
                         && n >= 2
                         && n % 2 == 0
@@ -2214,6 +2225,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // black below its white.
                 0x0156 => {
                     let v = shorts(value);
+                    if ty == 3 {
+                        component_values.extend(v.iter().copied());
+                    }
                     ty == 3 && n == 6 && v.chunks_exact(2).all(|pair| pair[0] < pair[1])
                 }
                 // ClipPath: the BYTE clipping path; its
@@ -3020,6 +3034,20 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 })
             };
             if !fits(&min_values) || !fits(&max_values) {
+                return false;
+            }
+            // DotRange, TransferRange, and
+            // HalftoneHints state component/gray
+            // values, so they fit the stated sample
+            // depth as the SHORT bounds do; differing
+            // depths state no single depth, as with
+            // ColorMap/GrayResponseCurve.
+            if !bps.is_empty()
+                && bps.iter().all(|v| *v == bps[0])
+                && component_values
+                    .iter()
+                    .any(|value| u64::from(*value) >= (1u64 << bps[0]))
+            {
                 return false;
             }
             // A floating-point sample states 16 or 32
@@ -39071,7 +39099,12 @@ mod proof223b_tests {
                     field[..bytes.len()].copy_from_slice(&bytes);
                     built.push(entry(*tag, 3, values.len() as u32, field));
                 } else {
-                    built.push(entry(*tag, 3, values.len() as u32, (at as u32).to_le_bytes()));
+                    built.push(entry(
+                        *tag,
+                        3,
+                        values.len() as u32,
+                        (at as u32).to_le_bytes(),
+                    ));
                     extra.extend_from_slice(&bytes);
                     at += bytes.len();
                     if at % 2 != 0 {
@@ -39100,10 +39133,7 @@ mod proof223b_tests {
                 "pin: DotRange differing depths unpinned",
             ),
             (
-                main(&[
-                    (0x0102, &[8, 8, 8]),
-                    (0x0156, &[0, 255, 0, 255, 0, 255]),
-                ]),
+                main(&[(0x0102, &[8, 8, 8]), (0x0156, &[0, 255, 0, 255, 0, 255])]),
                 "pin: TransferRange fits 8-bit depth",
             ),
             (
@@ -39127,10 +39157,7 @@ mod proof223b_tests {
                 "DotRange 100% past 4-bit depth",
             ),
             (
-                main(&[
-                    (0x0102, &[8, 8, 8]),
-                    (0x0156, &[0, 255, 0, 256, 0, 255]),
-                ]),
+                main(&[(0x0102, &[8, 8, 8]), (0x0156, &[0, 255, 0, 256, 0, 255])]),
                 "TransferRange white past 8-bit depth",
             ),
             (
