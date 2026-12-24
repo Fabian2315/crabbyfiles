@@ -368,10 +368,171 @@ fn canonical_u32(s: &str) -> Option<u32> {
     canonical_digits(s, false).then(|| s.parse().ok()).flatten()
 }
 
+/// Label as the infallible serialisers emit it: cleaned,
+/// truncated to the loader's char cap, and never empty
+/// (a blank label serialised unloadably, proof 20).
+fn sanitised_label(label: &str, fallback: &str) -> String {
+    let cleaned: String = clean_label(label).chars().take(MAX_LABEL_CHARS).collect();
+    let cleaned = cleaned.trim_end().to_string();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// City name as the infallible serialiser emits it:
+/// cleaned and truncated to the loader's city cap.
+fn sanitised_city(name: &str) -> String {
+    clean_label(name)
+        .chars()
+        .take(MAX_CITY_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+/// Alarms as the infallible serialisers emit them:
+/// invalid/duplicate ids dropped, count capped, time
+/// clamped into the day, label sanitised, and an
+/// impossible snooze (disabled alarm, out of range, or
+/// past the loader's 7-day-plus-skew cap at `now_unix`)
+/// dropped instead of emitted unloadably (proof 20).
+/// State `validate_alarms` accepts passes through
+/// unchanged, so the checked forms stay exact.
+fn sanitised_alarms(alarms: &[Alarm], now_unix: Option<i64>) -> Vec<Alarm> {
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut out: Vec<Alarm> = Vec::new();
+    for a in alarms {
+        if out.len() >= MAX_ALARMS {
+            break;
+        }
+        if !valid_id(a.id) || !seen.insert(a.id) {
+            continue;
+        }
+        let mut a = a.clone();
+        a.hour = a.hour.min(23);
+        a.minute = a.minute.min(59);
+        a.label = sanitised_label(&a.label, "Alarm");
+        if let Some(until) = a.snooze_until_unix {
+            let keep = a.enabled
+                && (1..=MAX_UNIX_SECS).contains(&until)
+                && now_unix.is_none_or(|now| until <= now.saturating_add(8 * 86_400));
+            if !keep {
+                a.snooze_until_unix = None;
+            }
+        }
+        out.push(a);
+    }
+    out
+}
+
+/// Canonical writer form for a known-header store/alarms
+/// text: LF endings, no blank lines, no leading/trailing
+/// whitespace, no tabs, single-space field separators
+/// (free-text tails may carry internal double spaces,
+/// but may not start with one), and for v5 the writer's
+/// record order with no duplicate pins. Aliases of the
+/// same state loaded silently before (proof 20); a
+/// hand-edited or mangled copy is refused, not guessed.
+/// Called only after the header refusal check, so a
+/// newer store in non-canonical dress still refuses as
+/// newer rather than as generic corruption.
+fn validate_canonical_form(text: &str, store_version: Option<u8>) -> Result<(), String> {
+    if text.contains('\r') || text.contains('\t') {
+        return Err("non-canonical line endings or tabs in clock store".into());
+    }
+    // Writer record order (v5): seen, prefs, pins, alarms,
+    // snoozes, timers, focus, stopwatch, laps. Alarms were
+    // pre-parsed out of order, so a snooze before its
+    // alarm loaded while the main loop disagreed.
+    let rank = |kind: &str| -> Option<u8> {
+        Some(match kind {
+            "seen" => 0,
+            "prefs" => 1,
+            "pin" => 2,
+            "alarm" => 3,
+            "snooze" => 4,
+            "timer" => 5,
+            "focus" => 6,
+            "stopwatch" => 7,
+            "lap" => 8,
+            _ => return None,
+        })
+    };
+    let mut last_rank = 0u8;
+    let mut pins: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (n, line) in text.lines().enumerate() {
+        let bad = |what: &str| format!("line {}: non-canonical {what}", n + 1);
+        if line.is_empty() || line.trim() != line {
+            return Err(bad("blank or padded line"));
+        }
+        if n == 0 {
+            continue; // header, already matched exactly
+        }
+        let kind = line.split(' ').next().unwrap_or("");
+        // Field separators are single spaces. Records with
+        // a free-text tail (alarm/timer label, pin city,
+        // prefs selected city) may carry double spaces
+        // inside the tail, never in the separator run.
+        let separator_ok = match kind {
+            "alarm" => {
+                let parts: Vec<&str> = line.splitn(6, ' ').collect();
+                parts[..parts.len().min(5)].iter().all(|f| !f.is_empty())
+                    && parts.get(5).is_none_or(|label| !label.starts_with(' '))
+            }
+            "timer" => {
+                // Tokens before the label, kind included:
+                // v5 carries cycles_total/cycles_done too.
+                let fields = if store_version.is_some_and(|v| v >= 5) {
+                    9
+                } else {
+                    7
+                };
+                let parts: Vec<&str> = line.splitn(fields, ' ').collect();
+                parts[..parts.len().min(fields - 1)]
+                    .iter()
+                    .all(|f| !f.is_empty())
+                    && parts
+                        .get(fields - 1)
+                        .is_none_or(|label| !label.starts_with(' '))
+            }
+            "pin" => !line[3..].starts_with("  "),
+            "prefs" => match line.split_once(" selected=") {
+                Some((fields, selected)) => !fields.contains("  ") && !selected.starts_with(' '),
+                None => !line.contains("  "),
+            },
+            _ => !line.contains("  "),
+        };
+        if !separator_ok {
+            return Err(bad("field separators"));
+        }
+        if store_version == Some(5) {
+            if let Some(r) = rank(kind) {
+                if r < last_rank {
+                    return Err(bad("record order"));
+                }
+                last_rank = r;
+            }
+            if kind == "pin" {
+                // The v5 writer never duplicates a pin and
+                // validate_store refuses duplicates; the
+                // loader silently collapsed them (legacy
+                // stores keep the collapse).
+                let name = clean_label(line[3..].trim_start());
+                if !pins.insert(name) {
+                    return Err(bad("duplicate pin record"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn serialize_alarms(alarms: &[Alarm]) -> String {
     let mut out = String::from(HEADER);
     out.push('\n');
-    for a in alarms {
+    for a in sanitised_alarms(alarms, None) {
         let days: String = a.days.iter().map(|d| if *d { '1' } else { '0' }).collect();
         out.push_str(&format!(
             "alarm {} {:02}:{:02} {} {} {}\n",
@@ -380,7 +541,7 @@ pub fn serialize_alarms(alarms: &[Alarm]) -> String {
             a.minute,
             days,
             if a.enabled { 1 } else { 0 },
-            clean_label(&a.label)
+            a.label
         ));
         // Snooze rides in its own record (as in the v5
         // store): dropping it here silently lost state the
@@ -408,6 +569,7 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
         },
         None => return Err("not a crabby-clock alarms file (bad header)".into()),
     }
+    validate_canonical_form(text, None)?;
     let mut alarms: Vec<Alarm> = Vec::new();
     for (n, line) in lines.enumerate() {
         let line = line.trim();
@@ -814,14 +976,41 @@ fn state_from_key(s: &str) -> Option<TimerState> {
 /// survives a restart; `now_ms` also snapshots paused
 /// remaining time and the last-seen stamp.
 pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
+    // The infallible serialiser is a documented-lossy
+    // sanitiser: every field is clamped/dropped into the
+    // loader's accepted form instead of emitted unloadably
+    // (proof 20, completing proof 19's cycles clamp).
+    // State `validate_store` accepts passes through
+    // unchanged, so the checked form stays exact; the
+    // aggregate byte cap remains the checked form's gate.
+    let now_ms = now_ms.clamp(0, MAX_UNIX_MS);
+    let now_unix = now_ms / 1000;
     let mut out = String::from(STORE_HEADER_V5);
     out.push('\n');
     // Preserve the missed-alarm watermark: writing only
     // `now` let a clock-rollback save move it backwards
-    // and silently dropped last_seen_unix (proof 19).
-    let seen = (now_ms.div_euclid(1000)).max(store.last_seen_unix.clamp(0, MAX_UNIX_SECS));
+    // and silently dropped last_seen_unix (proof 19). A
+    // watermark past the loader's one-day skew allowance
+    // clamps to it instead of poisoning the text.
+    let seen = now_unix
+        .max(store.last_seen_unix.clamp(0, MAX_UNIX_SECS))
+        .min(now_unix.saturating_add(86_400))
+        .min(MAX_UNIX_SECS);
     out.push_str(&format!("seen {seen}\n"));
     let prefs = &store.prefs;
+    // A selected city carrying the field separator is
+    // unrepresentable (validate refuses it); the sanitiser
+    // rewrites the separator instead of emitting a second
+    // selected= field the loader refuses.
+    let mut selected = sanitised_city(prefs.selected_city.as_deref().unwrap_or(""));
+    while selected.contains(" selected=") {
+        selected = selected.replace(" selected=", " selected =");
+    }
+    let mut selected = sanitised_city(&selected);
+    while selected.contains(" selected=") {
+        selected = selected.replace(" selected=", " selected =");
+    }
+    let selected = sanitised_city(&selected);
     out.push_str(&format!(
         "prefs hour12={} sort={} custom={} locale={} seconds={} selected={}\n",
         prefs.hour12 as u8,
@@ -840,77 +1029,223 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
             _ => "-",
         },
         prefs.show_seconds as u8,
-        clean_label(prefs.selected_city.as_deref().unwrap_or(""))
+        selected
     ));
+    let mut pin_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for name in &store.pinned_cities {
-        let name = clean_label(name);
-        if !name.is_empty() {
+        if pin_seen.len() >= MAX_PINNED_CITIES {
+            break;
+        }
+        let name = sanitised_city(name);
+        if !name.is_empty() && pin_seen.insert(name.clone()) {
             out.push_str(&format!("pin {name}\n"));
         }
     }
-    // Alarm lines reuse the v1 record format; snooze rides in
-    // its own record so v1 alarm exports stay unchanged.
-    let v1 = serialize_alarms(&store.alarms);
-    for line in v1.lines().skip(1).filter(|l| !l.starts_with("snooze ")) {
-        out.push_str(line);
-        out.push('\n');
+    let alarms = sanitised_alarms(&store.alarms, Some(now_unix));
+    for a in &alarms {
+        let days: String = a.days.iter().map(|d| if *d { '1' } else { '0' }).collect();
+        out.push_str(&format!(
+            "alarm {} {:02}:{:02} {} {} {}\n",
+            a.id,
+            a.hour,
+            a.minute,
+            days,
+            if a.enabled { 1 } else { 0 },
+            a.label
+        ));
     }
-    for a in &store.alarms {
+    for a in &alarms {
         if let Some(until) = a.snooze_until_unix {
             out.push_str(&format!("snooze {} {}\n", a.id, until));
         }
     }
+    // One id space across alarms and timers, as the loader
+    // enforces: colliding/duplicate/invalid timer ids drop.
+    let mut timer_ids: std::collections::HashSet<u64> = alarms.iter().map(|a| a.id).collect();
+    let mut timers_written = 0usize;
     for t in &store.timers {
+        if timers_written >= MAX_TIMERS {
+            break;
+        }
+        if !valid_id(t.id) || !timer_ids.insert(t.id) {
+            continue;
+        }
+        timers_written += 1;
+        let duration = t.duration_ms.clamp(1, MAX_TIMER_DURATION_MS);
+        let cycles_total = t.cycles_total.clamp(1, 999);
+        // A live timer must have cycles left: clamping done
+        // to the total minted exactly the state the loader
+        // refuses (proof 19's clamp, completed here).
+        let cycles_done = if t.state == TimerState::Finished {
+            t.cycles_done.min(cycles_total)
+        } else {
+            t.cycles_done.min(cycles_total - 1)
+        };
+        // State/remaining/end must agree as the loader
+        // checks them: a running timer with no valid end
+        // banks its remaining as Paused, a non-running
+        // timer's forged end drops, and remaining clamps
+        // into the duration.
+        let (state, remaining, ends) = match (t.state, t.ends_at_ms()) {
+            (TimerState::Running, Some(end)) if (0..=MAX_UNIX_MS).contains(&end) => {
+                let remaining = end.saturating_sub(now_ms).clamp(0, duration);
+                let ends = if end > now_ms.saturating_add(duration).saturating_add(86_400_000) {
+                    now_ms.saturating_add(duration)
+                } else {
+                    end
+                };
+                (TimerState::Running, remaining, ends)
+            }
+            (TimerState::Running, _) => (
+                TimerState::Paused,
+                t.remaining_ms(now_ms).clamp(0, duration),
+                -1,
+            ),
+            (TimerState::Paused, _) => (
+                TimerState::Paused,
+                t.remaining_ms(now_ms).clamp(0, duration),
+                -1,
+            ),
+            (TimerState::Idle, _) => (TimerState::Idle, duration, -1),
+            (TimerState::Finished, _) => (TimerState::Finished, 0, -1),
+        };
         out.push_str(&format!(
             "timer {} {} {} {} {} {} {} {}\n",
             t.id,
-            t.duration_ms,
-            state_key(t.state),
-            t.remaining_ms(now_ms),
-            t.ends_at_ms().unwrap_or(-1),
-            t.cycles_total.clamp(1, 999),
-            // Clamp done with total: 1000/1000 emitted
-            // `999 1000`, which the loader refuses (proof 19).
-            t.cycles_done.min(t.cycles_total.clamp(1, 999)),
-            clean_label(&t.label)
+            duration,
+            state_key(state),
+            remaining,
+            ends,
+            cycles_total,
+            cycles_done,
+            sanitised_label(&t.label, "Timer")
         ));
     }
     if let Some(f) = &store.focus {
+        let focus_minutes = f.focus_minutes.clamp(1, 240);
+        let short_break_minutes = f.short_break_minutes.clamp(1, 120);
+        let long_break_minutes = f.long_break_minutes.clamp(1, 180);
+        let cycles = f.cycles_before_long.clamp(1, 12);
+        let completed_in_set = f.completed_in_set.min(cycles - 1);
+        let completed_today = f.completed_today.min(f.completed_total);
+        // Totals clamp into the loader's lifetime/daily
+        // invariants (caps and 240 focused minutes per
+        // completed session), today within lifetime.
+        let focused_ms_total = f
+            .focused_ms_total
+            .clamp(0, MAX_FOCUSED_MS)
+            .min((f.completed_total as i128 * 240 * 60_000).min(i64::MAX as i128) as i64);
+        let focused_ms_today = f
+            .focused_ms_today
+            .clamp(0, focused_ms_total)
+            .min((completed_today as i128 * 240 * 60_000).min(i64::MAX as i128) as i64);
+        let phase_ms = match f.phase {
+            FocusPhase::Focus => focus_minutes,
+            FocusPhase::ShortBreak => short_break_minutes,
+            FocusPhase::LongBreak => long_break_minutes,
+        } * 60_000;
+        // A Finished phase has no loader form: it re-arms
+        // Idle, as the model's configure does. Running
+        // with no valid end banks as Paused; remaining
+        // clamps into the phase.
+        let (state, remaining, ends) = match (f.state, f.ends_at_ms()) {
+            (TimerState::Running, Some(end)) if (0..=MAX_UNIX_MS).contains(&end) => {
+                let remaining = end.saturating_sub(now_ms).clamp(0, phase_ms);
+                let ends = if end > now_ms.saturating_add(phase_ms).saturating_add(86_400_000) {
+                    now_ms.saturating_add(phase_ms)
+                } else {
+                    end
+                };
+                (TimerState::Running, remaining, ends)
+            }
+            (TimerState::Running, _) => (
+                TimerState::Paused,
+                f.remaining_ms(now_ms).clamp(0, phase_ms),
+                -1,
+            ),
+            (TimerState::Paused, _) => (
+                TimerState::Paused,
+                f.remaining_ms(now_ms).clamp(0, phase_ms),
+                -1,
+            ),
+            (TimerState::Idle | TimerState::Finished, _) => (TimerState::Idle, phase_ms, -1),
+        };
         // Optional 15th field: phase credit, only when it
         // differs from the phase length (a shrunk phase's
         // elapsed time), so ordinary stores are unchanged
         // and the credit is not silently lost (proof 17).
-        let credit = if f.phase_credit_ms() != f.phase_duration_ms() {
-            format!(" {}", f.phase_credit_ms())
+        // A forged credit clamps into the loader's range.
+        let credit = if matches!(state, TimerState::Running | TimerState::Paused) {
+            let cap = match f.phase {
+                FocusPhase::Focus => 240 * 60_000,
+                FocusPhase::ShortBreak => 120 * 60_000,
+                FocusPhase::LongBreak => 180 * 60_000,
+            };
+            let credit = f.phase_credit_ms().clamp(remaining.max(phase_ms), cap);
+            if credit != phase_ms {
+                format!(" {credit}")
+            } else {
+                String::new()
+            }
         } else {
             String::new()
         };
         out.push_str(&format!(
             "focus {} {} {} {} {} {} {} {} {} {} {} {} {} {}{credit}\n",
-            f.focus_minutes,
-            f.short_break_minutes,
-            f.long_break_minutes,
-            f.cycles_before_long,
+            focus_minutes,
+            short_break_minutes,
+            long_break_minutes,
+            cycles,
             f.phase.key(),
-            f.completed_in_set,
+            completed_in_set,
             f.completed_total,
-            f.focused_ms_total,
-            state_key(f.state),
-            f.remaining_ms(now_ms),
-            f.ends_at_ms().unwrap_or(-1),
-            f.completed_today,
-            f.focused_ms_today,
-            f.today_stamp
+            focused_ms_total,
+            state_key(state),
+            remaining,
+            ends,
+            completed_today,
+            focused_ms_today,
+            f.today_stamp.clamp(-100_000, 3_000_000)
         ));
     }
     if let Some(sw) = &store.stopwatch {
+        let accumulated = sw.accumulated_ms().clamp(0, MAX_STOPWATCH_MS);
+        // A start the loader refuses (out of range, or
+        // past its one-day skew allowance) drops to a
+        // stopped stopwatch; a run that would push elapsed
+        // past the cap does the same.
+        let mut started = sw.started_at_ms().filter(|started| {
+            (0..=MAX_UNIX_MS).contains(started) && *started <= now_ms.saturating_add(86_400_000)
+        });
+        let run_ms = started
+            .map(|started| now_ms.saturating_sub(started).max(0))
+            .unwrap_or(0);
+        if accumulated.saturating_add(run_ms) > MAX_STOPWATCH_MS {
+            started = None;
+        }
+        let run_ms = started
+            .map(|started| now_ms.saturating_sub(started).max(0))
+            .unwrap_or(0);
+        let skew_ms: i128 = if started.is_some() { 86_400_000 } else { 0 };
         out.push_str(&format!(
             "stopwatch {} {}\n",
-            sw.accumulated_ms(),
-            sw.started_at_ms().unwrap_or(-1)
+            accumulated,
+            started.unwrap_or(-1)
         ));
-        for lap in &sw.laps {
+        // Only the consistent lap prefix is emitted: an
+        // inconsistent or over-elapsed lap (and everything
+        // after it) drops instead of poisoning the text.
+        let mut prev_total = 0i64;
+        for lap in sw.laps.iter().take(MAX_LAPS) {
+            if lap.lap_ms <= 0
+                || lap.total_ms > MAX_STOPWATCH_MS
+                || prev_total.checked_add(lap.lap_ms) != Some(lap.total_ms)
+                || lap.total_ms as i128 > accumulated as i128 + run_ms as i128 + skew_ms
+            {
+                break;
+            }
             out.push_str(&format!("lap {} {}\n", lap.lap_ms, lap.total_ms));
+            prev_total = lap.total_ms;
         }
     }
     out
@@ -1015,6 +1350,7 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
         STORE_HEADER_V5 => 5,
         _ => return Err("not a crabby-clock store file (bad header)".into()),
     };
+    validate_canonical_form(text, Some(version))?;
     let mut store = Store::default();
     // Reuse the strict v1 alarm parser over alarm lines only.
     let alarm_text = format!(
