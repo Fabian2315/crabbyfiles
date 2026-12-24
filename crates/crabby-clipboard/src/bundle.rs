@@ -28,8 +28,9 @@
 //! all bounded; parsing never slices at non-char boundaries
 //! and never trusts a declared length over the actual input.
 
-use crate::model::{looks_sensitive, Entry, EntryKind};
+use crate::model::{classify, looks_sensitive, Entry, EntryKind, MAX_ENTRY_BYTES};
 use crate::transform::{parse_pipeline, Transform};
+use std::collections::{HashMap, HashSet};
 
 /// Entries in one bundle.
 pub const MAX_BUNDLE_ENTRIES: usize = 256;
@@ -151,11 +152,23 @@ impl Representation {
     ];
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct BundlePayload {
     pub representation: Representation,
     pub text: String,
     pub checksum: Checksum,
+}
+
+/// Hand-written `Debug`: payload text is clipboard
+/// content and must not ride a `{:?}` into logs.
+impl std::fmt::Debug for BundlePayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BundlePayload")
+            .field("representation", &self.representation)
+            .field("text_bytes", &self.text.len())
+            .field("checksum", &self.checksum)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -210,7 +223,10 @@ fn markdown_quote(text: &str) -> String {
         .map(|run| run.len())
         .max()
         .unwrap_or(0);
-    let fence = "`".repeat(longest.saturating_add(3).min(32));
+    // No cap below the payload run: a capped fence is
+    // exactly what a long backtick line breaks out of.
+    // The payload byte cap bounds the fence length.
+    let fence = "`".repeat(longest.saturating_add(3).max(3));
     format!("{fence}\n{text}\n{fence}")
 }
 
@@ -257,6 +273,31 @@ pub fn pack_bundle(
     let mut bundle_entries = Vec::with_capacity(entries.len());
     let mut total = 0usize;
     for entry in entries {
+        // Length first, from the size alone: a bundled
+        // entry is one model entry, so its text is capped
+        // at MAX_ENTRY_BYTES even though a derived
+        // representation (escaped HTML, fenced Markdown)
+        // may grow past it up to MAX_BUNDLE_PAYLOAD_BYTES.
+        // Refusing here avoids sensitivity-scanning and
+        // rendering a multi-megabyte hand-built entry, and
+        // the refusal cannot double as a sensitivity
+        // oracle for entries too large to bundle at all.
+        if entry.text.len() > MAX_ENTRY_BYTES {
+            return Err(format!(
+                "entry {} payload is {} bytes; the limit is {MAX_ENTRY_BYTES}",
+                entry.id,
+                entry.text.len()
+            ));
+        }
+        // Id 0 and empty/whitespace text are not model
+        // entries (import would refuse both), so a bundle
+        // carrying them could never round-trip.
+        if entry.id == 0 {
+            return Err("entry id 0 is not a model entry and cannot be bundled".into());
+        }
+        if entry.text.trim().is_empty() {
+            return Err(format!("entry {} is empty and cannot be bundled", entry.id));
+        }
         if entry.is_sensitive() {
             return Err(format!(
                 "refused: entry {} is sensitive and cannot be bundled",
@@ -307,10 +348,15 @@ pub fn pack_bundle(
             payloads,
         });
     }
-    Ok(Bundle {
+    let bundle = Bundle {
         created_unix,
         entries: bundle_entries,
-    })
+    };
+    // Payloads at exactly the byte cap plus manifest
+    // framing serialise past the cap, producing a bundle
+    // its own parser rejects. Refuse at pack time.
+    serialize_bundle(&bundle)?;
+    Ok(bundle)
 }
 
 // ----------------------------------------------------------------
@@ -333,11 +379,186 @@ fn kind_from_token(token: &str) -> Option<EntryKind> {
     EntryKind::ALL.into_iter().find(|k| kind_token(*k) == token)
 }
 
+/// Do an entry's representations agree with each other
+/// (and its kind with the plain payload)? `pack_bundle`
+/// renders Html as the escaped plain text and Markdown
+/// as its fenced form; a hand-built/forged bundle whose
+/// Html payload is raw markup or whose Markdown payload
+/// is a link is not a rendering of the plain payload,
+/// however correct its checksums are, and a receiver
+/// rendering that representation would get attacker
+/// content from a bundle that verified `ok`. Without a
+/// plain payload the render *shape* is checked: escaped
+/// HTML (no raw markup but `<br>`) and fenced Markdown.
+fn representations_agree(entry: &BundleEntry) -> bool {
+    let plain = entry
+        .payloads
+        .iter()
+        .find(|p| p.representation == Representation::Plain)
+        .map(|p| p.text.as_str());
+    if let Some(plain) = plain {
+        if entry.kind != classify(plain) {
+            return false;
+        }
+    }
+    entry
+        .payloads
+        .iter()
+        .all(|payload| match payload.representation {
+            Representation::Plain => true,
+            Representation::Html => match plain {
+                Some(plain) => payload.text == html_escape(plain),
+                None => html_render_shaped(&payload.text),
+            },
+            Representation::Markdown => match plain {
+                Some(plain) => payload.text == markdown_quote(plain),
+                None => markdown_render_shaped(&payload.text),
+            },
+        })
+}
+
+/// A bundle entry must be one model entry: id 0, an
+/// empty/whitespace plain payload, or a plain payload
+/// past `MAX_ENTRY_BYTES` is forged, however correct its
+/// checksums are. Derived representations are not capped
+/// here: escaped/fenced forms legitimately grow past the
+/// entry cap, up to `MAX_BUNDLE_PAYLOAD_BYTES`. (An empty
+/// HTML payload can only render an empty entry.)
+fn entry_out_of_model(entry: &BundleEntry) -> bool {
+    entry.id == 0
+        || entry.payloads.iter().any(|p| match p.representation {
+            Representation::Plain => p.text.len() > MAX_ENTRY_BYTES || p.text.trim().is_empty(),
+            Representation::Html => p.text.trim().is_empty(),
+            Representation::Markdown => false,
+        })
+}
+
+fn html_render_shaped(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => {
+                if !text[i..].starts_with("<br>") {
+                    return false;
+                }
+                i += 4;
+            }
+            b'>' | b'"' | b'\'' => return false,
+            b'&' => {
+                let rest = &text[i..];
+                let entity = ["&amp;", "&lt;", "&gt;", "&quot;", "&#39;"]
+                    .iter()
+                    .find(|e| rest.starts_with(**e));
+                match entity {
+                    Some(entity) => i += entity.len(),
+                    None => return false,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    true
+}
+
+fn markdown_render_shaped(text: &str) -> bool {
+    let Some((fence, rest)) = text.split_once('\n') else {
+        return false;
+    };
+    if fence.len() < 3 || !fence.bytes().all(|b| b == b'`') {
+        return false;
+    }
+    let Some(body) = rest.strip_suffix(fence).and_then(|r| r.strip_suffix('\n')) else {
+        return false;
+    };
+    // The fence is longer than any backtick run in the
+    // body, so the body cannot break out of it.
+    body.split(|c| c != '`').all(|run| run.len() < fence.len())
+}
+
 /// Serialise to the line-oriented bundle format. Payloads are
 /// length-prefixed in bytes and followed by exactly one
 /// newline, so payloads may contain any text (including
 /// lines that look like manifest lines) without escaping.
-pub fn serialize_bundle(bundle: &Bundle) -> String {
+/// Fields are public, so a hand-built bundle is re-checked:
+/// a sensitive payload refuses serialisation rather than
+/// riding out in plaintext (`pack_bundle` already refuses
+/// sensitive entries; this closes the hand-built path).
+pub fn serialize_bundle(bundle: &Bundle) -> Result<String, String> {
+    if bundle.entries.len() > MAX_BUNDLE_ENTRIES {
+        return Err(format!(
+            "bundle has {} entries, cap is {MAX_BUNDLE_ENTRIES}",
+            bundle.entries.len()
+        ));
+    }
+    // Total payload cap first, from lengths alone: a
+    // hand-built bundle of in-cap payloads must refuse
+    // before sensitivity scans and before the output
+    // string materialises hundreds of megabytes.
+    let total_payload: usize = bundle
+        .entries
+        .iter()
+        .flat_map(|e| &e.payloads)
+        .map(|p| p.text.len())
+        .fold(0usize, usize::saturating_add);
+    if total_payload > MAX_BUNDLE_BYTES {
+        return Err(format!(
+            "bundle total payload {total_payload} bytes exceeds the {MAX_BUNDLE_BYTES}-byte total cap"
+        ));
+    }
+    // Every invariant the parser enforces is re-checked
+    // here, so serialising a hand-built bundle can never
+    // emit a bundle its own parser rejects (empty
+    // payload lists, duplicate ids/representations,
+    // checksums that do not match the payload text).
+    let mut seen_ids: HashSet<u64> = HashSet::new();
+    for entry in &bundle.entries {
+        if !seen_ids.insert(entry.id) {
+            return Err(format!("duplicate entry id {} in bundle", entry.id));
+        }
+        if entry_out_of_model(entry) {
+            return Err(format!(
+                "entry {} is not a model entry (id 0, empty, or past the {MAX_ENTRY_BYTES}-byte entry limit)",
+                entry.id
+            ));
+        }
+        if entry.payloads.is_empty() {
+            return Err(format!("entry {} has no payloads", entry.id));
+        }
+        if entry.payloads.len() > MAX_BUNDLE_REPRESENTATIONS {
+            return Err("bundle entry has too many payloads".into());
+        }
+        let mut seen_reps: Vec<Representation> = Vec::new();
+        for payload in &entry.payloads {
+            if seen_reps.contains(&payload.representation) {
+                return Err(format!(
+                    "duplicate {} payload for entry {}",
+                    payload.representation.token(),
+                    entry.id
+                ));
+            }
+            seen_reps.push(payload.representation);
+            if payload.text.len() > MAX_BUNDLE_PAYLOAD_BYTES {
+                return Err("bundle payload exceeds the size cap".into());
+            }
+            if !payload.checksum.matches(&payload.text) {
+                return Err(format!(
+                    "entry {} {} payload checksum does not match its text",
+                    entry.id,
+                    payload.representation.token()
+                ));
+            }
+            if looks_sensitive(&payload.text) {
+                return Err("sensitive payload is refused".into());
+            }
+        }
+        if !representations_agree(entry) {
+            return Err(format!(
+                "entry {} representations do not agree with each other",
+                entry.id
+            ));
+        }
+    }
     let mut out = String::new();
     out.push_str(BUNDLE_HEADER);
     out.push('\n');
@@ -364,7 +585,10 @@ pub fn serialize_bundle(bundle: &Bundle) -> String {
         out.push_str("end-entry\n");
     }
     out.push_str("end-bundle\n");
-    out
+    if out.len() > MAX_BUNDLE_BYTES {
+        return Err("serialised bundle exceeds the size cap".into());
+    }
+    Ok(out)
 }
 
 struct Cursor<'a> {
@@ -449,6 +673,9 @@ pub fn parse_bundle(text: &str) -> Result<Bundle, String> {
             .next()
             .and_then(|v| v.parse().ok())
             .ok_or("bad entry id")?;
+        if id == 0 {
+            return Err("entry id 0 is not a model entry".into());
+        }
         if seen_ids.contains(&id) {
             return Err(format!("duplicate entry id {id} in bundle"));
         }
@@ -521,6 +748,19 @@ pub fn parse_bundle(text: &str) -> Result<Bundle, String> {
         if payloads.is_empty() {
             return Err(format!("entry {id} has no payloads"));
         }
+        // The plain payload is the entry text itself:
+        // past the model cap, or empty/whitespace, it is
+        // not an entry import could ever accept. Derived
+        // payloads keep the larger payload cap.
+        if payloads.iter().any(|p| match p.representation {
+            Representation::Plain => p.text.len() > MAX_ENTRY_BYTES || p.text.trim().is_empty(),
+            Representation::Html => p.text.trim().is_empty(),
+            Representation::Markdown => false,
+        }) {
+            return Err(format!(
+                "entry {id} plain payload is empty or past the {MAX_ENTRY_BYTES}-byte entry limit"
+            ));
+        }
         entries.push(BundleEntry {
             id,
             kind,
@@ -561,7 +801,50 @@ pub struct BundleVerification {
 pub fn verify_bundle(bundle: &Bundle) -> BundleVerification {
     let mut corrupted = Vec::new();
     let mut sensitive = Vec::new();
-    for entry in &bundle.entries {
+    // Structural invariants count as corruption: a
+    // hand-built bundle with empty payload lists,
+    // duplicate ids, or over-cap entries/payloads must
+    // not verify `ok` just because its checksums match.
+    let mut seen_ids: HashSet<u64> = HashSet::new();
+    // Running total: entries that push the bundle over
+    // the total cap are corruption, and neither checksum
+    // nor sensitivity scans run on payloads past the
+    // caps (a forged bundle must not make verification
+    // scan gigabytes).
+    let mut total_payload = 0usize;
+    for (index, entry) in bundle.entries.iter().enumerate() {
+        let mut seen_reps: Vec<Representation> = Vec::new();
+        let dup_rep = entry.payloads.iter().any(|p| {
+            if seen_reps.contains(&p.representation) {
+                true
+            } else {
+                seen_reps.push(p.representation);
+                false
+            }
+        });
+        total_payload = total_payload.saturating_add(
+            entry
+                .payloads
+                .iter()
+                .map(|p| p.text.len())
+                .fold(0usize, usize::saturating_add),
+        );
+        let structural = index >= MAX_BUNDLE_ENTRIES
+            || !seen_ids.insert(entry.id)
+            || entry_out_of_model(entry)
+            || entry.payloads.is_empty()
+            || entry.payloads.len() > MAX_BUNDLE_REPRESENTATIONS
+            || dup_rep
+            || total_payload > MAX_BUNDLE_BYTES
+            || entry
+                .payloads
+                .iter()
+                .any(|p| p.text.len() > MAX_BUNDLE_PAYLOAD_BYTES)
+            || !representations_agree(entry);
+        if structural {
+            corrupted.push(entry.id);
+            continue;
+        }
         if entry.payloads.iter().any(|p| !p.checksum.matches(&p.text)) {
             corrupted.push(entry.id);
         }
@@ -582,7 +865,7 @@ pub fn verify_bundle(bundle: &Bundle) -> BundleVerification {
 /// One unpacked candidate: the plain payload when present,
 /// else the first payload, with its source metadata. Feed
 /// these to the import planner; unpacking imports nothing.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct BundleCandidate {
     pub source_id: u64,
     pub kind: EntryKind,
@@ -590,6 +873,21 @@ pub struct BundleCandidate {
     pub pinned: bool,
     pub text: String,
     pub representation: Representation,
+}
+
+/// Hand-written `Debug`: candidate text is clipboard
+/// content and must not ride a `{:?}` into logs.
+impl std::fmt::Debug for BundleCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BundleCandidate")
+            .field("source_id", &self.source_id)
+            .field("kind", &self.kind)
+            .field("created_unix", &self.created_unix)
+            .field("pinned", &self.pinned)
+            .field("text_bytes", &self.text.len())
+            .field("representation", &self.representation)
+            .finish()
+    }
 }
 
 /// Verify, then unpack. A corrupted or sensitive-looking
@@ -654,6 +952,14 @@ pub struct BundleDiff {
 /// Diff two bundles by entry id + payload checksums.
 /// Content-free: ids only.
 pub fn diff_bundles(old: &Bundle, new: &Bundle) -> BundleDiff {
+    // Indexed once (first entry per id wins): rescanning
+    // per entry was quadratic on hand-built bundles, and
+    // duplicate ids previously reported repeatedly.
+    let mut old_by_id: HashMap<u64, &BundleEntry> = HashMap::new();
+    for entry in &old.entries {
+        old_by_id.entry(entry.id).or_insert(entry);
+    }
+    let mut new_ids: HashSet<u64> = HashSet::new();
     let mut diff = BundleDiff {
         added_ids: Vec::new(),
         removed_ids: Vec::new(),
@@ -661,13 +967,30 @@ pub fn diff_bundles(old: &Bundle, new: &Bundle) -> BundleDiff {
         unchanged_ids: Vec::new(),
     };
     for entry in &new.entries {
-        match old.entries.iter().find(|e| e.id == entry.id) {
+        if !new_ids.insert(entry.id) {
+            continue;
+        }
+        match old_by_id.get(&entry.id) {
             None => diff.added_ids.push(entry.id),
             Some(prev) => {
-                let same = prev.payloads.len() == entry.payloads.len()
+                // Over-cap hand-built payload lists are
+                // never "unchanged", and skipping the
+                // any-any scan keeps diff linear in the
+                // entry count.
+                // Text and metadata, not the checksum
+                // field: a forged bundle can keep the old
+                // checksum over new text, and a kind/pin/
+                // timestamp change is a change.
+                let same = prev.kind == entry.kind
+                    && prev.pinned == entry.pinned
+                    && prev.created_unix == entry.created_unix
+                    && prev.payloads.len() == entry.payloads.len()
+                    && entry.payloads.len() <= MAX_BUNDLE_REPRESENTATIONS
                     && entry.payloads.iter().all(|p| {
                         prev.payloads.iter().any(|q| {
-                            q.representation == p.representation && q.checksum == p.checksum
+                            q.representation == p.representation
+                                && q.text == p.text
+                                && q.checksum == p.checksum
                         })
                     });
                 if same {
@@ -678,8 +1001,9 @@ pub fn diff_bundles(old: &Bundle, new: &Bundle) -> BundleDiff {
             }
         }
     }
+    let mut removed_seen: HashSet<u64> = HashSet::new();
     for entry in &old.entries {
-        if !new.entries.iter().any(|e| e.id == entry.id) {
+        if !new_ids.contains(&entry.id) && removed_seen.insert(entry.id) {
             diff.removed_ids.push(entry.id);
         }
     }
@@ -746,12 +1070,13 @@ fn index_side<'a>(side: &'a [SyncSide], name: &str) -> Result<Vec<&'a SyncSide>,
             side.len()
         ));
     }
-    let mut seen: Vec<u64> = Vec::new();
+    // Hash set, not a Vec scan: duplicate checking was
+    // quadratic at the 10k-record cap.
+    let mut seen: HashSet<u64> = HashSet::new();
     for record in side {
-        if seen.contains(&record.id) {
+        if !seen.insert(record.id) {
             return Err(format!("duplicate id {} in {name}", record.id));
         }
-        seen.push(record.id);
     }
     Ok(side.iter().collect())
 }
@@ -782,29 +1107,53 @@ pub fn resolve_sync(
             })
             .collect()
     }
-    fn find<'a>(side: &[&'a SyncSide], id: u64) -> Option<&'a SyncSide> {
-        side.iter().find(|r| r.id == id).copied()
+    fn index<'a>(side: &[&'a SyncSide]) -> HashMap<u64, &'a SyncSide> {
+        side.iter().map(|r| (r.id, *r)).collect()
     }
+    // An id flagged sensitive on any side gets no
+    // decision at all: cleaning it out of one side made
+    // a withheld record indistinguishable from a
+    // deletion, so the planner emitted DeleteRemote /
+    // DeleteLocal (or a manufactured delete-vs-edit
+    // conflict) for an entry that still exists.
+    let mut sensitive_ids: Vec<u64> = base
+        .iter()
+        .chain(&local)
+        .chain(&remote)
+        .filter(|r| r.sensitive)
+        .map(|r| r.id)
+        .collect();
+    sensitive_ids.sort_unstable();
+    sensitive_ids.dedup();
     let mut refused_sensitive = 0usize;
     let base = clean(base, &mut refused_sensitive);
     let local = clean(local, &mut refused_sensitive);
     let remote = clean(remote, &mut refused_sensitive);
 
     let same = |a: &SyncSide, b: &SyncSide| a.checksum == b.checksum && a.pinned == b.pinned;
-
-    let mut ids: Vec<u64> = Vec::new();
-    for record in base.iter().chain(&local).chain(&remote) {
-        if !ids.contains(&record.id) {
-            ids.push(record.id);
-        }
-    }
+    // Indexed lookups: per-id linear finds over three
+    // 10k-record sides were quadratic.
+    let base_by_id = index(&base);
+    let local_by_id = index(&local);
+    let remote_by_id = index(&remote);
+    let mut ids: Vec<u64> = base_by_id
+        .keys()
+        .chain(local_by_id.keys())
+        .chain(remote_by_id.keys())
+        .copied()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
     ids.sort_unstable();
 
     let mut decisions = Vec::with_capacity(ids.len());
     for id in ids {
-        let b = find(&base, id);
-        let l = find(&local, id);
-        let r = find(&remote, id);
+        if sensitive_ids.binary_search(&id).is_ok() {
+            continue;
+        }
+        let b = base_by_id.get(&id).copied();
+        let l = local_by_id.get(&id).copied();
+        let r = remote_by_id.get(&id).copied();
         let (resolution, reason) = match (b, l, r) {
             (None, Some(_), None) => (SyncResolution::AddLocal, "new locally"),
             (None, None, Some(_)) => (SyncResolution::AddRemote, "new remotely"),
@@ -1112,36 +1461,59 @@ pub fn validate_recipes(recipes: &[Recipe]) -> Result<(Vec<RecipeReport>, Vec<St
             message,
         });
     };
+    // Name lookup by set/map, not a scan per dependency:
+    // depends_on was uncapped, so a forged recipe set
+    // made validation quadratic and emitted an issue per
+    // duplicate dependency.
+    let names: std::collections::HashSet<&str> = recipes.iter().map(|r| r.name.as_str()).collect();
     for i in 0..recipes.len() {
         for j in i + 1..recipes.len() {
             if recipes[i].name == recipes[j].name {
                 add_issue(j, format!("duplicate recipe name {:?}", recipes[j].name));
             }
         }
+        if recipes[i].depends_on.len() > MAX_RECIPES {
+            add_issue(
+                i,
+                format!(
+                    "{} dependencies; the limit is {MAX_RECIPES}",
+                    recipes[i].depends_on.len()
+                ),
+            );
+            continue;
+        }
+        let mut seen_deps: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for dep in &recipes[i].depends_on {
+            if !seen_deps.insert(dep.as_str()) {
+                continue;
+            }
             if dep == &recipes[i].name {
                 add_issue(i, "recipe depends on itself".into());
-            } else if !recipes.iter().any(|r| &r.name == dep) {
+            } else if !names.contains(dep.as_str()) {
                 add_issue(i, format!("unknown dependency {dep:?}"));
             }
         }
     }
     // Kahn topological sort; leftovers are in (or downstream
-    // of) a cycle.
+    // of) a cycle. Dependency positions resolve through a
+    // map, and over-cap dependency lists never resolve.
+    let position: std::collections::HashMap<&str, usize> = recipes
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| (r.name.as_str(), idx))
+        .collect();
     let mut order: Vec<String> = Vec::new();
     let mut done: Vec<bool> = vec![false; recipes.len()];
     loop {
         let mut progressed = false;
         for i in 0..recipes.len() {
-            if done[i] {
+            if done[i] || recipes[i].depends_on.len() > MAX_RECIPES {
                 continue;
             }
-            let ready = recipes[i].depends_on.iter().all(|dep| {
-                recipes
-                    .iter()
-                    .position(|r| &r.name == dep)
-                    .is_some_and(|pos| done[pos])
-            });
+            let ready = recipes[i]
+                .depends_on
+                .iter()
+                .all(|dep| position.get(dep.as_str()).is_some_and(|pos| done[*pos]));
             if ready {
                 done[i] = true;
                 order.push(recipes[i].name.clone());
@@ -1204,7 +1576,7 @@ mod tests {
         ];
         let bundle = pack_bundle(&entries, &Representation::ALL, 1_797_100_000).unwrap();
         assert_eq!(bundle.payload_count(), 9);
-        let text = serialize_bundle(&bundle);
+        let text = serialize_bundle(&bundle).unwrap();
         let parsed = parse_bundle(&text).unwrap();
         assert_eq!(parsed, bundle);
         let verification = verify_bundle(&parsed);
@@ -1224,7 +1596,7 @@ mod tests {
     fn bundle_payload_may_look_like_manifest() {
         let entries = vec![entry(1, "end-bundle\nentry 9 text 0 0\npayload plain x 1")];
         let bundle = pack_bundle(&entries, &[Representation::Plain], 0).unwrap();
-        let text = serialize_bundle(&bundle);
+        let text = serialize_bundle(&bundle).unwrap();
         let candidates = unpack_bundle(&text).unwrap();
         assert_eq!(candidates[0].text, entries[0].text);
     }
@@ -1251,7 +1623,7 @@ mod tests {
     fn verify_catches_corruption_and_sensitive_payload() {
         let entries = vec![entry(1, "ordinary note")];
         let bundle = pack_bundle(&entries, &[Representation::Plain], 0).unwrap();
-        let mut text = serialize_bundle(&bundle);
+        let mut text = serialize_bundle(&bundle).unwrap();
         // Flip a payload byte, same length.
         let pos = text.find("ordinary").unwrap();
         text.replace_range(pos..pos + 1, "O");
@@ -1278,7 +1650,17 @@ mod tests {
                 }],
             }],
         };
-        let text = serialize_bundle(&evil);
+        // Serialising the hand-built evil bundle refuses;
+        // verify/unpack still catch the same payload when
+        // it arrives as text from elsewhere.
+        assert!(serialize_bundle(&evil).is_err());
+        let secret_text = &evil.entries[0].payloads[0].text;
+        let text = format!(
+            "{BUNDLE_HEADER}\ncreated 0\nentries 1\nentry 9 text 0 0\npayload plain {} {}\n{}\nend-entry\nend-bundle\n",
+            evil.entries[0].payloads[0].checksum.token(),
+            secret_text.len(),
+            secret_text
+        );
         let v = verify_bundle(&parse_bundle(&text).unwrap());
         assert_eq!(v.sensitive_entry_ids, vec![9]);
         assert!(!v.ok);

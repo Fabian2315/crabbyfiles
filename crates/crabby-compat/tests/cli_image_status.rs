@@ -96,7 +96,7 @@ fn qcow2_bytes(virtual_gib: u64) -> Vec<u8> {
 fn registry_text(id: &str, disk: &std::path::Path) -> String {
     format!(
         "# crabby-compat vm images v1\nI\t{id}\tWindows apps\t{}\twindows\t1700000000\t\n",
-        disk.display()
+        disk.display().to_string().replace('\\', "\\\\")
     )
 }
 

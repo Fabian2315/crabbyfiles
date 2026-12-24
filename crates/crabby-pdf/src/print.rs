@@ -6,6 +6,17 @@
 //! to an OS print spooler (Windows GDI / CUPS / macOS print are
 //! a later platform slice).
 
+/// Most pages one print selection may expand to. Matches
+/// the scan layer's page cap: a forged/huge `page_count`
+/// must not materialise an unbounded page list (it
+/// capacity-overflow panicked at `usize::MAX`).
+pub const MAX_PRINT_PAGES: usize = 100_000;
+/// Most sheet sides one materialised job plan may hold
+/// (pages x copies, after imposition). Sheet *counting*
+/// stays arithmetic and uncapped; building the plan past
+/// this is refused, and `validate` says so.
+pub const MAX_JOB_SIDES: usize = 1_000_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaperSize {
     Letter,
@@ -152,13 +163,31 @@ impl PrintSettings {
         if page_count == 0 {
             return Err("Document has no pages".into());
         }
-        let mut pages = self.selected_pages(page_count)?;
-        pages.retain(|p| match self.subset {
+        // Parity is 1-based page number parity.
+        let keep = |p: usize| match self.subset {
             PageSubset::All => true,
-            // Parity is 1-based page number parity.
             PageSubset::OddOnly => p % 2 == 0,
             PageSubset::EvenOnly => p % 2 == 1,
-        });
+        };
+        let mut pages = if matches!(self.range, PageRange::All) {
+            // Count the selection before expanding it: a
+            // forged page_count must not force the collect.
+            let selected = match self.subset {
+                PageSubset::All => page_count,
+                PageSubset::OddOnly => page_count.div_ceil(2),
+                PageSubset::EvenOnly => page_count / 2,
+            };
+            if selected > MAX_PRINT_PAGES {
+                return Err(format!(
+                    "Print selection of {selected} pages exceeds the {MAX_PRINT_PAGES} page cap"
+                ));
+            }
+            (0..page_count).filter(|p| keep(*p)).collect()
+        } else {
+            let mut pages = self.selected_pages(page_count)?;
+            pages.retain(|p| keep(*p));
+            pages
+        };
         if pages.is_empty() {
             return Err("No pages match the odd/even subset".into());
         }
@@ -170,7 +199,15 @@ impl PrintSettings {
 
     fn selected_pages(&self, page_count: usize) -> Result<Vec<usize>, String> {
         match &self.range {
-            PageRange::All => Ok((0..page_count).collect()),
+            PageRange::All => {
+                if page_count > MAX_PRINT_PAGES {
+                    Err(format!(
+                        "Print selection exceeds the {MAX_PRINT_PAGES} page cap"
+                    ))
+                } else {
+                    Ok((0..page_count).collect())
+                }
+            }
             PageRange::Current(page) => {
                 if *page < page_count {
                     Ok(vec![*page])
@@ -229,12 +266,45 @@ impl PrintSettings {
         }
     }
 
+    /// Sheet sides one copy imposes to, arithmetic only.
+    fn job_sides(&self, page_len: usize) -> usize {
+        match self.layout {
+            PrintLayout::Single => page_len,
+            PrintLayout::NUp(n) if matches!(n, 2 | 4 | 6 | 9 | 16) => page_len.div_ceil(n as usize),
+            PrintLayout::NUp(_) => 0,
+            // Booklet pads to a multiple of 4, two sides
+            // per sheet of 4 pages.
+            PrintLayout::Booklet => page_len.div_ceil(4).saturating_mul(2),
+        }
+    }
+
     /// Full job plan: every sheet side in the order it comes
     /// off the printer, with the pages imposed on it. Copies,
     /// collation, duplex pairing, booklet imposition and N-up
     /// are all resolved here so the spooler slice only renders.
     pub fn job_plan(&self, page_count: usize) -> Result<Vec<SheetSide>, String> {
+        // The same layout rules validate() reports: a plan
+        // must not silently clamp an unsupported N-up or
+        // impose a booklet one-sided into a printable-
+        // looking job.
+        match self.layout {
+            PrintLayout::NUp(n) if !matches!(n, 2 | 4 | 6 | 9 | 16) => {
+                return Err(format!("{n}-up is not a supported layout"));
+            }
+            PrintLayout::Booklet if self.duplex == Duplex::OneSided => {
+                return Err("Booklet layout needs duplex (two-sided) printing".into());
+            }
+            _ => {}
+        }
         let pages = self.pages_to_print(page_count)?;
+        let total_sides = self
+            .job_sides(pages.len())
+            .saturating_mul(self.effective_copies() as usize);
+        if total_sides > MAX_JOB_SIDES {
+            return Err(format!(
+                "Print job of {total_sides} sheet sides exceeds the {MAX_JOB_SIDES} side cap; print fewer pages or copies"
+            ));
+        }
         let sides: Vec<Vec<Option<usize>>> = match self.layout {
             PrintLayout::Single => pages.iter().map(|p| vec![Some(*p)]).collect(),
             PrintLayout::NUp(n) => {
@@ -291,23 +361,39 @@ impl PrintSettings {
     }
 
     /// Physical sheets the job consumes (all copies).
+    /// Arithmetic, not a materialised plan: counting
+    /// sheets for a 100k-page document at 99 copies must
+    /// not build ~10M sheet sides (the dialog summary
+    /// asks on every render).
     pub fn sheet_count(&self, page_count: usize) -> usize {
-        self.job_plan(page_count)
-            .map(|plan| {
-                plan.iter()
-                    .map(|s| (s.copy, s.sheet))
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-            })
-            .unwrap_or(0)
+        // Mirror job_plan's layout refusal.
+        match self.layout {
+            PrintLayout::NUp(n) if !matches!(n, 2 | 4 | 6 | 9 | 16) => return 0,
+            PrintLayout::Booklet if self.duplex == Duplex::OneSided => return 0,
+            _ => {}
+        }
+        let Ok(pages) = self.pages_to_print(page_count) else {
+            return 0;
+        };
+        let sides = self.job_sides(pages.len());
+        let sides_per_sheet = if self.duplex == Duplex::OneSided {
+            1
+        } else {
+            2
+        };
+        sides.div_ceil(sides_per_sheet) * self.effective_copies() as usize
     }
 
     /// Validation problems for the dialog (empty = printable).
     pub fn validate(&self, page_count: usize) -> Vec<String> {
         let mut problems = Vec::new();
-        if let Err(e) = self.pages_to_print(page_count) {
-            problems.push(e);
-        }
+        let pages = match self.pages_to_print(page_count) {
+            Ok(pages) => Some(pages),
+            Err(e) => {
+                problems.push(e);
+                None
+            }
+        };
         if !(1..=99).contains(&self.copies) {
             problems.push("Copies must be between 1 and 99".into());
         }
@@ -317,6 +403,16 @@ impl PrintSettings {
         if let PrintLayout::NUp(n) = self.layout {
             if !matches!(n, 2 | 4 | 6 | 9 | 16) {
                 problems.push(format!("{n}-up is not a supported layout"));
+            }
+        }
+        if let Some(pages) = &pages {
+            let total_sides = self
+                .job_sides(pages.len())
+                .saturating_mul(self.effective_copies() as usize);
+            if total_sides > MAX_JOB_SIDES {
+                problems.push(format!(
+                    "Print job of {total_sides} sheet sides exceeds the {MAX_JOB_SIDES} side cap; print fewer pages or copies"
+                ));
             }
         }
         if let PrintScale::Custom(s) = self.scale {
@@ -334,7 +430,7 @@ impl PrintSettings {
             .map(|p| p.len())
             .unwrap_or(0);
         let sheets = self.sheet_count(page_count);
-        format!(
+        let base = format!(
             "{} page{} x {} cop{} on {} ({} sheet{})",
             pages,
             if pages == 1 { "" } else { "s" },
@@ -347,7 +443,14 @@ impl PrintSettings {
             self.paper.label(),
             sheets,
             if sheets == 1 { "" } else { "s" },
-        )
+        );
+        // Never a plain ready-looking line for a job
+        // validate() refuses (booklet one-sided, bad N-up,
+        // forged copies, over the side cap).
+        match self.validate(page_count).into_iter().next() {
+            Some(problem) => format!("{base}; not printable: {problem}"),
+            None => base,
+        }
     }
 }
 
@@ -373,6 +476,12 @@ pub struct SheetSide {
 /// second-last) on the back, so folding the stack reads in
 /// order. Returns sides in print order, two pages per side.
 pub fn booklet_sides(pages: &[usize]) -> Vec<Vec<Option<usize>>> {
+    // Past the print cap there is no honest imposition to
+    // return: empty (invalid), never a truncated booklet
+    // that silently drops the tail pages.
+    if pages.len() > MAX_PRINT_PAGES {
+        return Vec::new();
+    }
     let padded_len = pages.len().div_ceil(4) * 4;
     let mut padded: Vec<Option<usize>> = pages.iter().map(|p| Some(*p)).collect();
     padded.resize(padded_len, None);
@@ -399,6 +508,11 @@ pub fn parse_range(text: &str, page_count: usize) -> Result<Vec<usize>, String> 
     if text.trim().is_empty() {
         return Err("Enter pages like 1-3, 5".into());
     }
+    // Unique selection cap, plus a cap on total expanded
+    // terms: repeated ranges dedupe to a small result but
+    // still cost a hash insert per expanded page.
+    const MAX_EXPANDED_PAGES: usize = 1_000_000;
+    let mut expanded = 0usize;
     let mut pages: Vec<usize> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut push = |p: usize, pages: &mut Vec<usize>| {
@@ -412,16 +526,20 @@ pub fn parse_range(text: &str, page_count: usize) -> Result<Vec<usize>, String> 
             return Err("Empty item in page range".into());
         }
         if let Some((a, b)) = part.split_once('-') {
-            let a: usize = a
-                .trim()
-                .parse()
-                .map_err(|_| "Bad page number in range".to_string())?;
-            let b: usize = b
-                .trim()
-                .parse()
-                .map_err(|_| "Bad page number in range".to_string())?;
+            let a = parse_page_number(a.trim())?;
+            let b = parse_page_number(b.trim())?;
             check_page(a, page_count)?;
             check_page(b, page_count)?;
+            let span = a.abs_diff(b).saturating_add(1);
+            if span > MAX_PRINT_PAGES {
+                return Err(format!(
+                    "Page range selects more than {MAX_PRINT_PAGES} pages"
+                ));
+            }
+            expanded = expanded.saturating_add(span);
+            if expanded > MAX_EXPANDED_PAGES {
+                return Err("Page range is too complex".into());
+            }
             if a <= b {
                 for p in a..=b {
                     push(p - 1, &mut pages);
@@ -432,17 +550,34 @@ pub fn parse_range(text: &str, page_count: usize) -> Result<Vec<usize>, String> 
                 }
             }
         } else {
-            let p: usize = part
-                .parse()
-                .map_err(|_| "Bad page number in range".to_string())?;
+            let p = parse_page_number(part)?;
             check_page(p, page_count)?;
+            expanded = expanded.saturating_add(1);
+            if expanded > MAX_EXPANDED_PAGES {
+                return Err("Page range is too complex".into());
+            }
             push(p - 1, &mut pages);
+        }
+        if pages.len() > MAX_PRINT_PAGES {
+            return Err(format!(
+                "Page range selects more than {MAX_PRINT_PAGES} pages"
+            ));
         }
     }
     if pages.is_empty() {
         return Err("No pages selected".into());
     }
     Ok(pages)
+}
+
+/// Digits only: Rust's `usize` parser also accepts a
+/// leading `+`, which no page-range grammar admits.
+fn parse_page_number(text: &str) -> Result<usize, String> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Bad page number in range".to_string());
+    }
+    text.parse()
+        .map_err(|_| "Bad page number in range".to_string())
 }
 
 fn check_page(page_1based: usize, page_count: usize) -> Result<(), String> {
@@ -573,13 +708,18 @@ mod proof2_tests {
         s.copies = u32::MAX;
         assert_eq!(s.job_plan(1).unwrap().len(), 99);
         assert!(
-            s.validate(1).iter().any(|p| p.to_lowercase().contains("copies")),
+            s.validate(1)
+                .iter()
+                .any(|p| p.to_lowercase().contains("copies")),
             "{:?}",
             s.validate(1)
         );
         assert!(s.summary(1).contains("99 copies"), "{}", s.summary(1));
         s.copies = 0;
-        assert!(s.validate(1).iter().any(|p| p.to_lowercase().contains("copies")));
+        assert!(s
+            .validate(1)
+            .iter()
+            .any(|p| p.to_lowercase().contains("copies")));
         let mut s = PrintSettings::default();
         s.range = PageRange::Current(usize::MAX);
         assert!(s.pages_to_print(3).is_err());
@@ -607,5 +747,120 @@ mod proof2_tests {
             let v = s.scale_for(w, h, m);
             assert!(v.is_finite() && v > 0.0, "{w} {h} {m} -> {v}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_invalid_layout_has_no_job_plan() {
+        // validate() already calls these unprintable; a job
+        // plan must not silently clamp/ignore its way to a
+        // printable-looking plan.
+        let mut s = PrintSettings::default();
+        s.layout = PrintLayout::NUp(3);
+        assert!(s.job_plan(8).is_err(), "3-up is not supported");
+        s.layout = PrintLayout::NUp(0);
+        assert!(s.job_plan(8).is_err());
+        s.layout = PrintLayout::Booklet;
+        s.duplex = Duplex::OneSided;
+        assert!(s.job_plan(8).is_err(), "booklet needs duplex");
+        s.duplex = Duplex::LongEdge;
+        assert!(s.job_plan(8).is_ok());
+    }
+    #[test]
+    fn proof14_sheet_count_matches_plan_without_building_it() {
+        // Arithmetic sheet count must agree with the plan
+        // for every layout/duplex/collation combination.
+        for layout in [
+            PrintLayout::Single,
+            PrintLayout::NUp(2),
+            PrintLayout::NUp(4),
+            PrintLayout::NUp(16),
+            PrintLayout::Booklet,
+        ] {
+            for duplex in [Duplex::OneSided, Duplex::LongEdge] {
+                if layout == PrintLayout::Booklet && duplex == Duplex::OneSided {
+                    continue;
+                }
+                for collate in [true, false] {
+                    let mut s = PrintSettings::default();
+                    s.layout = layout;
+                    s.duplex = duplex;
+                    s.collate = collate;
+                    s.set_copies(3);
+                    let plan = s.job_plan(13).unwrap();
+                    let sheets: std::collections::BTreeSet<_> =
+                        plan.iter().map(|side| (side.copy, side.sheet)).collect();
+                    assert_eq!(
+                        s.sheet_count(13),
+                        sheets.len(),
+                        "{layout:?} {duplex:?} collate={collate}"
+                    );
+                }
+            }
+        }
+        // Max-size document x max copies: counting sheets
+        // must not materialise ~10M sheet sides.
+        let mut s = PrintSettings::default();
+        s.set_copies(99);
+        assert_eq!(s.sheet_count(100_000), 9_900_000);
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    #[test]
+    fn proof17_print_expansion_and_job_plan_bounded() {
+        let s = PrintSettings::default();
+        assert!(s.pages_to_print(usize::MAX).is_err());
+        assert!(parse_range("1-1000000", 1_000_000).is_err());
+        // Repeated ranges: dedup work is bounded too, not
+        // just the unique result.
+        assert!(parse_range(&"1-50000,".repeat(30), 50_000).is_err());
+        // A subset selection at the cap still works.
+        let mut odd = PrintSettings::default();
+        odd.subset = PageSubset::OddOnly;
+        assert_eq!(odd.pages_to_print(200_000).unwrap().len(), 100_000);
+        // Max document x max copies: sheet counting stays
+        // arithmetic, but a materialised job plan is refused
+        // and validate() says so instead of false-ready.
+        let mut big = PrintSettings::default();
+        big.set_copies(99);
+        assert_eq!(big.sheet_count(100_000), 9_900_000);
+        assert!(big.job_plan(100_000).is_err());
+        assert!(
+            !big.validate(100_000).is_empty(),
+            "{:?}",
+            big.validate(100_000)
+        );
+        assert!(big.job_plan(1_000).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_range_signs_and_summary_false_ready() {
+        // Rust's usize parser accepts a leading '+': a typed
+        // range is digits, '-' and ',' only.
+        assert!(parse_range("+1-3", 10).is_err());
+        assert!(parse_range("1-+3", 10).is_err());
+        assert_eq!(parse_range("01-03", 10).unwrap(), vec![0, 1, 2]);
+        // Summary must not present an unprintable job as a
+        // plain ready-looking line.
+        let mut s = PrintSettings::default();
+        s.layout = PrintLayout::Booklet;
+        s.duplex = Duplex::OneSided;
+        let summary = s.summary(8);
+        assert!(
+            summary.to_lowercase().contains("not printable"),
+            "{summary}"
+        );
+        let ok = PrintSettings::default().summary(3);
+        assert!(!ok.to_lowercase().contains("not printable"), "{ok}");
     }
 }

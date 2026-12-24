@@ -176,10 +176,17 @@ fn usable(canvas: &Canvas) -> bool {
 }
 
 fn rgb(px: u32) -> [u32; 3] {
+    // Transparent pixels have no colour to erode/dilate.
+    if px >> 24 == 0 {
+        return [0; 3];
+    }
     [(px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff]
 }
 
 fn pack(alpha: u32, c: [u32; 3]) -> u32 {
+    if alpha == 0 {
+        return 0;
+    }
     (alpha << 24) | (c[0] << 16) | (c[1] << 8) | c[2]
 }
 
@@ -219,8 +226,11 @@ fn iterated(
     if !usable(canvas) {
         return None;
     }
+    if iters == 0 {
+        return Some(canvas.clone());
+    }
     let radius = radius.min(MAX_MORPH_RADIUS);
-    let iters = iters.clamp(1, MAX_MORPH_ITERATIONS);
+    let iters = iters.min(MAX_MORPH_ITERATIONS);
     let offsets = se.offsets(radius);
     let work = canvas.pixels.len() as u64 * offsets.len() as u64 * iters as u64;
     if work > MAX_MORPH_WORK {
@@ -282,7 +292,28 @@ pub fn morphology(
     if !usable(canvas) {
         return None;
     }
-    let iterations = iterations.clamp(1, MAX_MORPH_ITERATIONS);
+    if iterations == 0 {
+        return Some(canvas.clone());
+    }
+    let iterations = iterations.min(MAX_MORPH_ITERATIONS);
+    // Composite ops multiply passes: Open/Close run
+    // 2 x iterations passes, Gradient 2 x iterations,
+    // TopHat/BlackHat inherit Open/Close. Charge the
+    // whole operation against MAX_MORPH_WORK up front —
+    // per-call charging let composites reach 32x the cap.
+    {
+        let passes: u64 = match op {
+            MorphOp::Erode | MorphOp::Dilate => iterations as u64,
+            _ => 2 * iterations as u64,
+        };
+        let offsets = se.offsets(radius.min(MAX_MORPH_RADIUS)).len() as u64;
+        let work = (canvas.pixels.len() as u64)
+            .saturating_mul(offsets)
+            .saturating_mul(passes);
+        if work > MAX_MORPH_WORK {
+            return None;
+        }
+    }
     match op {
         MorphOp::Erode => erode(canvas, se, radius, iterations),
         MorphOp::Dilate => dilate(canvas, se, radius, iterations),
@@ -354,8 +385,9 @@ pub fn binary_morphology(
 /// Output: opaque white skeleton on opaque black. A solid
 /// foreground thins to its medial axis; already-thin
 /// strokes are returned (nearly) unchanged. Bounded by
-/// [`MAX_SKELETON_PASSES`]; if the cap is hit the partial
-/// skeleton is returned rather than looping forever.
+/// [`MAX_SKELETON_PASSES`] and a total pixel-pass work
+/// budget; exceeding either returns `None` rather than a
+/// partial skeleton presented as finished.
 pub fn skeletonize(canvas: &Canvas, threshold: u8) -> Option<Canvas> {
     if !usable(canvas) {
         return None;
@@ -369,7 +401,13 @@ pub fn skeletonize(canvas: &Canvas, threshold: u8) -> Option<Canvas> {
     let at = |fg: &[bool], x: i32, y: i32| -> bool {
         x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && fg[y as usize * w + x as usize]
     };
-    for _ in 0..MAX_SKELETON_PASSES {
+    // Work budget: passes x pixels, not passes alone (a
+    // solid 33M-pixel foreground would otherwise scan
+    // billions of cells).
+    let max_passes = (200_000_000u64 / (canvas.pixels.len() as u64).max(1))
+        .min(MAX_SKELETON_PASSES as u64) as usize;
+    let mut converged = false;
+    for _ in 0..max_passes {
         let mut changed = false;
         for step in 0..2 {
             let mut remove = Vec::new();
@@ -416,8 +454,12 @@ pub fn skeletonize(canvas: &Canvas, threshold: u8) -> Option<Canvas> {
             }
         }
         if !changed {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        return None;
     }
     let mut out = canvas.clone();
     for (px, &on) in out.pixels.iter_mut().zip(fg.iter()) {
@@ -441,17 +483,55 @@ pub fn reconstruct_by_dilation(marker: &Canvas, mask: &Canvas) -> Option<Canvas>
     if marker.width != mask.width || marker.height != mask.height {
         return None;
     }
-    let mut cur = combine(marker, mask, |a, b| a.min(b));
-    let cap = (marker.pixels.len() as u64).min(65_536) as u32 + 1;
+    // Alpha participates: the reconstruction's alpha is
+    // min(marker, mask) dilated with the colour, so a
+    // seeded opaque block comes back opaque instead of
+    // alpha-0 white, and transparent mask areas stay
+    // transparent. `combine` alone kept marker alpha.
+    let clip = |a: &Canvas, b: &Canvas| -> Canvas {
+        let mut out = combine(a, b, |x, y| x.min(y));
+        for (o, (&pa, &pb)) in out
+            .pixels
+            .iter_mut()
+            .zip(a.pixels.iter().zip(b.pixels.iter()))
+        {
+            let alpha = (pa >> 24).min(pb >> 24);
+            *o = pack(alpha, rgb(*o));
+        }
+        out
+    };
+    let mut cur = clip(marker, mask);
+    // Total-work budget, not pass count alone: each pass
+    // is a full-canvas dilate, so 65k passes over a large
+    // canvas is trillions of operations. Not converging
+    // inside the budget is `None`, never a partial result
+    // presented as the reconstruction.
+    let cap = ((200_000_000u64 / (marker.pixels.len() as u64).max(1)).min(65_536) + 1) as u32;
     for _ in 0..cap {
-        let grown = dilate(&cur, StructuringElement::Cross, 1, 1)?;
-        let next = combine(&grown, mask, |a, b| a.min(b));
+        let mut grown = dilate(&cur, StructuringElement::Cross, 1, 1)?;
+        // Dilate alpha alongside RGB (centre-alpha
+        // preservation in `pass` would pin it to the seed).
+        let src = cur.clone();
+        let (w, h) = (cur.width as i32, cur.height as i32);
+        for y in 0..h {
+            for x in 0..w {
+                let mut a = 0u32;
+                for (dx, dy) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let sx = (x + dx).clamp(0, w - 1);
+                    let sy = (y + dy).clamp(0, h - 1);
+                    a = a.max(src.pixels[(sy * w + sx) as usize] >> 24);
+                }
+                let idx = (y * w + x) as usize;
+                grown.pixels[idx] = pack(a, rgb(grown.pixels[idx]));
+            }
+        }
+        let next = clip(&grown, mask);
         if next.pixels == cur.pixels {
             return Some(next);
         }
         cur = next;
     }
-    Some(cur)
+    None
 }
 
 #[cfg(test)]

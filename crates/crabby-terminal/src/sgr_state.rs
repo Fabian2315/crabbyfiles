@@ -188,7 +188,10 @@ impl Attrs {
     }
 
     pub fn apply(&mut self, ops: &[SgrOp]) {
-        for op in ops.iter().take(MAX_PARAMS) {
+        // Apply every op given: silently truncating at
+        // MAX_PARAMS left a state no sequence described.
+        // (parse_params caps hostile input before this.)
+        for op in ops {
             self.apply_op(*op);
         }
     }
@@ -268,7 +271,13 @@ fn parse_number(text: &str) -> Result<Option<u32>, SgrError> {
     }
     let mut value: u32 = 0;
     for ch in text.chars() {
-        let digit = ch.to_digit(10).ok_or(SgrError::BadCharacter)?;
+        // ASCII digits only: `char::to_digit` also accepts
+        // e.g. Arabic-Indic digits, which no terminal sends
+        // and no other parser in the crate accepts.
+        if !ch.is_ascii_digit() {
+            return Err(SgrError::BadCharacter);
+        }
+        let digit = ch as u32 - '0' as u32;
         value = value
             .checked_mul(10)
             .and_then(|v| v.checked_add(digit))
@@ -322,17 +331,19 @@ fn read_color(raw: &[RawParam], i: usize) -> Result<(Color, usize), SgrError> {
         let rest = &first.subs[1..];
         return Ok((color_from_parts(mode, rest)?, 1));
     }
-    // Semicolon form consumes following parameters.
-    let mode = raw
-        .get(i + 1)
-        .and_then(|p| p.head)
-        .ok_or(SgrError::TruncatedColor)?;
+    // Semicolon form consumes following parameters, which
+    // must be plain values: `38;5:9;1` is not a colour.
+    let plain = |idx: usize| -> Result<u32, SgrError> {
+        let param = raw.get(idx).ok_or(SgrError::TruncatedColor)?;
+        if !param.subs.is_empty() {
+            return Err(SgrError::BadCharacter);
+        }
+        param.head.ok_or(SgrError::TruncatedColor)
+    };
+    let mode = plain(i + 1)?;
     match mode {
         5 => {
-            let n = raw
-                .get(i + 2)
-                .and_then(|p| p.head)
-                .ok_or(SgrError::TruncatedColor)?;
+            let n = plain(i + 2)?;
             if n > 255 {
                 return Err(SgrError::ComponentTooLarge);
             }
@@ -341,10 +352,7 @@ fn read_color(raw: &[RawParam], i: usize) -> Result<(Color, usize), SgrError> {
         2 => {
             let mut comps = [0u8; 3];
             for (k, slot) in comps.iter_mut().enumerate() {
-                let v = raw
-                    .get(i + 2 + k)
-                    .and_then(|p| p.head)
-                    .ok_or(SgrError::TruncatedColor)?;
+                let v = plain(i + 2 + k)?;
                 if v > 255 {
                     return Err(SgrError::ComponentTooLarge);
                 }
@@ -359,6 +367,9 @@ fn read_color(raw: &[RawParam], i: usize) -> Result<(Color, usize), SgrError> {
 fn color_from_parts(mode: u32, rest: &[Option<u32>]) -> Result<Color, SgrError> {
     match mode {
         5 => {
+            if rest.len() != 1 {
+                return Err(SgrError::TruncatedColor);
+            }
             let n = rest
                 .first()
                 .copied()
@@ -372,10 +383,21 @@ fn color_from_parts(mode: u32, rest: &[Option<u32>]) -> Result<Color, SgrError> 
         2 => {
             // Optional colour-space id: `38:2::R:G:B` (empty slot)
             // or `38:2:0:R:G:B`; bare `38:2:R:G:B` also occurs.
-            let comps: &[Option<u32>] = if rest.len() >= 4 {
-                &rest[rest.len() - 3..]
-            } else {
-                rest
+            // Exactly R:G:B, or colour-space slot + R:G:B.
+            // More fields is malformed, not "take the last
+            // three and ignore the evidence".
+            let comps: &[Option<u32>] = match rest.len() {
+                3 => rest,
+                4 => {
+                    // Colour-space id must be empty or 0; a
+                    // nonzero id names a space we do not model,
+                    // not decoration to skip (proof 12).
+                    if !matches!(rest[0], None | Some(0)) {
+                        return Err(SgrError::TruncatedColor);
+                    }
+                    &rest[1..]
+                }
+                _ => return Err(SgrError::TruncatedColor),
             };
             if comps.len() != 3 {
                 return Err(SgrError::TruncatedColor);
@@ -403,17 +425,29 @@ pub fn parse_params(params: &str) -> Result<Vec<SgrOp>, SgrError> {
     while i < raw.len() {
         let code = raw[i].head.unwrap_or(0);
         let subs = &raw[i].subs;
+        // Colon sub-parameters are defined for underline
+        // style (4) and extended colours (38/48/58) only.
+        // Elsewhere they are malformed, not decoration to
+        // strip: `1:31` is not bold, `:31` is not reset.
+        if !subs.is_empty() && !matches!(code, 4 | 38 | 48 | 58) {
+            return Err(SgrError::BadCharacter);
+        }
+        if raw[i].head.is_none() && !subs.is_empty() {
+            return Err(SgrError::BadCharacter);
+        }
         let op = match code {
             0 => SgrOp::Reset,
             1 => SgrOp::Bold(true),
             2 => SgrOp::Dim(true),
             3 => SgrOp::Italic(true),
             4 => {
+                if subs.len() > 1 {
+                    return Err(SgrError::BadCharacter);
+                }
                 let style = match subs.first() {
                     None => Underline::Single,
-                    Some(v) => {
-                        Underline::from_subparam(v.unwrap_or(1)).ok_or(SgrError::BadCharacter)?
-                    }
+                    Some(Some(v)) => Underline::from_subparam(*v).ok_or(SgrError::BadCharacter)?,
+                    Some(None) => return Err(SgrError::BadCharacter),
                 };
                 SgrOp::Underline(style)
             }
@@ -1034,5 +1068,37 @@ mod tests {
         let s = summary(&state("1;38;2;1;2;3"), ColorDepth::Truecolor);
         assert!(s.contains("2 active"));
         assert!(!s.contains("1;2;3"));
+    }
+    #[test]
+    fn hostile_spellings_are_refused_not_reinterpreted() {
+        for bad in [
+            "\u{663}\u{661}", // Arabic-Indic "31"
+            "1:31",           // sub-params on bold
+            ":31",            // empty head with subs is not reset
+            "0:1",
+            "31:5",
+            "4:3:99",         // extra underline sub-param
+            "4:",             // empty underline style
+            "38:5:9:99",      // extra colour field
+            "38:2:0:1:2:3:4", // colour-space + 4 components
+            "38;5:9;1",       // subs inside semicolon colour
+            "38;2;1;2;3:4",
+            "+31",
+            " 31",
+            "31 ",
+        ] {
+            assert!(parse_params(bad).is_err(), "{bad:?}");
+        }
+        // The defined spellings still parse.
+        assert!(parse_params("4:3").is_ok());
+        assert!(parse_params("38:2::10:20:30").is_ok());
+        assert!(parse_params("38:2:0:10:20:30").is_ok());
+        assert!(parse_params("38;2;10;20;30").is_ok());
+        // apply() folds every op, not a silent prefix.
+        let mut attrs = Attrs::default();
+        let mut ops = vec![SgrOp::Bold(true); MAX_PARAMS + 5];
+        ops.push(SgrOp::Italic(true));
+        attrs.apply(&ops);
+        assert!(attrs.bold && attrs.italic);
     }
 }

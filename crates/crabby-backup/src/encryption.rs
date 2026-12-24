@@ -27,8 +27,12 @@
 //!
 //! Honest limits: PBKDF2 is not memory-hard (no audited pure-Rust
 //! Argon2 in the tree yet — ADR 0002 process applies before adding
-//! one); the password is the whole security boundary, there is no
-//! recovery key. Key material is overwritten best-effort after use
+//! one); in v1 the password is the whole security boundary and
+//! there is no recovery key or rotation short of re-encrypting.
+//! New seals should use the v2 envelope format in
+//! [`crate::envelope`] (per-envelope DEK, password + optional
+//! recovery-key slots, re-wrap rotation, authenticated snapshot
+//! metadata); v1 stays readable here. Key material is overwritten best-effort after use
 //! (the compiler may still copy it; this is hygiene, not a proof).
 
 use std::fs;
@@ -56,7 +60,7 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T> {
 }
 
 /// PBKDF2-HMAC-SHA256, 32-byte output (one block is all we need).
-fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+pub(crate) fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
     // HMAC with precomputed pad states (cloned per iteration) over
     // foundation's audited SHA-256; identical output to calling
     // hmac_sha256 each round, without re-hashing the pads 600k times.
