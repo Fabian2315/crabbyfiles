@@ -570,11 +570,37 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 /// Decode macOS `NSFilenamesPboardType`. Only `<string>` entries
 /// inside the top array are read; entities are unescaped.
 pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
-    if !text.contains("<plist") || !text.contains("<array") {
+    if !text.contains("<plist") {
         return None;
     }
+    // Scope the scan to the top array's content: `<string>`
+    // elements elsewhere in the document (a dict before the
+    // array, trailing markup after `</array>`) are not filename
+    // entries and must not be harvested as paths. A self-closing
+    // `<array/>` has no entries. A missing `</array>` is
+    // truncated damage; complete entries before it still count,
+    // as with the other decoders.
+    let mut search = text;
+    let array_content = loop {
+        let start = search.find("<array")?;
+        let after_name = &search[start + "<array".len()..];
+        // `<arrayx>` is a different element, not the top array.
+        if !after_name.starts_with(['>', '/', ' ', '\t', '\r', '\n']) {
+            search = after_name;
+            continue;
+        }
+        let tag_end = after_name.find('>')?;
+        if after_name[..tag_end].trim_end().ends_with('/') {
+            break "";
+        }
+        let content = &after_name[tag_end + 1..];
+        break match content.find("</array>") {
+            Some(end) => &content[..end],
+            None => content,
+        };
+    };
     let mut out = FileClipboard::new(ClipboardFormat::MacFilenamesPlist);
-    let mut rest = text;
+    let mut rest = array_content;
     while let Some(start) = rest.find("<string>") {
         rest = &rest[start + "<string>".len()..];
         let Some(end) = rest.find("</string>") else {
@@ -1239,6 +1265,26 @@ mod tests {
         assert_eq!(parsed.paths, src);
         assert_eq!(parsed.format, ClipboardFormat::MacFilenamesPlist);
         assert!(decode_mac_filenames_plist("not a plist").is_none());
+    }
+
+    #[test]
+    fn seeded_mac_plist_strings_outside_top_array_are_not_paths() {
+        // Only `<string>` entries inside the top array are
+        // filenames. Strings elsewhere in the document (a dict
+        // before the array, trailing markup after `</array>`, or
+        // any string when the array is empty/self-closing) are
+        // not entries and must not be harvested as paths.
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                    <plist version=\"1.0\">\n\
+                    <dict><key>note</key><string>/before.txt</string></dict>\n\
+                    <array>\n<string>/real.txt</string>\n</array>\n\
+                    <string>/after.txt</string>\n</plist>\n";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/real.txt"]));
+        let empty = "<plist version=\"1.0\"><array/> \
+                     <string>/evil.txt</string></plist>";
+        let parsed = decode_mac_filenames_plist(empty).unwrap();
+        assert!(parsed.paths.is_empty(), "got {:?}", parsed.paths);
     }
 
     #[test]
