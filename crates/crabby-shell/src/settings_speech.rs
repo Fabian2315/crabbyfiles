@@ -980,7 +980,7 @@ mod proof23_tests {
 mod proof25_tests {
     use super::*;
     #[test]
-    fn proof25_enable_requires_valid_profile_and_first_valid_scalar() {
+    fn proof25_enable_requires_valid_profile_and_invalid_first_scalar_claims() {
         let profile = SpeechProfile {
             name: "Sam".into(),
             language_tag: "EN".into(),
@@ -999,11 +999,15 @@ mod proof25_tests {
         s.active_profile = Some("Sam".into());
         assert!(s.set_enabled(true).is_err());
         assert!(!s.enabled);
-        // First VALID scalar wins; garbage must not block it.
+        // Landing chief-call: main's proof14/15 fail-safe
+        // supersedes proof25 first-valid-wins — an invalid
+        // first scalar still claims the key, so the later
+        // duplicate cannot drop push-to-talk and the
+        // protective default stands.
         let (parsed, skipped) =
             SpeechSettings::from_text("speech.push_to_talk=banana\nspeech.push_to_talk=false\n")
                 .unwrap();
-        assert!(!parsed.push_to_talk);
-        assert_eq!(skipped, 1);
+        assert!(parsed.push_to_talk);
+        assert_eq!(skipped, 2);
     }
 }

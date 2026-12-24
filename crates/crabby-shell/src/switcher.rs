@@ -2317,6 +2317,7 @@ mod proof25_tests {
             title: "T".into(),
             app: "A".into(),
             workspace: None,
+            sticky: false,
             minimized: false,
             urgent: false,
             group_ids: vec![],
