@@ -1468,6 +1468,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut jpeg_lossless_tag, mut jpeg_table_tag) = (false, false);
         let mut jpeg_component_counts: Vec<u64> = Vec::new();
         let mut jpeg_tables: Vec<(u16, Vec<u32>)> = Vec::new();
+        let mut jpeg_tables_stated = false;
         for i in 0..count {
             let entry = at + 2 + 12 * i;
             let tag = u16_at(entry);
@@ -1633,6 +1634,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0158
                     | 0x0159
                     | 0x015A
+                    | 0x015B
                     | 0x015F
                     | 0x0200
                     | 0x0201
@@ -2236,6 +2238,59 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     ty == 3 && n == 1 && short1(value) <= 1
                 }
                 0x015F => ty == 3 && n == 1 && short1(value) <= 1,
+                // JPEGTables: BYTE/UNDEFINED bytes
+                // stating an abbreviated JPEG stream
+                // -- SOI, whole table segments only
+                // (DQT/DHT/DAC/DRI), EOI -- spliced
+                // into compression-7 segments that
+                // omit their tables; the Compression
+                // agreement is checked below.
+                0x015B => {
+                    jpeg_tables_stated = true;
+                    matches!(ty, 1 | 7) && {
+                        let body = value
+                            .strip_prefix(&[0xFF, 0xD8])
+                            .and_then(|b| b.strip_suffix(&[0xFF, 0xD9]));
+                        match body {
+                            Some(body) if !body.is_empty() => {
+                                let mut at = 0usize;
+                                let mut whole = true;
+                                while at < body.len() {
+                                    if body[at] != 0xFF {
+                                        whole = false;
+                                        break;
+                                    }
+                                    let mut marker_at = at + 1;
+                                    while body.get(marker_at) == Some(&0xFF) {
+                                        marker_at += 1;
+                                    }
+                                    let Some(&marker) = body.get(marker_at) else {
+                                        whole = false;
+                                        break;
+                                    };
+                                    if !matches!(marker, 0xDB | 0xC4 | 0xCC | 0xDD) {
+                                        whole = false;
+                                        break;
+                                    }
+                                    let (Some(&hi), Some(&lo)) =
+                                        (body.get(marker_at + 1), body.get(marker_at + 2))
+                                    else {
+                                        whole = false;
+                                        break;
+                                    };
+                                    let len = u16::from_be_bytes([hi, lo]) as usize;
+                                    if len < 2 || marker_at + 1 + len > body.len() {
+                                        whole = false;
+                                        break;
+                                    }
+                                    at = marker_at + 1 + len;
+                                }
+                                whole && at == body.len()
+                            }
+                            _ => false,
+                        }
+                    }
+                }
                 // JPEGProc: the JPEG process, 1 baseline
                 // sequential or 14 lossless sequential.
                 0x0200 => {
@@ -2949,6 +3004,13 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // tags the baseline process (1). Any one
         // alone states as before.
         if jpeg_tag && compression == Some(1) {
+            return false;
+        }
+        // JPEGTables states compression 7, which
+        // this profile does not state: beside a
+        // stated Compression (1 or 6) it contradicts
+        // it. Alone it states as above.
+        if jpeg_tables_stated && compression.is_some() {
             return false;
         }
         if (jpeg_lossless_tag && jpeg_proc == Some(1)) || (jpeg_table_tag && jpeg_proc == Some(14))
@@ -4651,7 +4713,8 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// what they mean, but an element carrying a
 /// defined tag type signature states that type's
 /// form (XYZ/sig/dtim, the fixed-point arrays,
-/// text/desc/mluc, data, curv/para); only an
+/// text/desc/mluc, data, curv/para, dict, psei,
+/// mft1/mft2 with no channel agreement); only an
 /// undefined element type is opaque beyond its
 /// trailing-space-padded signature.
 fn icc_tag_element_exact(
@@ -4994,6 +5057,199 @@ fn icc_tag_element_exact(
             None
         }
     };
+    // lut8/lut16 (mft1/mft2), wherever stated: the
+    // transform tags state their channel counts
+    // (`expected`); a private tag states no
+    // direction and agrees with nothing.
+    let mft_exact = |expected: Option<(u8, u8)>| -> bool {
+        // lut8/lut16: channel counts, grid
+        // points, a 3x3 matrix, then input
+        // tables, CLUT, and output tables of
+        // exactly the stated size.
+        if element.len() < 48 || element[11] != 0 {
+            return false;
+        }
+        let (inputs, outputs, grid) = (element[8] as u64, element[9] as u64, element[10] as u64);
+        if inputs == 0 || inputs > 15 || outputs == 0 || outputs > 15 || grid < 2 {
+            return false;
+        }
+        if let Some((want_in, want_out)) = expected {
+            if inputs != want_in as u64 || outputs != want_out as u64 {
+                return false;
+            }
+        }
+        let Some(clut) = grid
+            .checked_pow(inputs as u32)
+            .and_then(|cells| cells.checked_mul(outputs))
+        else {
+            return false;
+        };
+        let total = if kind == b"mft1" {
+            48 + 256 * inputs + clut + 256 * outputs
+        } else {
+            if element.len() < 52 {
+                return false;
+            }
+            let in_entries = u16::from_be_bytes(element[48..50].try_into().unwrap()) as u64;
+            let out_entries = u16::from_be_bytes(element[50..52].try_into().unwrap()) as u64;
+            if in_entries == 0 || out_entries == 0 {
+                return false;
+            }
+            52 + 2 * in_entries * inputs + 2 * clut + 2 * out_entries * outputs
+        };
+        total == element.len() as u64
+    };
+    // profileSequenceIdentifierType (psei),
+    // wherever stated: psid, or a private tag.
+    let psei_exact = || -> bool {
+        // profileSequenceIdentifierTag: a psei
+        // element stating a count, then that many
+        // entries of a 16-byte profile ID and an
+        // mluc profile description, consumed whole.
+        if kind != b"psei" || element.len() < 12 {
+            return false;
+        }
+        let count = u32_at(8) as usize;
+        if count == 0 {
+            return false;
+        }
+        let mut at = 12usize;
+        for _ in 0..count {
+            if at.checked_add(16).is_none_or(|end| end > element.len()) {
+                return false;
+            }
+            at += 16;
+            let Some(len) = mluc_len(at) else {
+                return false;
+            };
+            at += len;
+        }
+        at == element.len()
+    };
+    // dictType, wherever stated: meta, or a
+    // private tag.
+    let dict_exact = || -> bool {
+        // Metadata tag: a dict element stating at
+        // least one record of 16, 24, or 32 bytes,
+        // each record holding name/value (and, at
+        // the larger sizes, display name/value)
+        // offset+size pairs. A name/value string
+        // is stated whole past the record table
+        // inside the element, on a four-byte
+        // boundary, as UTF-16BE text (even size,
+        // well-formed surrogate pairs, no NUL or
+        // control unit but a newline, as in mluc
+        // strings), and each name is unique; a
+        // display pair is either unstated (offset
+        // and size zero) or states an exact mluc
+        // structure whole on a four-byte boundary
+        // (signature and reserved bytes included).
+        // Stated ranges overlap only as exact
+        // aliases, as mluc strings do, and bytes
+        // past the record table outside every
+        // stated range are zero padding.
+        if kind != b"dict" || element.len() < 16 {
+            return false;
+        }
+        let (count, record_size) = (u32_at(8) as usize, u32_at(12) as usize);
+        if count == 0 || !matches!(record_size, 16 | 24 | 32) {
+            return false;
+        }
+        let Some(table_end) = count
+            .checked_mul(record_size)
+            .and_then(|bytes| 16usize.checked_add(bytes))
+            .filter(|end| *end <= element.len())
+        else {
+            return false;
+        };
+        let utf16_exact = |string: &[u8]| {
+            if string.len() % 2 != 0 {
+                return false;
+            }
+            let mut units = string
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]));
+            while let Some(unit) = units.next() {
+                match unit {
+                    0xD800..=0xDBFF => {
+                        if !matches!(units.next(), Some(0xDC00..=0xDFFF)) {
+                            return false;
+                        }
+                    }
+                    0xDC00..=0xDFFF => return false,
+                    0 | 0x7F => return false,
+                    unit if unit < 0x20 && unit != 0x0A => return false,
+                    _ => {}
+                }
+            }
+            true
+        };
+        let names: Vec<&[u8]> = (0..count)
+            .filter_map(|i| {
+                let at = 16 + i * record_size;
+                let offset = u32_at(at) as usize;
+                let size = u32_at(at + 4) as usize;
+                offset
+                    .checked_add(size)
+                    .filter(|end| *end <= element.len())
+                    .map(|end| &element[offset..end])
+            })
+            .collect();
+        let ranges: Vec<(usize, usize)> = (0..count)
+            .flat_map(|i| {
+                let at = 16 + i * record_size;
+                (0..record_size / 8).filter_map(move |pair| {
+                    let offset = u32_at(at + 8 * pair) as usize;
+                    let size = u32_at(at + 8 * pair + 4) as usize;
+                    if pair >= 2 && offset == 0 && size == 0 {
+                        return None;
+                    }
+                    offset
+                        .checked_add(size)
+                        .filter(|end| *end <= element.len())
+                        .map(|end| (offset, end))
+                })
+            })
+            .collect();
+        names.len() == count
+            && names
+                .iter()
+                .enumerate()
+                .all(|(i, name)| !names[i + 1..].contains(name))
+            && ranges.iter().enumerate().all(|(i, a)| {
+                ranges[i + 1..]
+                    .iter()
+                    .all(|b| a == b || a.1 <= b.0 || b.1 <= a.0)
+            })
+            && (table_end..element.len()).all(|at| {
+                element[at] == 0
+                    || ranges
+                        .iter()
+                        .any(|(start, stop)| (*start..*stop).contains(&at))
+            })
+            && (0..count).all(|i| {
+                let at = 16 + i * record_size;
+                (0..record_size / 8).all(|pair| {
+                    let offset = u32_at(at + 8 * pair) as usize;
+                    let size = u32_at(at + 8 * pair + 4) as usize;
+                    (pair >= 2 && offset == 0 && size == 0)
+                        || (size > 0
+                            && offset >= table_end
+                            && offset.checked_add(size).is_some_and(|end| {
+                                end <= element.len()
+                                    && offset % 4 == 0
+                                    && if pair >= 2 {
+                                        size >= 16
+                                            && &element[offset..offset + 4] == b"mluc"
+                                            && element[offset + 4..offset + 8] == [0; 4]
+                                            && mluc_exact(&element[offset..end])
+                                    } else {
+                                        utf16_exact(&element[offset..end])
+                                    }
+                            }))
+                })
+            })
+    };
     match sig {
         b"desc" => match kind {
             b"mluc" => mluc_exact(element),
@@ -5239,46 +5495,7 @@ fn icc_tag_element_exact(
                 false
             }
             b"mBA " if matches!(sig, b"A2B0" | b"A2B1" | b"A2B2" | b"gamt") => false,
-            b"mft1" | b"mft2" => {
-                // lut8/lut16: channel counts, grid
-                // points, a 3x3 matrix, then input
-                // tables, CLUT, and output tables of
-                // exactly the stated size.
-                if element.len() < 48 || element[11] != 0 {
-                    return false;
-                }
-                let (inputs, outputs, grid) =
-                    (element[8] as u64, element[9] as u64, element[10] as u64);
-                if inputs == 0 || inputs > 15 || outputs == 0 || outputs > 15 || grid < 2 {
-                    return false;
-                }
-                if let Some((want_in, want_out)) = expected {
-                    if inputs != want_in as u64 || outputs != want_out as u64 {
-                        return false;
-                    }
-                }
-                let Some(clut) = grid
-                    .checked_pow(inputs as u32)
-                    .and_then(|cells| cells.checked_mul(outputs))
-                else {
-                    return false;
-                };
-                let total = if kind == b"mft1" {
-                    48 + 256 * inputs + clut + 256 * outputs
-                } else {
-                    if element.len() < 52 {
-                        return false;
-                    }
-                    let in_entries = u16::from_be_bytes(element[48..50].try_into().unwrap()) as u64;
-                    let out_entries =
-                        u16::from_be_bytes(element[50..52].try_into().unwrap()) as u64;
-                    if in_entries == 0 || out_entries == 0 {
-                        return false;
-                    }
-                    52 + 2 * in_entries * inputs + 2 * clut + 2 * out_entries * outputs
-                };
-                total == element.len() as u64
-            }
+            b"mft1" | b"mft2" => mft_exact(expected),
             b"mAB " | b"mBA " => {
                 let to_pcs = kind == b"mAB ";
                 let (inputs, outputs) = (element[8], element[9]);
@@ -5426,31 +5643,7 @@ fn icc_tag_element_exact(
             }
             _ => false,
         },
-        b"psid" => {
-            // profileSequenceIdentifierTag: a psei
-            // element stating a count, then that many
-            // entries of a 16-byte profile ID and an
-            // mluc profile description, consumed whole.
-            if kind != b"psei" || element.len() < 12 {
-                return false;
-            }
-            let count = u32_at(8) as usize;
-            if count == 0 {
-                return false;
-            }
-            let mut at = 12usize;
-            for _ in 0..count {
-                if at.checked_add(16).is_none_or(|end| end > element.len()) {
-                    return false;
-                }
-                at += 16;
-                let Some(len) = mluc_len(at) else {
-                    return false;
-                };
-                at += len;
-            }
-            at == element.len()
-        }
+        b"psid" => psei_exact(),
         b"pseq" => {
             if kind != b"pseq" || element.len() < 12 {
                 return false;
@@ -5672,128 +5865,7 @@ fn icc_tag_element_exact(
             kind == sig
         }
         b"crdi" => kind == b"text" && text_exact(element),
-        b"meta" => {
-            // Metadata tag: a dict element stating at
-            // least one record of 16, 24, or 32 bytes,
-            // each record holding name/value (and, at
-            // the larger sizes, display name/value)
-            // offset+size pairs. A name/value string
-            // is stated whole past the record table
-            // inside the element, on a four-byte
-            // boundary, as UTF-16BE text (even size,
-            // well-formed surrogate pairs, no NUL or
-            // control unit but a newline, as in mluc
-            // strings), and each name is unique; a
-            // display pair is either unstated (offset
-            // and size zero) or states an exact mluc
-            // structure whole on a four-byte boundary
-            // (signature and reserved bytes included).
-            // Stated ranges overlap only as exact
-            // aliases, as mluc strings do, and bytes
-            // past the record table outside every
-            // stated range are zero padding.
-            if kind != b"dict" || element.len() < 16 {
-                return false;
-            }
-            let (count, record_size) = (u32_at(8) as usize, u32_at(12) as usize);
-            if count == 0 || !matches!(record_size, 16 | 24 | 32) {
-                return false;
-            }
-            let Some(table_end) = count
-                .checked_mul(record_size)
-                .and_then(|bytes| 16usize.checked_add(bytes))
-                .filter(|end| *end <= element.len())
-            else {
-                return false;
-            };
-            let utf16_exact = |string: &[u8]| {
-                if string.len() % 2 != 0 {
-                    return false;
-                }
-                let mut units = string
-                    .chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]));
-                while let Some(unit) = units.next() {
-                    match unit {
-                        0xD800..=0xDBFF => {
-                            if !matches!(units.next(), Some(0xDC00..=0xDFFF)) {
-                                return false;
-                            }
-                        }
-                        0xDC00..=0xDFFF => return false,
-                        0 | 0x7F => return false,
-                        unit if unit < 0x20 && unit != 0x0A => return false,
-                        _ => {}
-                    }
-                }
-                true
-            };
-            let names: Vec<&[u8]> = (0..count)
-                .filter_map(|i| {
-                    let at = 16 + i * record_size;
-                    let offset = u32_at(at) as usize;
-                    let size = u32_at(at + 4) as usize;
-                    offset
-                        .checked_add(size)
-                        .filter(|end| *end <= element.len())
-                        .map(|end| &element[offset..end])
-                })
-                .collect();
-            let ranges: Vec<(usize, usize)> = (0..count)
-                .flat_map(|i| {
-                    let at = 16 + i * record_size;
-                    (0..record_size / 8).filter_map(move |pair| {
-                        let offset = u32_at(at + 8 * pair) as usize;
-                        let size = u32_at(at + 8 * pair + 4) as usize;
-                        if pair >= 2 && offset == 0 && size == 0 {
-                            return None;
-                        }
-                        offset
-                            .checked_add(size)
-                            .filter(|end| *end <= element.len())
-                            .map(|end| (offset, end))
-                    })
-                })
-                .collect();
-            names.len() == count
-                && names
-                    .iter()
-                    .enumerate()
-                    .all(|(i, name)| !names[i + 1..].contains(name))
-                && ranges.iter().enumerate().all(|(i, a)| {
-                    ranges[i + 1..]
-                        .iter()
-                        .all(|b| a == b || a.1 <= b.0 || b.1 <= a.0)
-                })
-                && (table_end..element.len()).all(|at| {
-                    element[at] == 0
-                        || ranges
-                            .iter()
-                            .any(|(start, stop)| (*start..*stop).contains(&at))
-                })
-                && (0..count).all(|i| {
-                    let at = 16 + i * record_size;
-                    (0..record_size / 8).all(|pair| {
-                        let offset = u32_at(at + 8 * pair) as usize;
-                        let size = u32_at(at + 8 * pair + 4) as usize;
-                        (pair >= 2 && offset == 0 && size == 0)
-                            || (size > 0
-                                && offset >= table_end
-                                && offset.checked_add(size).is_some_and(|end| {
-                                    end <= element.len()
-                                        && offset % 4 == 0
-                                        && if pair >= 2 {
-                                            size >= 16
-                                                && &element[offset..offset + 4] == b"mluc"
-                                                && element[offset + 4..offset + 8] == [0; 4]
-                                                && mluc_exact(&element[offset..end])
-                                        } else {
-                                            utf16_exact(&element[offset..end])
-                                        }
-                                }))
-                    })
-                })
-        }
+        b"meta" => dict_exact(),
         b"ps2i" => {
             // PostScript rendering intent: a sig
             // element stating one of the four
@@ -5826,7 +5898,11 @@ fn icc_tag_element_exact(
         // a real date/time, the fixed-point array
         // types whole values, text/desc/mluc their
         // text forms, dataType its ASCII/binary
-        // flag, and curv/para their curve forms.
+        // flag, curv/para their curve forms, dict
+        // its records, psei its profile IDs with
+        // descriptions, and mft1/mft2 their LUT
+        // tables/CLUT (no channel agreement: a
+        // private tag states no direction).
         // Only an undefined element type is opaque
         // beyond its trailing-space-padded signature.
         _ => match kind {
@@ -5876,6 +5952,9 @@ fn icc_tag_element_exact(
                     && (u32_at(8) != 1 || element[12..14] != [0, 0])
             }
             b"para" => para_size(element) == Some(element.len()),
+            b"dict" => dict_exact(),
+            b"psei" => psei_exact(),
+            b"mft1" | b"mft2" => mft_exact(None),
             _ => {
                 kind[0] != b' '
                     && kind.iter().all(|b| (0x20..=0x7E).contains(b))
@@ -36644,5 +36723,345 @@ mod proof223b_tests {
             bad.is_empty(),
             "PNG eXIf JPEG table/lossless cases wrong: {bad:?}"
         );
+    }
+
+    #[test]
+    fn proof283_heif_icc_private_dict_psei_mft() {
+        // A private tag carrying a defined element
+        // type states that type's form (proof282):
+        // dictType as meta states it (records of
+        // name/value offset+size pairs, display
+        // pairs unstated or whole mluc, strings
+        // whole past the table, names unique, zero
+        // padding outside stated ranges),
+        // profileSequenceIdentifierType (psei) as
+        // psid states it (a count of 16-byte profile
+        // IDs with mluc descriptions, consumed
+        // whole), and lut8/lut16 (mft1/mft2) as the
+        // transform tags state them (channel counts
+        // 1..=15, grid at least 2, tables and CLUT
+        // of exactly the stated size) -- with no
+        // channel agreement, since a private tag
+        // states no direction.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.push((b"zzzz", element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let dict = |count: u32, record_size: u32, records: &[&[(u32, u32)]], tail: &[u8]| {
+            let mut e = b"dict".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&count.to_be_bytes());
+            e.extend_from_slice(&record_size.to_be_bytes());
+            for record in records {
+                for (offset, size) in *record {
+                    e.extend_from_slice(&offset.to_be_bytes());
+                    e.extend_from_slice(&size.to_be_bytes());
+                }
+            }
+            e.extend_from_slice(tail);
+            e
+        };
+        let psei = |entries: usize| {
+            let mut e = b"psei".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&(entries as u32).to_be_bytes());
+            for i in 0..entries {
+                e.extend_from_slice(&[7 + i as u8; 16]);
+                e.extend_from_slice(&p234_mluc());
+            }
+            e
+        };
+        for (element, label) in [
+            (
+                dict(1, 16, &[&[(32, 4), (36, 4)]], b"namevalu"),
+                "pin: private dict one record",
+            ),
+            (
+                dict(1, 24, &[&[(40, 4), (44, 4), (0, 0)]], b"namevalu"),
+                "pin: private dict display unstated",
+            ),
+            (
+                dict(
+                    1,
+                    24,
+                    &[&[(40, 4), (44, 4), (48, 32)]],
+                    &[b"namevalu".as_slice(), &p234_mluc()].concat(),
+                ),
+                "pin: private dict display name",
+            ),
+            (psei(1), "pin: private psei one entry"),
+            (psei(2), "pin: private psei two entries"),
+            (p236_mft2(3, 3), "pin: private mft2 3x3"),
+            (p236_mft2(1, 1), "pin: private mft2 1x1"),
+            (p236_mft1(3, 3, 2), "pin: private mft1 3x3"),
+            (p236_mft1(1, 4, 2), "pin: private mft1 1x4"),
+        ] {
+            add(&extra(element), true, label);
+        }
+        let mut psei_count_two = psei(1);
+        psei_count_two[8..12].copy_from_slice(&2u32.to_be_bytes());
+        let mut psei_trailing = psei(1);
+        psei_trailing.extend_from_slice(&[0; 4]);
+        let mut psei_bad_desc = psei(1);
+        psei_bad_desc[28..32].copy_from_slice(b"text");
+        let mut psei_truncated = psei(1);
+        psei_truncated.truncate(20);
+        let mut mft2_inputs_zero = p236_mft2(3, 3);
+        mft2_inputs_zero[8] = 0;
+        let mut mft2_outputs_16 = p236_mft2(3, 3);
+        mft2_outputs_16[9] = 16;
+        let mut mft2_grid_one = p236_mft2(3, 3);
+        mft2_grid_one[10] = 1;
+        let mut mft2_reserved = p236_mft2(3, 3);
+        mft2_reserved[11] = 1;
+        let mut mft2_in_entries_zero = p236_mft2(3, 3);
+        mft2_in_entries_zero[48..50].copy_from_slice(&0u16.to_be_bytes());
+        let mut mft2_truncated = p236_mft2(3, 3);
+        mft2_truncated.truncate(mft2_truncated.len() - 4);
+        let mut mft2_trailing = p236_mft2(3, 3);
+        mft2_trailing.extend_from_slice(&[0; 4]);
+        let mut mft1_grid_one = p236_mft1(3, 3, 2);
+        mft1_grid_one[10] = 1;
+        let mut mft1_truncated = p236_mft1(3, 3, 2);
+        mft1_truncated.truncate(mft1_truncated.len() - 4);
+        for (element, label) in [
+            (dict(0, 16, &[], b""), "private dict count zero"),
+            (
+                dict(1, 20, &[&[(36, 4), (40, 4), (0, 0)]], b"namevalu"),
+                "private dict record size 20",
+            ),
+            (
+                dict(1, 16, &[&[(16, 4), (36, 4)]], b"namevalu"),
+                "private dict name in record table",
+            ),
+            (
+                dict(1, 16, &[&[(32, 100), (36, 4)]], b"namevalu"),
+                "private dict name past element",
+            ),
+            (
+                dict(
+                    2,
+                    16,
+                    &[&[(48, 4), (52, 4)], &[(48, 4), (56, 4)]],
+                    b"namevalu1234",
+                ),
+                "private dict duplicate names",
+            ),
+            (
+                dict(1, 16, &[&[(36, 4), (40, 4)]], b"\x01\0\0\0namevalu"),
+                "private dict nonzero padding",
+            ),
+            (
+                dict(1, 24, &[&[(40, 4), (44, 4), (48, 0)]], b"namevalu"),
+                "private dict display half-stated",
+            ),
+            (
+                dict(1, 16, &[&[(32, 3), (36, 4)]], b"namevalu"),
+                "private dict odd-size name",
+            ),
+            (psei(0), "private psei count zero"),
+            (psei_count_two, "private psei count past entries"),
+            (psei_trailing, "private psei trailing bytes"),
+            (psei_bad_desc, "private psei description not mluc"),
+            (psei_truncated, "private psei profile ID truncated"),
+            (mft2_inputs_zero, "private mft2 inputs zero"),
+            (mft2_outputs_16, "private mft2 outputs 16"),
+            (mft2_grid_one, "private mft2 grid one"),
+            (mft2_reserved, "private mft2 reserved byte"),
+            (mft2_in_entries_zero, "private mft2 input entries zero"),
+            (mft2_truncated, "private mft2 truncated"),
+            (mft2_trailing, "private mft2 trailing bytes"),
+            (mft1_grid_one, "private mft1 grid one"),
+            (mft1_truncated, "private mft1 truncated"),
+        ] {
+            add(&extra(element), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC private dict/psei/mft cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof283_png_exif_jpeg_tables_tag() {
+        // JPEGTables (0x015B, between Indexed and
+        // OPIProxy): BYTE/UNDEFINED bytes stating an
+        // abbreviated JPEG stream -- SOI, whole table
+        // segments only (DQT/DHT/DAC/DRI), EOI -- for
+        // compression-7 segments that omit their
+        // tables, so beside a stated Compression it
+        // states neither uncompressed (1) nor the
+        // interchange JPEG (6). It states in the main
+        // IFD, as the other JPEG tags do (proof282).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>]| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d
+        };
+        let exif = |entries: &[Vec<u8>]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd(entries));
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        // SOI, DQT (one 8-bit table), DHT (one table,
+        // two symbols), EOI: 96 bytes.
+        let tables = {
+            let mut t = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+            t.extend_from_slice(&[16u8; 64]);
+            t.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x15, 0x00]);
+            t.extend_from_slice(&[0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            t.extend_from_slice(&[0, 1, 0xFF, 0xD9]);
+            t
+        };
+        let dri_tables = {
+            let mut t = vec![0xFF, 0xD8, 0xFF, 0xDD, 0x00, 0x04, 0x00, 0x08];
+            t.extend_from_slice(&tables[2..]);
+            t
+        };
+        // One-entry IFD0 ends at 26, two-entry at 38.
+        let stated = |ty: u16, bytes: &[u8]| {
+            let mut d = exif(&[entry(0x015B, ty, bytes.len() as u32, 26u32.to_le_bytes())]);
+            d.extend_from_slice(bytes);
+            rgb(d)
+        };
+        add(&stated(7, &tables), true, "pin: JPEGTables UNDEFINED");
+        add(&stated(1, &tables), true, "pin: JPEGTables BYTE");
+        add(&stated(7, &dri_tables), true, "pin: JPEGTables with DRI");
+        let mut no_soi = tables.clone();
+        no_soi[1] = 0xD9;
+        let mut no_eoi = tables.clone();
+        let last = no_eoi.len() - 1;
+        no_eoi[last] = 0xD8;
+        let mut app0 = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00];
+        app0.extend_from_slice(&tables[2..]);
+        let mut sof0 = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x04, 0x00, 0x00];
+        sof0.extend_from_slice(&tables[2..]);
+        let mut overrun = tables.clone();
+        overrun[4..6].copy_from_slice(&0x0400u16.to_be_bytes());
+        let mut short_len = tables.clone();
+        short_len[4..6].copy_from_slice(&1u16.to_be_bytes());
+        let mut garbage = vec![0xFF, 0xD8, 0x00];
+        garbage.extend_from_slice(&tables[2..]);
+        let mut trailing = tables.clone();
+        trailing.push(0);
+        for (png, label) in [
+            (
+                {
+                    let mut d = exif(&[entry(
+                        0x015B,
+                        3,
+                        (tables.len() / 2) as u32,
+                        26u32.to_le_bytes(),
+                    )]);
+                    d.extend_from_slice(&tables);
+                    rgb(d)
+                },
+                "JPEGTables SHORT type",
+            ),
+            (stated(7, &no_soi), "JPEGTables no SOI"),
+            (stated(7, &no_eoi), "JPEGTables no EOI"),
+            (stated(7, &[0xFF, 0xD8, 0xFF, 0xD9]), "JPEGTables no tables"),
+            (stated(7, &app0), "JPEGTables APP0 segment"),
+            (stated(7, &sof0), "JPEGTables SOF0 segment"),
+            (stated(7, &overrun), "JPEGTables segment overrun"),
+            (stated(7, &short_len), "JPEGTables segment length one"),
+            (stated(7, &garbage), "JPEGTables garbage before segment"),
+            (stated(7, &trailing), "JPEGTables trailing byte"),
+        ] {
+            add(&png, false, label);
+        }
+        // Beside a stated Compression: JPEGTables
+        // states compression 7, neither 1 nor 6.
+        for (compression, label) in [
+            (1u16, "JPEGTables beside uncompressed"),
+            (6, "JPEGTables beside interchange JPEG"),
+        ] {
+            let mut d = exif(&[
+                entry(0x0103, 3, 1, sh(compression)),
+                entry(0x015B, 7, tables.len() as u32, 38u32.to_le_bytes()),
+            ]);
+            d.extend_from_slice(&tables);
+            add(&rgb(d), false, label);
+        }
+        // In the Exif IFD: IFD0 ends at 26, the Exif
+        // IFD at 44, the tables past it.
+        let mut d = exif(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())]);
+        d.extend_from_slice(&ifd(&[entry(
+            0x015B,
+            7,
+            tables.len() as u32,
+            44u32.to_le_bytes(),
+        )]));
+        d.extend_from_slice(&tables);
+        add(&rgb(d), false, "JPEGTables in Exif IFD");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf JPEGTables cases wrong: {bad:?}");
     }
 }
