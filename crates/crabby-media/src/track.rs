@@ -2289,13 +2289,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                     // (pq 0/1, tq 0..=3, nonzero
                                     // quantization values), DHT
                                     // whole tables (class 0/1,
-                                    // id 0..=3, at most 256
-                                    // symbols (at least one:
-                                    // DC magnitude categories
-                                    // 0..=11, AC run/size pairs
-                                    // with size 0..=10, size
-                                    // zero only the 0x00/0xF0
-                                    // run-only symbols), code
+                                    // id 0..=3, at least one
+                                    // symbol and at most the
+                                    // class's whole symbol set:
+                                    // twelve DC magnitude
+                                    // categories 0..=11, or the
+                                    // 162 AC run/size symbols
+                                    // (size 0..=10, size zero
+                                    // only the 0x00/0xF0
+                                    // run-only symbols), as the
+                                    // TIFF tables state, code
                                     // counts never
                                     // oversubscribing a canonical
                                     // Huffman code), DRI exactly
@@ -2365,7 +2368,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                                         .map(|(i, c)| u32::from(*c) << (15 - i))
                                                         .sum();
                                                     if symbols == 0
-                                                        || symbols > 256
+                                                        || symbols
+                                                            > if rest[0] >> 4 == 0 {
+                                                                12
+                                                            } else {
+                                                                162
+                                                            }
                                                         || kraft > 0x1_0000
                                                         || rest.len() < 17 + symbols
                                                         || rest[17..17 + symbols].iter().any(
