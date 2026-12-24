@@ -1,0 +1,95 @@
+# macOS unsigned beta builds. Manual dispatch ONLY (Roshan
+# 2026-12-24: build for Mac too, signing later). Does not run
+# on push/PR and does not re-enable any other workflow.
+# Builds suite + 19 standalone .app zips for arm64 (native)
+# and x86_64 (cross target on the arm64 runner), unsigned /
+# unnotarized, with Gatekeeper bypass notes in every zip
+# (packaging/macos/INSTALL-MACOS.md). Optionally attaches
+# zips + SHA256SUMS-macos.txt to an existing release tag.
+name: macOS build (unsigned)
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing release tag to attach assets to (blank = workflow artifacts only)"
+        required: false
+        default: ""
+permissions:
+  contents: write
+jobs:
+  build:
+    name: Build macOS ${{ matrix.arch }}
+    runs-on: macos-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build workspace (release, ${{ matrix.target }})
+        run: cargo build --release --workspace --bins --target ${{ matrix.target }}
+      - name: Package suite + core zips
+        run: |
+          set -eu
+          BIN="target/${{ matrix.target }}/release/crabbyfiles"
+          packaging/macos/package-zip.sh --suite "$BIN" "${{ matrix.arch }}"
+          packaging/macos/package-zip.sh "$BIN" "${{ matrix.arch }}"
+          ls -lh dist/
+      - name: Package 19 standalone app zips
+        run: |
+          set -eu
+          ARCH="${{ matrix.arch }}"
+          BINDIR="target/${{ matrix.target }}/release"
+          mkdir -p dist-standalone
+          # apps/<slug> -> suite-apps.tsv id (editor/viewer/tasks differ)
+          for slug in archive backup browser calculator calendar clipboard clock editor files mail media notes office paint pdf store tasks terminal viewer; do
+            case "$slug" in
+              editor) id=text-editor ;;
+              viewer) id=image-viewer ;;
+              tasks) id=task-manager ;;
+              *) id="$slug" ;;
+            esac
+            stage="dist-standalone/$slug"
+            mkdir -p "$stage"
+            if [ "$slug" = files ]; then
+              packaging/macos/make-app.sh "$BINDIR/crabbyfiles" "$stage"
+            else
+              packaging/macos/make-app.sh --apps="$id" --bin-dir="$BINDIR" --out="$stage" "$BINDIR/crabbyfiles"
+              # make-app always bundles core too; standalone zip keeps only its app
+              rm -rf "$stage/CrabbyFiles.app"
+            fi
+            cp packaging/macos/INSTALL-MACOS.md LICENSE "$stage/"
+            (cd "$stage" && zip -qry "../../dist/crabby-$slug-0.2.0-macos-$ARCH.zip" .)
+            echo "packaged crabby-$slug-0.2.0-macos-$ARCH.zip"
+          done
+          ls -lh dist/
+      - name: Checksums
+        run: |
+          cd dist && shasum -a 256 *.zip > "SHA256SUMS-macos-${{ matrix.arch }}.txt" && cat "SHA256SUMS-macos-${{ matrix.arch }}.txt"
+      - name: GUI smoke (arm64 native only, best-effort)
+        if: matrix.arch == 'arm64'
+        continue-on-error: true
+        run: bash .github/scripts/macos-smoke.sh "target/${{ matrix.target }}/release/crabbyfiles" smoke-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crabby-macos-${{ matrix.arch }}
+          path: dist/*.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crabby-macos-${{ matrix.arch }}-checksums
+          path: dist/SHA256SUMS-macos-${{ matrix.arch }}.txt
+          if-no-files-found: error
+      - name: Attach to release
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ inputs.release_tag }}" dist/*.zip "dist/SHA256SUMS-macos-${{ matrix.arch }}.txt" --clobber
