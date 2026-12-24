@@ -14,7 +14,7 @@
 
 use crate::analysis::{days_in_month, is_leap_year, normal_cdf, Date};
 use crate::engine::lgamma;
-use crate::numeric::{Complex, Matrix};
+use crate::numeric::{Complex, Matrix, ScaledFloat};
 
 /// Dataset cap for the statistics helpers (pairwise ones are
 /// O(n^2), so this also bounds Kendall / Theil-Sen work).
@@ -43,10 +43,24 @@ fn dataset(values: &[f64], min: usize) -> Option<()> {
 }
 
 fn mean_of(values: &[f64]) -> f64 {
-    // Divide first: the mean of huge same-sign values must not
-    // overflow through the sum.
+    // Divide first: the mean of huge same-sign values must
+    // not overflow through the sum. Neumaier compensation:
+    // [1, 1e308, -1e308] divided by 3 summed in order
+    // absorbed the 1/3 into 1e308/3 before the -1e308/3
+    // cancelled it, reporting mean 0 instead of 1/3.
     let n = values.len() as f64;
-    values.iter().map(|v| v / n).sum()
+    let (mut sum, mut compensation) = (0.0f64, 0.0f64);
+    for v in values {
+        let term = v / n;
+        let next = sum + term;
+        if sum.abs() >= term.abs() {
+            compensation += (sum - next) + term;
+        } else {
+            compensation += (term - next) + sum;
+        }
+        sum = next;
+    }
+    sum + compensation
 }
 
 // ---------- special functions ----------
@@ -125,10 +139,13 @@ fn ln_beta(a: f64, b: f64) -> Option<f64> {
         return None;
     }
     let (small, large) = if a <= b { (a, b) } else { (b, a) };
-    if large < 1e305 && a + b < 1e305 {
+    // Engage the expansions before cancellation, not just
+    // before overflow: lgamma(1e18 + 1) == lgamma(1e18) in
+    // f64, so B(1e18, 1) read 1 instead of 1e-18.
+    if large <= 1e6 {
         return Some(lgamma(a).ok()? + lgamma(b).ok()? - lgamma(a + b).ok()?);
     }
-    if small <= 1e6 {
+    if small <= 1e3 {
         // ln Gamma(large + small) - ln Gamma(large)
         //   = small*ln(large) + small(small-1)/(2*large)
         //     - small(small-1)(2*small-1)/(12*large^2) + ...
@@ -169,7 +186,10 @@ pub fn beta_function(a: f64, b: f64) -> Option<f64> {
 }
 
 fn beta_continued_fraction(a: f64, b: f64, x: f64) -> Option<f64> {
-    const MAX_ITER: usize = 500;
+    // Near the mean with large shapes the fraction needs
+    // O(sqrt(a)) terms (a = b = 1e8 takes ~2,300); the old
+    // 500 cap returned the unconverged value as if exact.
+    const MAX_ITER: usize = 20_000;
     const EPS: f64 = 3e-16;
     const TINY: f64 = 1e-300;
     let qab = a + b;
@@ -185,8 +205,10 @@ fn beta_continued_fraction(a: f64, b: f64, x: f64) -> Option<f64> {
     for m in 1..=MAX_ITER {
         let m = m as f64;
         let m2 = 2.0 * m;
-        // Even step.
-        let mut aa = m * (b - m) * x / ((qam + m2) * (a + m2));
+        // Even step. Ratio form: (qam+m2)(a+m2) overflowed
+        // to inf at a = 1e308 (and the odd step read
+        // inf/inf = NaN), refusing beta_cdf(x, 1e308, 1).
+        let mut aa = (m / (qam + m2)) * ((b - m) / (a + m2)) * x;
         d = 1.0 + aa * d;
         if d.abs() < TINY {
             d = TINY;
@@ -198,7 +220,7 @@ fn beta_continued_fraction(a: f64, b: f64, x: f64) -> Option<f64> {
         d = 1.0 / d;
         h *= d * c;
         // Odd step.
-        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
+        aa = -x * ((a + m) / (a + m2)) * ((qab + m) / (qap + m2));
         d = 1.0 + aa * d;
         if d.abs() < TINY {
             d = TINY;
@@ -214,7 +236,8 @@ fn beta_continued_fraction(a: f64, b: f64, x: f64) -> Option<f64> {
             return fin(h);
         }
     }
-    fin(h)
+    // Unconverged: refuse rather than report a wrong CDF.
+    None
 }
 
 /// Regularized incomplete beta I_x(a, b) in [0, 1] — the beta
@@ -231,6 +254,11 @@ pub fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> Option<f64> {
     }
     if x == 1.0 {
         return Some(1.0);
+    }
+    if a == b && x == 0.5 {
+        // Exact by symmetry; the general route loses this
+        // to lgamma cancellation at large shapes.
+        return Some(0.5);
     }
     if !(a + b).is_finite() {
         // Both shapes huge: the distribution is a step at its
@@ -250,7 +278,25 @@ pub fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> Option<f64> {
     // for tiny shapes (ibeta(0.5, 5e-324, 5e-324) is 0.5, but
     // the front factor is ~2.5e-324 and the continued
     // fraction / a term that rescues it is ~1/a).
-    let ln_front = -ln_beta(a, b)? + a * x.ln() + b * (1.0 - x).ln();
+    let ln_front = if a.min(b) >= 32.0 {
+        // Stirling form with the huge cancelling terms
+        // combined analytically:
+        //   a ln(xs/a) + b ln((1-x)s/b) + (1/2) ln(ab/(2 pi s))
+        //   - (1/12)(1/a + 1/b - 1/s) + (1/360)(1/a^3 + ...)
+        // where s = a + b. The direct lgamma difference
+        // carries ~1e-7 absolute error at a = b = 1e8,
+        // which lands straight in the CDF. fma keeps
+        // xs - a exact when x is near the mean.
+        let s = a + b;
+        let term = |shape: f64, d: f64| shape * (d / shape).ln_1p();
+        term(a, x.mul_add(s, -a))
+            + term(b, (1.0 - x).mul_add(s, -b))
+            + 0.5 * (a.ln() + b.ln() - s.ln() - (2.0 * std::f64::consts::PI).ln())
+            - (1.0 / a + 1.0 / b - 1.0 / s) / 12.0
+            + (1.0 / (a * a * a) + 1.0 / (b * b * b) - 1.0 / (s * s * s)) / 360.0
+    } else {
+        -ln_beta(a, b)? + a * x.ln() + b * (1.0 - x).ln()
+    };
     // Use the continued fraction on whichever side converges fast.
     let value = if x < (a + 1.0) / (a + b + 2.0) {
         let cf = beta_continued_fraction(a, b, x)?;
@@ -348,6 +394,14 @@ pub fn regularized_gamma_q(a: f64, x: f64) -> Option<f64> {
     }
     if x == 0.0 {
         return Some(1.0);
+    }
+    if a >= 1e7 {
+        // Same Wilson-Hilferty path as P (mirrored, so no
+        // 1 - P cancellation): without it the continued
+        // fraction's front factor cancelled terms ~1e17
+        // and Q(1e16, 1e16) read ~0 instead of ~0.5.
+        let z = 3.0 * a.sqrt() * ((x / a).cbrt() - 1.0 + 1.0 / (9.0 * a));
+        return fin(normal_cdf(-z).clamp(0.0, 1.0));
     }
     if x < a + 1.0 {
         Some(1.0 - regularized_gamma_p(a, x)?)
@@ -543,6 +597,12 @@ pub fn zeta(s: f64) -> Option<f64> {
     if s == 0.0 {
         return Some(-0.5);
     }
+    if s > 100.0 {
+        // zeta(s) = 1 + 2^-s + ... is exactly 1 at f64
+        // resolution; the Euler-Maclaurin Bernoulli terms
+        // otherwise form inf * 0 for huge s.
+        return Some(1.0);
+    }
     const N: u32 = 60;
     let mut sum: f64 = (1..N).map(|n| (n as f64).powf(-s)).sum();
     let nf = N as f64;
@@ -630,6 +690,24 @@ fn positive(v: f64) -> bool {
     v > 0.0 && v.is_finite()
 }
 
+/// Standardised `(x - mu) / scale` for location-scale
+/// families. The subtraction itself overflows for
+/// opposite-signed extremes (`x = 1e308`, `mu = -1e308`)
+/// although dividing by a comparably huge scale gives a
+/// modest z (2 in that example); only then are the terms
+/// divided first, so ordinary inputs keep the exact
+/// subtraction. Overflow of the difference implies x and
+/// mu have opposite signs, so the divided form cannot
+/// produce inf - inf.
+fn location_scale_z(x: f64, mu: f64, scale: f64) -> f64 {
+    let diff = x - mu;
+    if diff.is_finite() {
+        diff / scale
+    } else {
+        x / scale - mu / scale
+    }
+}
+
 /// Beta distribution pdf at x in [0, 1] with shapes a, b > 0.
 pub fn beta_pdf(x: f64, a: f64, b: f64) -> Option<f64> {
     if !(positive(a) && positive(b) && (0.0..=1.0).contains(&x)) {
@@ -653,8 +731,47 @@ pub fn beta_pdf(x: f64, a: f64, b: f64) -> Option<f64> {
             0.0
         });
     }
-    let ln = (a - 1.0) * x.ln() + (b - 1.0) * (1.0 - x).ln()
-        - (lgamma(a).ok()? + lgamma(b).ok()? - lgamma(a + b).ok()?);
+    let ln = if a >= 32.0 && b >= 32.0 {
+        // Stirling form with the huge cancelling terms
+        // combined analytically (the same expansion the
+        // incomplete-beta front factor uses). The direct
+        // lgamma route overflows outright at a = b = 1e308
+        // although the peak density there is ~1.13e154, and
+        // even where lgamma stays finite its rounding at
+        // ~a ln a absolute swamps a moderate log density.
+        // With p = a/(a+b), q = b/(a+b) the shape terms
+        // collapse to -(a+b) * D_KL(p || x), formed through
+        // -ln(1+t)+t brackets so x near the mean (where
+        // the two shape terms nearly cancel) stays
+        // accurate; everything is scaled by max(a, b) so
+        // a + b itself never materialises.
+        let bracket = |t: f64| {
+            if t.abs() < 0.01 {
+                // -ln(1+t) + t = t^2/2 - t^3/3 + t^4/4 - ...
+                t * t * (0.5 + t * (-1.0 / 3.0 + t * (0.25 + t * (-0.2 + t / 6.0))))
+            } else {
+                t - t.ln_1p()
+            }
+        };
+        let m = a.max(b);
+        let (as_, bs) = (a / m, b / m);
+        let ss = as_ + bs;
+        let (p, q) = (as_ / ss, bs / ss);
+        let dx = x - p;
+        let kl = p * bracket(dx / p) + q * bracket(-dx / q);
+        // (a+b) * kl, multiplied in an order that cannot
+        // overflow through a + b when kl is tiny.
+        let shape_term = (m * kl) * ss;
+        -shape_term + 0.5 * (a.ln() + b.ln() - m.ln() - ss.ln() - (2.0 * std::f64::consts::PI).ln())
+            - x.ln()
+            - (1.0 - x).ln()
+            - (1.0 / a + 1.0 / b - 1.0 / (m * ss)) / 12.0
+            + (1.0 / (a * a * a) + 1.0 / (b * b * b) - (1.0 / (m * ss)).powi(3)) / 360.0
+    } else {
+        // ln_beta (not the raw lgamma difference) covers a
+        // single huge shape, where lgamma(a) overflows.
+        (a - 1.0) * x.ln() + (b - 1.0) * (1.0 - x).ln() - ln_beta(a, b)?
+    };
     fin(ln.exp())
 }
 
@@ -686,6 +803,83 @@ pub fn gamma_pdf(x: f64, shape: f64, scale: f64) -> Option<f64> {
             0.0
         });
     }
+    if shape >= 32.0 {
+        // Stirling form: lgamma(1e308) overflowed before the
+        // cancelling terms combined (density at the mean is
+        // ~1/(sqrt(2 pi shape) scale)). With z = x/(shape
+        // scale): ln f = -ln scale - ln z - (1/2) ln(2 pi
+        // shape) + shape (ln z - z + 1) - 1/(12 shape)
+        // + 1/(360 shape^3).
+        // z = x / (shape * scale) in scaled arithmetic, and
+        // d = z - 1 formed exactly from mantissa integers
+        // when z is near 1: ln z as a difference of logs
+        // (~55 each at shape = 1e24) lost a 1e-12 offset
+        // from the mean, shifting shape * bracket by 0.2%.
+        // Forming d as exp of a difference of logs likewise
+        // cancels to a spurious z-1 ~1e-14 at shape 1e50,
+        // and shape times the bracket then zeroes the
+        // density at the mean.
+        let z_sf = ScaledFloat::from_f64(x)
+            .div(ScaledFloat::from_f64(shape).mul(ScaledFloat::from_f64(scale)));
+        let ln_z = z_sf.ln_abs();
+        if ln_z > 700.0 {
+            return Some(0.0);
+        }
+        let mut d = {
+            let (xs, ss, cs) = (
+                ScaledFloat::from_f64(x),
+                ScaledFloat::from_f64(shape),
+                ScaledFloat::from_f64(scale),
+            );
+            let exp_diff = xs.exponent() - ss.exponent() - cs.exponent();
+            if exp_diff.abs() <= 2 {
+                // x = xi 2^(xe-53), shape*scale = si*ci
+                // 2^(se+ce-106) with si*ci exact in i128;
+                // align and form (x - shape*scale) /
+                // (shape*scale) without rounding either side.
+                let xi = xs.mantissa_int();
+                let pi = ss.mantissa_int() * cs.mantissa_int();
+                let x_shift = xs.exponent() - 53;
+                let p_shift = ss.exponent() + cs.exponent() - 106;
+                let q = x_shift.min(p_shift);
+                let num = (xi << (x_shift - q)) - (pi << (p_shift - q));
+                let den = pi << (p_shift - q);
+                num as f64 / den as f64
+            } else {
+                z_sf.sub(ScaledFloat::from_f64(1.0))
+                    .to_f64()
+                    .unwrap_or(f64::INFINITY)
+            }
+        };
+        // Chief-call: at shape > ~1e30 the relative sd
+        // 1/sqrt(shape) is below f64 input resolution, so
+        // an x within a few ulp of the represented mean is
+        // indistinguishable from the mean itself; snap d to
+        // 0 there instead of reporting exp(-shape*d^2/2) = 0
+        // for nominal-mean inputs like (3e50, 1e50, 3). The
+        // snap is inert at smaller shape, where
+        // shape*d^2/2 < 1e-18 for |d| <= 4 eps.
+        if d.abs() <= 4.0 * f64::EPSILON {
+            d = 0.0;
+        }
+        // ln z - z + 1 bracket, series near z = 1, where
+        // ln z = ln_1p(d) avoids log cancellation entirely.
+        let (ln_z, bracket) = if d.abs() < 0.01 {
+            (
+                d.ln_1p(),
+                -d * d
+                    * (0.5
+                        + d * (-1.0 / 3.0 + d * (0.25 + d * (-0.2 + d * (1.0 / 6.0 - d / 7.0))))),
+            )
+        } else {
+            (ln_z, ln_z - d)
+        };
+        let ln = -scale.ln() - ln_z - 0.5 * ((2.0 * std::f64::consts::PI).ln() + shape.ln())
+            + shape * bracket
+            - 1.0 / (12.0 * shape)
+            + 1.0 / (360.0 * shape * shape * shape);
+        return fin(ln.exp());
+    }
     let ln = (shape - 1.0) * x.ln() - x / scale - lgamma(shape).ok()? - shape * scale.ln();
     fin(ln.exp())
 }
@@ -698,7 +892,32 @@ pub fn gamma_cdf(x: f64, shape: f64, scale: f64) -> Option<f64> {
     if x <= 0.0 {
         return Some(0.0);
     }
-    regularized_gamma_p(shape, x / scale)
+    let ratio = x / scale;
+    if ratio.is_infinite() {
+        // x/scale past f64 range is also past every
+        // representable shape by an astronomical number of
+        // standard deviations (the relative sd is
+        // 1/sqrt(shape), at most ~1e-154 at that scale),
+        // so the CDF has saturated at 1.
+        return Some(1.0);
+    }
+    if ratio == 0.0 {
+        // x/scale underflowed, but a tiny shape puts
+        // essentially all mass below any positive x:
+        // shape = 1e-300, x = 5e-324, scale = 1e308 has
+        // CDF 1, not 0. The series form
+        // P(a, z) ~ exp(a ln z - lgamma(a+1)) (the series
+        // sum is 1 at underflowed z) in log space covers
+        // it; for shape >= 1 the value underflows to 0.
+        if shape >= 1.0 {
+            return Some(0.0);
+        }
+        let ln_z = x.ln() - scale.ln();
+        return fin((shape * ln_z - lgamma(shape + 1.0).ok()?)
+            .exp()
+            .clamp(0.0, 1.0));
+    }
+    regularized_gamma_p(shape, ratio)
 }
 
 /// Chi-square pdf with df degrees of freedom.
@@ -737,6 +956,28 @@ pub fn student_t_pdf(t: f64, df: f64) -> Option<f64> {
     if !(positive(df) && t.is_finite()) {
         return None;
     }
+    if df >= 32.0 {
+        // Stirling ratio: lgamma(df/2) overflowed at df =
+        // 1e308 although the density is the normal limit.
+        // ln Gamma(z+1/2) - ln Gamma(z) = (1/2) ln z -
+        // 1/(8z) + 1/(192 z^3) - ..., z = df/2.
+        let z = df / 2.0;
+        let ln_ratio = if t == 0.0 {
+            0.0
+        } else {
+            // ln1p(t^2/df) without forming t^2.
+            let e = 2.0 * t.abs().ln() - df.ln();
+            if e > 0.0 {
+                e + (-e).exp().ln_1p()
+            } else {
+                e.exp().ln_1p()
+            }
+        };
+        let ln = -0.5 * (2.0 * std::f64::consts::PI).ln() - 1.0 / (8.0 * z)
+            + 1.0 / (192.0 * z * z * z)
+            - (z + 0.5) * ln_ratio;
+        return fin(ln.exp());
+    }
     let ln = lgamma((df + 1.0) / 2.0).ok()?
         - lgamma(df / 2.0).ok()?
         - 0.5 * (df * std::f64::consts::PI).ln()
@@ -758,10 +999,104 @@ pub fn f_pdf(x: f64, d1: f64, d2: f64) -> Option<f64> {
             0.0
         });
     }
-    let ln = 0.5 * d1 * (d1 * x).ln() + 0.5 * d2 * d2.ln()
-        - 0.5 * (d1 + d2) * (d1 * x + d2).ln()
-        - x.ln()
-        - (lgamma(d1 / 2.0).ok()? + lgamma(d2 / 2.0).ok()? - lgamma((d1 + d2) / 2.0).ok()?);
+    let (a, b) = (d1 / 2.0, d2 / 2.0);
+    if a == 0.0 || b == 0.0 {
+        // Subnormal df: the density at any fixed x > 0
+        // underflows to 0 (ln f ~ ln a as a -> 0).
+        return Some(0.0);
+    }
+    // With y = d1 x / (d1 x + d2) ~ Beta(a, b) and
+    // logit y = logit(a/(a+b)) + ln x:
+    //   ln f = -ln B(a,b) + a ln y + b ln(1-y) - ln x.
+    // The raw lgamma form overflowed at d = 1e308 and its
+    // cancelling terms (~d ln d) destroyed the log density
+    // already at d = 1e16.
+    let ln_x = if (x - 1.0).abs() < 0.5 {
+        (x - 1.0).ln_1p()
+    } else {
+        x.ln()
+    };
+    let ln = if a >= 32.0 && b >= 32.0 {
+        // Stirling combined: ln f = -(a+b) KL(q || y)
+        //   + (1/2) ln(ab/(a+b)) - (1/2) ln(2 pi) - ln x
+        //   - Stirling corrections, q = a/(a+b), with
+        // KL(q || y) = ln(1-q+q e^t) - q t, t = ln x.
+        let m = a.max(b);
+        let (as_, bs) = (a / m, b / m);
+        let ss = as_ + bs;
+        let q = as_ / ss;
+        let t = ln_x;
+        let kl = if t.abs() < 0.5 {
+            // Cumulant series KL = sum_{n>=2} kappa_n t^n/n!
+            // for Bernoulli(q), kappa_2 = u = q(1-q),
+            // kappa_{n+1} = u d kappa_n/dq. Track kappa_n
+            // as a polynomial in (u, w), w = 1-2q, via
+            // d/dq = w d/du - 2 d/dw, so q near 0/1 (u
+            // formed without cancellation) stays accurate.
+            let u = as_ * bs / (ss * ss);
+            let w = (as_ - bs) / ss;
+            // coeff[i][j] for u^i w^j.
+            let mut poly = vec![vec![0.0f64; 34]; 34];
+            poly[1][0] = 1.0; // kappa_2 = u
+            let mut sum = 0.0;
+            let mut t_pow = t * t;
+            let mut fact = 2.0;
+            for n in 2..=32usize {
+                if n > 2 {
+                    t_pow *= t;
+                    fact *= n as f64;
+                }
+                let mut kappa = 0.0;
+                for (i, row) in poly.iter().enumerate() {
+                    for (j, coeff) in row.iter().enumerate() {
+                        if *coeff != 0.0 {
+                            kappa += coeff * u.powi(i as i32) * w.powi(j as i32);
+                        }
+                    }
+                }
+                sum += kappa * t_pow / fact;
+                // kappa_{n+1} = u (w d/du - 2 d/dw) kappa_n
+                let mut next = vec![vec![0.0f64; 34]; 34];
+                for (i, row) in poly.iter().enumerate() {
+                    for (j, coeff) in row.iter().enumerate() {
+                        if *coeff == 0.0 {
+                            continue;
+                        }
+                        if i > 0 {
+                            next[i][j + 1] += coeff * i as f64;
+                        }
+                        if j > 0 {
+                            next[i + 1][j - 1] -= coeff * 2.0 * j as f64;
+                        }
+                    }
+                }
+                poly = next;
+            }
+            sum
+        } else if t > 0.0 {
+            (q + (1.0 - q) * (-t).exp()).ln() + (1.0 - q) * t
+        } else {
+            (1.0 - q + q * t.exp()).ln() - q * t
+        };
+        let shape_term = (m * kl) * ss;
+        -shape_term + 0.5 * (a.ln() + b.ln() - m.ln() - ss.ln() - (2.0 * std::f64::consts::PI).ln())
+            - ln_x
+            - (1.0 / a + 1.0 / b - 1.0 / (m * ss)) / 12.0
+            + (1.0 / (a * a * a) + 1.0 / (b * b * b) - (1.0 / (m * ss)).powi(3)) / 360.0
+    } else {
+        // One shape small: -ln B via ln_beta's expansions,
+        // a ln y + b ln(1-y) = -a sp(r) - b sp(-r) with
+        // r = ln(d2/(d1 x)), sp = softplus.
+        let sp = |z: f64| {
+            if z > 0.0 {
+                z + (-z).exp().ln_1p()
+            } else {
+                z.exp().ln_1p()
+            }
+        };
+        let r = d2.ln() - d1.ln() - ln_x;
+        -ln_beta(a, b)? - a * sp(r) - b * sp(-r) - ln_x
+    };
     fin(ln.exp())
 }
 
@@ -771,22 +1106,44 @@ pub fn cauchy_pdf(x: f64, x0: f64, gamma: f64) -> Option<f64> {
     if !(positive(gamma) && x.is_finite() && x0.is_finite()) {
         return None;
     }
-    let z = (x - x0) / gamma;
-    fin(1.0 / (std::f64::consts::PI * gamma * (1.0 + z * z)))
+    // ScaledFloat: z*z overflowed for tiny gamma, zeroing
+    // a representable subnormal density; PI * gamma
+    // overflowed for huge gamma before reaching the scaled
+    // route, so form that product in scaled space too.
+    let z = crate::numeric::ScaledFloat::from_f64(x)
+        .sub(crate::numeric::ScaledFloat::from_f64(x0))
+        .div(crate::numeric::ScaledFloat::from_f64(gamma));
+    crate::numeric::ScaledFloat::from_f64(1.0)
+        .div(
+            crate::numeric::ScaledFloat::from_f64(std::f64::consts::PI)
+                .mul(crate::numeric::ScaledFloat::from_f64(gamma))
+                .mul(crate::numeric::ScaledFloat::from_f64(1.0).add(z.mul(z))),
+        )
+        .to_f64()
 }
 
 pub fn cauchy_cdf(x: f64, x0: f64, gamma: f64) -> Option<f64> {
     if !(positive(gamma) && x.is_finite() && x0.is_finite()) {
         return None;
     }
-    fin(0.5 + ((x - x0) / gamma).atan() / std::f64::consts::PI)
+    fin(0.5 + location_scale_z(x, x0, gamma).atan() / std::f64::consts::PI)
 }
 
 pub fn cauchy_quantile(p: f64, x0: f64, gamma: f64) -> Option<f64> {
     if !(positive(gamma) && x0.is_finite() && p > 0.0 && p < 1.0) {
         return None;
     }
-    fin(x0 + gamma * (std::f64::consts::PI * (p - 0.5)).tan())
+    // Reciprocal-tan form near the poles: tan(pi*(p-1/2))
+    // rounds the argument near pi/2, losing the distance
+    // 1-p (relative error ~1e-4 at p = 1 - 1e-12).
+    let t = if p > 0.5 {
+        1.0 / (std::f64::consts::PI * (1.0 - p)).tan()
+    } else if p < 0.5 {
+        -1.0 / (std::f64::consts::PI * p).tan()
+    } else {
+        0.0
+    };
+    fin(x0 + gamma * t)
 }
 
 /// Laplace (double-exponential) pdf/cdf/quantile.
@@ -794,14 +1151,18 @@ pub fn laplace_pdf(x: f64, mu: f64, b: f64) -> Option<f64> {
     if !(positive(b) && x.is_finite() && mu.is_finite()) {
         return None;
     }
-    fin((-((x - mu).abs() / b)).exp() / (2.0 * b))
+    // Log form: exp(-|z|) underflowed before the 1/(2b)
+    // factor could rescue a representable density at
+    // tiny b.
+    let z = location_scale_z(x, mu, b).abs();
+    fin((-z - (2.0 * b).ln()).exp())
 }
 
 pub fn laplace_cdf(x: f64, mu: f64, b: f64) -> Option<f64> {
     if !(positive(b) && x.is_finite() && mu.is_finite()) {
         return None;
     }
-    let z = (x - mu) / b;
+    let z = location_scale_z(x, mu, b);
     fin(if z < 0.0 {
         0.5 * z.exp()
     } else {
@@ -826,17 +1187,18 @@ pub fn logistic_pdf(x: f64, mu: f64, s: f64) -> Option<f64> {
     if !(positive(s) && x.is_finite() && mu.is_finite()) {
         return None;
     }
-    let z = (x - mu) / s;
-    // exp(-|z|) form avoids overflow for large |z|.
+    let z = location_scale_z(x, mu, s);
+    // Log form: exp(-|z|) underflowed before the 1/s
+    // factor at tiny s.
     let e = (-z.abs()).exp();
-    fin(e / (s * (1.0 + e).powi(2)))
+    fin((-z.abs() - s.ln() - 2.0 * (1.0 + e).ln()).exp())
 }
 
 pub fn logistic_cdf(x: f64, mu: f64, s: f64) -> Option<f64> {
     if !(positive(s) && x.is_finite() && mu.is_finite()) {
         return None;
     }
-    let z = (x - mu) / s;
+    let z = location_scale_z(x, mu, s);
     fin(if z >= 0.0 {
         1.0 / (1.0 + (-z).exp())
     } else {
@@ -860,7 +1222,10 @@ pub fn pareto_pdf(x: f64, xm: f64, alpha: f64) -> Option<f64> {
     if x < xm {
         return Some(0.0);
     }
-    fin(alpha * xm.powf(alpha) / x.powf(alpha + 1.0))
+    // alpha/x * (xm/x)^alpha: xm^alpha and x^(alpha+1)
+    // both overflowed at large xm although the density
+    // alpha/x at x = xm is modest.
+    fin(alpha / x * (xm / x).powf(alpha))
 }
 
 pub fn pareto_cdf(x: f64, xm: f64, alpha: f64) -> Option<f64> {
@@ -870,14 +1235,19 @@ pub fn pareto_cdf(x: f64, xm: f64, alpha: f64) -> Option<f64> {
     if x < xm {
         return Some(0.0);
     }
-    fin(1.0 - (xm / x).powf(alpha))
+    // -expm1(alpha * ln(xm/x)) with ln1p: the direct form
+    // cancelled near x = xm.
+    fin(-(alpha * ((xm - x) / x).ln_1p()).exp_m1())
 }
 
 pub fn pareto_quantile(p: f64, xm: f64, alpha: f64) -> Option<f64> {
     if !(positive(xm) && positive(alpha) && (0.0..1.0).contains(&p)) {
         return None;
     }
-    fin(xm / (1.0 - p).powf(1.0 / alpha))
+    // Log form: (1-p)^(1/alpha) underflowed to 0 for tiny
+    // alpha although xm rescues a representable quantile;
+    // ln_1p keeps tiny p accurate too.
+    fin((xm.ln() - (-p).ln_1p() / alpha).exp())
 }
 
 /// Rayleigh pdf/cdf/quantile (scale sigma > 0), x >= 0.
@@ -888,7 +1258,19 @@ pub fn rayleigh_pdf(x: f64, sigma: f64) -> Option<f64> {
     if x < 0.0 {
         return Some(0.0);
     }
-    fin(x / (sigma * sigma) * (-x * x / (2.0 * sigma * sigma)).exp())
+    // Log form: exp(-r^2/2) underflowed (and an r > 50
+    // shortcut zeroed) densities that the x/sigma^2
+    // prefactor keeps representable at tiny sigma.
+    if x == 0.0 {
+        return Some(0.0);
+    }
+    let d = x.ln() - sigma.ln();
+    let half_r2 = if d > 350.0 {
+        f64::INFINITY
+    } else {
+        0.5 * (2.0 * d).exp()
+    };
+    fin((d - sigma.ln() - half_r2).exp())
 }
 
 pub fn rayleigh_cdf(x: f64, sigma: f64) -> Option<f64> {
@@ -898,41 +1280,60 @@ pub fn rayleigh_cdf(x: f64, sigma: f64) -> Option<f64> {
     if x < 0.0 {
         return Some(0.0);
     }
-    fin(1.0 - (-x * x / (2.0 * sigma * sigma)).exp())
+    let r = x / sigma;
+    // -expm1: 1 - exp(-tiny) cancelled to 0.
+    fin(-(-r * r / 2.0).exp_m1())
 }
 
 pub fn rayleigh_quantile(p: f64, sigma: f64) -> Option<f64> {
     if !(positive(sigma) && (0.0..1.0).contains(&p)) {
         return None;
     }
-    fin(sigma * (-2.0 * (1.0 - p).ln()).sqrt())
+    // ln1p: (1-p).ln() = 0 for tiny p zeroed the quantile.
+    fin(sigma * (-2.0 * (-p).ln_1p()).sqrt())
 }
 
-/// Triangular distribution on [a, b] with mode c.
-pub fn triangular_pdf(x: f64, a: f64, b: f64, c: f64) -> Option<f64> {
-    if !(a < b && (a..=b).contains(&c) && x.is_finite()) {
+/// Triangular distribution on [a, b] with mode c. All
+/// three helpers scale coordinates by max(|a|, |b|) first:
+/// b - a overflows for a wide finite support such as
+/// [-1e308, 1e308] although every answer is finite.
+fn triangular_scaled(a: f64, b: f64, c: f64) -> Option<(f64, f64, f64, f64)> {
+    if !(a.is_finite() && b.is_finite() && c.is_finite() && a < b && (a..=b).contains(&c)) {
         return None;
     }
+    let m = a.abs().max(b.abs());
+    Some((a / m, b / m, c / m, m))
+}
+
+pub fn triangular_pdf(x: f64, a: f64, b: f64, c: f64) -> Option<f64> {
+    let (a, b, c, m) = triangular_scaled(a, b, c)?;
+    if !x.is_finite() {
+        return None;
+    }
+    let x = x / m;
     if !(a..=b).contains(&x) {
         return Some(0.0);
     }
-    if x <= c {
+    let scaled = if x <= c {
         if c == a {
-            return fin(2.0 / (b - a));
+            2.0 / (b - a)
+        } else {
+            2.0 * (x - a) / ((b - a) * (c - a))
         }
-        fin(2.0 * (x - a) / ((b - a) * (c - a)))
+    } else if c == b {
+        2.0 / (b - a)
     } else {
-        if c == b {
-            return fin(2.0 / (b - a));
-        }
-        fin(2.0 * (b - x) / ((b - a) * (b - c)))
-    }
+        2.0 * (b - x) / ((b - a) * (b - c))
+    };
+    fin(scaled / m)
 }
 
 pub fn triangular_cdf(x: f64, a: f64, b: f64, c: f64) -> Option<f64> {
-    if !(a < b && (a..=b).contains(&c) && x.is_finite()) {
+    let (a, b, c, m) = triangular_scaled(a, b, c)?;
+    if !x.is_finite() {
         return None;
     }
+    let x = x / m;
     if x <= a {
         return Some(0.0);
     }
@@ -947,15 +1348,17 @@ pub fn triangular_cdf(x: f64, a: f64, b: f64, c: f64) -> Option<f64> {
 }
 
 pub fn triangular_quantile(p: f64, a: f64, b: f64, c: f64) -> Option<f64> {
-    if !(a < b && (a..=b).contains(&c) && (0.0..=1.0).contains(&p)) {
+    let (a, b, c, m) = triangular_scaled(a, b, c)?;
+    if !(0.0..=1.0).contains(&p) {
         return None;
     }
     let fc = (c - a) / (b - a);
-    fin(if p <= fc {
+    let scaled = if p <= fc {
         a + (p * (b - a) * (c - a)).sqrt()
     } else {
         b - ((1.0 - p) * (b - a) * (b - c)).sqrt()
-    })
+    };
+    fin(scaled * m)
 }
 
 /// Gumbel (maxima) pdf/cdf/quantile (location mu, scale beta).
@@ -963,18 +1366,20 @@ pub fn gumbel_pdf(x: f64, mu: f64, beta: f64) -> Option<f64> {
     if !(positive(beta) && x.is_finite() && mu.is_finite()) {
         return None;
     }
-    let z = (x - mu) / beta;
+    let z = location_scale_z(x, mu, beta);
     if z < -700.0 {
         return Some(0.0);
     }
-    fin((-(z + (-z).exp())).exp() / beta)
+    // Log form: exp(-z) underflowed at z = 800 before the
+    // 1/beta factor could rescue the density at tiny beta.
+    fin((-(z + (-z).exp()) - beta.ln()).exp())
 }
 
 pub fn gumbel_cdf(x: f64, mu: f64, beta: f64) -> Option<f64> {
     if !(positive(beta) && x.is_finite() && mu.is_finite()) {
         return None;
     }
-    let z = (x - mu) / beta;
+    let z = location_scale_z(x, mu, beta);
     if z < -700.0 {
         return Some(0.0);
     }
@@ -1097,7 +1502,8 @@ pub fn mann_whitney_u(a: &[f64], b: &[f64]) -> Option<MannWhitney> {
         return None;
     }
     let z = (u - na * nb / 2.0) / var.sqrt();
-    let p = 2.0 * (1.0 - normal_cdf(z.abs()));
+    // Tail form: 1 - N(z) rounded to 0 for strong effects.
+    let p = 2.0 * normal_cdf(-z.abs());
     Some(MannWhitney {
         u,
         z,
@@ -1150,7 +1556,8 @@ pub fn wilcoxon_signed_rank(differences: &[f64]) -> Option<Wilcoxon> {
         return None;
     }
     let z = (w_plus - mean) / var.sqrt();
-    let p = 2.0 * (1.0 - normal_cdf(z.abs()));
+    // Tail form: 1 - N(z) rounded to 0 for strong effects.
+    let p = 2.0 * normal_cdf(-z.abs());
     Some(Wilcoxon {
         w_plus,
         n: nonzero.len(),
@@ -1189,7 +1596,8 @@ pub fn runs_test(values: &[f64]) -> Option<(usize, f64, f64)> {
         return None;
     }
     let z = (runs as f64 - mean) / var.sqrt();
-    let p = 2.0 * (1.0 - normal_cdf(z.abs()));
+    // Tail form: 1 - N(z) rounded to 0 for strong effects.
+    let p = 2.0 * normal_cdf(-z.abs());
     Some((runs, z, p.clamp(0.0, 1.0)))
 }
 
@@ -1197,11 +1605,19 @@ pub fn runs_test(values: &[f64]) -> Option<(usize, f64, f64)> {
 /// autocorrelation; toward 0 positive, toward 4 negative).
 pub fn durbin_watson(residuals: &[f64]) -> Option<f64> {
     dataset(residuals, 2)?;
-    let denom: f64 = residuals.iter().map(|r| r * r).sum();
+    // Scale first: the statistic is scale-invariant, but the
+    // sums of squares overflow at 1e200 and underflow to
+    // zero at 1e-200.
+    let scale = residuals.iter().fold(0.0f64, |m, r| m.max(r.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    let scaled: Vec<f64> = residuals.iter().map(|r| r / scale).collect();
+    let denom: f64 = scaled.iter().map(|r| r * r).sum();
     if denom == 0.0 || !denom.is_finite() {
         return None;
     }
-    let numer: f64 = residuals.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
+    let numer: f64 = scaled.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
     fin(numer / denom)
 }
 
@@ -1212,13 +1628,22 @@ pub fn autocorrelation(values: &[f64], lag: usize) -> Option<f64> {
     if lag == 0 || lag >= values.len() {
         return None;
     }
-    let mean = mean_of(values);
-    let denom: f64 = values.iter().map(|v| (v - mean).powi(2)).sum();
+    // Scale first: autocorrelation is scale-invariant,
+    // but squared deviations overflowed at 1e200 and
+    // underflowed at 1e-200 (as Durbin-Watson already
+    // handles).
+    let scale = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    let scaled: Vec<f64> = values.iter().map(|v| v / scale).collect();
+    let mean = mean_of(&scaled);
+    let denom: f64 = scaled.iter().map(|v| (v - mean).powi(2)).sum();
     if denom == 0.0 || !denom.is_finite() {
         return None;
     }
-    let numer: f64 = (lag..values.len())
-        .map(|i| (values[i] - mean) * (values[i - lag] - mean))
+    let numer: f64 = (lag..scaled.len())
+        .map(|i| (scaled[i] - mean) * (scaled[i - lag] - mean))
         .sum();
     fin(numer / denom)
 }
@@ -1340,11 +1765,35 @@ pub fn deming_regression(xs: &[f64], ys: &[f64], lambda: f64) -> Option<(f64, f6
     if sxy == 0.0 || !(sxx.is_finite() && syy.is_finite() && sxy.is_finite()) {
         return None;
     }
-    let slope = (syy - lambda * sxx
-        + ((syy - lambda * sxx).powi(2) + 4.0 * lambda * sxy * sxy).sqrt())
-        / (2.0 * sxy);
-    let intercept = my - slope * mx;
-    fin(slope).zip(fin(intercept))
+    // Scaled arithmetic (lambda * sxx and the squared
+    // discriminant overflow for large lambda) with the
+    // rationalised form when d < 0: there
+    // d + sqrt(d^2 + 4 lambda sxy^2) cancels
+    // catastrophically — at lambda = 1e16 on y = x/2 data
+    // it returned slope 2 instead of the lambda -> infinity
+    // limit sxy/sxx = 0.5 — while the algebraically equal
+    // 2 lambda sxy / (sqrt(d^2 + 4 lambda sxy^2) - d)
+    // adds magnitudes instead. The intercept is likewise
+    // formed in scaled arithmetic so slope * mx cannot
+    // overflow through a cancelling difference.
+    let (sxx_s, syy_s, sxy_s, lambda_s) = (
+        ScaledFloat::from_f64(sxx),
+        ScaledFloat::from_f64(syy),
+        ScaledFloat::from_f64(sxy),
+        ScaledFloat::from_f64(lambda),
+    );
+    let d = syy_s.sub(lambda_s.mul(sxx_s));
+    let root = d
+        .mul(d)
+        .add(lambda_s.mul(sxy_s).mul(sxy_s).mul_f64(4.0))
+        .sqrt();
+    let slope = if d.is_negative() {
+        lambda_s.mul(sxy_s).mul_f64(2.0).div(root.sub(d))
+    } else {
+        d.add(root).div(sxy_s.mul_f64(2.0))
+    };
+    let intercept = ScaledFloat::from_f64(my).sub(slope.mul(ScaledFloat::from_f64(mx)));
+    slope.to_f64().zip(intercept.to_f64())
 }
 
 /// One-sample Kolmogorov-Smirnov statistic against a normal
@@ -1352,6 +1801,15 @@ pub fn deming_regression(xs: &[f64], ys: &[f64], lambda: f64) -> Option<(f64, f6
 /// Lilliefors setting; the statistic itself is exact).
 pub fn ks_statistic_normal(values: &[f64]) -> Option<f64> {
     dataset(values, 2)?;
+    // Scale first: the statistic is scale-invariant, but
+    // the variance overflowed/underflowed at extreme
+    // scales, refusing ordinary data.
+    let scale = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    let scaled: Vec<f64> = values.iter().map(|v| v / scale).collect();
+    let values = &scaled[..];
     let mean = mean_of(values);
     let var: f64 =
         values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (values.len() - 1) as f64;
@@ -1449,29 +1907,48 @@ pub fn bond_analytics(
         return None;
     }
     let m = periods_per_year as f64;
-    let coupon = 100.0 * coupon_rate / m;
     let y = yield_rate / m;
     if y <= -1.0 {
         return None;
     }
-    let (mut price, mut weighted, mut convex) = (0.0, 0.0, 0.0);
+    // Scaled sums: coupon = 100 * coupon_rate overflowed at
+    // coupon_rate = 1e308 although price/durations are
+    // ordinary, and (1+y)^-t over/underflowed likewise.
+    let coupon = ScaledFloat::from_f64(coupon_rate).mul_f64(100.0).div_f64(m);
+    let disc_step =
+        ScaledFloat::from_f64(1.0).div(ScaledFloat::from_f64(1.0).add(ScaledFloat::from_f64(y)));
+    let (mut price, mut weighted, mut convex) = (
+        ScaledFloat::zero(),
+        ScaledFloat::zero(),
+        ScaledFloat::zero(),
+    );
+    let mut disc = ScaledFloat::from_f64(1.0);
     for t in 1..=periods {
-        let cash = if t == periods { coupon + 100.0 } else { coupon };
-        let disc = (1.0 + y).powi(-(t as i32));
-        if !disc.is_finite() {
-            return None;
-        }
-        price += cash * disc;
-        weighted += (t as f64 / m) * cash * disc;
-        convex += (t as f64) * (t as f64 + 1.0) * cash * disc;
+        disc = disc.mul(disc_step);
+        let cash = if t == periods {
+            coupon.add(ScaledFloat::from_f64(100.0))
+        } else {
+            coupon
+        };
+        let pv = cash.mul(disc);
+        price = price.add(pv);
+        weighted = weighted.add(pv.mul_f64(t as f64 / m));
+        convex = convex.add(pv.mul_f64(t as f64 * (t as f64 + 1.0)));
     }
-    if price <= 0.0 || !price.is_finite() {
+    if price.is_zero() || price.is_negative() {
         return None;
     }
-    let macaulay = weighted / price;
-    let modified = macaulay / (1.0 + y);
+    let price_f = price.to_f64()?;
+    let macaulay = weighted.div(price).to_f64()?;
+    let modified = ScaledFloat::from_f64(macaulay)
+        .div(ScaledFloat::from_f64(1.0).add(ScaledFloat::from_f64(y)))
+        .to_f64()?;
     // Convexity in years^2: sum t(t+1) CF disc / (price (1+y)^2 m^2)
-    let convexity = convex / (price * (1.0 + y).powi(2) * m * m);
+    let one_plus_y = ScaledFloat::from_f64(1.0).add(ScaledFloat::from_f64(y));
+    let convexity = convex
+        .div(price.mul(one_plus_y).mul(one_plus_y).mul_f64(m * m))
+        .to_f64()?;
+    let price = price_f;
     Some(BondAnalytics {
         price: fin(price)?,
         macaulay_duration: fin(macaulay)?,
@@ -1488,26 +1965,70 @@ pub fn bond_yield(
     periods: u32,
     periods_per_year: u32,
 ) -> Option<f64> {
-    if !(positive(price) && coupon_rate >= 0.0 && coupon_rate.is_finite()) {
+    if !(positive(price)
+        && coupon_rate >= 0.0
+        && coupon_rate.is_finite()
+        && (1..=100_000).contains(&periods)
+        && (1..=365).contains(&periods_per_year))
+    {
         return None;
     }
-    let price_at =
-        |y: f64| bond_analytics(coupon_rate, y, periods, periods_per_year).map(|b| b.price);
-    // Price falls as yield rises; bracket [-0.99, hi].
+    // Compare the price at a yield against the target,
+    // without requiring the price itself to be
+    // representable: at the -99% bracket end a long
+    // zero-coupon bond's price overflows f64, and that
+    // overflow is sign information (price above any
+    // finite target), not a refusal. The analytics route
+    // is used when it succeeds; on overflow the cash
+    // flows are summed in scaled arithmetic and compared
+    // by magnitude (all terms are non-negative here).
+    let price_cmp = |y: f64| -> std::cmp::Ordering {
+        if let Some(b) = bond_analytics(coupon_rate, y, periods, periods_per_year) {
+            return b.price.total_cmp(&price);
+        }
+        let m = periods_per_year as f64;
+        let coupon = ScaledFloat::from_f64(coupon_rate).mul_f64(100.0).div_f64(m);
+        // Per-period discount factor; y >= -0.99 and
+        // m >= 1 keep it in [0, 100], always finite.
+        let factor = 1.0 / (1.0 + y / m);
+        let mut disc = ScaledFloat::from_f64(1.0);
+        let mut total = ScaledFloat::zero();
+        for t in 1..=periods {
+            disc = disc.mul_f64(factor);
+            let cash = if t == periods {
+                coupon.add(ScaledFloat::from_f64(100.0))
+            } else {
+                coupon
+            };
+            total = total.add(cash.mul(disc));
+        }
+        total.cmp_abs(ScaledFloat::from_f64(price))
+    };
+    // Price falls as yield rises. Expand both brackets:
+    // the fixed [-0.99, 1e6] caps refused representable
+    // yields (-0.995 for a 20000 zero-coupon price, ~1e14
+    // for price 1e-12).
     let mut lo = -0.99f64;
     let mut hi = 1.0f64;
-    if price_at(lo)? < price {
-        return None; // even near -100% the bond is worth less
+    while price_cmp(lo) == std::cmp::Ordering::Less {
+        let eps = (1.0 + lo) / 2.0;
+        if eps <= 0.0 {
+            return None;
+        }
+        lo = -1.0 + eps;
+        if lo <= -1.0 {
+            return None;
+        }
     }
-    while price_at(hi)? > price {
+    while price_cmp(hi) == std::cmp::Ordering::Greater {
         hi *= 2.0;
-        if hi > 1e6 {
+        if !hi.is_finite() {
             return None;
         }
     }
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
-        if price_at(mid)? > price {
+        if price_cmp(mid) == std::cmp::Ordering::Greater {
             lo = mid;
         } else {
             hi = mid;
@@ -1527,10 +2048,19 @@ pub fn xnpv(rate: f64, flows: &[(Date, f64)]) -> Option<f64> {
     {
         return None;
     }
+    // Date fields are pub: forged literals (month 13, year
+    // extremes) must refuse, not fabricate a day count or
+    // overflow the subtraction.
+    if flows
+        .iter()
+        .any(|(d, _)| Date::new(d.year, d.month, d.day) != Some(*d))
+    {
+        return None;
+    }
     let base = flows[0].0.to_days();
     let mut total = 0.0;
     for (date, value) in flows {
-        let years = (date.to_days() - base) as f64 / 365.0;
+        let years = date.to_days().checked_sub(base)? as f64 / 365.0;
         total += value / (1.0 + rate).powf(years);
         if !total.is_finite() {
             return None;
@@ -1578,7 +2108,23 @@ pub fn cagr(begin: f64, end: f64, years: f64) -> Option<f64> {
     if !(positive(begin) && end >= 0.0 && end.is_finite() && positive(years)) {
         return None;
     }
-    fin((end / begin).powf(1.0 / years) - 1.0)
+    if end == 0.0 {
+        return Some(-1.0);
+    }
+    // expm1/log form: (1 + 1e-12)^(1e-12) - 1 rounded to 0.
+    // Near-unity ratios: ln_1p((end-begin)/begin), with
+    // end-begin exact by Sterbenz in [begin/2, 2*begin] --
+    // a difference of logs at ln ~345 has ulp 5.7e-14 and
+    // swamped a 1e-12 log-ratio at extreme scale. Far from
+    // unity the difference of logs is used (the ratio
+    // itself over/underflows at opposite extremes, and
+    // cancellation is not relative there).
+    let ln_ratio = if end >= 0.5 * begin && end <= 2.0 * begin {
+        ((end - begin) / begin).ln_1p()
+    } else {
+        end.ln() - begin.ln()
+    };
+    fin((ln_ratio / years).exp_m1())
 }
 
 /// Payback period in periods (fractional, linear interpolation
@@ -1708,8 +2254,14 @@ pub fn depreciation_sum_of_years(
         let c = if year == years {
             book - salvage
         } else {
-            base * (years - year + 1) as f64 / digits
+            // Divide before multiplying: base * years
+            // overflowed at cost = 1e308, emitting inf/NaN
+            // rows as a successful schedule.
+            base / digits * (years - year + 1) as f64
         };
+        if !c.is_finite() {
+            return None;
+        }
         book -= c;
         out.push(DepreciationRow {
             year,
@@ -1733,7 +2285,10 @@ pub fn savings_goal_monthly(goal: f64, present: f64, annual_rate: f64, months: u
         return None;
     }
     let r = annual_rate / 12.0;
-    let grown = present * (1.0 + r).powi(months as i32);
+    // expm1/log1p forms: (1 + 1e-16)^12 - 1 rounded to 0,
+    // refusing a representable deposit at tiny rates.
+    let log_growth = months as f64 * r.ln_1p();
+    let grown = present * log_growth.exp();
     if !grown.is_finite() {
         return None;
     }
@@ -1741,7 +2296,7 @@ pub fn savings_goal_monthly(goal: f64, present: f64, annual_rate: f64, months: u
     if r == 0.0 {
         return fin(needed / months as f64);
     }
-    let annuity = ((1.0 + r).powi(months as i32) - 1.0) / r;
+    let annuity = log_growth.exp_m1() / r;
     if annuity == 0.0 || !annuity.is_finite() {
         return None;
     }
@@ -1851,20 +2406,31 @@ pub struct DateTime {
 
 impl DateTime {
     pub fn new(date: Date, hour: u32, minute: u32, second: u32) -> Option<DateTime> {
-        (hour < 24 && minute < 60 && second < 60).then_some(DateTime {
-            date,
-            hour,
-            minute,
-            second,
-        })
+        // The calendar date too, not just the clock: a
+        // struct-literal Feb 31 must not construct (and then
+        // print as an ISO string).
+        (Date::new(date.year, date.month, date.day) == Some(date)
+            && hour < 24
+            && minute < 60
+            && second < 60)
+            .then_some(DateTime {
+                date,
+                hour,
+                minute,
+                second,
+            })
     }
 
     /// Seconds since 1970-01-01T00:00:00Z treating this as UTC.
     pub fn to_unix_seconds(self) -> i64 {
-        self.date.to_days() * 86_400
-            + self.hour as i64 * 3600
-            + self.minute as i64 * 60
-            + self.second as i64
+        // Saturating: forged Date literals clamp to_days() to
+        // an i64 extreme, and the multiplication overflowed.
+        self.date
+            .to_days()
+            .saturating_mul(86_400)
+            .saturating_add(self.hour as i64 * 3600)
+            .saturating_add(self.minute as i64 * 60)
+            .saturating_add(self.second as i64)
     }
 
     pub fn from_unix_seconds(seconds: i64) -> DateTime {
@@ -1893,7 +2459,8 @@ impl DateTime {
     /// UTC+05:30). This is arithmetic on a fixed offset, not a
     /// time-zone database: no DST rules are invented.
     pub fn shifted_by_offset_minutes(self, offset_minutes: i64) -> Option<DateTime> {
-        if offset_minutes.abs() > 24 * 60 {
+        // unsigned_abs: i64::MIN.abs() panics/wraps.
+        if offset_minutes.unsigned_abs() > 24 * 60 {
             return None;
         }
         Some(self.add_seconds(offset_minutes * 60))
@@ -1922,12 +2489,32 @@ pub fn parse_iso_date(text: &str) -> Option<Date> {
         (1i64, t)
     };
     let mut parts = rest.split('-');
-    let year: i64 = parts.next()?.parse().ok()?;
-    let month: u32 = parts.next()?.parse().ok()?;
-    let day: u32 = parts.next()?.parse().ok()?;
+    let (year_part, month_part, day_part) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() {
         return None;
     }
+    // Field widths are part of the format: exactly four year
+    // digits unsigned (more only with an explicit sign), two
+    // each for month/day, digits only — `2024-2-3` and
+    // `2024-+2-03` were repaired by integer parsing.
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let year_ok = digits(year_part)
+        && if sign == 1 && !t.starts_with('+') {
+            year_part.len() == 4
+        } else {
+            year_part.len() > 4
+        };
+    if !year_ok
+        || month_part.len() != 2
+        || day_part.len() != 2
+        || !digits(month_part)
+        || !digits(day_part)
+    {
+        return None;
+    }
+    let year: i64 = year_part.parse().ok()?;
+    let month: u32 = month_part.parse().ok()?;
+    let day: u32 = day_part.parse().ok()?;
     Date::new(sign * year, month, day)
 }
 
@@ -1942,10 +2529,16 @@ pub fn parse_iso_datetime(text: &str) -> Option<DateTime> {
     let (date_part, time_part) = t.split_once(['T', ' '])?;
     let date = parse_iso_date(date_part)?;
     let mut parts = time_part.split(':');
-    let hour: u32 = parts.next()?.parse().ok()?;
-    let minute: u32 = parts.next()?.parse().ok()?;
+    // Two digits per field, as written in the format.
+    let field = |s: &str| -> Option<u32> {
+        (s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    let hour: u32 = field(parts.next()?)?;
+    let minute: u32 = field(parts.next()?)?;
     let second: u32 = match parts.next() {
-        Some(s) => s.parse().ok()?,
+        Some(s) => field(s)?,
         None => 0,
     };
     if parts.next().is_some() {
@@ -1972,6 +2565,13 @@ pub enum DayCount {
 /// Year fraction from `from` to `to` under a day-count convention.
 /// Negative when `to` precedes `from` (computed by symmetry).
 pub fn day_count_fraction(from: Date, to: Date, convention: DayCount) -> Option<f64> {
+    // Forged Date literals (pub fields) refuse rather than
+    // fabricate a fraction or overflow year arithmetic.
+    if Date::new(from.year, from.month, from.day) != Some(from)
+        || Date::new(to.year, to.month, to.day) != Some(to)
+    {
+        return None;
+    }
     if to < from {
         return day_count_fraction(to, from, convention).map(|v| -v);
     }
@@ -1980,21 +2580,20 @@ pub fn day_count_fraction(from: Date, to: Date, convention: DayCount) -> Option<
         DayCount::Actual365 => days / 365.0,
         DayCount::Actual360 => days / 360.0,
         DayCount::ActualActual => {
-            let mut total = 0.0;
-            let mut cursor = from;
-            while cursor.year < to.year {
-                let next = Date::new(cursor.year + 1, 1, 1)?;
-                let denom = if is_leap_year(cursor.year) {
-                    366.0
-                } else {
-                    365.0
-                };
-                total += cursor.days_until(next) as f64 / denom;
-                cursor = next;
+            // Closed form, not one loop iteration per year
+            // (a valid billion-year range looped ~1e9 times):
+            // partial first year + whole calendar years (each
+            // contributes exactly 1) + partial last year.
+            let denom = |year: i64| if is_leap_year(year) { 366.0 } else { 365.0 };
+            if from.year == to.year {
+                days / denom(from.year)
+            } else {
+                let first =
+                    from.days_until(Date::new(from.year + 1, 1, 1)?) as f64 / denom(from.year);
+                let whole_years = (to.year - from.year - 1) as f64;
+                let last = Date::new(to.year, 1, 1)?.days_until(to) as f64 / denom(to.year);
+                first + whole_years + last
             }
-            let denom = if is_leap_year(to.year) { 366.0 } else { 365.0 };
-            total += cursor.days_until(to) as f64 / denom;
-            total
         }
         DayCount::Thirty360Us | DayCount::Thirty360Eu => {
             let (mut d1, mut d2) = (from.day, to.day);
@@ -2035,9 +2634,20 @@ pub enum RollConvention {
     ModifiedPreceding,
 }
 
-fn is_business_day(date: Date, holidays: &[Date]) -> bool {
+/// Holidays sorted once for binary search: a linear
+/// `contains` scan per calendar step made
+/// add_business_days_with_holidays quadratic in
+/// steps x holidays (~1.4e9 comparisons at the caps).
+fn sorted_holidays(holidays: &[Date]) -> Vec<Date> {
+    let mut sorted = holidays.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted
+}
+
+fn is_business_day(date: Date, sorted_holidays: &[Date]) -> bool {
     // weekday(): 0 = Sunday .. 6 = Saturday (see analysis::Date).
-    (1..=5).contains(&date.weekday()) && !holidays.contains(&date)
+    (1..=5).contains(&date.weekday()) && sorted_holidays.binary_search(&date).is_err()
 }
 
 /// Roll a date to a business day under a convention, skipping
@@ -2051,10 +2661,20 @@ pub fn roll_business_day(
     if holidays.len() > MAX_APPLIED_VALUES {
         return None;
     }
+    // Date fields are pub: forged literals (month 13, day
+    // 40) fabricated a real date instead of refusing.
+    if Date::new(date.year, date.month, date.day) != Some(date)
+        || holidays
+            .iter()
+            .any(|d| Date::new(d.year, d.month, d.day) != Some(*d))
+    {
+        return None;
+    }
+    let holidays = sorted_holidays(holidays);
     let step = |start: Date, dir: i64| -> Option<Date> {
         let mut d = start;
         for _ in 0..=366 {
-            if is_business_day(d, holidays) {
+            if is_business_day(d, &holidays) {
                 return Some(d);
             }
             d = d.add_days(dir);
@@ -2087,14 +2707,23 @@ pub fn roll_business_day(
 /// weekends and supplied holidays. The start date itself is not
 /// counted, matching `Date::add_business_days` for n != 0.
 pub fn add_business_days_with_holidays(date: Date, n: i64, holidays: &[Date]) -> Option<Date> {
-    if n.abs() > 100_000 || holidays.len() > MAX_APPLIED_VALUES {
+    // unsigned_abs: i64::MIN.abs() panics/wraps.
+    if n.unsigned_abs() > 100_000 || holidays.len() > MAX_APPLIED_VALUES {
+        return None;
+    }
+    if Date::new(date.year, date.month, date.day) != Some(date)
+        || holidays
+            .iter()
+            .any(|d| Date::new(d.year, d.month, d.day) != Some(*d))
+    {
         return None;
     }
     if n == 0 {
         return Some(date);
     }
+    let holidays = sorted_holidays(holidays);
     let dir = n.signum();
-    let mut remaining = n.abs();
+    let mut remaining = n.unsigned_abs() as i64;
     let mut d = date;
     // Bounded: every 7 calendar days contain at least one business
     // day unless the holiday list blocks them all, in which case
@@ -2104,7 +2733,7 @@ pub fn add_business_days_with_holidays(date: Date, n: i64, holidays: &[Date]) ->
         .saturating_add(366 + holidays.len() as i64);
     while remaining > 0 {
         d = d.add_days(dir);
-        if is_business_day(d, holidays) {
+        if is_business_day(d, &holidays) {
             remaining -= 1;
         }
         guard -= 1;
@@ -2119,14 +2748,22 @@ pub fn add_business_days_with_holidays(date: Date, n: i64, holidays: &[Date]) ->
 
 /// 3-D vector helpers on plain tuples (finite-checked).
 pub fn vec3_dot(a: (f64, f64, f64), b: (f64, f64, f64)) -> Option<f64> {
-    fin(a.0 * b.0 + a.1 * b.1 + a.2 * b.2)
+    // Scaled products: raw products overflow to inf and
+    // cancel to NaN although the true dot is representable
+    // ((1e308, 1e308, 0) . (1e308, -1e308, 0) is exactly 0).
+    let term = |x: f64, y: f64| ScaledFloat::from_f64(x).mul(ScaledFloat::from_f64(y));
+    term(a.0, b.0)
+        .add(term(a.1, b.1))
+        .add(term(a.2, b.2))
+        .to_f64()
 }
 
 pub fn vec3_cross(a: (f64, f64, f64), b: (f64, f64, f64)) -> Option<(f64, f64, f64)> {
+    let term = |x: f64, y: f64| ScaledFloat::from_f64(x).mul(ScaledFloat::from_f64(y));
     Some((
-        fin(a.1 * b.2 - a.2 * b.1)?,
-        fin(a.2 * b.0 - a.0 * b.2)?,
-        fin(a.0 * b.1 - a.1 * b.0)?,
+        term(a.1, b.2).sub(term(a.2, b.1)).to_f64()?,
+        term(a.2, b.0).sub(term(a.0, b.2)).to_f64()?,
+        term(a.0, b.1).sub(term(a.1, b.0)).to_f64()?,
     ))
 }
 
@@ -2136,17 +2773,37 @@ pub fn vec3_norm(a: (f64, f64, f64)) -> Option<f64> {
 }
 
 pub fn vec3_normalize(a: (f64, f64, f64)) -> Option<(f64, f64, f64)> {
-    let n = vec3_norm(a)?;
+    // Scale by the largest component first: the norm itself
+    // overflows for (1.7e308, 1e308, 0) although the unit
+    // vector is ordinary (vec3_angle already scales).
+    let m = a.0.abs().max(a.1.abs()).max(a.2.abs());
+    if m == 0.0 || !m.is_finite() {
+        return None;
+    }
+    let scaled = (a.0 / m, a.1 / m, a.2 / m);
+    let n = vec3_norm(scaled)?;
     if n == 0.0 {
         return None;
     }
-    Some((a.0 / n, a.1 / n, a.2 / n))
+    Some((scaled.0 / n, scaled.1 / n, scaled.2 / n))
 }
 
 /// Angle between vectors in radians, via atan2(|a x b|, a.b)
 /// which stays accurate near 0 and pi (unlike acos of the
 /// normalized dot).
 pub fn vec3_angle(a: (f64, f64, f64), b: (f64, f64, f64)) -> Option<f64> {
+    // Scale each vector by its largest component first: the
+    // angle is scale-invariant, but raw cross/dot products
+    // overflow (or underflow to a zero vector) at extreme
+    // magnitudes although the angle is representable.
+    let scale = |v: (f64, f64, f64)| -> Option<(f64, f64, f64)> {
+        let m = v.0.abs().max(v.1.abs()).max(v.2.abs());
+        if m == 0.0 || !m.is_finite() {
+            return None;
+        }
+        Some((v.0 / m, v.1 / m, v.2 / m))
+    };
+    let (a, b) = (scale(a)?, scale(b)?);
     let cross = vec3_cross(a, b)?;
     let cross_norm = vec3_norm(cross)?;
     let dot = vec3_dot(a, b)?;
@@ -2158,14 +2815,33 @@ pub fn vec3_angle(a: (f64, f64, f64), b: (f64, f64, f64)) -> Option<f64> {
 
 /// Scalar projection of `a` onto `b` and the vector projection.
 pub fn vec3_projection(a: (f64, f64, f64), b: (f64, f64, f64)) -> Option<((f64, f64, f64), f64)> {
+    // Work with each vector scaled by its largest component
+    // (a = ma*A, b = mb*B): proj = ma * ((A.B)/(B.B)) * B
+    // and the scalar projection is ma * ((A.B)/|B|). Raw
+    // dot products overflow/underflow at extreme magnitudes
+    // although the projection itself is representable.
+    let ma = a.0.abs().max(a.1.abs()).max(a.2.abs());
+    let mb = b.0.abs().max(b.1.abs()).max(b.2.abs());
+    if !ma.is_finite() || mb == 0.0 || !mb.is_finite() {
+        return None;
+    }
+    if ma == 0.0 {
+        return Some(((0.0, 0.0, 0.0), 0.0));
+    }
+    let a = (a.0 / ma, a.1 / ma, a.2 / ma);
+    let b = (b.0 / mb, b.1 / mb, b.2 / mb);
     let bb = vec3_dot(b, b)?;
     if bb == 0.0 {
         return None;
     }
-    let scale = vec3_dot(a, b)? / bb;
-    let scalar = scale * vec3_norm(b)?;
+    let coeff = vec3_dot(a, b)? / bb;
+    let scalar = ma * coeff * vec3_norm(b)?;
     Some((
-        (fin(scale * b.0)?, fin(scale * b.1)?, fin(scale * b.2)?),
+        (
+            fin(ma * coeff * b.0)?,
+            fin(ma * coeff * b.1)?,
+            fin(ma * coeff * b.2)?,
+        ),
         fin(scalar)?,
     ))
 }
@@ -2179,21 +2855,88 @@ pub fn triangle_area_sss(a: f64, b: f64, c: f64) -> Option<f64> {
     let mut sides = [a, b, c];
     sides.sort_by(|x, y| y.total_cmp(x)); // descending
     let (a, b, c) = (sides[0], sides[1], sides[2]);
-    if b + c <= a {
+    // Scaled arithmetic throughout: the f64 degenerate check
+    // `b + c <= a` rounded a tiny c away (the valid needle
+    // 1e308/1e308/1e-308, area ~0.5, read as degenerate) and
+    // the Heron product overflowed at large scale.
+    let (sa, sb, sc) = (
+        ScaledFloat::from_f64(a),
+        ScaledFloat::from_f64(b),
+        ScaledFloat::from_f64(c),
+    );
+    // b + c > a, formed as c > a - b so a tiny c is not
+    // rounded away against b (scaled addition drops terms
+    // more than 64 binades smaller).
+    if sc.cmp_abs(sa.sub(sb)) != std::cmp::Ordering::Greater {
         return None; // degenerate / impossible
     }
-    let area = 0.25 * ((a + (b + c)) * (c - (a - b)) * (c + (a - b)) * (a + (b - c))).sqrt();
-    fin(area)
+    let area = sa
+        .add(sb.add(sc))
+        .mul(sc.sub(sa.sub(sb)))
+        .mul(sc.add(sa.sub(sb)))
+        .mul(sa.add(sb.sub(sc)))
+        .sqrt()
+        .mul_f64(0.25);
+    area.to_f64()
 }
 
 /// Triangle angles (radians, opposite sides a, b, c) from SSS.
 pub fn triangle_angles_sss(a: f64, b: f64, c: f64) -> Option<(f64, f64, f64)> {
-    triangle_area_sss(a, b, c)?;
+    if !(positive(a) && positive(b) && positive(c)) {
+        return None;
+    }
+    // Angles are scale-invariant: normalise by the longest
+    // side before squaring. Gating on the Heron area (the
+    // old code) refused equilateral 1e200 (area overflows)
+    // and returned NaN angles for 1e-200 (area underflows,
+    // cos = 0/0).
+    // Degenerate check in scaled arithmetic (b + c <= a
+    // rounds a tiny c away), and half-angle atan2 form in
+    // scaled arithmetic: acos((x^2+y^2-opp^2)/(2xy)) read
+    // the needle angle (1, 1, 1e-8) as exactly 0.
+    let mut sides = [a, b, c];
+    sides.sort_by(|x, y| y.total_cmp(x)); // descending
+    let (sa, sb, sc) = (
+        ScaledFloat::from_f64(sides[0]),
+        ScaledFloat::from_f64(sides[1]),
+        ScaledFloat::from_f64(sides[2]),
+    );
+    if sc.cmp_abs(sa.sub(sb)) != std::cmp::Ordering::Greater {
+        return None; // degenerate / impossible
+    }
     let angle = |opp: f64, x: f64, y: f64| {
-        let cos = ((x * x + y * y - opp * opp) / (2.0 * x * y)).clamp(-1.0, 1.0);
-        cos.acos()
+        let (so, sx, sy) = (
+            ScaledFloat::from_f64(opp),
+            ScaledFloat::from_f64(x),
+            ScaledFloat::from_f64(y),
+        );
+        // sin(A/2) = sqrt((s-x)(s-y)/(xy)),
+        // cos(A/2) = sqrt(s(s-opp)/(xy)), s = (opp+x+y)/2;
+        // the common 1/2 factors cancel in atan2.
+        let sin_half = sx
+            .add(so)
+            .sub(sy)
+            .mul(sy.add(so).sub(sx))
+            .div(sx.mul(sy))
+            .sqrt()
+            .to_f64()
+            .unwrap_or(0.0);
+        let cos_half = so
+            .add(sx)
+            .add(sy)
+            .mul(sx.add(sy).sub(so))
+            .div(sx.mul(sy))
+            .sqrt()
+            .to_f64()
+            .unwrap_or(0.0);
+        2.0 * sin_half.atan2(cos_half)
     };
-    Some((angle(a, b, c), angle(b, a, c), angle(c, a, b)))
+    let angles = (angle(a, b, c), angle(b, a, c), angle(c, a, b));
+    if [angles.0, angles.1, angles.2].iter().all(|v| v.is_finite()) {
+        Some(angles)
+    } else {
+        None
+    }
 }
 
 /// Solve a triangle from two sides and the included angle
@@ -2207,12 +2950,23 @@ pub fn triangle_solve_sas(a: f64, b: f64, included_angle: f64) -> Option<(f64, f
     {
         return None;
     }
-    let c = (a * a + b * b - 2.0 * a * b * included_angle.cos()).sqrt();
-    let (_, ang_a, ang_b) = {
-        let angles = triangle_angles_sss(c, a, b)?;
-        angles
-    };
-    Some((fin(c)?, ang_a, ang_b))
+    // (a-b)^2 + 4ab sin^2(theta/2) in scaled arithmetic:
+    // a^2 + b^2 - 2ab cos(theta) cancelled to 0 for the
+    // needle a = b = 1, theta = 1e-8 (cos rounds to 1),
+    // and a*a overflowed at a = b = 1e200.
+    let (sa, sb) = (ScaledFloat::from_f64(a), ScaledFloat::from_f64(b));
+    let diff = sa.sub(sb);
+    let c = diff
+        .mul(diff)
+        .add(
+            sa.mul(sb)
+                .mul_f64(4.0 * (included_angle / 2.0).sin().powi(2)),
+        )
+        .sqrt()
+        .to_f64()?;
+    let c = fin(c)?;
+    let (_, ang_a, ang_b) = triangle_angles_sss(c, a, b)?;
+    Some((c, ang_a, ang_b))
 }
 
 /// Polygon signed area (shoelace; positive = counter-clockwise),
@@ -2228,10 +2982,16 @@ pub fn polygon_area(points: &[(f64, f64)]) -> Option<f64> {
     {
         return None;
     }
+    // Translate to the first vertex before the shoelace sum:
+    // raw products cancel catastrophically for a small
+    // polygon far from the origin (a 2x2 square at
+    // (1e16, 1e16) reported area 0).
+    let (ox, oy) = points[0];
     let mut sum = 0.0;
     for i in 0..points.len() {
-        let (x1, y1) = points[i];
-        let (x2, y2) = points[(i + 1) % points.len()];
+        let (x1, y1) = (points[i].0 - ox, points[i].1 - oy);
+        let next = points[(i + 1) % points.len()];
+        let (x2, y2) = (next.0 - ox, next.1 - oy);
         sum += x1 * y2 - x2 * y1;
         if !sum.is_finite() {
             return None;
@@ -2261,15 +3021,22 @@ pub fn polygon_centroid(points: &[(f64, f64)]) -> Option<(f64, f64)> {
     if area == 0.0 {
         return None;
     }
+    // Same translation as polygon_area, added back at the
+    // end: raw moments cancel far from the origin.
+    let (ox, oy) = points[0];
     let (mut cx, mut cy) = (0.0, 0.0);
     for i in 0..points.len() {
-        let (x1, y1) = points[i];
-        let (x2, y2) = points[(i + 1) % points.len()];
+        let (x1, y1) = (points[i].0 - ox, points[i].1 - oy);
+        let next = points[(i + 1) % points.len()];
+        let (x2, y2) = (next.0 - ox, next.1 - oy);
         let cross = x1 * y2 - x2 * y1;
         cx += (x1 + x2) * cross;
         cy += (y1 + y2) * cross;
+        if !cx.is_finite() || !cy.is_finite() {
+            return None;
+        }
     }
-    Some((fin(cx / (6.0 * area))?, fin(cy / (6.0 * area))?))
+    Some((fin(ox + cx / (6.0 * area))?, fin(oy + cy / (6.0 * area))?))
 }
 
 /// Circle sector area and arc length for radius r, angle theta
@@ -2279,7 +3046,13 @@ pub fn circle_sector(radius: f64, theta: f64) -> Option<(f64, f64)> {
     {
         return None;
     }
-    Some((fin(0.5 * radius * radius * theta)?, fin(radius * theta)?))
+    // Scaled: radius^2 overflowed before theta could shrink
+    // it (r = 1e308, theta = 1e-308: area 0.5).
+    let area = ScaledFloat::from_f64(radius)
+        .mul(ScaledFloat::from_f64(radius))
+        .mul_f64(0.5 * theta)
+        .to_f64()?;
+    Some((fin(area)?, fin(radius * theta)?))
 }
 
 /// Circle segment area (the region between chord and arc) for
@@ -2289,7 +3062,25 @@ pub fn circle_segment_area(radius: f64, theta: f64) -> Option<f64> {
     {
         return None;
     }
-    fin(0.5 * radius * radius * (theta - theta.sin()))
+    // Series for theta - sin(theta) at tiny theta (it
+    // cancelled to 0) and scaled radius^2 (it overflowed
+    // before the tiny bracket could shrink it).
+    if theta < 0.01 {
+        // r^2 theta^3 / 12: theta^3 itself underflows at
+        // theta = 1e-200 although the area is ~8.3e14.
+        let t = ScaledFloat::from_f64(theta);
+        return ScaledFloat::from_f64(radius)
+            .mul(ScaledFloat::from_f64(radius))
+            .mul(t)
+            .mul(t)
+            .mul(t)
+            .mul_f64((1.0 - theta * theta / 20.0) / 12.0)
+            .to_f64();
+    }
+    ScaledFloat::from_f64(radius)
+        .mul(ScaledFloat::from_f64(radius))
+        .mul_f64(0.5 * (theta - theta.sin()))
+        .to_f64()
 }
 
 /// Solid geometry: (volume, surface area).
@@ -2336,7 +3127,7 @@ pub fn cartesian_to_polar(x: f64, y: f64) -> Option<(f64, f64)> {
     if !(x.is_finite() && y.is_finite()) {
         return None;
     }
-    Some((x.hypot(y), y.atan2(x)))
+    Some((fin(x.hypot(y))?, y.atan2(x)))
 }
 
 /// Degrees/minutes/seconds to decimal degrees. Minutes/seconds
@@ -2474,11 +3265,16 @@ pub fn chinese_remainder(pairs: &[(i64, i64)]) -> Option<(i128, i128)> {
         if diff % g != 0 {
             return None;
         }
-        let lcm = modulus / g * m;
+        // Checked: modulus / g * m overflowed i128 before
+        // the cap comparison could refuse the system.
+        let lcm = (modulus / g).checked_mul(m)?;
         if lcm > (1i128 << 120) {
             return None;
         }
-        let t = (diff / g * p).rem_euclid(m / g);
+        // Reduce both factors modulo m / g before multiplying
+        // so the product stays inside i128.
+        let step = m / g;
+        let t = ((diff / g).rem_euclid(step) * p.rem_euclid(step)).rem_euclid(step);
         x = (x + modulus * t).rem_euclid(lcm);
         modulus = lcm;
     }
@@ -2972,7 +3768,8 @@ pub fn from_roman(text: &str) -> Option<u32> {
 /// "one thousand two hundred thirty-four". No "and" (American
 /// style), hyphenated tens.
 pub fn number_to_words(n: i64) -> Option<String> {
-    if n.abs() >= 1_000_000_000_000_000 {
+    // unsigned_abs: i64::MIN.abs() panics/wraps.
+    if n.unsigned_abs() >= 1_000_000_000_000_000 {
         return None;
     }
     if n == 0 {
@@ -3081,12 +3878,23 @@ pub fn fixed_point_encode(value: f64, total_bits: u32, frac_bits: u32) -> Option
         return None;
     }
     let scaled = (value * (1u64 << frac_bits.min(63)) as f64).round();
-    let min = -(2f64.powi(total_bits as i32 - 1));
-    let max = 2f64.powi(total_bits as i32 - 1) - 1.0;
-    if scaled < min || scaled > max {
+    // Exact integer bounds: 2^(n-1) - 1 rounds back to
+    // 2^(n-1) in f64 for n > 53, admitting one past the
+    // signed range (saturating cast dressed it as MAX).
+    if !scaled.is_finite() {
         return None;
     }
-    Some(scaled as i64)
+    let min = -(1i128 << (total_bits - 1));
+    let max = (1i128 << (total_bits - 1)) - 1;
+    // scaled is integral; compare via i128 when it fits.
+    if scaled < min as f64 || scaled >= (max + 1) as f64 {
+        return None;
+    }
+    let raw = scaled as i128;
+    if raw < min || raw > max {
+        return None;
+    }
+    i64::try_from(raw).ok()
 }
 
 pub fn fixed_point_decode(raw: i64, frac_bits: u32) -> Option<f64> {
@@ -3541,9 +4349,24 @@ pub fn power_iteration(matrix: &Matrix, tol: f64) -> Option<(f64, Vec<f64>)> {
     None
 }
 
-/// Steady-state distribution of a row-stochastic Markov matrix
-/// by power iteration from the uniform distribution. Rows must
-/// be non-negative and sum to 1 (within 1e-9).
+/// Steady-state distribution of a row-stochastic Markov matrix.
+/// Rows must be non-negative and sum to 1 (within 1e-9).
+///
+/// Solved as a linear system — flow balance for all but
+/// one state plus sum(pi) = 1 — rather than by power
+/// iteration: an absolute per-step change threshold reads
+/// a slowly mixing chain (transition probabilities ~1e-15)
+/// as converged at the uniform start, far from the true
+/// steady state. The balance equations are written with
+/// off-diagonal outflow, `sum_{r != c} pi_r P[r][c] =
+/// pi_c * sum_{k != c} P[c][k]`, not `(P[c][c] - 1) pi_c`:
+/// a diagonal stored as `1 - 1e-15` has already rounded
+/// the deficit by ~0.1% relative, which would shift the
+/// answer by far more than the equation residual suggests.
+/// When the steady state is not unique (several closed
+/// classes) the system is singular and the power-iteration
+/// limit from the uniform start is returned instead, as
+/// before; it is still a steady distribution.
 pub fn markov_steady_state(matrix: &Matrix) -> Option<Vec<f64>> {
     if matrix.rows() != matrix.cols() || matrix.rows() == 0 {
         return None;
@@ -3562,6 +4385,61 @@ pub fn markov_steady_state(matrix: &Matrix) -> Option<Vec<f64>> {
             return None;
         }
     }
+    // Try each choice of dropped balance equation (the
+    // last first, the usual case); a candidate must be a
+    // distribution whose one-step residual is negligible.
+    for drop in (0..n).rev() {
+        let mut rows: Vec<Vec<f64>> = Vec::with_capacity(n);
+        let mut rhs = vec![0.0; n];
+        for c in 0..n {
+            if c == drop {
+                rows.push(vec![1.0; n]);
+                rhs[c] = 1.0;
+                continue;
+            }
+            let mut row = vec![0.0; n];
+            let mut outflow = 0.0;
+            for r in 0..n {
+                if r != c {
+                    row[r] = matrix.get(r, c)?;
+                    outflow += matrix.get(c, r)?;
+                }
+            }
+            row[c] = -outflow;
+            rows.push(row);
+        }
+        let row_refs: Vec<&[f64]> = rows.iter().map(|r| r.as_slice()).collect();
+        let Some(candidate) = Matrix::from_rows(&row_refs).and_then(|a| a.solve(&rhs)) else {
+            continue;
+        };
+        if candidate
+            .iter()
+            .any(|v| !v.is_finite() || *v < -1e-9 || *v > 1.0 + 1e-9)
+        {
+            continue;
+        }
+        let mut dist: Vec<f64> = candidate.iter().map(|v| v.clamp(0.0, 1.0)).collect();
+        let total: f64 = dist.iter().sum();
+        if !(total > 0.0) || (total - 1.0).abs() > 1e-7 {
+            continue;
+        }
+        for v in &mut dist {
+            *v /= total;
+        }
+        let residual = (0..n)
+            .map(|c| {
+                let next: f64 = (0..n)
+                    .map(|r| dist[r] * matrix.get(r, c).unwrap_or(0.0))
+                    .sum();
+                (next - dist[c]).abs()
+            })
+            .fold(0.0f64, f64::max);
+        if residual <= 1e-9 {
+            return Some(dist);
+        }
+    }
+    // Non-unique steady state: power iteration from the
+    // uniform distribution.
     let mut dist = vec![1.0 / n as f64; n];
     for _ in 0..MAX_SOLVER_ITERATIONS {
         let mut next = vec![0.0; n];

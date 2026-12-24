@@ -434,15 +434,10 @@ fn check_text(field: &str, value: &str, max_bytes: usize) -> Result<(), String> 
     // Control chars smuggle terminal escapes; bidi/format chars
     // (U+202A..202E, U+2066..2069, marks, BOM) spoof titles
     // visually without being control characters.
-    if value.chars().any(|c| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}'
-                    | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
-            )
-    }) {
+    if value
+        .chars()
+        .any(|c| c.is_control() || crate::textfmt::is_format_char(c))
+    {
         return Err(format!(
             "{field} contains control or bidi/format characters"
         ));
@@ -500,6 +495,14 @@ pub(crate) fn check_drag_name(name: &str) -> Result<(), String> {
     if name.contains(':') {
         return Err(format!(
             "drag-drop file name {name:?} contains ':' (alternate data stream form)"
+        ));
+    }
+    // The rest of the Win32-invalid set: a name carrying
+    // `<>"|?*` cannot materialize on a Windows consumer and
+    // `?`/`*` are glob metacharacters for a shell consumer.
+    if name.contains(['<', '>', '"', '|', '?', '*']) {
+        return Err(format!(
+            "drag-drop file name {name:?} contains a Windows-invalid character"
         ));
     }
     if name.ends_with('.') || name.ends_with(' ') {
@@ -4573,5 +4576,32 @@ mod proof_kc_tests {
         for name in ["COM\u{b9}.txt", "lpt\u{b2}", "CONIN$.txt"] {
             assert!(validate_drag_names(&[name.to_string()]).is_err(), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_drag_names_extended_format_and_windows_invalid() {
+        for name in [
+            "a\u{2028}b.txt",
+            "a\u{2029}b.txt",
+            "a\u{034f}b.txt",
+            "a\u{2061}b.txt",
+            "a\u{fe0f}b.txt",
+            "a\u{2800}b.txt",
+            "a<b>.txt",
+            "a|b.txt",
+            "a?b.txt",
+            "a*b.txt",
+            "a\"b.txt",
+        ] {
+            assert!(
+                validate_drag_names(&[name.to_string()]).is_err(),
+                "{name:?} accepted"
+            );
+        }
+        assert!(validate_drag_names(&["plain name.txt".to_string()]).is_ok());
     }
 }
