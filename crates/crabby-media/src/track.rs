@@ -1306,7 +1306,8 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// overlapping no live range or other free block;
 /// Thresholding states 1..=3, CellWidth/CellLength
 /// state a positive dithering-matrix dimension
-/// together, FillOrder states 1 or 2, Predictor
+/// together, FillOrder states 1 or 2, JPEGProc
+/// states 1 or 14, Predictor
 /// states 1..=3 (3, the floating-point
 /// predictor, contradicting a SampleFormat stating
 /// any non-floating-point sample, mixed formats
@@ -1586,6 +1587,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0154
                     | 0x0155
                     | 0x0156
+                    | 0x0200
                     | 0x0201
                     | 0x0202
                     | 0x0211
@@ -2051,6 +2053,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     let v = shorts(value);
                     ty == 3 && n == 6 && v.chunks_exact(2).all(|pair| pair[0] < pair[1])
                 }
+                // JPEGProc: the JPEG process, 1 baseline
+                // sequential or 14 lossless sequential.
+                0x0200 => ty == 3 && n == 1 && matches!(short1(value), 1 | 14),
                 0x0201 => {
                     jpeg_offset = Some(longs(value).first().copied().unwrap_or(0));
                     ty == 4 && n == 1
@@ -4221,7 +4226,8 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// 1..=4 with positive exponent/scale, and for the
 /// piecewise types a positive slope and a breakpoint
 /// in (0, 1]), the Apple `vcgt` formula/table forms, a 3x3 `sf32`
-/// chromatic adaptation matrix, and LUT transform
+/// chromatic adaptation matrix (orientation-
+/// preserving: positive determinant), and LUT transform
 /// tags whose tables fit the element exactly and
 /// whose channel counts agree with the profile
 /// where the tag states them (`expected`: A2B data
@@ -4809,8 +4815,12 @@ fn icc_tag_element_exact(
         },
         b"chad" => {
             // A 3x3 s15Fixed16 chromatic adaptation
-            // matrix; an adaptation is invertible, so a
-            // zero or singular matrix states none.
+            // matrix; an adaptation rescales cone
+            // responses by positive illuminant gains,
+            // so it preserves orientation: the
+            // determinant is positive, and a zero,
+            // singular, or mirroring matrix states no
+            // adaptation.
             if kind != b"sf32" || element.len() != 44 {
                 return false;
             }
@@ -4821,7 +4831,7 @@ fn icc_tag_element_exact(
                 .collect();
             m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
                 + m[2] * (m[3] * m[7] - m[4] * m[6])
-                != 0
+                > 0
         }
         b"A2B0" | b"A2B1" | b"A2B2" | b"B2A0" | b"B2A1" | b"B2A2" | b"gamt" | b"pre0" | b"pre1"
         | b"pre2" => match kind {
@@ -32600,5 +32610,218 @@ mod proof223b_tests {
             bad.is_empty(),
             "PNG eXIf cell-dimension cases wrong: {bad:?}"
         );
+    }
+
+    #[test]
+    fn proof271_heif_icc_chad_orientation() {
+        // chad is the chromatic adaptation matrix
+        // taking the media white to the D50 PCS white
+        // (proof237/238): an adaptation rescales cone
+        // responses by positive illuminant gains, so
+        // it preserves orientation -- its determinant
+        // is positive, not merely nonzero. A
+        // determinant-negative matrix mirrors the
+        // colour space (a scaled axis swap or a
+        // reflection can still land the white point
+        // on D50) and states no adaptation between
+        // illuminants. The matrix primaries keep
+        // only independence (proof270: swapped
+        // primaries state a basis either way), and
+        // resp/devs/bfd internals, the meas/view
+        // illuminant enum against its XYZ, and a
+        // chromaticity x of zero stay unpinned
+        // (proof264/267/269).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let sf32 = |values: [i32; 9]| {
+            let mut e = b"sf32".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            for v in values {
+                e.extend_from_slice(&v.to_be_bytes());
+            }
+            e
+        };
+        let white_tags = |wtpt: Vec<u8>, chad: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != b"wtpt");
+            tags.push((b"wtpt", wtpt));
+            tags.push((b"chad", chad));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        // Diagonal XYZ scaling taking D65 white onto
+        // D50, as in proof238.
+        let d65 = p234_xyz(0xF351, 0x1_0000, 0x1_16CC);
+        for (wtpt, chad, label) in [
+            (
+                p234_d50(),
+                p237_sf32_identity(),
+                "pin: chad identity at D50 white",
+            ),
+            (
+                d65,
+                sf32([66515, 0, 0, 0, 65536, 0, 0, 0, 49637]),
+                "pin: chad maps D65 white to D50",
+            ),
+            (
+                p234_xyz(0xF6D6, 0x8000, 0xD32D),
+                sf32([65536, 0, 0, 0, 131072, 0, 0, 0, 65536]),
+                "pin: chad doubles Y onto D50",
+            ),
+            (
+                p234_d50(),
+                sf32([65536, 0xD32D, -65536, 0, 65536, 0, 0, 0, 65536]),
+                "pin: chad shear fixing D50 white",
+            ),
+        ] {
+            add(&white_tags(wtpt, chad), true, label);
+        }
+        // Each hostile matrix still maps the D50
+        // white onto itself; only its determinant is
+        // negative.
+        for (chad, label) in [
+            (
+                sf32([0, 0, 76603, 0, 65536, 0, 56068, 0, 0]),
+                "chad scaled X/Z swap",
+            ),
+            (
+                sf32([65536, 0, 0, 0, 0, 79447, 0, 54061, 0]),
+                "chad scaled Y/Z swap",
+            ),
+            (
+                sf32([-65536, 126380, 0, 0, 65536, 0, 0, 0, 65536]),
+                "chad X reflection fixing D50",
+            ),
+            (
+                sf32([65536, 0, 0, 0, 65536, 0, 0, 108122, -65536]),
+                "chad Z reflection fixing D50",
+            ),
+        ] {
+            add(&white_tags(p234_d50(), chad), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC chad orientation cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof271_png_exif_jpeg_proc_values() {
+        // JPEGProc (0x0200, beside the
+        // JPEGInterchangeFormat pair) is a main-IFD
+        // SHORT stating the JPEG process: 1 (baseline
+        // sequential) or 14 (lossless sequential).
+        // No other value, form, or IFD states it; it
+        // previously passed as an unknown tag in any
+        // form or IFD, as CellWidth/CellLength did
+        // (proof270). Whether it requires the
+        // interchange pair (or the pair requires it)
+        // stays unpinned, as does Predictor 2 over
+        // complex floating point (proof264).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let single = |e: Vec<u8>| rgb(exif(ifd(&[e], 0), &[]));
+        for value in [1u16, 14] {
+            add(
+                &single(entry(0x0200, 3, 1, sh(value))),
+                true,
+                "pin: JPEGProc stated value",
+            );
+        }
+        for (e, label) in [
+            (entry(0x0200, 3, 1, sh(0)), "JPEGProc zero"),
+            (entry(0x0200, 3, 1, sh(2)), "JPEGProc 2"),
+            (entry(0x0200, 3, 1, sh(13)), "JPEGProc 13"),
+            (entry(0x0200, 3, 1, sh(15)), "JPEGProc 15"),
+            (entry(0x0200, 3, 1, sh(u16::MAX)), "JPEGProc maximal"),
+            (
+                entry(0x0200, 4, 1, 1u32.to_le_bytes()),
+                "JPEGProc LONG form",
+            ),
+            (entry(0x0200, 3, 2, [1, 0, 14, 0]), "JPEGProc count two"),
+        ] {
+            add(&single(e), false, label);
+        }
+        // JPEGProc does not state in the Exif IFD:
+        // the pointer IFD0 ends at 26.
+        add(
+            &rgb(exif(
+                ifd(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())], 0),
+                &ifd(&[entry(0x0200, 3, 1, sh(1))], 0),
+            )),
+            false,
+            "JPEGProc in Exif IFD",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf JPEGProc cases wrong: {bad:?}");
     }
 }
