@@ -1304,7 +1304,10 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// FreeOffsets with matching FreeByteCounts naming
 /// free (unused) blocks inside the profile likewise,
 /// overlapping no live range or other free block;
-/// Predictor states 1..=3 and ColorMap three SHORT
+/// Predictor states 1..=3, SampleFormat states an
+/// assigned format per sample (its count agreeing
+/// with SamplesPerPixel and the BitsPerSample count
+/// when they state), and ColorMap three SHORT
 /// planes of 2^BitsPerSample entries when both state
 /// (every stated sample depth agreeing); ColorMap
 /// states a palette image, the YCbCr tags a YCbCr
@@ -1407,6 +1410,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
             (None::<u64>, None::<u64>, None::<u64>, None::<u16>);
         let (mut photometric, mut extra_count, mut transfer_count) =
             (None::<u16>, None::<u64>, None::<u64>);
+        let mut sample_format_count: Option<u64> = None;
         let (mut ycbcr_tag, mut refbw_tag) = (false, false);
         let (mut composite_state, mut source_number, mut source_times) =
             (None::<u16>, false, false);
@@ -1545,6 +1549,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0144
                     | 0x0145
                     | 0x0152
+                    | 0x0153
                     | 0x0201
                     | 0x0202
                     | 0x0211
@@ -1865,6 +1870,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x0152 => {
                     extra_count = Some(n);
                     ty == 3 && shorts(value).iter().all(|v| *v <= 2)
+                }
+                // SampleFormat: one SHORT per sample
+                // stating its format (1 unsigned, 2
+                // signed, 3 floating point, 4
+                // undefined, 5 complex integer, 6
+                // complex floating point); its count
+                // agreement is checked below.
+                0x0153 => {
+                    sample_format_count = Some(n);
+                    ty == 3 && shorts(value).iter().all(|v| (1..=6).contains(v))
                 }
                 0x0201 => {
                     jpeg_offset = Some(longs(value).first().copied().unwrap_or(0));
@@ -2335,6 +2350,17 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // BitsPerSample states one value per sample.
         if let (Some(bps), Some(spp)) = (bps_count, spp_value) {
             if bps != u64::from(spp) {
+                return false;
+            }
+        }
+        // SampleFormat likewise states one value per
+        // sample, agreeing with SamplesPerPixel and
+        // with the BitsPerSample count when they
+        // state.
+        if let Some(format) = sample_format_count {
+            if spp_value.is_some_and(|spp| format != u64::from(spp))
+                || bps_count.is_some_and(|bps| format != bps)
+            {
                 return false;
             }
         }
@@ -3910,12 +3936,16 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// `rig0` is a `sig`
 /// element stating `prmg`, `rig2` likewise (the one
 /// standard reference medium gamut), `vued`/`scrd` are `mluc`/
-/// `desc` descriptions, and `resp`/`devs`/`scrn`/
-/// `bfd ` state their own element types (`resp` an
-/// `rcs2` set with its channel/measurement-count
-/// header; the internals of those four, including
-/// `resp` measurement signatures, are not
-/// confirmable here and stay unpinned). `crdi` is a
+/// `desc` descriptions, `scrn` is a screening set
+/// (flag, the profile's channel count, and per
+/// channel a positive stated frequency, an angle
+/// under 360 degrees, and an assigned spot
+/// function), and `resp`/`devs`/`bfd ` state their
+/// own element types (`resp` an `rcs2` set with its
+/// channel/measurement-count header; the internals
+/// of those three, including `resp` measurement
+/// signatures, are not confirmable here and stay
+/// unpinned). `crdi` is a
 /// `text` element, `meta` a `dict` element (its
 /// dictionary internals stay unpinned), `ps2i` a
 /// `sig` element stating a rendering intent
@@ -4813,9 +4843,34 @@ fn icc_tag_element_exact(
             // confirmable here and stay unpinned.
             kind == b"rcs2" && element.len() >= 12
         }
-        b"devs" | b"scrn" | b"bfd " => {
-            // Device settings, screening, and UCR/BG
-            // tags state their own element types; their
+        b"scrn" => {
+            // screeningType: a screening flag (0
+            // printer-default screens, 1 the screens
+            // stated), the profile's channel count,
+            // then per channel a frequency
+            // (u16Fixed16, positive for a stated
+            // screen), a screen angle (u16Fixed16
+            // degrees, under 360), and a spot
+            // function (0 unknown, 1 printer default,
+            // 2 round, 3 diamond, 4 ellipse, 5 line,
+            // 6 square, 7 cross), consumed whole.
+            if kind != b"scrn" || element.len() < 16 {
+                return false;
+            }
+            let (flag, count) = (u32_at(8), u32_at(12) as usize);
+            flag <= 1
+                && count == channels as usize
+                && element.len() == 16 + 12 * count
+                && (0..count).all(|i| {
+                    let at = 16 + 12 * i;
+                    (flag == 0 || u32_at(at) > 0)
+                        && u32_at(at + 4) < 360 << 16
+                        && u32_at(at + 8) <= 7
+                })
+        }
+        b"devs" | b"bfd " => {
+            // Device settings and UCR/BG tags state
+            // their own element types; their
             // internals are not confirmable here and
             // stay unpinned.
             kind == sig
@@ -25229,15 +25284,24 @@ mod proof223b_tests {
         ] {
             add(&extra(sig, element), false, label);
         }
-        // devs/scrn/bfd: their own element types,
-        // internals unpinned.
+        // devs/bfd: their own element types,
+        // internals unpinned; scrn states its
+        // screening set (proof259).
         for (sig, label) in [
             (b"devs" as &'static [u8; 4], "pin: devs element"),
-            (b"scrn", "pin: scrn element"),
             (b"bfd ", "pin: bfd element"),
         ] {
             add(&extra(sig, elem(sig, &[0; 4])), true, label);
         }
+        let mut scrn = elem(b"scrn", &[0; 8]);
+        scrn[12..16].copy_from_slice(&3u32.to_be_bytes());
+        for _ in 0..3 {
+            scrn.extend_from_slice(&(150u32 << 16).to_be_bytes());
+            scrn.extend_from_slice(&(45u32 << 16).to_be_bytes());
+            scrn.extend_from_slice(&2u32.to_be_bytes());
+        }
+        scrn[8..12].copy_from_slice(&1u32.to_be_bytes());
+        add(&extra(b"scrn", scrn), true, "pin: scrn element");
         for (sig, element, label) in [
             (
                 b"devs" as &'static [u8; 4],
@@ -28629,5 +28693,306 @@ mod proof223b_tests {
             bad.is_empty(),
             "PNG eXIf photometric gating cases wrong: {bad:?}"
         );
+    }
+    #[test]
+    fn proof259_heif_icc_scrn_internals() {
+        // scrn is a screeningType element: a screening
+        // flag (0 printer-default screens, 1 the screens
+        // stated), a channel count stating the profile's
+        // channels, then per channel a frequency
+        // (u16Fixed16 lines per inch, positive for a
+        // stated screen), a screen angle (u16Fixed16
+        // degrees, under 360), and a spot function
+        // (0 unknown, 1 printer default, 2 round,
+        // 3 diamond, 4 ellipse, 5 line, 6 square,
+        // 7 cross), consumed whole.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.push((b"scrn", element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let fixed = |v: u32| v << 16;
+        let scrn = |flag: u32, channels: &[(u32, u32, u32)]| {
+            let mut e = b"scrn".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&flag.to_be_bytes());
+            e.extend_from_slice(&(channels.len() as u32).to_be_bytes());
+            for (freq, angle, spot) in channels {
+                e.extend_from_slice(&freq.to_be_bytes());
+                e.extend_from_slice(&angle.to_be_bytes());
+                e.extend_from_slice(&spot.to_be_bytes());
+            }
+            e
+        };
+        let good = [
+            (fixed(150), fixed(15), 2u32),
+            (fixed(150), fixed(75), 3),
+            (fixed(150), fixed(0), 4),
+        ];
+        add(&extra(scrn(1, &good)), true, "pin: scrn stated screens");
+        add(
+            &extra(scrn(0, &[(0, 0, 1), (0, 0, 1), (0, 0, 1)])),
+            true,
+            "pin: scrn printer-default screens",
+        );
+        add(
+            &extra(scrn(
+                1,
+                &[
+                    (fixed(1) / 2, fixed(359) + fixed(1) / 2, 7),
+                    (fixed(300), fixed(45), 0),
+                    (fixed(85), fixed(180), 6),
+                ],
+            )),
+            true,
+            "pin: scrn fractional freq/angle, spot bounds",
+        );
+        let mut bad_flag = scrn(2, &good);
+        add(&extra(bad_flag.clone()), false, "scrn flag 2");
+        bad_flag[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        add(&extra(bad_flag), false, "scrn flag max");
+        add(&extra(scrn(1, &[])), false, "scrn count zero");
+        add(&extra(scrn(1, &good[..1])), false, "scrn one channel, RGB");
+        add(&extra(scrn(1, &good[..2])), false, "scrn two channels, RGB");
+        let mut four = good.to_vec();
+        four.push((fixed(150), fixed(45), 5));
+        add(&extra(scrn(1, &four)), false, "scrn four channels, RGB");
+        let mut count_high = scrn(1, &good);
+        count_high[12..16].copy_from_slice(&4u32.to_be_bytes());
+        add(&extra(count_high), false, "scrn count past entries");
+        let mut truncated = scrn(1, &good);
+        truncated.truncate(truncated.len() - 4);
+        add(&extra(truncated), false, "scrn last entry truncated");
+        let mut trailing = scrn(1, &good);
+        trailing.extend_from_slice(&[0; 4]);
+        add(&extra(trailing), false, "scrn trailing bytes");
+        let mut zero_freq = good;
+        zero_freq[0].0 = 0;
+        add(&extra(scrn(1, &zero_freq)), false, "scrn stated freq zero");
+        let mut zero_freq_last = good;
+        zero_freq_last[2].0 = 0;
+        add(
+            &extra(scrn(1, &zero_freq_last)),
+            false,
+            "scrn last freq zero",
+        );
+        let mut angle_360 = good;
+        angle_360[1].1 = fixed(360);
+        add(&extra(scrn(1, &angle_360)), false, "scrn angle 360");
+        let mut angle_over = good;
+        angle_over[0].1 = fixed(361);
+        add(&extra(scrn(1, &angle_over)), false, "scrn angle 361");
+        let mut spot_8 = good;
+        spot_8[1].2 = 8;
+        add(&extra(scrn(1, &spot_8)), false, "scrn spot function 8");
+        let mut spot_max = good;
+        spot_max[2].2 = u32::MAX;
+        add(&extra(scrn(1, &spot_max)), false, "scrn spot function max");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC scrn cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof259_png_exif_sample_format() {
+        // SampleFormat (0x0153) is a main-IFD SHORT
+        // stating each sample's format: 1 unsigned,
+        // 2 signed, 3 floating point, 4 undefined,
+        // 5 complex integer, 6 complex floating
+        // point. It states one value per sample, so
+        // its count agrees with SamplesPerPixel and
+        // with the BitsPerSample count when either
+        // states.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let shorts = |values: &[u16]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            d
+        };
+        // IFD0 entries (tag-sorted by the caller),
+        // external values laid out after the IFD.
+        let main_entries = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in entries {
+                let unit = if *ty == 3 { 2 } else { 4 };
+                let count = value.len() as u32 / unit;
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, lg(at as u32)));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            rgb(exif(ifd(&built, 0), &extra))
+        };
+        let case = |bps: Option<&[u16]>, spp: Option<u16>, format: &[u16]| {
+            let mut entries: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+            if let Some(bps) = bps {
+                entries.push((0x0102, 3, shorts(bps)));
+            }
+            if let Some(spp) = spp {
+                entries.push((0x0115, 3, shorts(&[spp])));
+            }
+            entries.push((0x0153, 3, shorts(format)));
+            main_entries(&entries)
+        };
+        for (bps, spp, format, label) in [
+            (None, None, &[1u16][..], "pin: SampleFormat unsigned alone"),
+            (None, Some(3), &[1, 2, 3][..], "pin: SampleFormat SPP3"),
+            (
+                Some(&[16, 16, 16][..]),
+                Some(3),
+                &[3, 3, 3][..],
+                "pin: SampleFormat float BPS16 SPP3",
+            ),
+            (
+                None,
+                Some(3),
+                &[4, 5, 6][..],
+                "pin: SampleFormat undefined/complex",
+            ),
+            (
+                Some(&[8, 8][..]),
+                None,
+                &[1, 1][..],
+                "pin: SampleFormat count agrees BPS",
+            ),
+            (None, Some(1), &[2][..], "pin: SampleFormat signed SPP1"),
+        ] {
+            add(&case(bps, spp, format), true, label);
+        }
+        for (bps, spp, format, label) in [
+            (None, None, &[0u16][..], "SampleFormat zero"),
+            (None, None, &[7][..], "SampleFormat 7"),
+            (None, None, &[255][..], "SampleFormat 255"),
+            (None, Some(3), &[1, 0, 1][..], "SampleFormat middle zero"),
+            (None, None, &[1, 7][..], "SampleFormat second 7"),
+            (None, Some(3), &[1][..], "SampleFormat count 1, SPP3"),
+            (None, Some(3), &[1, 1][..], "SampleFormat count 2, SPP3"),
+            (
+                None,
+                Some(3),
+                &[1, 1, 1, 1][..],
+                "SampleFormat count 4, SPP3",
+            ),
+            (None, Some(1), &[1, 1][..], "SampleFormat count 2, SPP1"),
+            (None, Some(4), &[1, 1, 1][..], "SampleFormat count 3, SPP4"),
+            (
+                Some(&[8, 8, 8][..]),
+                None,
+                &[1, 1][..],
+                "SampleFormat count 2, BPS count 3",
+            ),
+            (
+                Some(&[8, 8][..]),
+                None,
+                &[1, 1, 1][..],
+                "SampleFormat count 3, BPS count 2",
+            ),
+        ] {
+            add(&case(bps, spp, format), false, label);
+        }
+        add(
+            &main_entries(&[(0x0153, 4, 1u32.to_le_bytes().to_vec())]),
+            false,
+            "SampleFormat LONG form",
+        );
+        add(
+            &main_entries(&[(0x0153, 1, vec![1, 0, 0, 0])]),
+            false,
+            "SampleFormat BYTE form",
+        );
+        // In the Exif IFD it states no main-IFD tag.
+        let mut field = [0u8; 4];
+        field[..2].copy_from_slice(&1u16.to_le_bytes());
+        let sub = ifd(&[entry(0x0153, 3, 1, field)], 0);
+        add(
+            &rgb(exif(ifd(&[entry(0x8769, 4, 1, lg(26))], 0), &sub)),
+            false,
+            "SampleFormat in Exif IFD",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf SampleFormat cases wrong: {bad:?}");
     }
 }
