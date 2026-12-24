@@ -265,6 +265,17 @@ impl DocPropertiesBook {
     }
     /// Record one entry, or a named step (see module docs).
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: run on a candidate clone and swap
+        // in only on success, so a record (or set:) refused
+        // by book-level validation leaves the book unchanged
+        // instead of sticking the pushed/overwritten entry.
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("set:") {
             let Some((name, value)) = rest.split_once(':') else {
@@ -591,5 +602,41 @@ mod tests {
             assert!(save_doc_properties(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn refused_record_on_invalid_document_leaves_book_unchanged() {
+        let mut book = DocPropertiesBook::demo();
+        book.document = " Annual Report".into();
+        let before = book.clone();
+        assert!(
+            book.apply_record("Keywords|text|finance|standard|yes")
+                .is_err(),
+            "padded document refuses at book validation"
+        );
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_set_on_invalid_document_leaves_book_unchanged() {
+        let mut book = DocPropertiesBook::demo();
+        book.category = "finance ".into();
+        let before = book.clone();
+        assert!(
+            book.apply_record("set:Reviewed:yes").is_err(),
+            "padded category refuses at book validation"
+        );
+        assert_eq!(book, before, "refused set must not stick");
+    }
+    #[test]
+    fn refused_record_on_duplicate_book_leaves_book_unchanged() {
+        let mut book = DocPropertiesBook::demo();
+        let dup = book.entries[0].clone();
+        book.entries.push(dup);
+        let before = book.clone();
+        assert!(
+            book.apply_record("Keywords|text|finance|standard|yes")
+                .is_err(),
+            "pre-existing duplicate refuses at book validation"
+        );
+        assert_eq!(book, before, "refused record must not stick");
     }
 }
