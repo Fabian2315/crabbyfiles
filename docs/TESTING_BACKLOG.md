@@ -6,6 +6,15 @@ testing at the end"). Because testing is deferred, it must be
 recorded, or it will be forgotten. This file is that record: per
 app, the testing still owed before the app can be called done.
 
+## Mail sidebar overlap re-capture owed (2026-12-24, chief mail-991)
+- [ ] Native X11 re-capture of the demo inbox at the default
+      window size with `CRABBY_SCALE=1.25` and `1.50` in Light,
+      Dark and Glass, verifying Spam/Trash rows, Smart
+      folders/OpenPGP buttons and the rules/outbox summary no
+      longer overlap (#991). Headless `--render` frames
+      (1280x800, scale 1.0) were inspected during the fix;
+      they are not a substitute for the scaled native window.
+
 ## Explorer Ogg Vorbis/Opus comment editing owed (2026-12-23, chief lane 1)
 - [ ] Real encoder corpus: libvorbis (oggenc), opusenc and
       ffmpeg-produced .ogg/.opus files incl. cover art
