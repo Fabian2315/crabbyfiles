@@ -2,10 +2,15 @@
 
 All notable changes to CrabbyFiles. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow the crate
-version (currently 0.2.0, pre-release; packaging prep on
-`release/v0.2-packaging`, not yet tagged or published).
+version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
+
+### Documentation: v0.2.0 download links (#1040)
+
+- Link directly to all published Windows and Linux portable zips and
+  the checksum file. Clarify that v0.2.0 is unsigned and has no macOS
+  release asset or Windows installer.
 
 ### Mail: sidebar overlap fix (#991)
 

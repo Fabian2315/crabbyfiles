@@ -111,7 +111,7 @@ Switch operating systems — keep your muscle memory.
   TLS 1.3, and codecs. Pure Rust, audited pure-Rust crypto — no C,
   no frameworks.
 
-[Download](#) · [User guide](docs/USER_GUIDE.md) ·
+[Download](#download) · [User guide](docs/USER_GUIDE.md) ·
 [Performance numbers](docs/PERFORMANCE.md) · [Privacy](docs/PRIVACY.md)
 
 > Pre-release. Linux build is verified; Windows/macOS builds are

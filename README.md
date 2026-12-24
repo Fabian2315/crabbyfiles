@@ -9,7 +9,7 @@ Windows, Linux, and Mac.** Switch operating systems, keep your muscle memory.
 
 [crabbyfiles.com](https://crabbyfiles.com) ·
 [All apps](https://crabbyfiles.com/apps) ·
-[Download](https://crabbyfiles.com/download) ·
+[Download](#download) ·
 [User guide](docs/USER_GUIDE.md) ·
 [Performance](docs/PERFORMANCE.md) ·
 [Privacy](docs/PRIVACY.md) ·
@@ -32,8 +32,8 @@ are the audited RustCrypto/dalek crates, exact-pinned and allowlisted in CI
 [release notes](https://github.com/crabbyfiles/crabbyfiles/releases/tag/v0.2.0)):
 all **19 core suite apps** as standalone portable zips plus the full suite,
 for **Windows x64 and Linux x86_64** — **unsigned** (SmartScreen will warn;
-verify the SHA-256 first) and **macOS is not in v0.2.0** yet. Download the
-suite or any single app at [crabbyfiles.com/download](https://crabbyfiles.com/download).
+verify the SHA-256 first) and **macOS is not in v0.2.0** yet. See the
+[direct download links](#download) for the suite and individual apps.
 The agent API catalog carries **1,295 typed actions**; there are
 **51 crates** (50 workspace + quarantined `tls-rustls`) and
 **3,117 screenshots** in [`screenshots/`](screenshots/README.md), organized
@@ -439,34 +439,50 @@ site and product cannot drift silently.
 
 ## Download
 
-**[Download v0.2.0 at crabbyfiles.com/download](https://crabbyfiles.com/download)**
-— the full suite or any of the 19 apps individually, each button linking
-directly to that app's zip. The same assets are on
-[GitHub Releases](https://github.com/crabbyfiles/crabbyfiles/releases/tag/v0.2.0)
-(41 assets). Builds are architecture-specific — no universal or 32-bit build,
-and **macOS is not in v0.2.0**:
+The v0.2.0 pre-release is **unsigned** and available as portable zips.
+Choose the full suite or an individual app, then unzip it.
+**macOS is not in v0.2.0**. There is no standalone installer or 32-bit build.
 
-- Suite: [`crabby-suite-0.2.0-windows-x64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-windows-x64.zip)
-  · [`crabby-suite-0.2.0-linux-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-linux-x86_64.zip)
-- Each app: `crabby-<slug>-0.2.0-windows-x64.zip` /
-  `crabby-<slug>-0.2.0-linux-x86_64.zip` (e.g. `crabby-files-…`,
-  `crabby-browser-…`) — direct links on each
-  [app page](https://crabbyfiles.com/apps)
-- [`SHA256SUMS.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt)
-  — one SHA-256 line per published asset
+| Full suite | Direct download |
+|---|---|
+| Windows x64 | [`crabby-suite-0.2.0-windows-x64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-windows-x64.zip) |
+| Linux x86_64 | [`crabby-suite-0.2.0-linux-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-linux-x86_64.zip) |
 
-Verify the download against its `SHA256SUMS.txt` line before running
-it: `Get-FileHash .\<asset> -Algorithm SHA256` in PowerShell on
-Windows, `sha256sum <asset>` on Linux, or `shasum -a 256 <asset>` on
-macOS. A mismatch means re-download from the releases page, never
-run it. Checksums prove the file is the one published; they are not
-code signing.
+<details>
+<summary>Direct downloads for each of the 19 apps</summary>
 
-No signed release yet — v0.2.0 is an unsigned pre-release, so SmartScreen
-will warn on Windows; verify the checksum, then choose “More info” →
-“Run anyway”. Portable zips only for now (unzip and run; standalone
-installers and signing come after this pre-release), or build from source
-below. Website: [crabbyfiles.com](https://crabbyfiles.com).
+| App | Windows x64 | Linux x86_64 |
+|---|---|---|
+| Archive | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-archive-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-archive-0.2.0-linux-x86_64.zip) |
+| Backup | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-backup-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-backup-0.2.0-linux-x86_64.zip) |
+| Browser | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-browser-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-browser-0.2.0-linux-x86_64.zip) |
+| Calculator | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calculator-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calculator-0.2.0-linux-x86_64.zip) |
+| Calendar | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calendar-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calendar-0.2.0-linux-x86_64.zip) |
+| Clipboard | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clipboard-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clipboard-0.2.0-linux-x86_64.zip) |
+| Clock | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clock-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clock-0.2.0-linux-x86_64.zip) |
+| Editor | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-editor-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-editor-0.2.0-linux-x86_64.zip) |
+| Files | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-linux-x86_64.zip) |
+| Mail | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-mail-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-mail-0.2.0-linux-x86_64.zip) |
+| Media | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-media-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-media-0.2.0-linux-x86_64.zip) |
+| Notes | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-notes-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-notes-0.2.0-linux-x86_64.zip) |
+| Office | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-office-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-office-0.2.0-linux-x86_64.zip) |
+| Paint | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-paint-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-paint-0.2.0-linux-x86_64.zip) |
+| PDF | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-pdf-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-pdf-0.2.0-linux-x86_64.zip) |
+| Store | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-store-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-store-0.2.0-linux-x86_64.zip) |
+| Tasks | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-tasks-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-tasks-0.2.0-linux-x86_64.zip) |
+| Terminal | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-terminal-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-terminal-0.2.0-linux-x86_64.zip) |
+| Viewer | [Windows x64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-viewer-0.2.0-windows-x64.zip) | [Linux x86_64](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-viewer-0.2.0-linux-x86_64.zip) |
+
+</details>
+
+Verify the zip against its line in [`SHA256SUMS.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt) before running it:
+`Get-FileHash .\<asset> -Algorithm SHA256` in PowerShell on Windows or
+`sha256sum <asset>` on Linux. If the hash does not match, do not run that
+file. Download the same asset again. A matching hash does not replace
+code signing; Windows SmartScreen may still warn.
+
+See the [v0.2.0 release notes](https://github.com/crabbyfiles/crabbyfiles/releases/tag/v0.2.0)
+for known limits, or [build from source](#build-from-source).
 
 ## Build from source
 

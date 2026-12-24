@@ -1,8 +1,12 @@
 # Windows installer
 
-CrabbyFiles ships a proper Inno Setup installer
-(`packaging/windows/crabbyfiles.iss`), built and silent-tested in CI
-on every push (artifact: `crabbyfiles-windows-installer`).
+The unsigned v0.2.0 pre-release offers the portable
+[`crabby-files-0.2.0-windows-x64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-windows-x64.zip)
+but does not publish an installer. Verify the zip against
+[`SHA256SUMS.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt). The Inno Setup installer described below is built from
+`packaging/windows/crabbyfiles.iss` or available as the
+`crabbyfiles-windows-installer` CI artifact, not as a v0.2.0
+release asset.
 
 ![Installer preview](installer-preview.png)
 
@@ -25,7 +29,9 @@ standard Inno Setup modern style with the CrabbyFiles icon.*
   context-menu keys, and the uninstall registry entry. User settings
   in `%AppData%` are kept.
 
-## Silent install / uninstall (winget-ready)
+## Silent install / uninstall (local or CI installer)
+
+These examples use the v0.1.3 filename. Substitute the setup file you built or obtained from CI.
 
 ```powershell
 crabbyfiles-0.1.3-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART

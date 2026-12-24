@@ -5,9 +5,11 @@ unless the exception is written next to it.
 
 ## v0.2.0 status snapshot (refreshed 2026-12-18, Leap 5 factual upkeep)
 
-Prepared, not published: no tag, no GitHub release, no spending.
-Latest published release is still v0.1.3; everything below stays
-unsigned/pre-release until the publish steps are done for real.
+This snapshot predates publication. The unsigned v0.2.0 pre-release
+shipped Windows x64 and Linux x86_64 portable zips on 2026-12-19.
+macOS is not in v0.2.0. Use the [current download links](../README.md#download)
+for the published files; the checklist below records preparation
+and does not imply that every planned asset shipped.
 
 - [x] Version 0.2.0 consistent across all 51 crate manifests
       (50 workspace + quarantined tls-rustls), root `Cargo.lock`,

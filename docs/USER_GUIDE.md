@@ -7,12 +7,10 @@ engine, with audited pure-Rust cryptography — no C, no frameworks.
 On Linux it needs libX11, a running X11 session (or XWayland), and a
 system font (DejaVu/Noto).
 
-> Status: pre-release 0.2.0 in development; latest published
-> release is 0.1.3. Builds are unsigned. The Linux build is the
-> reference; Windows runs on real hardware (views, preview, menus,
-> GPU compositing verified; large-profile indexer RAM retest
-> pending) and macOS runs in CI (real-Mac checks pending). See
-> `docs/ARCHITECTURE.md` for an honest status table.
+> Status: unsigned pre-release 0.2.0 is available for Windows x64
+> and Linux x86_64. macOS runs in CI but is not in this release.
+> See [Install](#install) for direct downloads and
+> [Architecture](ARCHITECTURE.md) for platform verification status.
 
 ## Getting around
 
@@ -421,37 +419,31 @@ folder beside the executable instead — handy for a USB stick.
 
 ## Install
 
-Downloads are published on
-[GitHub Releases](https://github.com/crabbyfiles/crabbyfiles/releases).
-The planned v0.2.0 assets (not yet published; latest published
-release is 0.1.3) are architecture-specific:
-`crabbyfiles-0.2.0-windows-x64.zip` (Windows x64),
-`crabbyfiles-linux-x86_64.zip` (Linux x86_64),
-`crabbyfiles-macos-arm64.zip` (macOS arm64 / Apple Silicon only),
-`crabbyfiles-0.2.0-setup.exe` (Windows x64 installer, only if the
-full-installer run succeeds), plus `SHA256SUMS.txt`. Verify the
-download before running it: its SHA-256 must match its line in
-`SHA256SUMS.txt` on the same release (`sha256sum <asset>` on Linux,
-`shasum -a 256 <asset>` on macOS,
-`Get-FileHash .\<asset> -Algorithm SHA256` in PowerShell). Builds
-are unsigned, so SmartScreen/Gatekeeper will warn; checksums prove
-the file is the one published, they are not code signing. A
-mismatch means re-download from the releases page, never run it.
-Or build/install from a checkout:
+Choose the standalone file manager or the full suite for your platform:
 
-- **Linux (x86_64 release zip; building needs a stable Rust
-  toolchain plus the libX11 development files, and running needs an
-  X11/XWayland session and a system font):**
-  `cargo build --release && packaging/linux/install.sh`
-  (installs to `~/.local`; `--uninstall` removes it;
-  `--context-menus` also adds Nautilus/Dolphin/Nemo entries).
-- **Windows (x64):** Inno Setup installer
-  (`packaging/windows/crabbyfiles.iss`; the v0.2.0 release asset
-  `crabbyfiles-0.2.0-setup.exe` ships only if the full-installer run
-  succeeds), per-user and unsigned (SmartScreen will warn); silent
-  install:
-  `crabbyfiles-0.2.0-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
-  Details: `packaging/windows/installer-notes.md`.
-- **macOS (arm64):** unsigned `.app` via `packaging/macos/make-app.sh`
-  (Gatekeeper will warn; real-Mac verification pending) — see
-  `packaging/macos/INSTALL-MACOS.md`.
+| Platform | Crabby Files | Full suite |
+|---|---|---|
+| Windows x64 | [`crabby-files-0.2.0-windows-x64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-windows-x64.zip) | [`crabby-suite-0.2.0-windows-x64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-windows-x64.zip) |
+| Linux x86_64 | [`crabby-files-0.2.0-linux-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-linux-x86_64.zip) | [`crabby-suite-0.2.0-linux-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-linux-x86_64.zip) |
+
+For other standalone apps, see the [README download table](../README.md#download).
+This is an unsigned pre-release; macOS is not in v0.2.0 and there is no
+published Windows installer for this version. Verify the zip against
+[`SHA256SUMS.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt) before extracting and running it. Use
+`sha256sum <asset>` on Linux or `Get-FileHash .\<asset> -Algorithm SHA256`
+in PowerShell. A mismatch means do not run the file. Download the same
+asset again. A matching checksum is not code signing, so Windows
+SmartScreen may still warn.
+
+To build and install from a checkout instead:
+
+- **Linux:** Build with stable Rust and the libX11 development files.
+  Run `cargo build --release && packaging/linux/install.sh` to install
+  to `~/.local`. X11/XWayland and a system font are required at runtime.
+  Use `--uninstall` to remove it or `--context-menus` to add
+  Nautilus/Dolphin/Nemo entries.
+- **Windows:** Build the unsigned Inno Setup installer locally using
+  [the Windows installer notes](../packaging/windows/installer-notes.md).
+- **macOS (arm64):** Build the unsigned `.app` with
+  `packaging/macos/make-app.sh`. Gatekeeper may warn; real-Mac
+  verification is pending. See the [macOS build and install guide](../packaging/macos/INSTALL-MACOS.md).

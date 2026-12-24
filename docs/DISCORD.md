@@ -47,7 +47,7 @@ also needs Community mode; until then, a read-only text channel is fine.
 
 Discord topics appear at the top of each channel. Keep them as written:
 
-- `#welcome` — `Start here 🦀 Downloads: crabbyfiles.com · Source: github.com/crabbyfiles/crabbyfiles · Rules in the pinned post`
+- `#welcome` — `Downloads: https://github.com/crabbyfiles/crabbyfiles#download · Rules in the pinned post`
 - `#announcements` — `Releases and major news only. Same news as GitHub Releases — follow this channel for release pings.`
 - `#general` — `Chat about CrabbyFiles and file management. Support questions go in #support so answers stay findable.`
 - `#support` — `Setup help and "is this a bug?" Include your OS + version and CrabbyFiles version in every post.`
@@ -109,12 +109,14 @@ Post this as the first message in `#welcome` and pin it:
 
 Built from scratch in Rust: our own UI engine, renderer, and text engine. Pure Rust, audited pure-Rust crypto — no C, no frameworks. No telemetry, no ads, no account. ~14 MB idle RAM.
 
-⬇️ Downloads: https://crabbyfiles.com
+Windows x64: https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-windows-x64.zip
+Linux x86_64: https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-linux-x86_64.zip
+Checksums: https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt
 💻 Source (MIT): https://github.com/crabbyfiles/crabbyfiles
 📣 Releases: #announcements
 🆘 Help: #support · 🐛 Bugs: #bug-reports · 💡 Ideas: #feature-requests
 
-Honest status: this is a pre-release. Builds are unsigned, so SmartScreen (Windows) and Gatekeeper (Mac) will warn. Windows and Linux run on real hardware; Mac and Wayland still need more real-hardware testing — testers there are especially welcome.
+This is the unsigned v0.2.0 pre-release. Verify the zip against SHA256SUMS.txt before running it. Windows SmartScreen may warn. macOS is not in v0.2.0, and Wayland still needs real-compositor testing.
 
 Bug reports with your OS + version are gold. Rules are in the next pinned post — short version: be kind, no spam.
 ```
