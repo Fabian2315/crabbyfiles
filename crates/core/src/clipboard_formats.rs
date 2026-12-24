@@ -505,9 +505,15 @@ pub fn decode_cf_hdrop(data: &[u8], effect: ClipboardEffect) -> Option<FileClipb
                 if cur.len() > MAX_CLIPBOARD_PATH_LEN {
                     out.skipped += 1;
                     cur.clear();
-                    // Resync at the next terminator.
+                    // Resync at the next terminator, consuming it:
+                    // leaving it for the outer loop would read as
+                    // the double-NUL end of list (empty `cur`) and
+                    // silently drop every following path.
                     while i + 1 < body.len() && u16::from_le_bytes([body[i], body[i + 1]]) != 0 {
                         i += 2;
+                    }
+                    if i + 1 < body.len() {
+                        i += 2; // consume the terminator
                     }
                 }
             }
@@ -1106,6 +1112,36 @@ mod tests {
         // Truncated / garbage never panics.
         assert!(decode_cf_hdrop(&[0; 4], ClipboardEffect::Copy).is_none());
         let _ = decode_cf_hdrop(&bytes[..25], ClipboardEffect::Copy);
+    }
+
+    #[test]
+    fn seeded_cf_hdrop_wide_oversize_resync_keeps_following_paths() {
+        // An oversize wide entry is skipped and decoding resyncs at
+        // its NUL terminator. The resync must consume that
+        // terminator: leaving it for the outer loop makes it look
+        // like the double-NUL end of list (empty `cur`), silently
+        // dropping every valid path that follows.
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+        bytes.extend_from_slice(&[0; 12]); // pt.x, pt.y, fNC
+        bytes.extend_from_slice(&1i32.to_le_bytes()); // fWide
+        for _ in 0..=MAX_CLIPBOARD_PATH_LEN {
+            bytes.extend_from_slice(&(b'a' as u16).to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0, 0]); // oversize entry terminator
+        for path in ["C:\\after.txt", "D:\\also-after.txt"] {
+            for u in path.encode_utf16() {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[0, 0]);
+        }
+        bytes.extend_from_slice(&[0, 0]); // end of list
+        let parsed = decode_cf_hdrop(&bytes, ClipboardEffect::Copy).unwrap();
+        assert_eq!(parsed.skipped, 1);
+        assert_eq!(
+            parsed.paths,
+            paths(&["C:\\after.txt", "D:\\also-after.txt"])
+        );
     }
 
     #[test]
