@@ -2293,7 +2293,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                     // symbols (at least one:
                                     // DC magnitude categories
                                     // 0..=11, AC run/size pairs
-                                    // with size 0..=10), code
+                                    // with size 0..=10, size
+                                    // zero only the 0x00/0xF0
+                                    // run-only symbols), code
                                     // counts never
                                     // oversubscribing a canonical
                                     // Huffman code), DRI exactly
@@ -2372,6 +2374,11 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                                                     *symbol > 11
                                                                 } else {
                                                                     symbol & 0x0F > 10
+                                                                        || (symbol & 0x0F == 0
+                                                                            && !matches!(
+                                                                                symbol,
+                                                                                0x00 | 0xF0
+                                                                            ))
                                                                 }
                                                             },
                                                         )
@@ -3121,8 +3128,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // JPEGTables states compression 7, which
         // this profile does not state: beside a
         // stated Compression (1 or 6) it contradicts
-        // it. Alone it states as above.
-        if jpeg_tables_stated && compression.is_some() {
+        // it, and beside an old-JPEG tag (JPEGProc,
+        // the restart interval, the lossless or
+        // table tags) it states a second encoding
+        // of the same image. Alone it states as
+        // above.
+        if jpeg_tables_stated && (compression.is_some() || jpeg_tag) {
             return false;
         }
         if (jpeg_lossless_tag && jpeg_proc == Some(1)) || (jpeg_table_tag && jpeg_proc == Some(14))
@@ -3135,7 +3146,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // table 16 count bytes and that many symbols
         // (at most 12 DC categories, each a category
         // 0..=11, or 162 AC run/size symbols, each
-        // size 0..=10), the counts
+        // size 0..=10 with size zero only the
+        // 0x00/0xF0 run-only symbols), the counts
         // stating a canonical Huffman code (never
         // oversubscribing it, as the JPEGTables DHT
         // states).
@@ -3179,6 +3191,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                     *symbol > 11
                                 } else {
                                     symbol & 0x0F > 10
+                                        || (symbol & 0x0F == 0 && !matches!(symbol, 0x00 | 0xF0))
                                 }
                             })
                     {
@@ -38779,12 +38792,7 @@ mod proof223b_tests {
         // the tables lie past the IFD.
         let stated = |extra: Option<Vec<u8>>| {
             let offset: u32 = if extra.is_some() { 38 } else { 26 };
-            let mut entries = vec![entry(
-                0x015B,
-                7,
-                tables.len() as u32,
-                offset.to_le_bytes(),
-            )];
+            let mut entries = vec![entry(0x015B, 7, tables.len() as u32, offset.to_le_bytes())];
             if let Some(e) = extra {
                 entries.push(e);
             }
