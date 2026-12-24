@@ -33986,4 +33986,353 @@ mod proof223b_tests {
             "PNG eXIf InkNames/TargetPrinter cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof276_heif_icc_pcs_xyz_zero_y() {
+        // The PCS coordinates in clrt/clot/ncl2/ncol
+        // state a colour in the PCS: in an XYZ PCS a
+        // triple with Y zero but X or Z stated has
+        // chromaticity y of zero and states no colour,
+        // as the bkpt/meas/view XYZ triples do
+        // (proof273). All-zero (black) and any
+        // Y-positive triple stay stated. A Lab PCS
+        // states L*a*b*, where L* zero with a*/b*
+        // stated is not this rule, and a device
+        // link's PCS field states an output space,
+        // not a PCS: both stay unpinned here, as do
+        // resp/devs/bfd internals (proof264/273).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let field32 = |text: &[u8]| {
+            let mut f = vec![0u8; 32];
+            f[..text.len()].copy_from_slice(text);
+            f
+        };
+        let pcs_bytes = |pcs: [u16; 3]| {
+            let mut b = Vec::new();
+            for v in pcs {
+                b.extend_from_slice(&v.to_be_bytes());
+            }
+            b
+        };
+        // One-entry clrt element (clot states the
+        // same element kind, proof248).
+        let clrt = |pcs: [u16; 3]| {
+            let mut e = b"clrt".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&1u32.to_be_bytes());
+            e.extend_from_slice(&field32(b"red"));
+            e.extend_from_slice(&pcs_bytes(pcs));
+            e
+        };
+        // One-colour ncl2 (with device coordinates)
+        // and ncol (PCS coordinates only, proof274).
+        let named = |kind: &[u8; 4], pcs: [u16; 3]| {
+            let mut e = kind.to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&0u32.to_be_bytes()); // vendor flag
+            e.extend_from_slice(&1u32.to_be_bytes()); // count
+            e.extend_from_slice(&field32(b"")); // prefix
+            e.extend_from_slice(&field32(b"")); // suffix
+            e.extend_from_slice(&field32(b"red"));
+            e.extend_from_slice(&pcs_bytes(pcs));
+            if kind == b"ncl2" {
+                e.extend_from_slice(&[0; 6]); // device coordinates, RGB
+            }
+            e
+        };
+        let mntr = |extra: (&'static [u8; 4], Vec<u8>)| {
+            let tags = p236_joined(&[p236_base(), p236_matrix(), vec![extra]]);
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let nmcl = |extra: (&'static [u8; 4], Vec<u8>)| {
+            let tags = p236_joined(&[p236_base(), vec![extra]]);
+            p236_profile(b"nmcl", b"RGB ", &tags)
+        };
+        // A LUT model states PCSLAB (proof272).
+        let lab = |extra: (&'static [u8; 4], Vec<u8>)| {
+            let tags = p236_joined(&[
+                p236_base(),
+                vec![
+                    (b"A2B0" as &'static [u8; 4], p236_mft2(3, 3)),
+                    (b"B2A0", p236_mft2(3, 3)),
+                    extra,
+                ],
+            ]);
+            let mut p = p236_profile(b"mntr", b"RGB ", &tags);
+            p[20..24].copy_from_slice(b"Lab ");
+            p
+        };
+        for (profile, label) in [
+            (mntr((b"clrt", clrt([0, 0, 0]))), "pin: clrt PCS all zero"),
+            (
+                mntr((b"clrt", clrt([1000, 1, 2000]))),
+                "pin: clrt PCS Y one unit",
+            ),
+            (mntr((b"clot", clrt([0, 0, 0]))), "pin: clot PCS all zero"),
+            (
+                nmcl((b"ncl2", named(b"ncl2", [0, 0, 0]))),
+                "pin: ncl2 PCS all zero",
+            ),
+            (
+                nmcl((b"ncl2", named(b"ncl2", [1000, 1, 2000]))),
+                "pin: ncl2 PCS Y one unit",
+            ),
+            (
+                nmcl((b"ncol", named(b"ncol", [0, 0, 0]))),
+                "pin: ncol PCS all zero",
+            ),
+            (
+                lab((b"ncl2", named(b"ncl2", [0, 32768, 32768]))),
+                "pin: ncl2 Lab L* zero, a*/b* stated",
+            ),
+            (
+                lab((b"clrt", clrt([0, 32768, 32768]))),
+                "pin: clrt Lab L* zero, a*/b* stated",
+            ),
+        ] {
+            add(&profile, true, label);
+        }
+        for (profile, label) in [
+            (
+                mntr((b"clrt", clrt([1000, 0, 0]))),
+                "clrt PCS X only, Y zero",
+            ),
+            (
+                mntr((b"clrt", clrt([0, 0, 2000]))),
+                "clrt PCS Z only, Y zero",
+            ),
+            (
+                mntr((b"clot", clrt([1000, 0, 2000]))),
+                "clot PCS X/Z, Y zero",
+            ),
+            (
+                nmcl((b"ncl2", named(b"ncl2", [1000, 0, 0]))),
+                "ncl2 PCS X only, Y zero",
+            ),
+            (
+                nmcl((b"ncl2", named(b"ncl2", [0, 0, 2000]))),
+                "ncl2 PCS Z only, Y zero",
+            ),
+            (
+                nmcl((b"ncl2", named(b"ncl2", [1000, 0, 2000]))),
+                "ncl2 PCS X/Z, Y zero",
+            ),
+            (
+                nmcl((b"ncol", named(b"ncol", [1000, 0, 0]))),
+                "ncol PCS X only, Y zero",
+            ),
+            (
+                nmcl((b"ncol", named(b"ncol", [0, 0, 2000]))),
+                "ncol PCS Z only, Y zero",
+            ),
+            (
+                nmcl((b"ncol", named(b"ncol", [1000, 0, 2000]))),
+                "ncol PCS X/Z, Y zero",
+            ),
+        ] {
+            add(&profile, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC PCS XYZ zero-Y cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof276_png_exif_gray_response_curve() {
+        // GrayResponseCurve (0x0123, beside the
+        // GrayResponseUnit 0x0122 already stated) is
+        // a main-IFD SHORT table of the optical
+        // density of each possible grayscale pixel
+        // value: one entry per value, so its count
+        // is 2^BitsPerSample (at least two, as a
+        // sample states at least one bit), agreeing
+        // with a stated BitsPerSample as ColorMap's
+        // planes do. It previously passed as an
+        // unknown tag in any form or IFD. Whether it
+        // requires a grayscale PhotometricInterpreta-
+        // tion or a GrayResponseUnit, and the density
+        // values themselves, stay unpinned; differing
+        // stated sample depths state no single
+        // exponent, as with ColorMap.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let shorts = |values: &[u16]| {
+            let mut b = Vec::new();
+            for v in values {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        };
+        // One entry stating an external value: the
+        // pointer IFD0 ends at 26.
+        let external = |tag: u16, ty: u16, count: u32, value: &[u8]| {
+            rgb(exif(
+                ifd(&[entry(tag, ty, count, 26u32.to_le_bytes())], 0),
+                value,
+            ))
+        };
+        // A SHORT curve of `count` zero densities,
+        // inline when it fits the entry field.
+        let curve = |count: u32| {
+            if count <= 2 {
+                let mut field = [0u8; 4];
+                field[..2 * count as usize].copy_from_slice(&vec![0u8; 2 * count as usize]);
+                rgb(exif(ifd(&[entry(0x0123, 3, count, field)], 0), &[]))
+            } else {
+                external(0x0123, 3, count, &vec![0u8; 2 * count as usize])
+            }
+        };
+        // BitsPerSample plus a curve: the two-entry
+        // IFD0 ends at 38, an external curve follows.
+        let with_bps = |bps: u16, count: u32| {
+            if count <= 2 {
+                rgb(exif(
+                    ifd(
+                        &[
+                            entry(0x0102, 3, 1, sh(bps)),
+                            entry(0x0123, 3, count, [0; 4]),
+                        ],
+                        0,
+                    ),
+                    &[],
+                ))
+            } else {
+                rgb(exif(
+                    ifd(
+                        &[
+                            entry(0x0102, 3, 1, sh(bps)),
+                            entry(0x0123, 3, count, 38u32.to_le_bytes()),
+                        ],
+                        0,
+                    ),
+                    &vec![0u8; 2 * count as usize],
+                ))
+            }
+        };
+        for (png, label) in [
+            (curve(2), "pin: GrayResponseCurve two values"),
+            (curve(4), "pin: GrayResponseCurve four values"),
+            (curve(256), "pin: GrayResponseCurve 256 values"),
+            (with_bps(1, 2), "pin: GrayResponseCurve 2^1 values"),
+            (with_bps(2, 4), "pin: GrayResponseCurve 2^2 values"),
+            (with_bps(8, 256), "pin: GrayResponseCurve 2^8 values"),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (curve(1), "GrayResponseCurve count one"),
+            (curve(3), "GrayResponseCurve count three"),
+            (curve(6), "GrayResponseCurve count six"),
+            (
+                with_bps(8, 4),
+                "GrayResponseCurve four values, 8 bits stated",
+            ),
+            (
+                with_bps(2, 8),
+                "GrayResponseCurve eight values, 2 bits stated",
+            ),
+            (
+                external(0x0123, 4, 2, &[0; 8]),
+                "GrayResponseCurve LONG form",
+            ),
+            (
+                external(0x0123, 2, 8, b"abcdefg\0"),
+                "GrayResponseCurve ASCII form",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        // The curve does not state in the Exif IFD:
+        // the pointer IFD0 ends at 26, the stated
+        // value follows the sub-IFD.
+        let value = shorts(&[0, 0, 0, 0]);
+        let sub = ifd(&[entry(0x0123, 3, 4, 44u32.to_le_bytes())], 0);
+        let mut extra = sub;
+        extra.extend_from_slice(&value);
+        add(
+            &rgb(exif(
+                ifd(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())], 0),
+                &extra,
+            )),
+            false,
+            "GrayResponseCurve in Exif IFD",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf GrayResponseCurve cases wrong: {bad:?}"
+        );
+    }
 }
