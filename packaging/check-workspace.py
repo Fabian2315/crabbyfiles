@@ -15,6 +15,10 @@ Checked, against the root Cargo.toml as source of truth:
   (AUR/nix/macOS/winget/MSIX) assumes when it reads the app
   version and stamps it on the whole suite;
 - package names are unique across members;
+- no dependency (member, workspace, patch/replace) names an
+  alternate `registry =` -- ADR 0002 audits crates.io only, and a
+  registry dep is neither git nor path so it rode past both pins;
+  dependency tables that are not tables are drift, not skipped;
 - every internal path dependency (dependencies,
   dev-dependencies, build-dependencies, target tables, plus
   root [workspace.dependencies] and [patch.*]/[replace]
@@ -99,23 +103,39 @@ def load_toml(path, problems):
     return data
 
 
-def dep_tables(manifest):
-    """Yield (table_name, deps_dict) for every dependency table."""
+def dep_tables(manifest, owner, problems):
+    """Yield (table_name, deps_dict) for every dependency table.
+
+    A non-table dependencies/target value was silently skipped,
+    so dependencies = "evil" (cargo rejects it) stayed green."""
     for name in ("dependencies", "dev-dependencies",
                  "build-dependencies"):
         deps = manifest.get(name)
+        if deps is None:
+            continue
         if isinstance(deps, dict):
             yield name, deps
+        else:
+            problems.append(f"{owner} [{name}] is not a table")
     target = manifest.get("target")
+    if target is not None and not isinstance(target, dict):
+        problems.append(f"{owner} [target] is not a table")
+        return
     if isinstance(target, dict):
         for cfg, tables in target.items():
             if not isinstance(tables, dict):
+                problems.append(f"{owner} [target.{cfg}] is not a table")
                 continue
             for name in ("dependencies", "dev-dependencies",
                          "build-dependencies"):
                 deps = tables.get(name)
+                if deps is None:
+                    continue
                 if isinstance(deps, dict):
                     yield f"target.{cfg}.{name}", deps
+                else:
+                    problems.append(
+                        f"{owner} [target.{cfg}.{name}] is not a table")
 
 
 def check(root):
@@ -327,6 +347,11 @@ def check(root):
             root_tables.append((label, deps))
     for table, deps in root_tables:
         for dep_name, spec in deps.items():
+            if isinstance(spec, dict) and "registry" in spec:
+                problems.append(
+                    f"root Cargo.toml {table}.{dep_name} uses "
+                    f"alternate registry {spec['registry']!r} "
+                    "(ADR 0002 audits crates.io only)")
             if isinstance(spec, dict) and "git" in spec:
                 # A git redirection substitutes unaudited code
                 # for a registry crate; ADR 0002 allows only
@@ -345,10 +370,15 @@ def check(root):
         manifest = manifests.get(rel)
         if manifest is None:
             continue
-        for table, deps in dep_tables(manifest):
+        for table, deps in dep_tables(manifest, rel, problems):
             for dep_name, spec in deps.items():
                 if not isinstance(spec, dict):
                     continue
+                if "registry" in spec:
+                    problems.append(
+                        f"{rel} {table}.{dep_name} uses alternate "
+                        f"registry {spec['registry']!r} "
+                        "(ADR 0002 audits crates.io only)")
                 if "git" in spec:
                     problems.append(
                         f"{rel} {table}.{dep_name} is a git "

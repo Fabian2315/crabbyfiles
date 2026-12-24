@@ -44,6 +44,8 @@ fn valid_name(name: &str) -> bool {
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' ' | '.'))
         && name.trim() == name
+        && name.chars().next().is_some_and(|c| c.is_alphanumeric())
+        && name.chars().last().is_some_and(|c| c.is_alphanumeric())
 }
 
 /// Split one CSV record (RFC-4180-style quoting). Embedded
@@ -55,6 +57,7 @@ fn split_csv_line(line: &str) -> Result<Vec<String>, String> {
     let mut chars = line.chars().peekable();
     let mut quoted = false;
     let mut started = false;
+    let mut after_quote = false;
     while let Some(c) = chars.next() {
         if quoted {
             if c == '"' {
@@ -63,16 +66,24 @@ fn split_csv_line(line: &str) -> Result<Vec<String>, String> {
                     chars.next();
                 } else {
                     quoted = false;
+                    after_quote = true;
                 }
             } else {
                 cell.push(c);
             }
+        } else if after_quote && c != ',' {
+            // Junk after a closing quote ("Ada"x) is not a
+            // cell shape any writer emits.
+            return Err("CSV line has junk after a closing quote".into());
         } else if c == '"' && !started {
             quoted = true;
             started = true;
+        } else if c == '"' {
+            return Err("CSV line has a quote inside an unquoted field".into());
         } else if c == ',' {
             cells.push(std::mem::take(&mut cell));
             started = false;
+            after_quote = false;
         } else {
             started = true;
             cell.push(c);
@@ -106,7 +117,12 @@ impl MergeSource {
             if !valid_name(column) {
                 return Err(format!("invalid mail-merge column name {column:?}"));
             }
-            if columns.iter().filter(|c| *c == column).count() > 1 {
+            if columns
+                .iter()
+                .filter(|c| c.eq_ignore_ascii_case(column))
+                .count()
+                > 1
+            {
                 return Err(format!("duplicate mail-merge column {column:?}"));
             }
         }
@@ -132,8 +148,8 @@ impl MergeSource {
                         "mail-merge cell over {MAX_CELL_CHARS} chars; refusing, not truncating"
                     ));
                 }
-                if cell.chars().any(|c| c.is_control()) {
-                    return Err("mail-merge cell holds control characters".into());
+                if cell.chars().any(|c| c.is_control() || is_format_char(c)) {
+                    return Err("mail-merge cell holds control or format characters".into());
                 }
             }
             records.push(cells);
@@ -147,6 +163,13 @@ impl MergeSource {
     /// Build a source from sheet-like rows (header first),
     /// the Writer modal's contacts-in-a-sheet path.
     pub fn from_rows(rows: Vec<Vec<String>>) -> Result<MergeSource, String> {
+        if rows
+            .iter()
+            .flatten()
+            .any(|c| c.contains('\n') || c.contains('\r'))
+        {
+            return Err("mail-merge cell holds a newline; records are lines, refusing".into());
+        }
         let mut text = String::new();
         for row in &rows {
             let cells: Vec<String> = row
@@ -175,7 +198,16 @@ pub fn template_fields(template: &str) -> Result<Vec<String>, String> {
     }
     let mut fields: Vec<String> = Vec::new();
     let mut rest = template;
-    while let Some(open) = rest.find("{{") {
+    loop {
+        let Some(open) = rest.find("{{") else {
+            if rest.contains("}}") {
+                return Err("mail-merge template has a stray }} placeholder".into());
+            }
+            break;
+        };
+        if rest[..open].contains("}}") {
+            return Err("mail-merge template has a stray }} placeholder".into());
+        }
         let after = &rest[open + 2..];
         let close = after
             .find("}}")
@@ -183,6 +215,14 @@ pub fn template_fields(template: &str) -> Result<Vec<String>, String> {
         let name = after[..close].trim();
         if !valid_name(name) {
             return Err(format!("invalid mail-merge field name {name:?}"));
+        }
+        if fields
+            .iter()
+            .any(|f| f != name && f.eq_ignore_ascii_case(name))
+        {
+            return Err(format!(
+                "mail-merge template field {name:?} duplicates an earlier field up to case"
+            ));
         }
         if !fields.iter().any(|f| f == name) {
             if fields.len() >= MAX_FIELDS {
@@ -276,21 +316,47 @@ pub fn preview_record(
             source.records.len()
         )
     })?;
-    let mut out = template.to_string();
-    for (field, column) in &mapping.pairs {
+    // Single pass over the template: any placeholder spacing
+    // renders, and a record value carrying "{{field}}" text
+    // is inserted literally, never rescanned and substituted
+    // by a later field.
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    loop {
+        let Some(open) = rest.find("{{") else {
+            if rest.contains("}}") {
+                return Err("mail-merge template has a stray }} placeholder".into());
+            }
+            out.push_str(rest);
+            break;
+        };
+        if rest[..open].contains("}}") {
+            return Err("mail-merge template has a stray }} placeholder".into());
+        }
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        let close = after
+            .find("}}")
+            .ok_or("mail-merge template has an unclosed {{ placeholder")?;
+        let name = after[..close].trim();
+        let column = mapping
+            .pairs
+            .iter()
+            .find(|(f, _)| f == name)
+            .map(|(_, c)| c)
+            .ok_or_else(|| format!("mail-merge field {name:?} is not mapped"))?;
         let idx = source
             .columns
             .iter()
             .position(|c| c == column)
-            .expect("mapping validated against source");
+            .ok_or_else(|| format!("mail-merge column {column:?} is not in the source"))?;
         let value = &row[idx];
-        let rendered = if value.trim().is_empty() {
-            format!("[missing: {field}]")
+        if value.trim().is_empty() {
+            out.push_str(&format!("[missing: {name}]"));
         } else {
-            value.clone()
-        };
-        out = out.replace(&format!("{{{{{field}}}}}"), &rendered);
-        out = out.replace(&format!("{{{{ {field} }}}}"), &rendered);
+            out.push_str(value);
+        }
+        rest = &after[close + 2..];
     }
     Ok(out)
 }
@@ -422,19 +488,120 @@ pub struct MergeJobs {
     pub entries: Vec<MergeJob>,
 }
 
+fn is_format_char(c: char) -> bool {
+    // Canonical invisible/format set (incl. noncharacters):
+    // a recorded label must not visually impersonate another
+    // or hide credential material from review.
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}'
+            | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
 fn valid_label(text: &str, what: &str) -> Result<(), String> {
+    valid_label_max(text, what, MAX_LABEL_CHARS)
+}
+
+fn valid_label_max(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.trim().is_empty() || text.trim() != text {
         return Err(format!("merge job {what} is empty or padded"));
     }
-    if text.chars().count() > MAX_LABEL_CHARS {
+    if text.chars().count() > max {
+        return Err(format!("merge job {what} over {max} chars; refusing"));
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() || is_format_char(c) || (c.is_whitespace() && c != ' '))
+    {
         return Err(format!(
-            "merge job {what} over {MAX_LABEL_CHARS} chars; refusing"
+            "merge job {what} holds control or format characters"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
-        return Err(format!("merge job {what} holds control characters"));
+    // Credential scan on a normalized copy: fullwidth ASCII
+    // folded, lowercased, whitespace removed, so spaced or
+    // fullwidth spellings cannot slip a secret into a
+    // recorded label past the plain patterns.
+    let lower: String = text
+        .chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0xff01..=0xff5e).contains(&u) {
+                char::from_u32(u - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    for marker in [
+        "password=",
+        "password:",
+        "passwd=",
+        "passwd:",
+        "pwd=",
+        "pwd:",
+        "token=",
+        "token:",
+        "secret=",
+        "secret:",
+        "api_key=",
+        "api_key:",
+        "apikey=",
+        "apikey:",
+        "api-key=",
+        "api-key:",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "authorization:",
+        "cookie:",
+        "privatekey",
+        "private_key",
+        "-----begin",
+    ] {
+        if lower.contains(marker) {
+            return Err(format!(
+                "merge job {what} carries credential-shaped material; refusing to store secrets"
+            ));
+        }
+    }
+    // URL credentials, with or without a scheme: an authority
+    // carrying '@' (or an encoded separator) before the path.
+    for marker in ["://", "//"] {
+        if let Some(p) = lower.find(marker) {
+            let authority = lower[p + marker.len()..].split('/').next().unwrap_or("");
+            if authority.contains('@') || authority.contains("%40") {
+                return Err(format!(
+                    "merge job {what} carries URL credentials; refusing"
+                ));
+            }
+        }
     }
     Ok(())
+}
+
+fn canonical_u64(text: &str) -> Option<u64> {
+    // Canonical decimal only: no sign, no leading zeros --
+    // "+7"/"007" are not shapes the writer emits and must
+    // not alias the same value.
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse().ok()
 }
 
 impl MergeJobs {
@@ -442,15 +609,17 @@ impl MergeJobs {
         valid_label(&job.name, "name")?;
         valid_label(&job.template_label, "template label")?;
         valid_label(&job.source_label, "source label")?;
-        if job.mapping_spec.chars().count() > 2_048
-            || job.mapping_spec.chars().any(|c| c.is_control())
-        {
-            return Err("merge job mapping is oversized or holds controls".into());
+        if !job.mapping_spec.is_empty() {
+            valid_label_max(&job.mapping_spec, "mapping", 2_048)?;
         }
         if self.entries.len() >= MAX_JOBS {
             return Err(format!("merge jobs file is full ({MAX_JOBS}); refusing"));
         }
-        if self.entries.iter().any(|j| j.name == job.name) {
+        if self
+            .entries
+            .iter()
+            .any(|j| j.name.eq_ignore_ascii_case(&job.name))
+        {
             return Err(format!("merge job {:?} already exists", job.name));
         }
         self.entries.push(job.clone());
@@ -505,11 +674,13 @@ impl MergeJobs {
                 template_label: unesc(parts[1])?,
                 source_label: unesc(parts[2])?,
                 mapping_spec: unesc(parts[3])?,
-                at_unix: parts[4]
-                    .parse()
-                    .map_err(|_| format!("merge job record {line:?} has a bad time"))?,
+                at_unix: canonical_u64(parts[4])
+                    .ok_or_else(|| format!("merge job record {line:?} has a bad time"))?,
             };
             jobs.add(job)?;
+        }
+        if !text.ends_with('\n') || text.contains('\r') || jobs.encode() != text {
+            return Err("mail-merge jobs file has a non-canonical shape; refusing".into());
         }
         Ok(jobs)
     }
@@ -523,14 +694,22 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
+    // Only the escapes `esc` emits, in canonical uppercase:
+    // identity ("%41"), lowercase ("%7c") and foreign
+    // ("%C3%A9") escapes are not writer shapes and must not
+    // alias the same recorded value.
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
         if c == '%' {
             let hex: String = chars.by_ref().take(2).collect();
-            let byte = u8::from_str_radix(&hex, 16)
-                .map_err(|_| format!("bad escape %{hex} in mail-merge jobs file"))?;
-            out.push(byte as char);
+            out.push(match hex.as_str() {
+                "25" => '%',
+                "7C" => '|',
+                "0A" => '\n',
+                "0D" => '\r',
+                _ => return Err(format!("bad escape %{hex} in mail-merge jobs file")),
+            });
         } else {
             out.push(c);
         }
@@ -704,6 +883,92 @@ mod tests {
             assert!(load_merge_jobs(&dir).is_err());
             assert!(save_merge_jobs(&dir, &jobs).is_err());
         }
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof91_mail_merge_hostile_false_ready() {
+        let mut fails: Vec<String> = Vec::new();
+        macro_rules! check {
+            ($cond:expr, $msg:expr) => {
+                if !($cond) {
+                    fails.push(format!($msg));
+                }
+            };
+        }
+        // CSV quoting: junk after a closing quote is not a cell.
+        for bad in [
+            "name,city\n\"Ada\"x,Paris\n",
+            "name,city\n\"Ada\" \"x\",Paris\n",
+            "Name,name\nAda,Paris\n",
+            "name,city\nAda\u{202e},Paris\n",
+        ] {
+            check!(MergeSource::parse_csv(bad).is_err(), "csv accepts {bad:?}");
+        }
+        // from_rows: an embedded newline must not silently
+        // become extra records.
+        check!(
+            MergeSource::from_rows(vec![vec!["name".into()], vec!["Ada\nBob".into()],]).is_err(),
+            "from_rows newline cell"
+        );
+        // Template: stray/nested braces and case-fold duplicate
+        // fields refuse; wide spacing still renders.
+        for bad in ["Hi {{name}} }}", "Hi {{na{{me}}}}", "Hi {{name}} {{Name}}"] {
+            check!(template_fields(bad).is_err(), "template accepts {bad:?}");
+        }
+        let src = source();
+        let wide = "Dear {{  name  }} of {{city}}";
+        let mapping = FieldMapping::resolve(wide, &src, "").unwrap();
+        check!(
+            preview_record(wide, &src, &mapping, 0).unwrap() == "Dear Ada of Paris",
+            "wide-spaced placeholder left unrendered"
+        );
+        // A record value carrying a placeholder must not be
+        // substituted by a later field (cross-field injection).
+        let src2 = MergeSource::parse_csv("name,city\n{{city}},Paris\n").unwrap();
+        let t2 = "{{name}} / {{city}}";
+        let m2 = FieldMapping::resolve(t2, &src2, "").unwrap();
+        check!(
+            preview_record(t2, &src2, &m2, 0).unwrap() == "{{city}} / Paris",
+            "record value placeholder substituted"
+        );
+        // Saved jobs: format-spoof / credential labels and
+        // mapping, case-fold duplicate names.
+        let job = |name: &str, mapping_spec: &str| MergeJob {
+            name: name.into(),
+            template_label: "t.txt".into(),
+            source_label: "s.csv".into(),
+            mapping_spec: mapping_spec.into(),
+            at_unix: 42,
+        };
+        let mut jobs = MergeJobs::default();
+        check!(
+            jobs.add(job("wel\u{200b}come", "name=name")).is_err(),
+            "format-spoof job name"
+        );
+        check!(
+            jobs.add(job("welcome", "name=password=hunter2")).is_err(),
+            "credential mapping"
+        );
+        jobs.add(job("Welcome", "name=name")).unwrap();
+        check!(
+            jobs.add(job("welcome", "name=name")).is_err(),
+            "case-fold duplicate job"
+        );
+        // Decode is canonical-only: identity/lowercase escapes,
+        // aliased numerics, CRLF, missing final newline.
+        let good = jobs.encode();
+        for bad in [
+            good.replace("Welcome", "%57elcome"),
+            good.replace("name=name", "name%3dname"),
+            good.replace("|42\n", "|042\n"),
+            good.replace("|42\n", "|+42\n"),
+            good.replace("\n", "\r\n"),
+            good.trim_end_matches("\n").to_string(),
+        ] {
+            check!(MergeJobs::decode(&bad).is_err(), "decode accepts {bad:?}");
+        }
+        assert!(fails.is_empty(), "proof91 failures: {fails:?}");
     }
 }

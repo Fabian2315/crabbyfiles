@@ -26,7 +26,10 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("{what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("{what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -40,9 +43,8 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text)
+        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
 }
 pub const DEV_RESPONSES_FILE: &str = "dev-responses.txt";
 
@@ -128,15 +130,15 @@ impl DevResponse {
             return Err(format!("developer response spec {spec:?} wants review-id|app-id|rating|state|template|text"));
         }
         let entry = DevResponse {
-            review_id: p[0].trim().into(),
-            app_id: p[1].trim().into(),
+            review_id: p[0].into(),
+            app_id: p[1].into(),
             rating: num(p[2], "review rating")?,
-            state: p[3].trim().into(),
-            template: p[4].trim().into(),
-            text: if p[5].trim() == "-" {
+            state: p[3].into(),
+            template: p[4].into(),
+            text: if p[5] == "-" {
                 String::new()
             } else {
-                p[5].trim().into()
+                p[5].into()
             },
         };
         entry.validate()?;
@@ -193,8 +195,10 @@ impl DevResponsesBook {
     }
     pub fn parse_spec(entries: &str) -> Result<DevResponsesBook, String> {
         let mut book = DevResponsesBook::default();
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record(DevResponse::parse_spec(part.trim())?)?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record(DevResponse::parse_spec(part)?)?;
+            }
         }
         book.validate()?;
         Ok(book)
@@ -223,7 +227,6 @@ impl DevResponsesBook {
     /// `moderate:<id>` (any live state->moderated),
     /// `remove:<id>` (moderated->removed).
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         let mut next = self.clone();
         let line = if let Some(rest) = spec.strip_prefix("respond:") {
             let mut parts = rest.splitn(3, ':');
@@ -240,7 +243,7 @@ impl DevResponsesBook {
             let entry = next
                 .entries
                 .iter_mut()
-                .find(|e| e.review_id == id.trim())
+                .find(|e| e.review_id == id)
                 .ok_or_else(|| format!("review {id:?} is not recorded; refusing"))?;
             if entry.state != "unanswered" {
                 return Err(format!(
@@ -248,11 +251,11 @@ impl DevResponsesBook {
                     entry.state
                 ));
             }
-            entry.template = template.trim().into();
-            entry.text = if text.trim() == "-" {
+            entry.template = template.into();
+            entry.text = if text == "-" {
                 String::new()
             } else {
-                text.trim().into()
+                text.into()
             };
             entry.state = "draft".into();
             entry.line()
@@ -260,7 +263,7 @@ impl DevResponsesBook {
             let entry = next
                 .entries
                 .iter_mut()
-                .find(|e| e.review_id == id.trim())
+                .find(|e| e.review_id == id)
                 .ok_or_else(|| format!("review {id:?} is not recorded; refusing"))?;
             if !matches!(entry.state.as_str(), "draft" | "edited") {
                 return Err(format!(
@@ -277,7 +280,7 @@ impl DevResponsesBook {
             let entry = next
                 .entries
                 .iter_mut()
-                .find(|e| e.review_id == id.trim())
+                .find(|e| e.review_id == id)
                 .ok_or_else(|| format!("review {id:?} is not recorded; refusing"))?;
             if entry.state != "published" {
                 return Err(format!(
@@ -285,14 +288,14 @@ impl DevResponsesBook {
                     entry.state
                 ));
             }
-            entry.text = text.trim().into();
+            entry.text = text.into();
             entry.state = "edited".into();
             entry.line()
         } else if let Some(id) = spec.strip_prefix("moderate:") {
             let entry = next
                 .entries
                 .iter_mut()
-                .find(|e| e.review_id == id.trim())
+                .find(|e| e.review_id == id)
                 .ok_or_else(|| format!("review {id:?} is not recorded; refusing"))?;
             if matches!(entry.state.as_str(), "moderated" | "removed") {
                 return Err(format!(
@@ -306,7 +309,7 @@ impl DevResponsesBook {
             let entry = next
                 .entries
                 .iter_mut()
-                .find(|e| e.review_id == id.trim())
+                .find(|e| e.review_id == id)
                 .ok_or_else(|| format!("review {id:?} is not recorded; refusing"))?;
             if entry.state != "moderated" {
                 return Err(format!(
@@ -416,9 +419,8 @@ impl DevResponsesBook {
             book.record(DevResponse {
                 review_id: unesc(p[0])?,
                 app_id: unesc(p[1])?,
-                rating: p[2]
-                    .parse()
-                    .map_err(|_| "review rating is malformed".to_string())?,
+                rating: crate::parse_canonical_u64(p[2])
+                    .ok_or_else(|| "review rating is malformed".to_string())?,
                 state: p[3].into(),
                 template: p[4].into(),
                 text: if p[5] == "-" {
@@ -441,27 +443,7 @@ fn esc(text: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of dev-responses file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in dev-responses file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in dev-responses file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "dev-responses file is not UTF-8".to_string())
+    crate::unesc_canonical(text, true)
 }
 pub fn dev_responses_path(dir: &Path) -> PathBuf {
     dir.join(DEV_RESPONSES_FILE)

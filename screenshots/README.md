@@ -2,7 +2,9 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**3117 screenshots.** Union of HEAD (main + Browser + Explorer + Mail/Calendar/Notes + Backup/Office/Store, 2667) with chief/shell-next37 Shell stack (2604) over the shared 2154 base (2667 + 2604 - 2154 = 3117); img refs == disk PNGs == TOC == 3117 in the merge worktree (no duplicate or missing refs; TOC settings 426 to 621 for the Shell stack's Settings cards, all other TOC per-directory counts already exact).
+**3123 screenshots.** Mail fractional-scale QA added six demo inbox captures at 125% and 150% from `45c79b50` on Linux/X11. Mail now has 145 indexed screenshots.
+
+Previously **3117 screenshots.** Union of HEAD (main + Browser + Explorer + Mail/Calendar/Notes + Backup/Office/Store, 2667) with chief/shell-next37 Shell stack (2604) over the shared 2154 base (2667 + 2604 - 2154 = 3117); img refs == disk PNGs == TOC == 3117 in the merge worktree (no duplicate or missing refs; TOC settings 426 to 621 for the Shell stack's Settings cards, all other TOC per-directory counts already exact).
 
 Previously **2667 screenshots.** Union of HEAD (main + Browser + Explorer + Mail/Calendar/Notes, 2391) with chief/bos-next32 Backup/Office/Store Leap-27..47 (2442) over the shared 2163 base, less the store-batch Light/Dark/Glass trio both sides added (2391 + 2442 - 2163 - 3 = 2667); img refs == disk PNGs == TOC == 2667 in the merge worktree (no duplicate or missing refs; TOC apps/backup 132, apps/office 189 and apps/store 135), integrator to recount after the Shell merge.
 
@@ -70,7 +72,7 @@ Office Leap-1 union with main (2026-12-17, Media Leap-1 #253): gallery 1898 exac
 - [apps/launcher](#appslauncher) — 3 shots. Crabby Launcher
 - [apps/lock](#appslock) — 3 shots. Crabby Lock screen
 - [apps/login](#appslogin) — 3 shots. Crabby Login greeter
-- [apps/mail](#appsmail) — 139 shots. Crabby Mail inbox, compose and account setup
+- [apps/mail](#appsmail) — 145 shots. Crabby Mail inbox, compose and account setup
 - [apps/media](#appsmedia) — 70 shots. Crabby Media player
 - [apps/notes](#appsnotes) — 99 shots. Crabby Notes
 - [apps/notifications](#appsnotifications) — 18 shots. Crabby Notifications center
@@ -2906,6 +2908,25 @@ Crabby Login greeter. Suite polish round 2: `login-light/dark/glass.png` regener
 
 Crabby Mail inbox, compose and account setup. Suite polish round 2: `mail-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh mail`.
 
+The fractional-scale captures show the demo inbox at its default window size on Linux/X11. In every theme, Spam and Trash overlap tool buttons, and the rules/outbox summary overlaps the bottom controls. [#855](https://github.com/crabbyfiles/crabbyfiles/issues/855)
+
+### mail-scale125-light.png
+<img src="apps/mail/mail-scale125-light.png" width="720" alt="Crabby Mail demo inbox at 125% in Light theme">
+
+### mail-scale125-dark.png
+<img src="apps/mail/mail-scale125-dark.png" width="720" alt="Crabby Mail demo inbox at 125% in Dark theme">
+
+### mail-scale125-glass.png
+<img src="apps/mail/mail-scale125-glass.png" width="720" alt="Crabby Mail demo inbox at 125% in Glass theme">
+
+### mail-scale150-light.png
+<img src="apps/mail/mail-scale150-light.png" width="720" alt="Crabby Mail demo inbox at 150% in Light theme">
+
+### mail-scale150-dark.png
+<img src="apps/mail/mail-scale150-dark.png" width="720" alt="Crabby Mail demo inbox at 150% in Dark theme">
+
+### mail-scale150-glass.png
+<img src="apps/mail/mail-scale150-glass.png" width="720" alt="Crabby Mail demo inbox at 150% in Glass theme">
 
 ### mail-autocrypt-dark.png
 <img src="apps/mail/mail-autocrypt-dark.png" width="720" alt="mail-autocrypt-dark.png">

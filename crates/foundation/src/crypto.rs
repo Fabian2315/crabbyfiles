@@ -2,7 +2,10 @@
 //! backed by audited pure-Rust crates (ADR 0002,
 //! docs/DEPENDENCY_AUDIT.md migration step 1):
 //!
-//! - SHA-256/384/512, HMAC, HKDF: RustCrypto `sha2` / `hmac` / `hkdf`
+//! - SHA-224/256/384/512, HMAC, HKDF: RustCrypto `sha2` / `hmac` / `hkdf`
+//! - BLAKE2b-512 / BLAKE2s-256 (sequential, unkeyed): RustCrypto
+//!   `blake2`, promoted from the argon2 backend already in the tree
+//!   for checksum-manifest verification (no new package)
 //! - SHA-1 / HMAC-SHA1 / PBKDF2-HMAC-SHA1: RustCrypto `sha1` over
 //!   the same `hmac`, for legacy-format compatibility only (WinZip
 //!   AES key derivation/authentication). SHA-1 is collision-broken:
@@ -76,6 +79,39 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(data).into()
 }
 
+// ---------------------------------------------------------------- SHA-224
+
+/// Streaming SHA-224 hasher (RustCrypto `sha2`). Exists for
+/// checksum manifests (`SHA224SUMS`, GNU `sha224sum`); SHA-256 is
+/// still the default for anything new.
+#[derive(Clone)]
+pub struct Sha224(sha2::Sha224);
+
+impl Default for Sha224 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha224 {
+    pub fn new() -> Self {
+        Self(sha2::Sha224::new())
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    pub fn finalize(self) -> [u8; 28] {
+        self.0.finalize().into()
+    }
+}
+
+/// One-shot SHA-224.
+pub fn sha224(data: &[u8]) -> [u8; 28] {
+    sha2::Sha224::digest(data).into()
+}
+
 // ------------------------------------------------------------ SHA-512/384
 
 /// Streaming SHA-512 hasher; [`Sha512::new_sha384`] selects SHA-384
@@ -147,6 +183,38 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
 /// One-shot SHA-384.
 pub fn sha384(data: &[u8]) -> [u8; 48] {
     sha2::Sha384::digest(data).into()
+}
+
+/// Streaming SHA-512/256 hasher (FIPS 180-4 truncated variant
+/// with its own IV — *not* the first 32 bytes of SHA-512;
+/// RustCrypto `sha2`). Registered for HTTP Digest as
+/// `SHA-512-256` (RFC 7616 section 3.3).
+#[derive(Clone)]
+pub struct Sha512_256(sha2::Sha512_256);
+
+impl Default for Sha512_256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha512_256 {
+    pub fn new() -> Self {
+        Self(sha2::Sha512_256::new())
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    pub fn finalize(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+}
+
+/// One-shot SHA-512/256.
+pub fn sha512_256(data: &[u8]) -> [u8; 32] {
+    sha2::Sha512_256::digest(data).into()
 }
 
 // ------------------------------------------------------------- HMAC / HKDF
@@ -252,6 +320,70 @@ pub fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], len: usize) -> Vec<u8> 
     hkdf.expand(info, &mut okm)
         .expect("HKDF output length within RFC 5869 limit (255 * hash length)");
     okm
+}
+
+// ------------------------------------------------- BLAKE2b-512 / BLAKE2s-256
+
+/// Streaming BLAKE2b-512 hasher (RustCrypto `blake2`, sequential
+/// unkeyed mode, RFC 7693). For checksum manifests (GNU `b2sum`,
+/// `B2SUMS`); the parallel tree mode below stays our own code.
+#[derive(Clone)]
+pub struct Blake2b512(blake2::Blake2b512);
+
+impl Default for Blake2b512 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Blake2b512 {
+    pub fn new() -> Self {
+        Self(<blake2::Blake2b512 as blake2::Digest>::new())
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        blake2::Digest::update(&mut self.0, data);
+    }
+
+    pub fn finalize(self) -> [u8; 64] {
+        blake2::Digest::finalize(self.0).into()
+    }
+}
+
+/// One-shot BLAKE2b-512.
+pub fn blake2b512(data: &[u8]) -> [u8; 64] {
+    <blake2::Blake2b512 as blake2::Digest>::digest(data).into()
+}
+
+/// Streaming BLAKE2s-256 hasher (RustCrypto `blake2`, sequential
+/// unkeyed mode, RFC 7693). For checksum manifests (BSD
+/// `BLAKE2S256` tags, `*.b2s` sidecars); not BLAKE2sp tree mode.
+#[derive(Clone)]
+pub struct Blake2s256(blake2::Blake2s256);
+
+impl Default for Blake2s256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Blake2s256 {
+    pub fn new() -> Self {
+        Self(<blake2::Blake2s256 as blake2::Digest>::new())
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        blake2::Digest::update(&mut self.0, data);
+    }
+
+    pub fn finalize(self) -> [u8; 32] {
+        blake2::Digest::finalize(self.0).into()
+    }
+}
+
+/// One-shot BLAKE2s-256.
+pub fn blake2s256(data: &[u8]) -> [u8; 32] {
+    <blake2::Blake2s256 as blake2::Digest>::digest(data).into()
 }
 
 // --------------------------------------------------------------- BLAKE2sp
@@ -648,6 +780,44 @@ mod tests {
     }
 
     #[test]
+    fn sha512_256_vectors() {
+        // FIPS 180-4 SHA-512/256 examples (empty, "abc", and
+        // the 56-byte message), cross-checked against an
+        // independent implementation (Python hashlib).
+        assert_eq!(
+            hex(&sha512_256(b"")),
+            "c672b8d1ef56ed28ab87c3622c5114069bdd3ad7b8f9737498d0c01ecef0967a"
+        );
+        assert_eq!(
+            hex(&sha512_256(b"abc")),
+            "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23"
+        );
+        assert_eq!(
+            hex(&sha512_256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "bde8e1f9f19bb9fd3406c90ec6bc47bd36d8ada9f11880dbc8a22a7078b6a461"
+        );
+        // Own IV: never the truncated SHA-512 digest.
+        assert_ne!(sha512_256(b"abc")[..], sha512(b"abc")[..32]);
+        // Streaming in odd chunks equals one-shot, including
+        // across the 128-byte block boundary.
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let mut h = Sha512_256::new();
+        for chunk in data.chunks(7) {
+            h.update(chunk);
+        }
+        assert_eq!(h.finalize(), sha512_256(&data));
+        // Clone snapshots mid-stream state.
+        let mut h = Sha512_256::new();
+        h.update(b"ab");
+        let snapshot = h.clone();
+        h.update(b"c");
+        assert_eq!(h.finalize(), sha512_256(b"abc"));
+        assert_eq!(snapshot.finalize(), sha512_256(b"ab"));
+    }
+
+    #[test]
     fn sha1_hmac_pbkdf2_vectors() {
         // FIPS 180-1 / RFC 3174 examples.
         assert_eq!(hex(&sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
@@ -693,6 +863,54 @@ mod tests {
             )),
             "3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038"
         );
+    }
+
+    #[test]
+    fn sha224_blake2_vectors() {
+        // FIPS 180-4 SHA-224 and RFC 7693 Appendix A/B BLAKE2
+        // vectors (empty / "abc"), cross-checked against an
+        // independent implementation (Python hashlib) 2026-12-22.
+        assert_eq!(
+            hex(&sha224(b"")),
+            "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"
+        );
+        assert_eq!(
+            hex(&sha224(b"abc")),
+            "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+        );
+        assert_eq!(
+            hex(&blake2b512(b"")),
+            "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"
+        );
+        assert_eq!(
+            hex(&blake2b512(b"abc")),
+            "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+        );
+        assert_eq!(
+            hex(&blake2s256(b"")),
+            "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9"
+        );
+        assert_eq!(
+            hex(&blake2s256(b"abc")),
+            "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"
+        );
+        // Streaming in odd-sized chunks equals one-shot, across
+        // the 64-byte (SHA-224/BLAKE2s) and 128-byte (BLAKE2b)
+        // block boundaries.
+        let data = sample(100_003, 7);
+        let mut h224 = Sha224::new();
+        let mut hb = Blake2b512::new();
+        let mut hs = Blake2s256::new();
+        for chunk in data.chunks(65) {
+            h224.update(chunk);
+            hb.update(chunk);
+            hs.update(chunk);
+        }
+        assert_eq!(h224.finalize(), sha224(&data));
+        assert_eq!(hb.finalize(), blake2b512(&data));
+        assert_eq!(hs.finalize(), blake2s256(&data));
+        // Sequential BLAKE2s-256 is not the BLAKE2sp tree mode.
+        assert_ne!(blake2s256(b"abc"), blake2sp(b"abc"));
     }
 
     #[test]

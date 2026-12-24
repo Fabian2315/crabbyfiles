@@ -24,6 +24,17 @@ second distro manifest may reappear, and the version strings
 packaging repeats (.iss AppVersion, AUR pkgver/.SRCINFO, Nix
 version) must equal crates/app/Cargo.toml.
 
+Round-26 depth: Inno comment lines cannot stand in for
+components/files/icons/sweeps/associations; the component
+set and the association ext/scheme set are exact (an extra
+apps\\evil component or a .exe OpenWithProgids passed);
+make-app.sh UTI mappings are parsed per claim (a pdf/png
+UTI swap passed on substring presence); src/bin/<name>/main.rs
+binaries are discovered; catalog Categories must be known
+freedesktop categories; and checked-in suite desktops pin
+Type/Terminal/NoDisplay/Icon, not just Categories/Exec/
+MimeType (a Type=Link desktop with a URL passed).
+
 Stdlib only. Exit 1 with one line per problem.
 Usage: check-suite-catalog.py [--root DIR]  (--root exists so
 packaging/test-packaging.py can run negative tests against a
@@ -75,6 +86,23 @@ def read_head_bounded(path, count):
     return _read_bounded(path, count, head=True)
 
 GROUPS = {"core", "apps", "tools", "shell"}
+
+# Freedesktop registered categories (main + the additional
+# ones this catalog uses). An invented token lands verbatim
+# in generated .desktop files and menu placement silently
+# breaks; shape alone used to accept any [A-Za-z]+ token.
+KNOWN_CATEGORIES = {
+    "AudioVideo", "Audio", "Video", "Development", "Education",
+    "Game", "Graphics", "Network", "Office", "Science",
+    "Settings", "System", "Utility",
+    "Archiving", "Calculator", "Calendar", "Clock",
+    "Compression", "Email", "FileManager", "FileTools",
+    "Filesystem", "HardwareSettings", "Monitor",
+    "PackageManager", "Photography", "Player", "Presentation",
+    "RasterGraphics", "Security", "Spreadsheet",
+    "TerminalEmulator", "TextEditor", "Viewer", "WebBrowser",
+    "WordProcessor",
+}
 
 # Catalog MimeType -> (macOS UTI, file extensions). The catalog
 # row is the claim; Linux reads it directly (.desktop MimeType),
@@ -188,6 +216,10 @@ def workspace_binaries(root):
         if (crate / "src" / "main.rs").is_file() and pkg:
             names.append(pkg.group(1))
         names += [p.stem for p in _glob_capped(crate, "src/bin/*.rs")]
+        # Cargo also discovers src/bin/<name>/main.rs; that
+        # form shipped an uncatalogued binary unseen.
+        names += [p.parent.name for p in _glob_capped(
+            crate, "src/bin/*/main.rs")]
         for name in names:
             # Two crates producing the same binary name: the
             # catalog/installer can only ship one, so the second
@@ -283,6 +315,10 @@ def main() -> int:
                 len(set(categories.split(";"))):
             err(f"{app_id}: Categories must be unique "
                 "';'-terminated tokens")
+        for category in filter(None, categories.split(";")):
+            if category not in KNOWN_CATEGORIES:
+                err(f"{app_id}: unknown freedesktop category "
+                    f"{category!r}")
         if not display or not comment or not generic:
             err(f"{app_id}: display/comment/generic must be non-empty")
         if any(ord(c) < 32 or ord(c) == 127
@@ -339,8 +375,15 @@ def main() -> int:
                 "binary with no suite-apps.tsv row and no exclusion "
                 "in check-suite-catalog.py (installer drift)")
 
-    # Inno script.
-    iss = read_text_bounded((root / "packaging/windows/crabbyfiles.iss"))
+    # Inno script. Comment lines (; in sections, // in
+    # [Code]) are not entries: commenting out a component,
+    # its [Files] entry, icon and sweep used to pass every
+    # substring check while the installer lost the app.
+    iss_raw = read_text_bounded(
+        (root / "packaging/windows/crabbyfiles.iss"))
+    iss = "\n".join(
+        line for line in iss_raw.splitlines()
+        if not line.lstrip().startswith((";", "//")))
     for (app_id, binary, display, group, _cat, _comment,
          nodisplay, *_rest) in rows:
         if group == "core":
@@ -398,6 +441,19 @@ def main() -> int:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\\[A-Za-z_][A-Za-z0-9_]*)*", name):
             err(f"crabbyfiles.iss: component name {name!r} is not "
                 "Inno-valid (alphanumerics/underscores/slashes only)")
+    # Exact component set: an extra apps\evil component (with
+    # a non-exe payload the exe scan cannot see) installed
+    # unchecked beside the catalog components.
+    expected_components = {"core", "shell", "apps", "tools"} | {
+        f"{r[3]}\\{r[0].replace('-', '_')}"
+        for r in rows if r[3] in ("apps", "tools")}
+    actual_components = set(re.findall(
+        r'Name:\s*"([^"]+)"', components_section))
+    for name in sorted(actual_components - expected_components):
+        err(f"crabbyfiles.iss: component {name} is not in "
+            "suite-apps.tsv")
+    for name in sorted(expected_components - actual_components):
+        err(f"crabbyfiles.iss: missing component {name}")
     known = {f"{b}.exe" for b in binaries}
     # Every .exe named anywhere, not just crabby-*.exe: an
     # added evil.exe / CRABBY-EVIL.EXE [Files] entry shipped
@@ -439,7 +495,9 @@ def main() -> int:
     # Header cargo build list: every catalog package (the
     # package column; crabby-agent builds both agent binaries)
     # plus the shell DLL.
-    built = set(re.findall(r"-p\s+([a-z0-9-]+)", iss.split("[Setup]")[0]))
+    # The build list legitimately lives in the header comment.
+    built = set(re.findall(r"-p\s+([a-z0-9-]+)",
+                           iss_raw.split("[Setup]")[0]))
     for package in sorted({r[11] for r in rows}):
         if package not in built:
             err(f"crabbyfiles.iss header: build list misses -p {package}")
@@ -455,6 +513,7 @@ def main() -> int:
     if not re.search(r'Name: "fileassoc";[^\n]*Flags: unchecked', iss):
         err("crabbyfiles.iss: fileassoc task must exist, unchecked")
     make_app = read_text_bounded(root / "packaging/macos/make-app.sh")
+    claimed_exts, claimed_schemes = set(), set()
     for (app_id, binary, display, group, _cat, _comment,
          _nodisplay, _generic, mime, *_rest) in rows:
         exts, schemes = [], []
@@ -469,14 +528,25 @@ def main() -> int:
                     err(f"{app_id}: inode/directory is core-only")
             elif claim in MIME_HANDLERS:
                 exts += MIME_HANDLERS[claim][1]
-                uti = MIME_HANDLERS[claim][0]
-                if f"{claim}) printf" not in make_app or uti not in make_app:
-                    err(f"make-app.sh: no UTI mapping for {claim} "
-                        f"({uti}) claimed by {app_id}")
+                uti, handler_exts = MIME_HANDLERS[claim]
+                # The mapping line itself, not substring
+                # presence: swapping the pdf/png UTIs left
+                # both strings in make-app.sh and passed.
+                mapping = re.search(
+                    rf"^\s*{re.escape(claim)}\)\s*printf\s+"
+                    rf"'%s %s\\n'\s+\"([^\"]+)\"\s+\"([^\"]+)\"",
+                    make_app, re.M)
+                if not mapping or mapping.group(1) != uti or \
+                        mapping.group(2).split() != handler_exts:
+                    err(f"make-app.sh: UTI mapping for {claim} "
+                        f"must be {uti} {' '.join(handler_exts)} "
+                        f"(claimed by {app_id})")
             else:
                 err(f"{app_id}: catalog MIME type {claim} has no "
                     "handler mapping in check-suite-catalog.py "
                     "(add UTI/extensions + .iss associations)")
+        claimed_exts.update(exts)
+        claimed_schemes.update(schemes)
         if group == "core" or (not exts and not schemes):
             continue
         component = f"{group}\\{app_id.replace('-', '_')}"
@@ -514,6 +584,27 @@ def main() -> int:
                      for ln in lines):
                 err(f"crabbyfiles.iss: {app_id} association not "
                     f"gated on fileassoc+{component}: {needle}")
+    # Reverse direction: every association in the .iss must
+    # be claimed by the catalog. A gated .exe OpenWithProgids
+    # (or an https URLAssociation) shipped unchecked because
+    # only claimed associations were looked for.
+    for ext in sorted(set(re.findall(
+            r"Software\\Classes\\\.([A-Za-z0-9]+)\\OpenWithProgids",
+            iss, re.I)) - claimed_exts):
+        err(f"crabbyfiles.iss: .{ext} OpenWithProgids is not "
+            "claimed by any catalog MimeType")
+    for ext in sorted(set(re.findall(
+            r"Capabilities\\FileAssociations\";[^\n]*"
+            r"ValueName:\s*\"\.([A-Za-z0-9]+)\"", iss, re.I))
+            - claimed_exts):
+        err(f"crabbyfiles.iss: .{ext} FileAssociations is not "
+            "claimed by any catalog MimeType")
+    for scheme in sorted(set(re.findall(
+            r"Capabilities\\URLAssociations\";[^\n]*"
+            r"ValueName:\s*\"([^\"]+)\"", iss, re.I))
+            - claimed_schemes):
+        err(f"crabbyfiles.iss: {scheme} URLAssociations is not "
+            "claimed by any catalog MimeType")
     # No association may write a default handler: the extension
     # key itself (Software\Classes\.<ext> default value) and
     # UserChoice are never ours to set from an installer.
@@ -623,6 +714,30 @@ def main() -> int:
             if entry.get(key, "") != value:
                 err(f"packaging/linux/suite/{name}.desktop {key}="
                     f"{entry.get(key, '')!r} != catalog {value!r}")
+        # Functional identity too: Type=Link with a URL, a
+        # hidden (NoDisplay) or terminal entry, or a foreign
+        # icon all passed while the catalog row said visible
+        # application. Absent NoDisplay/Terminal means false.
+        if entry.get("Type") != "Application":
+            err(f"packaging/linux/suite/{name}.desktop Type="
+                f"{entry.get('Type')!r} != Application")
+        if "URL" in entry:
+            err(f"packaging/linux/suite/{name}.desktop must "
+                "not carry a URL (Type=Link) entry")
+        if entry.get("Terminal", "false") != row[12]:
+            err(f"packaging/linux/suite/{name}.desktop "
+                f"Terminal={entry.get('Terminal')!r} != "
+                f"catalog {row[12]}")
+        if entry.get("NoDisplay", "false") != row[6]:
+            err(f"packaging/linux/suite/{name}.desktop "
+                f"NoDisplay={entry.get('NoDisplay')!r} != "
+                f"catalog {row[6]}")
+        # Own icon, or the shared core icon for rows with no
+        # per-app icon yet (crabby-agent-host) -- never a
+        # foreign icon name.
+        if entry.get("Icon") not in (row[1], "crabbyfiles"):
+            err(f"packaging/linux/suite/{name}.desktop Icon="
+                f"{entry.get('Icon')!r} != {row[1]}")
 
     if problems:
         print("suite catalog check FAILED:")

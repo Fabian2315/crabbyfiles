@@ -909,6 +909,29 @@ pub enum MsgValue {
     Map(Vec<(MsgValue, MsgValue)>),
     Ext(i8, Vec<u8>),
 }
+// Iterative Drop for public recursive value types (see
+// leap19): forged deep values must be droppable safely.
+impl Drop for MsgValue {
+    fn drop(&mut self) {
+        fn take(v: &mut MsgValue, stack: &mut Vec<MsgValue>) {
+            match v {
+                MsgValue::Array(items) => stack.append(items),
+                MsgValue::Map(pairs) => {
+                    for (k, val) in pairs.drain(..) {
+                        stack.push(k);
+                        stack.push(val);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
+    }
+}
 impl MsgValue {
     pub fn float(v: f64) -> MsgValue {
         MsgValue::Float(v.to_bits())
@@ -1072,10 +1095,24 @@ fn msgpack_read(cur: &mut Cursor, depth: usize, strict_keys: bool) -> Res<MsgVal
         Kind::Map => {
             reject_if(n > MAX_NODES, "msgpack: map too large")?;
             let mut pairs: Vec<(MsgValue, MsgValue)> = Vec::with_capacity(n.min(1024));
+            let mut seen_keys: std::collections::HashSet<Vec<u8>> =
+                std::collections::HashSet::new();
             for _ in 0..n {
                 let k = msgpack_read(cur, depth + 1, strict_keys)?;
-                if strict_keys && pairs.iter().any(|(ek, _)| *ek == k) {
-                    return Err(Leap20Error::at(at, "msgpack: duplicate map key"));
+                if strict_keys {
+                    // Hash the canonical encoding: comparing
+                    // against every prior key was quadratic.
+                    match msgpack_encode(&k) {
+                        Ok(encoded) => {
+                            if !seen_keys.insert(encoded) {
+                                return Err(Leap20Error::at(at, "msgpack: duplicate map key"));
+                            }
+                        }
+                        Err(_) if pairs.iter().any(|(ek, _)| *ek == k) => {
+                            return Err(Leap20Error::at(at, "msgpack: duplicate map key"));
+                        }
+                        Err(_) => {}
+                    }
                 }
                 let v = msgpack_read(cur, depth + 1, strict_keys)?;
                 pairs.push((k, v));
@@ -1240,6 +1277,24 @@ pub enum BenValue {
     List(Vec<BenValue>),
     Dict(Vec<(Vec<u8>, BenValue)>),
 }
+impl Drop for BenValue {
+    fn drop(&mut self) {
+        fn take(v: &mut BenValue, stack: &mut Vec<BenValue>) {
+            match v {
+                BenValue::List(items) => stack.append(items),
+                BenValue::Dict(pairs) => {
+                    stack.extend(pairs.drain(..).map(|(_, val)| val));
+                }
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
+    }
+}
 impl BenValue {
     pub fn get(&self, key: &[u8]) -> Option<&BenValue> {
         match self {
@@ -1305,8 +1360,8 @@ fn bencode_read(cur: &mut Cursor, depth: usize) -> Res<BenValue> {
                         return Ok(BenValue::Dict(pairs));
                     }
                     Some(_) => {
-                        let key = match bencode_read(cur, depth + 1)? {
-                            BenValue::Bytes(k) => k,
+                        let key = match &mut bencode_read(cur, depth + 1)? {
+                            BenValue::Bytes(k) => std::mem::take(k),
                             _ => return Err(Leap20Error::at(at, "bencode: dict key not a string")),
                         };
                         if let Some((prev, _)) = pairs.last() {
@@ -1417,6 +1472,20 @@ pub enum ProtoValue {
     Fixed32(u32),
     Bytes(Vec<u8>),
     Group(Vec<ProtoField>),
+}
+impl Drop for ProtoValue {
+    fn drop(&mut self) {
+        fn take(v: &mut ProtoValue, stack: &mut Vec<ProtoValue>) {
+            if let ProtoValue::Group(fields) = v {
+                stack.extend(fields.drain(..).map(|f| f.value));
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProtoField {
@@ -1624,6 +1693,24 @@ pub enum TextValue {
     Ident(String),
     List(Vec<TextValue>),
     Message(Vec<(String, TextValue)>),
+}
+impl Drop for TextValue {
+    fn drop(&mut self) {
+        fn take(v: &mut TextValue, stack: &mut Vec<TextValue>) {
+            match v {
+                TextValue::List(items) => stack.append(items),
+                TextValue::Message(fields) => {
+                    stack.extend(fields.drain(..).map(|(_, val)| val));
+                }
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
+    }
 }
 /// Parse the prototext subset editors meet in `.textproto`
 pub fn prototext_parse(text: &str) -> Res<Vec<(String, TextValue)>> {
@@ -1948,25 +2035,36 @@ fn parse_text_scalar(tok: &str) -> Option<TextValue> {
 /// Render prototext fields back to text (2-space indent,
 pub fn prototext_render(fields: &[(String, TextValue)]) -> Res<String> {
     let mut out = String::new();
-    render_fields(fields, 0, &mut out)?;
+    render_fields(fields, 0, 0, &mut out)?;
     check_output_len(out.len())?;
     Ok(out)
 }
-fn render_fields(fields: &[(String, TextValue)], indent: usize, out: &mut String) -> Res<()> {
-    reject_if(indent > MAX_DEPTH, "prototext: nesting too deep to render")?;
+fn render_fields(
+    fields: &[(String, TextValue)],
+    indent: usize,
+    depth: usize,
+    out: &mut String,
+) -> Res<()> {
+    reject_if(depth > MAX_DEPTH, "prototext: nesting too deep to render")?;
     for (name, value) in fields {
+        // Check before copying: forged field names/values
+        // otherwise build output far past the cap first.
+        reject_if(
+            name.len() > MAX_LEAP20_OUTPUT.saturating_sub(out.len()),
+            "prototext: output too large",
+        )?;
         out.push_str(&"  ".repeat(indent));
         out.push_str(name);
         match value {
             TextValue::Message(inner) => {
                 out.push_str(" {\n");
-                render_fields(inner, indent + 1, out)?;
+                render_fields(inner, indent + 1, depth + 1, out)?;
                 out.push_str(&"  ".repeat(indent));
                 out.push_str("}\n");
             }
             _ => {
                 out.push_str(": ");
-                render_value(value, indent, out)?;
+                render_value(value, indent, depth, out)?;
                 out.push('\n');
             }
         }
@@ -1974,7 +2072,12 @@ fn render_fields(fields: &[(String, TextValue)], indent: usize, out: &mut String
     }
     Ok(())
 }
-fn render_value(v: &TextValue, indent: usize, out: &mut String) -> Res<()> {
+fn render_value(v: &TextValue, indent: usize, depth: usize, out: &mut String) -> Res<()> {
+    // Depth is tracked separately from indent: nested lists
+    // previously recursed at the same indent, so a forged
+    // List(List(List(...))) overflowed the stack.
+    reject_if(depth > MAX_DEPTH, "prototext: nesting too deep to render")?;
+    reject_if(out.len() > MAX_LEAP20_OUTPUT, "prototext: output too large")?;
     match v {
         TextValue::Int(i) => out.push_str(&i.to_string()),
         TextValue::Float(f) => {
@@ -1986,8 +2089,19 @@ fn render_value(v: &TextValue, indent: usize, out: &mut String) -> Res<()> {
                 out.push_str(&format!("{f:?}"));
             }
         }
-        TextValue::Ident(s) => out.push_str(s),
+        TextValue::Ident(s) => {
+            reject_if(
+                s.len() > MAX_LEAP20_OUTPUT.saturating_sub(out.len()),
+                "prototext: output too large",
+            )?;
+            out.push_str(s);
+        }
         TextValue::Str(bytes) => {
+            // Escaped form is at least as long as the input.
+            reject_if(
+                bytes.len() > MAX_LEAP20_OUTPUT.saturating_sub(out.len()),
+                "prototext: output too large",
+            )?;
             out.push('"');
             for &b in bytes {
                 match b {
@@ -2008,13 +2122,13 @@ fn render_value(v: &TextValue, indent: usize, out: &mut String) -> Res<()> {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                render_value(item, indent, out)?;
+                render_value(item, indent, depth + 1, out)?;
             }
             out.push(']');
         }
         TextValue::Message(inner) => {
             out.push_str("{\n");
-            render_fields(inner, indent + 1, out)?;
+            render_fields(inner, indent + 1, depth + 1, out)?;
             out.push_str(&"  ".repeat(indent));
             out.push('}');
         }
@@ -2043,6 +2157,19 @@ pub struct DerNode {
 pub enum DerContent {
     Primitive(Vec<u8>),
     Constructed(Vec<DerNode>),
+}
+impl Drop for DerNode {
+    fn drop(&mut self) {
+        let mut stack: Vec<DerNode> = Vec::new();
+        if let DerContent::Constructed(children) = &mut self.content {
+            stack.append(children);
+        }
+        while let Some(mut node) = stack.pop() {
+            if let DerContent::Constructed(children) = &mut node.content {
+                stack.append(children);
+            }
+        }
+    }
 }
 impl DerNode {
     pub fn universal(tag: u32, content: DerContent) -> DerNode {
@@ -2090,6 +2217,8 @@ impl DerNode {
     /// OBJECT IDENTIFIER from arcs (first arc 0..=2, second
     pub fn oid(arcs: &[u64]) -> Res<DerNode> {
         reject_if(arcs.len() < 2, "der: OID needs at least two arcs")?;
+        // proof17: arc count was unbounded.
+        reject_if(arcs.len() > 256, "der: OID has too many arcs")?;
         if arcs[0] > 2 || (arcs[0] < 2 && arcs[1] > 39) {
             return Err(err("der: OID first arcs out of range"));
         }
@@ -2125,6 +2254,10 @@ impl DerNode {
         if b.is_empty() || b.len() > 16 {
             return None;
         }
+        // Non-minimal forged INTEGER (proof18).
+        if b.len() > 1 && ((b[0] == 0 && b[1] & 0x80 == 0) || (b[0] == 0xFF && b[1] & 0x80 != 0)) {
+            return None;
+        }
         let mut v: i128 = if b[0] & 0x80 != 0 { -1 } else { 0 };
         for &x in b {
             v = (v << 8) | x as i128;
@@ -2143,6 +2276,9 @@ impl DerNode {
             let (v, n) = read_base128(&b[i..]).ok()?;
             subs.push(v);
             i += n;
+        }
+        if subs.len() > 256 {
+            return None;
         }
         let first = subs[0];
         let (a, b2) = if first < 40 {
@@ -2448,9 +2584,15 @@ fn validate_der_node(node: &DerNode, at: usize) -> Res<()> {
         return Ok(());
     }
     let bad = |m: &str| Leap20Error::at(at, m.to_string());
+    // Universal tag 0 is EOC, never a value (proof17).
+    if node.tag == 0 {
+        return Err(bad("der: universal tag 0 (EOC) is not a value"));
+    }
     match node.tag {
         16 | 17 if !node.constructed => return Err(bad("der: SEQUENCE/SET must be constructed")),
-        1..=15 | 18..=30 if node.constructed && node.tag != 3 && node.tag != 4 => {
+        // Constructed BIT/OCTET STRING is BER, not DER
+        // (proof17: tags 3/4 were exempted).
+        1..=15 | 18..=30 if node.constructed => {
             return Err(bad("der: constructed encoding of primitive type"));
         }
         _ => {}
@@ -2489,10 +2631,17 @@ fn validate_der_node(node: &DerNode, at: usize) -> Res<()> {
             if b.is_empty() {
                 return Err(bad("der: empty OID"));
             }
+            // Arc cap matches the constructor (proof18: the
+            // decoder accepted arbitrarily many arcs).
+            let mut arcs = 1usize; // first subidentifier = two arcs
             let mut i = 0;
             while i < b.len() {
                 let (_, n) = read_base128(&b[i..]).map_err(|_| bad("der: bad OID arc"))?;
                 i += n;
+                arcs += 1;
+                if arcs > 256 {
+                    return Err(bad("der: OID has too many arcs"));
+                }
             }
         }
         12 => {
@@ -2532,10 +2681,81 @@ pub fn der_decode(data: &[u8]) -> Res<DerNode> {
     reject_at_if(pos != data.len(), pos, "der: trailing bytes")?;
     Ok(node)
 }
+fn der_header_len(tag: u32, content_len: usize) -> usize {
+    let tag_len = if tag < 31 {
+        1
+    } else {
+        // 0x1F plus base-128 tag number.
+        let mut n = 1usize;
+        let mut v = tag;
+        loop {
+            n += 1;
+            v >>= 7;
+            if v == 0 {
+                break;
+            }
+        }
+        n
+    };
+    let len_len = if content_len < 128 {
+        1
+    } else {
+        1 + (usize::BITS as usize - content_len.leading_zeros() as usize).div_ceil(8)
+    };
+    tag_len + len_len
+}
+
+/// (total, content) encoded lengths of `node`, refusing
+/// past the output cap before any content is copied
+/// (proof18: nested content was copied at every level,
+/// then cap-checked).
+fn der_encoded_len(node: &DerNode, depth: usize, nodes: &mut usize) -> Res<(usize, usize)> {
+    reject_if(depth > MAX_DEPTH, "der: nesting too deep to encode")?;
+    *nodes += 1;
+    reject_if(*nodes > MAX_NODES, "der: value too large to encode")?;
+    let content_len = match &node.content {
+        DerContent::Primitive(b) => {
+            reject_if(
+                node.constructed,
+                "der: constructed flag with primitive content",
+            )?;
+            b.len()
+        }
+        DerContent::Constructed(children) => {
+            reject_if(
+                !node.constructed,
+                "der: primitive flag with constructed content",
+            )?;
+            let mut total = 0usize;
+            for child in children {
+                total = total
+                    .checked_add(der_encoded_len(child, depth + 1, nodes)?.0)
+                    .ok_or_else(|| err("der: value too large to encode"))?;
+                reject_if(total > MAX_LEAP20_OUTPUT, "der: value too large to encode")?;
+            }
+            total
+        }
+    };
+    let total = der_header_len(node.tag, content_len)
+        .checked_add(content_len)
+        .ok_or_else(|| err("der: value too large to encode"))?;
+    reject_if(total > MAX_LEAP20_OUTPUT, "der: value too large to encode")?;
+    Ok((total, content_len))
+}
+
 fn der_write(node: &DerNode, out: &mut Vec<u8>, depth: usize, nodes: &mut usize) -> Res<()> {
     reject_if(depth > MAX_DEPTH, "der: nesting too deep to encode")?;
     *nodes += 1;
     if *nodes > MAX_NODES || out.len() > MAX_LEAP20_OUTPUT {
+        return Err(err("der: value too large to encode"));
+    }
+    // Content length first (cap-checked), then write
+    // directly into `out` with no intermediate copy. The
+    // length walk is O(nodes) per level; node/depth caps
+    // bound it, and no bytes are copied by it.
+    let mut len_nodes = 0usize;
+    let (total, content_len) = der_encoded_len(node, depth, &mut len_nodes)?;
+    if out.len().saturating_add(total) > MAX_LEAP20_OUTPUT {
         return Err(err("der: value too large to encode"));
     }
     let class_bits = match node.class {
@@ -2551,36 +2771,25 @@ fn der_write(node: &DerNode, out: &mut Vec<u8>, depth: usize, nodes: &mut usize)
         out.push(class_bits | cons_bit | 0x1F);
         write_base128(node.tag as u64, out);
     }
-    let mut content = Vec::new();
-    match &node.content {
-        DerContent::Primitive(b) => {
-            reject_if(
-                node.constructed,
-                "der: constructed flag with primitive content",
-            )?;
-            content.extend_from_slice(b);
-        }
-        DerContent::Constructed(children) => {
-            reject_if(
-                !node.constructed,
-                "der: primitive flag with constructed content",
-            )?;
-            for child in children {
-                der_write(child, &mut content, depth + 1, nodes)?;
-            }
-        }
-    }
-    if content.len() < 128 {
-        out.push(content.len() as u8);
+    if content_len < 128 {
+        out.push(content_len as u8);
     } else {
-        let bytes = content.len().to_be_bytes();
+        let bytes = content_len.to_be_bytes();
         let first = bytes.iter().position(|&b| b != 0).unwrap();
         out.push(0x80 | (bytes.len() - first) as u8);
         out.extend_from_slice(&bytes[first..]);
     }
-    out.extend_from_slice(&content);
+    match &node.content {
+        DerContent::Primitive(b) => out.extend_from_slice(b),
+        DerContent::Constructed(children) => {
+            for child in children {
+                der_write(child, out, depth + 1, nodes)?;
+            }
+        }
+    }
     Ok(())
 }
+
 /// Encode a node as DER. The node is validated first, so a
 pub fn der_encode(node: &DerNode) -> Res<Vec<u8>> {
     validate_der_tree(node, 0)?;
@@ -2698,9 +2907,14 @@ pub fn pem_render(block: &PemBlock) -> Res<String> {
     reject_if(!valid_pem_label(&block.label), "pem: bad label")?;
     check_len(block.data.len(), MAX_LEAP20_BYTES, "pem data")?;
     let mut out = format!("-----BEGIN {}-----\n", block.label);
+    reject_if(block.headers.len() > 64, "pem: too many headers")?;
     for (k, v) in &block.headers {
+        // Match the parser (proof18: empty/control header
+        // names rendered output the parser rejects).
         reject_if(
-            k.contains([':', '\n', '\r']) || v.contains(['\n', '\r']),
+            k.is_empty()
+                || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || v.chars().any(|c| c.is_control()),
             "pem: bad header",
         )?;
         out.push_str(&format!("{k}: {v}\n"));
@@ -2708,7 +2922,8 @@ pub fn pem_render(block: &PemBlock) -> Res<String> {
     if !block.headers.is_empty() {
         out.push('\n');
     }
-    let b64 = crate::leap15::base64_encode(&block.data, false, true);
+    let b64 = crate::leap15::base64_encode(&block.data, false, true)
+        .map_err(|e| err(format!("pem: {e}")))?;
     for chunk in b64.as_bytes().chunks(64) {
         out.push_str(std::str::from_utf8(chunk).unwrap());
         out.push('\n');
@@ -2771,7 +2986,10 @@ impl Rational {
         let (mut n, mut d) = (num / g, den / g);
         if d < 0 {
             n = n.checked_neg().ok_or_else(|| err("rational: overflow"))?;
-            d = -d;
+            // d == i128::MIN has no positive form: plain -d
+            // panicked in debug and wrapped to a negative
+            // denominator in release (proof14).
+            d = d.checked_neg().ok_or_else(|| err("rational: overflow"))?;
         }
         Ok(Rational { num: n, den: d })
     }
@@ -2961,9 +3179,22 @@ impl Rational {
                 break;
             }
             seen.insert(rem, digits.len());
-            rem *= 10;
-            digits.push((b'0' + (rem / den) as u8) as char);
-            rem %= den;
+            // rem < den <= i128::MAX, so rem * 10 overflows
+            // u128 near the top of the range. Ten additions
+            // with one conditional subtraction each compute
+            // floor(10*rem/den) and (10*rem)%den exactly:
+            // the accumulator stays below 2*den throughout.
+            let mut digit = 0u8;
+            let mut acc = 0u128;
+            for _ in 0..10 {
+                acc += rem;
+                if acc >= den {
+                    acc -= den;
+                    digit += 1;
+                }
+            }
+            digits.push((b'0' + digit) as char);
+            rem = acc;
         }
         match cycle_start {
             Some(idx) => format!("{sign}{int_part}.{}({})", &digits[..idx], &digits[idx..]),
@@ -2990,6 +3221,37 @@ pub enum Expr {
     Factorial(Box<Expr>),
     Binary(char, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
+}
+impl Drop for Expr {
+    fn drop(&mut self) {
+        fn take(v: &mut Expr, stack: &mut Vec<Expr>) {
+            match v {
+                Expr::Neg(inner) | Expr::Factorial(inner) => {
+                    stack.push(std::mem::replace(
+                        &mut **inner,
+                        Expr::Num(Rational { num: 0, den: 1 }),
+                    ));
+                }
+                Expr::Binary(_, lhs, rhs) => {
+                    stack.push(std::mem::replace(
+                        &mut **lhs,
+                        Expr::Num(Rational { num: 0, den: 1 }),
+                    ));
+                    stack.push(std::mem::replace(
+                        &mut **rhs,
+                        Expr::Num(Rational { num: 0, den: 1 }),
+                    ));
+                }
+                Expr::Call(_, args) => stack.append(args),
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
+    }
 }
 struct ExprParser<'a> {
     bytes: &'a [u8],
@@ -3205,6 +3467,25 @@ fn one_arg<T: Copy>(vals: &[T], name: &str) -> Res<T> {
         Err(err(format!("expression: {name} takes one argument")))
     }
 }
+/// Flatten a left-deep binary chain (`1+1+1+...`, which the
+/// parser builds without charging nesting depth) into its
+/// base and (op, rhs) steps in evaluation order. Evaluating
+/// it recursively charged depth per term, so flat expressions
+/// the parser accepts were refused as "nesting too deep"
+/// (proof14). `None` past a forged-chain cap.
+fn binary_chain(e: &Expr) -> Option<(&Expr, Vec<(char, &Expr)>)> {
+    let mut steps = Vec::new();
+    let mut cur = e;
+    while let Expr::Binary(op, lhs, rhs) = cur {
+        steps.push((*op, rhs.as_ref()));
+        if steps.len() > 8_192 {
+            return None;
+        }
+        cur = lhs;
+    }
+    steps.reverse();
+    Some((cur, steps))
+}
 fn eval_rat(e: &Expr, vars: &HashMap<String, Rational>, depth: usize) -> Res<Rational> {
     reject_if(depth > MAX_DEPTH, "expression: nesting too deep")?;
     match e {
@@ -3224,26 +3505,31 @@ fn eval_rat(e: &Expr, vars: &HashMap<String, Rational>, depth: usize) -> Res<Rat
             })
         }
         Expr::Factorial(inner) => factorial_rational(eval_rat(inner, vars, depth + 1)?),
-        Expr::Binary(op, lhs, rhs) => {
-            let a = eval_rat(lhs, vars, depth + 1)?;
-            let b = eval_rat(rhs, vars, depth + 1)?;
-            match op {
-                '+' => a.add(b),
-                '-' => a.sub(b),
-                '*' => a.mul(b),
-                '/' => a.div(b),
-                '%' => a.rem(b),
-                '^' => {
-                    reject_if(
-                        !b.is_integer(),
-                        "expression: non-integer exponent in exact mode",
-                    )?;
-                    let exp = i32::try_from(b.num)
-                        .map_err(|_| err("expression: exponent out of range"))?;
-                    a.pow(exp)
-                }
-                _ => Err(err("expression: bad operator")),
+        Expr::Binary(..) => {
+            let (base, steps) =
+                binary_chain(e).ok_or_else(|| err("expression: nesting too deep"))?;
+            let mut a = eval_rat(base, vars, depth + 1)?;
+            for (op, rhs) in steps {
+                let b = eval_rat(rhs, vars, depth + 1)?;
+                a = match op {
+                    '+' => a.add(b)?,
+                    '-' => a.sub(b)?,
+                    '*' => a.mul(b)?,
+                    '/' => a.div(b)?,
+                    '%' => a.rem(b)?,
+                    '^' => {
+                        reject_if(
+                            !b.is_integer(),
+                            "expression: non-integer exponent in exact mode",
+                        )?;
+                        let exp = i32::try_from(b.num)
+                            .map_err(|_| err("expression: exponent out of range"))?;
+                        a.pow(exp)?
+                    }
+                    _ => return Err(err("expression: bad operator")),
+                };
             }
+            Ok(a)
         }
         Expr::Call(name, args) => {
             let vals: Vec<Rational> = args
@@ -3292,10 +3578,12 @@ fn isqrt_i128(v: i128) -> i128 {
         return 0;
     }
     let mut x = (v as f64).sqrt() as i128 + 1;
-    while x * x > v {
+    // Compare via division: near i128::MAX, x*x itself
+    // overflows before it can be compared with v.
+    while x > v / x {
         x -= 1;
     }
-    while (x + 1) * (x + 1) <= v {
+    while x + 1 <= v / (x + 1) {
         x += 1;
     }
     x
@@ -3332,30 +3620,33 @@ fn eval_f64(e: &Expr, vars: &HashMap<String, f64>, depth: usize) -> Res<f64> {
             }
             finite((1..=v as u32).fold(1.0f64, |a, i| a * i as f64))
         }
-        Expr::Binary(op, lhs, rhs) => {
-            let a = eval_f64(lhs, vars, depth + 1)?;
-            let b = eval_f64(rhs, vars, depth + 1)?;
-            match op {
-                '+' => finite(a + b),
-                '-' => finite(a - b),
-                '*' => finite(a * b),
-                '/' => {
-                    if b == 0.0 {
-                        Err(err("expression: division by zero"))
-                    } else {
-                        finite(a / b)
+        Expr::Binary(..) => {
+            let (base, steps) =
+                binary_chain(e).ok_or_else(|| err("expression: nesting too deep"))?;
+            let mut a = eval_f64(base, vars, depth + 1)?;
+            for (op, rhs) in steps {
+                let b = eval_f64(rhs, vars, depth + 1)?;
+                a = match op {
+                    '+' => finite(a + b)?,
+                    '-' => finite(a - b)?,
+                    '*' => finite(a * b)?,
+                    '/' => {
+                        if b == 0.0 {
+                            return Err(err("expression: division by zero"));
+                        }
+                        finite(a / b)?
                     }
-                }
-                '%' => {
-                    if b == 0.0 {
-                        Err(err("expression: remainder by zero"))
-                    } else {
-                        finite(a % b)
+                    '%' => {
+                        if b == 0.0 {
+                            return Err(err("expression: remainder by zero"));
+                        }
+                        finite(a % b)?
                     }
-                }
-                '^' => finite(a.powf(b)),
-                _ => Err(err("expression: bad operator")),
+                    '^' => finite(a.powf(b))?,
+                    _ => return Err(err("expression: bad operator")),
+                };
             }
+            Ok(a)
         }
         Expr::Call(name, args) => {
             let vals: Vec<f64> = args
@@ -3599,7 +3890,22 @@ impl BigInt {
             let bit = (self.mag[i / 32] >> (i % 32)) & 1;
             Self::shl1_mag(&mut rem, bit);
             if Self::cmp_mag(&rem, &o.mag) != Ordering::Less {
-                rem = Self::sub_mag(&rem, &o.mag);
+                // Subtract in place (proof17: sub_mag
+                // allocated a fresh Vec per set quotient bit).
+                let mut borrow = 0i64;
+                for j in 0..rem.len() {
+                    let d = rem[j] as i64 - *o.mag.get(j).unwrap_or(&0) as i64 - borrow;
+                    if d < 0 {
+                        rem[j] = (d + (1i64 << 32)) as u32;
+                        borrow = 1;
+                    } else {
+                        rem[j] = d as u32;
+                        borrow = 0;
+                    }
+                }
+                while rem.last() == Some(&0) {
+                    rem.pop();
+                }
                 quo[i / 32] |= 1 << (i % 32);
             }
         }
@@ -4315,5 +4621,65 @@ mod tests {
         assert_eq!(b("-16").shr(2).to_string(), "-4");
         assert!(b("1").divmod(&b("0")).is_err() && BigInt::parse("12x").is_err());
         assert!(BigInt::from_i64(2).pow(100_000).is_err() && b("-1").isqrt().is_err());
+    }
+    #[test]
+    fn proof7b_rational_and_isqrt_extremes() {
+        let r = Rational::new(i128::MAX - 1, i128::MAX).unwrap();
+        let s = r.to_decimal_string();
+        assert!(s.starts_with("0.999"), "{s}");
+        let r2 = Rational::new(1, i128::MAX).unwrap();
+        assert!(r2.to_decimal_string().starts_with("0.000"));
+        for v in [i128::MAX, i128::MAX - 1] {
+            let out = expr_eval_exact(&format!("sqrt({v})"));
+            assert!(out.is_err(), "{v}: {out:?}");
+        }
+        let sq = (1i128 << 63) * (1i128 << 63);
+        assert!(expr_eval_exact(&format!("sqrt({sq})")).is_ok());
+    }
+
+    #[test]
+    fn proof7b_prototext_deep_and_deep_drops() {
+        let mut v = TextValue::Int(1);
+        for _ in 0..100_000 {
+            v = TextValue::List(vec![v]);
+        }
+        assert!(prototext_render(&[("f".into(), v)]).is_err());
+        let big = TextValue::Str(vec![b'a'; MAX_LEAP20_OUTPUT + 1]);
+        assert!(prototext_render(&[("f".into(), big)]).is_err());
+        let mut m = MsgValue::Nil;
+        for _ in 0..100_000 {
+            m = MsgValue::Array(vec![m]);
+        }
+        drop(m);
+        let mut e = Expr::Num(Rational::int(1));
+        for _ in 0..100_000 {
+            e = Expr::Neg(Box::new(e));
+        }
+        drop(e);
+        let mut d = DerNode::null();
+        for _ in 0..50_000 {
+            d = DerNode::universal(16, DerContent::Constructed(vec![d]));
+        }
+        drop(d);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_rational_min_denominator_refused_not_wrapped() {
+        assert!(Rational::new(1, i128::MIN).is_err());
+        assert!(Rational::new(-1, i128::MIN).is_err());
+        let r = Rational::new(2, i128::MIN).unwrap();
+        assert_eq!((r.num, r.den), (-1, 1i128 << 126));
+    }
+    #[test]
+    fn proof14_flat_expression_chain_evaluates() {
+        let text = vec!["1"; 200].join("+");
+        assert_eq!(expr_eval_exact(&text).unwrap().num, 200);
+        assert_eq!(expr_eval_float(&text).unwrap(), 200.0);
+        let text = vec!["2"; 100].join("*");
+        assert!(expr_eval_float(&text).is_ok());
     }
 }

@@ -240,12 +240,28 @@ pub fn assess_image(registry: &VmImageRegistry, image: &VmImage) -> ImageStatus 
     let mut problems: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    if registry.image(&image.id).is_none() {
-        warnings.push(format!(
+    match registry.image(&image.id) {
+        None => warnings.push(format!(
             "image {:?} is not present in the registry; \
              snapshot linkage is by id only",
             image.id
-        ));
+        )),
+        // Borrowing a registered id for a different path,
+        // name, or guest must not assess ready against the
+        // registered snapshot tree.
+        Some(registered)
+            if registered.path != image.path
+                || registered.name != image.name
+                || registered.guest != image.guest =>
+        {
+            problems.push(format!(
+                "image {:?} does not match the registered record \
+                 (path, name, or guest differs); refusing to assess \
+                 it against the registered snapshot tree",
+                image.id
+            ));
+        }
+        Some(_) => {}
     }
 
     let registered = registry.snapshots_for(&image.id);
@@ -655,13 +671,13 @@ mod tests {
 
     #[test]
     fn render_escapes_hostile_registry_fields() {
-        // Registry text is unescaped on parse with no control
-        // validation, so id/path/snapshot fields can carry
-        // newlines and terminal escapes; the render must not
-        // let them forge a verdict line or drive the terminal.
+        // Hostile id/path fields are refused at registry
+        // admission now, but render/assess still take a bare
+        // VmImage: newlines and terminal escapes in it must
+        // not forge a verdict line or drive the terminal.
         let mut image = image_at(PathBuf::from("/tmp/x.qcow2\nready\u{1b}[2KFORGED"));
         image.id = "img\nready".into();
-        let reg = registry_with(image.clone());
+        let reg = VmImageRegistry::new();
         let status = assess_image(&reg, &image);
         let rendered = status.render(&image);
         assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
@@ -1214,6 +1230,49 @@ mod proof14_tests {
         );
         assert!(
             status.problems.iter().any(|p| p.contains("backing format")),
+            "{:?}",
+            status.problems
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+    use crate::vm::GuestOs;
+
+    #[test]
+    fn proof28_assess_identity_mismatch_not_ready() {
+        // Seeded: assess_image only warned when the id was
+        // absent from the registry; an image borrowing a
+        // registered id but pointing at a different path /
+        // guest assessed ready against the registered
+        // snapshot tree.
+        let dir = fixture_dir("proof28-assess-mismatch");
+        std::fs::write(dir.join("win.raw"), vec![0u8; 512]).unwrap();
+        std::fs::write(dir.join("other.raw"), vec![0u8; 512]).unwrap();
+        let registered = VmImage {
+            id: "win".into(),
+            name: "Windows".into(),
+            path: dir.join("win.raw"),
+            guest: GuestOs::Windows,
+            created_unix: 1_700_000_000,
+            notes: String::new(),
+        };
+        let mut reg = VmImageRegistry::new();
+        reg.add_image(registered.clone()).unwrap();
+        assert!(assess_image(&reg, &registered).is_ready());
+        let impostor = VmImage {
+            path: dir.join("other.raw"),
+            guest: GuestOs::Linux,
+            ..registered.clone()
+        };
+        let status = assess_image(&reg, &impostor);
+        assert!(!status.is_ready(), "mismatch ready: {:?}", status.warnings);
+        assert!(
+            status.problems.iter().any(|p| p.contains("does not match")),
             "{:?}",
             status.problems
         );

@@ -1,5 +1,6 @@
 //! Full Properties dialog: General / Permissions / Hashes / Details /
-//! Metadata tabs for the current selection (Alt+Enter or context menu).
+//! Metadata / Customize tabs for the current selection (Alt+Enter or
+//! context menu).
 //!
 //! - General: icon, editable name (rename on Apply), type, location,
 //!   size / size-on-disk (folder totals computed on a background
@@ -43,6 +44,14 @@
 //!   actually edited become tag edits, so a blank field in a
 //!   multi-selection never mass-removes a tag by accident; an
 //!   edited-to-empty field removes that tag.
+//! - Customize: single-folder `desktop.ini` / `.directory`
+//!   customization (display name, info tip, icon reference, folder
+//!   type) over core `folder_custom`: read merged, written back
+//!   merge-preservingly to `desktop.ini` on Apply. Resource
+//!   references (`@shell32.dll,-21779`) are shown verbatim and only
+//!   replaced when the user actually edits the field; icon files
+//!   are classified, never loaded. Multi-selections and files get
+//!   an explained disabled state.
 //!
 //! Pending edits (name, mode, attributes) apply together via the
 //! Apply button or Enter; Esc discards them. Std-only throughout.
@@ -53,13 +62,50 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
-pub(crate) const PROP_TABS: [&str; 5] = [
+pub(crate) const PROP_TABS: [&str; 6] = [
     "prop.tab_general",
     "prop.tab_permissions",
     "prop.tab_hashes",
     "prop.tab_details",
     "prop.tab_metadata",
+    "prop.tab_customize",
 ];
+
+/// Customize-tab fields in order: display name, info tip, icon
+/// reference (`path,index`), folder type.
+pub(crate) const PROP_CUST_FIELDS: [&str; 4] = [
+    "prop.cust_display_name",
+    "prop.cust_info_tip",
+    "prop.cust_icon",
+    "prop.cust_folder_type",
+];
+
+/// Stored text for a display string field: the literal text, or
+/// the verbatim `@module,id` resource reference (shown, never
+/// resolved, and only replaced on an actual user edit).
+fn cust_display_text(value: &Option<crabby_core::folder_custom::DisplayText>) -> String {
+    use crabby_core::folder_custom::DisplayText;
+    match value {
+        Some(DisplayText::Plain(text)) => text.clone(),
+        Some(DisplayText::Resource { module, id }) => format!("@{module},{id}"),
+        None => String::new(),
+    }
+}
+
+/// Field texts for a customization snapshot, in
+/// `PROP_CUST_FIELDS` order.
+fn cust_field_texts(custom: &crabby_core::folder_custom::FolderCustomization) -> Vec<String> {
+    vec![
+        cust_display_text(&custom.display_name),
+        cust_display_text(&custom.info_tip),
+        custom
+            .icon
+            .as_ref()
+            .map(|icon| icon.raw.clone())
+            .unwrap_or_default(),
+        custom.folder_type.clone().unwrap_or_default(),
+    ]
+}
 
 /// Embedded-tag fields in Metadata-tab order.
 pub(crate) const PROP_TAG_FIELDS: [crabby_core::TagField; 8] = [
@@ -474,6 +520,15 @@ pub(crate) struct PropertiesDlg {
     pub tag_format: String,
     pub tag_preserve_modified: bool,
     pub tag_strip_confirm: bool,
+    // Customize tab (folder customization).
+    /// Merged snapshot read at open (single folder only).
+    pub cust: Option<crabby_core::folder_custom::FolderCustomization>,
+    pub cust_fields: Vec<TextField>,
+    pub cust_orig: Vec<String>,
+    /// Per-field "user edited this" flags, like the tag fields:
+    /// untouched fields (incl. resource references) never write.
+    pub cust_edited: Vec<bool>,
+    pub cust_focus: usize,
 }
 
 impl PropertiesDlg {
@@ -704,12 +759,91 @@ impl PropertiesDlg {
         }
         edits
     }
+    pub fn cust_dirty(&self) -> bool {
+        self.cust_edited.iter().any(|e| *e)
+    }
+    /// Customize editing is live only for a single folder whose
+    /// customization could be read.
+    pub fn cust_editable(&self) -> bool {
+        self.single() && self.is_dir && self.cust.is_some()
+    }
+    /// The `desktop.ini` edit for the fields the user actually
+    /// edited: edited-empty removes the key, edited text sets
+    /// it. `Ok(None)` when nothing was edited. Icon and folder
+    /// type are validated here so Apply can refuse before any
+    /// other pending edit runs.
+    pub fn pending_cust_edit(
+        &self,
+    ) -> Result<Option<crabby_core::folder_custom::CustomizationEdit>, String> {
+        if !self.cust_dirty() {
+            return Ok(None);
+        }
+        let value = |i: usize| -> Option<Option<String>> {
+            if !self.cust_edited.get(i).copied().unwrap_or(false) {
+                return None;
+            }
+            let text = self
+                .cust_fields
+                .get(i)
+                .map(|f| f.text().trim().to_string())
+                .unwrap_or_default();
+            Some(if text.is_empty() { None } else { Some(text) })
+        };
+        let mut edit = crabby_core::folder_custom::CustomizationEdit {
+            display_name: value(0),
+            info_tip: value(1),
+            ..Default::default()
+        };
+        if let Some(icon) = value(2) {
+            edit.icon = Some(match icon {
+                None => None,
+                Some(text) => {
+                    let parsed = crabby_core::folder_custom::parse_icon_resource(&text, false)
+                        .ok_or_else(|| i18n::t("prop.cust_icon_invalid"))?;
+                    if parsed.path.contains(',') || parsed.path.chars().any(|c| c.is_control()) {
+                        return Err(i18n::t("prop.cust_icon_invalid"));
+                    }
+                    Some((parsed.path, parsed.index))
+                }
+            });
+        }
+        if let Some(folder_type) = value(3) {
+            if let Some(token) = &folder_type {
+                let valid = token.chars().count() <= 64
+                    && token
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '));
+                if !valid {
+                    return Err(i18n::tf(
+                        "prop.cust_failed",
+                        &[("error", &format!("folder type {token:?} is not a token"))],
+                    ));
+                }
+            }
+            edit.folder_type = Some(folder_type);
+        }
+        Ok(Some(edit))
+    }
+    /// Restore-defaults: clear every Customize field (marked
+    /// edited, so Apply removes the keys; Esc still discards).
+    pub fn cust_restore_defaults(&mut self) {
+        if !self.cust_editable() {
+            return;
+        }
+        for (field, edited) in self.cust_fields.iter_mut().zip(self.cust_edited.iter_mut()) {
+            if !field.text().trim().is_empty() {
+                field.set_text("");
+                *edited = true;
+            }
+        }
+    }
     pub fn dirty(&self) -> bool {
         self.name_dirty()
             || self.mode_dirty()
             || self.attrs_dirty()
             || self.acl_dirty()
             || self.tag_dirty()
+            || self.cust_dirty()
     }
     /// Hidden state as currently edited (dotfile name on Unix,
     /// FILE_ATTRIBUTE_HIDDEN on Windows).
@@ -1144,6 +1278,28 @@ impl App {
             field.set_text(value.clone());
         }
 
+        // Folder customization for the Customize tab: single
+        // folder only, merged desktop.ini over .directory. A
+        // read failure leaves `cust` None (explained disabled
+        // tab), never a fabricated empty customization.
+        let cust = if single && is_dir {
+            crabby_core::folder_custom::read_folder_customization(&path).ok()
+        } else {
+            None
+        };
+        let cust_orig = cust
+            .as_ref()
+            .map(cust_field_texts)
+            .unwrap_or_else(|| vec![String::new(); 4]);
+        let mut cust_fields: Vec<TextField> = PROP_CUST_FIELDS
+            .iter()
+            .enumerate()
+            .map(|(i, label)| TextField::new(ui::WidgetId(80 + i as u32), &i18n::t(label)))
+            .collect();
+        for (field, value) in cust_fields.iter_mut().zip(cust_orig.iter()) {
+            field.set_text(value.clone());
+        }
+
         let modified = if single {
             meta.as_ref().and_then(|m| time_unix(m.modified()))
         } else {
@@ -1157,7 +1313,7 @@ impl App {
         self.properties = Some(PropertiesDlg {
             paths,
             path: path.clone(),
-            tab: tab.min(4),
+            tab: tab.min(PROP_TABS.len() - 1),
             name_field,
             orig_name,
             is_dir,
@@ -1238,6 +1394,11 @@ impl App {
             tag_format,
             tag_preserve_modified: false,
             tag_strip_confirm: false,
+            cust,
+            cust_fields,
+            cust_orig,
+            cust_edited: vec![false; 4],
+            cust_focus: 0,
         });
         self.focus = Focus::None;
     }
@@ -1330,6 +1491,10 @@ impl App {
         };
         if dlg.octal_error() {
             dlg.status = i18n::t("prop.octal_invalid");
+            return;
+        }
+        if let Err(error) = dlg.pending_cust_edit() {
+            dlg.status = error;
             return;
         }
         if dlg.acl_dirty() {
@@ -1576,6 +1741,49 @@ impl App {
                 }
             }
         }
+        // Folder customization (Customize tab): merge-preserving
+        // desktop.ini write through core; the re-read snapshot
+        // becomes the new original so dirty clears honestly,
+        // and the listing cache follows immediately.
+        {
+            let Some(dlg) = &mut self.properties else {
+                return;
+            };
+            if dlg.cust_editable() && dlg.cust_dirty() {
+                match dlg.pending_cust_edit() {
+                    Ok(Some(edit)) => {
+                        let dir = dlg.path.clone();
+                        match crabby_core::folder_custom::write_desktop_ini(&dir, &edit) {
+                            Ok(snapshot) => {
+                                let texts = cust_field_texts(&snapshot);
+                                for (field, value) in dlg.cust_fields.iter_mut().zip(texts.iter()) {
+                                    field.set_text(value.clone());
+                                }
+                                dlg.cust_orig = texts;
+                                dlg.cust_edited = vec![false; 4];
+                                if snapshot.is_empty() {
+                                    self.folder_custom_cache.remove(&dir);
+                                } else {
+                                    self.folder_custom_cache.insert(dir, snapshot.clone());
+                                }
+                                dlg.cust = Some(snapshot);
+                                notes.push(i18n::t("prop.cust_saved"));
+                            }
+                            Err(e) => {
+                                dlg.status =
+                                    i18n::tf("prop.cust_failed", &[("error", &e.to_string())]);
+                                return;
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        dlg.status = error;
+                        return;
+                    }
+                }
+            }
+        }
         if let Some(action) = chmod_undo {
             self.push_undo(action);
         }
@@ -1814,7 +2022,7 @@ pub(crate) fn prop_rect(w: f32, h: f32) -> Rect {
     Rect::new((w - bw) / 2.0, ((h - bh) / 2.0).max(12.0), bw, bh)
 }
 pub(crate) fn prop_tab_rect(r: Rect, i: usize) -> Rect {
-    let tw = (r.width() - 48.0 - 32.0) / 5.0;
+    let tw = (r.width() - 48.0 - 40.0) / PROP_TABS.len() as f32;
     Rect::new(
         r.left() + 24.0 + i as f32 * (tw + 8.0),
         r.top() + 92.0,
@@ -2010,6 +2218,18 @@ pub(crate) fn prop_meta_copy_rect(r: Rect) -> Rect {
 }
 pub(crate) fn prop_meta_strip_rect(r: Rect) -> Rect {
     Rect::new(r.left() + 226.0, prop_content_top(r) + 304.0, 220.0, 36.0)
+}
+/// Customize tab: four full-width fields under the intro.
+pub(crate) fn prop_cust_rect(r: Rect, i: usize) -> Rect {
+    Rect::new(
+        r.left() + 170.0,
+        prop_content_top(r) + 60.0 + i as f32 * 44.0,
+        r.width() - 194.0,
+        36.0,
+    )
+}
+pub(crate) fn prop_cust_restore_rect(r: Rect) -> Rect {
+    Rect::new(r.left() + 24.0, prop_content_top(r) + 240.0, 190.0, 36.0)
 }
 fn prop_verify_rect(r: Rect) -> Rect {
     Rect::new(
@@ -2328,7 +2548,8 @@ impl App {
             1 => self.draw_prop_permissions(p, text, r, dlg),
             2 => self.draw_prop_hashes(p, text, r, dlg),
             3 => self.draw_prop_details(p, text, r, dlg),
-            _ => self.draw_prop_metadata(p, text, r, dlg),
+            4 => self.draw_prop_metadata(p, text, r, dlg),
+            _ => self.draw_prop_customize(p, text, r, dlg),
         }
 
         // Footer
@@ -3436,6 +3657,168 @@ impl App {
         );
     }
 
+    fn draw_prop_customize(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        r: Rect,
+        dlg: &PropertiesDlg,
+    ) {
+        let t = &self.theme;
+        let top = prop_content_top(r);
+        if !dlg.cust_editable() {
+            let msg = i18n::t("prop.cust_not_folder");
+            text.draw(
+                p,
+                &text.fit(&msg, 12.5, r.width() - 48.0),
+                r.left() + 24.0,
+                top + 24.0,
+                12.5,
+                t.text_muted,
+            );
+            return;
+        }
+        let custom = dlg.cust.as_ref().expect("cust_editable checked");
+        // Intro, wrapped to two fitted lines like Metadata.
+        let intro = i18n::t("prop.cust_intro");
+        let mut rest = intro.as_str();
+        for line in 0..2 {
+            if rest.is_empty() {
+                break;
+            }
+            let fitted = text.fit(rest, 12.5, r.width() - 48.0);
+            text.draw(
+                p,
+                &fitted,
+                r.left() + 24.0,
+                top + 20.0 + line as f32 * 18.0,
+                12.5,
+                t.text_muted,
+            );
+            if fitted == rest {
+                break;
+            }
+            let cut = rest
+                .char_indices()
+                .take(fitted.chars().count())
+                .last()
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(rest.len());
+            rest = rest[cut.min(rest.len())..].trim_start();
+        }
+        for (i, label) in PROP_CUST_FIELDS.iter().enumerate() {
+            let rect = prop_cust_rect(r, i);
+            text.draw(
+                p,
+                &text.fit(&i18n::t(label), 12.5, 138.0),
+                r.left() + 24.0,
+                rect.center().y + 5.0,
+                12.5,
+                t.text_muted,
+            );
+            if let Some(field) = dlg.cust_fields.get(i) {
+                self.draw_field(p, text, rect, field, dlg.cust_focus == i);
+            }
+        }
+        self.prop_button(
+            p,
+            text,
+            prop_cust_restore_rect(r),
+            &i18n::t("prop.cust_restore"),
+            false,
+            true,
+        );
+        // Live preview of the current custom icon when it is
+        // loadable (relative inside the folder); leaving-folder
+        // references keep the note below and no image.
+        if let Some(icon) = &custom.icon {
+            if let Some(img) = self.folder_icon_image(&dlg.path, icon) {
+                let box_rect = Rect::new(r.left() + 230.0, top + 232.0, 52.0, 52.0);
+                p.rounded_rect(box_rect, 8.0, t.surface_hover);
+                p.border(box_rect, 8.0, 1.0, t.border);
+                let scale = (44.0 / img.width as f32).min(44.0 / img.height as f32);
+                let dw = img.width as f32 * scale;
+                let dh = img.height as f32 * scale;
+                Self::blit(
+                    p,
+                    &img,
+                    box_rect.center().x - dw / 2.0,
+                    box_rect.center().y - dh / 2.0,
+                    dw,
+                    dh,
+                );
+            }
+        }
+        // Honest-state notes, priority order, four lines max.
+        let mut notes: Vec<String> = Vec::new();
+        notes.push(i18n::tf("prop.cust_real_name", &[("name", &dlg.orig_name)]));
+        if custom.sources.is_empty() {
+            notes.push(i18n::t("prop.cust_no_sources"));
+        } else {
+            let sources = custom
+                .sources
+                .iter()
+                .map(|source| source.label())
+                .collect::<Vec<_>>()
+                .join(" + ");
+            notes.push(i18n::tf("prop.cust_sources", &[("sources", &sources)]));
+        }
+        for value in [&custom.display_name, &custom.info_tip] {
+            if let Some(crabby_core::folder_custom::DisplayText::Resource { module, id }) = value {
+                notes.push(i18n::tf(
+                    "prop.cust_resource_note",
+                    &[("value", &format!("@{module},{id}"))],
+                ));
+                break;
+            }
+        }
+        if let Some(icon) = &custom.icon {
+            notes.push(i18n::tf(
+                "prop.cust_icon_kind",
+                &[("kind", icon.kind.label())],
+            ));
+            if icon.kind.leaves_folder() {
+                notes.push(i18n::t("prop.cust_icon_leaves"));
+            }
+        }
+        if !custom.localized_names.is_empty() {
+            let names = custom
+                .localized_names
+                .iter()
+                .map(|(tag, name)| format!("{tag}: {name}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            notes.push(i18n::tf("prop.cust_localized", &[("names", &names)]));
+        }
+        if !custom.diagnostics.is_empty() {
+            notes.push(i18n::tf(
+                "prop.cust_diagnostics",
+                &[
+                    ("count", &i18n::fmt_int(custom.diagnostics.len() as i64)),
+                    ("first", &custom.diagnostics[0]),
+                ],
+            ));
+        }
+        for (i, note) in notes.iter().take(4).enumerate() {
+            text.draw(
+                p,
+                &text.fit(note, 11.5, r.width() - 48.0),
+                r.left() + 24.0,
+                top + 300.0 + i as f32 * 19.0,
+                11.5,
+                t.text_muted,
+            );
+        }
+        text.draw(
+            p,
+            &text.fit(&i18n::t("prop.cust_hint"), 11.5, r.width() - 48.0),
+            r.left() + 24.0,
+            top + 300.0 + notes.len().min(4) as f32 * 19.0 + 6.0,
+            11.5,
+            t.text_muted,
+        );
+    }
+
     fn draw_prop_details(
         &self,
         p: &mut Painter,
@@ -3533,7 +3916,7 @@ impl App {
             self.close_properties();
             return true;
         }
-        for i in 0..5 {
+        for i in 0..PROP_TABS.len() {
             if prop_tab_rect(r, i).contains(pt) {
                 if let Some(dlg) = &mut self.properties {
                     dlg.tab = i;
@@ -3724,6 +4107,16 @@ impl App {
                     }
                 }
             }
+            5 => {
+                if prop_cust_restore_rect(r).contains(pt) {
+                    dlg.cust_restore_defaults();
+                }
+                for i in 0..PROP_CUST_FIELDS.len() {
+                    if prop_cust_rect(r, i).contains(pt) {
+                        dlg.cust_focus = i;
+                    }
+                }
+            }
             _ => {}
         }
         true
@@ -3786,14 +4179,15 @@ impl App {
                     self.close_properties();
                 }
             }
-            Key::Char(c) if mods.primary() && ('1'..='5').contains(&c) => {
+            Key::Char(c) if mods.primary() && ('1'..='6').contains(&c) => {
                 if let Some(dlg) = &mut self.properties {
                     dlg.tab = (c as u8 - b'1') as usize;
                 }
             }
             Key::Tab if mods.primary() => {
                 if let Some(dlg) = &mut self.properties {
-                    dlg.tab = (dlg.tab + if mods.shift { 4 } else { 1 }) % 5;
+                    dlg.tab = (dlg.tab + if mods.shift { PROP_TABS.len() - 1 } else { 1 })
+                        % PROP_TABS.len();
                 }
             }
             Key::F(5) => {
@@ -3867,6 +4261,35 @@ impl App {
                                 }
                             }
                         },
+                        5 if dlg.cust_editable() => match key {
+                            Key::Tab => {
+                                dlg.cust_focus = if mods.shift {
+                                    (dlg.cust_focus + PROP_CUST_FIELDS.len() - 1)
+                                        % PROP_CUST_FIELDS.len()
+                                } else {
+                                    (dlg.cust_focus + 1) % PROP_CUST_FIELDS.len()
+                                };
+                            }
+                            Key::Down => {
+                                dlg.cust_focus = (dlg.cust_focus + 1) % PROP_CUST_FIELDS.len()
+                            }
+                            Key::Up => {
+                                dlg.cust_focus = (dlg.cust_focus + PROP_CUST_FIELDS.len() - 1)
+                                    % PROP_CUST_FIELDS.len()
+                            }
+                            _ => {
+                                let focus = dlg.cust_focus.min(PROP_CUST_FIELDS.len() - 1);
+                                if let Some(field) = dlg.cust_fields.get_mut(focus) {
+                                    let before = field.text().to_string();
+                                    Self::edit_field_key(field, key, mods);
+                                    if field.text() != before {
+                                        if let Some(edited) = dlg.cust_edited.get_mut(focus) {
+                                            *edited = true;
+                                        }
+                                    }
+                                }
+                            }
+                        },
                         _ => {}
                     }
                 }
@@ -3898,6 +4321,15 @@ impl App {
                     *edited = true;
                 }
                 dlg.tag_strip_confirm = false;
+            }
+            5 if dlg.cust_editable() => {
+                let focus = dlg.cust_focus.min(PROP_CUST_FIELDS.len() - 1);
+                if let Some(field) = dlg.cust_fields.get_mut(focus) {
+                    field.insert(s);
+                }
+                if let Some(edited) = dlg.cust_edited.get_mut(focus) {
+                    *edited = true;
+                }
             }
             _ => {}
         }
@@ -4032,6 +4464,13 @@ mod tests {
             tag_format: String::new(),
             tag_preserve_modified: false,
             tag_strip_confirm: false,
+            cust: None,
+            cust_fields: (0..4)
+                .map(|i| TextField::new(ui::WidgetId(80 + i as u32), ""))
+                .collect(),
+            cust_orig: vec![String::new(); 4],
+            cust_edited: vec![false; 4],
+            cust_focus: 0,
         }
     }
 
@@ -4553,6 +4992,210 @@ mod tests {
         assert!(crabby_core::read_tags(&photo)
             .map(|t| t.get(crabby_core::TagField::Title).is_none())
             .unwrap_or(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief2311_jpeg_exif_title_edit_round_trip() {
+        // Explorer Details tab over JPEG EXIF: seed a title via
+        // core (creates the EXIF segment), see it in the dialog,
+        // edit it there, and read it back from disk.
+        let dir = std::env::temp_dir().join(format!("crabby-exif-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("a.jpg");
+        let mut jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 0x3F, 0, 0x42,
+        ];
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        std::fs::write(&photo, &jpeg).unwrap();
+        crabby_core::edit_tags(
+            &photo,
+            &[crabby_core::TagEdit::set(
+                crabby_core::TagField::Title,
+                "Harbour",
+            )],
+            crabby_core::TagEditOptions::default(),
+        )
+        .unwrap();
+        let mut app = App::new();
+        app.open_properties(vec![photo.clone()], 4);
+        {
+            let dlg = app.properties.as_ref().unwrap();
+            assert_eq!(dlg.tab, 4);
+            assert_eq!(dlg.tag_fields[0].text(), "Harbour");
+            assert!(!dlg.tag_format.is_empty());
+        }
+        if let Some(dlg) = &mut app.properties {
+            dlg.tag_fields[0].set_text("Harbour at dusk");
+            dlg.tag_edited[0] = true;
+        }
+        app.apply_properties();
+        let tags = crabby_core::read_tags(&photo).unwrap();
+        assert_eq!(
+            tags.get(crabby_core::TagField::Title),
+            Some("Harbour at dusk")
+        );
+        assert!(!app.properties.as_ref().unwrap().tag_dirty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1241_customize_only_edited_fields_apply() {
+        let mut dlg = dlg_with_mode(None);
+        dlg.is_dir = true;
+        dlg.cust = Some(crabby_core::folder_custom::FolderCustomization::default());
+        dlg.tab = 5;
+        assert!(dlg.cust_editable());
+        assert!(!dlg.cust_dirty());
+        assert_eq!(dlg.pending_cust_edit().unwrap(), None);
+        // Edited display name + edited-empty icon; untouched
+        // info tip / folder type stay out of the edit entirely.
+        dlg.cust_fields[0].set_text("Family Photos");
+        dlg.cust_edited[0] = true;
+        dlg.cust_edited[2] = true;
+        let edit = dlg.pending_cust_edit().unwrap().unwrap();
+        assert_eq!(edit.display_name, Some(Some("Family Photos".into())));
+        assert_eq!(edit.info_tip, None);
+        assert_eq!(edit.icon, Some(None));
+        assert_eq!(edit.folder_type, None);
+        assert!(dlg.dirty());
+        // Icon parses path,index; comma-in-path and bad folder
+        // type tokens are refused before any write.
+        dlg.cust_fields[2].set_text("icons\\family.ico,2");
+        let edit = dlg.pending_cust_edit().unwrap().unwrap();
+        assert_eq!(edit.icon, Some(Some(("icons\\family.ico".into(), 2))));
+        dlg.cust_fields[2].set_text("my,icon.ico");
+        assert!(dlg.pending_cust_edit().is_err());
+        dlg.cust_fields[2].set_text("");
+        dlg.cust_fields[3].set_text("Pictures;evil");
+        dlg.cust_edited[3] = true;
+        assert!(dlg.pending_cust_edit().is_err());
+        // Restore defaults clears non-empty fields as edits.
+        dlg.cust_restore_defaults();
+        assert_eq!(dlg.cust_fields[0].text(), "");
+        assert!(dlg.cust_edited[0]);
+    }
+
+    #[test]
+    fn chief1241_customize_round_trip_and_listing_label() {
+        let dir = std::env::temp_dir().join(format!("crabby-cust-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("IMG_2026");
+        std::fs::create_dir_all(&folder).unwrap();
+        // Resource display name + unknown key must survive an
+        // unrelated edit untouched.
+        std::fs::write(
+            folder.join("desktop.ini"),
+            "[.ShellClassInfo]\nLocalizedResourceName=@shell32.dll,-21779\nCustomKey=keepme\n",
+        )
+        .unwrap();
+        let mut app = App::new();
+        app.refresh_folder_custom_cache(&dir, std::slice::from_ref(&folder));
+        let entry = Entry::from_path(&folder).unwrap();
+        // Resource name is never faked as the listing label.
+        assert_eq!(app.entry_display_name(&entry), "IMG_2026");
+        assert!(!app.entry_has_custom_icon(&entry));
+        app.open_properties(vec![folder.clone()], 5);
+        {
+            let dlg = app.properties.as_ref().unwrap();
+            assert_eq!(dlg.tab, 5);
+            assert!(dlg.cust_editable());
+            assert_eq!(dlg.cust_fields[0].text(), "@shell32.dll,-21779");
+        }
+        // Edit only the info tip + icon; apply.
+        if let Some(dlg) = &mut app.properties {
+            dlg.cust_fields[1].set_text("Summer trip");
+            dlg.cust_edited[1] = true;
+            dlg.cust_fields[2].set_text("icons\\trip.ico,0");
+            dlg.cust_edited[2] = true;
+        }
+        app.apply_properties();
+        let raw = std::fs::read_to_string(folder.join("desktop.ini")).unwrap();
+        assert!(
+            raw.contains("LocalizedResourceName=@shell32.dll,-21779"),
+            "{raw}"
+        );
+        assert!(raw.contains("CustomKey=keepme"), "{raw}");
+        assert!(raw.contains("InfoTip=Summer trip"), "{raw}");
+        assert!(raw.contains("IconResource=icons\\trip.ico,0"), "{raw}");
+        assert!(!app.properties.as_ref().unwrap().cust_dirty());
+        assert!(app.entry_has_custom_icon(&entry));
+        // Replace the resource name with a literal: listing
+        // label follows, real name untouched on disk.
+        if let Some(dlg) = &mut app.properties {
+            dlg.cust_fields[0].set_text("Summer 2026");
+            dlg.cust_edited[0] = true;
+        }
+        app.apply_properties();
+        assert_eq!(app.entry_display_name(&entry), "Summer 2026");
+        assert!(folder.is_dir());
+        // Restore defaults + Apply removes the keys.
+        if let Some(dlg) = &mut app.properties {
+            dlg.cust_restore_defaults();
+        }
+        app.apply_properties();
+        let custom = crabby_core::folder_custom::read_folder_customization(&folder).unwrap();
+        assert!(custom.is_empty(), "{custom:?}");
+        assert_eq!(app.entry_display_name(&entry), "IMG_2026");
+        assert!(!app.entry_has_custom_icon(&entry));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief0111_custom_folder_icon_decodes_and_refuses_leaving() {
+        let dir = std::env::temp_dir().join(format!("crabby-icon-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("Photos");
+        std::fs::create_dir_all(&folder).unwrap();
+        // Minimal 1x1 32-bpp ICO (red, opaque) built by hand:
+        // ICONDIR + entry + DIB (40-byte header, XOR pixel, mask).
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes());
+        dib.extend_from_slice(&1i32.to_le_bytes());
+        dib.extend_from_slice(&2i32.to_le_bytes()); // XOR+AND height
+        dib.extend_from_slice(&1u16.to_le_bytes());
+        dib.extend_from_slice(&32u16.to_le_bytes());
+        dib.extend_from_slice(&[0u8; 24]);
+        dib.extend_from_slice(&0xffff_0000u32.to_le_bytes()); // BGRA red
+        dib.extend_from_slice(&[0u8; 4]); // AND mask row
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 1, 1, 0, 0];
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&(dib.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&dib);
+        std::fs::write(folder.join("family.ico"), &ico).unwrap();
+        std::fs::write(
+            folder.join("desktop.ini"),
+            "[.ShellClassInfo]\nIconResource=family.ico,0\n",
+        )
+        .unwrap();
+        let mut app = App::new();
+        app.refresh_folder_custom_cache(&dir, std::slice::from_ref(&folder));
+        let entry = Entry::from_path(&folder).unwrap();
+        assert!(app.entry_has_custom_icon(&entry));
+        let icon_ref = app
+            .folder_custom_cache
+            .get(&folder)
+            .and_then(|c| c.icon.clone())
+            .unwrap();
+        let img = crate::decode_folder_icon_image(&folder, &icon_ref).unwrap();
+        assert_eq!((img.width, img.height), (1, 1));
+        assert_eq!(img.pixels, vec![0xffff_0000]);
+        // Leaving-folder references never decode.
+        let absolute = crabby_core::folder_custom::parse_desktop_ini(
+            b"[.ShellClassInfo]\nIconResource=C:\\Icons\\family.ico,0\n",
+        )
+        .icon
+        .unwrap();
+        assert!(crate::decode_folder_icon_image(&folder, &absolute).is_none());
+        // A listing rescan invalidates decoded icons for its
+        // children, so an edited icon file is re-read.
+        app.folder_icon_cache
+            .borrow_mut()
+            .insert(folder.clone(), Some(img));
+        app.refresh_folder_custom_cache(&dir, std::slice::from_ref(&folder));
+        assert!(!app.folder_icon_cache.borrow().contains_key(&folder));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

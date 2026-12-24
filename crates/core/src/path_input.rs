@@ -1315,9 +1315,13 @@ pub fn resolve_path_input(
     })
 }
 
-/// Natural sort comparison: digit runs compare numerically
-/// (`file2` < `file10`), everything else case-insensitively
-/// with a case-sensitive tiebreak for determinism.
+/// Compare complete names in natural order (`file2` < `file10`).
+///
+/// ASCII digit runs compare by numeric value at any length. Equal values
+/// prefer fewer leading zeros at that run. Other characters compare by their
+/// Unicode lowercase sequences, then by their original scalar values at that
+/// position. Extensions are part of the name. Only identical strings compare
+/// equal.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let a_chars: Vec<char> = a.chars().collect();
     let b_chars: Vec<char> = b.chars().collect();
@@ -2370,6 +2374,185 @@ mod tests {
         let mut names = vec!["file10", "file2", "File1", "file02", "a"];
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(names, vec!["a", "File1", "file2", "file02", "file10"]);
+    }
+
+    fn natural_sort_corpus() -> Vec<String> {
+        let padded_two = format!("a{}2", "0".repeat(256));
+        let padded_above_u64 = format!("report{}18446744073709551616.csv", "0".repeat(256));
+        let nines_prefix = "9".repeat(4095);
+        let long_number_ending_in_eight = format!("report{nines_prefix}8.csv");
+        let long_number_ending_in_nine = format!("report{nines_prefix}9.csv");
+        let longer_number = format!("report1{}.csv", "0".repeat(4096));
+        let long_stem = "memo-".repeat(1024);
+        let long_name_two = format!("{long_stem}2.txt");
+        let long_name_ten = format!("{long_stem}10.txt");
+
+        // Expected completion order, written out by comparing values and text by hand.
+        // Equal numeric values prefer fewer zeroes at that run. Equal lowercased
+        // characters compare by original scalar at that position, before the suffix.
+        [
+            "",
+            " file2",
+            "#file2",
+            ".2fa",
+            ".10fa",
+            ".env",
+            ".env2",
+            ".env10",
+            ".gitignore",
+            "0",
+            "00",
+            "000",
+            "1",
+            "001",
+            "2",
+            "2 fast.txt",
+            "02-start.txt",
+            "9",
+            "10",
+            "10fast.txt",
+            "12-fast.txt",
+            "Archive2.tar",
+            "a",
+            "a0",
+            "a00",
+            "a000",
+            "a1",
+            "a01",
+            "a001",
+            "a2",
+            &padded_two,
+            "a3",
+            "a10",
+            "archive2",
+            "archive2.gz",
+            "archive2.TXT",
+            "archive2.tar",
+            "archive2.tar.gz",
+            "archive2.txt",
+            "archive2.txt2",
+            "archive2.txt10",
+            "archive10.txt",
+            // Decomposed e + combining acute begins with plain e.
+            "cafe2.txt",
+            "cafe\u{301}2.txt",
+            "café2.txt",
+            "café10.txt",
+            "chapter2-part2.txt",
+            "chapter2-part02.txt",
+            "chapter2-part10.txt",
+            "chapter02-part1.txt",
+            "chapter10-part1.txt",
+            "File2",
+            "File10",
+            "file",
+            "file 2.txt",
+            "file-2.txt",
+            "file.2.txt",
+            "file2",
+            "file2",
+            "file02",
+            "file10",
+            "file_2.txt",
+            "file٢",
+            "file２",
+            // U+0130 lowercases to i + combining dot in a single character mapping.
+            "i2.txt",
+            "i\u{307}2.txt",
+            "İ2.txt",
+            &long_name_two,
+            &long_name_ten,
+            "report2.csv",
+            "report18446744073709551614.csv",
+            "report18446744073709551615.csv",
+            "report18446744073709551616.csv",
+            &padded_above_u64,
+            "report18446744073709551617.csv",
+            "report99999999999999999999.csv",
+            "report100000000000000000000.csv",
+            &long_number_ending_in_eight,
+            &long_number_ending_in_nine,
+            &longer_number,
+            "Éclair10.txt",
+            "éclair2.txt",
+            "файл2.txt",
+            "файл10.txt",
+            "写真2.png",
+            "写真10.png",
+            "📁2.txt",
+            "📁10.txt",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    #[test]
+    fn natural_sort_corpus_is_reflexive_and_antisymmetric() {
+        let expected = natural_sort_corpus();
+        for (i, a) in expected.iter().enumerate() {
+            assert_eq!(natural_cmp(a, a), Ordering::Equal, "reflexivity for {a:?}");
+            for (j, b) in expected.iter().enumerate() {
+                let ab = natural_cmp(a, b);
+                assert_eq!(ab, natural_cmp(b, a).reverse(), "pair ({a:?}, {b:?})");
+                let expected_order = if a == b { Ordering::Equal } else { i.cmp(&j) };
+                assert_eq!(ab, expected_order, "expected order of ({a:?}, {b:?})");
+            }
+        }
+    }
+
+    #[test]
+    fn natural_sort_corpus_is_transitive() {
+        let corpus = natural_sort_corpus();
+        // Cache actual comparisons so the exhaustive triple checks scan each string pair once.
+        let comparisons: Vec<Vec<_>> = corpus
+            .iter()
+            .map(|a| corpus.iter().map(|b| natural_cmp(a, b)).collect())
+            .collect();
+
+        for (i, a) in corpus.iter().enumerate() {
+            for (j, b) in corpus.iter().enumerate() {
+                let ab = comparisons[i][j];
+                for (k, c) in corpus.iter().enumerate() {
+                    let bc = comparisons[j][k];
+                    let ac = comparisons[i][k];
+                    match (ab, bc) {
+                        (Ordering::Equal, _) => {
+                            assert_eq!(ac, bc, "equal first pair in ({a:?}, {b:?}, {c:?})");
+                        }
+                        (_, Ordering::Equal) => {
+                            assert_eq!(ac, ab, "equal last pair in ({a:?}, {b:?}, {c:?})");
+                        }
+                        (Ordering::Less, Ordering::Less) => {
+                            assert_eq!(
+                                ac,
+                                Ordering::Less,
+                                "transitivity for ({a:?}, {b:?}, {c:?})"
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn natural_sort_corpus_has_the_same_order_after_shuffling() {
+        let expected = natural_sort_corpus();
+        for seed in 1..=8_u32 {
+            let mut names = expected.clone();
+            let mut state = seed;
+            // Fisher-Yates with xorshift32 and a fixed nonzero seed per permutation.
+            for i in (1..names.len()).rev() {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                names.swap(i, state as usize % (i + 1));
+            }
+            names.sort_by(|a, b| natural_cmp(a, b));
+            assert_eq!(names, expected, "shuffle seed {seed}");
+        }
     }
 
     #[test]

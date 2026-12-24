@@ -32,7 +32,10 @@ fn valid_text(text: &str, what: &str) -> Result<(), String> {
     if text.chars().count() > 120 {
         return Err(format!("parental {what} over 120 chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("parental {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -67,10 +70,13 @@ fn valid_app_id(text: &str) -> Result<(), String> {
 }
 
 fn parse_age(text: &str, what: &str) -> Result<u64, String> {
-    let age: u64 = text
-        .trim()
-        .parse()
-        .map_err(|_| format!("parental {what} {text:?} is not an age"))?;
+    // No trim: a padded field is a spelling encode() never
+    // emits (proof102).
+    let age: u64 = crate::parse_canonical_u64(text)
+        .ok_or_else(|| format!("parental {what} {text:?} is not an age"))?;
+    if age.to_string() != text {
+        return Err(format!("parental {what} {text:?} is not a canonical age"));
+    }
     if age > MAX_AGE {
         return Err(format!(
             "parental {what} {age} outside 0..={MAX_AGE}; refusing"
@@ -80,7 +86,7 @@ fn parse_age(text: &str, what: &str) -> Result<u64, String> {
 }
 
 fn parse_yes_no(text: &str, what: &str) -> Result<bool, String> {
-    match text.trim() {
+    match text {
         "yes" => Ok(true),
         "no" => Ok(false),
         other => Err(format!("parental {what} wants yes or no, got {other:?}")),
@@ -689,27 +695,7 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of parental file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in parental file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in parental file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "parental file is not UTF-8".to_string())
+    crate::unesc_canonical(text, true)
 }
 
 pub fn parental_path(home: &Path) -> PathBuf {
@@ -841,6 +827,19 @@ mod tests {
             .is_err());
         assert!(FamilyProfile::parse_spec("Kids|99|no|yes|").is_err());
         assert!(FamilyProfile::parse_spec("pin=1234|12|no|yes|").is_err());
+    }
+
+    #[test]
+    fn proof51_format_chars_cannot_spoof_blocked_category() {
+        // A zero-width/bidi suffix makes the blocked category
+        // compare unequal to the rating's plain category, so
+        // the gate would allow what it claims to block.
+        assert!(FamilyProfile::parse_spec("Kids|12|yes|no|gambling\u{200b}").is_err());
+        assert!(FamilyProfile::parse_spec("Kids|12|yes|no|gambling\u{202e}").is_err());
+        assert!(AppRating::parse_spec("com.example.app|3|gambling\u{200b}||no").is_err());
+        assert!(FamilyProfile::parse_spec("Ki\u{200b}ds|12|yes|no|").is_err());
+        // Non-canonical age spelling.
+        assert!(FamilyProfile::parse_spec("Kids|+012|yes|no|").is_err());
     }
 
     #[test]

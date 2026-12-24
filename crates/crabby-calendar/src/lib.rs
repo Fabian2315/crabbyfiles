@@ -142,7 +142,7 @@ pub use jscalendar::{
     event_from_jscalendar, event_to_jscalendar, export_jscalendar_group, format_duration,
     format_local_datetime, import_jscalendar, parse_duration, parse_local_datetime,
     parse_recurrence_rule, plan_event_patch, write_recurrence_rule, ImportReport, JVal, JsCalError,
-    JsCalResult, MAX_JSCAL_BYTES,
+    JsCalResult, MAX_JSCAL_BYTES, VTIMEZONE_VENDOR_PROP,
 };
 pub mod model;
 pub mod oauth_vault;

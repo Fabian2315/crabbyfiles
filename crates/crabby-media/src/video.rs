@@ -1506,7 +1506,14 @@ fn walk_avi_chunks(
                     ];
                     s.scale = le32(&data[body + 20..body + 24]);
                     s.rate = le32(&data[body + 24..body + 28]);
-                    s.length = le32(&data[body + 32..body + 36]);
+                    // A 32-35 byte strh has no length field:
+                    // reading 32..36 panicked at EOF (or
+                    // borrowed the next chunk header).
+                    s.length = if body_end - body >= 36 {
+                        le32(&data[body + 32..body + 36])
+                    } else {
+                        0
+                    };
                 }
             }
             b"strf" => {
@@ -1673,7 +1680,7 @@ fn walk_boxes(data: &[u8], mut pos: usize, end: usize, f: &mut impl FnMut(&[u8; 
         let size32 = be32(&data[pos..pos + 4]) as u64;
         let typ = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
         let (header, size) = if size32 == 1 {
-            if pos + 16 > data.len() {
+            if pos + 16 > data.len() || pos + 16 > end {
                 break;
             }
             let hi = be32(&data[pos + 8..pos + 12]) as u64;
@@ -1688,10 +1695,17 @@ fn walk_boxes(data: &[u8], mut pos: usize, end: usize, f: &mut impl FnMut(&[u8; 
             break;
         }
         let body_start = pos + header;
-        let body_end = (pos + size as usize)
+        // Largesize can claim u64::MAX: pos + size as usize
+        // overflowed (panic/wrap-and-revisit). Clamp the
+        // body to the parent and end the walk there.
+        let body_end = pos
+            .saturating_add(usize::try_from(size).unwrap_or(usize::MAX))
             .min(data.len())
             .min(end.max(body_start));
         f(&typ, body_start, body_end);
+        if size > (end - pos) as u64 {
+            break;
+        }
         pos += size as usize;
     }
 }
@@ -2635,5 +2649,44 @@ mod proof8_tests {
         let refs = track.sample_refs(1024);
         assert_eq!(refs.len(), N as usize);
         assert!(refs.iter().all(|r| r.keyframe));
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_truncated_strh_and_largesize_box() {
+        // strh body 32 bytes at EOF: length field at 32..36
+        // must not be read past the chunk.
+        let mut data = Vec::new();
+        data.extend_from_slice(b"strh");
+        data.extend_from_slice(&32u32.to_le_bytes());
+        data.extend_from_slice(&[0u8; 32]);
+        let mut streams = vec![AviStream::default()];
+        let mut frames = Vec::new();
+        let mut audio = vec![Vec::new()];
+        let mut dims = (0, 0);
+        let mut budget = 1024usize;
+        walk_avi_chunks(
+            &data,
+            0,
+            data.len(),
+            &mut streams,
+            &mut frames,
+            &mut audio,
+            &mut dims,
+            0,
+            &mut budget,
+        );
+        assert_eq!(streams[0].length, 0);
+        // Largesize moov claiming u64::MAX: walk must end.
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&1u32.to_be_bytes());
+        mp4.extend_from_slice(b"moov");
+        mp4.extend_from_slice(&u64::MAX.to_be_bytes());
+        let mut seen = 0usize;
+        walk_boxes(&mp4, 0, mp4.len(), &mut |_, _, _| seen += 1);
+        assert_eq!(seen, 1);
     }
 }
