@@ -48,6 +48,13 @@ pub const DEFAULT_MAX_PER_WINDOW: usize = 5;
 pub const RATE_WINDOW_MS: u64 = 60_000;
 /// Identical notifications inside this window coalesce.
 pub const COALESCE_WINDOW_MS: u64 = 10_000;
+/// Hard ceiling on the gate's per-window allowance, however
+/// `max_per_window` is configured: the sent-timestamp deque
+/// is only as bounded as the allowance, and a hostile config
+/// value must not turn it into unbounded growth.
+pub const MAX_PER_WINDOW: usize = 1024;
+/// Accepted identities remembered for duplicate coalescing.
+pub const MAX_RECENT_IDENTITIES: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NotificationSource {
@@ -83,10 +90,14 @@ impl Notification {
     /// One-line status-bar form: `title — body` (either part
     /// may be empty, never both: parse refuses empty).
     pub fn summary(&self) -> String {
-        match (self.title.is_empty(), self.body.is_empty()) {
-            (false, false) => format!("{} \u{2014} {}", self.title, self.body),
-            (false, true) => self.title.clone(),
-            (true, false) => self.body.clone(),
+        // Pub fields can be forged past parse-time sanitising;
+        // the summary is a display surface and re-sanitises.
+        let title = sanitize_host_text(&self.title, MAX_TITLE_CHARS);
+        let body = sanitize_host_text(&self.body, MAX_BODY_CHARS);
+        match (title.is_empty(), body.is_empty()) {
+            (false, false) => format!("{title} \u{2014} {body}"),
+            (false, true) => title,
+            (true, false) => body,
             (true, true) => String::new(),
         }
     }
@@ -99,26 +110,29 @@ impl Notification {
 /// Text carrying these does not read the way it renders, so
 /// they never survive sanitising.
 pub fn is_hidden_format(ch: char) -> bool {
-    matches!(ch,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-        | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
-        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffb}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
-        | '\u{e0100}'..='\u{e01ef}')
+    crate::proof2::is_hidden_format(ch)
 }
 
 /// Strip controls, bidi overrides/isolates and zero-width
 /// marks, collapse whitespace, cap length. Notification text
 /// is program output rendered by the *desktop*; it must not
 /// carry spoofing characters into a system surface.
+/// Most input chars [`sanitize_host_text`] examines, and
+/// the largest output it will mint however large
+/// `max_chars` claims to be (proof15). Matches the
+/// bounded-examined-input discipline of the proof14
+/// sanitizers: a hidden-char flood past the bound fails
+/// closed to whatever preceded it instead of being
+/// scanned whole to find trailing text. This reverses
+/// the earlier flood-does-not-hide-text contract.
+pub const MAX_SANITIZE_EXAMINED_CHARS: usize = 4096;
+
 pub fn sanitize_host_text(text: &str, max_chars: usize) -> String {
+    let max_chars = max_chars.min(MAX_SANITIZE_EXAMINED_CHARS);
     let mut out = String::new();
     let mut out_chars = 0usize;
     let mut last_space = true; // also trims leading space
-    for ch in text.chars() {
+    for ch in text.chars().take(MAX_SANITIZE_EXAMINED_CHARS) {
         if out_chars >= max_chars {
             break;
         }
@@ -149,7 +163,12 @@ pub fn parse_notification(payload: &str) -> Option<Notification> {
     if payload.len() > 16 * 1024 {
         return None;
     }
-    if let Some(rest) = payload.strip_prefix("777;notify;") {
+    // One command grammar with the classifier (proof2):
+    // leading zeros are the same command, so `09;hi` is a
+    // notification here exactly as vt_stream classifies it.
+    let (command, rest) = crate::proof2::split_osc_command(payload)?;
+    if command == 777 {
+        let rest = rest.strip_prefix("notify;")?;
         let (title, body) = match rest.split_once(';') {
             Some((title, body)) => (title, body),
             None => (rest, ""),
@@ -162,15 +181,26 @@ pub fn parse_notification(payload: &str) -> Option<Notification> {
             None,
         );
     }
-    if let Some(rest) = payload.strip_prefix("99;") {
+    if command == 99 {
         // Single-shot form; chunked assembly is the
         // assembler's job, but a complete one-shot parses here.
         let mut assembler = NotificationAssembler::new();
         return assembler.feed_osc99(rest);
     }
-    if let Some(rest) = payload.strip_prefix("9;") {
-        if rest == "9" || rest.starts_with("9;") || rest == "4" || rest.starts_with("4;") {
+    if command == 9 {
+        // Only the exact ConEmu sub-commands are not
+        // notifications: `9;9[;cwd]` and `9;4[;state;%]`.
+        // `9;99;…` is notification text that starts "99;",
+        // as the classifier already had it.
+        let sub = rest.split(';').next().unwrap_or("");
+        let sub_value = crate::proof2::parse_small_decimal(sub, 99);
+        if matches!(sub_value, Some(9) | Some(4))
+            && (rest.len() == sub.len() || rest.as_bytes().get(sub.len()) == Some(&b';'))
+        {
             return None; // cwd / progress, not a notification
+        }
+        if rest.is_empty() {
+            return None;
         }
         return make_notification("", rest, NotificationSource::Osc9, Urgency::Normal, None);
     }
@@ -219,6 +249,12 @@ struct PartialNotification {
     id: String,
     title: String,
     body: String,
+    /// Char counts of title/body, maintained incrementally:
+    /// recounting `field.chars()` per chunk made a sender
+    /// feeding one char at a time pay O(cap) per char even
+    /// after the field was full.
+    title_chars: usize,
+    body_chars: usize,
     urgency: Urgency,
 }
 
@@ -256,10 +292,25 @@ impl NotificationAssembler {
         let mut encoded = false;
         let mut seen: Vec<&str> = Vec::new();
         for pair in metadata.split(':') {
+            // Empty pairs and spaced keys are malformed, not
+            // unknown metadata to ignore: ` d=0` must not
+            // complete an assembly early (proof 14). A bare
+            // metadata string (no pairs at all) stays the
+            // one-shot form.
             if pair.is_empty() {
-                continue;
+                if metadata.is_empty() {
+                    continue;
+                }
+                return None;
             }
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return None;
+            }
             if matches!(key, "i" | "d" | "p" | "u" | "e") {
                 if seen.contains(&key) {
                     return None;
@@ -334,6 +385,12 @@ impl NotificationAssembler {
             payload.to_string()
         };
         if id.is_empty() {
+            if !done {
+                // `d=0` promises more chunks; without an id
+                // they can never join, so completing now
+                // would notify twice (proof 13).
+                return None;
+            }
             // No id: cannot chunk; treat as one-shot.
             let urgency = urgency.unwrap_or_default();
             return if kind == "body" {
@@ -352,6 +409,8 @@ impl NotificationAssembler {
                     id: id.clone(),
                     title: String::new(),
                     body: String::new(),
+                    title_chars: 0,
+                    body_chars: 0,
                     urgency: urgency.unwrap_or_default(),
                 });
                 self.pending.len() - 1
@@ -365,13 +424,15 @@ impl NotificationAssembler {
             if let Some(urgency) = urgency {
                 partial.urgency = urgency;
             }
-            let field = if kind == "body" {
-                &mut partial.body
+            let (field, count) = if kind == "body" {
+                (&mut partial.body, &mut partial.body_chars)
             } else {
-                &mut partial.title
+                (&mut partial.title, &mut partial.title_chars)
             };
-            let room = MAX_ASSEMBLY_CHARS.saturating_sub(field.chars().count());
-            field.extend(text.chars().take(room));
+            let room = MAX_ASSEMBLY_CHARS.saturating_sub(*count);
+            let taken: String = text.chars().take(room).collect();
+            *count += taken.chars().count();
+            field.push_str(&taken);
         }
         if !done {
             return None;
@@ -399,6 +460,55 @@ pub enum NotificationRefusal {
     RateLimited,
     /// Identical notification inside the coalesce window.
     Duplicate,
+    /// Forged/unsanitised notification (control or spoof
+    /// text, oversized fields, empty title+body, bad id).
+    Invalid,
+}
+
+/// A notification as `parse_notification` would have made it:
+/// sanitised, capped, non-empty, id well-formed. Forged pub
+/// fields bypass parse, so the gate re-checks before the
+/// text reaches the desktop (or is cloned into `recent`).
+fn notification_is_valid(notification: &Notification) -> bool {
+    if notification.title.is_empty() && notification.body.is_empty() {
+        return false;
+    }
+    if notification.title != sanitize_host_text(&notification.title, MAX_TITLE_CHARS)
+        || notification.body != sanitize_host_text(&notification.body, MAX_BODY_CHARS)
+    {
+        return false;
+    }
+    match &notification.id {
+        None => true,
+        Some(id) => {
+            !id.is_empty()
+                && id.chars().count() <= 64
+                && !id
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || is_hidden_format(c))
+        }
+    }
+}
+
+fn notification_identity(notification: &Notification) -> (u64, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut a = std::collections::hash_map::DefaultHasher::new();
+    notification.title.hash(&mut a);
+    notification.body.hash(&mut a);
+    notification.source.hash(&mut a);
+    notification.urgency.hash(&mut a);
+    notification.id.hash(&mut a);
+    // Second hash with fields in reverse order and a domain
+    // separator, so a single-hash collision cannot coalesce
+    // two different notifications.
+    let mut b = std::collections::hash_map::DefaultHasher::new();
+    0x9e37_79b9_7f4a_7c15u64.hash(&mut b);
+    notification.id.hash(&mut b);
+    notification.urgency.hash(&mut b);
+    notification.source.hash(&mut b);
+    notification.body.hash(&mut b);
+    notification.title.hash(&mut b);
+    (a.finish(), b.finish())
 }
 
 /// Notification policy + rate limiting + coalescing.
@@ -420,10 +530,16 @@ pub struct NotificationGate {
     /// Identity of the last accepted notification (title,
     /// body, source, urgency, id) and when — not its summary
     /// string, which different notifications can share.
-    last: Option<(
-        (String, String, NotificationSource, Urgency, Option<String>),
-        u64,
-    )>,
+    /// Identities of recently accepted notifications, newest
+    /// last, capped. Remembering only the *last* one let an
+    /// alternating A/B/A/B critical flood bypass coalescing
+    /// entirely (critical bypasses the rate limit by design).
+    /// Identity hashes (two independent 64-bit hashes of
+    /// title/body/source/urgency/id), not cloned strings: a
+    /// distinct-notification flood cannot grow memory by
+    /// string size, and the store is large enough that
+    /// rotation cannot evict an unexpired identity.
+    recent: VecDeque<((u64, u64), u64)>,
     /// Highest clock reading seen; a clock stepping backwards
     /// must not freeze the rate/coalesce windows.
     high_water_ms: u64,
@@ -437,7 +553,7 @@ impl Default for NotificationGate {
             unfocused_only: true,
             max_per_window: DEFAULT_MAX_PER_WINDOW,
             sent_ms: VecDeque::new(),
-            last: None,
+            recent: VecDeque::new(),
             high_water_ms: 0,
             refused: 0,
         }
@@ -466,14 +582,24 @@ impl NotificationGate {
     ) -> Result<(), NotificationRefusal> {
         let now_ms = now_ms.max(self.high_water_ms);
         self.high_water_ms = now_ms;
-        let refusal = if !self.enabled {
+        // Identities expire with the coalesce window; the
+        // store is bounded by refusing new identities when
+        // full of unexpired ones, never by evicting — eviction
+        // let a 17-identity rotation defeat coalescing.
+        self.recent
+            .retain(|(_, at)| now_ms.saturating_sub(*at) < COALESCE_WINDOW_MS);
+        let refusal = if !notification_is_valid(notification) {
+            Some(NotificationRefusal::Invalid)
+        } else if !self.enabled {
             Some(NotificationRefusal::Disabled)
         } else if self.unfocused_only && focused {
             Some(NotificationRefusal::Focused)
         } else if self.is_duplicate(notification, now_ms) {
             Some(NotificationRefusal::Duplicate)
+        } else if self.recent.len() >= MAX_RECENT_IDENTITIES {
+            Some(NotificationRefusal::RateLimited)
         } else if notification.urgency != Urgency::Critical
-            && self.sent_in_window(now_ms) >= self.max_per_window
+            && self.sent_in_window(now_ms) >= self.max_per_window.min(MAX_PER_WINDOW)
         {
             Some(NotificationRefusal::RateLimited)
         } else {
@@ -488,33 +614,18 @@ impl NotificationGate {
                 if notification.urgency != Urgency::Critical {
                     self.sent_ms.push_back(now_ms);
                 }
-                self.last = Some((
-                    (
-                        notification.title.clone(),
-                        notification.body.clone(),
-                        notification.source,
-                        notification.urgency,
-                        notification.id.clone(),
-                    ),
-                    now_ms,
-                ));
+                self.recent
+                    .push_back((notification_identity(notification), now_ms));
                 Ok(())
             }
         }
     }
 
     fn is_duplicate(&self, notification: &Notification, now_ms: u64) -> bool {
-        match &self.last {
-            Some(((title, body, source, urgency, id), at)) => {
-                *title == notification.title
-                    && *body == notification.body
-                    && *source == notification.source
-                    && *urgency == notification.urgency
-                    && *id == notification.id
-                    && now_ms.saturating_sub(*at) < COALESCE_WINDOW_MS
-            }
-            None => false,
-        }
+        let identity = notification_identity(notification);
+        self.recent.iter().any(|(stored, at)| {
+            *stored == identity && now_ms.saturating_sub(*at) < COALESCE_WINDOW_MS
+        })
     }
 
     fn sent_in_window(&mut self, now_ms: u64) -> usize {
@@ -558,10 +669,10 @@ impl Progress {
     pub fn label(self) -> String {
         match self.state {
             ProgressState::Remove => "progress cleared".to_string(),
-            ProgressState::Normal => format!("{}%", self.percent),
-            ProgressState::Error => format!("error at {}%", self.percent),
+            ProgressState::Normal => format!("{}%", self.percent.min(100)),
+            ProgressState::Error => format!("error at {}%", self.percent.min(100)),
             ProgressState::Indeterminate => "working\u{2026}".to_string(),
-            ProgressState::Paused => format!("paused at {}%", self.percent),
+            ProgressState::Paused => format!("paused at {}%", self.percent.min(100)),
         }
     }
 }
@@ -570,8 +681,17 @@ impl Progress {
 /// non-numeric fields are refused; percent clamps to 100
 /// (programs routinely report 101 during rounding).
 pub fn parse_progress(payload: &str) -> Option<Progress> {
-    let rest = payload.strip_prefix("9;4;")?;
+    // Command number follows the shared grammar (leading
+    // zeros); the sub-command and state spellings are exact,
+    // as pinned: `9;4;01;42` is not progress.
+    let (command, rest) = crate::proof2::split_osc_command(payload)?;
+    if command != 9 {
+        return None;
+    }
     let mut parts = rest.split(';');
+    if parts.next()? != "4" {
+        return None;
+    }
     let state = match parts.next()? {
         "0" => ProgressState::Remove,
         "1" => ProgressState::Normal,
@@ -583,10 +703,18 @@ pub fn parse_progress(payload: &str) -> Option<Progress> {
     let percent = match parts.next() {
         None => 0,
         Some(raw) => {
-            if raw.is_empty() || raw.len() > 10 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            // Digits only; value clamps to 100 however many
+            // digits (programs report 101+ while rounding),
+            // computed without overflow on a huge field.
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            raw.parse::<u64>().ok()?.min(100) as u8
+            let significant = raw.trim_start_matches('0');
+            if significant.len() > 3 {
+                100
+            } else {
+                significant.parse::<u32>().unwrap_or(0).min(100) as u8
+            }
         }
     };
     if parts.next().is_some() {
@@ -652,39 +780,68 @@ pub fn parse_color_osc_all(payload: &str) -> Vec<ColorOsc> {
     if payload.len() > 16 * 1024 {
         return Vec::new();
     }
-    let (number, rest) = match payload.split_once(';') {
-        Some((n, rest)) => (n, Some(rest)),
-        None => (payload, None),
+    let Some((number, rest)) = crate::proof2::split_osc_command(payload) else {
+        return Vec::new();
     };
+    let rest = if payload.contains(';') {
+        Some(rest)
+    } else {
+        None
+    };
+    // All-or-nothing: any malformed pair/spec/index, a
+    // duplicate slot, or an over-cap tail refuses the whole
+    // payload (empty result, nothing applied) instead of
+    // silently applying the well-formed prefix. Callers
+    // cannot distinguish partial application from success
+    // through this API, so partial must not happen.
     let mut out = Vec::new();
     match number {
-        "4" => {
+        4 => {
             let Some(rest) = rest else { return out };
             let fields: Vec<&str> = rest.split(';').collect();
-            // Pairs of index;spec. A program may set the whole
-            // 256-colour palette in one OSC; all of it applies.
-            for pair in fields.chunks(2).take(256) {
-                if pair.len() < 2 {
-                    break;
-                }
+            if fields.len() % 2 != 0 || fields.len() / 2 > 256 {
+                return Vec::new();
+            }
+            let mut seen = [false; 256];
+            for pair in fields.chunks(2) {
                 let Some(index) = parse_palette_index(pair[0]) else {
-                    continue;
+                    return Vec::new();
                 };
+                if seen[index as usize] {
+                    return Vec::new();
+                }
+                seen[index as usize] = true;
                 let slot = ColorSlot::Palette(index);
                 if pair[1] == "?" {
                     out.push(ColorOsc::Query { slot });
                 } else if let Some(color) = parse_x_color(pair[1]) {
                     out.push(ColorOsc::Set { slot, color });
+                } else {
+                    return Vec::new();
                 }
             }
         }
-        "10" | "11" | "12" | "17" | "19" => {
+        10 | 11 | 12 | 17 | 19 => {
             // Several specs address successive dynamic colours
             // (OSC 10;fg;bg;cursor;…), xterm-style; specs for
-            // slots we do not model are skipped in place.
-            let first: u32 = number.parse().unwrap_or(10);
+            // slots we do not model are validated, then skipped
+            // in place — a malformed spec still refuses whole,
+            // so `10;garbage;red` cannot set the background.
+            let first: u32 = number;
             let Some(rest) = rest else { return out };
-            for (offset, spec) in rest.split(';').take(16).enumerate() {
+            let specs: Vec<&str> = rest.split(';').collect();
+            if specs.len() > 16 {
+                return Vec::new();
+            }
+            for (offset, spec) in specs.iter().enumerate() {
+                let parsed = if *spec == "?" {
+                    None
+                } else {
+                    match parse_x_color(spec) {
+                        Some(color) => Some(color),
+                        None => return Vec::new(),
+                    }
+                };
                 let slot = match first + offset as u32 {
                     10 => ColorSlot::Foreground,
                     11 => ColorSlot::Background,
@@ -693,35 +850,42 @@ pub fn parse_color_osc_all(payload: &str) -> Vec<ColorOsc> {
                     19 => ColorSlot::SelectionForeground,
                     _ => continue,
                 };
-                if spec == "?" {
-                    out.push(ColorOsc::Query { slot });
-                } else if let Some(color) = parse_x_color(spec) {
-                    out.push(ColorOsc::Set { slot, color });
+                match parsed {
+                    None => out.push(ColorOsc::Query { slot }),
+                    Some(color) => out.push(ColorOsc::Set { slot, color }),
                 }
             }
         }
-        "104" => match rest {
+        104 => match rest {
             None | Some("") => out.push(ColorOsc::Reset { slot: None }),
             Some(indices) => {
-                // Every listed index resets; junk entries are
-                // skipped without derailing the rest.
-                for index in indices.split(';').take(256) {
-                    if let Some(index) = parse_palette_index(index) {
-                        out.push(ColorOsc::Reset {
-                            slot: Some(ColorSlot::Palette(index)),
-                        });
+                let fields: Vec<&str> = indices.split(';').collect();
+                if fields.len() > 256 {
+                    return Vec::new();
+                }
+                let mut seen = [false; 256];
+                for raw in fields {
+                    let Some(index) = parse_palette_index(raw) else {
+                        return Vec::new();
+                    };
+                    if seen[index as usize] {
+                        return Vec::new();
                     }
+                    seen[index as usize] = true;
+                    out.push(ColorOsc::Reset {
+                        slot: Some(ColorSlot::Palette(index)),
+                    });
                 }
             }
         },
         // Single-slot resets take no argument; a garbage
         // suffix is not a reset.
-        "110" | "111" | "112" | "117" | "119" if matches!(rest, None | Some("")) => {
+        110 | 111 | 112 | 117 | 119 if matches!(rest, None | Some("")) => {
             let slot = match number {
-                "110" => ColorSlot::Foreground,
-                "111" => ColorSlot::Background,
-                "112" => ColorSlot::Cursor,
-                "117" => ColorSlot::SelectionBackground,
+                110 => ColorSlot::Foreground,
+                111 => ColorSlot::Background,
+                112 => ColorSlot::Cursor,
+                117 => ColorSlot::SelectionBackground,
                 _ => ColorSlot::SelectionForeground,
             };
             out.push(ColorOsc::Reset { slot: Some(slot) });
@@ -734,11 +898,7 @@ pub fn parse_color_osc_all(payload: &str) -> Vec<ColorOsc> {
 /// A palette index as sent on the wire: decimal digits only
 /// (no `+3`, no spaces), value at most 255.
 fn parse_palette_index(raw: &str) -> Option<u8> {
-    if raw.is_empty() || raw.len() > 10 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let value: u32 = raw.parse().ok()?;
-    (value <= 255).then_some(value as u8)
+    crate::proof2::parse_small_decimal(raw, 255).map(|v| v as u8)
 }
 
 /// Parse an X11 colour specification:
@@ -748,7 +908,9 @@ fn parse_palette_index(raw: &str) -> Option<u8> {
 /// Anything else (including out-of-range floats and NaN
 /// spellings) is `None`.
 pub fn parse_x_color(spec: &str) -> Option<Rgb> {
-    let spec = spec.trim();
+    if spec != spec.trim() {
+        return None;
+    }
     if spec.len() > 64 || spec.is_empty() {
         return None;
     }
@@ -977,7 +1139,10 @@ pub fn color_response(slot: ColorSlot, color: Rgb) -> Vec<u8> {
 /// `pointer`, `wait`, …) or `?` query. Names are sanitised
 /// to a conservative alphabet; anything else is refused.
 pub fn parse_pointer_shape(payload: &str) -> Option<String> {
-    let rest = payload.strip_prefix("22;")?;
+    let (command, rest) = crate::proof2::split_osc_command(payload)?;
+    if command != 22 || !payload.contains(';') {
+        return None;
+    }
     if rest == "?" {
         return Some("?".to_string());
     }
@@ -1232,10 +1397,12 @@ mod tests {
         let cleaned = sanitize_host_text(hostile, 128);
         assert_eq!(cleaned, "abcdefghijklmnop");
         assert_clean(&cleaned, 128);
-        // Idempotent, capped, and a flood of hidden chars does
-        // not hide the real text after it.
+        // Idempotent and capped; a flood of hidden chars
+        // past the examined bound fails closed instead of
+        // being scanned whole (proof15, reversing the
+        // flood-does-not-hide-text contract).
         let flood = format!("{}ok", "\u{200b}".repeat(100_000));
-        assert_eq!(sanitize_host_text(&flood, 128), "ok");
+        assert_eq!(sanitize_host_text(&flood, 128), "");
         let once = sanitize_host_text(hostile, 4);
         assert_eq!(sanitize_host_text(&once, 4), once);
         // Notification titles/bodies inherit the discipline.
@@ -1386,9 +1553,15 @@ mod tests {
         colors.apply_payload(&payload);
         assert!(colors.effective(ColorSlot::Palette(255)).is_some());
         assert!(colors.effective(ColorSlot::Palette(200)).is_some());
-        // OSC 104 resets every listed index; junk entries are
-        // skipped without derailing the rest.
+        // OSC 104 resets every listed index. A junk entry
+        // refuses the whole payload (proof round 11,
+        // chief-call: junk was previously skipped, applying
+        // the rest with no signal of partial application).
         colors.apply_payload("104;1;2;300;+3;4");
+        assert!(colors.effective(ColorSlot::Palette(1)).is_some());
+        assert!(colors.effective(ColorSlot::Palette(2)).is_some());
+        assert!(colors.effective(ColorSlot::Palette(4)).is_some());
+        colors.apply_payload("104;1;2;4");
         assert_eq!(colors.effective(ColorSlot::Palette(1)), None);
         assert_eq!(colors.effective(ColorSlot::Palette(2)), None);
         assert!(colors.effective(ColorSlot::Palette(3)).is_some());
@@ -1494,5 +1667,79 @@ mod tests {
             let _ = parse_color_osc_all(&format!("4;{text}"));
             let _ = parse_progress(&format!("9;4;{text}"));
         }
+    }
+    #[test]
+    fn gate_coalesces_alternating_critical_flood() {
+        // Alternating two critical bodies used to bypass
+        // coalescing (only the last identity was remembered)
+        // and critical bypasses the rate limit: unbounded
+        // desktop spam from two strings.
+        let note = |body: &str| Notification {
+            title: String::new(),
+            body: body.to_string(),
+            source: NotificationSource::Osc99,
+            urgency: Urgency::Critical,
+            id: None,
+        };
+        let mut gate = NotificationGate::new();
+        assert!(gate.evaluate(&note("a"), false, 0).is_ok());
+        assert!(gate.evaluate(&note("b"), false, 1).is_ok());
+        for t in 2..100u64 {
+            let body = if t % 2 == 0 { "a" } else { "b" };
+            assert_eq!(
+                gate.evaluate(&note(body), false, t),
+                Err(NotificationRefusal::Duplicate),
+                "t={t}"
+            );
+        }
+        // After the coalesce window the same body is news again.
+        assert!(gate
+            .evaluate(&note("a"), false, COALESCE_WINDOW_MS + 1)
+            .is_ok());
+        // A hostile allowance cannot unbound the sent deque.
+        let mut gate = NotificationGate::new();
+        gate.max_per_window = usize::MAX;
+        let normal = |i: usize| Notification {
+            title: String::new(),
+            body: format!("n{i}"),
+            source: NotificationSource::Osc9,
+            urgency: Urgency::Normal,
+            id: None,
+        };
+        for i in 0..MAX_PER_WINDOW {
+            assert!(gate.evaluate(&normal(i), false, 0).is_ok());
+        }
+        assert_eq!(
+            gate.evaluate(&normal(MAX_PER_WINDOW), false, 0),
+            Err(NotificationRefusal::RateLimited)
+        );
+        assert!(gate.sent_ms.len() <= MAX_PER_WINDOW);
+    }
+
+    #[test]
+    fn assembler_many_small_chunks_stay_capped() {
+        // One char per chunk past the cap: field stays capped
+        // and completion still works (the per-chunk cost no
+        // longer rescans the field; see title_chars).
+        let mut a = NotificationAssembler::new();
+        for _ in 0..(MAX_ASSEMBLY_CHARS + 500) {
+            assert_eq!(a.feed_osc99("i=x:d=0;\u{e9}"), None);
+        }
+        let done = a.feed_osc99("i=x:d=1;tail").expect("completes");
+        assert!(done.title.chars().count() <= MAX_TITLE_CHARS);
+        assert_eq!(a.pending_count(), 0);
+    }
+
+    #[test]
+    fn osc9_subcommand_precision() {
+        // 9;99;… is text, 9;9;… is cwd, 9;4;… is progress,
+        // with or without leading zeros on the sub-command.
+        assert!(parse_notification("9;99;hello").is_some());
+        assert!(parse_notification("9;9;/tmp").is_none());
+        assert!(parse_notification("9;09;/tmp").is_none());
+        assert!(parse_notification("9;4;1;50").is_none());
+        assert!(parse_notification("9;40;hello").is_some());
+        assert!(parse_notification("9;").is_none());
+        assert!(parse_notification("9").is_none());
     }
 }

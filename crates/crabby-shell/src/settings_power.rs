@@ -463,17 +463,45 @@ pub fn valid_supply_name(name: &str) -> bool {
 }
 
 fn parse_u64(text: &str) -> Option<u64> {
-    text.trim().parse::<u64>().ok()
+    // Canonical kernel spelling (optional trailing newline):
+    // signed, leading-zero or padded values are not readings.
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse::<u64>().ok()
 }
 fn parse_i64(text: &str) -> Option<i64> {
-    text.trim().parse::<i64>().ok()
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || text == "-0"
+    {
+        return None;
+    }
+    text.parse::<i64>().ok()
 }
 /// Micro-unit sysfs value -> milli-unit, rounding to nearest.
+/// Checked: a near-u64::MAX counter must not overflow-panic
+/// or wrap into a small plausible reading.
 fn micro_to_milli(text: &str) -> Option<u64> {
-    parse_u64(text).map(|v| (v + 500) / 1000)
+    parse_u64(text)
+        .and_then(|v| v.checked_add(500))
+        .map(|v| v / 1000)
 }
 fn pct_field(text: &str) -> Option<u8> {
-    parse_u64(text).map(|v| v.min(100) as u8)
+    // Over-range is corrupt, never clamped to a full battery.
+    parse_u64(text)
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|v| *v <= 100)
+}
+fn u32_field(v: Option<u64>) -> Option<u32> {
+    v.and_then(|v| u32::try_from(v).ok())
 }
 
 /// Files read per supply directory. A whitelist: never follow a
@@ -517,12 +545,27 @@ pub fn parse_supply_files(
     if !valid_supply_name(name) {
         return None;
     }
-    let get = |key: &str| files.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+    // Duplicate keys are ambiguous: a duplicated field reads
+    // as absent, and a duplicated type refuses the supply.
+    if files.iter().filter(|(k, _)| *k == "type").count() > 1 {
+        return None;
+    }
+    let get = |key: &str| {
+        let mut it = files.iter().filter(|(k, _)| *k == key);
+        match (it.next(), it.next()) {
+            (Some((_, v)), None) => Some(*v),
+            _ => None,
+        }
+    };
     let kind = SupplyKind::from_sysfs(get("type")?);
     match kind {
         SupplyKind::Battery | SupplyKind::Ups => {
             let mut b = BatteryInfo::empty(name);
-            b.present = get("present").map(|v| v.trim() != "0").unwrap_or(true);
+            // Only an explicit "1" is present; junk is not.
+            b.present = match get("present") {
+                Some(v) => v.strip_suffix('\n').unwrap_or(v) == "1",
+                None => true,
+            };
             b.manufacturer = get("manufacturer").map(|v| v.trim().to_string());
             b.model = get("model_name").map(|v| v.trim().to_string());
             b.has_serial = get("serial_number").is_some_and(|v| !v.trim().is_empty());
@@ -539,16 +582,10 @@ pub fn parse_supply_files(
                 b.capacity_level = CapacityLevel::from_sysfs(v);
             }
             b.capacity_pct = get("capacity").and_then(pct_field);
-            b.cycle_count = get("cycle_count").and_then(parse_u64).map(|v| v as u32);
-            b.voltage_mv = get("voltage_now")
-                .and_then(micro_to_milli)
-                .map(|v| v as u32);
-            b.voltage_min_design_mv = get("voltage_min_design")
-                .and_then(micro_to_milli)
-                .map(|v| v as u32);
-            b.voltage_max_design_mv = get("voltage_max_design")
-                .and_then(micro_to_milli)
-                .map(|v| v as u32);
+            b.cycle_count = u32_field(get("cycle_count").and_then(parse_u64));
+            b.voltage_mv = u32_field(get("voltage_now").and_then(micro_to_milli));
+            b.voltage_min_design_mv = u32_field(get("voltage_min_design").and_then(micro_to_milli));
+            b.voltage_max_design_mv = u32_field(get("voltage_max_design").and_then(micro_to_milli));
             b.energy_now_mwh = get("energy_now").and_then(micro_to_milli);
             b.energy_full_mwh = get("energy_full").and_then(micro_to_milli);
             b.energy_full_design_mwh = get("energy_full_design").and_then(micro_to_milli);
@@ -557,14 +594,30 @@ pub fn parse_supply_files(
             b.charge_full_design_mah = get("charge_full_design").and_then(micro_to_milli);
             b.power_now_mw = get("power_now").and_then(micro_to_milli);
             b.current_ma = get("current_now").and_then(micro_to_milli);
-            b.temp_deci_c = get("temp").and_then(parse_i64).map(|v| v as i32);
+            b.temp_deci_c = get("temp")
+                .and_then(parse_i64)
+                .and_then(|v| i32::try_from(v).ok());
             b.charge_start_threshold_pct =
                 get("charge_control_start_threshold").and_then(pct_field);
             b.charge_end_threshold_pct = get("charge_control_end_threshold").and_then(pct_field);
+            if let (Some(start), Some(end)) =
+                (b.charge_start_threshold_pct, b.charge_end_threshold_pct)
+            {
+                if start > end {
+                    b.charge_start_threshold_pct = None;
+                    b.charge_end_threshold_pct = None;
+                }
+            }
             Some((kind, Some(b), None))
         }
         SupplyKind::Mains | SupplyKind::Usb => {
-            let online = get("online").map(|v| v.trim() == "1");
+            // Only exact 0/1 is a reading; junk is unknown,
+            // not guessed offline.
+            let online = get("online").and_then(|v| match v.strip_suffix('\n').unwrap_or(v) {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            });
             Some((
                 kind,
                 None,
@@ -620,12 +673,15 @@ pub fn parse_uevent(
             "charge_control_end_threshold",
         ),
     ];
-    for line in text.lines() {
+    for line in text.lines().take(4096) {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        if let Some((_, file)) = MAP.iter().find(|(uk, _)| *uk == k.trim()) {
-            files.push((file, v.trim()));
+        // Exact kernel key spelling; padded keys are not
+        // uevent rows. Duplicates stay duplicated so the
+        // supply parser can refuse them as ambiguous.
+        if let Some((_, file)) = MAP.iter().find(|(uk, _)| *uk == k) {
+            files.push((file, v));
         }
     }
     parse_supply_files(name, &files)
@@ -5139,9 +5195,10 @@ mod tests {
 
     #[test]
     fn invalid_capacity_clamps_and_garbage_is_none() {
+        // Proof11: over-range capacity is refused, not clamped.
         let files = [("type", "Battery"), ("capacity", "250")];
         let (_, battery, _) = parse_supply_files("BAT0", &files).unwrap();
-        assert_eq!(battery.unwrap().capacity_pct, Some(100));
+        assert_eq!(battery.unwrap().capacity_pct, None);
         let files = [("type", "Battery"), ("capacity", "full-ish")];
         let (_, battery, _) = parse_supply_files("BAT0", &files).unwrap();
         assert_eq!(battery.unwrap().capacity_pct, None);
@@ -5886,5 +5943,94 @@ mod executor_tests {
             vec!["Call: In a call (shutdown)".to_string()]
         );
         assert!(parse_inhibitors("0 inhibitors listed.\n").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    fn bat(files: &[(&str, &str)]) -> BatteryInfo {
+        parse_supply_files("BAT0", files).unwrap().1.unwrap()
+    }
+    #[test]
+    fn proof11_supply_numbers_not_clamped_truncated_or_noncanonical() {
+        assert_eq!(
+            bat(&[("type", "Battery"), ("capacity", "101")]).capacity_pct,
+            None
+        );
+        assert_eq!(
+            bat(&[("type", "Battery"), ("capacity", "+73")]).capacity_pct,
+            None
+        );
+        assert_eq!(
+            bat(&[("type", "Battery"), ("capacity", "073")]).capacity_pct,
+            None
+        );
+        assert_eq!(
+            bat(&[("type", "Battery"), ("cycle_count", "4294967296")]).cycle_count,
+            None
+        );
+        assert_eq!(
+            bat(&[("type", "Battery"), ("voltage_now", "18446744073709551615")]).voltage_mv,
+            None
+        );
+        assert_eq!(
+            bat(&[("type", "Battery"), ("temp", "2147483648")]).temp_deci_c,
+            None
+        );
+        assert_eq!(
+            bat(&[("type", "Battery"), ("energy_now", "18446744073709551615")]).energy_now_mwh,
+            None
+        );
+    }
+    #[test]
+    fn proof11_present_and_online_exact() {
+        assert!(!bat(&[("type", "Battery"), ("present", "junk")]).present);
+        assert!(!bat(&[("type", "Battery"), ("present", "2")]).present);
+        assert!(bat(&[("type", "Battery"), ("present", "1")]).present);
+        let (_, _, ac) =
+            parse_supply_files("AC", &[("type", "Mains"), ("online", "junk")]).unwrap();
+        assert_eq!(ac.unwrap().online, None, "junk online guessed offline");
+        let (_, _, ac) = parse_supply_files("AC", &[("type", "Mains"), ("online", "2")]).unwrap();
+        assert_eq!(ac.unwrap().online, None);
+    }
+    #[test]
+    fn proof11_duplicate_supply_fields_ambiguous() {
+        assert!(parse_supply_files("BAT0", &[("type", "Battery"), ("type", "Mains")]).is_none());
+        assert_eq!(
+            bat(&[("type", "Battery"), ("capacity", "73"), ("capacity", "10")]).capacity_pct,
+            None
+        );
+        let (_, b, _) = parse_uevent(
+            "BAT0",
+            "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_CAPACITY=73\nPOWER_SUPPLY_CAPACITY=10\n",
+        )
+        .unwrap();
+        assert_eq!(b.unwrap().capacity_pct, None);
+        assert!(
+            parse_uevent(
+                "BAT0",
+                " POWER_SUPPLY_TYPE =Battery\nPOWER_SUPPLY_CAPACITY=73\n"
+            )
+            .is_none(),
+            "padded uevent key accepted"
+        );
+    }
+    #[test]
+    fn proof11_charge_threshold_pair_coherent() {
+        let b = bat(&[
+            ("type", "Battery"),
+            ("charge_control_start_threshold", "90"),
+            ("charge_control_end_threshold", "80"),
+        ]);
+        assert_eq!(
+            (b.charge_start_threshold_pct, b.charge_end_threshold_pct),
+            (None, None)
+        );
+        let b = bat(&[
+            ("type", "Battery"),
+            ("charge_control_start_threshold", "101"),
+        ]);
+        assert_eq!(b.charge_start_threshold_pct, None);
     }
 }

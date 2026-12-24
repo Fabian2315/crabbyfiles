@@ -269,10 +269,21 @@ pub fn check_text(text: &str, dict: &Dictionary) -> SpellReport {
     } else {
         text
     };
+    // Suggestion cache by token: suggest() scans the whole
+    // dictionary, and repeated identical misspellings (up
+    // to MAX_MISSPELLINGS) repeated that scan per occurrence
+    // — dictionary cap x misspelling cap work.
+    let mut suggestion_cache: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
     // Walk whitespace-delimited chunks so URL/email chunks
     // can be skipped as a unit; track line/col as we go.
     let mut line = 0usize;
     let mut line_start = 0usize; // byte offset of line start
+                                 // Column cache (line_start, offset, col): recounting
+                                 // chars from line start per misspelling was quadratic
+                                 // on one long line with many findings. Offsets only
+                                 // move forward, so each char is counted once.
+    let mut col_cache = (0usize, 0usize, 0usize);
     let mut i = 0usize;
     while i < scan.len() {
         // Skip whitespace, tracking lines.
@@ -340,13 +351,22 @@ pub fn check_text(text: &str, dict: &Dictionary) -> SpellReport {
                     return report;
                 }
                 let offset = chunk_start + start;
-                let col = scan[line_start..offset].chars().count();
+                let col = if col_cache.0 == line_start && col_cache.1 <= offset {
+                    col_cache.2 + scan[col_cache.1..offset].chars().count()
+                } else {
+                    scan[line_start..offset].chars().count()
+                };
+                col_cache = (line_start, offset, col);
+                let suggestions = suggestion_cache
+                    .entry(token.to_string())
+                    .or_insert_with(|| dict.suggest(token))
+                    .clone();
                 report.misspellings.push(Misspelling {
                     word: token.to_string(),
                     offset,
                     line,
                     col,
-                    suggestions: dict.suggest(token),
+                    suggestions,
                 });
             }
         }
@@ -382,6 +402,7 @@ pub fn find_repeated_words(text: &str) -> Vec<RepeatedWord> {
     let mut prev: Option<(String, usize)> = None; // (lower, end offset)
     let mut line = 0usize;
     let mut line_start = 0usize;
+    let mut col_cache = (0usize, 0usize, 0usize);
     let mut i = 0usize;
     while i < scan.len() {
         let c = scan[i..].chars().next().unwrap_or(' ');
@@ -414,11 +435,17 @@ pub fn find_repeated_words(text: &str) -> Vec<RepeatedWord> {
         let lower = word.to_lowercase();
         if let Some((p, _)) = &prev {
             if *p == lower && out.len() < MAX_MISSPELLINGS {
+                let col = if col_cache.0 == line_start && col_cache.1 <= start {
+                    col_cache.2 + scan[col_cache.1..start].chars().count()
+                } else {
+                    scan[line_start..start].chars().count()
+                };
+                col_cache = (line_start, start, col);
                 out.push(RepeatedWord {
                     word: word.to_string(),
                     offset: start,
                     line,
-                    col: scan[line_start..start].chars().count(),
+                    col,
                 });
             }
         }
@@ -630,6 +657,18 @@ pub struct UserDictionary {
     session_ignored: Leap8Set<String>,
 }
 
+/// A word that can be ignored and survive the wordlist
+/// round-trip: no whitespace/controls (format injection via
+/// embedded newlines, proof13), no leading `!`/`#` (prefix
+/// confusion). Digits are fine: ignoring a token like
+/// `teh9` is legitimate.
+fn ignorable(lower: &str) -> bool {
+    !lower.is_empty()
+        && lower.chars().count() <= MAX_WORD_CHARS
+        && !lower.starts_with(['!', '#'])
+        && lower.chars().all(|c| !c.is_whitespace() && !c.is_control())
+}
+
 impl UserDictionary {
     pub fn new() -> UserDictionary {
         UserDictionary::default()
@@ -639,10 +678,16 @@ impl UserDictionary {
     /// for suggestions). Adding a word also un-ignores it:
     /// the newest explicit decision wins.
     pub fn add_personal(&mut self, word: &str) -> bool {
+        // A failed add must not mutate: un-ignoring first
+        // made a rejected word flaggable (proof13).
         let lower = word.trim().to_lowercase();
-        self.ignored.remove(&lower);
-        self.session_ignored.remove(&lower);
-        self.personal.add_word(word)
+        let already = self.personal.contains(&lower);
+        let added = self.personal.add_word(word);
+        if added || already {
+            self.ignored.remove(&lower);
+            self.session_ignored.remove(&lower);
+        }
+        added
     }
 
     pub fn remove_personal(&mut self, word: &str) -> bool {
@@ -652,17 +697,20 @@ impl UserDictionary {
     /// Ignore permanently (persisted with `!` prefix).
     pub fn ignore(&mut self, word: &str) -> bool {
         let lower = word.trim().to_lowercase();
-        if lower.is_empty() || lower.chars().count() > MAX_WORD_CHARS {
+        if !ignorable(&lower) {
             return false;
         }
-        self.personal.remove_word(&lower);
-        self.ignored.insert(lower)
+        let inserted = self.ignored.insert(lower.clone());
+        if inserted {
+            self.personal.remove_word(&lower);
+        }
+        inserted
     }
 
     /// Ignore for this session only.
     pub fn ignore_session(&mut self, word: &str) -> bool {
         let lower = word.trim().to_lowercase();
-        if lower.is_empty() || lower.chars().count() > MAX_WORD_CHARS {
+        if !ignorable(&lower) {
             return false;
         }
         self.session_ignored.insert(lower)
@@ -859,5 +907,57 @@ mod user_dictionary_tests {
         let (user, report) = UserDictionary::from_wordlist("!\n#\n😀\n");
         assert_eq!(user.personal_len(), 0);
         assert!(report.skipped >= 1);
+    }
+
+    #[test]
+    fn proof6_check_text_repeated_misspelling_cached() {
+        // 500 repeats of one misspelling against a large
+        // same-length dictionary repeated the full
+        // suggestion scan per occurrence.
+        let words: Vec<String> = (0..20_000)
+            .map(|i| {
+                let mut w = String::from("aaaa");
+                w.push((b'a' + (i % 26) as u8) as char);
+                w.push((b'a' + ((i / 26) % 26) as u8) as char);
+                w.push((b'a' + ((i / 676) % 26) as u8) as char);
+                w
+            })
+            .collect();
+        let dict = Dictionary::from_words(words.iter().map(|w| w.as_str()));
+        let report = check_text(&"zzzzz ".repeat(500), &dict);
+        assert_eq!(report.misspellings.len(), MAX_MISSPELLINGS);
+        assert!(report
+            .misspellings
+            .iter()
+            .all(|m| m.suggestions == report.misspellings[0].suggestions));
+    }
+    #[test]
+    fn proof8_spell_column_not_recounted_per_finding() {
+        // Column was recounted from line start per misspelling:
+        // 500 findings x ~800KB single line.
+        let text = format!("{}{}", "the ".repeat(200_000), "zzzzz ".repeat(500));
+        let report = check_text(&text, &Dictionary::builtin());
+        assert_eq!(report.misspellings.len(), 500);
+        assert_eq!(report.misspellings[499].col, 800_000 + 499 * 6);
+        // Alternating prefix (no repeats) so the capped
+        // findings land at the end of a long line.
+        let text = format!("{}{}", "aa bb ".repeat(100_000), "cat ".repeat(600));
+        let repeated = find_repeated_words(&text);
+        assert_eq!(repeated.len(), 500);
+        assert_eq!(repeated[499].col, 600_000 + 500 * 4);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_ignore_validates_and_failed_add_is_atomic() {
+        let mut user = UserDictionary::new();
+        assert!(!user.ignore("a\nb"));
+        assert_eq!(user.ignored_len(), 0);
+        assert!(user.ignore("teh9"));
+        assert!(!user.add_personal("teh9"));
+        assert!(user.is_ignored("teh9"), "failed add removed the ignore");
     }
 }

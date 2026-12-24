@@ -79,7 +79,7 @@ use foundation::crypto::{
     chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, hkdf_sha256, hmac_sha256,
     sha256 as sha256_once, sha512, x25519, x25519_base, RistrettoPoint,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -137,6 +137,42 @@ pub type Result<T> = std::result::Result<T, NearbyError>;
 fn random_bytes(out: &mut [u8]) -> Result<()> {
     foundation::tls::fill_random(out)
         .map_err(|_| NearbyError::Handshake("OS randomness unavailable"))
+}
+
+/// Control / bidi / zero-width format characters have no place in a
+/// device name, platform, file name, or pairing field: they let a
+/// peer spoof the accept prompt (e.g. U+202E reversing a name).
+fn has_control_or_format(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || (c as u32 & 0xffff) >= 0xfffe
+            || matches!(
+                c,
+                '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+                    | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                    | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+                    | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+                    | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+            )
+    })
+}
+
+fn valid_display_field(s: &str, max_bytes: usize) -> bool {
+    !s.is_empty() && s.len() <= max_bytes && s.trim() == s && !has_control_or_format(s)
+}
+
+fn valid_fingerprint(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    parts.len() == 4
+        && parts.iter().all(|part| {
+            part.len() == 4
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
 }
 
 // ---------- Device identity ----------
@@ -250,10 +286,28 @@ impl LocalIdentity {
     /// storing a new one (owner-only permissions on Unix) if absent, so
     /// the device fingerprint is stable across restarts.
     pub fn load_or_create(name: &str, path: &Path) -> Result<Self> {
-        if let Ok(text) = fs::read_to_string(path) {
-            let secret = parse_hex32(text.trim())
-                .ok_or(NearbyError::Invalid("stored nearby identity is corrupt"))?;
-            return Ok(Self::from_keypair(name, StaticKeypair::from_secret(secret)));
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                // Exactly as written: 64 lowercase hex + newline. A
+                // corrupt store is an error, never a silent rotation
+                // to a new identity (which would break every pin).
+                let secret = text
+                    .strip_suffix('\n')
+                    .filter(|hex| {
+                        hex.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    })
+                    .and_then(parse_hex32)
+                    .filter(|secret| *secret != [0u8; 32])
+                    .ok_or(NearbyError::Invalid("stored nearby identity is corrupt"))?;
+                return Ok(Self::from_keypair(name, StaticKeypair::from_secret(secret)));
+            }
+            // Only a genuinely absent file mints a new identity.
+            // Permission errors, invalid UTF-8, a dangling symlink:
+            // overwriting would destroy or redirect the identity.
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(path).is_err() => {}
+            Err(e) => return Err(NearbyError::Io(e)),
         }
         let identity = Self::generate(name)?;
         if let Some(parent) = path.parent() {
@@ -286,8 +340,10 @@ fn parse_hex32(text: &str) -> Option<[u8; 32]> {
 }
 
 fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
+    // create_new: never truncate through a pre-planted symlink or
+    // clobber an existing file; callers pick a fresh path.
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -350,34 +406,47 @@ pub struct TrustStore {
 }
 
 fn escape_field(s: &str) -> String {
+    // Char-wise: byte-wise `b as char` corrupted every
+    // non-ASCII name (é -> Ã©) on save.
     let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'%' | b'\t' | b'\n' | b'\r' => out.push_str(&format!("%{b:02X}")),
-            _ => out.push(b as char),
+    for c in s.chars() {
+        match c {
+            '%' | '\t' | '\n' | '\r' => out.push_str(&format!("%{:02X}", c as u32)),
+            _ => out.push(c),
         }
     }
     out
 }
-fn unescape_field(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = if bytes[i] == b'%' && i + 2 < bytes.len() {
-            u8::from_str_radix(&s[i + 1..i + 3], 16).ok()
+/// Strict inverse of [`escape_field`] for the trust store:
+/// only the canonical codes it emits (`%25`/`%09`/`%0A`/`%0D`)
+/// decode. `%2F`, lowercase `%0a`, or a stray `%` is a line
+/// this writer did not produce; decoding it would rewrite a
+/// trusted device's name/platform identity.
+fn unescape_field_strict(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match (chars.next(), chars.next()) {
+                (Some('2'), Some('5')) => out.push('%'),
+                (Some('0'), Some('9')) => out.push('\t'),
+                (Some('0'), Some('A')) => out.push('\n'),
+                (Some('0'), Some('D')) => out.push('\r'),
+                _ => return None,
+            }
         } else {
-            None
-        };
-        if let Some(v) = hex {
-            out.push(v);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
+            out.push(c);
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Some(out)
+}
+/// Canonical u64 as written: digits, no sign/leading zeros.
+fn parse_u64_canonical(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
 }
 fn hex32(key: &[u8; 32]) -> String {
     key.iter().map(|b| format!("{b:02x}")).collect()
@@ -395,24 +464,72 @@ impl TrustStore {
             path: Some(path.to_path_buf()),
             devices: Vec::new(),
         };
+        // Bounded read: an oversized/foreign file mints no trust.
+        match fs::metadata(path) {
+            Ok(meta) if meta.len() > 1_048_576 => return Ok(store),
+            _ => {}
+        }
         let Ok(text) = fs::read_to_string(path) else {
             return Ok(store);
         };
-        for line in text.lines().skip(1) {
+        let mut lines = text.lines();
+        // A foreign/absent header mints no trusted devices.
+        if lines.next() != Some("crabby-trusted-devices v1") {
+            return Ok(store);
+        }
+        for line in lines {
             let fields: Vec<&str> = line.split('\t').collect();
             if fields.len() != 6 {
+                continue;
+            }
+            // Canonical key hex exactly as written (lowercase).
+            if !fields[0]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
                 continue;
             }
             let Some(public_key) = parse_hex32(fields[0]) else {
                 continue;
             };
+            // Exactly as written: 0/1 auto-accept, canonical
+            // timestamps, canonical escapes, one row per key
+            // (a duplicate would shadow in assess()).
+            let auto_accept = match fields[1] {
+                "0" => false,
+                "1" => true,
+                _ => continue,
+            };
+            let (Some(first_seen_unix), Some(last_seen_unix)) = (
+                parse_u64_canonical(fields[2]),
+                parse_u64_canonical(fields[3]),
+            ) else {
+                continue;
+            };
+            let (Some(name), Some(platform)) = (
+                unescape_field_strict(fields[4]),
+                unescape_field_strict(fields[5]),
+            ) else {
+                continue;
+            };
+            if first_seen_unix > last_seen_unix
+                || !valid_display_field(&name, 128)
+                || !valid_display_field(&platform, 64)
+                || store.devices.len() >= 1024
+                || store
+                    .devices
+                    .iter()
+                    .any(|d| d.public_key == public_key || d.name.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
             store.devices.push(TrustedDevice {
                 public_key,
-                auto_accept: fields[1] == "1",
-                first_seen_unix: fields[2].parse().unwrap_or(0),
-                last_seen_unix: fields[3].parse().unwrap_or(0),
-                name: unescape_field(fields[4]),
-                platform: unescape_field(fields[5]),
+                auto_accept,
+                first_seen_unix,
+                last_seen_unix,
+                name,
+                platform,
             });
         }
         Ok(store)
@@ -438,10 +555,23 @@ impl TrustStore {
                 escape_field(&d.platform),
             ));
         }
-        let tmp = path.with_extension("tmp");
-        write_secret_file(&tmp, text.as_bytes())?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        // Unpredictable create_new temp name: a pre-planted
+        // `<path>.tmp` symlink must not redirect the write.
+        let mut suffix = [0u8; 8];
+        random_bytes(&mut suffix)?;
+        let tmp = path.with_extension(format!(
+            "tmp-{}",
+            suffix
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ));
+        let result = write_secret_file(&tmp, text.as_bytes())
+            .and_then(|()| fs::rename(&tmp, path).map_err(NearbyError::from));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
 
     pub fn devices(&self) -> &[TrustedDevice] {
@@ -587,8 +717,67 @@ fn percent_encode(s: &str) -> String {
     }
     out
 }
-fn percent_decode(s: &str) -> String {
-    unescape_field(&s.replace('+', " "))
+/// Strict inverse of [`percent_encode`]: raw bytes only from its
+/// unreserved set, escapes only canonical uppercase `%XX` of a
+/// byte it would escape, valid UTF-8 out. `+`, lowercase escapes,
+/// `%41`-style escaped unreserved bytes, and lossy UTF-8 are
+/// payloads this writer did not produce.
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':' => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+            b'%' => {
+                let hex = s.get(i + 1..i + 3)?;
+                if !hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+                {
+                    return None;
+                }
+                let v = u8::from_str_radix(hex, 16).ok()?;
+                if matches!(v, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':')
+                {
+                    return None;
+                }
+                out.push(v);
+                i += 3;
+            }
+            _ => return None,
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn valid_pairing_addr(addr: &str) -> bool {
+    // host:port as emitted (LAN IPv4 or hostname), canonical port.
+    let Some((host, port)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with(['.', '-'])
+        || host.ends_with(['.', '-'])
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        || host.contains("..")
+    {
+        return false;
+    }
+    // A dotted-quad-looking host must be a real IPv4 address.
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') && host.parse::<Ipv4Addr>().is_err() {
+        return false;
+    }
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && !(port.len() > 1 && port.starts_with('0'))
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
 }
 
 pub fn pairing_payload(info: &PairingInfo) -> String {
@@ -611,7 +800,15 @@ pub fn pairing_payload(info: &PairingInfo) -> String {
 }
 
 pub fn parse_pairing_payload(text: &str) -> Option<PairingInfo> {
-    // Legacy pre-rename QR codes used the unify-share scheme.
+    // A pairing payload is a credential plus the fingerprint the
+    // sender verifies against: parse it exactly as emitted.
+    // Duplicate/unknown keys, a missing or downgraded version,
+    // both secrets at once, or non-canonical fields are refused
+    // rather than letting an appended pair override an earlier
+    // fingerprint, secret, or address.
+    if text.len() > 1024 {
+        return None;
+    }
     let query = text
         .strip_prefix("crabby-share://pair?")
         .or_else(|| text.strip_prefix("unify-share://pair?"))?;
@@ -622,19 +819,40 @@ pub fn parse_pairing_payload(text: &str) -> Option<PairingInfo> {
         token: None,
         addr: None,
     };
+    let mut seen: Vec<&str> = Vec::new();
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=')?;
+        if seen.contains(&key) {
+            return None;
+        }
+        seen.push(key);
         match key {
-            "name" => info.name = percent_decode(value),
-            "fp" => info.fingerprint = percent_decode(value),
-            "pin" => info.pin = percent_decode(value),
-            "tok" => info.token = Some(percent_decode(value)),
-            "addr" => info.addr = Some(percent_decode(value)),
-            _ => {}
+            "v" if value == PROTOCOL_VERSION.to_string() => {}
+            "name" => info.name = percent_decode(value)?,
+            "fp" => info.fingerprint = percent_decode(value)?,
+            "pin" => info.pin = percent_decode(value)?,
+            "tok" => info.token = Some(percent_decode(value)?),
+            "addr" => info.addr = Some(percent_decode(value)?),
+            _ => return None,
         }
     }
-    if (info.pin.is_empty() && info.token.as_deref().unwrap_or("").is_empty())
-        || info.fingerprint.is_empty()
+    if !seen.contains(&"v") || !seen.contains(&"name") || !seen.contains(&"fp") {
+        return None;
+    }
+    let secret_ok = match (&info.token, info.pin.is_empty()) {
+        (Some(token), true) => token.strip_prefix("ct1_").is_some_and(|hex| {
+            hex.len() == 32
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }),
+        (None, false) => info.pin.len() == 6 && info.pin.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    };
+    if !secret_ok
+        || !valid_display_field(&info.name, 128)
+        || !valid_fingerprint(&info.fingerprint)
+        || info.addr.as_deref().is_some_and(|a| !valid_pairing_addr(a))
     {
         return None;
     }
@@ -811,7 +1029,7 @@ pub fn derive_pin(secret: &[u8], counter: u64) -> String {
 }
 
 pub fn verify_pin(expected: &str, presented: &str) -> bool {
-    if expected.len() != presented.len() {
+    if expected.is_empty() || expected.len() != presented.len() {
         return false;
     }
     let mut diff = 0u8;
@@ -846,11 +1064,22 @@ pub fn secret_kind(secret: &str) -> u8 {
 /// generate those — but they must be present and bounded.
 fn validate_pairing_secret(secret: &str) -> Result<()> {
     if secret_kind(secret) == SECRET_KIND_TOKEN {
+        // Canonical lowercase hex exactly as generated: an
+        // uppercase token would derive a different scalar than
+        // the responder's, so refuse it instead of failing PAKE.
         let hex = &secret[4..];
-        if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if hex.len() != 32
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
             return Err(NearbyError::Handshake("malformed pairing token"));
         }
-    } else if secret.is_empty() || secret.len() > 64 {
+    } else if secret.is_empty()
+        || secret.len() > 64
+        || secret.trim() != secret
+        || has_control_or_format(secret)
+    {
         return Err(NearbyError::Handshake("malformed pairing PIN"));
     }
     Ok(())
@@ -941,6 +1170,11 @@ pub struct PinGuard {
     /// generation are refused at completion even if the handshake
     /// itself succeeded against the old secret.
     generation: u64,
+    /// Ids of attempts begun and not yet completed. Completion is
+    /// accepted exactly once per id, so a copied/replayed
+    /// `PinAttempt` cannot clear failures or double-spend budget.
+    outstanding: BTreeSet<u64>,
+    next_attempt_id: u64,
     locked_until: Option<Instant>,
     ttl: Duration,
     max_attempts: u32,
@@ -955,6 +1189,7 @@ pub struct PinGuard {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PinAttempt {
     generation: u64,
+    id: u64,
 }
 
 impl PinGuard {
@@ -986,6 +1221,8 @@ impl PinGuard {
             in_flight: 0,
             exhausted: false,
             generation: 0,
+            outstanding: BTreeSet::new(),
+            next_attempt_id: 1,
             locked_until: None,
             ttl,
             max_attempts: max_attempts.max(1),
@@ -1049,8 +1286,12 @@ impl PinGuard {
             ));
         }
         self.in_flight = self.in_flight.saturating_add(1);
+        let id = self.next_attempt_id;
+        self.next_attempt_id = self.next_attempt_id.wrapping_add(1).max(1);
+        self.outstanding.insert(id);
         Ok(PinAttempt {
             generation: self.generation,
+            id,
         })
     }
 
@@ -1067,6 +1308,11 @@ impl PinGuard {
         succeeded: bool,
         now: Instant,
     ) -> Result<()> {
+        if !self.outstanding.remove(&attempt.id) {
+            return Err(NearbyError::Handshake(
+                "unknown or replayed pairing attempt",
+            ));
+        }
         self.in_flight = self.in_flight.saturating_sub(1);
         if attempt.generation != self.generation {
             return Err(NearbyError::Handshake("pairing PIN rotated"));
@@ -1180,25 +1426,54 @@ pub const TYPE_TXT: u16 = 16;
 pub const TYPE_SRV: u16 = 33;
 pub const CLASS_IN: u16 = 1;
 
+/// Truncate to at most `max` bytes on a char boundary (never
+/// split UTF-8 into a lossy label/value).
+fn truncate_bytes(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn encode_name(out: &mut Vec<u8>, name: &str) {
     for label in name.trim_end_matches('.').split('.') {
         if label.is_empty() {
             continue;
         }
-        out.push(label.len().min(63) as u8);
-        out.extend_from_slice(&label.as_bytes()[..label.len().min(63)]);
+        let label = truncate_bytes(label, 63);
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
     }
     out.push(0);
 }
 
-fn decode_name(data: &[u8], mut pos: usize) -> Result<(String, usize)> {
-    let mut labels = Vec::new();
+fn decode_name(data: &[u8], pos: usize) -> Result<(String, usize)> {
+    decode_name_bounded(data, pos, data.len())
+}
+
+/// Decode a DNS name whose uncompressed portion must lie within
+/// `limit` (the enclosing rdata for PTR/SRV targets, so a name
+/// cannot read into following records). Compression pointers
+/// must point strictly backwards, labels are strict UTF-8 with
+/// no control/format bytes or embedded dots (which would forge
+/// hierarchy when joined), and the whole name is capped at the
+/// DNS 255-byte wire limit.
+fn decode_name_bounded(data: &[u8], start: usize, limit: usize) -> Result<(String, usize)> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut pos = start;
     let mut next = None;
     let mut jumps = 0;
+    let mut wire_len = 1usize; // root terminator
     loop {
-        let len = *data
-            .get(pos)
-            .ok_or(NearbyError::Invalid("dns name truncated"))? as usize;
+        let bound = if next.is_none() { limit } else { data.len() };
+        if pos >= bound {
+            return Err(NearbyError::Invalid("dns name truncated"));
+        }
+        let len = data[pos] as usize;
         if len == 0 {
             if next.is_none() {
                 next = Some(pos + 1);
@@ -1206,11 +1481,13 @@ fn decode_name(data: &[u8], mut pos: usize) -> Result<(String, usize)> {
             break;
         }
         if len & 0xC0 == 0xC0 {
-            let b2 = *data
-                .get(pos + 1)
-                .ok_or(NearbyError::Invalid("dns pointer truncated"))?
-                as usize;
-            let target = ((len & 0x3F) << 8) | b2;
+            if pos + 2 > bound {
+                return Err(NearbyError::Invalid("dns pointer truncated"));
+            }
+            let target = ((len & 0x3F) << 8) | data[pos + 1] as usize;
+            if target >= start {
+                return Err(NearbyError::Invalid("dns pointer not backwards"));
+            }
             if next.is_none() {
                 next = Some(pos + 2);
             }
@@ -1224,12 +1501,20 @@ fn decode_name(data: &[u8], mut pos: usize) -> Result<(String, usize)> {
         if len & 0xC0 != 0 {
             return Err(NearbyError::Invalid("bad dns label"));
         }
-        let start = pos + 1;
-        let end = start + len;
-        let label = data
-            .get(start..end)
-            .ok_or(NearbyError::Invalid("dns label truncated"))?;
-        labels.push(String::from_utf8_lossy(label).into_owned());
+        wire_len += len + 1;
+        if wire_len > 255 || labels.len() >= 127 {
+            return Err(NearbyError::Invalid("dns name too long"));
+        }
+        let end = pos + 1 + len;
+        if end > bound {
+            return Err(NearbyError::Invalid("dns label truncated"));
+        }
+        let label = std::str::from_utf8(&data[pos + 1..end])
+            .map_err(|_| NearbyError::Invalid("dns label not utf-8"))?;
+        if label.contains('.') || has_control_or_format(label) {
+            return Err(NearbyError::Invalid("bad dns label"));
+        }
+        labels.push(label.to_string());
         pos = end;
     }
     Ok((labels.join("."), next.unwrap()))
@@ -1258,7 +1543,10 @@ pub fn encode_announcement(
     port: u16,
     addr: Option<Ipv4Addr>,
 ) -> Vec<u8> {
-    let instance = format!("{}.{}", identity.name.replace('.', "-"), SERVICE_TYPE);
+    // One truncated name used consistently for the instance
+    // label and the TXT record, so they cannot disagree.
+    let display_name = truncate_bytes(&identity.name, 48);
+    let instance = format!("{}.{}", display_name.replace('.', "-"), SERVICE_TYPE);
     let host_fqdn = if host.ends_with(".local") {
         host.to_string()
     } else {
@@ -1296,13 +1584,14 @@ pub fn encode_announcement(
     let mut rdata = Vec::new();
     for pair in [
         format!("id={}", identity.id_hex()),
-        format!("name={}", identity.name),
-        format!("platform={}", identity.platform),
+        format!("name={display_name}"),
+        format!("platform={}", truncate_bytes(&identity.platform, 48)),
         format!("fp={}", identity.fingerprint()),
         format!("v={PROTOCOL_VERSION}"),
     ] {
-        rdata.push(pair.len().min(255) as u8);
-        rdata.extend_from_slice(&pair.as_bytes()[..pair.len().min(255)]);
+        let pair = truncate_bytes(&pair, 255);
+        rdata.push(pair.len() as u8);
+        rdata.extend_from_slice(pair.as_bytes());
     }
     out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
     out.extend_from_slice(&rdata);
@@ -1331,6 +1620,9 @@ fn be32(data: &[u8], pos: usize) -> Result<u32> {
 
 fn decode_record(data: &[u8], mut pos: usize) -> Result<(DnsRecord, usize)> {
     let (name, next) = decode_name(data, pos)?;
+    if name.is_empty() {
+        return Err(NearbyError::Invalid("dns record name empty"));
+    }
     pos = next;
     let rtype = be16(data, pos)?;
     let class = be16(data, pos + 2)?;
@@ -1342,20 +1634,31 @@ fn decode_record(data: &[u8], mut pos: usize) -> Result<(DnsRecord, usize)> {
         return Err(NearbyError::Invalid("dns rdata truncated"));
     }
     let parsed = match rtype {
-        TYPE_PTR => RecordData::Ptr(decode_name(data, rstart)?.0),
+        TYPE_PTR => {
+            let (target, end) = decode_name_bounded(data, rstart, rend)?;
+            if target.is_empty() || end != rend {
+                return Err(NearbyError::Invalid("bad ptr rdata"));
+            }
+            RecordData::Ptr(target)
+        }
         TYPE_SRV => {
             if rdlen < 7 {
                 return Err(NearbyError::Invalid("srv rdata too short"));
             }
+            let port = be16(data, rstart + 4)?;
+            let (target, end) = decode_name_bounded(data, rstart + 6, rend)?;
+            if port == 0 || target.is_empty() || end != rend {
+                return Err(NearbyError::Invalid("bad srv rdata"));
+            }
             RecordData::Srv {
                 priority: be16(data, rstart)?,
                 weight: be16(data, rstart + 2)?,
-                port: be16(data, rstart + 4)?,
-                target: decode_name(data, rstart + 6)?.0,
+                port,
+                target,
             }
         }
         TYPE_TXT => {
-            let mut map = BTreeMap::new();
+            let mut map: BTreeMap<String, String> = BTreeMap::new();
             let mut p = rstart;
             while p < rend {
                 let len = data[p] as usize;
@@ -1363,17 +1666,31 @@ fn decode_record(data: &[u8], mut pos: usize) -> Result<(DnsRecord, usize)> {
                 if p + len > rend {
                     return Err(NearbyError::Invalid("txt string truncated"));
                 }
-                let s = String::from_utf8_lossy(&data[p..p + len]).into_owned();
-                if let Some((k, v)) = s.split_once('=') {
-                    map.insert(k.to_string(), v.to_string());
-                } else {
-                    map.insert(s, String::new());
+                if len == 0 {
+                    return Err(NearbyError::Invalid("txt string empty"));
                 }
+                let s = std::str::from_utf8(&data[p..p + len])
+                    .map_err(|_| NearbyError::Invalid("txt string not utf-8"))?;
+                let (k, v) = match s.split_once('=') {
+                    Some((k, v)) => (k, v),
+                    None => (s, ""),
+                };
+                // Duplicate keys (any case) must not let a later
+                // fp/name/v override the first.
+                if k.is_empty()
+                    || !k.bytes().all(|b| b.is_ascii_graphic() && b != b'=')
+                    || has_control_or_format(v)
+                    || map.keys().any(|existing| existing.eq_ignore_ascii_case(k))
+                {
+                    return Err(NearbyError::Invalid("bad txt string"));
+                }
+                map.insert(k.to_string(), v.to_string());
                 p += len;
             }
             RecordData::Txt(map)
         }
-        TYPE_A if rdlen == 4 => RecordData::A(Ipv4Addr::new(
+        TYPE_A if rdlen != 4 => return Err(NearbyError::Invalid("bad a rdata")),
+        TYPE_A => RecordData::A(Ipv4Addr::new(
             data[rstart],
             data[rstart + 1],
             data[rstart + 2],
@@ -1394,8 +1711,8 @@ fn decode_record(data: &[u8], mut pos: usize) -> Result<(DnsRecord, usize)> {
 }
 
 pub fn decode_packet(data: &[u8]) -> Result<DnsPacket> {
-    if data.len() < 12 {
-        return Err(NearbyError::Invalid("dns packet too short"));
+    if data.len() < 12 || data.len() > 65_535 {
+        return Err(NearbyError::Invalid("dns packet size"));
     }
     let mut packet = DnsPacket {
         id: be16(data, 0)?,
@@ -1406,9 +1723,15 @@ pub fn decode_packet(data: &[u8]) -> Result<DnsPacket> {
     let an = be16(data, 6)? as usize;
     let ns = be16(data, 8)? as usize;
     let ar = be16(data, 10)? as usize;
+    if qd > 256 || an > 256 || ns > 256 || ar > 256 || qd + an + ns + ar > 512 {
+        return Err(NearbyError::Invalid("dns packet counts"));
+    }
     let mut pos = 12;
     for _ in 0..qd {
         let (name, next) = decode_name(data, pos)?;
+        if name.is_empty() {
+            return Err(NearbyError::Invalid("dns question name empty"));
+        }
         pos = next;
         packet.questions.push(DnsQuestion {
             name,
@@ -1430,6 +1753,9 @@ pub fn decode_packet(data: &[u8]) -> Result<DnsPacket> {
         let (rec, next) = decode_record(data, pos)?;
         packet.additionals.push(rec);
         pos = next;
+    }
+    if pos != data.len() {
+        return Err(NearbyError::Invalid("dns packet trailing bytes"));
     }
     Ok(packet)
 }
@@ -1488,6 +1814,17 @@ fn decode_identity(data: &[u8], pos: &mut usize) -> Result<DeviceIdentity> {
     let public_key: [u8; 32] = take(data, pos, 32)?.try_into().unwrap();
     let name = get_str(data, pos)?;
     let platform = get_str(data, pos)?;
+    // The id is derived from the static key (DeviceIdentity::new);
+    // a presented identity whose id names a different key, or
+    // with empty/control name/platform, is not this device.
+    let digest = sha256_once(&public_key);
+    if public_key == [0u8; 32]
+        || id != digest[..16]
+        || !valid_display_field(&name, 128)
+        || !valid_display_field(&platform, 64)
+    {
+        return Err(NearbyError::Invalid("bad device identity"));
+    }
     Ok(DeviceIdentity {
         id,
         name,
@@ -1517,10 +1854,13 @@ pub fn decode_header(data: &[u8]) -> Result<TransferHeader> {
     let sender = decode_identity(data, &mut pos)?;
     let count = be32(data, pos)? as usize;
     pos += 4;
-    if count > 100_000 {
-        return Err(NearbyError::Invalid("too many files"));
+    if count == 0 || count > 100_000 {
+        return Err(NearbyError::Invalid("bad file count"));
     }
-    let mut files = Vec::with_capacity(count);
+    // Capacity bounded by bytes actually present (min record is
+    // name-len + 1 + size + hash), not by the claimed count.
+    let mut files = Vec::with_capacity(count.min((data.len() - pos) / 43 + 1));
+    let mut total_size: u64 = 0;
     for _ in 0..count {
         let name = get_str(data, &mut pos)?;
         let size_bytes = data
@@ -1534,9 +1874,43 @@ pub fn decode_header(data: &[u8]) -> Result<TransferHeader> {
         let mut sha256 = [0u8; 32];
         sha256.copy_from_slice(hash_bytes);
         pos += 32;
+        if safe_file_name(&name)
+            .map(|safe| safe != name)
+            .unwrap_or(true)
+        {
+            return Err(NearbyError::Invalid("unsafe file name"));
+        }
+        total_size = total_size
+            .checked_add(size)
+            .ok_or(NearbyError::Invalid("transfer size overflow"))?;
         files.push(FileMeta { name, size, sha256 });
     }
+    if pos != data.len() {
+        return Err(NearbyError::Invalid("header trailing bytes"));
+    }
     Ok(TransferHeader { sender, files })
+}
+
+/// Validate a header however it was constructed (decoded or
+/// built by a caller): non-empty, bounded count, safe names,
+/// and a total size that cannot overflow progress accounting.
+fn validate_header(header: &TransferHeader) -> Result<u64> {
+    if header.files.is_empty() || header.files.len() > 100_000 {
+        return Err(NearbyError::Invalid("bad file count"));
+    }
+    let mut total: u64 = 0;
+    for meta in &header.files {
+        if safe_file_name(&meta.name)
+            .map(|safe| safe != meta.name)
+            .unwrap_or(true)
+        {
+            return Err(NearbyError::Invalid("unsafe file name"));
+        }
+        total = total
+            .checked_add(meta.size)
+            .ok_or(NearbyError::Invalid("transfer size overflow"))?;
+    }
+    Ok(total)
 }
 
 // ---------- Framing ----------
@@ -1557,13 +1931,23 @@ const FRAME_HANDSHAKE_2: u8 = 0x11;
 const FRAME_HANDSHAKE_3: u8 = 0x12;
 
 fn write_raw_frame(stream: &mut TcpStream, kind: u8, payload: &[u8]) -> Result<()> {
+    if payload.len() > MAX_FRAME {
+        return Err(NearbyError::Invalid("frame too large"));
+    }
     stream.write_all(&[PROTOCOL_VERSION, kind])?;
     stream.write_all(&(payload.len() as u32).to_be_bytes())?;
     stream.write_all(payload)?;
     Ok(())
 }
 
-fn read_raw_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>)> {
+/// Read one frame, capping the payload by kind *before*
+/// allocating: an unauthenticated peer cannot force a 64 MiB
+/// allocation with a handshake frame that is 33 bytes by design,
+/// and unknown kinds are refused unread.
+fn read_raw_frame_capped(
+    stream: &mut TcpStream,
+    cap_for_kind: impl Fn(u8) -> Option<usize>,
+) -> Result<(u8, Vec<u8>)> {
     let mut head = [0u8; 6];
     stream.read_exact(&mut head)?;
     if head[0] != PROTOCOL_VERSION {
@@ -1574,12 +1958,23 @@ fn read_raw_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>)> {
         ));
     }
     let len = u32::from_be_bytes([head[2], head[3], head[4], head[5]]) as usize;
-    if len > MAX_FRAME {
+    let cap = cap_for_kind(head[1]).ok_or(NearbyError::Invalid("unknown frame kind"))?;
+    if len > cap.min(MAX_FRAME) {
         return Err(NearbyError::Invalid("frame too large"));
     }
     let mut payload = vec![0u8; len];
     stream.read_exact(&mut payload)?;
     Ok((head[1], payload))
+}
+
+/// Sealed-payload cap per transport frame kind (payload + tag).
+fn transport_frame_cap(kind: u8) -> Option<usize> {
+    match kind {
+        FRAME_HEADER => Some(32 * 1024 * 1024 + 16),
+        FRAME_CHUNK => Some(12 + CHUNK_SIZE + 16),
+        FRAME_DONE | FRAME_ACCEPT | FRAME_REJECT | FRAME_ACK => Some(16),
+        _ => None,
+    }
 }
 
 pub fn encode_chunk(file_index: u32, offset: u64, data: &[u8]) -> Vec<u8> {
@@ -1591,8 +1986,8 @@ pub fn encode_chunk(file_index: u32, offset: u64, data: &[u8]) -> Vec<u8> {
 }
 
 pub fn decode_chunk(payload: &[u8]) -> Result<(u32, u64, &[u8])> {
-    if payload.len() < 12 {
-        return Err(NearbyError::Invalid("chunk too short"));
+    if payload.len() < 12 || payload.len() > 12 + CHUNK_SIZE {
+        return Err(NearbyError::Invalid("bad chunk size"));
     }
     let idx = be32(payload, 0)?;
     let offset = u64::from_be_bytes(payload[4..12].try_into().unwrap());
@@ -2056,6 +2451,10 @@ impl SecureChannel {
     }
 
     pub fn send_frame(&mut self, kind: u8, payload: &[u8]) -> Result<()> {
+        let cap = transport_frame_cap(kind).ok_or(NearbyError::Invalid("unknown frame kind"))?;
+        if payload.len() + 16 > cap {
+            return Err(NearbyError::Invalid("frame too large"));
+        }
         let ciphertext_len = payload.len() + 16;
         let aad = Self::frame_aad(kind, ciphertext_len);
         let sealed = chacha20_poly1305_encrypt(
@@ -2072,7 +2471,7 @@ impl SecureChannel {
     }
 
     pub fn recv_frame(&mut self) -> Result<(u8, Vec<u8>)> {
-        let (kind, sealed) = read_raw_frame(&mut self.stream)?;
+        let (kind, sealed) = read_raw_frame_capped(&mut self.stream, transport_frame_cap)?;
         let aad = Self::frame_aad(kind, sealed.len());
         let payload = chacha20_poly1305_decrypt(
             &self.recv_key,
@@ -2106,7 +2505,11 @@ pub fn initiator_handshake(
     // passive capture anything to guess against offline.
     let (pake, pake_payload) = PakeInitiator::start(pin)?;
     write_raw_frame(&mut stream, FRAME_PAKE_1, &pake_payload)?;
-    let (kind, pake_reply) = read_raw_frame(&mut stream)?;
+    let (kind, pake_reply) = read_raw_frame_capped(&mut stream, |kind| match kind {
+        FRAME_PAKE_2 => Some(64),
+        FRAME_REJECT => Some(0),
+        _ => None,
+    })?;
     if kind == FRAME_REJECT {
         return Err(NearbyError::Rejected);
     }
@@ -2136,7 +2539,11 @@ pub fn initiator_handshake(
     write_raw_frame(&mut stream, FRAME_HANDSHAKE_1, &msg1)?;
 
     // <- e, ee, s, es
-    let (kind, msg2) = read_raw_frame(&mut stream)?;
+    let (kind, msg2) = read_raw_frame_capped(&mut stream, |kind| match kind {
+        FRAME_HANDSHAKE_2 => Some(1024),
+        FRAME_REJECT => Some(0),
+        _ => None,
+    })?;
     if kind == FRAME_REJECT {
         return Err(NearbyError::Rejected);
     }
@@ -2155,6 +2562,9 @@ pub fn initiator_handshake(
     let identity_bytes = state.decrypt_and_hash(&msg2[80..])?;
     let mut pos = 0;
     let remote_identity = decode_identity(&identity_bytes, &mut pos)?;
+    if pos != identity_bytes.len() {
+        return Err(NearbyError::Handshake("identity trailing bytes"));
+    }
     if remote_identity.public_key != rs_public {
         return Err(NearbyError::Handshake("identity does not match static key"));
     }
@@ -2288,7 +2698,10 @@ fn responder_handshake_inner(
     // there is no trial-decryption with a PAKE, and trying the
     // other secret would give an attacker two guesses per
     // connection instead of one.
-    let (kind, pake_payload) = read_raw_frame(stream)?;
+    let (kind, pake_payload) = read_raw_frame_capped(stream, |kind| match kind {
+        FRAME_PAKE_1 => Some(33),
+        _ => None,
+    })?;
     if kind != FRAME_PAKE_1 || pake_payload.len() != 33 {
         return Err(NearbyError::Handshake("unexpected PAKE message"));
     }
@@ -2301,7 +2714,11 @@ fn responder_handshake_inner(
     write_raw_frame(stream, FRAME_PAKE_2, &pake_reply)?;
 
     // <- psk, e, cA
-    let (kind, msg1) = read_raw_frame(stream)?;
+    let (kind, msg1) = read_raw_frame_capped(stream, |kind| match kind {
+        FRAME_HANDSHAKE_1 => Some(32 + 16 + 32),
+        FRAME_REJECT => Some(0),
+        _ => None,
+    })?;
     if kind != FRAME_HANDSHAKE_1 || msg1.len() != 32 + 16 + 32 {
         return Err(NearbyError::Handshake("unexpected handshake message"));
     }
@@ -2327,7 +2744,10 @@ fn responder_handshake_inner(
     write_raw_frame(stream, FRAME_HANDSHAKE_2, &msg2)?;
 
     // <- s, se
-    let (kind, msg3) = read_raw_frame(stream)?;
+    let (kind, msg3) = read_raw_frame_capped(stream, |kind| match kind {
+        FRAME_HANDSHAKE_3 => Some(1024),
+        _ => None,
+    })?;
     if kind != FRAME_HANDSHAKE_3 || msg3.len() < 48 + 16 {
         return Err(NearbyError::Handshake("unexpected handshake message"));
     }
@@ -2339,6 +2759,9 @@ fn responder_handshake_inner(
     let identity_bytes = state.decrypt_and_hash(&msg3[48..])?;
     let mut pos = 0;
     let remote_identity = decode_identity(&identity_bytes, &mut pos)?;
+    if pos != identity_bytes.len() {
+        return Err(NearbyError::Handshake("identity trailing bytes"));
+    }
     if remote_identity.public_key != rs_public {
         return Err(NearbyError::Handshake("identity does not match static key"));
     }
@@ -2407,6 +2830,9 @@ fn send_files_inner(
     paths: &[PathBuf],
     control: Option<&TransferControl>,
 ) -> Result<()> {
+    if paths.is_empty() || paths.len() > 100_000 {
+        return Err(NearbyError::Invalid("bad file count"));
+    }
     let mut files = Vec::new();
     for path in paths {
         let (sha256, size) = hash_file(path)?;
@@ -2416,13 +2842,16 @@ fn send_files_inner(
             .ok_or(NearbyError::Invalid("path has no file name"))?;
         files.push(FileMeta { name, size, sha256 });
     }
-    if let Some(c) = control {
-        c.set_totals(files.iter().map(|f| f.size).sum(), files.len());
-    }
     let header = TransferHeader {
         sender: local.device.clone(),
         files,
     };
+    // Refuse locally what the receiver must refuse (unsafe name,
+    // size overflow) instead of a false-ready send.
+    let total = validate_header(&header)?;
+    if let Some(c) = control {
+        c.set_totals(total, header.files.len());
+    }
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
     stream.set_read_timeout(Some(Duration::from_secs(120)))?;
     let mut channel = initiator_handshake(stream, local, pin)?;
@@ -2453,11 +2882,19 @@ fn send_files_inner(
             if n == 0 {
                 break;
             }
+            // File grew since hashing: sending more than the
+            // header declared would fail receiver verification.
+            if offset + n as u64 > header.files[idx].size {
+                return Err(NearbyError::Invalid("file changed during send"));
+            }
             channel.send_frame(FRAME_CHUNK, &encode_chunk(idx as u32, offset, &buf[..n]))?;
             offset += n as u64;
             if let Some(c) = control {
                 c.add_bytes(n as u64);
             }
+        }
+        if offset != header.files[idx].size {
+            return Err(NearbyError::Invalid("file changed during send"));
         }
         if let Some(c) = control {
             c.file_done();
@@ -2471,13 +2908,49 @@ fn send_files_inner(
     Ok(())
 }
 
+/// A received file name must already be a plain basename: path
+/// separators are refused, not stripped (stripping silently
+/// renames `../../x` to `x`), as are control/format characters,
+/// Windows-reserved stems and trailing dot/space, and names over
+/// the 255-byte filesystem limit.
 fn safe_file_name(name: &str) -> Result<String> {
-    let base = name.replace('\\', "/");
-    let base = base.rsplit('/').next().unwrap_or("");
-    if base.is_empty() || base == "." || base == ".." {
+    let stem = name.split('.').next().unwrap_or("");
+    let reserved = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if name.is_empty()
+        || name.len() > 255
+        || name.trim() != name
+        || name.ends_with(['.', ' '])
+        || name.contains(['/', '\\', '<', '>', ':', '"', '|', '?', '*'])
+        || has_control_or_format(name)
+        || reserved
+    {
         return Err(NearbyError::Invalid("unsafe file name"));
     }
-    Ok(base.to_string())
+    Ok(name.to_string())
 }
 
 /// Accept one incoming transfer on `listener`: run the encrypted
@@ -2541,29 +3014,66 @@ fn receive_files_inner(
     dest: &Path,
     control: Option<&TransferControl>,
 ) -> Result<Vec<PathBuf>> {
+    // The header sender must be exactly the identity authenticated
+    // in the handshake — not merely the same key under a
+    // trusted-sounding name (the accept prompt and trust store
+    // read the header).
+    if header.sender != *channel.remote_identity() {
+        let _ = channel.send_frame(FRAME_REJECT, &[]);
+        return Err(NearbyError::Handshake(
+            "header sender is not the handshake peer",
+        ));
+    }
+    let total = validate_header(header)?;
     if let Some(c) = control {
-        c.set_totals(
-            header.files.iter().map(|f| f.size).sum(),
-            header.files.len(),
-        );
+        c.set_totals(total, header.files.len());
         if let Some(first) = header.files.first() {
             c.set_current(&first.name);
         }
     }
     let _ = channel.set_read_timeout(Some(Duration::from_secs(3600)));
     fs::create_dir_all(dest)?;
-    // Prepare output files (sanitized names, unique-ified).
+    // Prepare output files with create_new: an existing entry —
+    // including a dangling symlink, which `exists()` misses — is
+    // never truncated or written through; the name is uniquified.
+    // Any preparation failure removes files already created.
     let mut outputs: Vec<(PathBuf, fs::File, Sha256, u64)> = Vec::new();
-    for meta in &header.files {
-        let name = safe_file_name(&meta.name)?;
-        let mut path = dest.join(&name);
-        let mut n = 1;
-        while path.exists() {
-            path = dest.join(format!("{name} ({n})"));
-            n += 1;
+    let prepare = |outputs: &mut Vec<(PathBuf, fs::File, Sha256, u64)>| -> Result<()> {
+        for meta in &header.files {
+            let name = safe_file_name(&meta.name)?;
+            let mut created = None;
+            for n in 0..10_000u32 {
+                let candidate = if n == 0 {
+                    name.clone()
+                } else {
+                    let suffix = format!(" ({n})");
+                    format!("{}{suffix}", truncate_bytes(&name, 255 - suffix.len()))
+                };
+                let path = dest.join(&candidate);
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    Ok(file) => {
+                        created = Some((path, file));
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(NearbyError::Io(e)),
+                }
+            }
+            let (path, file) =
+                created.ok_or(NearbyError::Invalid("cannot uniquify received file name"))?;
+            outputs.push((path, file, Sha256::new(), 0));
         }
-        let file = fs::File::create(&path)?;
-        outputs.push((path, file, Sha256::new(), 0));
+        Ok(())
+    };
+    if let Err(err) = prepare(&mut outputs) {
+        for (path, ..) in &outputs {
+            let _ = fs::remove_file(path);
+        }
+        return Err(err);
     }
     let result = receive_into(channel, &mut outputs, header, control);
     if let Err(err) = result {
@@ -2572,17 +3082,30 @@ fn receive_files_inner(
         }
         return Err(err);
     }
+    // Verify every file before ACK; a mismatch removes *all*
+    // outputs, not just the mismatched one.
     let mut written = Vec::new();
+    let mut mismatch: Option<String> = None;
     for (i, (path, file, hasher, received)) in outputs.into_iter().enumerate() {
         drop(file);
         let meta = &header.files[i];
         if received != meta.size || hasher.finalize() != meta.sha256 {
-            let _ = fs::remove_file(&path);
-            return Err(NearbyError::HashMismatch(meta.name.clone()));
+            mismatch = Some(meta.name.clone());
         }
         written.push(path);
     }
-    channel.send_frame(FRAME_ACK, &[])?;
+    if let Some(name) = mismatch {
+        for path in &written {
+            let _ = fs::remove_file(path);
+        }
+        return Err(NearbyError::HashMismatch(name));
+    }
+    if let Err(err) = channel.send_frame(FRAME_ACK, &[]) {
+        for path in &written {
+            let _ = fs::remove_file(path);
+        }
+        return Err(err);
+    }
     Ok(written)
 }
 
@@ -2593,7 +3116,7 @@ fn receive_into(
     control: Option<&TransferControl>,
 ) -> Result<()> {
     channel.send_frame(FRAME_ACCEPT, &[])?;
-    let mut completed = vec![false; outputs.len()];
+    let mut completed: Vec<bool> = header.files.iter().map(|f| f.size == 0).collect();
     loop {
         if let Some(c) = control {
             if let Err(err) = c.wait_if_paused() {
@@ -2604,23 +3127,44 @@ fn receive_into(
         let (kind, payload) = channel.recv_frame()?;
         match kind {
             FRAME_CHUNK => {
-                let (idx, _offset, data) = decode_chunk(&payload)?;
+                let (idx, offset, data) = decode_chunk(&payload)?;
                 let slot = outputs
                     .get_mut(idx as usize)
                     .ok_or(NearbyError::Invalid("chunk for unknown file"))?;
+                // Strict sequence: the offset must be exactly the
+                // bytes already received (no replay, reorder, or
+                // gap), and a chunk may not exceed the declared
+                // size — otherwise a peer fills the disk or
+                // appends past the verified length.
+                let declared = header.files[idx as usize].size;
+                if data.is_empty() || offset != slot.3 || slot.3 + data.len() as u64 > declared {
+                    return Err(NearbyError::Invalid("chunk out of sequence"));
+                }
                 slot.1.write_all(data)?;
                 slot.2.update(data);
                 slot.3 += data.len() as u64;
-                if let Some(c) = control {
-                    c.add_bytes(data.len() as u64);
-                    c.set_current(&header.files[idx as usize].name);
-                    if slot.3 >= header.files[idx as usize].size && !completed[idx as usize] {
-                        completed[idx as usize] = true;
+                if slot.3 == declared && !completed[idx as usize] {
+                    completed[idx as usize] = true;
+                    if let Some(c) = control {
                         c.file_done();
                     }
                 }
+                if let Some(c) = control {
+                    c.add_bytes(data.len() as u64);
+                    c.set_current(&header.files[idx as usize].name);
+                }
             }
-            FRAME_DONE => return Ok(()),
+            FRAME_DONE => {
+                if !payload.is_empty()
+                    || outputs
+                        .iter()
+                        .zip(&header.files)
+                        .any(|(slot, meta)| slot.3 != meta.size)
+                {
+                    return Err(NearbyError::Invalid("done before transfer complete"));
+                }
+                return Ok(());
+            }
             _ => return Err(NearbyError::Invalid("unexpected frame")),
         }
     }
@@ -2768,7 +3312,7 @@ mod tests {
             let (kind, payload) = channel.recv_frame().unwrap();
             assert_eq!(kind, FRAME_HEADER);
             assert_eq!(payload, b"secret header");
-            channel.send_frame(FRAME_ACK, b"ok").unwrap();
+            channel.send_frame(FRAME_ACK, b"").unwrap();
             channel
         });
         let sender_id = LocalIdentity::generate("Sender").unwrap();
@@ -2779,7 +3323,7 @@ mod tests {
         assert_eq!(channel.remote_identity().name, "Receiver");
         channel.send_frame(FRAME_HEADER, b"secret header").unwrap();
         let (kind, payload) = channel.recv_frame().unwrap();
-        assert_eq!((kind, payload.as_slice()), (FRAME_ACK, b"ok".as_slice()));
+        assert_eq!((kind, payload.as_slice()), (FRAME_ACK, b"".as_slice()));
 
         let responder_channel = responder.join().unwrap();
         assert_eq!(responder_channel.remote_static(), sender_public);
@@ -3519,4 +4063,544 @@ mod tests {
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);
     }
+
+    #[test]
+    fn proof32_trust_store_canonical_escapes_and_utf8() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-nearby-proof32-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trusted.tsv");
+        let key = "ab".repeat(32);
+        // Non-canonical escapes (%2F, lowercase), bad header,
+        // non-0/1 auto-accept, non-canonical timestamps and
+        // duplicate keys must not mint trusted devices.
+        for text in [
+            format!("crabby-trusted-devices v1\n{key}\t1\t1\t2\tbad%2Fname\tlinux\n"),
+            format!("crabby-trusted-devices v1\n{key}\t1\t1\t2\tbad%0aname\tlinux\n"),
+            format!("foreign header\n{key}\t1\t1\t2\tname\tlinux\n"),
+            format!("crabby-trusted-devices v1\n{key}\tyes\t1\t2\tname\tlinux\n"),
+            format!("crabby-trusted-devices v1\n{key}\t1\t+1\t2\tname\tlinux\n"),
+        ] {
+            fs::write(&path, &text).unwrap();
+            assert!(
+                TrustStore::load(&path).unwrap().devices().is_empty(),
+                "{text:?}"
+            );
+        }
+        fs::write(&path, format!("crabby-trusted-devices v1\n{key}\t1\t1\t2\tfirst\tlinux\n{key}\t0\t1\t2\tsecond\tlinux\n")).unwrap();
+        let store = TrustStore::load(&path).unwrap();
+        assert_eq!(store.devices().len(), 1);
+        assert_eq!(store.devices()[0].name, "first");
+        // Non-ASCII names survive save/load byte-exact.
+        let mut store = TrustStore::load(&path).unwrap();
+        store.devices[0].name = "café-☕".into();
+        store.save().unwrap();
+        assert_eq!(
+            TrustStore::load(&path).unwrap().devices()[0].name,
+            "café-☕"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+    // ---- proof46 seeded hostile/false-ready regressions ----
+    #[test]
+    fn proof46_pairing_payload_strict_canonical() {
+        let good = "crabby-share://pair?v=3&name=Receiver&fp=3f9a-c41d-77e0-1b2c&pin=123456&addr=192.168.1.42:48123";
+        assert!(parse_pairing_payload(good).is_some());
+        for bad in [
+            // duplicate keys: appended values must not override fp/secret/addr
+            "crabby-share://pair?v=3&name=Receiver&fp=3f9a-c41d-77e0-1b2c&pin=123456&fp=0000-0000-0000-0000",
+            "crabby-share://pair?v=3&name=Receiver&fp=3f9a-c41d-77e0-1b2c&pin=123456&pin=999999",
+            "crabby-share://pair?v=3&name=Receiver&fp=3f9a-c41d-77e0-1b2c&pin=123456&addr=10.0.0.1:1&addr=10.0.0.2:2",
+            // version missing / downgraded / duplicated, unknown keys, empty pair
+            "crabby-share://pair?name=Receiver&fp=3f9a-c41d-77e0-1b2c&pin=123456",
+            "crabby-share://pair?v=2&name=Receiver&fp=3f9a-c41d-77e0-1b2c&pin=123456",
+            "crabby-share://pair?v=3&v=3&name=Receiver&fp=3f9a-c41d-77e0-1b2c&pin=123456",
+            "crabby-share://pair?v=3&name=Receiver&fp=3f9a-c41d-77e0-1b2c&pin=123456&admin=1",
+            "crabby-share://pair?v=3&name=Receiver&fp=3f9a-c41d-77e0-1b2c&pin=123456&",
+            // both secrets, malformed secrets / fingerprint / name / addr
+            "crabby-share://pair?v=3&name=Receiver&fp=3f9a-c41d-77e0-1b2c&pin=123456&tok=ct1_0123456789abcdef0123456789abcdef",
+            "crabby-share://pair?v=3&name=Receiver&fp=3f9a-c41d-77e0-1b2c&pin=12345",
+            "crabby-share://pair?v=3&name=Receiver&fp=3f9a-c41d-77e0-1b2c&tok=ct1_0123456789ABCDEF0123456789ABCDEF",
+            "crabby-share://pair?v=3&name=Receiver&fp=3F9A-C41D-77E0-1B2C&pin=123456",
+            "crabby-share://pair?v=3&name=&fp=3f9a-c41d-77e0-1b2c&pin=123456",
+            "crabby-share://pair?v=3&name=Rece%0Aiver&fp=3f9a-c41d-77e0-1b2c&pin=123456",
+            "crabby-share://pair?v=3&name=Receiver&fp=3f9a-c41d-77e0-1b2c&pin=123456&addr=192.168.1.42:0",
+            "crabby-share://pair?v=3&name=Receiver&fp=3f9a-c41d-77e0-1b2c&pin=123456&addr=192.168.1.42:048123",
+            // non-canonical percent escapes / plus-as-space / lossy utf8
+            "crabby-share://pair?v=3&name=Rece%69ver&fp=3f9a-c41d-77e0-1b2c&pin=123456",
+            "crabby-share://pair?v=3&name=My+PC&fp=3f9a-c41d-77e0-1b2c&pin=123456",
+            "crabby-share://pair?v=3&name=%FF&fp=3f9a-c41d-77e0-1b2c&pin=123456",
+            "crabby-share://pair?v=3&name=Receiver%2&fp=3f9a-c41d-77e0-1b2c&pin=123456",
+        ] {
+            assert!(parse_pairing_payload(bad).is_none(), "{bad}");
+        }
+        assert!(parse_pairing_payload(&format!("{good}&name={}", "x".repeat(4096))).is_none());
+    }
+
+    #[test]
+    fn proof46_dns_strict_records() {
+        let mut trailing = encode_discovery_query();
+        trailing.push(0);
+        assert!(decode_packet(&trailing).is_err(), "trailing junk");
+        // Duplicate TXT keys: last fp must not override the first.
+        let mut pkt = Vec::new();
+        encode_dns_header(&mut pkt, 0, 0x8400, 0, 1, 0, 0);
+        encode_name(&mut pkt, "inst._crabby-share._tcp.local");
+        pkt.extend_from_slice(&TYPE_TXT.to_be_bytes());
+        pkt.extend_from_slice(&CLASS_IN.to_be_bytes());
+        pkt.extend_from_slice(&120u32.to_be_bytes());
+        let mut rdata = Vec::new();
+        for s in ["fp=aaaa-aaaa-aaaa-aaaa", "fp=bbbb-bbbb-bbbb-bbbb"] {
+            rdata.push(s.len() as u8);
+            rdata.extend_from_slice(s.as_bytes());
+        }
+        pkt.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(&rdata);
+        assert!(decode_packet(&pkt).is_err(), "duplicate TXT fp");
+        // PTR rdata name must stay inside rdlen.
+        let mut pkt = Vec::new();
+        encode_dns_header(&mut pkt, 0, 0x8400, 0, 1, 0, 0);
+        encode_name(&mut pkt, "x.local");
+        pkt.extend_from_slice(&TYPE_PTR.to_be_bytes());
+        pkt.extend_from_slice(&CLASS_IN.to_be_bytes());
+        pkt.extend_from_slice(&120u32.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&[3, b'a', b'b', b'c', 0]);
+        assert!(decode_packet(&pkt).is_err(), "PTR name overruns rdata");
+        // Lossy/control label bytes and oversized names.
+        let mut pkt = Vec::new();
+        encode_dns_header(&mut pkt, 0, 0, 1, 0, 0, 0);
+        pkt.extend_from_slice(&[2, 0xff, 0x01, 0]);
+        pkt.extend_from_slice(&TYPE_PTR.to_be_bytes());
+        pkt.extend_from_slice(&CLASS_IN.to_be_bytes());
+        assert!(decode_packet(&pkt).is_err(), "lossy label");
+        let mut pkt = Vec::new();
+        encode_dns_header(&mut pkt, 0, 0, 1, 0, 0, 0);
+        for _ in 0..5 {
+            pkt.push(63);
+            pkt.extend_from_slice(&[b'a'; 63]);
+        }
+        pkt.push(0);
+        pkt.extend_from_slice(&TYPE_PTR.to_be_bytes());
+        pkt.extend_from_slice(&CLASS_IN.to_be_bytes());
+        assert!(decode_packet(&pkt).is_err(), "name over 255");
+        // A record with rdlen != 4 is malformed, not Other.
+        let mut pkt = Vec::new();
+        encode_dns_header(&mut pkt, 0, 0x8400, 0, 1, 0, 0);
+        encode_name(&mut pkt, "host.local");
+        pkt.extend_from_slice(&TYPE_A.to_be_bytes());
+        pkt.extend_from_slice(&CLASS_IN.to_be_bytes());
+        pkt.extend_from_slice(&120u32.to_be_bytes());
+        pkt.extend_from_slice(&5u16.to_be_bytes());
+        pkt.extend_from_slice(&[127, 0, 0, 1, 9]);
+        assert!(decode_packet(&pkt).is_err(), "A rdlen 5");
+    }
+
+    #[test]
+    fn proof46_header_and_identity_strict() {
+        let sender = LocalIdentity::generate("Laptop").unwrap().device;
+        let meta = |name: &str, size: u64| FileMeta {
+            name: name.into(),
+            size,
+            sha256: [9u8; 32],
+        };
+        let good = TransferHeader {
+            sender: sender.clone(),
+            files: vec![meta("a.txt", 3)],
+        };
+        assert!(decode_header(&encode_header(&good)).is_ok());
+        let mut trailing = encode_header(&good);
+        trailing.push(0);
+        assert!(decode_header(&trailing).is_err(), "trailing junk");
+        for files in [
+            vec![],
+            vec![meta("a.bin", u64::MAX), meta("b.bin", 1)],
+            vec![meta("../evil.txt", 1)],
+            vec![meta("dir/evil.txt", 1)],
+            vec![meta("dir\\evil.txt", 1)],
+            vec![meta("CON", 1)],
+            vec![meta("a.txt ", 1)],
+            vec![meta("a:b.txt", 1)],
+            vec![meta("bad\u{202e}txt", 1)],
+            vec![meta(&"x".repeat(256), 1)],
+        ] {
+            let h = TransferHeader {
+                sender: sender.clone(),
+                files,
+            };
+            assert!(decode_header(&encode_header(&h)).is_err(), "{h:?}");
+        }
+        // Identity id must be bound to the public key; names canonical.
+        let mut bad_id = sender.clone();
+        bad_id.id = [0u8; 16];
+        let h = TransferHeader {
+            sender: bad_id,
+            files: vec![meta("a.txt", 1)],
+        };
+        assert!(
+            decode_header(&encode_header(&h)).is_err(),
+            "id/key mismatch"
+        );
+        for name in ["", "bad\nname", "bad\u{202e}name"] {
+            let mut s = sender.clone();
+            s.name = name.into();
+            let h = TransferHeader {
+                sender: s,
+                files: vec![meta("a.txt", 1)],
+            };
+            assert!(
+                decode_header(&encode_header(&h)).is_err(),
+                "sender name {name:?}"
+            );
+        }
+        assert!(decode_chunk(&encode_chunk(0, 0, &vec![0u8; CHUNK_SIZE + 1])).is_err());
+    }
+
+    #[test]
+    fn proof46_receive_chunk_state_machine_and_cleanup() {
+        // Each scenario: (files, frames after ACCEPT, expect dest empty)
+        let sender = LocalIdentity::generate("Sender").unwrap();
+        let scenarios: Vec<(Vec<FileMeta>, Vec<(u8, Vec<u8>)>)> = vec![
+            // replayed offset: hash matches the appended bytes, still reject
+            (
+                vec![FileMeta {
+                    name: "a.bin".into(),
+                    size: 6,
+                    sha256: sha256_once(b"abcabc"),
+                }],
+                vec![
+                    (FRAME_CHUNK, encode_chunk(0, 0, b"abc")),
+                    (FRAME_CHUNK, encode_chunk(0, 0, b"abc")),
+                    (FRAME_DONE, vec![]),
+                ],
+            ),
+            // chunk larger than declared size
+            (
+                vec![FileMeta {
+                    name: "a.bin".into(),
+                    size: 3,
+                    sha256: sha256_once(b"abcdef"),
+                }],
+                vec![
+                    (FRAME_CHUNK, encode_chunk(0, 0, b"abcdef")),
+                    (FRAME_DONE, vec![]),
+                ],
+            ),
+            // DONE before completion; first file complete must also be removed
+            (
+                vec![
+                    FileMeta {
+                        name: "a.bin".into(),
+                        size: 3,
+                        sha256: sha256_once(b"abc"),
+                    },
+                    FileMeta {
+                        name: "b.bin".into(),
+                        size: 3,
+                        sha256: sha256_once(b"xyz"),
+                    },
+                ],
+                vec![
+                    (FRAME_CHUNK, encode_chunk(0, 0, b"abc")),
+                    (FRAME_DONE, vec![]),
+                ],
+            ),
+            // DONE with trailing payload
+            (
+                vec![FileMeta {
+                    name: "a.bin".into(),
+                    size: 0,
+                    sha256: sha256_once(b""),
+                }],
+                vec![(FRAME_DONE, b"junk".to_vec())],
+            ),
+        ];
+        for (i, (files, frames)) in scenarios.into_iter().enumerate() {
+            let dst = tempdir(&format!("proof46-recv-{i}"));
+            let header = TransferHeader {
+                sender: sender.device.clone(),
+                files,
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let receiver_id = LocalIdentity::generate("Receiver").unwrap();
+            let dst2 = dst.clone();
+            let join = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut channel = responder_handshake(stream, &receiver_id, "123456").unwrap();
+                receive_files(&mut channel, &header, &dst2, None)
+            });
+            let stream = TcpStream::connect(addr).unwrap();
+            let mut channel = initiator_handshake(stream, &sender, "123456").unwrap();
+            let (kind, payload) = channel.recv_frame().unwrap();
+            assert_eq!((kind, payload.len()), (FRAME_ACCEPT, 0), "scenario {i}");
+            for (kind, payload) in frames {
+                let _ = channel.send_frame(kind, &payload);
+            }
+            let _ = channel.set_read_timeout(Some(Duration::from_secs(5)));
+            assert!(
+                !matches!(channel.recv_frame(), Ok((FRAME_ACK, _))),
+                "scenario {i} was ACKed"
+            );
+            drop(channel);
+            assert!(join.join().unwrap().is_err(), "scenario {i} must fail");
+            assert_eq!(
+                fs::read_dir(&dst).unwrap().count(),
+                0,
+                "scenario {i} left outputs"
+            );
+            let _ = fs::remove_dir_all(&dst);
+        }
+    }
+
+    #[test]
+    fn proof46_receive_rejects_header_sender_mismatch_and_prep_leak() {
+        let sender = LocalIdentity::generate("Sender").unwrap();
+        // Header claims a different (trusted-sounding) name than the
+        // authenticated handshake identity, same key.
+        let mut claimed = sender.device.clone();
+        claimed.name = "Trusted-PC".into();
+        for (i, files) in [
+            vec![FileMeta {
+                name: "a.bin".into(),
+                size: 0,
+                sha256: sha256_once(b""),
+            }],
+            vec![
+                FileMeta {
+                    name: "good.bin".into(),
+                    size: 0,
+                    sha256: sha256_once(b""),
+                },
+                FileMeta {
+                    name: "".into(),
+                    size: 0,
+                    sha256: sha256_once(b""),
+                },
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dst = tempdir(&format!("proof46-mismatch-{i}"));
+            let header = TransferHeader {
+                sender: if i == 0 {
+                    claimed.clone()
+                } else {
+                    sender.device.clone()
+                },
+                files,
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let receiver_id = LocalIdentity::generate("Receiver").unwrap();
+            let dst2 = dst.clone();
+            let join = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut channel = responder_handshake(stream, &receiver_id, "123456").unwrap();
+                receive_files(&mut channel, &header, &dst2, None)
+            });
+            let stream = TcpStream::connect(addr).unwrap();
+            let mut channel = initiator_handshake(stream, &sender, "123456").unwrap();
+            let _ = channel.set_read_timeout(Some(Duration::from_secs(5)));
+            assert!(
+                !matches!(channel.recv_frame(), Ok((FRAME_ACCEPT, _))),
+                "case {i} was ACCEPTed"
+            );
+            drop(channel);
+            assert!(join.join().unwrap().is_err(), "case {i}");
+            assert_eq!(
+                fs::read_dir(&dst).unwrap().count(),
+                0,
+                "case {i} left outputs"
+            );
+            let _ = fs::remove_dir_all(&dst);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof46_receive_dangling_symlink_not_followed() {
+        let sender = LocalIdentity::generate("Sender").unwrap();
+        let dst = tempdir("proof46-symlink-dst");
+        let outside = tempdir("proof46-symlink-outside");
+        let victim = outside.join("victim.bin");
+        std::os::unix::fs::symlink(&victim, dst.join("a.bin")).unwrap();
+        let header = TransferHeader {
+            sender: sender.device.clone(),
+            files: vec![FileMeta {
+                name: "a.bin".into(),
+                size: 3,
+                sha256: sha256_once(b"abc"),
+            }],
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let receiver_id = LocalIdentity::generate("Receiver").unwrap();
+        let dst2 = dst.clone();
+        let join = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut channel = responder_handshake(stream, &receiver_id, "123456").unwrap();
+            receive_files(&mut channel, &header, &dst2, None)
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut channel = initiator_handshake(stream, &sender, "123456").unwrap();
+        assert_eq!(channel.recv_frame().unwrap().0, FRAME_ACCEPT);
+        channel
+            .send_frame(FRAME_CHUNK, &encode_chunk(0, 0, b"abc"))
+            .unwrap();
+        channel.send_frame(FRAME_DONE, &[]).unwrap();
+        assert_eq!(channel.recv_frame().unwrap().0, FRAME_ACK);
+        let written = join.join().unwrap().unwrap();
+        assert!(!victim.exists(), "wrote through dangling symlink");
+        assert_eq!(written.len(), 1);
+        assert_eq!(fs::read(&written[0]).unwrap(), b"abc");
+        let _ = fs::remove_dir_all(&dst);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn proof46_pin_attempt_replay_and_secret_canonical() {
+        let now = Instant::now();
+        let mut guard = PinGuard::at(
+            "123456".into(),
+            now,
+            Duration::from_secs(600),
+            5,
+            Duration::from_secs(300),
+        );
+        let attempt = guard.begin_attempt(now).unwrap();
+        guard.complete_attempt(attempt, false, now).unwrap();
+        assert_eq!(guard.failures(), 1);
+        // Replaying the same attempt as a success must not clear failures.
+        assert!(guard.complete_attempt(attempt, true, now).is_err());
+        assert_eq!(guard.failures(), 1);
+        assert_eq!(guard.in_flight(), 0);
+        // Uppercase token / control PIN are not canonical secrets.
+        assert!(PakeInitiator::start(&format!("ct1_{}", "AB".repeat(16))).is_err());
+        assert!(PakeInitiator::start("12345\n").is_err());
+    }
+
+    #[test]
+    fn proof46_trust_and_identity_files_fail_closed() {
+        let dir = tempdir("proof46-trust");
+        let path = dir.join("trusted.tsv");
+        let key = "ab".repeat(32);
+        let key2 = "cd".repeat(32);
+        for text in [
+            // duplicate name (case-insensitive) with a different key
+            format!("crabby-trusted-devices v1\n{key}\t0\t1\t2\tAlice\tlinux\n{key2}\t1\t1\t2\talice\tlinux\n"),
+            format!("crabby-trusted-devices v1\n{key}\t1\t5\t2\tAlice\tlinux\n"), // first > last
+            format!("crabby-trusted-devices v1\n{key}\t1\t1\t2\t\tlinux\n"),      // empty name
+            format!("crabby-trusted-devices v1\n{}\t1\t1\t2\tAlice\tlinux\n", "AB".repeat(32)), // non-canonical hex
+        ] {
+            fs::write(&path, &text).unwrap();
+            let store = TrustStore::load(&path).unwrap();
+            assert_eq!(store.devices().len(), if text.contains(&key2) { 1 } else { 0 }, "{text:?}");
+            assert!(store.devices().iter().all(|d| !d.auto_accept), "{text:?}");
+        }
+        // Corrupt (non-UTF8) identity file must not be overwritten.
+        let id_path = dir.join("identity.hex");
+        fs::write(&id_path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(LocalIdentity::load_or_create("PC", &id_path).is_err());
+        assert_eq!(fs::read(&id_path).unwrap(), [0xff, 0xfe, 0x00]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof46_secret_file_symlinks_not_followed() {
+        let dir = tempdir("proof46-secret-links");
+        // Dangling symlink as identity path: must not create the target.
+        let victim = dir.join("victim.hex");
+        let id_path = dir.join("identity.hex");
+        std::os::unix::fs::symlink(&victim, &id_path).unwrap();
+        assert!(LocalIdentity::load_or_create("PC", &id_path).is_err());
+        assert!(!victim.exists());
+        // Predictable trust-store tmp symlink must not clobber its target.
+        let trust_path = dir.join("trusted.tsv");
+        let tmp_victim = dir.join("tmp-victim.txt");
+        fs::write(&tmp_victim, "keep me").unwrap();
+        std::os::unix::fs::symlink(&tmp_victim, dir.join("trusted.tmp")).unwrap();
+        let mut store = TrustStore::load(&trust_path).unwrap();
+        let alice = LocalIdentity::generate("Alice-PC").unwrap();
+        store.trust(&alice.device, Some(true)).unwrap();
+        assert_eq!(fs::read_to_string(&tmp_victim).unwrap(), "keep me");
+        assert_eq!(TrustStore::load(&trust_path).unwrap().devices().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof97_canonical_extended_format_set_rejected() {
+        for c in [
+            '\u{034f}',
+            '\u{061c}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180e}',
+            '\u{180f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2065}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{1d17a}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e007f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            assert!(has_control_or_format(&format!("PC{c}x")), "{c:?}");
+            assert!(!valid_display_field(&format!("PC{c}x"), 64), "{c:?}");
+        }
+    }
 }
+
+#[cfg(test)]
+mod proof110_tests {
+    use super::*;
+    #[test]
+    fn proof110_canonical_parity_extra_format_set() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(has_control_or_format(&format!("a{c}b")), "{c:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod chief1725_tests {
+    use super::*;
+    #[test]
+    fn chief1725_display_field_rejects_canonical_format_set() {
+        for c in ['\u{00ad}','\u{034f}','\u{061c}','\u{115f}','\u{1160}','\u{17b4}','\u{180b}','\u{180f}','\u{200b}','\u{2028}','\u{202e}','\u{2065}','\u{2800}','\u{3164}','\u{fe0f}','\u{feff}','\u{ffa0}','\u{fff9}','\u{fffc}','\u{1bca0}','\u{1d173}','\u{e0001}','\u{e0100}','\u{13430}','\u{1343f}','\u{fdd0}','\u{fdef}','\u{fff0}','\u{fff8}','\u{fffe}','\u{ffff}','\u{1fffe}','\u{10ffff}'] {
+            assert!(!valid_display_field(&format!("dev{c}ice"), 64), "{c:?} accepted");
+        }
+    }
+}
+

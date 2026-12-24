@@ -485,6 +485,7 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
     }
     let mut pos = 2usize;
     let mut seen_sof = false;
+    let mut sof_precision = 8u8;
     let mut sof_ids: Vec<u8> = Vec::new();
     let mut seen_sos = false;
     let mut seen_eoi = false;
@@ -617,6 +618,7 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
                             ),
                         );
                     }
+                    sof_precision = body[0];
                     if !matches!(body[0], 8 | 9 | 12) {
                         report.error(
                             "jpeg-bad-sof-precision",
@@ -900,13 +902,18 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
                             } else {
                                 referenced_dht.insert(key);
                                 // DC categories run 0..=11
-                                // outside lossless processes.
+                                // outside lossless processes
+                                // at 8/9-bit precision; 12-bit
+                                // samples reach category 12.
                                 if class == 0 && !lossless {
+                                    let dc_cap = if sof_precision >= 12 { 12 } else { 11 };
                                     if let Some(table) = dht_tables.get(&key) {
-                                        if table[17..].iter().any(|&sym| sym > 11) {
+                                        if table[17..].iter().any(|&sym| sym > dc_cap) {
                                             report.error(
                                                 "jpeg-dht-dc-symbol-range",
-                                                format!("DC Huffman table {id} symbol past 11"),
+                                                format!(
+                                                    "DC Huffman table {id} symbol past {dc_cap}"
+                                                ),
                                             );
                                         }
                                     }
@@ -3498,7 +3505,14 @@ fn tiff_claims_image(data: &[u8]) -> bool {
                     let unit = if big { 8usize } else { 4usize };
                     let inline_cap = if big { 8u64 } else { 4u64 };
                     let value_field = e + if big { 12 } else { 8 };
-                    let base = if n * unit as u64 <= inline_cap {
+                    // Checked: attacker count >= 2^61
+                    // overflowed n*unit (debug panic /
+                    // release wrap to inline). Overflow
+                    // fails closed: claims an image.
+                    let Some(byte_len) = n.checked_mul(unit as u64) else {
+                        return true;
+                    };
+                    let base = if byte_len <= inline_cap {
                         value_field
                     } else if big {
                         usize::try_from(u64v(value_field).unwrap_or(0)).unwrap_or(usize::MAX)

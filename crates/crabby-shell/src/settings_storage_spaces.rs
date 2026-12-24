@@ -18,6 +18,8 @@ pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 /// Smallest disk a pool accepts (1 GiB); below this the metadata
 /// overhead makes pooling pointless and Windows refuses too.
 pub const MIN_DISK_BYTES: u64 = 1 << 30;
+/// Sanity ceiling (1 PiB): larger is corrupt, not capacity.
+pub const MAX_DISK_BYTES: u64 = 1 << 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resiliency {
@@ -168,7 +170,11 @@ pub struct StoragePool {
 
 impl StoragePool {
     pub fn raw_bytes(&self) -> u64 {
-        self.disks.iter().map(|d| d.bytes).sum()
+        // Saturating: forged pub fields must not overflow-panic
+        // or wrap into a smaller plausible capacity.
+        self.disks
+            .iter()
+            .fold(0u64, |acc, d| acc.saturating_add(d.bytes))
     }
 
     /// Usable capacity for a new space of `resiliency`, using the
@@ -205,7 +211,7 @@ impl StoragePool {
                     }
                 }
             })
-            .sum()
+            .fold(0u64, |acc, v| acc.saturating_add(v))
     }
 
     /// Thin spaces promise more than the pool can back today.
@@ -239,6 +245,12 @@ impl StoragePool {
         if !valid_name(&disk.id) {
             return Err(SpacesError::InvalidName(disk.id));
         }
+        if disk.bytes > MAX_DISK_BYTES {
+            return Err(SpacesError::DiskTooSmall {
+                id: disk.id,
+                bytes: disk.bytes,
+            });
+        }
         if disk.bytes < MIN_DISK_BYTES {
             return Err(SpacesError::DiskTooSmall {
                 id: disk.id,
@@ -263,6 +275,12 @@ impl StoragePool {
     }
 
     pub fn add_space(&mut self, space: Space) -> Result<(), SpacesError> {
+        if space.provisioned_bytes > MAX_DISK_BYTES {
+            return Err(SpacesError::ExceedsUsable {
+                want: space.provisioned_bytes,
+                usable: self.usable_bytes(space.resiliency),
+            });
+        }
         if !valid_name(&space.name) {
             return Err(SpacesError::InvalidName(space.name));
         }
@@ -278,11 +296,34 @@ impl StoragePool {
                 have: self.disks.len(),
             });
         }
-        // Fixed provisioning must fit usable capacity outright;
-        // thin may overcommit but the model flags it.
+        // Fixed provisioning must fit usable capacity outright,
+        // cumulatively with existing fixed spaces (proof14:
+        // two individually-fitting fixed mirrors overcommitted
+        // the pool while both reported success); thin may
+        // overcommit but the model flags it.
         if !space.thin {
             let usable = self.usable_bytes(space.resiliency);
-            if space.provisioned_bytes > usable {
+            let n = self.disks.len().max(1) as u64;
+            let raw_of = |s: &Space| match s.resiliency {
+                Resiliency::Simple => s.provisioned_bytes,
+                Resiliency::Mirror => s.provisioned_bytes.saturating_mul(2),
+                Resiliency::Parity => {
+                    if n > 1 {
+                        s.provisioned_bytes.saturating_mul(n) / (n - 1)
+                    } else {
+                        s.provisioned_bytes
+                    }
+                }
+            };
+            let fixed_raw = self
+                .spaces
+                .iter()
+                .filter(|s| !s.thin)
+                .map(raw_of)
+                .fold(0u64, |acc, v| acc.saturating_add(v));
+            if space.provisioned_bytes > usable
+                || fixed_raw.saturating_add(raw_of(&space)) > self.raw_bytes()
+            {
                 return Err(SpacesError::ExceedsUsable {
                     want: space.provisioned_bytes,
                     usable,
@@ -649,5 +690,66 @@ mod integrity_tests {
         let (_, skipped) =
             StorageSpacesSettings::from_text_counted("disk.a=10737418240:healthy:extra\n").unwrap();
         assert_eq!(skipped, 1);
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_disk_bytes_bounded_no_overflow() {
+        let text = "disk.a=18446744073709551615:healthy\ndisk.b=18446744073709551615:healthy\n";
+        let (pool, skipped) = StoragePool::from_text(text).unwrap();
+        assert_eq!(pool.disks.len(), 0, "absurd disk bytes accepted");
+        assert_eq!(skipped, 2);
+        // Forged pub struct must not panic/wrap either.
+        let forged = StoragePool {
+            disks: vec![
+                PoolDisk {
+                    id: "a".into(),
+                    bytes: u64::MAX,
+                    health: DiskHealth::Healthy,
+                },
+                PoolDisk {
+                    id: "b".into(),
+                    bytes: u64::MAX,
+                    health: DiskHealth::Healthy,
+                },
+            ],
+            spaces: vec![],
+        };
+        assert_eq!(forged.raw_bytes(), u64::MAX);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_fixed_spaces_cannot_cumulatively_overcommit() {
+        let mut pool = StoragePool::default();
+        for id in ["a", "b"] {
+            pool.add_disk(PoolDisk {
+                id: id.into(),
+                bytes: 100 << 30,
+                health: DiskHealth::Healthy,
+            })
+            .unwrap();
+        }
+        let space = |name: &str| Space {
+            name: name.into(),
+            resiliency: Resiliency::Mirror,
+            provisioned_bytes: 100 << 30,
+            thin: false,
+        };
+        pool.add_space(space("One")).unwrap();
+        assert!(
+            matches!(
+                pool.add_space(space("Two")),
+                Err(SpacesError::ExceedsUsable { .. })
+            ),
+            "second fixed mirror overcommitted: {:?}",
+            pool.spaces
+        );
     }
 }

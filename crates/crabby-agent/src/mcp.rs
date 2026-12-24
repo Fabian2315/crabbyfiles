@@ -34,7 +34,10 @@
 use std::io::{BufRead, Write};
 
 use crate::host::{Host, SessionId};
-use crate::json::{read_frame_line, Json};
+use crate::json::{
+    frame_trim, is_canonical_confirmation_token, is_display_forgery, read_frame_line,
+    sanitized_reflection, Json,
+};
 
 pub const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 pub const DEFAULT_PROTOCOL: &str = "2025-03-26";
@@ -44,6 +47,41 @@ pub fn tool_name(action_id: &str) -> String {
 }
 pub fn action_id(tool: &str) -> String {
     tool.replace("__", ".")
+}
+
+/// Tool-name grammar: `segment(__segment)+` where each segment
+/// is the grant-grammar segment (`[a-z0-9_]`, 1-64 chars).
+/// Underscores may lead/trail a segment (`clock.add_` is a
+/// well-formed action and must be callable as `clock__add_`),
+/// but `___` is malformed: it is the ambiguous boundary where
+/// an app trailing underscore and a verb leading underscore
+/// encode identically, so neither action is nameable here.
+fn tool_name_well_formed(name: &str) -> bool {
+    let segment = |seg: &str| {
+        !seg.is_empty()
+            && seg.len() <= 64
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    name.len() <= 160 && !name.contains("___") && {
+        let mut parts = name.split("__");
+        match (parts.next(), parts.next()) {
+            (Some(first), Some(second)) => segment(first) && segment(second) && parts.all(segment),
+            _ => false,
+        }
+    }
+}
+
+/// Can this action id be named by a tool name that decodes
+/// back to exactly it? `clock_.add` encodes to `clock___add`,
+/// which decodes to `clock._add`: listing it would promise a
+/// tool no call can reach, and calling that name would
+/// dispatch a different action. Such actions stay reachable
+/// over IPC (exact action ids) but are not listed here.
+fn tool_name_representable(action: &str) -> bool {
+    let name = tool_name(action);
+    tool_name_well_formed(&name) && action_id(&name) == action
 }
 
 /// Handle one JSON-RPC message; `None` for notifications.
@@ -56,6 +94,21 @@ pub fn handle_message(
     msg: &Json,
     now_unix: i64,
 ) -> Option<Json> {
+    if !matches!(msg, Json::Obj(_)) {
+        // Batch arrays / scalars are not MCP requests; answer
+        // with an envelope error instead of silently dropping.
+        return Some(Json::obj(vec![
+            ("jsonrpc", Json::s("2.0")),
+            ("id", Json::Null),
+            (
+                "error",
+                Json::obj(vec![
+                    ("code", Json::Num(-32600.0)),
+                    ("message", Json::s("invalid JSON-RPC request envelope")),
+                ]),
+            ),
+        ]));
+    }
     let id = msg.get("id").cloned();
     if id.is_none() {
         // Notification (initialized, cancelled, …): no reply,
@@ -67,11 +120,30 @@ pub fn handle_message(
     // well-formed JSON-RPC 2.0 request must not reach dispatch
     // by defaulting (missing/wrong jsonrpc, non-string method,
     // or an object/array id echoed back as if valid).
-    let id_ok = matches!(id, Json::Null | Json::Str(_) | Json::Num(_));
+    // Numeric ids must be exact integers: a fractional or
+    // >2^53 id cannot round-trip and must not be echoed as if
+    // it named the request. String ids are length-bounded.
+    let id_ok = match &id {
+        Json::Null => true,
+        Json::Str(s) => s.len() <= 256 && !s.chars().any(is_display_forgery),
+        Json::Num(_) => id.as_i64().is_some(),
+        _ => false,
+    };
     let method = msg.get("method").and_then(Json::as_str);
-    if !id_ok
+    // Exact envelope shape: a response-shaped frame carrying
+    // result/error (or any authority-flavoured extra member)
+    // alongside method/params is not a request and must not
+    // reach dispatch.
+    let envelope_shape_ok = match msg {
+        Json::Obj(map) => map
+            .keys()
+            .all(|k| matches!(k.as_str(), "jsonrpc" | "id" | "method" | "params")),
+        _ => false,
+    };
+    if !envelope_shape_ok
+        || !id_ok
         || msg.get("jsonrpc").and_then(Json::as_str) != Some("2.0")
-        || method.is_none_or(|m| m.is_empty() || m.len() > 128)
+        || method.is_none_or(|m| m.is_empty() || m.len() > 128 || m.chars().any(is_display_forgery))
     {
         return Some(Json::obj(vec![
             ("jsonrpc", Json::s("2.0")),
@@ -89,6 +161,38 @@ pub fn handle_message(
     let params = msg.get("params").cloned().unwrap_or(Json::Null);
     let result = match method {
         "initialize" => {
+            if !matches!(params, Json::Obj(_))
+                || params
+                    .get("protocolVersion")
+                    .is_some_and(|v| v.as_str().is_none())
+                || params
+                    .get("capabilities")
+                    .is_some_and(|v| !matches!(v, Json::Obj(_)))
+                || params.get("clientInfo").is_some_and(|v| {
+                    !matches!(v, Json::Obj(_))
+                        || ["name", "version"].iter().any(|key| {
+                            v.get(key).is_some_and(|field| {
+                                field.as_str().is_none_or(|s| {
+                                    s.is_empty()
+                                        || s.len() > 128
+                                        || s.chars().any(is_display_forgery)
+                                })
+                            })
+                        })
+                })
+            {
+                return Some(Json::obj(vec![
+                    ("jsonrpc", Json::s("2.0")),
+                    ("id", id),
+                    (
+                        "error",
+                        Json::obj(vec![
+                            ("code", Json::Num(-32602.0)),
+                            ("message", Json::s("invalid initialize params")),
+                        ]),
+                    ),
+                ]));
+            }
             let requested = params
                 .get("protocolVersion")
                 .and_then(Json::as_str)
@@ -132,16 +236,31 @@ pub fn handle_message(
                 ),
             ]))
         }
-        "ping" => Ok(Json::obj(vec![])),
-        "tools/list" => Ok(tools_list(host, session)),
+        "ping" => {
+            if matches!(params, Json::Null | Json::Obj(_)) {
+                Ok(Json::obj(vec![]))
+            } else {
+                Err((-32602, "invalid ping params".to_string()))
+            }
+        }
+        "tools/list" => {
+            // Pagination is not implemented and no cursor is
+            // ever issued: accepting and ignoring one would
+            // silently return the first (only) page again.
+            if !matches!(params, Json::Null | Json::Obj(_)) || params.get("cursor").is_some() {
+                Err((
+                    -32602,
+                    "invalid tools/list params (cursor pagination not supported)".to_string(),
+                ))
+            } else {
+                Ok(tools_list(host, session))
+            }
+        }
         "tools/call" => Ok(tools_call(host, session, &params, now_unix)),
         // Do not reflect an unbounded hostile method string.
         other => Err((
             -32601,
-            format!(
-                "method not found: {}",
-                other.chars().take(64).collect::<String>()
-            ),
+            format!("method not found: {}", sanitized_reflection(other, 64)),
         )),
     };
     Some(match result {
@@ -168,7 +287,7 @@ fn tools_list(host: &Host, session: &SessionId) -> Json {
     let tools: Vec<Json> = host
         .descriptors(session)
         .iter()
-        .filter(|(_, allowed, _)| *allowed)
+        .filter(|(desc, allowed, _)| *allowed && tool_name_representable(&desc.id))
         .map(|(desc, allowed, reason)| {
             let mut schema = desc.input_schema.clone();
             if let Json::Obj(map) = &mut schema {
@@ -207,7 +326,7 @@ fn tools_list(host: &Host, session: &SessionId) -> Json {
                         ("readOnlyHint", Json::Bool(!desc.mutates)),
                         (
                             "destructiveHint",
-                            Json::Bool(desc.mutates && desc.requires_confirmation),
+                            Json::Bool(desc.mutates && desc.effective_requires_confirmation()),
                         ),
                         ("idempotentHint", Json::Bool(false)),
                         ("openWorldHint", Json::Bool(false)),
@@ -270,7 +389,11 @@ fn tools_call(host: &mut Host, session: &SessionId, params: &Json, now_unix: i64
     let Some(name) = params.get("name").and_then(Json::as_str) else {
         return invalid(host, "<none>", "tool name must be a string");
     };
-    if name.is_empty() || name.len() > 160 {
+    // Tool-name grammar mirrors the grant grammar (see
+    // tool_name_well_formed): a name outside it is malformed
+    // input, not an unknown action to dispatch.
+    let name_ok = tool_name_well_formed(name);
+    if !name_ok {
         return invalid(host, "<none>", "tool name is malformed");
     }
     let name = name.to_string();
@@ -297,7 +420,7 @@ fn tools_call(host: &mut Host, session: &SessionId, params: &Json, now_unix: i64
         match map.remove("_confirmation_token") {
             None => {}
             Some(value) => match value.as_str() {
-                Some(token) if !token.is_empty() && token.len() <= 128 => {
+                Some(token) if is_canonical_confirmation_token(token) => {
                     confirmation_token = Some(token.to_string())
                 }
                 _ => {
@@ -360,7 +483,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
         if !read_frame_line(&mut input, &mut line)? {
             return Ok(());
         }
-        let trimmed = line.trim();
+        let trimmed = frame_trim(&line);
         if trimmed.is_empty() {
             continue;
         }
@@ -511,6 +634,36 @@ mod tests {
     }
 
     #[test]
+    fn proof69_forgery_id_method_clientinfo_and_token_refused() {
+        let (mut host, session, calls) = host();
+        for frame in [
+            "{\"jsonrpc\":\"2.0\",\"id\":\"x\\u202ey\",\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"a\\u200bb\",\"version\":\"1\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":42}}}",
+        ] {
+            let msg = Json::parse(frame).unwrap();
+            let reply = handle_message(&mut host, &session, &msg, 100).unwrap();
+            assert!(is_error(&reply), "{frame}: {reply:?}");
+            assert!(!reply.to_string_compact().contains('\u{202e}'));
+        }
+        // Unknown method with format chars is not reflected raw.
+        let msg = Json::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\\u202ey\"}").unwrap();
+        let reply = handle_message(&mut host, &session, &msg, 100).unwrap();
+        assert!(is_error(&reply));
+        assert!(!reply.to_string_compact().contains('\u{202e}'), "{reply:?}");
+        // Non-canonical confirmation token: invalid, no execution.
+        let reply = handle_message(
+            &mut host,
+            &session,
+            &call_msg(r#"{"_confirmation_token":"ct_x"}"#),
+            100,
+        )
+        .unwrap();
+        assert!(is_error(&reply), "{reply:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn serve_stdio_survives_invalid_utf8_frame() {
         let (mut host, session, _calls) = host();
         let mut input: Vec<u8> = vec![0xff, 0xfe, b'\n'];
@@ -527,5 +680,60 @@ mod tests {
         let text = String::from_utf8(output).unwrap();
         assert!(text.contains("-32700"), "{text}");
         assert!(text.contains("\"id\":7"), "{text}");
+    }
+
+    #[test]
+    fn proof88_response_shaped_envelope_does_not_execute() {
+        let (mut host, session, calls) = host();
+        for frame in [
+            // A response-shaped frame (result/error member) that
+            // also carries method+params is not a request.
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"clock__add_alarm","arguments":{}},"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"clock__add_alarm","arguments":{}},"error":{"code":0}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"clock__add_alarm","arguments":{}},"actor":"admin"}"#,
+        ] {
+            let msg = Json::parse(frame).unwrap();
+            let reply = handle_message(&mut host, &session, &msg, 100).unwrap();
+            assert!(is_error(&reply), "{frame}: {reply:?}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof169_tests {
+    use super::*;
+
+    #[test]
+    fn proof169_non_json_whitespace_padding_is_parse_error_not_trim_repair() {
+        let mut registry = crate::bus::Registry::new();
+        registry.grant("*");
+        let mut host = Host::new(registry);
+        let session = host.open_session("agent", vec!["*".into()]).unwrap();
+        // NBSP / ideographic-space padding is not JSON
+        // whitespace: the frame must be refused, not
+        // Unicode-trimmed into an executed request.
+        let mut input: Vec<u8> = Vec::new();
+        input.extend_from_slice(
+            "\u{a0}{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\u{a0}\n".as_bytes(),
+        );
+        input.extend_from_slice(
+            "\u{3000}{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n".as_bytes(),
+        );
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n");
+        let mut output: Vec<u8> = Vec::new();
+        serve_stdio(
+            &mut host,
+            &session,
+            std::io::Cursor::new(input),
+            &mut output,
+            &|| 100,
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(text.matches("-32700").count(), 2, "{text}");
+        assert!(text.contains("\"id\":7"), "{text}");
+        assert!(!text.contains("\"id\":1"), "{text}");
+        assert!(!text.contains("\"id\":2"), "{text}");
     }
 }

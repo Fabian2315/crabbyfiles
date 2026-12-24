@@ -187,6 +187,15 @@ impl MarkovChain {
     }
     fn train_token_strings(&mut self, tokens: &[String]) -> Result<()> {
         ensure(!tokens.is_empty(), "empty sequence")?;
+        // Reserved spellings collide with BOS/EOS/UNK ids:
+        // training "<s>" made its probability exactly 0
+        // despite smoothing (proof13).
+        ensure(
+            tokens
+                .iter()
+                .all(|t| !matches!(t.as_str(), "<s>" | "</s>" | "<unk>")),
+            "reserved token",
+        )?;
         ensure(tokens.len() <= MAX_TOKENS, "token cap")?;
         let total = self.trained_tokens + tokens.len();
         ensure(total <= MAX_TOKENS * 5, "training cap")?;
@@ -253,6 +262,12 @@ impl MarkovChain {
     }
     pub fn log_probability_tokens(&self, tokens: &[&str]) -> Result<f64> {
         ensure(!tokens.is_empty(), "empty scoring sequence")?;
+        ensure(
+            tokens
+                .iter()
+                .all(|t| !matches!(*t, "<s>" | "</s>" | "<unk>")),
+            "reserved token",
+        )?;
         ensure(tokens.len() <= MAX_TOKENS, "token cap")?;
         let mut ctx = vec![0u32; self.order];
         let mut ll = 0.0;
@@ -425,6 +440,9 @@ impl Hmm {
             .max_by(|&a, &b| delta[a].total_cmp(&delta[b]))
             .unwrap();
         let best = delta[state];
+        // Impossible observations returned an arbitrary path
+        // at -inf as if it were the decode (proof16).
+        ensure(best.is_finite(), "zero-probability observation sequence")?;
         let mut path = vec![state];
         for ptr in back.iter().rev() {
             state = ptr[state];
@@ -438,6 +456,8 @@ impl Hmm {
         if obs.is_empty() {
             return Ok(Vec::new());
         }
+        // Rows summing to 0 are not a posterior (proof16).
+        ensure(ll.is_finite(), "zero-probability observation sequence")?;
         let beta = self.backward(obs)?;
         let mut out = Vec::new();
         for (a, b) in alpha.iter().zip(&beta) {
@@ -490,6 +510,14 @@ impl Hmm {
             self.check_obs(s)?;
         }
         let (n, m) = (self.initial.len(), self.emission[0].len());
+        // Work is iters x obs x states^2 (the xi loop);
+        // the caps were independent, so individually legal
+        // parameters multiplied to ~1e11 operations
+        // (proof16). Budget the product up front.
+        let work = (iters as u128)
+            .saturating_mul(total as u128)
+            .saturating_mul((n as u128).saturating_mul(n as u128));
+        ensure(work <= 64_000_000, "baum-welch work budget")?;
         let mut history = Vec::new();
         let (mut iterations, mut prev) = (0, None);
         for _ in 0..iters {
@@ -657,7 +685,11 @@ impl BloomFilter {
         out
     }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        ensure(bytes.len() <= MAX_INPUT_BYTES, "byte cap")?;
+        // Cap at the largest serialization `with_params`
+        // can produce (proof16: the generic 1 MB input cap
+        // made large filters unable to round-trip their own
+        // `to_bytes` output).
+        ensure(bytes.len() <= 24 + (16_777_216 / 64) * 8, "byte cap")?;
         if bytes.len() < 24 {
             return Err(at_err("truncated Bloom header", bytes.len()));
         }
@@ -1033,17 +1065,41 @@ impl<T> WeightedReservoirSampler<T> {
     pub fn push(&mut self, item: T, weight: f64) -> Result<()> {
         ensure(weight.is_finite() && weight > 0.0, "weight")?;
         let key = (1.0 - self.rng.next_f64()).powf(1.0 / weight);
+        // `entries` is a binary min-heap by key (proof15:
+        // scanning for the minimum per push was quadratic
+        // in capacity — 60k pushes over a 20k reservoir
+        // took ~18 s). Same A-ES selection: keep the
+        // `capacity` largest keys, ties keep the incumbent.
         if self.entries.len() < self.capacity {
             self.entries.push((key, item));
-        } else {
-            let mut idx = 0;
-            for i in 1..self.entries.len() {
-                if self.entries[i].0 < self.entries[idx].0 {
-                    idx = i;
+            let mut idx = self.entries.len() - 1;
+            while idx > 0 {
+                let parent = (idx - 1) / 2;
+                if self.entries[idx].0 < self.entries[parent].0 {
+                    self.entries.swap(idx, parent);
+                    idx = parent;
+                } else {
+                    break;
                 }
             }
-            if key > self.entries[idx].0 {
-                self.entries[idx] = (key, item);
+        } else if key > self.entries[0].0 {
+            self.entries[0] = (key, item);
+            let mut idx = 0usize;
+            loop {
+                let left = idx * 2 + 1;
+                let right = left + 1;
+                let mut smallest = idx;
+                if left < self.entries.len() && self.entries[left].0 < self.entries[smallest].0 {
+                    smallest = left;
+                }
+                if right < self.entries.len() && self.entries[right].0 < self.entries[smallest].0 {
+                    smallest = right;
+                }
+                if smallest == idx {
+                    break;
+                }
+                self.entries.swap(idx, smallest);
+                idx = smallest;
             }
         }
         Ok(())
@@ -1491,5 +1547,21 @@ mod tests {
         s.push("a", 1.0).unwrap();
         assert!(s.push("b", f64::INFINITY).is_err());
         assert_eq!(s.sample(), vec![&"a"]);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_markov_reserved_tokens_refused() {
+        let mut chain = MarkovChain::new(1, 0.1).unwrap();
+        assert!(chain.train_tokens(&["<s>"]).is_err());
+        chain.train_tokens(&["hello", "world"]).unwrap();
+        assert!(chain.log_probability_tokens(&["<s>"]).is_err());
+        assert!(chain
+            .log_probability_tokens(&["hello"])
+            .unwrap()
+            .is_finite());
     }
 }
