@@ -2805,6 +2805,9 @@ fn prose_password_value(value: &str) -> bool {
                 | "damaged"
                 | "replaced"
                 | "updated"
+                // Cookie attribute prose (`the sessionid
+                // cookie is HttpOnly`, proof11 guard).
+                | "httponly"
         )
 }
 
@@ -3193,6 +3196,48 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         "code word",
         "key value",
         "u:",
+        // Round-25 labels / shapes.
+        "medicare",
+        "medicaid",
+        "claim number",
+        "case number",
+        "inmate",
+        "prisoner",
+        "patient id",
+        "beneficiary",
+        "voter",
+        "taxpayer",
+        "employer id",
+        "itin",
+        "student number",
+        "employee number",
+        "staff number",
+        "loyalty",
+        "frequent flyer",
+        "booking reference",
+        "confirmation number",
+        "ticket number",
+        "security number",
+        "memorable",
+        "bic is",
+        "card expiry",
+        "pass-phrase",
+        "passw",
+        "birth date",
+        "place of birth",
+        "birthplace",
+        "iccid",
+        "esn is",
+        "meid",
+        "device id",
+        "device serial",
+        "cipher",
+        "backup words",
+        "seed phrase words",
+        "member id",
+        "log in",
+        "sign in",
+        "get in",
     ];
     let gated = match ctx {
         Some(ctx) => ctx.contains_any(GATE),
@@ -3449,6 +3494,92 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             {
                 return true;
             }
+            // Round-25 verb forms: `use X for the
+            // password`, `password you need is X`, `enter
+            // X as your password`, `type X when asked for
+            // the password`, `when prompted for a password
+            // enter X`, `log/sign in with X`, `unlock (it)
+            // with X`, `code to get in is X`, `to get in
+            // use X`. Same value guard, so `log in with
+            // your account`, `sign in with google` and
+            // `unlock with your fingerprint` stay visible.
+            if word(i) == "use"
+                && value_ok(i + 1)
+                && word(i + 2) == "for"
+                && matches!(word(i + 3), "the" | "your" | "my")
+                && matches!(word(i + 4), "password" | "passphrase")
+                && i + 5 == tokens.len()
+            {
+                return true;
+            }
+            if matches!(word(i), "password" | "passphrase")
+                && word(i + 1) == "you"
+                && word(i + 2) == "need"
+                && word(i + 3) == "is"
+                && value_ok(i + 4)
+            {
+                return true;
+            }
+            if matches!(word(i), "use" | "enter" | "type")
+                && value_ok(i + 1)
+                && word(i + 2) == "as"
+                && word(i + 3) == "your"
+                && matches!(word(i + 4), "password" | "passphrase")
+                && i + 5 == tokens.len()
+            {
+                return true;
+            }
+            if matches!(word(i), "type" | "enter" | "use")
+                && value_ok(i + 1)
+                && word(i + 2) == "when"
+                && word(i + 3) == "asked"
+                && word(i + 4) == "for"
+                && matches!(word(i + 5), "the" | "a" | "your")
+                && matches!(word(i + 6), "password" | "passphrase")
+            {
+                return true;
+            }
+            if word(i) == "when"
+                && word(i + 1) == "prompted"
+                && word(i + 2) == "for"
+                && matches!(word(i + 3), "a" | "the" | "your")
+                && matches!(word(i + 4), "password" | "passphrase")
+                && matches!(word(i + 5), "enter" | "type" | "use")
+                && value_ok(i + 6)
+            {
+                return true;
+            }
+            if (matches!(word(i), "log" | "sign")
+                && word(i + 1) == "in"
+                && word(i + 2) == "with"
+                && value_ok(i + 3)
+                && i + 4 == tokens.len())
+                || (word(i) == "unlock"
+                    && ((word(i + 1) == "with" && value_ok(i + 2) && i + 3 == tokens.len())
+                        || (word(i + 1) == "it"
+                            && word(i + 2) == "with"
+                            && value_ok(i + 3)
+                            && i + 4 == tokens.len())))
+            {
+                return true;
+            }
+            if word(i) == "code"
+                && word(i + 1) == "to"
+                && word(i + 2) == "get"
+                && word(i + 3) == "in"
+                && word(i + 4) == "is"
+                && value_ok(i + 5)
+            {
+                return true;
+            }
+            if word(i) == "to"
+                && word(i + 1) == "get"
+                && word(i + 2) == "in"
+                && matches!(word(i + 3), "use" | "enter" | "type")
+                && value_ok(i + 4)
+            {
+                return true;
+            }
             // Round-24 verb forms: `password was/has been
             // changed|set to X`, `password set/updated to
             // X`, `changed/set/update (the|your) password
@@ -3692,6 +3823,8 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 | ("refresh", "token", "value")
                 | ("date", "of", "birth")
                 | ("city", "of", "birth")
+                | ("seed", "phrase", "words")
+                | ("place", "of", "birth")
                 | ("gift", "card", "code")
                 | ("sign", "in", "code")
                 | ("two", "factor", "code")
@@ -3704,6 +3837,9 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 ("national", "insurance", "number") => Some((3, 6)),
                 ("social", "security", "number") => Some((3, 7)),
                 ("driving", "licence", "number") | ("driving", "license", "number") => Some((3, 5)),
+                ("court", "case", "number")
+                | ("frequent", "flyer", "number")
+                | ("insurance", "member", "id") => Some((3, 3)),
                 ("mot", "de", "passe") => Some((3, 0)),
                 _ if matches!(
                     (word(i), word(i + 1)),
@@ -3890,9 +4026,35 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | ("code", "word")
                         | ("duress", "word")
                         | ("panic", "word")
+                        // Round-25 labels.
+                        | ("backup", "words")
+                        | ("memorable", "word")
+                        | ("memorable", "information")
+                        | ("access", "pass")
+                        | ("guest", "pass")
+                        | ("day", "pass")
+                        | ("sim", "puk")
+                        | ("session", "id")
+                        | ("birth", "date")
                 ) =>
                 {
                     Some((2, 0))
+                }
+                // Qualified combinations keep the
+                // combination value shape (kind 1).
+                _ if matches!(
+                    (word(i), word(i + 1)),
+                    ("safe", "combination")
+                        | ("vault", "combination")
+                        | ("locker", "combination")
+                        | ("padlock", "combination")
+                        | ("dial", "combination")
+                        | ("gate", "combination")
+                        | ("door", "combination")
+                        | ("storage", "combination")
+                ) =>
+                {
+                    Some((2, 1))
                 }
                 ("sort", "code", _) => Some((2, 2)),
                 ("account", "number", _) => Some((2, 3)),
@@ -3916,7 +4078,32 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 | ("permit", "number", _)
                 | ("registration", "number", _)
                 | ("serial", "number", _)
-                | ("membership", "number", _) => Some((2, 3)),
+                | ("membership", "number", _)
+                // Round-25 identifier labels.
+                | ("nhs", "number", _)
+                | ("medicare", "number", _)
+                | ("medicaid", "number", _)
+                | ("claim", "number", _)
+                | ("case", "number", _)
+                | ("inmate", "number", _)
+                | ("prisoner", "number", _)
+                | ("beneficiary", "number", _)
+                | ("student", "number", _)
+                | ("employee", "number", _)
+                | ("staff", "number", _)
+                | ("loyalty", "number", _)
+                | ("confirmation", "number", _)
+                | ("ticket", "number", _)
+                | ("security", "number", _)
+                | ("patient", "id", _)
+                | ("voter", "id", _)
+                | ("taxpayer", "id", _)
+                | ("employer", "id", _)
+                | ("booking", "reference", _)
+                | ("device", "id", _)
+                | ("device", "serial", _) => Some((2, 3)),
+                ("imei", "number", _) | ("card", "expiry", _) => Some((2, 5)),
+                ("social", "security", _) => Some((2, 7)),
                 ("client", "id", _) => Some((2, 0)),
                 ("tax", "id", _) => Some((2, 7)),
                 _ if matches!(
@@ -3979,20 +4166,41 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | "codeword"
                         | "dob"
                         | "psk"
+                        // Round-25 single labels.
+                        | "cvv"
+                        | "cvc"
+                        | "cookie"
+                        | "bearer"
+                        | "authorization"
+                        | "pass-phrase"
+                        | "passw"
+                        | "puk"
+                        | "birthplace"
+                        | "cipher"
                 ) =>
                 {
                     Some((1, 0))
                 }
                 _ if word(i) == "verification" => Some((1, 9)),
                 _ if word(i) == "combination" => Some((1, 1)),
-                _ if matches!(word(i), "ein" | "ssn") => Some((1, 7)),
+                _ if matches!(word(i), "ein" | "ssn" | "itin") => Some((1, 7)),
                 // Round-24 bare identifier labels: the
                 // value shape (alphanumeric identifier or
                 // plain-alpha word) decides, status words
                 // stay visible.
                 _ if matches!(
                     word(i),
-                    "passport" | "license" | "licence" | "vin" | "imei" | "imsi" | "iban"
+                    "passport"
+                        | "license"
+                        | "licence"
+                        | "vin"
+                        | "imei"
+                        | "imsi"
+                        | "iban"
+                        | "bic"
+                        | "iccid"
+                        | "esn"
+                        | "meid"
                 ) =>
                 {
                     Some((1, 5))
@@ -4037,6 +4245,19 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                     // secret label; the copula/colon prose
                     // forms (`key is ...`, `key: ...`)
                     // still count (proof24).
+                    None
+                } else if matches!(word(i), "cookie" | "authorization" | "bearer")
+                    && (colon || !matches!(word(at), "is" | "are" | "was"))
+                {
+                    // Bare cookie/authorization/bearer count
+                    // only as copula prose (proof25): the
+                    // header/colon forms are settled visible
+                    // shapes (`Cookie: theme=dark`,
+                    // `cookie: chocolate chip`,
+                    // `Authorization: Bearer <token>`,
+                    // proof2/8/9/11 guards) unless a real
+                    // credential value follows, which other
+                    // handlers catch.
                     None
                 } else if colon {
                     Some(at)
@@ -4092,6 +4313,10 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                                     | "shown"
                                     | "sent"
                                     | "held"
+                                    // Mixed-case cookie
+                                    // attribute, not a value
+                                    // (proof11 guard).
+                                    | "httponly"
                             )
                             && real_value(value);
                         // Split-digit code (`482 913`,
@@ -4302,7 +4527,14 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                                 // (proof23: `combination is
                                 // 1234`), except a year-shaped
                                 // 19xx/20xx number.
-                                (groups >= 2 && total >= 4)
+                                // A word combination
+                                // (`safe combination is
+                                // purplemonkey`, proof25)
+                                // counts like other prose
+                                // values; status words stay
+                                // visible via `prose_ok`.
+                                prose_ok
+                                    || (groups >= 2 && total >= 4)
                                     || (groups == 1
                                         && (3..=8).contains(&total)
                                         && !(total == 4
@@ -4473,7 +4705,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         // rules match the plain `password is …` shape, so
         // `password for the wifi is in the vault` (value
         // `in`) stays visible.
-        if matches!(word(i), "password" | "passphrase") && word(i + 1) == "for" {
+        if matches!(word(i), "password" | "passphrase" | "passcode") && word(i + 1) == "for" {
             for j in i + 2..(i + 6).min(tokens.len()) {
                 if word(j) == "is" {
                     if let Some(value) = tokens.get(j + 1) {

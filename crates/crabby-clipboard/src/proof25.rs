@@ -610,14 +610,16 @@ mod tests {
         // Properties before BEGIN / after END vanish
         // silently today; a truncated or concatenated
         // payload must say so.
-        let text = "FN:Eve Example\r\nBEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada Example\r\nEND:VCARD\r\n";
+        let text =
+            "FN:Eve Example\r\nBEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada Example\r\nEND:VCARD\r\n";
         let c = crate::cards::parse_vcard(text).unwrap();
         assert!(
             c.warnings.iter().any(|w| w.contains("before")),
             "{:?}",
             c.warnings
         );
-        let text = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada Example\r\nEND:VCARD\r\nFN:Eve Example\r\n";
+        let text =
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada Example\r\nEND:VCARD\r\nFN:Eve Example\r\n";
         let c = crate::cards::parse_vcard(text).unwrap();
         assert!(
             c.warnings.iter().any(|w| w.contains("after")),
