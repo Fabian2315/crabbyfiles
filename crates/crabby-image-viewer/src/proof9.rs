@@ -450,8 +450,12 @@ mod tests {
         // kept any ICC_PROFILE segment when the collected
         // set was valid, so a 12-13-byte stub (no seq/total
         // pair) rode along in the "clean" copy. The reader
-        // voids the whole set on a stub, so strip must
-        // drop the set as malformed, stub included.
+        // voids the whole set on a stub. Proof23 landing
+        // refined strip: the stub itself is dropped as
+        // malformed and the valid set is kept (dropping the
+        // good profile too was the overreach); this test
+        // pins that contract -- exactly one ICC segment,
+        // the valid one, survives.
         let profile = plain_profile();
         let mut valid = b"ICC_PROFILE\0".to_vec();
         valid.extend_from_slice(&[1, 1]);
@@ -465,12 +469,19 @@ mod tests {
                 "reader accepted ICC set with stub"
             );
             let (out, report) = crate::strip_metadata(&data, false).unwrap();
-            assert!(
-                !contains(&out, b"ICC_PROFILE"),
-                "ICC stub ({} bytes) rode along in strip output",
+            assert_eq!(
+                out.windows(b"ICC_PROFILE".len())
+                    .filter(|w| *w == b"ICC_PROFILE")
+                    .count(),
+                1,
+                "ICC stub ({} bytes) rode along beside the valid set",
                 stub.len()
             );
-            assert!(!report.removed.is_empty(), "strip reported nothing");
+            assert!(
+                report.removed.iter().any(|r| r.contains("ICC")),
+                "strip did not report the dropped stub: {:?}",
+                report.removed
+            );
         }
         // Guard: the valid profile alone is still kept.
         let (out, _) = crate::strip_metadata(&jpeg(jpeg_seg(0xE2, &valid)), false).unwrap();

@@ -247,7 +247,9 @@ fn jpeg_icc(data: &[u8]) -> Option<Vec<u8>> {
         if marker != 0xE2 || !segment.starts_with(b"ICC_PROFILE\0") {
             return;
         }
-        if segment.len() < 14 || chunks.len() >= 255 {
+        // An empty chunk in a multi-chunk set assembled
+        // into a claim audit/strip/embed all reject.
+        if segment.len() <= 14 || chunks.len() >= 255 {
             bad = true;
             return;
         }
@@ -1777,14 +1779,29 @@ fn png_cicp_info(data: &[u8]) -> Option<ColorInfo> {
         return None;
     }
     let mut pos = 8usize;
-    let (mut cicp, mut other_claim, mut seen_idat) = (None, false, false);
+    let (mut cicp, mut other_claim, mut seen_idat, mut seen_plte) = (None, false, false, false);
     while pos + 8 <= data.len() {
         let len = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
         let kind = &data[pos + 4..pos + 8];
         let body = data.get(pos + 8..pos.checked_add(8)?.checked_add(len)?)?;
+        // Only claim colour from a chunk strip would keep:
+        // valid enums, before PLTE/IDAT, CRC intact. An
+        // invalid-enum / late / CRC-bad cICP claimed
+        // primaries audit errors on and strip drops.
+        let crc_ok = data
+            .get(pos + 8 + len..pos + 12 + len)
+            .is_some_and(|stored| {
+                crate::hostile::crc32(&data[pos + 4..pos + 8 + len])
+                    == u32::from_be_bytes(stored.try_into().unwrap())
+            });
         match kind {
             b"cICP" => {
-                if cicp.is_some() || seen_idat || len != 4 {
+                if cicp.is_some()
+                    || seen_idat
+                    || seen_plte
+                    || !crc_ok
+                    || !crate::hostile::png_ancillary_value_ok(kind, body)
+                {
                     return Some(ColorInfo {
                         name: "PNG cICP (malformed)".into(),
                         source: "PNG cICP",
@@ -1793,7 +1810,12 @@ fn png_cicp_info(data: &[u8]) -> Option<ColorInfo> {
                 }
                 cicp = Some([body[0], body[1], body[2], body[3]]);
             }
-            b"iCCP" | b"sRGB" => other_claim = true,
+            b"iCCP" | b"sRGB" => {
+                if crc_ok {
+                    other_claim = true;
+                }
+            }
+            b"PLTE" => seen_plte = true,
             b"IDAT" => seen_idat = true,
             b"IEND" => break,
             _ => {}
