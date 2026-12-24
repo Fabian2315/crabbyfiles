@@ -201,6 +201,37 @@ class FixtureTests(unittest.TestCase):
         self.assert_fails("duplicate")
 
 
+    def test_backslash_escaped_and_unbalanced_quotes(self):
+        # Inno doubles quotes inside a value; \" aborted ISCC
+        # ("Mismatched or misplaced quotes") and broke the
+        # Packaging workflow on main while validation passed.
+        self.mutate('""Open with""', '\\"Open with\\"')
+        self.assert_fails("backslash-escaped quote")
+        self.mutate('GroupDescription: "Shell integration:"; '
+                    'Flags: unchecked\n\n[Files]',
+                    'GroupDescription: "Shell integration:; '
+                    'Flags: unchecked\n\n[Files]')
+        self.assert_fails("unbalanced double quotes")
+
+    def test_conditional_entry_and_late_define(self):
+        # A [Files] entry inside #ifexist is conditional in
+        # ISCC; counting it as unconditional shipped an
+        # installer missing that binary.
+        self.iss.write_text(self.original.replace(
+            'Source: "{#RepoRoot}\\target\\release\\'
+            'crabby-terminal.exe"',
+            '#ifexist "definitely-not-here-xyz"\n'
+            'Source: "{#RepoRoot}\\target\\release\\'
+            'crabby-terminal.exe"', 1) + "\n#endif\n")
+        self.assert_fails("conditional")
+        # Defines are sequential in ISCC: use before #define
+        # must not resolve from a later definition.
+        self.iss.write_text(self.original.replace(
+            "[Setup]\n", "[Setup]\nAppPublisherURL={#LateUrl}\n",
+            1) + '\n#define LateUrl "https://example.com"\n')
+        self.assert_fails("LateUrl")
+
+
 class WingetDraftTests(unittest.TestCase):
     def test_draft_is_clearly_unsigned_unpublished_placeholder(self):
         draft = ROOT / "packaging/windows/winget/draft-0.2.0"

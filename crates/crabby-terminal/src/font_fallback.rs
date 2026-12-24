@@ -216,6 +216,8 @@ impl FontFace {
             }
             range.1 = range.1.min(0x10_FFFF);
         }
+        // Ranges entirely past Unicode claim no coverage.
+        coverage.retain(|&(lo, hi)| lo <= hi && lo <= 0x10_FFFF);
         coverage.sort_unstable();
         // Merge overlapping/adjacent ranges.
         let mut merged: Vec<(u32, u32)> = Vec::new();
@@ -236,17 +238,14 @@ impl FontFace {
     }
     pub fn covers(&self, c: char) -> bool {
         let cp = c as u32;
+        // Fields are public: a forged face may carry unsorted
+        // or overlapping ranges the constructor would have
+        // normalised. A bounded linear scan cannot be lied
+        // to by ordering (proof 12).
         self.coverage
-            .binary_search_by(|&(lo, hi)| {
-                if cp < lo {
-                    std::cmp::Ordering::Greater
-                } else if cp > hi {
-                    std::cmp::Ordering::Less
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
-            .is_ok()
+            .iter()
+            .take(MAX_RANGES)
+            .any(|&(lo, hi)| lo <= cp && cp <= hi)
     }
     /// A cluster is covered when its base scalar is covered;
     /// combining marks / ZWJ / selectors are presentation glue a
@@ -336,6 +335,17 @@ pub fn segment_runs(text: &str, chain: &[FontFace], amb: Ambiguous) -> SegmentRe
         let script = script_of(base);
         let face = resolve_cluster(cluster, chain);
         let cells = cluster_width(cluster, amb);
+        // Totals describe the returned runs: decide the run
+        // cap before counting a cluster that would be
+        // omitted by it (proof14 late audit).
+        let extends = matches!(
+            report.runs.last(),
+            Some(run) if run.face == face && run.script == script && run.end == start
+        );
+        if !extends && report.runs.len() >= MAX_RUNS {
+            report.truncated = true;
+            break;
+        }
         report.total_cells = report.total_cells.saturating_add(cells);
         if face == Resolution::Missing {
             report.missing_clusters += 1;
@@ -358,10 +368,6 @@ pub fn segment_runs(text: &str, chain: &[FontFace], amb: Ambiguous) -> SegmentRe
                 run.clusters += 1;
             }
             _ => {
-                if report.runs.len() >= MAX_RUNS {
-                    report.truncated = true;
-                    break;
-                }
                 report.runs.push(FontRun {
                     start,
                     end,

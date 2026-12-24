@@ -160,6 +160,11 @@ pub enum MemmapDecodeError {
     /// regions (possibly reserved/MMIO) and let the frame
     /// allocator hand out their frames, so this fails closed.
     TooManyRegions { count: usize },
+    /// A descriptor field is forged/corrupt: nonzero reserved
+    /// padding, unaligned physical start, nonzero virtual start
+    /// (pre-SetVirtualAddressMap it is always 0), zero pages,
+    /// unknown attribute bits, or an empty map.
+    BadDescriptor,
 }
 
 /// Decode raw UEFI memory descriptors into `out`. All-or-nothing:
@@ -170,8 +175,11 @@ pub fn decode_uefi_memory_map(
     desc_size: usize,
     out: &mut [MemoryRegion],
 ) -> Result<usize, MemmapDecodeError> {
-    if !(40..=1024).contains(&desc_size) {
+    if !(40..=1024).contains(&desc_size) || desc_size % 8 != 0 {
         return Err(MemmapDecodeError::BadDescriptorSize);
+    }
+    if bytes.is_empty() {
+        return Err(MemmapDecodeError::BadDescriptor);
     }
     if bytes.len() % desc_size != 0 {
         return Err(MemmapDecodeError::PartialDescriptor);
@@ -189,8 +197,27 @@ pub fn decode_uefi_memory_map(
         let attr = u64::from_le_bytes(d[32..40].try_into().unwrap());
         (ty, phys, pages, attr)
     };
+    // Known EFI_MEMORY_* attribute bits: cacheability (0..=4),
+    // protection (12..=19), ISA range (44..=59), runtime (63).
+    // Anything else is a forged/future attribute we must not
+    // silently treat as plain usable RAM.
+    const KNOWN_ATTR: u64 = 0x1F | (0xFF << 12) | (0xFFFF << 44) | (1u64 << 63);
     for i in 0..count {
-        let (_, phys, pages, _) = read(i);
+        let d = &bytes[i * desc_size..i * desc_size + 40];
+        let virt = u64::from_le_bytes(d[16..24].try_into().unwrap());
+        // Bytes 4..8 are reserved padding in
+        // EFI_MEMORY_DESCRIPTOR; nonzero is the same forged/
+        // corrupt descriptor class as the fields below.
+        let padding = u32::from_le_bytes(d[4..8].try_into().unwrap());
+        let (_, phys, pages, attr) = read(i);
+        if padding != 0
+            || phys % PAGE_SIZE != 0
+            || virt != 0
+            || pages == 0
+            || attr & !KNOWN_ATTR != 0
+        {
+            return Err(MemmapDecodeError::BadDescriptor);
+        }
         match pages.checked_mul(PAGE_SIZE) {
             Some(len) if phys.checked_add(len).is_some() => {}
             _ => return Err(MemmapDecodeError::Overflow { start: phys }),
@@ -204,8 +231,19 @@ pub fn decode_uefi_memory_map(
             // EFI_MEMORY_RUNTIME (bit 63): firmware runtime code
             // expects this preserved whatever the type says; a
             // Conventional+runtime region is not usable RAM.
+            // Likewise a Conventional region whose attributes
+            // conflict with plain RAM (WP/RP included) — specific-purpose (SP),
+            // read-only (RO), non-volatile (NV), CPU-crypto, or
+            // cacheability that excludes write-back — is not
+            // frame-allocator material, whatever the type says.
             kind: if attr & (1u64 << 63) != 0 {
                 MemoryKind::ReservedRuntime
+            } else if ty == 7
+                && (attr & ((1 << 12) | (1 << 13) | (1 << 15) | (1 << 17) | (1 << 18) | (1 << 19))
+                    != 0
+                    || (attr & 0x1F != 0 && attr & 0x8 == 0))
+            {
+                MemoryKind::Reserved
             } else {
                 MemoryKind::from_uefi_type(ty)
             },
@@ -215,21 +253,88 @@ pub fn decode_uefi_memory_map(
 }
 
 pub fn usable_bytes(regions: &[MemoryRegion]) -> u64 {
-    // Saturating: unsanitized/overlapping hostile regions must
-    // not overflow the accounting.
-    regions
-        .iter()
-        .filter(|r| r.kind == MemoryKind::Usable)
-        .fold(0u64, |acc, r| acc.saturating_add(r.len))
+    // Union length, not a sum: unsanitized overlapping usable
+    // regions must not double-count RAM (or overflow the
+    // accounting). Endpoint sweep without allocation: between
+    // consecutive region endpoints coverage is constant.
+    // O(regions^2), so past a generous cap (sanitized maps are
+    // far smaller) fall back to the largest single region --
+    // an understatement, never an overstatement.
+    if regions.len() > 4096 {
+        return regions
+            .iter()
+            .filter(|r| r.kind == MemoryKind::Usable)
+            .map(|r| r.len)
+            .max()
+            .unwrap_or(0);
+    }
+    let usable = |r: &MemoryRegion| r.kind == MemoryKind::Usable && r.len > 0;
+    let mut total = 0u64;
+    let mut cursor = match regions.iter().filter(|r| usable(r)).map(|r| r.start).min() {
+        Some(start) => start,
+        None => return 0,
+    };
+    loop {
+        // Next endpoint strictly past the cursor.
+        let next = regions
+            .iter()
+            .filter(|r| usable(r))
+            .flat_map(|r| [r.start, r.end()])
+            .filter(|&e| e > cursor)
+            .min();
+        let Some(next) = next else { break };
+        if regions
+            .iter()
+            .filter(|r| usable(r))
+            .any(|r| r.start <= cursor && next <= r.end())
+        {
+            total = total.saturating_add(next - cursor);
+        }
+        cursor = next;
+    }
+    total
 }
 
 pub fn largest_usable_region(regions: &[MemoryRegion]) -> Option<MemoryRegion> {
+    // Rank by the effective span a frame allocator could carve:
+    // page-aligned, above the low-memory reserve, and not
+    // shadowed by an overlapping non-usable region. Raw `len`
+    // let a mostly-reserved or MMIO-shadowed region win.
+    // Return the trimmed effective span itself, not the raw
+    // region: a caller carving frames from the returned start
+    // must not reach below the reserve or into ragged edges
+    // the ranking had excluded.
+    let effective = |r: &MemoryRegion| -> (u64, u64) {
+        if r.kind != MemoryKind::Usable || r.start.checked_add(r.len).is_none() {
+            return (0, 0);
+        }
+        if regions.iter().any(|o| {
+            o.kind != MemoryKind::Usable
+                && o.len > 0
+                && o.start < r.end()
+                // A wrapping region covers from its start to
+                // the top of the address space; it shadows
+                // rather than being ignored as unrepresentable.
+                && (o.start.checked_add(o.len).is_none() || r.start < o.end())
+        }) {
+            return (0, 0);
+        }
+        let start = align_up(r.start.max(LOW_MEMORY_RESERVE_END), PAGE_SIZE);
+        let len = r.end().saturating_sub(start) / PAGE_SIZE * PAGE_SIZE;
+        (start, len)
+    };
     regions
         .iter()
-        // A wrapping region is not a region at all.
-        .filter(|r| r.kind == MemoryKind::Usable && r.start.checked_add(r.len).is_some())
+        .map(|r| {
+            let (start, len) = effective(r);
+            MemoryRegion {
+                start,
+                len,
+                kind: MemoryKind::Usable,
+            }
+        })
+        .filter(|r| r.len > 0)
         .max_by_key(|r| r.len)
-        .copied()
 }
 
 /// A bump frame allocator over the usable regions.
@@ -669,5 +774,254 @@ mod hostile_round4_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    extern crate std;
+    use super::*;
+    use std::vec::Vec;
+    fn desc(ty: u32, phys: u64, virt: u64, pages: u64, attr: u64) -> [u8; 40] {
+        let mut d = [0u8; 40];
+        d[0..4].copy_from_slice(&ty.to_le_bytes());
+        d[8..16].copy_from_slice(&phys.to_le_bytes());
+        d[16..24].copy_from_slice(&virt.to_le_bytes());
+        d[24..32].copy_from_slice(&pages.to_le_bytes());
+        d[32..40].copy_from_slice(&attr.to_le_bytes());
+        d
+    }
+    #[test]
+    fn proof9_decode_rejects_forged_descriptor_fields() {
+        let sentinel = MemoryRegion {
+            start: 0xAA,
+            len: 0xBB,
+            kind: MemoryKind::Mmio,
+        };
+        for (name, bytes, size) in [
+            (
+                "unaligned phys",
+                std::vec::Vec::from(desc(7, 0x10_0800, 0, 16, 0)),
+                40usize,
+            ),
+            (
+                "virtual start set",
+                std::vec::Vec::from(desc(7, 0x10_0000, 0xFFFF_8000_0000_0000, 16, 0)),
+                40,
+            ),
+            (
+                "unknown attribute bit",
+                std::vec::Vec::from(desc(7, 0x10_0000, 0, 16, 1 << 20)),
+                40,
+            ),
+            (
+                "zero pages usable",
+                std::vec::Vec::from(desc(7, 0x10_0000, 0, 0, 0)),
+                40,
+            ),
+            ("empty map", Vec::new(), 40),
+        ] {
+            let mut out = [sentinel; 2];
+            assert!(
+                decode_uefi_memory_map(&bytes, size, &mut out).is_err(),
+                "{name}"
+            );
+            assert_eq!(out, [sentinel; 2], "{name}: out touched");
+        }
+        // 41-byte descriptor stride.
+        let mut bytes = std::vec![0u8; 41];
+        bytes[..40].copy_from_slice(&desc(7, 0x10_0000, 0, 16, 0));
+        let mut out = [sentinel; 2];
+        assert!(decode_uefi_memory_map(&bytes, 41, &mut out).is_err());
+        // Known attributes (WB | runtime) still decode, runtime
+        // still wins over the type.
+        let bytes = desc(7, 0x10_0000, 0, 16, 0x8 | (1u64 << 63));
+        let n = decode_uefi_memory_map(&bytes, 40, &mut out).unwrap();
+        assert_eq!(out[..n][0].kind, MemoryKind::ReservedRuntime);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_descriptor_padding_must_be_zero() {
+        // EFI_MEMORY_DESCRIPTOR bytes 4..8 are reserved padding.
+        // Every other forged field is refused; a nonzero padding
+        // dword is the same class of corrupt/forged descriptor
+        // and must not decode as usable RAM.
+        let mut d = [0u8; 40];
+        d[0..4].copy_from_slice(&7u32.to_le_bytes());
+        d[4..8].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        d[8..16].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        d[24..32].copy_from_slice(&16u64.to_le_bytes());
+        let sentinel = MemoryRegion {
+            start: 0xAA,
+            len: 0xBB,
+            kind: MemoryKind::Mmio,
+        };
+        let mut out = [sentinel; 2];
+        assert_eq!(
+            decode_uefi_memory_map(&d, 40, &mut out),
+            Err(MemmapDecodeError::BadDescriptor)
+        );
+        assert_eq!(out, [sentinel; 2], "out touched on error");
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+
+    fn desc_attr(attr: u64) -> [u8; 40] {
+        let mut d = [0u8; 40];
+        d[0..4].copy_from_slice(&7u32.to_le_bytes()); // Conventional
+        d[8..16].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        d[24..32].copy_from_slice(&16u64.to_le_bytes());
+        d[32..40].copy_from_slice(&attr.to_le_bytes());
+        d
+    }
+
+    #[test]
+    fn proof23_conventional_with_conflicting_attributes_is_not_usable() {
+        // Seeded: only the runtime attribute bit was honored;
+        // conventional memory marked specific-purpose (SP),
+        // read-only (RO), non-volatile (NV), CPU-crypto, or
+        // cacheable-but-not-write-back decoded as plain Usable
+        // RAM the frame allocator would hand out.
+        let mut out = [MemoryRegion {
+            start: 0,
+            len: 0,
+            kind: MemoryKind::Reserved,
+        }; 1];
+        for (tag, attr) in [
+            ("SP", 0x8 | (1 << 18)),
+            ("RO", 0x8 | (1 << 17)),
+            ("NV", 0x8 | (1 << 15)),
+            ("CPU_CRYPTO", 0x8 | (1 << 19)),
+            ("UC-only", 0x1),
+            ("WC-only", 0x2),
+        ] {
+            let bytes = desc_attr(attr);
+            assert_eq!(decode_uefi_memory_map(&bytes, 40, &mut out), Ok(1), "{tag}");
+            assert_eq!(out[0].kind, MemoryKind::Reserved, "{tag} attr {attr:#x}");
+        }
+        // Plain WB conventional (and unspecified attr 0) stays
+        // usable; runtime still wins as ReservedRuntime.
+        for attr in [0x8, 0xF, 0] {
+            let bytes = desc_attr(attr);
+            assert_eq!(decode_uefi_memory_map(&bytes, 40, &mut out), Ok(1));
+            assert_eq!(out[0].kind, MemoryKind::Usable, "attr {attr:#x}");
+        }
+        let bytes = desc_attr(0x8 | (1u64 << 63));
+        assert_eq!(decode_uefi_memory_map(&bytes, 40, &mut out), Ok(1));
+        assert_eq!(out[0].kind, MemoryKind::ReservedRuntime);
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    fn region(start: u64, len: u64, kind: MemoryKind) -> MemoryRegion {
+        MemoryRegion { start, len, kind }
+    }
+    #[test]
+    fn proof30_largest_usable_is_effective_and_unshadowed() {
+        // Seeded: largest_usable_region picked by raw len, so a
+        // huge region mostly below the 1 MiB reserve (or shadowed
+        // by an overlapping reserved/MMIO region) beat a smaller
+        // fully usable region a span could actually be carved from.
+        let regions = [
+            region(0, 0x20_0000, MemoryKind::Usable), // only 1 MiB above reserve
+            region(0x40_0000, 0x18_0000, MemoryKind::Usable), // 1.5 MiB effective
+        ];
+        assert_eq!(largest_usable_region(&regions).unwrap().start, 0x40_0000);
+        let shadowed = [
+            region(0x10_0000, 0x40_0000, MemoryKind::Usable),
+            region(0x20_0000, 0x10_0000, MemoryKind::Mmio),
+            region(0x80_0000, 0x20_0000, MemoryKind::Usable),
+        ];
+        assert_eq!(largest_usable_region(&shadowed).unwrap().start, 0x80_0000);
+        // Unaligned start: effective span starts at next page.
+        let unaligned = [
+            region(0x10_0800, 0x10_0000, MemoryKind::Usable),
+            region(0x40_0000, 0x10_0000, MemoryKind::Usable),
+        ];
+        assert_eq!(largest_usable_region(&unaligned).unwrap().start, 0x40_0000);
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    fn region(start: u64, len: u64, kind: MemoryKind) -> MemoryRegion {
+        MemoryRegion { start, len, kind }
+    }
+    #[test]
+    fn proof34_largest_usable_returns_trimmed_span() {
+        // Ranking used the effective span, but the returned
+        // region was the raw one: start below the 1 MiB
+        // reserve / unaligned, ragged end. A caller carving
+        // frames from the returned start would hand out low
+        // or unaligned frames the ranking had excluded.
+        let regions = [region(0x8000, 0x20_0000, MemoryKind::Usable)];
+        let got = largest_usable_region(&regions).unwrap();
+        assert_eq!(got.start, LOW_MEMORY_RESERVE_END);
+        assert_eq!(got.len, 0x20_8000 - LOW_MEMORY_RESERVE_END);
+        let regions = [region(0x10_0800, 0x10_0800, MemoryKind::Usable)];
+        let got = largest_usable_region(&regions).unwrap();
+        assert_eq!(got.start, 0x10_1000);
+        assert_eq!(got.start % PAGE_SIZE, 0);
+        assert_eq!(got.len % PAGE_SIZE, 0);
+        assert!(got.end() <= 0x10_0800 + 0x10_0800);
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    fn region(start: u64, len: u64, kind: MemoryKind) -> MemoryRegion {
+        MemoryRegion { start, len, kind }
+    }
+    #[test]
+    fn proof89_conventional_write_read_protected_not_usable() {
+        // EFI_MEMORY_WP (bit 12) / RP (bit 13) conventional
+        // memory is write-/read-protected: handing its frames
+        // to the allocator as plain RAM faults on first use.
+        for attr in [1u64 << 12, 1 << 13] {
+            let mut d = [0u8; 40];
+            d[0..4].copy_from_slice(&7u32.to_le_bytes());
+            d[8..16].copy_from_slice(&0x10_0000u64.to_le_bytes());
+            d[24..32].copy_from_slice(&16u64.to_le_bytes());
+            d[32..40].copy_from_slice(&attr.to_le_bytes());
+            let mut out = [region(0, 0, MemoryKind::Reserved); 1];
+            assert_eq!(decode_uefi_memory_map(&d, 40, &mut out), Ok(1));
+            assert_ne!(out[0].kind, MemoryKind::Usable, "attr {attr:#x}");
+        }
+    }
+    #[test]
+    fn proof89_largest_usable_wrapping_reserved_shadow_refused() {
+        // A reserved region whose start+len wraps covers
+        // everything from its start up; it must shadow the
+        // usable region it overlaps, not be ignored as
+        // unrepresentable.
+        let regions = [
+            region(0x10_0000, 0x10_0000, MemoryKind::Usable),
+            region(0x18_0000, u64::MAX - 0x10_0000, MemoryKind::Reserved),
+        ];
+        assert_eq!(largest_usable_region(&regions), None);
+    }
+    #[test]
+    fn proof89_usable_bytes_counts_overlaps_once() {
+        // Unsanitized overlapping usable regions must not
+        // double-count RAM in the boot accounting.
+        let regions = [
+            region(0, 100, MemoryKind::Usable),
+            region(50, 100, MemoryKind::Usable),
+            region(60, 10, MemoryKind::Usable),
+            region(1000, 100, MemoryKind::Usable),
+            region(0, 5000, MemoryKind::Reserved),
+        ];
+        assert_eq!(usable_bytes(&regions), 250);
     }
 }

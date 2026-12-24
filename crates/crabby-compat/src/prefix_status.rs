@@ -266,6 +266,8 @@ mod tests {
     fn make_initialized_wine_tree(root: &Path) {
         std::fs::create_dir_all(root.join("drive_c/windows/syswow64")).unwrap();
         std::fs::create_dir_all(root.join("dosdevices")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../drive_c", root.join("dosdevices/c:")).unwrap();
         std::fs::write(root.join("system.reg"), "WINE REGISTRY Version 2\n").unwrap();
         std::fs::write(
             root.join("user.reg"),
@@ -291,7 +293,10 @@ mod tests {
         );
         let rendered = status.render();
         assert!(rendered.starts_with("prefix: test-prefix (Test Prefix)\n"));
-        assert!(rendered.contains(&format!("path: {}\n", root.display())));
+        assert!(rendered.contains(&format!(
+            "path: {}\n",
+            root.display().to_string().replace('\\', "\\\\")
+        )));
         assert!(rendered.contains(
             "registered: kind=Wine prefix arch=win64 runtime=wine-test \
              created_unix=123 last_used_unix=456\n"
@@ -322,6 +327,24 @@ mod tests {
         assert!(rendered.contains("observed kind: Proton compatdata\n"));
         assert!(rendered.contains("proton version: 9.0\n"));
         assert!(rendered.ends_with("status: ready\n"));
+    }
+
+    #[test]
+    fn proof22_empty_marker_prefix_is_not_ready() {
+        // Seeded false-ready: all four markers exist but are
+        // empty (no windows tree, zero-byte registries, no c:).
+        let tmp = TempDir::new("empty-markers");
+        let root = tmp.path().join("hollow");
+        std::fs::create_dir_all(root.join("drive_c")).unwrap();
+        std::fs::create_dir_all(root.join("dosdevices")).unwrap();
+        std::fs::write(root.join("system.reg"), "").unwrap();
+        std::fs::write(root.join("user.reg"), "").unwrap();
+
+        let status = assess_prefix(&registered(&root, PrefixKind::Wine, PrefixArch::Win64));
+
+        assert!(!status.is_ready(), "problems: {:?}", status.problems);
+        assert!(status.render().contains("status: not-ready ("));
+        assert!(!status.render().lines().any(|l| l == "status: ready"));
     }
 
     #[test]
@@ -419,8 +442,8 @@ mod tests {
     fn dangling_drive_warns_but_stays_ready() {
         let tmp = TempDir::new("dangling-drive");
         let root = tmp.path().join("prefix");
+        // The fixture already provides dosdevices/c: -> ../drive_c.
         make_initialized_wine_tree(&root);
-        std::os::unix::fs::symlink("../drive_c", root.join("dosdevices/c:")).unwrap();
         let gone = tmp.path().join("gone");
         std::os::unix::fs::symlink(&gone, root.join("dosdevices/d:")).unwrap();
 

@@ -311,9 +311,12 @@ impl LayerSurfaceConfig {
         }
         if self.namespace.is_empty()
             || self.namespace.len() > 128
-            || self.namespace.chars().any(|c| c.is_control())
+            || self
+                .namespace
+                .chars()
+                .any(|c| c.is_control() || crate::dnd::is_format_char(c))
         {
-            return Err("namespace must be 1..=128 non-control characters".into());
+            return Err("namespace must be 1..=128 non-control, non-format characters".into());
         }
         if self.anchor.0 & !0xF != 0 {
             return Err("anchor has unknown bits set".into());
@@ -1038,5 +1041,26 @@ mod tests {
         );
         assert!(plan_presentation((100, 100), (100, 100), Some(u32::MAX), true, 4).is_err());
         assert!(plan_presentation((100, 100), (100, 100), Some(1), true, 4).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof104_tests {
+    use super::*;
+    #[test]
+    fn proof104_namespace_format_spoof_refused() {
+        // Compositors key rules off namespace; invisible format
+        // chars (is_control-only check) could impersonate another
+        // client's namespace, e.g. "crabby\u{034f}-panel".
+        for ns in [
+            "crabby\u{034f}-panel",
+            "crabby-panel\u{e0041}",
+            "\u{202e}panel",
+        ] {
+            let mut cfg = LayerSurfaceConfig::taskbar(40);
+            cfg.namespace = ns.into();
+            assert!(cfg.validate(5).is_err(), "{ns:?} must be refused");
+        }
+        assert!(LayerSurfaceConfig::taskbar(40).validate(5).is_ok());
     }
 }

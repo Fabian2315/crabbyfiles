@@ -34,7 +34,7 @@
 //! linear in rules; simulation is bounded by
 //! [`MAX_DLP_ENTRIES`] and reports truncation.
 
-use crate::model::{Entry, EntryKind, History};
+use crate::model::{classify, Entry, EntryKind, History, MAX_ENTRY_BYTES};
 
 /// Rules in one policy.
 pub const MAX_DLP_RULES: usize = 256;
@@ -42,6 +42,41 @@ pub const MAX_DLP_RULES: usize = 256;
 pub const MAX_DLP_NAME_BYTES: usize = 96;
 /// Entries considered by one history simulation.
 pub const MAX_DLP_ENTRIES: usize = 5_000;
+/// Byte budget for entry text charged before the
+/// sensitivity scan in one simulation (flag-set sensitive
+/// entries are O(1) and charged nothing; over-cap entries
+/// truncate from length alone).
+pub const MAX_DLP_SCAN_BYTES: usize = 4 << 20;
+
+/// Non-sensitive entries a simulation evaluates, under the
+/// entry cap and scan byte budget. The bool reports
+/// truncation (cap/budget/oversize), never silent.
+fn dlp_candidates(history: &History) -> (Vec<&Entry>, bool) {
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    let mut charged = 0usize;
+    for entry in &history.entries {
+        if entry.sensitive {
+            continue;
+        }
+        if entry.text.len() > MAX_ENTRY_BYTES
+            || charged.saturating_add(entry.text.len()) > MAX_DLP_SCAN_BYTES
+        {
+            truncated = true;
+            break;
+        }
+        charged = charged.saturating_add(entry.text.len());
+        if entry.is_sensitive() {
+            continue;
+        }
+        if entries.len() >= MAX_DLP_ENTRIES {
+            truncated = true;
+            break;
+        }
+        entries.push(entry);
+    }
+    (entries, truncated)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Destination {
@@ -180,6 +215,7 @@ pub enum DlpReason {
     RuleMatched,
     DefaultAction,
     DestinationFloor,
+    InvalidPolicy,
 }
 
 impl DlpReason {
@@ -189,6 +225,7 @@ impl DlpReason {
             DlpReason::RuleMatched => "rule-matched",
             DlpReason::DefaultAction => "default-action",
             DlpReason::DestinationFloor => "destination-floor",
+            DlpReason::InvalidPolicy => "invalid-policy",
         }
     }
 }
@@ -229,14 +266,20 @@ impl DlpRule {
         }
     }
 
-    fn matches(&self, entry: &Entry, destination: Destination, channel: Channel) -> bool {
+    fn matches(
+        &self,
+        entry: &Entry,
+        kind: EntryKind,
+        destination: Destination,
+        channel: Channel,
+    ) -> bool {
         if !self.destinations.is_empty() && !self.destinations.contains(&destination) {
             return false;
         }
         if !self.channels.is_empty() && !self.channels.contains(&channel) {
             return false;
         }
-        if !self.kinds.is_empty() && !self.kinds.contains(&entry.kind) {
+        if !self.kinds.is_empty() && !self.kinds.contains(&kind) {
             return false;
         }
         let bytes = entry.text.len();
@@ -357,13 +400,26 @@ impl DlpPolicy {
     }
 
     /// Evaluate one entry. Sensitive content blocks
-    /// ahead of every rule and floor.
+    /// ahead of every rule and floor. A hand-built policy
+    /// that fails validation (over the rule cap,
+    /// contradictory matchers, oversized names) also
+    /// blocks: an invalid policy must never fail open to
+    /// its default action.
     pub fn evaluate(
         &self,
         entry: &Entry,
         destination: Destination,
         channel: Channel,
     ) -> DlpDecision {
+        if self.validate().is_err() {
+            return DlpDecision {
+                action: DlpAction::Block,
+                reason: DlpReason::InvalidPolicy,
+                rule: None,
+                destination,
+                channel,
+            };
+        }
         if entry.is_sensitive() {
             return DlpDecision {
                 action: DlpAction::Block,
@@ -389,9 +445,12 @@ impl DlpPolicy {
             destination,
             channel,
         };
+        // `kind` is a public field: reclassify from the
+        // text so a forged kind cannot bypass kind rules.
+        let kind = classify(&entry.text);
         for idx in order {
             let rule = &self.rules[idx];
-            if rule.matches(entry, destination, channel) {
+            if rule.matches(entry, kind, destination, channel) {
                 decision = DlpDecision {
                     action: rule.action,
                     reason: DlpReason::RuleMatched,
@@ -498,6 +557,7 @@ pub enum LintKind {
     DefaultAllow,
     FloorBelowRuleAllow,
     EmptyPolicy,
+    InvalidPolicy,
 }
 
 impl LintKind {
@@ -511,6 +571,7 @@ impl LintKind {
             LintKind::DefaultAllow => "default-allow",
             LintKind::FloorBelowRuleAllow => "floor-below-rule-allow",
             LintKind::EmptyPolicy => "empty-policy",
+            LintKind::InvalidPolicy => "invalid-policy",
         }
     }
 }
@@ -529,6 +590,16 @@ pub struct LintFinding {
 /// away: no finding suggests a rule could permit it,
 /// because evaluation blocks ahead of rules.
 pub fn lint_policy(policy: &DlpPolicy) -> Vec<LintFinding> {
+    // A hand-built policy past the rule cap would make
+    // the pairwise shadow checks quadratic without bound;
+    // report it invalid instead of linting it.
+    if let Err(reason) = policy.validate() {
+        return vec![LintFinding {
+            kind: LintKind::InvalidPolicy,
+            rule: None,
+            detail: format!("policy is invalid: {reason}"),
+        }];
+    }
     let mut findings = Vec::new();
     if policy.rules.is_empty() {
         findings.push(LintFinding {
@@ -544,6 +615,10 @@ pub fn lint_policy(policy: &DlpPolicy) -> Vec<LintFinding> {
             detail: "default action allows anything no rule matches".into(),
         });
     }
+    let mut name_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for rule in &policy.rules {
+        *name_counts.entry(rule.name.as_str()).or_insert(0) += 1;
+    }
     // Evaluation order: priority desc, then declaration.
     let mut order: Vec<usize> = (0..policy.rules.len()).collect();
     order.sort_by(|a, b| {
@@ -554,7 +629,7 @@ pub fn lint_policy(policy: &DlpPolicy) -> Vec<LintFinding> {
     });
     for (pos, idx) in order.iter().enumerate() {
         let rule = &policy.rules[*idx];
-        if policy.rules.iter().filter(|r| r.name == rule.name).count() > 1
+        if name_counts.get(rule.name.as_str()).copied().unwrap_or(0) > 1
             && order[..pos]
                 .iter()
                 .all(|earlier| policy.rules[*earlier].name != rule.name)
@@ -607,18 +682,33 @@ pub fn lint_policy(policy: &DlpPolicy) -> Vec<LintFinding> {
             } else {
                 rule.destinations.clone()
             };
-            if let Some(dest) = exposed
+            // Every exposed destination is checked: a
+            // floor on the first one must not mask a bare
+            // allow to the rest.
+            let mut seen_dests: Vec<Destination> = Vec::new();
+            for dest in exposed
                 .iter()
-                .find(|d| d.exposure_rank() >= Destination::PersonalAccount.exposure_rank())
+                .filter(|d| d.exposure_rank() >= Destination::PersonalAccount.exposure_rank())
             {
-                // A floor at Warn or stricter neutralises
-                // the bare allow; only flag without one.
-                let floored = policy
-                    .floor_for(*dest)
-                    .map(|f| f >= DlpAction::Warn)
-                    .unwrap_or(false);
-                if !floored {
-                    findings.push(LintFinding {
+                if seen_dests.contains(dest) {
+                    continue;
+                }
+                seen_dests.push(*dest);
+                match policy.floor_for(*dest) {
+                    // A floor at Warn or stricter neutralises
+                    // the bare allow.
+                    Some(floor) if floor >= DlpAction::Warn => {}
+                    // A floor of Allow raises nothing.
+                    Some(_) => findings.push(LintFinding {
+                        kind: LintKind::FloorBelowRuleAllow,
+                        rule: Some(rule.name.clone()),
+                        detail: format!(
+                            "rule {} allows content to {} and its destination floor is allow",
+                            rule.name,
+                            dest.token()
+                        ),
+                    }),
+                    None => findings.push(LintFinding {
                         kind: LintKind::AllowToExposedDestination,
                         rule: Some(rule.name.clone()),
                         detail: format!(
@@ -626,7 +716,7 @@ pub fn lint_policy(policy: &DlpPolicy) -> Vec<LintFinding> {
                             rule.name,
                             dest.token()
                         ),
-                    });
+                    }),
                 }
             }
         }
@@ -671,11 +761,9 @@ pub fn simulate_policy(
         rule_hits: Vec::new(),
     };
     let mut hits: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for entry in history.entries.iter().filter(|e| !e.is_sensitive()) {
-        if sim.evaluated >= MAX_DLP_ENTRIES {
-            sim.truncated = true;
-            break;
-        }
+    let (candidates, truncated) = dlp_candidates(history);
+    sim.truncated = truncated;
+    for entry in candidates {
         sim.evaluated += 1;
         let decision = policy.evaluate(entry, destination, channel);
         match decision.action {
@@ -723,12 +811,7 @@ pub fn compare_policies(
     let mut tightened = 0usize;
     let mut loosened = 0usize;
     let mut evaluated = 0usize;
-    for entry in history
-        .entries
-        .iter()
-        .filter(|e| !e.is_sensitive())
-        .take(MAX_DLP_ENTRIES)
-    {
+    for entry in dlp_candidates(history).0 {
         evaluated += 1;
         let a = before.evaluate(entry, destination, channel).action;
         let b = after.evaluate(entry, destination, channel).action;

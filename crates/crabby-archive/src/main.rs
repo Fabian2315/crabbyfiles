@@ -523,6 +523,31 @@ impl App {
                 .unwrap_or("archive")
                 .to_string()
         };
+        // The display name is archive-controlled at the API
+        // level: the destination folder name must be one
+        // sanitized component, never a path the name smuggles
+        // in (`../../x.zip` extracting beside the archive is
+        // the caller's choice; escaping it is not).
+        let stem: String = stem
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("archive")
+            .chars()
+            .map(|c| {
+                if c.is_control() || crabby_archive::is_invisible_format(c) {
+                    '-'
+                } else {
+                    c
+                }
+            })
+            .take(200)
+            .collect();
+        let stem = stem.trim_end_matches(['.', ' ']);
+        let stem = if stem.is_empty() || stem == "." || stem == ".." {
+            "archive"
+        } else {
+            stem
+        };
         base.join(format!("{stem}-extracted"))
     }
     fn extract(&mut self, only_selected: bool) {
@@ -629,7 +654,10 @@ impl App {
                         format!(" — {}", warnings.join("; "))
                     }
                 );
-                self.queue.clear();
+                // Keep non-ready items queued (the status
+                // warnings name them as not included);
+                // clearing the whole queue discarded them.
+                self.queue.clear_ready();
                 self.open(out);
             }
             Err(e) => self.status = format!("Create failed: {e}"),
@@ -818,7 +846,7 @@ impl App {
         let report = self.doc.edit_to_file(ops, spec, &out, password)?;
         self.edit_dialog = false;
         if clear_queue {
-            self.queue.clear();
+            self.queue.clear_ready();
         }
         self.status = format!("{}: {}", out.display(), report.summary(spec.format));
         Ok(())
@@ -2278,16 +2306,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     p.set_scale(scale);
     suite::draw_background(&mut p, w, h, t.kind, &app.a11y.palette(t.kind));
 
-    // Title bar: navy chrome in every theme (suite identity).
+    // Title bar: flat shared chrome + hairline divider.
     let pal = app.a11y.palette(t.kind);
-    suite::panel_gradient(
+    suite::panel(
         &mut p,
         Rect::new(0.0, 0.0, w, title_h()),
-        pal.chrome_top,
-        pal.chrome_bottom,
+        pal.chrome,
         t.is_glass(),
     );
-    p.fill_rect(Rect::new(0.0, title_h() - 1.0, w, 1.0), pal.accent);
+    p.fill_rect(Rect::new(0.0, title_h() - 1.0, w, 1.0), pal.divider);
     suite::button_surface(
         &mut p,
         Rect::new(14.0, 10.0, 32.0 * scale_s(), 32.0 * scale_s()),
@@ -2307,7 +2334,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         14.0 + 42.0 * scale_s(),
         25.0 * scale_s(),
         16.0,
-        Color::WHITE,
+        pal.on_chrome,
     );
     let sub = format!(
         "{}  ·  {}  ·  {} files  ·  {}{}",
@@ -2323,7 +2350,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         14.0 + 42.0 * scale_s(),
         43.0 * scale_s(),
         12.0,
-        Color::rgb(0xb4, 0xc4, 0xd8),
+        pal.on_chrome_muted,
     );
 
     // Command bar buttons.
@@ -2451,6 +2478,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 QueueState::Missing => ("Missing", t.danger),
                 QueueState::Duplicate => ("Duplicate name", t.danger),
                 QueueState::Symlink => ("Symlink skipped", t.danger),
+                QueueState::Unsupported => ("Unsupported", t.danger),
             };
             if item.is_dir {
                 draw_folder(&mut p, sx, sy - 13.0);
@@ -3315,18 +3343,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         );
     }
 
-    // Status bar: navy chrome matching the title band.
+    // Status bar: flat chrome matching the title band.
     let pal = app.a11y.palette(t.kind);
-    p.rounded_rect_gradient(
-        Rect::new(0.0, h - status_h(), w, status_h()),
-        0.0,
-        pal.chrome_top,
-        pal.chrome_bottom,
-    );
-    p.fill_rect(
-        Rect::new(0.0, h - status_h(), w, 1.0),
-        pal.accent.with_alpha(160),
-    );
+    p.fill_rect(Rect::new(0.0, h - status_h(), w, status_h()), pal.chrome);
+    p.fill_rect(Rect::new(0.0, h - status_h(), w, 1.0), pal.divider);
     let keys = if scale_s() > 1.3 {
         "Tab · E extract · T test · I inspect · P preview · C convert · D edit"
     } else {

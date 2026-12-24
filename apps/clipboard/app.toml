@@ -28,7 +28,7 @@ default_for = []  # owner decision per platform; empty = claim nothing
 
 [platforms]
 targets = ["windows", "linux", "macos"]
-status = "not-yet-standalone-released"
+status = "released-prerelease-unsigned"
 
 [listing]
 short_description = "Clipboard history with search, pins, kind detection and sensitive-entry masking."

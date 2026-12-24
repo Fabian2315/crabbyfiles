@@ -981,6 +981,14 @@ impl AgentAccessSettings {
         if !self.enabled || action == AgentAction::ChangeAgentPermissions {
             return Permission::Deny;
         }
+        // Enforcement point fails closed on the audit /
+        // redaction invariants validate() reports
+        // (proof18): forged structs must not allow agent
+        // action with no audit log, or sensitive-content
+        // Allow without redaction.
+        if !self.audit.enabled {
+            return Permission::Deny;
+        }
         let requested = self
             .grants
             .iter()
@@ -990,7 +998,14 @@ impl AgentAccessSettings {
             // but if they do, the most restrictive one wins.
             .reduce(Permission::most_restrictive)
             .unwrap_or(self.default_permission);
-        requested.most_restrictive(permission_cap(action))
+        let decided = requested.most_restrictive(permission_cap(action));
+        if action.is_sensitive_content()
+            && !self.audit.redact_sensitive_content
+            && decided == Permission::Allow
+        {
+            return Permission::Ask;
+        }
+        decided
     }
 }
 
@@ -2430,5 +2445,32 @@ mod executor_tests {
         let out = apply_accessibility_with(&MockRunner::new(), OsKind::Other, &s);
         assert_eq!(out.status, HostStatus::Refused);
         assert!(out.attempted.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_decision_fails_closed_without_audit_or_redaction() {
+        let mut agent = AgentAccessSettings {
+            enabled: true,
+            default_permission: Permission::Allow,
+            ..Default::default()
+        };
+        agent.audit.enabled = false;
+        assert_eq!(
+            agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Deny,
+            "agent allowed with audit off"
+        );
+        agent.audit.enabled = true;
+        agent.audit.redact_sensitive_content = false;
+        assert_ne!(
+            agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Allow,
+            "sensitive read allowed without redaction"
+        );
     }
 }

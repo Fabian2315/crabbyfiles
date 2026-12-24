@@ -9,7 +9,8 @@
 //! `WritingApp`), Tracks (per-track number/type/`CodecID`/
 //! language/name/default/forced/hearing-impaired flags, video
 //! pixel dimensions, audio sampling rate/channels/bit depth),
-//! Chapters (count, titles, start times), and the first
+//! Chapters (the default/first-visible edition's count,
+//! titles, start times), and the first
 //! Cluster's `Timestamp` when present.
 //! [`extract_subtitle_cues`] additionally walks every Cluster's
 //! `SimpleBlock`/`BlockGroup` children and extracts timed cues
@@ -109,8 +110,12 @@ mod id {
     pub const BIT_DEPTH: u32 = 0x6264;
     pub const CHAPTERS: u32 = 0x1043_A770;
     pub const EDITION_ENTRY: u32 = 0x45B9;
+    pub const EDITION_FLAG_HIDDEN: u32 = 0x45BD;
+    pub const EDITION_FLAG_DEFAULT: u32 = 0x45DB;
     pub const CHAPTER_ATOM: u32 = 0xB6;
     pub const CHAPTER_TIME_START: u32 = 0x91;
+    pub const CHAPTER_FLAG_HIDDEN: u32 = 0x98;
+    pub const CHAPTER_FLAG_ENABLED: u32 = 0x4598;
     pub const CHAPTER_DISPLAY: u32 = 0x80;
     pub const CHAP_STRING: u32 = 0x85;
     pub const CLUSTER: u32 = 0x1F43_B675;
@@ -889,16 +894,28 @@ fn parse_metadata_element(
     end: usize,
     acc: &mut Accum,
 ) -> Result<()> {
+    // Info/Tracks/Chapters occur at most once in a Segment;
+    // a duplicate merged (tracks/chapters appended, info
+    // last-wins) fabricates a document no muxer wrote.
     match elem_id {
         id::INFO => {
+            if acc.saw_info {
+                return invalid("duplicate Info element");
+            }
             acc.saw_info = true;
             parse_info(parser, start, end, acc)
         }
         id::TRACKS => {
+            if acc.saw_tracks {
+                return invalid("duplicate Tracks element");
+            }
             acc.saw_tracks = true;
             parse_tracks(parser, start, end, acc)
         }
         id::CHAPTERS => {
+            if acc.saw_chapters {
+                return invalid("duplicate Chapters element");
+            }
             acc.saw_chapters = true;
             parse_chapters(parser, start, end, acc)
         }
@@ -975,9 +992,7 @@ fn parse_tracks(parser: &mut Parser, start: usize, end: usize, acc: &mut Accum) 
         if let Some(private) = &track.codec_private {
             if acc.codec_private_bytes + private.len() > MAX_CODEC_PRIVATE_TOTAL {
                 if track.kind == TrackKind::Subtitle {
-                    return invalid(
-                        "subtitle CodecPrivate exceeds the aggregate cap",
-                    );
+                    return invalid("subtitle CodecPrivate exceeds the aggregate cap");
                 }
                 // Over budget: drop the configuration; the
                 // decoder names it missing rather than the
@@ -1101,43 +1116,122 @@ fn parse_track_entry(
 }
 
 fn parse_chapters(parser: &mut Parser, start: usize, end: usize, acc: &mut Accum) -> Result<()> {
+    // EditionEntry elements are alternative chapter sets,
+    // not one list: merging them interleaves two timelines
+    // (theatrical + director's cut) into chapters no player
+    // shows. Select the EditionFlagDefault edition, else
+    // the first non-hidden one; hidden editions are never
+    // shown. Every edition is still parsed (a malformed
+    // alternate is not silently ignored), but only the
+    // selected set is retained.
+    struct Edition {
+        hidden: bool,
+        default: bool,
+        chapters: Vec<(Option<String>, u64)>,
+    }
+    let mut editions: Vec<Edition> = Vec::new();
     parser.children(start, end, |p, elem_id, s, e| {
         if elem_id == id::EDITION_ENTRY {
+            let mut hidden: Option<bool> = None;
+            let mut default: Option<bool> = None;
+            let mut chapters: Vec<(Option<String>, u64)> = Vec::new();
             p.children(s, e, |p2, child_id, cs, ce| {
-                if child_id == id::CHAPTER_ATOM {
-                    parse_chapter_atom(p2, cs, ce, acc, 0)?;
+                match child_id {
+                    id::EDITION_FLAG_HIDDEN => {
+                        if hidden.is_some() {
+                            return invalid("EditionEntry has duplicate EditionFlagHidden");
+                        }
+                        hidden = Some(p2.uint(cs, ce)? != 0);
+                    }
+                    id::EDITION_FLAG_DEFAULT => {
+                        if default.is_some() {
+                            return invalid("EditionEntry has duplicate EditionFlagDefault");
+                        }
+                        default = Some(p2.uint(cs, ce)? != 0);
+                    }
+                    id::CHAPTER_ATOM => {
+                        parse_chapter_atom(p2, cs, ce, &mut chapters, 0)?;
+                    }
+                    _ => {}
                 }
                 Ok(())
             })?;
+            editions.push(Edition {
+                hidden: hidden.unwrap_or(false),
+                default: default.unwrap_or(false),
+                chapters,
+            });
         }
         Ok(())
-    })
+    })?;
+    let defaults: Vec<&Edition> = editions.iter().filter(|e| e.default).collect();
+    if defaults.len() > 1 {
+        return invalid("multiple default chapter editions");
+    }
+    let selected = match defaults.first() {
+        Some(edition) if edition.hidden => {
+            return invalid("default chapter edition is hidden");
+        }
+        Some(edition) => Some(*edition),
+        None => editions.iter().find(|e| !e.hidden),
+    };
+    if let Some(edition) = selected {
+        acc.chapters = edition.chapters.clone();
+    }
+    Ok(())
 }
 
 fn parse_chapter_atom(
     parser: &mut Parser,
     start: usize,
     end: usize,
-    acc: &mut Accum,
+    chapters: &mut Vec<(Option<String>, u64)>,
     depth: usize,
 ) -> Result<()> {
-    if acc.chapters.len() >= MAX_CHAPTERS {
+    if chapters.len() >= MAX_CHAPTERS {
         return invalid(format!("more than {MAX_CHAPTERS} chapters"));
     }
     let mut title: Option<String> = None;
-    let mut start_ticks: u64 = 0;
+    let mut start_ticks: Option<u64> = None;
+    let mut hidden: Option<bool> = None;
+    let mut enabled: Option<bool> = None;
     let mut nested: Vec<(usize, usize)> = Vec::new();
     parser.children(start, end, |p, elem_id, s, e| {
         match elem_id {
-            id::CHAPTER_TIME_START => start_ticks = p.uint(s, e)?,
+            id::CHAPTER_TIME_START => {
+                if start_ticks.is_some() {
+                    return invalid("ChapterAtom has duplicate ChapterTimeStart");
+                }
+                start_ticks = Some(p.uint(s, e)?);
+            }
+            id::CHAPTER_FLAG_HIDDEN => {
+                if hidden.is_some() {
+                    return invalid("ChapterAtom has duplicate ChapterFlagHidden");
+                }
+                hidden = Some(p.uint(s, e)? != 0);
+            }
+            id::CHAPTER_FLAG_ENABLED => {
+                if enabled.is_some() {
+                    return invalid("ChapterAtom has duplicate ChapterFlagEnabled");
+                }
+                enabled = Some(p.uint(s, e)? != 0);
+            }
             id::CHAPTER_DISPLAY => {
-                if title.is_none() {
-                    p.children(s, e, |p2, child_id, cs, ce| {
-                        if child_id == id::CHAP_STRING && title.is_none() {
-                            title = Some(p2.string(cs, ce)?);
+                // One display per language variant; the first
+                // titled display wins, but a duplicate
+                // ChapString inside one display is ambiguous.
+                let mut display_title: Option<String> = None;
+                p.children(s, e, |p2, child_id, cs, ce| {
+                    if child_id == id::CHAP_STRING {
+                        if display_title.is_some() {
+                            return invalid("ChapterDisplay has duplicate ChapString");
                         }
-                        Ok(())
-                    })?;
+                        display_title = Some(p2.string(cs, ce)?);
+                    }
+                    Ok(())
+                })?;
+                if title.is_none() {
+                    title = display_title;
                 }
             }
             id::CHAPTER_ATOM => nested.push((s, e)),
@@ -1145,11 +1239,25 @@ fn parse_chapter_atom(
         }
         Ok(())
     })?;
-    acc.chapters.push((title, start_ticks));
-    if depth < MAX_CHAPTER_DEPTH {
-        for (s, e) in nested {
-            parse_chapter_atom(parser, s, e, acc, depth + 1)?;
-        }
+    // ChapterTimeStart is mandatory: defaulting a missing
+    // one to 0 invents a chapter at the start of the file.
+    let Some(start_ticks) = start_ticks else {
+        return invalid("ChapterAtom has no ChapterTimeStart");
+    };
+    if hidden.unwrap_or(false) || !enabled.unwrap_or(true) {
+        // Not shown by players, and neither is its subtree.
+        return Ok(());
+    }
+    if depth >= MAX_CHAPTER_DEPTH && !nested.is_empty() {
+        // Dropping the subtree silently would present the
+        // retained chapters as the complete set.
+        return invalid(format!(
+            "chapter nesting exceeds {MAX_CHAPTER_DEPTH} levels"
+        ));
+    }
+    chapters.push((title, start_ticks));
+    for (s, e) in nested {
+        parse_chapter_atom(parser, s, e, chapters, depth + 1)?;
     }
     Ok(())
 }
@@ -1262,12 +1370,7 @@ impl MatroskaSubtitleExtraction {
 pub fn embedded_subtitle_codec_supported(codec_id: &str) -> bool {
     matches!(
         codec_id,
-        "S_TEXT/UTF8"
-            | "S_TEXT/WEBVTT"
-            | "S_TEXT/ASS"
-            | "S_TEXT/SSA"
-            | "S_ASS"
-            | "S_SSA"
+        "S_TEXT/UTF8" | "S_TEXT/WEBVTT" | "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA"
     )
 }
 
@@ -1444,9 +1547,7 @@ pub fn extract_subtitle_cues(data: &[u8]) -> Result<MatroskaSubtitleExtraction> 
         match cue_text(plan.codec, &data[frame.start..frame.end]) {
             Some(text) => {
                 if cues_seen >= MAX_CUES {
-                    return invalid(format!(
-                        "more than {MAX_CUES} embedded subtitle cues"
-                    ));
+                    return invalid(format!("more than {MAX_CUES} embedded subtitle cues"));
                 }
                 let end_secs = duration_secs.map(|d| pts_secs + d);
                 if end_secs.is_some_and(|e| !e.is_finite()) {
@@ -1512,10 +1613,7 @@ const MAX_BLOCK_FRAMES: usize = 4_000_000;
 /// payloads are ranges into `data`, not copies. Blocks for
 /// other tracks are skipped by size without validating their
 /// payload structure.
-pub fn extract_frames(
-    data: &[u8],
-    track_number: Option<u64>,
-) -> Result<MatroskaFrameExtraction> {
+pub fn extract_frames(data: &[u8], track_number: Option<u64>) -> Result<MatroskaFrameExtraction> {
     let info = parse_matroska(data)?;
     let mut frames: Vec<MatroskaFrame> = Vec::new();
     let wanted = |track: u64| track_number.is_none_or(|t| t == track);
@@ -1600,9 +1698,7 @@ fn walk_clusters(
                 Some(size) => {
                     let claimed = element.body_start.saturating_add(size as usize);
                     if claimed > segment_end && !may_truncate {
-                        return invalid(format!(
-                            "Cluster size {size} extends past the Segment"
-                        ));
+                        return invalid(format!("Cluster size {size} extends past the Segment"));
                     }
                     (claimed.min(segment_end), claimed > segment_end)
                 }
@@ -1751,14 +1847,7 @@ fn walk_cluster(
                     Ok(())
                 })?;
                 for (s, e) in blocks {
-                    collect_block(
-                        parser.data,
-                        s,
-                        e,
-                        duration_ticks,
-                        wanted,
-                        &mut pending,
-                    )?;
+                    collect_block(parser.data, s, e, duration_ticks, wanted, &mut pending)?;
                 }
             }
             _ => {}
@@ -1941,9 +2030,7 @@ fn lace_frames(data: &[u8], start: usize, end: usize, flags: u8) -> Result<Vec<(
     let sized: usize = sizes
         .iter()
         .try_fold(0usize, |acc, &n| acc.checked_add(n))
-        .ok_or_else(|| {
-            MatroskaError::Invalid("lacing sizes overflow".into())
-        })?;
+        .ok_or_else(|| MatroskaError::Invalid("lacing sizes overflow".into()))?;
     let remaining = end - pos;
     if sized > remaining {
         return invalid(format!(
@@ -1970,10 +2057,7 @@ fn lace_frames(data: &[u8], start: usize, end: usize, flags: u8) -> Result<Vec<(
 fn webvtt_cue_text(raw: &str) -> String {
     let raw = raw.trim_start_matches('\u{feff}');
     let normalized = raw.replace("\r\n", "\n");
-    let mut lines: Vec<&str> = normalized
-        .split('\n')
-        .map(|l| l.trim_end())
-        .collect();
+    let mut lines: Vec<&str> = normalized.split('\n').map(|l| l.trim_end()).collect();
     // Timing preamble only: a timing line first, or an
     // identifier line then a timing line. A later text line
     // containing "-->" is cue text, not framing, and must
@@ -1983,10 +2067,7 @@ fn webvtt_cue_text(raw: &str) -> String {
         match (parts.next(), parts.next()) {
             (Some(start), Some(_)) => {
                 let start = start.trim();
-                start
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_digit())
+                start.chars().next().is_some_and(|c| c.is_ascii_digit())
                     && start.contains(':')
                     && start
                         .chars()
@@ -2710,7 +2791,10 @@ mod tests {
             ),
         ]);
         let info = parse_matroska(&file).unwrap();
-        assert_eq!(info.tracks[0].codec_private.as_deref(), Some(&[1, 2, 3, 4][..]));
+        assert_eq!(
+            info.tracks[0].codec_private.as_deref(),
+            Some(&[1, 2, 3, 4][..])
+        );
         let extraction = extract_subtitle_cues(&file).unwrap();
         assert!(!extraction.truncated);
         assert_eq!(extraction.dropped_cues, 0);
@@ -2854,7 +2938,6 @@ mod tests {
         assert!(extract_subtitle_cues(&bad2).is_err());
     }
 
-
     #[test]
     fn extract_frames_indexes_video_audio_with_lacing_and_keyframes() {
         let video_entry = track_entry(&[
@@ -2901,21 +2984,14 @@ mod tests {
         assert_eq!(all.frames.len(), 5);
         assert!(!all.truncated);
         assert_eq!(all.duration_secs, Some(2.0));
-        let v: Vec<_> = all
-            .frames
-            .iter()
-            .filter(|f| f.track_number == 1)
-            .collect();
+        let v: Vec<_> = all.frames.iter().filter(|f| f.track_number == 1).collect();
         assert_eq!(v.len(), 3);
         assert!(v[0].keyframe && !v[1].keyframe && v[2].keyframe);
         assert_eq!(v[0].pts_secs, 1.0);
         assert_eq!(v[1].pts_secs, 1.04);
         assert_eq!(v[1].duration_secs, Some(0.04));
         assert_eq!(v[2].pts_secs, 2.0);
-        assert_eq!(
-            &file[v[0].offset..v[0].offset + v[0].len],
-            b"jpegframe1"
-        );
+        assert_eq!(&file[v[0].offset..v[0].offset + v[0].len], b"jpegframe1");
         // Per-track extraction skips other tracks' payloads.
         let audio = extract_frames(&file, Some(2)).unwrap();
         assert_eq!(audio.frames.len(), 2);
@@ -2941,10 +3017,7 @@ mod tests {
             webvtt_cue_text("align:start position:0%\nHello\nworld"),
             "Hello\nworld"
         );
-        assert_eq!(
-            webvtt_cue_text("\u{feff}<i>Hello</i>"),
-            "<i>Hello</i>"
-        );
+        assert_eq!(webvtt_cue_text("\u{feff}<i>Hello</i>"), "<i>Hello</i>");
         // A text line that merely contains a colon is kept.
         assert_eq!(webvtt_cue_text("Note: hello\nworld"), "Note: hello\nworld");
     }
@@ -2955,7 +3028,7 @@ mod tests {
         // the size sum must be checked, not wrap (release) /
         // panic (debug) into in-range-looking frame ranges.
         let mut payload = vec![255u8]; // 256 frames
-        // First size: 8-byte vint, value near 2^56.
+                                       // First size: 8-byte vint, value near 2^56.
         payload.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
         // Signed diffs at the 8-byte maximum (+2^55 each)
         // grow every following size further, so the size
@@ -2976,10 +3049,7 @@ mod tests {
             webvtt_cue_text("first line\nhe said a --> b\nthird"),
             "first line\nhe said a --> b\nthird"
         );
-        assert_eq!(
-            webvtt_cue_text("00:01.000 --> 00:02.000\nHello"),
-            "Hello"
-        );
+        assert_eq!(webvtt_cue_text("00:01.000 --> 00:02.000\nHello"), "Hello");
     }
 
     #[test]
@@ -3153,5 +3223,176 @@ mod tests {
         assert_eq!(codec_label(""), "unknown codec");
         assert!(looks_like_ebml(&sample_mkv()));
         assert!(!looks_like_ebml(b"RIFF....AVI "));
+    }
+
+    #[test]
+    fn proof11_chapter_hidden_disabled_and_missing_start() {
+        // ChapterFlagHidden (0x98) / ChapterFlagEnabled
+        // (0x4598) chapters are not shown by players; listing
+        // them as ordinary chapters misstates the file. A
+        // ChapterAtom without the mandatory ChapterTimeStart
+        // must not default to a chapter at 0.
+        let atom = |title: &str, extra: &[Vec<u8>]| {
+            let mut parts: Vec<Vec<u8>> = extra.to_vec();
+            parts.push(elem(id::CHAPTER_DISPLAY, &str_elem(id::CHAP_STRING, title)));
+            elem(id::CHAPTER_ATOM, &concat(&parts))
+        };
+        let chapters = elem(
+            id::CHAPTERS,
+            &elem(
+                id::EDITION_ENTRY,
+                &concat(&[
+                    atom("Visible", &[uint_elem(id::CHAPTER_TIME_START, 0)]),
+                    atom(
+                        "Hidden",
+                        &[
+                            uint_elem(id::CHAPTER_TIME_START, 60_000),
+                            uint_elem(0x98, 1),
+                        ],
+                    ),
+                    atom(
+                        "Disabled",
+                        &[
+                            uint_elem(id::CHAPTER_TIME_START, 120_000),
+                            uint_elem(0x4598, 0),
+                        ],
+                    ),
+                ]),
+            ),
+        );
+        let info = parse_matroska(&mkv(&[chapters])).unwrap();
+        assert_eq!(info.chapters.len(), 1, "{:?}", info.chapters);
+        assert_eq!(info.chapters[0].title.as_deref(), Some("Visible"));
+
+        let chapters = elem(
+            id::CHAPTERS,
+            &elem(id::EDITION_ENTRY, &atom("No start", &[])),
+        );
+        let err = parse_matroska(&mkv(&[chapters])).unwrap_err();
+        assert!(format!("{err}").contains("ChapterTimeStart"), "{err}");
+    }
+
+    #[test]
+    fn proof12_editions_are_alternatives_not_merged() {
+        // EditionEntry elements are alternative chapter sets
+        // (theatrical vs director's cut), not one list:
+        // merging them interleaves two timelines. The
+        // EditionFlagDefault (0x45DB) edition wins; a hidden
+        // edition (0x45BD) is never shown; with no default the
+        // first visible edition is the one players show.
+        let atom = |title: &str, start: u64| {
+            elem(
+                id::CHAPTER_ATOM,
+                &concat(&[
+                    uint_elem(id::CHAPTER_TIME_START, start),
+                    elem(id::CHAPTER_DISPLAY, &str_elem(id::CHAP_STRING, title)),
+                ]),
+            )
+        };
+        let edition = |flags: &[Vec<u8>], atoms: &[Vec<u8>]| {
+            let mut parts: Vec<Vec<u8>> = flags.to_vec();
+            parts.extend(atoms.iter().cloned());
+            elem(id::EDITION_ENTRY, &concat(&parts))
+        };
+        let chapters = |eds: &[Vec<u8>]| elem(id::CHAPTERS, &concat(eds));
+        // Default second edition wins over the first.
+        let info = parse_matroska(&mkv(&[chapters(&[
+            edition(&[], &[atom("Theatrical", 0)]),
+            edition(
+                &[uint_elem(0x45DB, 1)],
+                &[atom("Director", 0), atom("Director 2", 60_000)],
+            ),
+        ])]))
+        .unwrap();
+        let titles: Vec<_> = info.chapters.iter().map(|c| c.title.as_deref()).collect();
+        assert_eq!(
+            titles,
+            [Some("Director"), Some("Director 2")],
+            "{:?}",
+            info.chapters
+        );
+        // No default: first visible; hidden skipped.
+        let info = parse_matroska(&mkv(&[chapters(&[
+            edition(&[uint_elem(0x45BD, 1)], &[atom("Hidden cut", 0)]),
+            edition(&[], &[atom("Shown", 0)]),
+            edition(&[], &[atom("Alternate", 0)]),
+        ])]))
+        .unwrap();
+        assert_eq!(info.chapters.len(), 1, "{:?}", info.chapters);
+        assert_eq!(info.chapters[0].title.as_deref(), Some("Shown"));
+        // All hidden: no chapters, not the hidden set.
+        let info = parse_matroska(&mkv(&[chapters(&[edition(
+            &[uint_elem(0x45BD, 1)],
+            &[atom("Hidden cut", 0)],
+        )])]))
+        .unwrap();
+        assert!(info.chapters.is_empty(), "{:?}", info.chapters);
+        // Two defaults / hidden default: ambiguous, refused.
+        for eds in [
+            vec![
+                edition(&[uint_elem(0x45DB, 1)], &[atom("A", 0)]),
+                edition(&[uint_elem(0x45DB, 1)], &[atom("B", 0)]),
+            ],
+            vec![edition(
+                &[uint_elem(0x45BD, 1), uint_elem(0x45DB, 1)],
+                &[atom("A", 0)],
+            )],
+            // Duplicate edition flag is ambiguous too.
+            vec![edition(
+                &[uint_elem(0x45BD, 1), uint_elem(0x45BD, 0)],
+                &[atom("A", 0)],
+            )],
+        ] {
+            assert!(parse_matroska(&mkv(&[chapters(&eds)])).is_err(), "{eds:?}");
+        }
+    }
+
+    #[test]
+    fn proof12_chapter_nesting_and_duplicates_not_silent() {
+        // Nesting past the depth cap was silently dropped:
+        // the retained chapters read as the complete set.
+        let mut atom = elem(id::CHAPTER_ATOM, &uint_elem(id::CHAPTER_TIME_START, 0));
+        for _ in 0..6 {
+            atom = elem(
+                id::CHAPTER_ATOM,
+                &concat(&[uint_elem(id::CHAPTER_TIME_START, 0), atom]),
+            );
+        }
+        let chapters = elem(id::CHAPTERS, &elem(id::EDITION_ENTRY, &atom));
+        let err = parse_matroska(&mkv(&[chapters])).unwrap_err();
+        assert!(format!("{err}").contains("nest"), "{err}");
+        // Duplicate ChapterFlagHidden (last-wins today) and
+        // duplicate ChapString in one display (first-wins)
+        // are ambiguous producer text, like duplicate
+        // ChapterTimeStart already is.
+        for parts in [
+            vec![
+                uint_elem(id::CHAPTER_TIME_START, 0),
+                uint_elem(0x98, 1),
+                uint_elem(0x98, 0),
+            ],
+            vec![
+                uint_elem(id::CHAPTER_TIME_START, 0),
+                elem(
+                    id::CHAPTER_DISPLAY,
+                    &concat(&[
+                        str_elem(id::CHAP_STRING, "One"),
+                        str_elem(id::CHAP_STRING, "Two"),
+                    ]),
+                ),
+            ],
+        ] {
+            let chapters = elem(
+                id::CHAPTERS,
+                &elem(id::EDITION_ENTRY, &elem(id::CHAPTER_ATOM, &concat(&parts))),
+            );
+            assert!(parse_matroska(&mkv(&[chapters])).is_err());
+        }
+        // Duplicate Info/Tracks/Chapters top-level elements
+        // (spec: at most one each) merged/last-won silently.
+        let info = info_elem(1_000_000, None);
+        assert!(parse_matroska(&mkv(&[info.clone(), info])).is_err());
+        let tracks = tracks_elem(&[subtitle_track_entry(1, "S_TEXT/UTF8", "eng", None)]);
+        assert!(parse_matroska(&mkv(&[tracks.clone(), tracks])).is_err());
     }
 }

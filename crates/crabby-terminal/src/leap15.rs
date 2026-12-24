@@ -182,9 +182,12 @@ pub mod copy_mode {
                 }
                 // Control characters have no place in a snapshot
                 // that may be yanked to a clipboard.
-                if s.chars().any(|c| c.is_control() && c != '\t') {
+                if s.chars()
+                    .any(|c| (c.is_control() && c != '\t') || crate::proof3::is_spoof_format(c))
+                {
                     s = s
                         .chars()
+                        .filter(|c| !crate::proof3::is_spoof_format(*c))
                         .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
                         .collect();
                 }
@@ -1457,7 +1460,14 @@ pub mod rect_ops {
         }
         pub fn set(&mut self, row: usize, col: usize, cell: Cell) {
             if let Some(i) = self.idx(row, col) {
-                self.cells[i] = cell;
+                // Forged cells/ops revalidate like write_row:
+                // raw ESC/control/bidi never enters grid text.
+                let ch = if cell.ch.is_control() || crate::proof2::is_hidden_format(cell.ch) {
+                    ' '
+                } else {
+                    cell.ch
+                };
+                self.cells[i] = Cell { ch, ..cell };
             }
         }
         pub fn write_row(&mut self, row: usize, text: &str) {
@@ -1692,9 +1702,10 @@ pub mod html_export {
                 '"' => out.push_str("&quot;"),
                 '\'' => out.push_str("&#39;"),
                 c if c.is_control() && c != '\t' => {}
-                // Bidi overrides/isolates can reorder exported
-                // text deceptively; strip them like controls.
-                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
+                // Spoof-format characters can reorder or
+                // disguise exported text; strip the shared
+                // set like controls (ZWJ/ZWNJ survive).
+                c if crate::proof3::is_spoof_format(c) => {}
                 c => out.push(c),
             }
         }
@@ -1704,20 +1715,23 @@ pub mod html_export {
     /// Allow-list check for link targets. Returns the cleaned
     /// URL or `None` to render as text.
     pub fn safe_link(raw: &str) -> Option<String> {
-        if raw.len() > MAX_LINK_BYTES || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        if raw.len() > MAX_LINK_BYTES
+            || raw
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crate::proof2::is_hidden_format(c))
+        {
             return None;
         }
-        let lower = raw.to_ascii_lowercase();
-        if lower.starts_with("https://") || lower.starts_with("http://") {
-            if raw.len() > "https://".len() {
-                return Some(raw.to_string());
-            }
-            return None;
+        // Same host rules as link_policy: an authority-less
+        // `https:///path` is not a link, and a one-character
+        // http host is (the old length check compared both
+        // schemes against the https prefix length).
+        let parsed = crate::link_policy::parse_uri(raw)?;
+        match parsed.scheme.as_str() {
+            "http" | "https" if !parsed.host.is_empty() => Some(raw.to_string()),
+            "mailto" => Some(raw.to_string()),
+            _ => None,
         }
-        if lower.starts_with("mailto:") && raw.len() > "mailto:".len() {
-            return Some(raw.to_string());
-        }
-        None
     }
 
     fn css_for(attrs: &Attrs, opts: &HtmlOptions) -> String {
@@ -2422,10 +2436,7 @@ pub mod cursor_status {
                 stripped += 1;
                 continue;
             }
-            if c.is_control()
-                || ('\u{202a}'..='\u{202e}').contains(&c)
-                || ('\u{2066}'..='\u{2069}').contains(&c)
-            {
+            if c.is_control() || crate::proof3::is_spoof_format(c) {
                 stripped += 1;
             } else {
                 out.push(c);

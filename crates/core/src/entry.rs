@@ -255,8 +255,12 @@ impl SortKey {
     }
 }
 
-/// Natural-order string comparison: embedded digit runs compare numerically
-/// (`file2` < `file10`), case-insensitively.
+/// Compare complete names by their primary natural order (`file2` < `file10`).
+///
+/// ASCII digit runs compare by numeric value at any length, ignoring leading
+/// zeros. Other characters compare by the first scalar of their Unicode
+/// lowercase mappings. Distinct names can compare equal. [`sort_entries`]
+/// with [`SortKey::Name`] breaks those ties by the original full name.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     // Allocation-free: this is the sort comparator, so it runs
     // O(n log n) times on large folders.
@@ -299,9 +303,8 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 /// Sort entries in place. Folders always come first, regardless of key or
 /// direction (matching Explorer's "folders on top" expectation).
 pub fn sort_entries(entries: &mut [Entry], key: SortKey, ascending: bool) {
-    // Unstable sort: names are unique within a folder, so ties are
-    // fully broken by the name comparison; avoids the stable sort's
-    // O(n/2) scratch allocation on huge folders.
+    // The raw-name tie-break makes SortKey::Name deterministic for unique
+    // names in a folder. Unstable sorting avoids scratch space on huge folders.
     entries.sort_unstable_by(|a, b| {
         match (a.is_dir, b.is_dir) {
             (true, false) => return Ordering::Less,
@@ -794,6 +797,42 @@ mod tests {
         // Folders still first even descending.
         assert_eq!(&names[..2], ["zzz-folder", "aaa-folder"]);
         assert_eq!(names[2], "file10.txt");
+    }
+
+    #[test]
+    fn natural_listing_sort_breaks_primary_ties_by_original_name() {
+        // Case and numeric padding only affect the raw-name fallback. The numeric
+        // value and the remaining suffix both take priority over that fallback.
+        let expected = [
+            "File02.TXT",
+            "file02.txt",
+            "file2.TXT",
+            "file2.txt",
+            "file02.zip",
+            "File10.txt",
+        ];
+        for name in &expected[1..4] {
+            assert_eq!(natural_cmp(expected[0], name), Ordering::Equal);
+        }
+
+        let mut entries: Vec<_> = expected
+            .iter()
+            .rev()
+            .map(|&name| Entry {
+                name: name.into(),
+                path: name.into(),
+                is_dir: false,
+                is_symlink: false,
+                is_hidden: false,
+                size: 0,
+                modified_unix: 0,
+                kind: Kind::Other,
+                extension: String::new(),
+            })
+            .collect();
+        sort_entries(&mut entries, SortKey::Name, true);
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, expected);
     }
 
     #[test]
