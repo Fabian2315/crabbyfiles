@@ -106,16 +106,31 @@ impl Grid {
             // honestly (pinned contract). Chief-call.
             let mut x = 0usize;
             let mut chars = line.chars().peekable();
-            while x < cols {
+            'row: while x < cols {
                 let Some(ch) = chars.next() else { break };
                 if ch == '\x1b' {
                     match chars.peek() {
                         Some('[') => {
                             chars.next();
-                            for c in chars.by_ref() {
+                            // Bounded examined input, like
+                            // the string branch below: an
+                            // unterminated CSI parameter
+                            // flood was scanned whole and
+                            // its tail printed (proof25).
+                            // Past the cap the row truncates:
+                            // sequence bytes never become
+                            // cells.
+                            let mut examined = 0usize;
+                            let mut terminated = false;
+                            for c in chars.by_ref().take(8192) {
+                                examined += 1;
                                 if ('\x40'..='\x7e').contains(&c) {
+                                    terminated = true;
                                     break;
                                 }
+                            }
+                            if !terminated && examined >= 8192 {
+                                break 'row;
                             }
                         }
                         Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => {
@@ -124,11 +139,21 @@ impl Grid {
                             // Bounded examined input (proof23):
                             // an unterminated mega-OSC must not
                             // be scanned whole to fill one row.
+                            // Past the cap the row truncates
+                            // rather than printing the tail
+                            // as cells (proof25).
+                            let mut examined = 0usize;
+                            let mut terminated = false;
                             for c in chars.by_ref().take(8192) {
+                                examined += 1;
                                 if c == '\x07' || (prev == '\x1b' && c == '\\') {
+                                    terminated = true;
                                     break;
                                 }
                                 prev = c;
+                            }
+                            if !terminated && examined >= 8192 {
+                                break 'row;
                             }
                         }
                         // ESC ESC: the second ESC starts the
@@ -139,11 +164,16 @@ impl Grid {
                             // (proof23): ESC ( B designation
                             // left B as a cell.
                             let mut c = chars.next().unwrap_or('\0');
-                            while ('\x20'..='\x2f').contains(&c) {
+                            let mut examined = 0usize;
+                            while ('\x20'..='\x2f').contains(&c) && examined < 8192 {
+                                examined += 1;
                                 match chars.next() {
                                     Some(next) => c = next,
                                     None => break,
                                 }
+                            }
+                            if examined >= 8192 && ('\x20'..='\x2f').contains(&c) {
+                                break 'row;
                             }
                         }
                         None => {}

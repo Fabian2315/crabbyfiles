@@ -321,6 +321,9 @@ impl PlaybackPlan {
                 continue;
             }
             if event.time_ms > MAX_DURATION_MS {
+                // A dropped event is truncation, like every
+                // other drop path (proof25).
+                truncated = true;
                 audit.over_duration += 1;
                 audit.dropped_events += 1;
                 continue;

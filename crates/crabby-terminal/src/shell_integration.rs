@@ -411,10 +411,21 @@ fn validate_cwd(path: &str) -> bool {
 
 /// Parsed OSC 7 report: the path plus the host that reported
 /// it, when the URI named one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Osc7 {
     pub host: Option<String>,
     pub path: String,
+}
+
+// Debug carries lengths only: cwd/host are user paths
+// (proof25; CommandBlock/ShellMark already do this).
+impl std::fmt::Debug for Osc7 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Osc7")
+            .field("host_chars", &self.host.as_ref().map(|h| h.chars().count()))
+            .field("path_chars", &self.path.chars().count())
+            .finish()
+    }
 }
 
 /// Parse `7;file://host/path` keeping the host. Percent-decoding
@@ -580,7 +591,7 @@ pub fn host_is_local(host: Option<&str>, local_hostname: Option<&str>) -> bool {
 }
 
 /// Tracks command blocks for one pane.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ShellIntegration {
     blocks: Vec<CommandBlock>,
     /// Latest cwd reported by the shell.
@@ -600,6 +611,20 @@ pub struct ShellIntegration {
     /// stale host attribution must not adopt a later
     /// unattributed cwd as local/remote).
     remote_host_pending: bool,
+}
+
+impl std::fmt::Debug for ShellIntegration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShellIntegration")
+            .field("blocks", &self.blocks.len())
+            .field("cwd_chars", &self.cwd.as_ref().map(|c| c.chars().count()))
+            .field(
+                "cwd_host_chars",
+                &self.cwd_host.as_ref().map(|h| h.chars().count()),
+            )
+            .field("max_blocks", &self.max_blocks)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ShellIntegration {

@@ -307,7 +307,9 @@ mod tests {
         png.extend_from_slice(&24u32.to_be_bytes());
         assert_eq!(png_dimensions(&png), None, "truncated IHDR");
         png.extend_from_slice(&[8, 6, 0, 0, 0]);
-        png.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
+        // Real IHDR CRC: the probe validates it (proof25).
+        let crc = crate::grid_codec::crc32(&png[12..29]);
+        png.extend_from_slice(&crc.to_be_bytes());
         assert_eq!(png_dimensions(&png), Some((80, 24)));
         let mut huge = png.clone();
         huge[16..20].copy_from_slice(&100_000u32.to_be_bytes());

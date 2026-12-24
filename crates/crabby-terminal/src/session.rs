@@ -307,6 +307,10 @@ impl TabSession {
         cols: usize,
         rows: usize,
     ) -> Self {
+        // The resolved profile is what actually spawns;
+        // storing a mismatched caller kind made snapshot()
+        // respawn a different shell (proof25).
+        let kind = resolved.as_ref().map(|p| p.kind).unwrap_or(kind);
         let (cols, rows) = clamp_geometry(cols, rows);
         // A restored cwd may have been deleted since the session
         // file was written. Spawn in the nearest existing

@@ -708,6 +708,12 @@ impl Progress {
 /// non-numeric fields are refused; percent clamps to 100
 /// (programs routinely report 101 during rounding).
 pub fn parse_progress(payload: &str) -> Option<Progress> {
+    // Same 16 KiB examined bound as the neighbouring
+    // host-OSC parsers: a digit flood is not scanned whole
+    // to learn it clamps to 100 (proof25).
+    if payload.len() > 16 * 1024 {
+        return None;
+    }
     // Command number follows the shared grammar (leading
     // zeros); the sub-command and state spellings are exact,
     // as pinned: `9;4;01;42` is not progress.

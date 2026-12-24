@@ -269,7 +269,10 @@ fn make_entry(
     Some(HistoryEntry {
         command,
         started_at: started_at.and_then(valid_timestamp),
-        elapsed_secs,
+        // Over-cap elapsed is forged, not a duration:
+        // absent at parse, as merge/serialise already
+        // treat it (proof25).
+        elapsed_secs: elapsed_secs.filter(|e| *e <= MAX_ELAPSED_SECS),
         paths: paths.into_iter().take(16).collect(),
         truncated,
     })
@@ -784,6 +787,7 @@ fn representable(entry: &HistoryEntry, target: HistoryFormat) -> bool {
 
 pub fn export_plan(entries: &[HistoryEntry], target: HistoryFormat) -> ExportPlan {
     let mut plan = ExportPlan::default();
+    let mut written_bytes = 0usize;
     for entry in entries.iter().take(MAX_ENTRIES) {
         // The plan describes what serialise will write:
         // capped at MAX_ENTRIES and excluding entries the
@@ -792,6 +796,17 @@ pub fn export_plan(entries: &[HistoryEntry], target: HistoryFormat) -> ExportPla
         if !representable(entry, target) {
             continue;
         }
+        // The aggregate byte cap binds the plan exactly as
+        // it binds serialise (proof25): entries past it
+        // are not written and must not be counted.
+        if entry.command.len() > MAX_HISTORY_BYTES {
+            break;
+        }
+        let rendered = render_entry(entry, target);
+        if written_bytes.saturating_add(rendered.len()) > MAX_HISTORY_BYTES {
+            break;
+        }
+        written_bytes += rendered.len();
         plan.entries += 1;
         if entry.started_at.and_then(valid_timestamp).is_some() && !target.has_timestamps() {
             plan.timestamps_lost += 1;
@@ -808,14 +823,68 @@ pub fn export_plan(entries: &[HistoryEntry], target: HistoryFormat) -> ExportPla
         if contains_secret_marker(&entry.command) {
             plan.secret_bearing += 1;
         }
-        let line = (entry.command.len() as u64)
-            .saturating_add(24)
-            .saturating_add(entry.paths.iter().take(16).fold(0u64, |acc, p| {
-                acc.saturating_add((p.len().min(MAX_LINE_BYTES)) as u64 + 4)
-            }));
-        plan.estimated_bytes = plan.estimated_bytes.saturating_add(line);
     }
+    plan.estimated_bytes = written_bytes as u64;
     plan
+}
+
+/// Render one entry exactly as [`serialise`] writes it,
+/// so [`export_plan`] can charge the same bytes
+/// against the same cap (proof25).
+fn render_entry(entry: &HistoryEntry, target: HistoryFormat) -> String {
+    let mut rendered = String::new();
+    match target {
+        HistoryFormat::Bash => {
+            // Invalid timestamps count as absent, as in
+            // merge: a `#<huge>` line reparses as a
+            // command (proof16 supplement).
+            if let Some(ts) = entry.started_at.and_then(valid_timestamp) {
+                rendered.push_str(&format!("#{ts}\n"));
+            }
+            rendered.push_str(&entry.command);
+            rendered.push('\n');
+        }
+        HistoryFormat::ZshPlain => {
+            rendered.push_str(&entry.command.replace('\n', "\\\n"));
+            rendered.push('\n');
+        }
+        HistoryFormat::ZshExtended => {
+            rendered.push_str(&format!(
+                ": {}:{};{}\n",
+                entry.started_at.and_then(valid_timestamp).unwrap_or(0),
+                entry
+                    .elapsed_secs
+                    .filter(|e| *e <= MAX_ELAPSED_SECS)
+                    .unwrap_or(0),
+                entry.command.replace('\n', "\\\n")
+            ));
+        }
+        HistoryFormat::Fish => {
+            let escaped = entry.command.replace('\\', "\\\\").replace('\n', "\\n");
+            rendered.push_str(&format!("- cmd: {escaped}\n"));
+            if let Some(ts) = entry.started_at.and_then(valid_timestamp) {
+                rendered.push_str(&format!("  when: {ts}\n"));
+            }
+            if !entry.paths.is_empty() {
+                rendered.push_str("  paths:\n");
+                for path in entry.paths.iter().take(16) {
+                    // The byte cap binds inside one
+                    // entry's path list too, checked
+                    // before escaping the path.
+                    if rendered.len().saturating_add(path.len()) > MAX_HISTORY_BYTES {
+                        break;
+                    }
+                    // Escape newlines too: a path
+                    // carrying one injected whole
+                    // `- cmd:` records into the
+                    // exported file (proof round 6).
+                    let escaped = path.replace('\\', "\\\\").replace('\n', "\\n");
+                    rendered.push_str(&format!("    - {escaped}\n"));
+                }
+            }
+        }
+    }
+    rendered
 }
 
 /// Serialise entries in `target` format. The inverse of
@@ -834,58 +903,7 @@ pub fn serialise(entries: &[HistoryEntry], target: HistoryFormat) -> String {
         if entry.command.len() > MAX_HISTORY_BYTES {
             break;
         }
-        let mut rendered = String::new();
-        match target {
-            HistoryFormat::Bash => {
-                // Invalid timestamps count as absent, as in
-                // merge: a `#<huge>` line reparses as a
-                // command (proof16 supplement).
-                if let Some(ts) = entry.started_at.and_then(valid_timestamp) {
-                    rendered.push_str(&format!("#{ts}\n"));
-                }
-                rendered.push_str(&entry.command);
-                rendered.push('\n');
-            }
-            HistoryFormat::ZshPlain => {
-                rendered.push_str(&entry.command.replace('\n', "\\\n"));
-                rendered.push('\n');
-            }
-            HistoryFormat::ZshExtended => {
-                rendered.push_str(&format!(
-                    ": {}:{};{}\n",
-                    entry.started_at.and_then(valid_timestamp).unwrap_or(0),
-                    entry
-                        .elapsed_secs
-                        .filter(|e| *e <= MAX_ELAPSED_SECS)
-                        .unwrap_or(0),
-                    entry.command.replace('\n', "\\\n")
-                ));
-            }
-            HistoryFormat::Fish => {
-                let escaped = entry.command.replace('\\', "\\\\").replace('\n', "\\n");
-                rendered.push_str(&format!("- cmd: {escaped}\n"));
-                if let Some(ts) = entry.started_at.and_then(valid_timestamp) {
-                    rendered.push_str(&format!("  when: {ts}\n"));
-                }
-                if !entry.paths.is_empty() {
-                    rendered.push_str("  paths:\n");
-                    for path in entry.paths.iter().take(16) {
-                        // The byte cap binds inside one
-                        // entry's path list too, checked
-                        // before escaping the path.
-                        if rendered.len().saturating_add(path.len()) > MAX_HISTORY_BYTES {
-                            break;
-                        }
-                        // Escape newlines too: a path
-                        // carrying one injected whole
-                        // `- cmd:` records into the
-                        // exported file (proof round 6).
-                        let escaped = path.replace('\\', "\\\\").replace('\n', "\\n");
-                        rendered.push_str(&format!("    - {escaped}\n"));
-                    }
-                }
-            }
-        }
+        let rendered = render_entry(entry, target);
         if out.len().saturating_add(rendered.len()) > MAX_HISTORY_BYTES {
             break;
         }

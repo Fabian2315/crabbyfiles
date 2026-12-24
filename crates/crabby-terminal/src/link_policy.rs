@@ -392,10 +392,16 @@ fn derived_risks(parsed: &ParsedUri) -> Vec<Risk> {
         let last_segment = last_segment.trim_end_matches(['.', ' ', '\t']);
         let stem = last_segment.split(':').next().unwrap_or(last_segment);
         let ext = stem.rsplit('.').next().unwrap_or("");
-        let unc_path = normalised.strip_prefix("//").is_some_and(|rest| {
-            let net_host = rest.split('/').next().unwrap_or("");
-            !net_host.is_empty() && net_host != "localhost"
-        });
+        // Collapse the leading slash run first (proof25):
+        // percent-decoding can create a third slash, and
+        // stripping exactly "//" left an empty host.
+        let unc_path = {
+            let slashes = normalised.len() - normalised.trim_start_matches('/').len();
+            slashes >= 2 && {
+                let net_host = normalised[slashes..].split('/').next().unwrap_or("");
+                !net_host.is_empty() && net_host != "localhost"
+            }
+        };
         if EXECUTABLE_EXTS.contains(&ext)
             || (!host.is_empty() && host != "localhost")
             || unc_path
@@ -527,6 +533,32 @@ fn valid_mailto_address(address: &str) -> bool {
             && !user.starts_with('.')
             && !user.ends_with('.')
             && !user.contains("..")
+            // Local-part charset (proof25): '%' let
+            // percent-encoded CRLF/? smuggle mail headers
+            // past the MailtoWithHeaders risk, and ':'/'/'
+            // are not address characters either.
+            && user.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        '.' | '!'
+                            | '#'
+                            | '$'
+                            | '&'
+                            | '\''
+                            | '*'
+                            | '+'
+                            | '-'
+                            | '='
+                            | '^'
+                            | '_'
+                            | '`'
+                            | '{'
+                            | '|'
+                            | '}'
+                            | '~'
+                    )
+            })
             && domain.split('.').count() >= 2
             && domain.split('.').all(|label| {
                 !label.is_empty()
@@ -1043,10 +1075,16 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
         let unc_authority = uri.to_ascii_lowercase().starts_with("file://")
             && !host.is_empty()
             && host != "localhost";
-        let unc_path = normalised.strip_prefix("//").is_some_and(|rest| {
-            let net_host = rest.split('/').next().unwrap_or("");
-            !net_host.is_empty() && net_host != "localhost"
-        });
+        // Collapse the leading slash run first (proof25):
+        // percent-decoding can create a third slash, and
+        // stripping exactly "//" left an empty host.
+        let unc_path = {
+            let slashes = normalised.len() - normalised.trim_start_matches('/').len();
+            slashes >= 2 && {
+                let net_host = normalised[slashes..].split('/').next().unwrap_or("");
+                !net_host.is_empty() && net_host != "localhost"
+            }
+        };
         // A decoded NUL truncates the path for C-string
         // openers: `setup.exe%00.txt` opens the .exe
         // (proof 18).

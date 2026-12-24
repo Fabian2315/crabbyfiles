@@ -662,11 +662,21 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
             let name: String = chars[i..j].iter().collect();
             // JSON-quoted name: "api_key": value (single
             // quotes too, proof 19).
-            let j = if j + 1 < chars.len()
-                && (chars[j] == '"' || chars[j] == '\'')
-                && chars[j + 1] == ':'
-            {
-                j + 1
+            let j = if j < chars.len() && (chars[j] == '"' || chars[j] == '\'') {
+                // Whitespace between the closing quote and
+                // the colon is valid JSON and leaked the
+                // value whole (proof25).
+                let mut k = j + 1;
+                while k < chars.len()
+                    && (chars[k] == ' ' || chars[k] == '\t' || chars[k] == '\n' || chars[k] == '\r')
+                {
+                    k += 1;
+                }
+                if k < chars.len() && chars[k] == ':' {
+                    k
+                } else {
+                    j
+                }
             } else {
                 j
             };

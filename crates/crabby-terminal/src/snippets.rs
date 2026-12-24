@@ -316,6 +316,13 @@ fn placeholder_is_quoted(body: &str, at: usize) -> bool {
                     let _ = chars.next();
                     subst_depth += 1;
                 }
+                // Process substitution <(...) / >(...): the
+                // placeholder is the command that runs
+                // (proof25), like $(...).
+                '<' | '>' if chars.peek() == Some(&'(') => {
+                    let _ = chars.next();
+                    subst_depth += 1;
+                }
                 ')' if subst_depth > 0 => subst_depth -= 1,
                 '\\' => {
                     let _ = chars.next();
@@ -324,7 +331,79 @@ fn placeholder_is_quoted(body: &str, at: usize) -> bool {
             },
         }
     }
-    quote.is_some() || backtick || subst_depth > 0
+    quote.is_some() || backtick || subst_depth > 0 || placeholder_in_heredoc(body, at)
+}
+
+/// Is the placeholder at byte `at` inside an unquoted
+/// heredoc body? Heredocs perform command substitution
+/// regardless of single quotes around the value, so a
+/// quoted placeholder there still executes (proof25).
+/// A quoted delimiter (`<<'EOF'`) disables substitution
+/// and is not refused.
+fn placeholder_in_heredoc(body: &str, at: usize) -> bool {
+    let prefix = &body[..at];
+    // The placeholder's own (partial) line is the last
+    // entry; a heredoc operator on that same line has not
+    // started its body yet.
+    let lines: Vec<&str> = prefix.split('\n').collect();
+    let mut idx = 0usize;
+    while idx + 1 < lines.len() {
+        let line = lines[idx];
+        let bytes = line.as_bytes();
+        let mut delimiter: Option<String> = None;
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            if &bytes[i..i + 2] == b"<<" && bytes.get(i + 2) != Some(&b'<') {
+                let mut j = i + 2;
+                if bytes.get(j) == Some(&b'-') {
+                    j += 1;
+                }
+                while bytes.get(j).is_some_and(|b| *b == b' ' || *b == b'\t') {
+                    j += 1;
+                }
+                let quoted = matches!(bytes.get(j), Some(b'\'') | Some(b'"'));
+                if quoted {
+                    j += 1;
+                }
+                let start = j;
+                while bytes
+                    .get(j)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                {
+                    j += 1;
+                }
+                if j > start
+                    && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_')
+                    && !quoted
+                {
+                    delimiter = Some(line[start..j].to_string());
+                }
+                break;
+            }
+            i += 1;
+        }
+        idx += 1;
+        let Some(delimiter) = delimiter else {
+            continue;
+        };
+        // Body lines follow until the delimiter line; the
+        // placeholder line is lines.last(), so reaching it
+        // without a close means we are inside the body.
+        while idx + 1 < lines.len() {
+            if lines[idx].trim() == delimiter {
+                idx += 1;
+                break;
+            }
+            idx += 1;
+        }
+        if idx + 1 >= lines.len() {
+            // Either still inside the body, or the closing
+            // delimiter was the last complete line and the
+            // placeholder sits after it.
+            return !(idx > 0 && lines[idx - 1].trim() == delimiter && idx == lines.len() - 1);
+        }
+    }
+    false
 }
 
 /// Expand `snippet` with `values`. When `quote_dialect` is
