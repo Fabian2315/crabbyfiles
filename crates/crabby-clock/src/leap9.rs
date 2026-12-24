@@ -26,7 +26,7 @@
 //! times are exact UTC; habit strength is the common
 //! exponential-smoothing heuristic, not a clinical measure.
 
-use crate::leap6::{expand_rrule, interval_gaps, merge_intervals, parse_rrule, TimeInterval};
+use crate::leap6::{expand_rrule_window, parse_rrule, TimeInterval};
 use crate::leap7::parse_iso_duration;
 use crate::planner::CivilDate;
 use crate::time::{civil_from_unix, days_in_month, is_leap_year, is_valid_date};
@@ -121,6 +121,9 @@ fn parse_tzif_header(bytes: &[u8], at: usize) -> Result<(u8, TzifCounts), String
         .ok_or("TZif file too short for a header")?;
     if &head[0..4] != b"TZif" {
         return Err("missing TZif magic".into());
+    }
+    if head[5..20].iter().any(|b| *b != 0) {
+        return Err("TZif reserved header bytes are not zero".into());
     }
     let version = match head[4] {
         0 => 1,
@@ -224,7 +227,10 @@ fn parse_tzif_block(
         let abbrev = std::str::from_utf8(&tail[..end])
             .map_err(|_| "TZif abbreviation is not UTF-8")?
             .to_string();
-        if abbrev.chars().count() > 16 || abbrev.chars().any(|c| c.is_control()) {
+        if abbrev.is_empty()
+            || abbrev.chars().count() > 16
+            || abbrev.chars().any(|c| c.is_control())
+        {
             return Err("TZif abbreviation out of bounds".into());
         }
         types.push(TzType {
@@ -249,8 +255,23 @@ fn parse_tzif_block(
         if correction.unsigned_abs() > 1024 {
             return Err("TZif leap correction out of bounds".into());
         }
+        if let Some((prev_when, prev_corr)) = leaps.last() {
+            // Leap records are strictly increasing and the
+            // correction steps by exactly one second.
+            if when <= *prev_when || (correction - prev_corr).unsigned_abs() != 1 {
+                return Err("TZif leap records are not a unit-step sequence".into());
+            }
+        }
         leaps.push((when, correction));
         pos += if wide { 12 } else { 8 };
+    }
+    // std/wall and UT/local indicator arrays follow the leap
+    // records; each byte must be 0 or 1.
+    let indicators = block
+        .get(pos..pos + counts.isstd + counts.isut)
+        .ok_or("truncated TZif indicators")?;
+    if indicators.iter().any(|b| *b > 1) {
+        return Err("TZif indicator byte out of bounds".into());
     }
     let mut transitions = Vec::with_capacity(counts.time);
     for (unix, index) in times.into_iter().zip(indices.iter()) {
@@ -329,17 +350,67 @@ pub fn parse_tzif(bytes: &[u8]) -> Result<TzifZone, String> {
 }
 
 impl TzifZone {
+    /// Whether the (public) fields form a zone the reader
+    /// methods can trust: types present with sane offsets,
+    /// transitions strictly increasing and referencing real
+    /// types, footer parseable. A hand-built zone that fails
+    /// this yields `None`/empty from the readers instead of
+    /// a binary search over unsorted transitions inventing
+    /// an offset (proof round 2).
+    pub fn is_valid(&self) -> bool {
+        // Mirror every parser bound, not just some: version,
+        // abbreviation shape, and the leap-second unit-step
+        // sequence were unchecked, so forged zones the
+        // parser would refuse read as valid (proof 12).
+        (1..=4).contains(&self.version)
+            && !self.types.is_empty()
+            && self.types.len() <= MAX_TZIF_TYPES
+            && self.transitions.len() <= MAX_TZIF_TRANSITIONS
+            && self.leap_seconds.len() <= MAX_TZIF_LEAPS
+            && self.types.iter().all(|t| {
+                (-86_400..=86_400).contains(&t.offset_secs)
+                    && !t.abbrev.is_empty()
+                    && t.abbrev.chars().count() <= 16
+                    && !t.abbrev.chars().any(|c| c.is_control())
+            })
+            && self
+                .transitions
+                .iter()
+                .all(|t| t.type_index < self.types.len())
+            && self.transitions.windows(2).all(|w| w[0].unix < w[1].unix)
+            && self
+                .leap_seconds
+                .iter()
+                .all(|(_, corr)| corr.unsigned_abs() <= 1024)
+            && self
+                .leap_seconds
+                .windows(2)
+                .all(|w| w[0].0 < w[1].0 && (w[1].1 - w[0].1).unsigned_abs() == 1)
+            && self
+                .footer
+                .as_deref()
+                .map_or(true, |f| parse_posix_tz(f).is_ok())
+    }
+
     /// The local-time type in effect at `unix`. Before the
     /// first transition the first standard-time type is
     /// used (the RFC 8536 reader guidance), falling back to
     /// the first type. After the last transition the POSIX
     /// footer rules take over when present.
     pub fn type_at(&self, unix: i64) -> Option<TzType> {
-        if self.types.is_empty() {
+        if !self.is_valid() {
             return None;
         }
-        if let Some(last) = self.transitions.last() {
-            if unix > last.unix {
+        // The footer governs after the last transition --
+        // and at every instant when there are no recorded
+        // transitions at all (proof round 13: a footer-only
+        // zone read as standard time all July).
+        let after_last = self
+            .transitions
+            .last()
+            .map_or(true, |last| unix > last.unix);
+        if after_last {
+            {
                 if let Some(footer) = &self.footer {
                     if let Ok(tz) = parse_posix_tz(footer) {
                         if let Some((offset_secs, is_dst, abbrev)) = posix_offset_at(&tz, unix) {
@@ -379,6 +450,9 @@ impl TzifZone {
     /// transitions are not synthesised here; use
     /// [`posix_transitions_for_year`] for those.
     pub fn next_transition(&self, unix: i64) -> Option<(i64, TzType)> {
+        if !self.is_valid() {
+            return None;
+        }
         let i = self.transitions.partition_point(|t| t.unix <= unix);
         let t = self.transitions.get(i)?;
         Some((t.unix, self.types.get(t.type_index)?.clone()))
@@ -387,7 +461,7 @@ impl TzifZone {
     /// Recorded transitions in `[from_unix, to_unix)`,
     /// oldest first.
     pub fn transitions_between(&self, from_unix: i64, to_unix: i64) -> Vec<(i64, TzType)> {
-        if from_unix >= to_unix {
+        if from_unix >= to_unix || !self.is_valid() {
             return Vec::new();
         }
         self.transitions
@@ -398,8 +472,21 @@ impl TzifZone {
     }
 
     /// Distinct UTC offsets this zone ever uses, sorted.
+    /// Footer offsets count: a footer-only zone's DST
+    /// offset is a real offset of the zone (proof 13).
     pub fn distinct_offsets(&self) -> Vec<i32> {
+        if !self.is_valid() {
+            return Vec::new();
+        }
         let mut offsets: Vec<i32> = self.types.iter().map(|t| t.offset_secs).collect();
+        if let Some(footer) = &self.footer {
+            if let Ok(tz) = parse_posix_tz(footer) {
+                offsets.push(tz.std_offset_secs);
+                if let Some(dst) = &tz.dst {
+                    offsets.push(dst.offset_secs);
+                }
+            }
+        }
         offsets.sort_unstable();
         offsets.dedup();
         offsets
@@ -428,7 +515,9 @@ pub fn resolve_local_tzif(
     date: CivilDate,
     secs_of_day: i64,
 ) -> Option<LocalTimeResolution> {
-    if !(0..86_400).contains(&secs_of_day) {
+    if !(0..86_400).contains(&secs_of_day) || !date.is_valid() || !zone.is_valid() {
+        // An invalid hand-built date must not resolve as the
+        // epoch (CivilDate::to_days falls back to 0).
         return None;
     }
     let naive = date
@@ -489,6 +578,36 @@ pub fn resolve_local_tzif(
                     }
                 }
             }
+            if transition.is_none() {
+                // Footer-generated gap (after the last recorded
+                // transition): search the POSIX rule's switch
+                // instants around the requested year too.
+                if let Some(footer) = &zone.footer {
+                    if let Ok(tz) = parse_posix_tz(footer) {
+                        'outer: for y in (date.year - 1)..=(date.year + 1) {
+                            for (t, _) in posix_transitions_for_year(&tz, y) {
+                                let Some(before_unix) = t.checked_sub(1) else {
+                                    continue;
+                                };
+                                if let (Some(before), Some(after)) =
+                                    (zone.offset_secs_at(before_unix), zone.offset_secs_at(t))
+                                {
+                                    let (Some(local_before), Some(local_after)) = (
+                                        before_unix.checked_add(i64::from(before)),
+                                        t.checked_add(i64::from(after)),
+                                    ) else {
+                                        continue;
+                                    };
+                                    if local_before < naive && naive < local_after {
+                                        transition = Some(t);
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Some(LocalTimeResolution::Gap { transition })
         }
     }
@@ -531,6 +650,49 @@ pub struct PosixDst {
     pub end: PosixRule,
 }
 
+impl PosixTz {
+    /// Whether the (public) fields form a rule the evaluator
+    /// can trust: names of at least 3 characters from the
+    /// POSIX name alphabet, offsets within +/-24h, DST
+    /// offset different from standard (an equal offset would
+    /// flip the DST flag without moving the clock), rule
+    /// days in range, and rule times within +/-167h. The
+    /// parser enforces all of this; hand-built values that
+    /// fail yield `None`/empty from the evaluators instead
+    /// of transitions in the wrong year or offsets of
+    /// `i32::MIN` seconds (proof round 2).
+    pub fn is_valid(&self) -> bool {
+        fn name_ok(name: &str) -> bool {
+            name.chars().count() >= 3
+                && name.chars().count() <= 64
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-')
+        }
+        fn rule_ok(rule: &PosixRule) -> bool {
+            (-167 * 3600..=167 * 3600).contains(&rule.secs_of_day)
+                && match rule.day {
+                    PosixRuleDay::JulianNoLeap(n) => (1..=365).contains(&n),
+                    PosixRuleDay::ZeroBasedDay(n) => n <= 365,
+                    PosixRuleDay::MonthWeekDay {
+                        month,
+                        week,
+                        weekday,
+                    } => (1..=12).contains(&month) && (1..=5).contains(&week) && weekday <= 6,
+                }
+        }
+        name_ok(&self.std_name)
+            && (-86_400..=86_400).contains(&self.std_offset_secs)
+            && self.dst.as_ref().map_or(true, |dst| {
+                name_ok(&dst.name)
+                    && (-86_400..=86_400).contains(&dst.offset_secs)
+                    && dst.offset_secs != self.std_offset_secs
+                    && rule_ok(&dst.start)
+                    && rule_ok(&dst.end)
+            })
+    }
+}
+
 /// A parsed POSIX `TZ` string such as
 /// `EST5EDT,M3.2.0,M11.1.0` or `<+01>-1<+02>,M3.5.0,M10.5.0/3`.
 /// Offsets are stored as seconds *east* of UTC; the POSIX
@@ -566,8 +728,8 @@ impl TzParser<'_> {
                 }
                 self.pos += 1;
             }
-            if self.peek() != Some('>') || self.pos - start < 3 {
-                return Err("TZ <...> name needs at least 3 characters".into());
+            if self.peek() != Some('>') || !(3..=64).contains(&(self.pos - start)) {
+                return Err("TZ <...> name needs 3..=64 characters".into());
             }
             let name: String = self.chars[start..self.pos].iter().collect();
             self.pos += 1;
@@ -577,8 +739,8 @@ impl TzParser<'_> {
             while matches!(self.peek(), Some(c) if c.is_ascii_alphabetic()) {
                 self.pos += 1;
             }
-            if self.pos - start < 3 {
-                return Err("TZ name needs at least 3 letters".into());
+            if !(3..=64).contains(&(self.pos - start)) {
+                return Err("TZ name needs 3..=64 letters".into());
             }
             Ok(self.chars[start..self.pos].iter().collect())
         }
@@ -708,6 +870,9 @@ pub fn parse_posix_tz(text: &str) -> Result<PosixTz, String> {
     // POSIX offsets are what you add to local time to get
     // UTC, so east-of-UTC is the negation.
     let std_offset_secs = -p.hms(24)?;
+    if !(-86_400..=86_400).contains(&std_offset_secs) {
+        return Err("standard offset out of range".into());
+    }
     if p.peek().is_none() {
         return Ok(PosixTz {
             std_name,
@@ -735,6 +900,14 @@ pub fn parse_posix_tz(text: &str) -> Result<PosixTz, String> {
     }
     if !(-86_400..=86_400).contains(&dst_offset_secs) {
         return Err("DST offset out of range".into());
+    }
+    if dst_offset_secs == std_offset_secs {
+        return Err("DST offset equals standard offset".into());
+    }
+    if !(-167 * 3600..=167 * 3600).contains(&start.secs_of_day)
+        || !(-167 * 3600..=167 * 3600).contains(&end.secs_of_day)
+    {
+        return Err("DST rule time out of range".into());
     }
     Ok(PosixTz {
         std_name,
@@ -780,6 +953,9 @@ fn posix_rule_date(day: PosixRuleDay, year: i64) -> Option<CivilDate> {
 /// zones (start month after end month) naturally produce
 /// the end switch before the start switch within a year.
 pub fn posix_transitions_for_year(tz: &PosixTz, year: i64) -> Vec<(i64, bool)> {
+    if !tz.is_valid() {
+        return Vec::new();
+    }
     let Some(dst) = &tz.dst else {
         return Vec::new();
     };
@@ -806,6 +982,9 @@ pub fn posix_transitions_for_year(tz: &PosixTz, year: i64) -> Vec<(i64, bool)> {
 /// are considered so January in a southern-hemisphere zone
 /// (DST started the previous October) resolves correctly.
 pub fn posix_offset_at(tz: &PosixTz, unix: i64) -> Option<(i32, bool, String)> {
+    if !tz.is_valid() {
+        return None;
+    }
     let Some(dst) = &tz.dst else {
         return Some((tz.std_offset_secs, false, tz.std_name.clone()));
     };
@@ -832,6 +1011,9 @@ pub fn posix_offset_at(tz: &PosixTz, unix: i64) -> Option<(i32, bool, String)> {
 /// instants; for southern zones this counts the two partial
 /// periods inside the calendar year.
 pub fn posix_dst_days_in_year(tz: &PosixTz, year: i64) -> Option<f64> {
+    if !tz.is_valid() {
+        return None;
+    }
     if tz.dst.is_none() {
         return Some(0.0);
     }
@@ -895,7 +1077,9 @@ impl IcsEvent {
     /// for instantaneous ones (RFC 5545 defaults).
     pub fn occurrence_len_secs(&self) -> i64 {
         if let Some(end) = self.dtend_unix {
-            return (end - self.dtstart_unix).max(0);
+            // Saturating: a hand-built end/start pair at the
+            // i64 extremes must not overflow.
+            return end.saturating_sub(self.dtstart_unix).max(0);
         }
         if let Some(d) = self.duration_secs {
             return d.max(0);
@@ -946,7 +1130,11 @@ pub fn ics_unescape_text(text: &str) -> String {
     out
 }
 
-/// Escape a string as an RFC 5545 TEXT value.
+/// Escape a string as an RFC 5545 TEXT value. Control
+/// characters other than tab are dropped: a raw CR, NUL or
+/// escape byte in the output would break the content-line
+/// structure (or smuggle a fake property) when the text is
+/// embedded in a calendar.
 pub fn ics_escape_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -955,7 +1143,8 @@ pub fn ics_escape_text(text: &str) -> String {
             ';' => out.push_str("\\;"),
             ',' => out.push_str("\\,"),
             '\n' => out.push_str("\\n"),
-            '\r' => {}
+            '\t' => out.push('\t'),
+            c if c.is_control() => {}
             other => out.push(other),
         }
     }
@@ -968,7 +1157,10 @@ pub fn ics_escape_text(text: &str) -> String {
 pub fn ics_fold_line(line: &str) -> String {
     let mut out = String::new();
     let mut col = 0usize;
-    for c in line.chars() {
+    // A caller-supplied CR/LF would end the content line
+    // early and let the remainder pose as a new property;
+    // fold only a single logical line.
+    for c in line.chars().filter(|c| *c != '\r' && *c != '\n') {
         let w = c.len_utf8();
         if col + w > 75 {
             out.push_str("\r\n ");
@@ -1000,8 +1192,11 @@ fn unfold_ics(text: &str) -> Result<Vec<String>, String> {
 }
 
 /// Split `NAME;PARAM=value;PARAM2="a:b":value` into the
-/// upper-cased name, parameters, and raw value. Colons
-/// inside quoted parameter values do not split.
+/// upper-cased name, parameters, and raw value. Colons and
+/// semicolons inside quoted parameter values do not split.
+/// A parameter without `=`, an unterminated quote, or a
+/// malformed group prefix makes the line malformed (`None`)
+/// instead of being silently dropped (proof round 2).
 fn split_ics_line(line: &str) -> Option<(String, Vec<(String, String)>, String)> {
     let mut in_quotes = false;
     let mut split_at = None;
@@ -1012,32 +1207,72 @@ fn split_ics_line(line: &str) -> Option<(String, Vec<(String, String)>, String)>
                 split_at = Some(i);
                 break;
             }
-            ';' if !in_quotes && split_at.is_none() => {}
             _ => {}
         }
+    }
+    if in_quotes {
+        return None;
     }
     let split_at = split_at?;
     let (head, value) = line.split_at(split_at);
     let value = &value[1..];
-    let mut parts = head.split(';');
-    let raw_name = parts.next()?.trim();
-    // Strip a group prefix (`home.SUMMARY`).
-    let name = raw_name
-        .rsplit('.')
-        .next()
-        .unwrap_or(raw_name)
-        .to_ascii_uppercase();
+    // Split the head on semicolons outside quotes.
+    let mut parts: Vec<&str> = Vec::new();
+    let mut in_quotes = false;
+    let mut last = 0usize;
+    for (i, c) in head.char_indices() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                parts.push(&head[last..i]);
+                last = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_quotes {
+        return None;
+    }
+    parts.push(&head[last..]);
+    let raw_name = parts.first()?.trim();
+    // Strip a group prefix (`home.SUMMARY`); both halves
+    // must be well-formed names.
+    let name = match raw_name.split_once('.') {
+        Some((group, rest)) => {
+            if group.is_empty()
+                || !group.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                || rest.contains('.')
+            {
+                return None;
+            }
+            rest
+        }
+        None => raw_name,
+    }
+    .to_ascii_uppercase();
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return None;
     }
     let mut params = Vec::new();
-    for part in parts {
-        if let Some((k, v)) = part.split_once('=') {
-            params.push((
-                k.trim().to_ascii_uppercase(),
-                v.trim().trim_matches('"').to_string(),
-            ));
+    for part in &parts[1..] {
+        let (k, v) = part.split_once('=')?;
+        let k = k.trim().to_ascii_uppercase();
+        if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return None;
         }
+        let v = v.trim();
+        // A quoted value must be quoted as a whole; stray
+        // quotes are malformed, not decoration to trim.
+        let v = if v.starts_with('"') || v.ends_with('"') {
+            let inner = v.strip_prefix('"')?.strip_suffix('"')?;
+            if inner.contains('"') {
+                return None;
+            }
+            inner
+        } else {
+            v
+        };
+        params.push((k, v.to_string()));
     }
     Some((name, params, value.to_string()))
 }
@@ -1052,6 +1287,23 @@ fn parse_ics_datetime(
         .iter()
         .find(|(k, _)| k == "TZID")
         .map(|(_, v)| v.clone());
+    if params.iter().filter(|(k, _)| k == "TZID").count() > 1
+        || params.iter().filter(|(k, _)| k == "VALUE").count() > 1
+    {
+        return None; // duplicated parameter
+    }
+    // VALUE, when present, must agree with the value shape;
+    // other value types are not date-times at all.
+    let value_kind = params
+        .iter()
+        .find(|(k, _)| k == "VALUE")
+        .map(|(_, v)| v.to_ascii_uppercase());
+    match value_kind.as_deref() {
+        None => {}
+        Some("DATE") if value.len() == 8 => {}
+        Some("DATE-TIME") if value.len() != 8 => {}
+        Some(_) => return None,
+    }
     let digits = |s: &str| -> Option<Vec<u32>> {
         s.chars()
             .map(|c| c.to_digit(10))
@@ -1059,6 +1311,9 @@ fn parse_ics_datetime(
     };
     let num = |d: &[u32]| d.iter().fold(0i64, |a, x| a * 10 + i64::from(*x));
     if value.len() == 8 {
+        if tzid.is_some() {
+            return None; // an all-day DATE carries no TZID
+        }
         let d = digits(value)?;
         let (y, m, day) = (num(&d[0..4]), num(&d[4..6]) as u32, num(&d[6..8]) as u32);
         if !is_valid_date(y, m, day) {
@@ -1075,6 +1330,9 @@ fn parse_ics_datetime(
         Some(b) => (b, true),
         None => (value, false),
     };
+    if is_utc && tzid.is_some() {
+        return None; // TZID must not accompany a UTC value
+    }
     let (date_part, time_part) = body.split_once(['T', 't'])?;
     if date_part.len() != 8 || time_part.len() != 6 {
         return None;
@@ -1083,7 +1341,16 @@ fn parse_ics_datetime(
     let td = digits(time_part)?;
     let (y, m, day) = (num(&dd[0..4]), num(&dd[4..6]) as u32, num(&dd[6..8]) as u32);
     let (hh, mm, ss) = (num(&td[0..2]), num(&td[2..4]), num(&td[4..6]));
-    if !is_valid_date(y, m, day) || hh > 23 || mm > 59 || ss > 60 {
+    // Second 60 is a leap second: only 23:59:60 can be
+    // one, and only on Jun 30 / Dec 31, the month ends
+    // that can carry one. `12:00:60` (or Jun 15 23:59:60)
+    // used to clamp silently to :59 and keep the event.
+    if !is_valid_date(y, m, day)
+        || hh > 23
+        || mm > 59
+        || ss > 60
+        || (ss == 60 && !(hh == 23 && mm == 59 && matches!((m, day), (6, 30) | (12, 31))))
+    {
         return None;
     }
     let date = CivilDate::new(y, m, day)?;
@@ -1097,10 +1364,20 @@ fn parse_ics_datetime(
 }
 
 /// Parse an iCalendar text. Structural problems (no
-/// `VCALENDAR`, unbalanced `BEGIN`/`END`, oversized input)
-/// are errors; individual malformed events and non-event
-/// components are skipped and counted. `default_offset_min`
-/// reads floating and `TZID` date-times (see [`IcsEvent`]).
+/// `VCALENDAR`, unbalanced `BEGIN`/`END`, oversized input,
+/// content outside the calendar, a malformed content line,
+/// `VEVENT`/`VTIMEZONE` nested anywhere but directly in
+/// `VCALENDAR`) are errors; individual malformed events
+/// and non-event components are skipped and counted. An
+/// event is malformed when a singleton property
+/// (`UID`/`SUMMARY`/`DTSTART`/...) repeats, when a typed
+/// property value does not parse, when both `DTEND` and
+/// `DURATION` appear, or when `DTEND`/`EXDATE` value types
+/// disagree with `DTSTART` -- proof round 2: these used to
+/// overwrite or silently drop, so a second `DTSTART` (or an
+/// invalid one after a valid one) quietly moved the event.
+/// `default_offset_min` reads floating and `TZID`
+/// date-times (see [`IcsEvent`]).
 pub fn parse_ics(text: &str, default_offset_min: i32) -> Result<IcsCalendar, String> {
     if text.chars().count() > MAX_ICS_CHARS {
         return Err(format!("iCalendar text over the {MAX_ICS_CHARS}-char cap"));
@@ -1112,27 +1389,44 @@ pub fn parse_ics(text: &str, default_offset_min: i32) -> Result<IcsCalendar, Str
     let mut cal = IcsCalendar::default();
     let mut stack: Vec<String> = Vec::new();
     let mut saw_calendar = false;
+    let mut calendar_closed = false;
     // Current VEVENT under construction plus its DTSTART.
     let mut event: Option<IcsEvent> = None;
     let mut event_has_start = false;
+    let mut event_malformed = false;
+    let mut event_seen: Vec<&'static str> = Vec::new();
+    let mut event_dtend_is_date: Option<bool> = None;
+    let mut event_exdate_is_date: Option<bool> = None;
     let mut in_vtimezone = false;
     for line in &lines {
         let Some((name, params, value)) = split_ics_line(line) else {
-            continue;
+            return Err("malformed iCalendar content line".into());
         };
         match name.as_str() {
             "BEGIN" => {
                 let comp = value.trim().to_ascii_uppercase();
+                if comp.is_empty() || !comp.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                    return Err("malformed iCalendar component name".into());
+                }
                 if comp == "VCALENDAR" {
                     if saw_calendar || !stack.is_empty() {
                         return Err("nested or repeated VCALENDAR".into());
                     }
                     saw_calendar = true;
+                } else if stack.is_empty() {
+                    return Err("iCalendar component outside VCALENDAR".into());
+                }
+                if (comp == "VEVENT" || comp == "VTIMEZONE")
+                    && stack.last().map(String::as_str) != Some("VCALENDAR")
+                {
+                    // A VEVENT nested in a VEVENT used to merge
+                    // its properties into the outer event.
+                    return Err(format!("{comp} nested outside VCALENDAR level"));
                 }
                 if stack.len() >= 8 {
                     return Err("iCalendar components nested too deeply".into());
                 }
-                if comp == "VEVENT" && stack.last().map(String::as_str) == Some("VCALENDAR") {
+                if comp == "VEVENT" {
                     event = Some(IcsEvent {
                         uid: None,
                         summary: String::new(),
@@ -1149,6 +1443,10 @@ pub fn parse_ics(text: &str, default_offset_min: i32) -> Result<IcsCalendar, Str
                         sequence: None,
                     });
                     event_has_start = false;
+                    event_malformed = false;
+                    event_seen.clear();
+                    event_dtend_is_date = None;
+                    event_exdate_is_date = None;
                 } else if comp == "VTIMEZONE" {
                     in_vtimezone = true;
                 }
@@ -1159,10 +1457,23 @@ pub fn parse_ics(text: &str, default_offset_min: i32) -> Result<IcsCalendar, Str
                 if stack.pop().as_deref() != Some(comp.as_str()) {
                     return Err(format!("unbalanced END:{comp} in iCalendar"));
                 }
+                if comp == "VCALENDAR" {
+                    calendar_closed = true;
+                }
                 if comp == "VEVENT" {
                     if let Some(ev) = event.take() {
                         let end_ok = ev.dtend_unix.map_or(true, |e| e >= ev.dtstart_unix);
-                        if event_has_start && end_ok && cal.events.len() < MAX_ICS_EVENTS {
+                        let types_ok = event_dtend_is_date
+                            .map_or(true, |d| d == ev.dtstart_is_date)
+                            && event_exdate_is_date.map_or(true, |d| d == ev.dtstart_is_date);
+                        let both_end = ev.dtend_unix.is_some() && ev.duration_secs.is_some();
+                        if event_has_start
+                            && !event_malformed
+                            && end_ok
+                            && types_ok
+                            && !both_end
+                            && cal.events.len() < MAX_ICS_EVENTS
+                        {
                             cal.events.push(ev);
                         } else {
                             cal.skipped_components += 1;
@@ -1175,6 +1486,9 @@ pub fn parse_ics(text: &str, default_offset_min: i32) -> Result<IcsCalendar, Str
                 }
             }
             _ => {
+                if stack.is_empty() {
+                    return Err("iCalendar property outside VCALENDAR".into());
+                }
                 if in_vtimezone
                     && name == "TZID"
                     && stack.last().map(String::as_str) == Some("VTIMEZONE")
@@ -1186,8 +1500,18 @@ pub fn parse_ics(text: &str, default_offset_min: i32) -> Result<IcsCalendar, Str
                 }
                 if stack.len() == 1 {
                     match name.as_str() {
-                        "PRODID" => cal.prodid = Some(ics_unescape_text(value.trim())),
-                        "VERSION" => cal.version = Some(value.trim().to_string()),
+                        "PRODID" => {
+                            if cal.prodid.is_some() {
+                                return Err("duplicate PRODID in iCalendar".into());
+                            }
+                            cal.prodid = Some(ics_unescape_text(&value));
+                        }
+                        "VERSION" => {
+                            if cal.version.is_some() {
+                                return Err("duplicate VERSION in iCalendar".into());
+                            }
+                            cal.version = Some(value.trim().to_string());
+                        }
                         _ => {}
                     }
                     continue;
@@ -1196,59 +1520,102 @@ pub fn parse_ics(text: &str, default_offset_min: i32) -> Result<IcsCalendar, Str
                 if stack.last().map(String::as_str) != Some("VEVENT") {
                     continue; // e.g. VALARM properties
                 }
-                match name.as_str() {
-                    "UID" => ev.uid = Some(ics_unescape_text(value.trim())),
-                    "SUMMARY" => {
-                        ev.summary = ics_unescape_text(value.trim()).chars().take(512).collect()
+                // Singleton properties must not repeat.
+                let singleton: Option<&'static str> = match name.as_str() {
+                    "UID" => Some("UID"),
+                    "SUMMARY" => Some("SUMMARY"),
+                    "DESCRIPTION" => Some("DESCRIPTION"),
+                    "LOCATION" => Some("LOCATION"),
+                    "DTSTART" => Some("DTSTART"),
+                    "DTEND" => Some("DTEND"),
+                    "DURATION" => Some("DURATION"),
+                    "RRULE" => Some("RRULE"),
+                    "STATUS" => Some("STATUS"),
+                    "SEQUENCE" => Some("SEQUENCE"),
+                    _ => None,
+                };
+                if let Some(key) = singleton {
+                    if event_seen.contains(&key) {
+                        event_malformed = true;
+                        continue;
                     }
+                    event_seen.push(key);
+                }
+                match name.as_str() {
+                    // TEXT values are taken verbatim (leading
+                    // and trailing spaces are content).
+                    "UID" => ev.uid = Some(ics_unescape_text(&value)),
+                    "SUMMARY" => ev.summary = ics_unescape_text(&value).chars().take(512).collect(),
                     "DESCRIPTION" => {
                         ev.description =
-                            Some(ics_unescape_text(value.trim()).chars().take(4096).collect())
+                            Some(ics_unescape_text(&value).chars().take(4096).collect())
                     }
                     "LOCATION" => {
-                        ev.location =
-                            Some(ics_unescape_text(value.trim()).chars().take(512).collect())
+                        ev.location = Some(ics_unescape_text(&value).chars().take(512).collect())
                     }
-                    "DTSTART" => {
-                        if let Some((unix, is_date, tzid)) =
-                            parse_ics_datetime(&value, &params, default_offset_min)
-                        {
+                    "DTSTART" => match parse_ics_datetime(&value, &params, default_offset_min) {
+                        Some((unix, is_date, tzid)) => {
                             ev.dtstart_unix = unix;
                             ev.dtstart_is_date = is_date;
                             ev.dtstart_tzid = tzid;
                             event_has_start = true;
                         }
-                    }
-                    "DTEND" => {
-                        ev.dtend_unix = parse_ics_datetime(&value, &params, default_offset_min)
-                            .map(|(unix, _, _)| unix);
-                    }
+                        None => event_malformed = true,
+                    },
+                    "DTEND" => match parse_ics_datetime(&value, &params, default_offset_min) {
+                        Some((unix, is_date, _)) => {
+                            ev.dtend_unix = Some(unix);
+                            event_dtend_is_date = Some(is_date);
+                        }
+                        None => event_malformed = true,
+                    },
                     "DURATION" => {
-                        ev.duration_secs = parse_iso_duration(value.trim())
+                        match parse_iso_duration(value.trim())
                             .and_then(|d| d.total_seconds())
-                            .filter(|s| *s >= 0);
+                            .filter(|s| *s >= 0)
+                        {
+                            Some(secs) => ev.duration_secs = Some(secs),
+                            None => event_malformed = true,
+                        }
                     }
                     "RRULE" => ev.rrule = Some(value.trim().to_string()),
                     "EXDATE" => {
                         for part in value.split(',') {
                             if ev.exdates.len() >= 512 {
+                                event_malformed = true;
                                 break;
                             }
-                            if let Some((unix, _, _)) =
-                                parse_ics_datetime(part, &params, default_offset_min)
-                            {
-                                ev.exdates.push(unix);
+                            match parse_ics_datetime(part, &params, default_offset_min) {
+                                Some((unix, is_date, _)) => {
+                                    if event_exdate_is_date.map_or(false, |d| d != is_date) {
+                                        event_malformed = true;
+                                    }
+                                    event_exdate_is_date = Some(is_date);
+                                    ev.exdates.push(unix);
+                                }
+                                None => event_malformed = true,
                             }
                         }
                     }
                     "STATUS" => ev.status = Some(value.trim().to_ascii_uppercase()),
-                    "SEQUENCE" => ev.sequence = value.trim().parse().ok(),
+                    "SEQUENCE" => {
+                        let parsed = value
+                            .trim()
+                            .bytes()
+                            .all(|b| b.is_ascii_digit())
+                            .then(|| value.trim().parse::<u32>().ok())
+                            .flatten();
+                        match parsed {
+                            Some(seq) => ev.sequence = Some(seq),
+                            None => event_malformed = true,
+                        }
+                    }
                     _ => {}
                 }
             }
         }
     }
-    if !saw_calendar {
+    if !saw_calendar || !calendar_closed {
         return Err("no VCALENDAR component".into());
     }
     if !stack.is_empty() {
@@ -1270,14 +1637,29 @@ pub fn ics_event_occurrences(
     max: usize,
     offset_min: i32,
 ) -> Vec<i64> {
-    if event.is_cancelled() || from_unix >= to_unix || max == 0 {
+    if event.is_cancelled()
+        || from_unix >= to_unix
+        || max == 0
+        || !(-720..=840).contains(&offset_min)
+    {
+        // An out-of-range offset used to fall through the
+        // RRULE expansion failure into a fabricated single
+        // DTSTART occurrence.
         return Vec::new();
     }
     let max = max.min(512);
     let mut starts: Vec<i64> = match &event.rrule {
         Some(text) => match parse_rrule(text) {
-            Ok(rule) => expand_rrule(&rule, event.dtstart_unix, offset_min, &event.exdates)
-                .unwrap_or_else(|| vec![event.dtstart_unix]),
+            Ok(rule) => expand_rrule_window(
+                &rule,
+                event.dtstart_unix,
+                offset_min,
+                &event.exdates,
+                from_unix,
+                to_unix,
+                max,
+            )
+            .unwrap_or_else(|| vec![event.dtstart_unix]),
             Err(_) => vec![event.dtstart_unix],
         },
         None => vec![event.dtstart_unix],
@@ -1291,14 +1673,22 @@ pub fn ics_event_occurrences(
 
 /// Merged busy intervals of a whole calendar inside
 /// `[from_unix, to_unix)` (occurrences clipped to the
-/// window, overlaps coalesced).
+/// window, overlaps coalesced). The window is expanded in
+/// 256-day chunks so a daily event's occurrences are not
+/// truncated at the 512-occurrence expansion cap, which
+/// invented free time past ~17 months (proof round 13);
+/// a window over ten years is refused (empty, like an
+/// invalid offset in [`ics_free_slots`]) rather than
+/// partially expanded. Merged here rather than through
+/// `leap6::merge_intervals`, whose 4096-input cap silently
+/// dropped later events' busy time (proof round 8).
 pub fn ics_busy_intervals(
     cal: &IcsCalendar,
     from_unix: i64,
     to_unix: i64,
     offset_min: i32,
 ) -> Vec<TimeInterval> {
-    if from_unix >= to_unix {
+    if from_unix >= to_unix || to_unix as i128 - from_unix as i128 > 10 * 366 * 86_400 {
         return Vec::new();
     }
     let mut raw = Vec::new();
@@ -1307,21 +1697,43 @@ pub fn ics_busy_intervals(
         if len <= 0 {
             continue;
         }
-        // Look back one occurrence length so an event that
-        // started before the window still blocks its tail.
-        let look_from = from_unix.saturating_sub(len);
-        for start in ics_event_occurrences(event, look_from, to_unix, 512, offset_min) {
-            let s = start.max(from_unix);
-            let e = start.saturating_add(len).min(to_unix);
-            if let Some(iv) = TimeInterval::new(s, e) {
-                raw.push(iv);
+        // Chunk by occurrence-start window; the first chunk
+        // looks back one occurrence length so an event that
+        // started before the window still blocks its tail,
+        // and later chunks inherit long occurrences through
+        // the merge (their ends clip to `to_unix`, not to
+        // the chunk end).
+        let mut chunk_from = from_unix;
+        let mut first = true;
+        while chunk_from < to_unix {
+            let chunk_to = chunk_from.saturating_add(256 * 86_400).min(to_unix);
+            let look_from = if first {
+                chunk_from.saturating_sub(len)
+            } else {
+                chunk_from
+            };
+            for start in ics_event_occurrences(event, look_from, chunk_to, 512, offset_min) {
+                let s = start.max(from_unix);
+                let e = start.saturating_add(len).min(to_unix);
+                if let Some(iv) = TimeInterval::new(s, e) {
+                    raw.push(iv);
+                }
             }
-            if raw.len() >= 8192 {
-                break;
-            }
+            first = false;
+            chunk_from = chunk_to;
         }
     }
-    merge_intervals(&raw)
+    raw.sort_unstable();
+    let mut out: Vec<TimeInterval> = Vec::with_capacity(raw.len());
+    for iv in raw {
+        match out.last_mut() {
+            Some(last) if last.touches_or_overlaps(iv) => {
+                last.end = last.end.max(iv.end);
+            }
+            _ => out.push(iv),
+        }
+    }
+    out
 }
 
 /// Free gaps of at least `min_gap_secs` inside a window,
@@ -1336,20 +1748,47 @@ pub fn ics_free_slots(
     let Some(window) = TimeInterval::new(from_unix, to_unix) else {
         return Vec::new();
     };
+    // An invalid offset empties the busy list; presenting
+    // the whole window as free would invent free time
+    // (proof round 12). Empty is the refusal.
+    if !(-720..=840).contains(&offset_min) {
+        return Vec::new();
+    }
+    // Gaps are walked off the already-merged busy list
+    // directly: `leap6::interval_gaps` re-merges through the
+    // 4096-input cap and would invent free time past it.
     let busy = ics_busy_intervals(cal, from_unix, to_unix, offset_min);
-    interval_gaps(window, &busy)
-        .into_iter()
-        .filter(|g| g.len_secs() >= min_gap_secs.max(0))
-        .collect()
+    let mut out = Vec::new();
+    let mut cursor = window.start;
+    for iv in busy {
+        if iv.start > cursor {
+            if let Some(gap) = TimeInterval::new(cursor, iv.start.min(window.end)) {
+                if gap.len_secs() >= min_gap_secs.max(0) {
+                    out.push(gap);
+                }
+            }
+        }
+        cursor = cursor.max(iv.end);
+        if cursor >= window.end {
+            break;
+        }
+    }
+    if cursor < window.end {
+        if let Some(gap) = TimeInterval::new(cursor, window.end) {
+            if gap.len_secs() >= min_gap_secs.max(0) {
+                out.push(gap);
+            }
+        }
+    }
+    out
 }
 
 /// Total busy seconds of a calendar inside a window
-/// (overlaps counted once).
+/// (overlaps counted once, saturating).
 pub fn ics_busy_secs(cal: &IcsCalendar, from_unix: i64, to_unix: i64, offset_min: i32) -> i64 {
     ics_busy_intervals(cal, from_unix, to_unix, offset_min)
         .iter()
-        .map(|iv| iv.len_secs())
-        .sum()
+        .fold(0i64, |acc, iv| acc.saturating_add(iv.len_secs()))
 }
 
 // ---------- Schedule optimisation ----------
@@ -1423,7 +1862,9 @@ pub fn weighted_interval_scheduling(intervals: &[WeightedInterval]) -> WeightedS
     let mut items: Vec<WeightedInterval> = intervals
         .iter()
         .copied()
-        .filter(|iv| iv.end_min > iv.start_min)
+        // Span must be representable: end-start overflowing
+        // i64 is not a busy-minutes figure.
+        .filter(|iv| iv.end_min > iv.start_min && iv.end_min.checked_sub(iv.start_min).is_some())
         .collect();
     items.sort_by_key(|iv| (iv.end_min, iv.start_min, iv.id));
     let n = items.len();
@@ -1457,7 +1898,11 @@ pub fn weighted_interval_scheduling(intervals: &[WeightedInterval]) -> WeightedS
     chosen.reverse();
     WeightedSchedule {
         total_weight: best[n],
-        busy_min: chosen.iter().map(|iv| iv.end_min - iv.start_min).sum(),
+        // Each span is representable, their sum need not
+        // be: saturate rather than wrap negative.
+        busy_min: chosen.iter().fold(0i64, |acc, iv| {
+            acc.saturating_add(iv.end_min - iv.start_min)
+        }),
         chosen_ids: chosen.iter().map(|iv| iv.id).collect(),
     }
 }
@@ -1517,7 +1962,10 @@ pub fn moore_hodgson(jobs: &[SchedJob]) -> Option<OnTimePlan> {
 /// involved. Zero-weight jobs go last (they cannot improve
 /// the objective); ties break by deadline then id.
 pub fn smith_rule_order(jobs: &[SchedJob]) -> Vec<u64> {
-    if !valid_jobs(jobs) {
+    // WSPT assumes every job is available at minute 0; a
+    // release time silently ignored produced an infeasible
+    // order presented as optimal (proof round 12).
+    if !valid_jobs(jobs) || jobs.iter().any(|j| j.release_min > 0) {
         return Vec::new();
     }
     let mut order: Vec<&SchedJob> = jobs.iter().collect();
@@ -1536,14 +1984,43 @@ pub fn smith_rule_order(jobs: &[SchedJob]) -> Vec<u64> {
 /// Weighted sum of completion times for an explicit order
 /// of job ids (unknown ids are skipped, jobs run back to
 /// back from minute 0). Lets callers score any heuristic
-/// against [`smith_rule_order`].
+/// against [`smith_rule_order`]. Only the first
+/// [`MAX_SCHEDULE_JOBS`] order ids are considered and a
+/// repeated id counts once (a job cannot run twice); the
+/// job slice itself is uncapped, so it is scanned once
+/// against the bounded wanted set instead of once per id
+/// (proof round 8). With duplicate job ids the first wins,
+/// as the old linear `find` behaved.
 pub fn weighted_completion_sum(jobs: &[SchedJob], order_ids: &[u64]) -> u64 {
+    let mut wanted: Vec<u64> = Vec::new();
+    for id in order_ids.iter().take(MAX_SCHEDULE_JOBS) {
+        if !wanted.contains(id) {
+            wanted.push(*id);
+        }
+    }
+    let mut sorted = wanted.clone();
+    sorted.sort_unstable();
+    let mut found: Vec<Option<&SchedJob>> = vec![None; sorted.len()];
+    let mut remaining = sorted.len();
+    for job in jobs {
+        if remaining == 0 {
+            break;
+        }
+        if let Ok(at) = sorted.binary_search(&job.id) {
+            if found[at].is_none() {
+                found[at] = Some(job);
+                remaining -= 1;
+            }
+        }
+    }
     let mut clock: u64 = 0;
     let mut total: u64 = 0;
-    for id in order_ids.iter().take(MAX_SCHEDULE_JOBS) {
-        if let Some(job) = jobs.iter().find(|j| j.id == *id) {
-            clock += u64::from(job.duration_min);
-            total = total.saturating_add(clock.saturating_mul(u64::from(job.weight)));
+    for id in &wanted {
+        if let Ok(at) = sorted.binary_search(id) {
+            if let Some(job) = found[at] {
+                clock = clock.saturating_add(u64::from(job.duration_min));
+                total = total.saturating_add(clock.saturating_mul(u64::from(job.weight)));
+            }
         }
     }
     total
@@ -1713,6 +2190,12 @@ pub fn pack_focus_blocks(
     if block_min == 0 || max_blocks == 0 || tasks.len() > MAX_SCHEDULE_JOBS {
         return empty;
     }
+    // Block/break arithmetic is u32 in the result; refuse
+    // shapes whose timeline cannot be represented instead
+    // of wrapping start/finish minutes.
+    if u64::from(block_min) + u64::from(break_min) > u64::from(u32::MAX) / 64 {
+        return empty;
+    }
     let max_blocks = max_blocks.min(64);
     let mut order: Vec<(u64, u32)> = tasks.iter().copied().filter(|t| t.1 > 0).collect();
     order.sort_by_key(|t| (std::cmp::Reverse(t.1), t.0));
@@ -1782,25 +2265,42 @@ pub fn critical_path(tasks: &[DagTask]) -> Option<(u64, Vec<CpmEntry>)> {
     if tasks.len() > MAX_SCHEDULE_JOBS {
         return None;
     }
-    let index_of = |id: u64| tasks.iter().position(|t| t.id == id);
-    for (i, t) in tasks.iter().enumerate() {
-        if tasks[..i].iter().any(|o| o.id == t.id) || t.depends_on.len() > MAX_SCHEDULE_JOBS {
+    // Id -> index via a sorted table: resolving every
+    // dependency with a linear scan made duplicate-heavy
+    // graphs cubic (proof round 8). The deduplicated
+    // dependency lists are computed once and reused by the
+    // topological sort and the earliest-start pass.
+    let mut by_id: Vec<(u64, usize)> = tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    by_id.sort_unstable();
+    if by_id.windows(2).any(|w| w[0].0 == w[1].0) {
+        return None; // duplicate ids
+    }
+    let index_of = |id: u64| {
+        by_id
+            .binary_search_by_key(&id, |&(task_id, _)| task_id)
+            .ok()
+            .map(|at| by_id[at].1)
+    };
+    let n = tasks.len();
+    let mut deps_of: Vec<Vec<usize>> = Vec::with_capacity(n);
+    for t in tasks {
+        if t.depends_on.len() > MAX_SCHEDULE_JOBS {
             return None;
         }
+        let mut deps: Vec<usize> = Vec::with_capacity(t.depends_on.len());
         for dep in &t.depends_on {
-            index_of(*dep)?;
+            deps.push(index_of(*dep)?);
         }
-    }
-    // Kahn topological sort.
-    let n = tasks.len();
-    let mut indegree = vec![0usize; n];
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, t) in tasks.iter().enumerate() {
-        let mut deps: Vec<usize> = t.depends_on.iter().filter_map(|d| index_of(*d)).collect();
         deps.sort_unstable();
         deps.dedup();
+        deps_of.push(deps);
+    }
+    // Kahn topological sort.
+    let mut indegree = vec![0usize; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, deps) in deps_of.iter().enumerate() {
         indegree[i] = deps.len();
-        for d in deps {
+        for &d in deps {
             dependents[d].push(i);
         }
     }
@@ -1824,13 +2324,7 @@ pub fn critical_path(tasks: &[DagTask]) -> Option<(u64, Vec<CpmEntry>)> {
     let mut es = vec![0u64; n];
     let mut ef = vec![0u64; n];
     for &i in &topo {
-        es[i] = tasks[i]
-            .depends_on
-            .iter()
-            .filter_map(|d| index_of(*d))
-            .map(|d| ef[d])
-            .max()
-            .unwrap_or(0);
+        es[i] = deps_of[i].iter().map(|&d| ef[d]).max().unwrap_or(0);
         ef[i] = es[i] + u64::from(tasks[i].duration_min);
     }
     let project = ef.iter().copied().max().unwrap_or(0);
@@ -1876,16 +2370,15 @@ fn clean_habit_days(days: &[HabitDay]) -> Option<Vec<HabitDay>> {
     if days.is_empty() || days.len() > MAX_HABIT_DAYS {
         return None;
     }
-    if days.iter().any(|d| !d.value.is_finite()) {
+    // Invalid dates and out-of-range values are refused,
+    // not laundered to the epoch / clamped to full credit.
+    if days
+        .iter()
+        .any(|d| !d.date.is_valid() || !(0.0..=1.0).contains(&d.value))
+    {
         return None;
     }
-    let mut out: Vec<HabitDay> = days
-        .iter()
-        .map(|d| HabitDay {
-            date: d.date,
-            value: d.value.clamp(0.0, 1.0),
-        })
-        .collect();
+    let mut out: Vec<HabitDay> = days.to_vec();
     out.sort_by_key(|d| d.date.to_days());
     // Same-day duplicates: keep the best value.
     out.dedup_by(|b, a| {
@@ -1972,13 +2465,12 @@ pub fn habit_days_to_target(
         return None;
     }
     // strength(n) = daily - (daily-current) * r^n,
-    // r = 0.5^(1/half_life). Solve for n.
-    let r = 0.5f64.powf(1.0 / half_life_days);
-    let ratio = (daily_value - target) / (daily_value - current);
-    if !(0.0..1.0).contains(&ratio) {
-        return None;
-    }
-    let n = (ratio.ln() / r.ln()).ceil();
+    // r = 0.5^(1/half_life). Solve for n in log space via
+    // log1p: the ratio itself rounds to 1.0 for a tiny
+    // target gap and was refused as unreachable.
+    let ln_ratio = (-(target - current) / (daily_value - current)).ln_1p();
+    let ln_r = -std::f64::consts::LN_2 / half_life_days;
+    let n = (ln_ratio / ln_r).ceil();
     if n.is_finite() && n >= 0.0 && n <= 36_600.0 {
         Some(n as u32)
     } else {

@@ -125,7 +125,7 @@ fn extract_lines(lines: &[String], start: usize, end: usize) -> ExtractedText {
         .iter()
         .map(|line| {
             line.chars()
-                .filter(|&c| c == '\t' || !c.is_control())
+                .filter(|&c| (c == '\t' || !c.is_control()) && !crate::proof3::is_spoof_format(c))
                 .collect::<String>()
                 .trim_end()
                 .to_string()
@@ -220,6 +220,19 @@ fn local_hostname() -> Option<&'static str> {
         .as_deref()
 }
 
+/// Program/cwd text bound for the status bar or the grid:
+/// control and spoof-format characters neutralised and the
+/// length capped, so a hostile program name, argument or
+/// directory cannot inject escapes into host chrome or a
+/// fake title into the grid's own message (proof round 7).
+fn sanitize_spawn_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !crate::proof3::is_spoof_format(*c))
+        .take(512)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 pub struct TabSession {
     pub kind: ProfileKind,
     pub(crate) grid: TermGrid,
@@ -239,6 +252,12 @@ pub struct TabSession {
     /// yet: bytes are string content, not ground text, until
     /// BEL / ST / an aborting ESC.
     osc_overflow: bool,
+    /// Inside a DCS/APC/PM/SOS string across chunks: payload
+    /// bytes are not ground text (proof round 6).
+    osc_in_string: bool,
+    /// Inside a CSI sequence: an `ESC ]` there is CSI
+    /// parameter/final bytes to the grid, not an OSC.
+    osc_in_csi: bool,
     /// Input not yet accepted by the PTY (child not reading).
     /// Drained on `poll` and on every new write attempt; on
     /// Unix the master is non-blocking so this never stalls
@@ -305,14 +324,19 @@ impl TabSession {
             Some(profile) => match pty::PtySession::spawn(&profile, cwd, cols, rows) {
                 Ok(session) => (
                     Some(session),
-                    format!("{} · {}", profile.display(), cwd.display()),
+                    format!(
+                        "{} · {}",
+                        sanitize_spawn_text(&profile.display()),
+                        sanitize_spawn_text(&cwd.display().to_string())
+                    ),
                     false,
                 ),
                 Err(e) => {
                     grid.feed(
                         format!(
-                            "\x1b[1;31mCrabby Terminal\x1b[0m\r\nCould not start {}: {e}\r\n",
-                            profile.display()
+                            "\x1b[1;31mCrabby Terminal\x1b[0m\r\nCould not start {}: {}\r\n",
+                            sanitize_spawn_text(&profile.display()),
+                            sanitize_spawn_text(&e.to_string())
                         )
                         .as_bytes(),
                     );
@@ -348,6 +372,8 @@ impl TabSession {
             shell: ShellIntegration::new(),
             osc_carry: Vec::new(),
             osc_overflow: false,
+            osc_in_string: false,
+            osc_in_csi: false,
             write_queue: VecDeque::new(),
             child_exited: false,
             started: Instant::now(),
@@ -480,6 +506,7 @@ impl TabSession {
             .grid
             .title
             .chars()
+            .filter(|c| !crate::proof3::is_spoof_format(*c))
             .map(|c| if c.is_control() { ' ' } else { c })
             .take(256)
             .collect();
@@ -698,9 +725,16 @@ impl TabSession {
     /// Queue input for the PTY, dropping whatever exceeds
     /// `MAX_WRITE_QUEUE` (a child that stopped reading must not
     /// turn pasted/typed input into unbounded memory).
-    fn queue_write(&mut self, bytes: &[u8]) {
+    /// Returns how many bytes were actually queued (the
+    /// queue cap drops the rest). Senders reporting success
+    /// must check this: a full queue otherwise turned
+    /// send_key/paste into false-ready "sent" reports
+    /// (proof round 6).
+    fn queue_write(&mut self, bytes: &[u8]) -> usize {
         let room = MAX_WRITE_QUEUE.saturating_sub(self.write_queue.len());
-        self.write_queue.extend(bytes.iter().take(room).copied());
+        let take = bytes.len().min(room);
+        self.write_queue.extend(bytes.iter().take(take).copied());
+        take
     }
 
     /// Push queued input at the PTY. True when bytes moved.
@@ -757,6 +791,8 @@ impl TabSession {
             &mut self.shell,
             &mut self.osc_carry,
             &mut self.osc_overflow,
+            &mut self.osc_in_string,
+            &mut self.osc_in_csi,
         );
 
         let retained_before = self.grid.scrollback_len();
@@ -815,8 +851,11 @@ impl TabSession {
                     if cwd != self.cwd {
                         self.cwd = cwd;
                         if !self.exited {
-                            self.status =
-                                format!("{} \u{b7} {}", self.kind.label(), self.cwd.display());
+                            self.status = format!(
+                                "{} \u{b7} {}",
+                                self.kind.label(),
+                                sanitize_spawn_text(&self.cwd.display().to_string())
+                            );
                         }
                     }
                 }
@@ -892,7 +931,13 @@ impl TabSession {
             };
             return;
         }
-        let notification = if let Some(rest) = payload.strip_prefix("99;") {
+        // Shared OSC grammar: `099;…` is the multipart
+        // notification the classifiers say it is and must
+        // reach the assembler, not the single-shot parser.
+        let notification = if let Some(rest) = crate::proof2::split_osc_command(payload)
+            .filter(|(command, _)| *command == 99)
+            .map(|(_, rest)| rest)
+        {
             self.notification_assembler.feed_osc99(rest)
         } else {
             parse_notification(payload)
@@ -962,27 +1007,44 @@ impl TabSession {
         }
     }
 
+    /// Whether input can actually reach a child: a PTY
+    /// exists and the child has not exited. Mode negotiation
+    /// alone (feed_output on a missing-profile tab) must not
+    /// make senders report success for bytes that are
+    /// discarded — the UI tells the user "Pasted" on
+    /// paste_text's Some.
+    fn can_send(&self) -> bool {
+        self.pty.is_some() && !self.exited && !self.child_exited
+    }
+
     /// Send one mouse event to the program, encoded under
     /// the modes it requested. False when the program did
-    /// not ask for this class of event.
+    /// not ask for this class of event, or there is no live
+    /// PTY to send it to.
     pub fn send_mouse(&mut self, event: &MouseEvent) -> bool {
+        if !self.can_send() {
+            return false;
+        }
         let Some(bytes) = encode_mouse(&self.input_modes, event) else {
             return false;
         };
-        self.queue_write(&bytes);
+        let queued = self.queue_write(&bytes);
         self.flush_write_queue();
-        true
+        queued == bytes.len()
     }
 
     /// Send a focus in/out report when the program enabled
     /// DECSET 1004. False when it did not ask.
     pub fn send_focus(&mut self, focused: bool) -> bool {
+        if !self.can_send() {
+            return false;
+        }
         let Some(bytes) = encode_focus(&self.input_modes, focused) else {
             return false;
         };
-        self.queue_write(&bytes);
+        let queued = self.queue_write(&bytes);
         self.flush_write_queue();
-        true
+        queued == bytes.len()
     }
 
     /// Whether the program asked for mouse reports (DECSET
@@ -1004,14 +1066,29 @@ impl TabSession {
 
     /// Send `count` wheel-as-cursor-key presses (bounded by
     /// the caller). Honours DECCKM application cursor mode.
-    pub fn send_wheel_keys(&mut self, down: bool, count: usize) {
+    /// True only when every press was queued for a live
+    /// PTY: a dead tab (or a full write queue) must not
+    /// swallow the wheel event as handled, or the caller
+    /// never falls back to scrolling scrollback (proof
+    /// round 8; the other senders learned this in rounds
+    /// 5/6, this one and `send_text` were missed).
+    pub fn send_wheel_keys(&mut self, down: bool, count: usize) -> bool {
+        if count == 0 || !self.can_send() {
+            return false;
+        }
         let key = if down { Key::Down } else { Key::Up };
+        let mut all_queued = true;
         for _ in 0..count.min(64) {
             if let Some(bytes) = encode_key(key, Modifiers::default(), &self.input_modes) {
-                self.queue_write(&bytes);
+                if self.queue_write(&bytes) != bytes.len() {
+                    all_queued = false;
+                }
+            } else {
+                all_queued = false;
             }
         }
         self.flush_write_queue();
+        all_queued
     }
 
     /// Settings-panel notification switch: when off, queued
@@ -1038,7 +1115,7 @@ impl TabSession {
     /// cannot express releases, so without the flag this
     /// sends nothing and returns false — never a fake press.
     pub fn send_key_release(&mut self, key: Key, mods: Modifiers) -> bool {
-        if mods.meta {
+        if mods.meta || !self.can_send() {
             return false;
         }
         let flags = self.kitty.current();
@@ -1065,9 +1142,9 @@ impl TabSession {
         let Some(bytes) = encode_report(&report, flags) else {
             return false;
         };
-        self.queue_write(&bytes);
+        let queued = self.queue_write(&bytes);
         self.flush_write_queue();
-        true
+        queued == bytes.len()
     }
 
     /// Whether the foreground program in this pane enabled
@@ -1084,6 +1161,9 @@ impl TabSession {
     /// Input past `MAX_PASTE_BYTES` is truncated on a char
     /// boundary rather than queued without bound.
     pub fn paste_text(&mut self, text: &str) -> Option<bool> {
+        if !self.can_send() {
+            return None;
+        }
         let bracketed = self.grid.bracketed_paste;
         let mut end = text.len().min(MAX_PASTE_BYTES);
         while end > 0 && !text.is_char_boundary(end) {
@@ -1093,14 +1173,31 @@ impl TabSession {
         if prepared.is_empty() {
             return None;
         }
-        self.send_text(&prepared);
-        Some(bracketed)
+        if self.send_text(&prepared) {
+            Some(bracketed)
+        } else {
+            None
+        }
     }
 
-    pub fn send_text(&mut self, text: &str) {
+    /// True when every byte was queued for a live PTY;
+    /// false when there is no live PTY to send to (missing
+    /// profile / exited child — the queue would only be
+    /// discarded by the flush) or the write queue was full
+    /// and some/all of the text was dropped. Empty text is
+    /// vacuously sent. A refused send does not snap the
+    /// viewport to the live screen either.
+    pub fn send_text(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        if !self.can_send() {
+            return false;
+        }
         self.scroll_offset = 0;
-        self.queue_write(text.as_bytes());
+        let queued = self.queue_write(text.as_bytes());
         self.flush_write_queue();
+        queued == text.len()
     }
 
     /// Key event to PTY bytes (printable text arrives via
@@ -1127,19 +1224,28 @@ impl TabSession {
                 _ => {}
             }
         }
+        // Shift+PageUp/Down above is local scroll and stays
+        // available without a PTY; byte-sending keys do not
+        // report success when there is nowhere to send.
+        if !self.can_send() {
+            return false;
+        }
         if let Some(bytes) = self.encode_negotiated_key(key, mods) {
             self.scroll_offset = 0;
-            self.queue_write(&bytes);
+            // The negotiated path must check the queue cap
+            // like the legacy path below: a full queue
+            // dropping the report is not a sent key.
+            let queued = self.queue_write(&bytes);
             self.flush_write_queue();
-            return true;
+            return queued == bytes.len();
         }
         let Some(bytes) = encode_key(key, mods, &self.input_modes) else {
             return false;
         };
         self.scroll_offset = 0;
-        self.queue_write(&bytes);
+        let queued = self.queue_write(&bytes);
         self.flush_write_queue();
-        true
+        queued == bytes.len()
     }
 
     /// Kitty-keyboard / modifyOtherKeys encoding for the keys
@@ -1305,22 +1411,33 @@ impl BellScanner {
                     _ => BellState::Ground,
                 },
                 BellState::Esc => Self::after_esc(b),
+                // Mirror the grid (proof rounds 6/8): ESC
+                // and CAN/SUB inside a CSI are parameter
+                // bytes there, so `CSI … ESC ] … BEL` ends
+                // the CSI at `]` and the BEL is standalone;
+                // CAN/SUB *do* abort OSC/DCS/APC/PM/SOS
+                // strings, so a BEL after the abort is a
+                // bell, not a terminator/payload. The old
+                // scanner had both backwards and could
+                // swallow every later bell inside a string
+                // the grid had already abandoned.
                 BellState::Csi => match b {
                     0x07 => {
                         bell = true;
                         BellState::Csi
                     }
-                    0x1b => BellState::Esc,
                     0x40..=0x7e => BellState::Ground,
                     _ => BellState::Csi,
                 },
                 BellState::Osc => match b {
                     0x07 => BellState::Ground,
                     0x1b => BellState::EscInOsc,
+                    0x18 | 0x1a => BellState::Ground,
                     _ => BellState::Osc,
                 },
                 BellState::Str => match b {
                     0x1b => BellState::EscInStr,
+                    0x18 | 0x1a => BellState::Ground,
                     _ => BellState::Str,
                 },
                 BellState::EscInOsc | BellState::EscInStr => {
@@ -1332,13 +1449,10 @@ impl BellScanner {
                         Self::after_esc(b)
                     }
                 }
-                BellState::Charset => {
-                    if b == 0x1b {
-                        BellState::Esc
-                    } else {
-                        BellState::Ground
-                    }
-                }
+                // The grid consumes the charset final byte
+                // even when it is ESC: `ESC ( ESC ] … BEL`
+                // is ground text and a bell, not an OSC.
+                BellState::Charset => BellState::Ground,
             };
         }
         bell
@@ -1350,7 +1464,9 @@ impl BellScanner {
             b']' => BellState::Osc,
             b'P' | b'X' | b'^' | b'_' => BellState::Str,
             b'(' | b')' | b'*' | b'+' | b'#' => BellState::Charset,
-            0x1b => BellState::Esc,
+            // ESC ESC is a dead escape in the grid (the
+            // second ESC is the escape's final byte), so
+            // what follows is ground text.
             _ => BellState::Ground,
         }
     }
@@ -1495,13 +1611,18 @@ fn scan_osc(
     shell: &mut ShellIntegration,
     carry: &mut Vec<u8>,
     overflow: &mut bool,
+    in_string: &mut bool,
+    in_csi: &mut bool,
 ) {
-    // Positions of BEL / ESC: the only bytes that can end or
-    // abort an OSC string.
+    // Positions of BEL / ESC / CAN / SUB: the only bytes
+    // that can end or abort a string in the grid. (The grid
+    // does not honour C1 introducers, so neither does this
+    // scanner: a C1 OSC is text to the grid and must not
+    // dispatch a shell mark here.)
     let stops: Vec<usize> = buf
         .iter()
         .enumerate()
-        .filter(|(_, &b)| b == 0x07 || b == 0x1b)
+        .filter(|(_, &b)| matches!(b, 0x07 | 0x1b | 0x18 | 0x1a))
         .map(|(i, _)| i)
         .collect();
     let next_stop = |from: usize| -> Option<usize> {
@@ -1511,10 +1632,12 @@ fn scan_osc(
     let mut i = 0usize;
     let mut newlines = 0usize;
     if *overflow {
-        // Consume the tail of an over-cap string.
+        // Consume the tail of an over-cap OSC string.
         match next_stop(0) {
             None => return,
-            Some(p) if buf[p] == 0x07 => {
+            Some(p) if buf[p] != 0x1b => {
+                // BEL terminates; CAN/SUB abort. Either way
+                // the over-cap string is over, undispatched.
                 *overflow = false;
                 i = p + 1;
             }
@@ -1537,8 +1660,94 @@ fn scan_osc(
             }
         }
     }
+    // Consume a DCS/APC/PM/SOS string payload starting at
+    // `i`: only ST (ESC \\ or C1 0x9c) ends it, an ESC not
+    // followed by `\\` aborts and is reprocessed. BEL inside
+    // is payload. Returns false when the chunk ends inside
+    // the string (state persists via `in_string`).
+    macro_rules! consume_string {
+        () => {{
+            #[allow(unused_assignments)]
+            let mut done = false;
+            loop {
+                match next_stop(i) {
+                    None => {
+                        *in_string = true;
+                        return;
+                    }
+                    Some(p) if matches!(buf[p], 0x18 | 0x1a) => {
+                        // CAN/SUB abort the string (grid
+                        // semantics); following bytes are ground.
+                        *in_string = false;
+                        i = p + 1;
+                        done = true;
+                        break;
+                    }
+                    Some(p) if buf[p] == 0x07 => {
+                        i = p + 1;
+                    }
+                    Some(p) if p + 1 >= buf.len() => {
+                        // Trailing ESC: carry it; `in_string`
+                        // decides next chunk.
+                        *in_string = true;
+                        *carry = buf[p..].to_vec();
+                        return;
+                    }
+                    Some(p) if buf[p + 1] == b'\\' => {
+                        *in_string = false;
+                        i = p + 2;
+                        done = true;
+                        break;
+                    }
+                    Some(p) => {
+                        // Aborting ESC: reprocess it in ground.
+                        *in_string = false;
+                        i = p;
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            done
+        }};
+    }
+    if *in_string {
+        // A carried trailing ESC sits at position 0.
+        if buf.first() == Some(&0x1b) && buf.len() >= 2 && buf[1] == b'\\' {
+            *in_string = false;
+            i = 2;
+        } else if buf.first() == Some(&0x1b) && buf.len() >= 2 {
+            *in_string = false;
+            i = 0;
+        } else {
+            consume_string!();
+        }
+    }
+    // Consume CSI bytes from `i` to the final byte
+    // (0x40..=0x7e), mirroring the grid: ESC inside a CSI
+    // is a parameter byte, so `ESC [ ... ESC ] 7;...` is a
+    // CSI ending at `]`, not an OSC shell mark (proof
+    // round 6). False when the chunk ends inside the CSI.
+    macro_rules! consume_csi {
+        () => {{
+            match buf[i..].iter().position(|&b| (0x40..=0x7e).contains(&b)) {
+                Some(rel) => {
+                    *in_csi = false;
+                    i += rel + 1;
+                    true
+                }
+                None => {
+                    *in_csi = true;
+                    return;
+                }
+            }
+        }};
+    }
+    if *in_csi {
+        consume_csi!();
+    }
     while i < buf.len() {
-        // Skip ground text to the next newline or escape.
+        // Skip ground text to the next newline or ESC.
         let Some(rel) = buf[i..].iter().position(|&b| b == b'\n' || b == 0x1b) else {
             return;
         };
@@ -1548,17 +1757,51 @@ fn scan_osc(
             i += 1;
             continue;
         }
-        // ESC: a trailing one may be half of `ESC ]` (or of a
-        // terminator) split across chunks — carry it.
+        // A trailing ESC may be half of `ESC ]` split across
+        // chunks — carry it.
         if i + 1 >= buf.len() {
             *carry = buf[i..].to_vec();
             return;
         }
-        if buf[i + 1] != b']' {
-            i += 1;
+        // ESC ESC is a dead escape in the grid: both bytes
+        // are consumed and what follows is ground text, so
+        // `ESC ESC ]7;…` must not dispatch a cwd the grid
+        // merely printed (proof round 8; the CSI/charset
+        // spellings were round 6).
+        if buf[i + 1] == 0x1b {
+            i += 2;
             continue;
         }
-        let payload_start = i + 2;
+        let payload_start = match buf[i + 1] {
+            b']' => i + 2,
+            b'P' | b'_' | b'^' | b'X' => {
+                // DCS/APC/PM/SOS payload until ST; an ESC
+                // inside aborts it and is reprocessed, exactly
+                // as the grid does.
+                i += 2;
+                consume_string!();
+                continue;
+            }
+            b'[' => {
+                i += 2;
+                consume_csi!();
+                continue;
+            }
+            b'(' | b')' | b'*' | b'+' | b'#' => {
+                // Charset designate: one more byte, which the
+                // grid consumes even if it is ESC.
+                if i + 2 >= buf.len() {
+                    *carry = buf[i..].to_vec();
+                    return;
+                }
+                i += 3;
+                continue;
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
         match next_stop(payload_start) {
             None => {
                 if buf.len() - payload_start <= MAX_OSC_PAYLOAD {
@@ -1567,6 +1810,11 @@ fn scan_osc(
                     *overflow = true;
                 }
                 return;
+            }
+            Some(end) if matches!(buf[end], 0x18 | 0x1a) => {
+                // CAN/SUB abort the OSC in the grid; the
+                // payload must not dispatch here either.
+                i = end + 1;
             }
             Some(end) if buf[end] == 0x07 => {
                 if end - payload_start <= MAX_OSC_PAYLOAD {
@@ -1612,8 +1860,20 @@ fn scan_osc(
 }
 
 fn dispatch_osc(payload: &[u8], line: usize, now_ms: u64, shell: &mut ShellIntegration) {
-    const PREFIXES: &[&[u8]] = &[b"133;", b"7;", b"633;", b"9;9;", b"1337;"];
-    if !PREFIXES.iter().any(|p| payload.starts_with(p)) {
+    // One OSC grammar (proof rounds 2-4): the gate must
+    // accept every spelling the acting parser does.
+    // Exact byte prefixes here silently dropped
+    // leading-zero marks/cwd (`OSC 0133;A`, `07;file://…`,
+    // `09;09;…`) that every classifier recognised.
+    let Some((command, rest)) = crate::proof3::split_osc_bytes(payload) else {
+        return;
+    };
+    let wanted = match command {
+        133 | 633 | 7 | 1337 => true,
+        9 => crate::proof3::rest_is_subcommand(rest, 9),
+        _ => false,
+    };
+    if !wanted {
         return;
     }
     if let Ok(text) = std::str::from_utf8(payload) {
@@ -1655,6 +1915,7 @@ mod pty {
         fn close(fd: i32) -> i32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+        fn pipe(fds: *mut i32) -> i32;
     }
     #[repr(C)]
     struct PollFd {
@@ -1663,6 +1924,10 @@ mod pty {
         revents: i16,
     }
     const POLLIN: i16 = 0x1;
+    const F_DUPFD: i32 = 0;
+    const F_GETFD: i32 = 1;
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i32 = 1;
     const F_GETFL: i32 = 3;
     const F_SETFL: i32 = 4;
     #[cfg(target_os = "linux")]
@@ -1680,9 +1945,10 @@ mod pty {
     /// Resolve a profile program for `execve`: a path with a
     /// slash is used as-is; a bare name is searched in the
     /// absolute entries of PATH (first executable wins).
-    /// `None` only for a NUL-bearing name; an unresolved bare
-    /// name is returned as-is so execve fails in the child
-    /// exactly as execvp would have.
+    /// `None` for a NUL-bearing name and for a bare name no
+    /// absolute PATH entry resolves: the old fallthrough
+    /// returned the name as-is, execve failed in the child,
+    /// and the tab claimed a live shell (proof round 7).
     fn resolve_program_path(program: &str) -> Option<std::path::PathBuf> {
         if program.contains('\0') {
             return None;
@@ -1704,7 +1970,7 @@ mod pty {
                 }
             }
         }
-        Some(std::path::PathBuf::from(program))
+        None
     }
 
     /// The child's environment: inherited, with TERM and
@@ -1766,8 +2032,13 @@ mod pty {
             // absolute PATH entries are searched: an empty or
             // relative entry would let the tab's cwd pick the
             // shell binary (execvp semantics we do not want).
-            let program_path =
-                resolve_program_path(&profile.program).ok_or_else(|| invalid("program"))?;
+            let program_path = resolve_program_path(&profile.program).ok_or_else(|| {
+                if profile.program.contains('\0') {
+                    invalid("program")
+                } else {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "program not found in PATH")
+                }
+            })?;
             let program = CString::new(program_path.as_os_str().as_bytes())
                 .map_err(|_| invalid("program"))?;
             let mut arg_strings: Vec<CString> = Vec::new();
@@ -1802,6 +2073,76 @@ mod pty {
                 ws_xpixel: (cols * 8).min(u16::MAX as usize) as u16,
                 ws_ypixel: (rows * 17).min(u16::MAX as usize) as u16,
             };
+            // Exec-error pipe (proof round 7): the write end
+            // is close-on-exec, so the parent's read returns
+            // EOF exactly when execve succeeds, and a marker
+            // byte when chdir/execve fails in the child.
+            // Before this, a failed exec was a child
+            // `_exit(127)` the parent reported as a started
+            // shell — false-ready status, and agent run_argv
+            // claimed a run that never happened.
+            let mut err_pipe = [-1i32; 2];
+            // SAFETY: pipe into a live two-element array.
+            if unsafe { pipe(err_pipe.as_mut_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: fcntl flag read/modify on our pipe fd.
+            // If close-on-exec cannot be set the parent read
+            // below could block for the child's whole life, so
+            // that is a spawn failure, not a degradation.
+            let cloexec_ok = unsafe {
+                let flags = fcntl(err_pipe[1], F_GETFD);
+                flags >= 0 && fcntl(err_pipe[1], F_SETFD, flags | FD_CLOEXEC) == 0
+            };
+            if !cloexec_ok {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: closing our own pipe fds.
+                unsafe {
+                    close(err_pipe[0]);
+                    close(err_pipe[1]);
+                }
+                return Err(err);
+            }
+            // Keep both ends above the std fds: forkpty dups
+            // the slave over 0/1/2 in the child, which would
+            // clobber a pipe end that landed there when the
+            // app was launched with a closed std fd, and the
+            // failure marker would go to the PTY instead.
+            for end in err_pipe.iter_mut() {
+                if *end <= 2 {
+                    // SAFETY: dup our pipe fd to >= 3, close
+                    // the original.
+                    let moved = unsafe { fcntl(*end, F_DUPFD, 3) };
+                    if moved < 0 {
+                        let err = std::io::Error::last_os_error();
+                        // SAFETY: closing our own pipe fds.
+                        unsafe {
+                            close(err_pipe[0]);
+                            close(err_pipe[1]);
+                        }
+                        return Err(err);
+                    }
+                    // SAFETY: closing the pre-dup fd.
+                    unsafe { close(*end) };
+                    *end = moved;
+                }
+            }
+            // F_DUPFD does not carry close-on-exec; re-assert
+            // it on the (possibly moved) write end.
+            // SAFETY: fcntl flag read/modify on our pipe fd.
+            let cloexec_ok = unsafe {
+                let flags = fcntl(err_pipe[1], F_GETFD);
+                flags >= 0 && fcntl(err_pipe[1], F_SETFD, flags | FD_CLOEXEC) == 0
+            };
+            if !cloexec_ok {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: closing our own pipe fds.
+                unsafe {
+                    close(err_pipe[0]);
+                    close(err_pipe[1]);
+                }
+                return Err(err);
+            }
             let mut master: i32 = -1;
             // SAFETY: forkpty with valid out-pointer and winsize.
             let pid = unsafe {
@@ -1813,21 +2154,97 @@ mod pty {
                 )
             };
             if pid < 0 {
-                return Err(std::io::Error::last_os_error());
+                let err = std::io::Error::last_os_error();
+                // SAFETY: closing our own pipe fds.
+                unsafe {
+                    close(err_pipe[0]);
+                    close(err_pipe[1]);
+                }
+                return Err(err);
             }
             if pid == 0 {
                 // SAFETY: prebuilt CStrings; async-signal-safe
                 // calls only. A failed chdir (directory deleted
                 // after the ancestor check) exits 126 instead
                 // of exec'ing the shell in the wrong directory
-                // while the status bar claims the saved one.
+                // while the status bar claims the saved one;
+                // either failure writes its marker first so
+                // the parent reports the spawn as failed.
                 unsafe {
+                    close(err_pipe[0]);
                     if chdir(cwd_c.as_ptr() as *const u8) != 0 {
+                        let marker = b'C';
+                        write(
+                            err_pipe[1],
+                            &marker as *const u8 as *const std::ffi::c_void,
+                            1,
+                        );
                         _exit(126);
                     }
                     execve(program.as_ptr() as *const u8, argv.as_ptr(), envp.as_ptr());
+                    let marker = b'E';
+                    write(
+                        err_pipe[1],
+                        &marker as *const u8 as *const std::ffi::c_void,
+                        1,
+                    );
                     _exit(127);
                 }
+            }
+            // SAFETY: closing our copy of the write end, then
+            // reading the verdict: EOF means the exec
+            // succeeded (close-on-exec), a byte means it did
+            // not. This waits only for exec, not for the
+            // program to do anything.
+            let mut marker = 0u8;
+            let verdict = unsafe {
+                close(err_pipe[1]);
+                loop {
+                    let n = read(
+                        err_pipe[0],
+                        &mut marker as *mut u8 as *mut std::ffi::c_void,
+                        1,
+                    );
+                    if n < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    }
+                    break n;
+                }
+            };
+            // SAFETY: closing our pipe read end.
+            unsafe { close(err_pipe[0]) };
+            if verdict != 0 {
+                // The child already exited (or is exiting);
+                // reap it and close the master so no zombie
+                // or fd leaks behind a refused spawn.
+                // SAFETY: waitpid/close on our child/master.
+                // A read error (verdict < 0) may leave a live
+                // child; kill it so the reap cannot hang.
+                unsafe {
+                    if verdict < 0 {
+                        kill(pid, SIGKILL);
+                    }
+                    let mut status = 0;
+                    while waitpid(pid, &mut status, 0) < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                    }
+                    close(master);
+                }
+                return Err(std::io::Error::new(
+                    if marker == b'C' {
+                        std::io::ErrorKind::NotFound
+                    } else {
+                        std::io::ErrorKind::InvalidData
+                    },
+                    if marker == b'C' {
+                        "working directory vanished before spawn"
+                    } else {
+                        "program could not be executed"
+                    },
+                ));
             }
             // Non-blocking master: UI writes must never stall
             // on a child that stopped reading (the session
@@ -1955,8 +2372,15 @@ mod pty {
     impl Drop for PtySession {
         fn drop(&mut self) {
             self.shutdown.store(true, Ordering::Relaxed);
-            // SAFETY: SIGHUP to our shell.
-            unsafe { kill(self.child, SIGHUP) };
+            // Once poll_exited has reaped the child, its PID
+            // may already belong to an unrelated process:
+            // signalling or waitpid-ing it here could SIGHUP
+            // (then SIGKILL) a stranger when the tab closes
+            // (proof round 6).
+            if !self.exited {
+                // SAFETY: SIGHUP to our shell.
+                unsafe { kill(self.child, SIGHUP) };
+            }
             // Join the reader before closing the master, so it
             // can never poll/read a recycled fd number. Drain
             // the channel while waiting: a reader blocked
@@ -1992,6 +2416,11 @@ mod pty {
             unsafe {
                 if reader_joined {
                     close(self.master);
+                }
+                if self.exited {
+                    // Already reaped by poll_exited; see the
+                    // recycled-PID note above.
+                    return;
                 }
                 let mut status = 0;
                 let mut reaped = false;
@@ -2510,13 +2939,15 @@ mod tests {
         assert!(tab.input_modes.focus_reporting);
         assert_eq!(tab.kitty.current(), KittyFlags::DISAMBIGUATE);
         assert!(tab.input_summary().contains("kitty-keyboard"));
-        // Mouse/focus senders honour the negotiated modes.
-        assert!(tab.send_mouse(&crate::input::MouseEvent::press(
+        // Mouse/focus modes are negotiated, but this tab has
+        // no PTY (missing profile): senders must not report
+        // success for discarded bytes (proof round 5).
+        assert!(!tab.send_mouse(&crate::input::MouseEvent::press(
             crate::input::MouseButtonKind::Left,
             3,
             2
         )));
-        assert!(tab.send_focus(true));
+        assert!(!tab.send_focus(true));
         tab.feed_output(b"\x1b[?1000l\x1b[?1004l\x1b[<u");
         assert!(!tab.send_mouse(&crate::input::MouseEvent::press(
             crate::input::MouseButtonKind::Left,
@@ -2756,6 +3187,84 @@ mod tests {
     }
 
     #[test]
+    fn bell_scanner_mirrors_grid_aborts() {
+        // CAN/SUB abort OSC/DCS strings in the grid: the
+        // BEL after the abort is a bell, not a terminator
+        // or payload. An OSC spelled inside a CSI, after a
+        // charset designation, or after a double-ESC is
+        // ground text in the grid, so its BEL is a bell.
+        // A BEL that really terminates an OSC, or sits in
+        // a DCS payload, is not.
+        for (stream, bell) in [
+            (&b"\x07"[..], true),
+            (b"\x1b]0;title\x07", false),
+            (b"\x1b]0;title\x18\x07", true),
+            (b"\x1b]0;title\x1a\x07", true),
+            (b"\x1bPqdata\x07more\x1b\\", false),
+            (b"\x1bPqdata\x18\x07", true),
+            (b"\x1b_Gdata\x18\x07", true),
+            (b"\x1b[31\x1b]0;title\x07", true),
+            (b"\x1b(\x1b]0;title\x07", true),
+            (b"\x1b\x1b]0;title\x07", true),
+            (b"\x1b(B\x07", true),
+            // Split across chunks at every seam that matters.
+            (b"\x1b]0;title\x18", false),
+        ] {
+            let mut scanner = BellScanner::default();
+            assert_eq!(scanner.scan(stream), bell, "{stream:?}");
+            if !bell && stream.ends_with(b"\x18") {
+                assert!(scanner.scan(b"\x07"), "bell after split CAN abort");
+            }
+        }
+        // Chunk-split OSC terminator stays a terminator.
+        let mut scanner = BellScanner::default();
+        assert!(!scanner.scan(b"\x1b]0;ti"));
+        assert!(!scanner.scan(b"tle\x07"));
+        assert!(scanner.scan(b"\x07"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn negotiated_key_reports_full_write_queue() {
+        // Kitty-negotiated encoding path: a full write
+        // queue dropping the report must report false,
+        // like the legacy path (proof round 8).
+        let mut tab = TabSession::spawn(
+            ProfileKind::Bash,
+            Some(ResolvedProfile {
+                kind: ProfileKind::Bash,
+                program: "/bin/sh".into(),
+                args: vec![],
+            }),
+            Path::new("/tmp"),
+            80,
+            24,
+        );
+        assert!(!tab.exited);
+        tab.feed_output(b"\x1b[>1u");
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert!(tab.send_key(Key::Char('a'), ctrl));
+        tab.queue_write(&vec![b'x'; MAX_WRITE_QUEUE]);
+        assert_eq!(tab.write_queue.len(), MAX_WRITE_QUEUE);
+        assert!(
+            !tab.send_key(Key::Char('a'), ctrl),
+            "negotiated key reported sent into a full queue"
+        );
+        // Each refused send still flushes, and the PTY may
+        // accept some queued bytes, so refill to the cap
+        // before each following sender.
+        tab.queue_write(&vec![b'x'; MAX_WRITE_QUEUE]);
+        assert_eq!(tab.write_queue.len(), MAX_WRITE_QUEUE);
+        assert!(!tab.send_text("x"), "text reported sent into a full queue");
+        tab.queue_write(&vec![b'x'; MAX_WRITE_QUEUE]);
+        assert_eq!(tab.write_queue.len(), MAX_WRITE_QUEUE);
+        assert!(!tab.send_wheel_keys(true, 1));
+    }
+
+    #[test]
     fn write_queue_is_capped_and_dropped_without_pty() {
         let mut tab = cleared_tab(20, 4);
         tab.queue_write(&vec![b'x'; MAX_WRITE_QUEUE + 10]);
@@ -2868,11 +3377,12 @@ mod tests {
         assert!(!tab.wants_alternate_scroll(), "tracking wins");
         tab.feed_output(b"\x1b[?1000l\x1b[?1049l");
         assert!(!tab.wants_alternate_scroll());
-        // Key release only under kitty event-type reporting.
+        // Key release only under kitty event-type reporting,
+        // and never claimed sent without a PTY (proof round 5).
         assert!(!tab.send_key_release(Key::Char('a'), none));
         tab.feed_output(b"\x1b[>2u");
-        assert!(tab.send_key_release(Key::Char('a'), none));
-        assert!(tab.send_key_release(Key::Enter, none));
+        assert!(!tab.send_key_release(Key::Char('a'), none));
+        assert!(!tab.send_key_release(Key::Enter, none));
         tab.feed_output(b"\x1b[<u");
         assert!(!tab.send_key_release(Key::Char('a'), none));
         // Notifications switch reaches the gate.

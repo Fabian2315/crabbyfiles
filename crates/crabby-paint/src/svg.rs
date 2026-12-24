@@ -433,7 +433,7 @@ fn shape_paint(attrs: &[(String, String)]) -> Option<(Option<u32>, Option<u32>, 
     let mut stroke_opacity = num_attr(attrs, "stroke-opacity", parse_opacity)?.unwrap_or(1.0);
     let mut stroke_width = num_attr(attrs, "stroke-width", parse_length)?.unwrap_or(1.0);
     if let Some(style) = attr(attrs, "style") {
-        let style = strip_css_comments(&css_unescape(style));
+        let style = css_strip_comments(&css_unescape(style));
         let decls: Vec<&str> = style.split(';').collect();
         if decls.len() > 32 {
             // Truncating the declaration list could drop a
@@ -442,7 +442,8 @@ fn shape_paint(attrs: &[(String, String)]) -> Option<(Option<u32>, Option<u32>, 
         }
         for decl in decls {
             if let Some((k, v)) = decl.split_once(':') {
-                let v = css_value(v);
+                let v = css_decl_value(v);
+                let v = v.as_str();
                 match k.trim().to_ascii_lowercase().as_str() {
                     "fill" => fill_s = Some(v.to_string()),
                     "stroke" => stroke_s = Some(v.to_string()),
@@ -1001,36 +1002,45 @@ fn css_unescape(style: &str) -> String {
     out
 }
 
-/// Strip CSS comments (`/* ... */`; an unterminated
-/// comment runs to the end, per CSS) so comment text
-/// cannot hide or fake a declaration (proof20).
-fn strip_css_comments(style: &str) -> String {
-    let mut out = String::with_capacity(style.len());
-    let mut rest = style;
+/// A style declaration value with CSS comments removed and
+/// a trailing `!important` (any case, whitespace/comments
+/// between `!` and `important`) stripped, so exact-match
+/// comparisons see the value the cascade applies:
+/// `display:none !important` hides exactly like
+/// `display:none` (Glint cross-review of #922).
+fn css_strip_comments(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut rest = v;
     while let Some(start) = rest.find("/*") {
         out.push_str(&rest[..start]);
         match rest[start + 2..].find("*/") {
             Some(end) => rest = &rest[start + 2 + end + 2..],
-            None => return out,
+            // Unterminated comment consumes the rest.
+            None => {
+                rest = "";
+                break;
+            }
         }
     }
     out.push_str(rest);
     out
 }
 
-/// Normalise a style value for exact matching: strip a
-/// trailing `!important` (any case, optional whitespace
-/// around the `!`) so `none !important` is the no-op it
-/// is and `hidden !important` still hides (proof20).
-fn css_value(v: &str) -> &str {
-    let v = v.trim();
-    if v.len() >= 9 && v[v.len() - 9..].eq_ignore_ascii_case("important") {
-        let head = v[..v.len() - 9].trim_end();
+fn css_decl_value(v: &str) -> String {
+    let out = css_strip_comments(v);
+    let trimmed = out.trim();
+    if let Some(tail) = trimmed
+        .len()
+        .checked_sub("important".len())
+        .and_then(|at| trimmed.get(at..))
+        .filter(|tail| tail.eq_ignore_ascii_case("important"))
+    {
+        let head = trimmed[..trimmed.len() - tail.len()].trim_end();
         if let Some(head) = head.strip_suffix('!') {
-            return head.trim_end();
+            return head.trim().to_string();
         }
     }
-    v
+    trimmed.to_string()
 }
 
 fn presentation_suppresses(attrs: &[(String, String)], container: bool) -> bool {
@@ -1065,10 +1075,11 @@ fn presentation_suppresses(attrs: &[(String, String)], container: bool) -> bool 
         }
     }
     if let Some(style) = attr(attrs, "style") {
-        let style = strip_css_comments(&css_unescape(style));
+        let style = css_strip_comments(&css_unescape(style));
         for decl in style.split(';') {
             if let Some((k, v)) = decl.split_once(':') {
-                let v = css_value(v);
+                let v = css_decl_value(v);
+                let v = v.as_str();
                 let suppresses = match k.trim().to_ascii_lowercase().as_str() {
                     "clip-path" | "mask" | "filter" | "stroke-dasharray" => {
                         !v.eq_ignore_ascii_case("none")

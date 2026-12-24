@@ -215,6 +215,9 @@ impl<'a> Tiff<'a> {
                     }
                     None => return Err("BigTIFF header is truncated".into()),
                 }
+                if t.u16(6) != Some(0) {
+                    return Err("BigTIFF reserved header field is not zero".into());
+                }
                 t.big = true;
                 let offset = t
                     .u64(8)
@@ -228,7 +231,8 @@ impl<'a> Tiff<'a> {
         // A first-IFD offset past EOF (or into the header)
         // is corrupt; without this, offset arithmetic on a
         // near-usize::MAX BigTIFF offset can overflow.
-        if ifd0 < 8 || ifd0 >= data.len() {
+        let header_len = if t.big { 16 } else { 8 };
+        if ifd0 < header_len || ifd0 >= data.len() {
             return Err("TIFF image directory offset is outside the file".into());
         }
         Ok((t, ifd0))
@@ -326,14 +330,23 @@ impl<'a> Tiff<'a> {
             });
         }
         let next_at = at + header_size + count * entry_size;
+        // The next-IFD pointer is part of the IFD: an IFD
+        // whose entries fit but whose pointer is missing
+        // is truncated, not a complete final page. The
+        // raw value is returned unclamped so the chain
+        // walk can name a forged pointer instead of
+        // silently ending the chain at it.
         let next = if self.big {
-            self.clamp_offset(self.u64(next_at).unwrap_or(0))
+            let raw = self
+                .u64(next_at)
+                .ok_or("BigTIFF image directory is truncated (no next-IFD pointer)")?;
+            usize::try_from(raw)
+                .map_err(|_| "BigTIFF next-IFD offset is out of range".to_string())?
         } else {
-            self.u32(next_at).unwrap_or(0) as usize
+            self.u32(next_at)
+                .ok_or("TIFF image directory is truncated (no next-IFD pointer)")?
+                as usize
         };
-        // A clamped-to-EOF next pointer is the end of the
-        // chain, not a page at EOF.
-        let next = if next >= self.data.len() { 0 } else { next };
         Ok((entries, next))
     }
 
@@ -380,16 +393,50 @@ impl<'a> Tiff<'a> {
         out
     }
 
-    fn tag(&self, entries: &[Entry], tag: u16) -> Option<Vec<i64>> {
-        entries
-            .iter()
-            .find(|e| e.tag == tag)
-            .map(|e| self.values(e))
-            .filter(|v| !v.is_empty())
+    /// A present-yet-unreadable entry
+    /// (value array past EOF, zero count, non-numeric type)
+    /// is a named error instead of looking absent: falling
+    /// back to defaults would fabricate geometry (1-bit
+    /// samples, uncompressed, 4:4:4) the file never said.
+    fn tag_checked(&self, entries: &[Entry], tag: u16) -> Result<Option<Vec<i64>>, String> {
+        match entries.iter().find(|e| e.tag == tag) {
+            None => Ok(None),
+            Some(e) => {
+                let v = self.values(e);
+                if v.is_empty() {
+                    Err(format!(
+                        "TIFF tag {tag} is present but its value is unreadable"
+                    ))
+                } else {
+                    Ok(Some(v))
+                }
+            }
+        }
     }
 
-    fn tag1(&self, entries: &[Entry], tag: u16) -> Option<i64> {
-        self.tag(entries, tag).and_then(|v| v.into_iter().next())
+    fn tag1_checked(&self, entries: &[Entry], tag: u16) -> Result<Option<i64>, String> {
+        match self.tag_checked(entries, tag)? {
+            None => Ok(None),
+            // Scalar tag with count > 1 is ambiguous (the
+            // duplicate-tag rationale): ImageWidth [2, 999]
+            // must not silently decode as 2-wide.
+            Some(v) if v.len() != 1 => Err(format!("TIFF scalar tag {tag} has {} values", v.len())),
+            Some(v) => Ok(v.into_iter().next()),
+        }
+    }
+
+    fn rationals_checked(&self, entries: &[Entry], tag: u16) -> Result<Vec<f64>, String> {
+        if entries.iter().any(|e| e.tag == tag) {
+            let v = self.rationals(entries, tag);
+            if v.is_empty() {
+                return Err(format!(
+                    "TIFF tag {tag} is present but its value is unreadable"
+                ));
+            }
+            Ok(v)
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     /// RATIONAL (type 5) / SRATIONAL (type 10) values as f64.
@@ -399,7 +446,10 @@ impl<'a> Tiff<'a> {
         let Some(e) = entries.iter().find(|e| e.tag == tag) else {
             return Vec::new();
         };
-        if e.count > MAX_ARRAY as u64 || !matches!(e.typ, 5 | 10) {
+        // Coefficient/reference tags carry 3/6 values; a
+        // count of a million is forged geometry that made
+        // header parsing allocate megabytes to read three.
+        if e.count > 64 || !matches!(e.typ, 5 | 10) {
             return Vec::new();
         }
         if e.value_at
@@ -426,52 +476,86 @@ impl<'a> Tiff<'a> {
         out
     }
 
-    /// Raw value bytes of an entry (JPEGTables), capped.
-    fn raw_bytes(&self, entries: &[Entry], tag: u16, cap: usize) -> Vec<u8> {
+    /// Raw value bytes of an entry (JPEGTables), capped. A
+    /// present-but-unreadable/oversized/wrong-type entry is
+    /// an error, not an absent tag: silently dropping the
+    /// tables made segments fail (or decode table-less)
+    /// with no named cause.
+    fn raw_bytes_checked(
+        &self,
+        entries: &[Entry],
+        tag: u16,
+        cap: usize,
+    ) -> Result<Vec<u8>, String> {
         let Some(e) = entries.iter().find(|e| e.tag == tag) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        let size = type_size(e.typ).unwrap_or(1);
-        let total = size.saturating_mul(e.count);
+        if !matches!(e.typ, 1 | 7) {
+            return Err(format!(
+                "TIFF tag {tag} has type {}, not BYTE/UNDEFINED",
+                e.typ
+            ));
+        }
+        let total = e.count;
         if total > cap as u64 {
-            return Vec::new();
+            return Err(format!(
+                "TIFF tag {tag} is {total} bytes, over the {cap}-byte cap"
+            ));
         }
         self.data
             .get(e.value_at..e.value_at + total as usize)
             .map(|b| b.to_vec())
-            .unwrap_or_default()
+            .ok_or_else(|| format!("TIFF tag {tag} value is outside the file"))
     }
 
-    /// IFD offsets of every page, in chain order. Cycle-safe: a
-    /// next-IFD pointer that revisits an offset (or runs past
-    /// [`MAX_PAGES`]) ends the chain instead of looping.
-    fn page_offsets(&self, ifd0: usize) -> Vec<usize> {
+    /// IFD offsets of every page, in chain order. The
+    /// chain must terminate cleanly: a cycle, a pointer
+    /// into the header or past EOF, a truncated IFD, or
+    /// a chain past [`MAX_PAGES`] is corrupt geometry,
+    /// not a shorter page count. (The audit already
+    /// errors on every one of these; the decoder used to
+    /// truncate the chain and report the prefix as the
+    /// page count, so info/decode disagreed with audit.)
+    fn page_offsets(&self, ifd0: usize) -> Result<Vec<usize>, String> {
+        let header_len = if self.big { 16 } else { 8 };
         let mut seen: Vec<usize> = Vec::new();
         let mut at = ifd0;
-        while at != 0 && seen.len() < MAX_PAGES && !seen.contains(&at) {
-            seen.push(at);
-            match self.ifd(at) {
-                Ok((_, next)) => at = next,
-                Err(_) => break,
+        loop {
+            if seen.contains(&at) {
+                return Err(format!(
+                    "TIFF image directory chain cycles back to offset {at}"
+                ));
             }
+            if seen.len() >= MAX_PAGES {
+                return Err(format!(
+                    "TIFF image directory chain exceeds {MAX_PAGES} pages"
+                ));
+            }
+            let (_, next) = self.ifd(at)?;
+            seen.push(at);
+            if next == 0 {
+                return Ok(seen);
+            }
+            if next < header_len || next >= self.data.len() {
+                return Err(format!(
+                    "TIFF next image directory offset {next} is outside the file"
+                ));
+            }
+            at = next;
         }
-        if seen.is_empty() {
-            seen.push(ifd0);
-        }
-        seen
     }
 
-    fn page_ifd(&self, ifd0: usize, page: usize) -> Result<(Vec<Entry>, usize), String> {
-        let offsets = self.page_offsets(ifd0);
+    fn page_ifd(&self, ifd0: usize, page: usize) -> Result<(Vec<Entry>, usize, usize), String> {
+        let offsets = self.page_offsets(ifd0)?;
         let at = offsets.get(page).copied().ok_or_else(|| {
             format!(
                 "TIFF has {} page(s); page {} does not exist",
                 offsets.len(),
-                page + 1
+                page.saturating_add(1)
             )
         })?;
         let (entries, _) = self.ifd(at)?;
-        Ok((entries, offsets.len()))
+        Ok((entries, offsets.len(), at))
     }
 }
 
@@ -496,6 +580,14 @@ struct Header {
     tile: Option<(u32, u32)>, // (tile width, tile length)
     offsets: Vec<u64>,
     byte_counts: Vec<u64>,
+    /// Strip/TileByteCounts tag was present (a present-but-
+    /// zero/short count is corrupt; an absent tag is the
+    /// tolerant-writer case).
+    byte_counts_present: bool,
+    /// IFD + external tag-value ranges segment data must
+    /// not overlap, checked again with the actual read
+    /// length (an under-reported byte count expands).
+    protected: Vec<(usize, usize)>,
     /// JPEGTables (347): abbreviated JPEG tables to splice
     /// into compression-7 segments that omit them.
     jpeg_tables: Vec<u8>,
@@ -508,17 +600,30 @@ struct Header {
     reference_bw: [f64; 6],
 }
 
-fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
+fn header(t: &Tiff, entries: &[Entry], ifd_at: usize) -> Result<Header, String> {
+    // IFD tags are unique by spec. A duplicate makes every
+    // fact it carries ambiguous; resolving first-wins would
+    // let entry order decide the geometry.
+    for i in 0..entries.len() {
+        for j in i + 1..entries.len() {
+            if entries[i].tag == entries[j].tag {
+                return Err(format!(
+                    "TIFF image directory has duplicate tag {}",
+                    entries[i].tag
+                ));
+            }
+        }
+    }
     // Checked narrowing throughout the header: a LONG8 width
     // of 2^32+2 truncating to 2 (or compression 65537 to 1 =
     // uncompressed) is a forged geometry, not a small image.
     let width = t
-        .tag1(entries, 256)
+        .tag1_checked(entries, 256)?
         .and_then(|v| u32::try_from(v).ok())
         .filter(|&v| v > 0)
         .ok_or("TIFF ImageWidth is missing or out of range")?;
     let height = t
-        .tag1(entries, 257)
+        .tag1_checked(entries, 257)?
         .and_then(|v| u32::try_from(v).ok())
         .filter(|&v| v > 0)
         .ok_or("TIFF ImageLength is missing or out of range")?;
@@ -528,12 +633,12 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
             MAX_PIXELS / (1024 * 1024)
         ));
     }
-    let spp = t.tag1(entries, 277).unwrap_or(1);
+    let spp = t.tag1_checked(entries, 277)?.unwrap_or(1);
     if !(1..=8).contains(&spp) {
         return Err(format!("TIFF SamplesPerPixel {spp} is not supported (1-8)"));
     }
     let spp = spp as usize;
-    let mut bits: Vec<u16> = match t.tag(entries, 258) {
+    let mut bits: Vec<u16> = match t.tag_checked(entries, 258)? {
         Some(v) => {
             let mut out = Vec::with_capacity(v.len());
             for &x in &v {
@@ -552,21 +657,26 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
     if bits.len() < spp || bits.iter().any(|&b| b == 0) {
         return Err("TIFF BitsPerSample does not cover every sample".into());
     }
-    bits.truncate(spp);
-    let compression = u16::try_from(t.tag1(entries, 259).unwrap_or(1))
+    if bits.len() > spp {
+        return Err(format!(
+            "TIFF BitsPerSample has {} values for {spp} samples",
+            bits.len()
+        ));
+    }
+    let compression = u16::try_from(t.tag1_checked(entries, 259)?.unwrap_or(1))
         .map_err(|_| "TIFF Compression value is out of range".to_string())?;
     let photometric = t
-        .tag1(entries, 262)
+        .tag1_checked(entries, 262)?
         .and_then(|v| u16::try_from(v).ok())
         .ok_or("TIFF PhotometricInterpretation is missing or out of range")?;
-    let planar = u16::try_from(t.tag1(entries, 284).unwrap_or(1))
+    let planar = u16::try_from(t.tag1_checked(entries, 284)?.unwrap_or(1))
         .map_err(|_| "TIFF PlanarConfiguration value is out of range".to_string())?;
     if planar != 1 && planar != 2 {
         return Err(format!(
             "TIFF PlanarConfiguration {planar} is not supported"
         ));
     }
-    let mut sample_format: Vec<u16> = match t.tag(entries, 339) {
+    let mut sample_format: Vec<u16> = match t.tag_checked(entries, 339)? {
         Some(v) => v
             .iter()
             .map(|&x| u16::try_from(x).unwrap_or(u16::MAX))
@@ -576,10 +686,20 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
     if sample_format.len() == 1 && spp > 1 {
         sample_format = vec![sample_format[0]; spp];
     }
-    sample_format.resize(spp, 1);
+    if sample_format.len() != spp {
+        // Padding a short SampleFormat with unsigned-int
+        // defaults fabricates the missing samples' meaning.
+        return Err(format!(
+            "TIFF SampleFormat has {} values for {spp} samples",
+            sample_format.len()
+        ));
+    }
     for (i, &fmt) in sample_format.iter().enumerate() {
         match fmt {
-            1 | 2 | 4 => {}
+            1 | 2 => {}
+            // 4 is "undefined": decoding it as unsigned is
+            // guesswork about the sample encoding.
+            4 => return Err("TIFF SampleFormat 4 (undefined) is not supported".into()),
             3 if matches!(bits[i], 16 | 32 | 64) => {}
             3 => {
                 return Err(format!(
@@ -590,20 +710,42 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
             other => return Err(format!("TIFF SampleFormat {other} is not supported")),
         }
     }
-    let extra_samples: Vec<u16> = t
-        .tag(entries, 338)
-        .map(|v| {
-            v.iter()
-                .map(|&x| u16::try_from(x).unwrap_or(u16::MAX))
+    let extra_samples: Vec<u16> = match t.tag_checked(entries, 338)? {
+        Some(v) => {
+            let mut out = Vec::with_capacity(v.len());
+            for &x in &v {
+                if !(0..=2).contains(&x) {
+                    return Err(format!(
+                        "TIFF ExtraSamples value {x} is not 0 (unspecified), 1 (associated alpha) or 2 (unassociated alpha)"
+                    ));
+                }
+                out.push(x as u16);
+            }
+            out
+        }
+        None => Vec::new(),
+    };
+    // ColorMap is SHORT by spec; a BYTE map read as u16
+    // values rendered every palette colour near-black
+    // (high byte), and clamping signed values hid the lie.
+    let color_map: Vec<u16> = match entries.iter().find(|e| e.tag == 320) {
+        Some(e) => {
+            if e.typ != 3 {
+                return Err(format!("TIFF ColorMap has type {}, not SHORT", e.typ));
+            }
+            t.tag_checked(entries, 320)?
+                .unwrap_or_default()
+                .iter()
+                .map(|&x| x.clamp(0, 65535) as u16)
                 .collect()
-        })
-        .unwrap_or_default();
-    let color_map: Vec<u16> = t
-        .tag(entries, 320)
-        .map(|v| v.iter().map(|&x| x.clamp(0, 65535) as u16).collect())
-        .unwrap_or_default();
-    let tile = match (t.tag1(entries, 322), t.tag1(entries, 323)) {
-        (Some(w), Some(h)) if w > 0 && h > 0 => {
+        }
+        None => Vec::new(),
+    };
+    let tile = match (t.tag1_checked(entries, 322)?, t.tag1_checked(entries, 323)?) {
+        (Some(w), Some(h)) => {
+            if w <= 0 || h <= 0 {
+                return Err(format!("TIFF tile dimensions {w}x{h} are not positive"));
+            }
             if w > MAX_TILE_DIM as i64 || h > MAX_TILE_DIM as i64 {
                 return Err(format!(
                     "TIFF tile {w}x{h} exceeds the {MAX_TILE_DIM} tile-dimension cap"
@@ -611,17 +753,33 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
             }
             Some((w as u32, h as u32))
         }
-        _ => None,
+        (None, None) => None,
+        // Half a tile geometry is corrupt, not a strip file
+        // that happens to carry a stray TileWidth.
+        _ => return Err("TIFF has only one of TileWidth/TileLength".into()),
     };
+    // Strip and tile layouts are mutually exclusive.
+    let has = |tag: u16| entries.iter().any(|e| e.tag == tag);
+    if tile.is_some() && has(273) {
+        return Err("TIFF has both StripOffsets and tile tags".into());
+    }
+    if tile.is_none() && has(324) {
+        return Err("TIFF has TileOffsets without tile dimensions".into());
+    }
     let (off_tag, count_tag) = if tile.is_some() {
         (324, 325) // TileOffsets / TileByteCounts
     } else {
         (273, 279) // StripOffsets / StripByteCounts
     };
-    let offsets: Vec<u64> = t
-        .tag(entries, off_tag)
-        .map(|v| v.iter().map(|&x| x.max(0) as u64).collect())
-        .unwrap_or_default();
+    let raw_offsets = t.tag_checked(entries, off_tag)?.unwrap_or_default();
+    // A negative (SLONG/SLONG8) offset clamped to 0 would
+    // decode the TIFF header as pixels; an offset into the
+    // header is likewise forged.
+    let header_len: i64 = if t.big { 16 } else { 8 };
+    if raw_offsets.iter().any(|&x| x < header_len) {
+        return Err("TIFF segment offset is negative or inside the header".into());
+    }
+    let offsets: Vec<u64> = raw_offsets.iter().map(|&x| x as u64).collect();
     if offsets.is_empty() {
         return Err(if tile.is_some() {
             "TIFF is missing TileOffsets".into()
@@ -629,27 +787,85 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
             "TIFF is missing StripOffsets".into()
         });
     }
-    let byte_counts: Vec<u64> = t
-        .tag(entries, count_tag)
-        .map(|v| v.iter().map(|&x| x.max(0) as u64).collect())
-        .unwrap_or_default();
-    let rows_per_strip = t
-        .tag1(entries, 278)
-        .map(|v| {
-            if v <= 0 {
-                height
-            } else {
-                u32::try_from(v).unwrap_or(height)
+    let raw_counts = t.tag_checked(entries, count_tag)?;
+    let byte_counts_present = raw_counts.is_some();
+    let raw_counts = raw_counts.unwrap_or_default();
+    // A negative byte count clamped to 0 used to mean "read
+    // to EOF"; it is corrupt, full stop.
+    if raw_counts.iter().any(|&x| x < 0) {
+        return Err("TIFF segment byte count is negative".into());
+    }
+    let byte_counts: Vec<u64> = raw_counts.iter().map(|&x| x as u64).collect();
+    // Segment data must not overlap the IFD or the tag
+    // value arrays it is described by: a strip offset into
+    // the directory decoded the entry-count byte as a
+    // pixel (parser-confusion geometry, cf. ICO entries
+    // overlapping their directory). Shared/repeated
+    // segment offsets remain allowed.
+    let protected = {
+        let (entry_size, ifd_header, inline_cap, next_size) = if t.big {
+            (20usize, 8usize, 8u64, 8usize)
+        } else {
+            (12usize, 2usize, 4u64, 4usize)
+        };
+        let mut protected: Vec<(usize, usize)> = vec![(
+            ifd_at,
+            ifd_at + ifd_header + entries.len() * entry_size + next_size,
+        )];
+        for e in entries {
+            let total = type_size(e.typ).unwrap_or(1).saturating_mul(e.count);
+            if total > inline_cap {
+                protected.push((e.value_at, e.value_at.saturating_add(total as usize)));
             }
-        })
-        .unwrap_or(height);
-    let subsampling = t.tag(entries, 530).unwrap_or_default();
-    let coefficients = t.rationals(entries, 529);
-    let reference = t.rationals(entries, 532);
+        }
+        for (i, &offset) in offsets.iter().enumerate() {
+            let len = if byte_counts_present {
+                byte_counts.get(i).copied().unwrap_or(1).max(1)
+            } else {
+                1
+            };
+            // Checked: BigTIFF LONG8 offset+count at
+            // i64::MAX overflowed (panic in debug, wrap
+            // in release) before any bounds check.
+            let Some(end_u64) = offset.checked_add(len) else {
+                return Err("TIFF segment offset + byte count overflows".into());
+            };
+            if offset > t.data.len() as u64 || end_u64 > t.data.len() as u64 {
+                return Err("TIFF segment runs past the end of the file".into());
+            }
+            let (start, end) = (offset as usize, end_u64 as usize);
+            if protected.iter().any(|&(ps, pe)| start < pe && ps < end) {
+                return Err("TIFF segment data overlaps the image directory or tag values".into());
+            }
+        }
+        protected
+    };
+    // RowsPerStrip present-but-unreadable/zero/negative is
+    // corrupt geometry, not "one strip for the whole image"
+    // (2^32-1, the spec's own default, stays valid).
+    let rows_per_strip = match t.tag1_checked(entries, 278)? {
+        None => height,
+        Some(v) if v > 0 => {
+            u32::try_from(v).map_err(|_| "TIFF RowsPerStrip is out of range".to_string())?
+        }
+        Some(v) => return Err(format!("TIFF RowsPerStrip {v} is not positive")),
+    };
+    let subsampling = t.tag_checked(entries, 530)?.unwrap_or_default();
+    let coefficients = t.rationals_checked(entries, 529)?;
+    let reference = t.rationals_checked(entries, 532)?;
     // Reference defaults are stated for 8-bit samples; scale
     // them to this file's sample range when the tag is absent.
     let full = ((1u64 << bits[0].min(32)) - 1) as f64;
-    let reference_bw = if reference.len() >= 6 {
+    if !reference.is_empty()
+        && !(reference.len() == 6
+            && reference[1] > reference[0]
+            && reference[3] > reference[2]
+            && reference[5] > reference[4]
+            && reference.iter().all(|v| v.is_finite()))
+    {
+        return Err("TIFF ReferenceBlackWhite is present but invalid".into());
+    }
+    let reference_bw = if reference.len() == 6 {
         [
             reference[0],
             reference[1],
@@ -676,8 +892,12 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
         photometric,
         spp,
         planar,
-        fill_order: u16::try_from(t.tag1(entries, 266).unwrap_or(1)).unwrap_or(u16::MAX),
-        predictor: u16::try_from(t.tag1(entries, 317).unwrap_or(1)).unwrap_or(u16::MAX),
+        fill_order: match t.tag1_checked(entries, 266)?.unwrap_or(1) {
+            1 => 1,
+            2 => 2,
+            other => return Err(format!("TIFF FillOrder {other} is not supported")),
+        },
+        predictor: u16::try_from(t.tag1_checked(entries, 317)?.unwrap_or(1)).unwrap_or(u16::MAX),
         sample_format,
         extra_samples,
         color_map,
@@ -685,17 +905,35 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
         tile,
         offsets,
         byte_counts,
-        jpeg_tables: t.raw_bytes(entries, 347, 1024 * 1024),
-        ycbcr_subsampling: (
-            subsampling.first().copied().unwrap_or(1).clamp(1, 4) as u16,
-            subsampling.get(1).copied().unwrap_or(1).clamp(1, 4) as u16,
-        ),
-        ycbcr_coefficients: if coefficients.len() >= 3
-            && coefficients[..3].iter().all(|c| *c > 0.0 && *c < 1.0)
+        byte_counts_present,
+        protected,
+        jpeg_tables: t.raw_bytes_checked(entries, 347, 1024 * 1024)?,
+        ycbcr_subsampling: if subsampling.is_empty() {
+            (1, 1)
+        } else if subsampling.len() == 2 && subsampling.iter().all(|&v| matches!(v, 1 | 2 | 4)) {
+            (subsampling[0] as u16, subsampling[1] as u16)
+        } else {
+            // Clamping 0->1 or 5->4 would silently change
+            // the block geometry and mis-decode every pixel.
+            // (Never format the whole attacker-sized vec
+            // into the error string.)
+            return Err(format!(
+                "TIFF YCbCrSubSampling ({} value(s), first {:?}) is not supported",
+                subsampling.len(),
+                subsampling.first()
+            ));
+        },
+        ycbcr_coefficients: if coefficients.is_empty() {
+            [0.299, 0.587, 0.114]
+        } else if coefficients.len() == 3
+            && coefficients.iter().all(|c| *c > 0.0 && *c < 1.0)
+            && (coefficients.iter().sum::<f64>() - 1.0).abs() < 0.05
         {
             [coefficients[0], coefficients[1], coefficients[2]]
         } else {
-            [0.299, 0.587, 0.114]
+            // Present-but-invalid coefficients silently
+            // replaced with BT.601 recolours every pixel.
+            return Err("TIFF YCbCrCoefficients is present but invalid".into());
         },
         reference_bw,
     })
@@ -710,8 +948,8 @@ pub fn tiff_info(data: &[u8]) -> Result<TiffInfo, String> {
 /// Errors by name when the page does not exist.
 pub fn tiff_page_info(data: &[u8], page: usize) -> Result<TiffInfo, String> {
     let (t, ifd0) = Tiff::open(data)?;
-    let (entries, pages) = t.page_ifd(ifd0, page)?;
-    let h = header(&t, &entries)?;
+    let (entries, pages, ifd_at) = t.page_ifd(ifd0, page)?;
+    let h = header(&t, &entries, ifd_at)?;
     Ok(TiffInfo {
         width: h.width,
         height: h.height,
@@ -730,7 +968,30 @@ pub fn tiff_page_info(data: &[u8], page: usize) -> Result<TiffInfo, String> {
 // Segment decompression
 // ------------------------------------------------------------------
 
-fn decompress(compression: u16, raw: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+/// `exact` is true when a Strip/TileByteCounts tag declared
+/// this segment's length: bytes past the stream's own end are
+/// then unaccounted payload, not padding. Without declared
+/// counts `raw` runs to EOF and trailing bytes are the next
+/// segment, so exactness cannot be judged.
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for &byte in chunk {
+            a += byte as u32;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    (b << 16) | a
+}
+
+fn decompress(
+    compression: u16,
+    raw: &[u8],
+    expected: usize,
+    exact: bool,
+) -> Result<Vec<u8>, String> {
     match compression {
         1 => {
             if raw.len() < expected {
@@ -739,10 +1000,16 @@ fn decompress(compression: u16, raw: &[u8], expected: usize) -> Result<Vec<u8>, 
                     raw.len()
                 ));
             }
+            if exact && raw.len() > expected {
+                return Err(format!(
+                    "TIFF strip declares {} bytes for {expected} bytes of pixels",
+                    raw.len()
+                ));
+            }
             Ok(raw[..expected].to_vec())
         }
-        32773 => packbits(raw, expected),
-        5 => lzw(raw, expected),
+        32773 => packbits(raw, expected, exact),
+        5 => lzw(raw, expected, exact),
         // Adobe Deflate (8) and Deflate (32946) are both zlib
         // streams in files writers actually produce (libtiff and
         // Pillow agree). Inflate with the render crate's own
@@ -757,6 +1024,26 @@ fn decompress(compression: u16, raw: &[u8], expected: usize) -> Result<Vec<u8>, 
                     out.len()
                 ));
             }
+            if exact {
+                // The inflater stops at the final block and
+                // never checks the zlib Adler-32: declared
+                // trailing bytes, a truncated Adler and a
+                // flipped Adler all decoded clean. With a
+                // declared count the stream must end with
+                // the Adler of the bytes it produced.
+                let adler = adler32(&out);
+                let tail = raw
+                    .len()
+                    .checked_sub(4)
+                    .and_then(|at| raw.get(at..))
+                    .map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+                if tail != Some(adler) || crate::metadata::zlib_exact_len(raw) != Some(raw.len()) {
+                    return Err(
+                        "TIFF Deflate segment does not end with its Adler-32                          (trailing bytes or corrupt stream)"
+                            .into(),
+                    );
+                }
+            }
             Ok(out)
         }
         other => Err(format!(
@@ -767,7 +1054,7 @@ fn decompress(compression: u16, raw: &[u8], expected: usize) -> Result<Vec<u8>, 
     }
 }
 
-fn packbits(raw: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+fn packbits(raw: &[u8], expected: usize, exact: bool) -> Result<Vec<u8>, String> {
     let mut out: Vec<u8> = Vec::new();
     out.try_reserve_exact(expected)
         .map_err(|_| "TIFF segment is too large to decode".to_string())?;
@@ -801,13 +1088,19 @@ fn packbits(raw: &[u8], expected: usize) -> Result<Vec<u8>, String> {
             }
         }
     }
+    if exact && i != raw.len() {
+        return Err(format!(
+            "TIFF PackBits segment has {} trailing bytes past its stream",
+            raw.len() - i
+        ));
+    }
     Ok(out)
 }
 
 /// TIFF LZW: MSB-first codes, ClearCode 256, EOI 257, first free
 /// entry 258, code width grows one code earlier than GIF ("early
 /// change"), table resets on ClearCode and stops growing at 4096.
-fn lzw(raw: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+fn lzw(raw: &[u8], expected: usize, exact: bool) -> Result<Vec<u8>, String> {
     struct Bits<'a> {
         data: &'a [u8],
         pos: usize, // bit position
@@ -846,6 +1139,7 @@ fn lzw(raw: &[u8], expected: usize) -> Result<Vec<u8>, String> {
     };
 
     let mut bits = Bits { data: raw, pos: 0 };
+    let mut saw_eoi = false;
     let mut code_size = 9u32;
     let mut next = 258usize;
     let mut prev: Option<usize> = None;
@@ -863,6 +1157,7 @@ fn lzw(raw: &[u8], expected: usize) -> Result<Vec<u8>, String> {
             continue;
         }
         if code == 257 {
+            saw_eoi = true;
             break;
         }
         let Some(prev_code) = prev else {
@@ -919,6 +1214,33 @@ fn lzw(raw: &[u8], expected: usize) -> Result<Vec<u8>, String> {
             out.len()
         ));
     }
+    if exact {
+        // Past the last data code only an EOI code and
+        // sub-byte padding may remain in a declared segment.
+        if !saw_eoi {
+            let save = bits.pos;
+            if bits.read(code_size) == Some(257) {
+                saw_eoi = true;
+            } else {
+                bits.pos = save;
+            }
+        }
+        // An exact segment must end with EOI and zero
+        // pad bits: a stream that merely produced the
+        // expected bytes was truncated-or-padded data
+        // reported as a clean decode.
+        if !saw_eoi {
+            return Err("TIFF LZW segment has no EOI code".into());
+        }
+        if raw.len() * 8 - bits.pos >= 8 {
+            return Err("TIFF LZW segment has trailing bytes past its stream".into());
+        }
+        for pos in bits.pos..raw.len() * 8 {
+            if (raw[pos / 8] >> (7 - (pos % 8))) & 1 != 0 {
+                return Err("TIFF LZW segment has non-zero pad bits".into());
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -936,8 +1258,46 @@ fn unpack_row(
     channels: &[usize],
     le: bool,
     fill_order: u16,
-) -> Vec<u64> {
-    let mut out = Vec::with_capacity(count);
+) -> Result<Vec<u64>, String> {
+    // A row of values is bounded by the pixel/sample caps
+    // in every legitimate geometry; past this, the count
+    // is forged geometry and the infallible allocation
+    // (8 bytes/value) would OOM instead of erroring.
+    if count > 128 * 1024 * 1024 {
+        return Err("TIFF row has too many samples to decode".into());
+    }
+    let mut out: Vec<u64> = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| "TIFF row is too large to decode".to_string())?;
+    if bits.iter().any(|b| b % 8 != 0) {
+        // Mixed widths pack as one continuous bit stream:
+        // a byte-multiple sample following a sub-byte sample
+        // starts mid-byte, not at the next byte boundary.
+        // (Byte-aligning it, as a per-width reader does,
+        // shifts every following sample.)
+        let mut bit_pos = 0usize;
+        for i in 0..count {
+            let b = bits[channels[i % channels.len()]] as usize;
+            let mut v = 0u64;
+            if fill_order == 2 {
+                for k in 0..b {
+                    let byte = row.get(bit_pos / 8).copied().unwrap_or(0);
+                    let bit = (byte >> (bit_pos % 8)) & 1;
+                    v |= (bit as u64) << k;
+                    bit_pos += 1;
+                }
+            } else {
+                for _ in 0..b {
+                    let byte = row.get(bit_pos / 8).copied().unwrap_or(0);
+                    let bit = (byte >> (7 - (bit_pos % 8))) & 1;
+                    v = (v << 1) | bit as u64;
+                    bit_pos += 1;
+                }
+            }
+            out.push(v);
+        }
+        return Ok(out);
+    }
     let mut bit_pos = 0usize; // for sub-byte / non-multiple widths
     let mut byte_pos = 0usize; // for byte-multiple widths
     for i in 0..count {
@@ -980,7 +1340,7 @@ fn unpack_row(
         };
         out.push(value);
     }
-    out
+    Ok(out)
 }
 
 fn half_to_f32(bits: u16) -> f32 {
@@ -1021,11 +1381,16 @@ fn normalize(raw: u64, bits: u16, format: u16) -> u16 {
             }
         }
         2 => {
-            // Sign-extend from `bits`, map [min, max] onto [0, 1].
-            let shift = 64 - bits as u32;
-            let signed = ((raw << shift) as i64) >> shift;
-            let min = -(1i64 << (bits - 1).min(62));
-            let max = (1i64 << (bits - 1).min(62)) - 1;
+            // Sign-extend from `bits`, map [min, max] onto
+            // [0, 1]. i128 arithmetic: at 64 bits the i64
+            // form overflows (min is -2^63, not -2^62).
+            let signed: i128 = if bits >= 1 && (raw >> (bits - 1)) & 1 == 1 {
+                raw as i128 - (1i128 << bits)
+            } else {
+                raw as i128
+            };
+            let min = -(1i128 << (bits - 1));
+            let max = (1i128 << (bits - 1)) - 1;
             (signed - min) as f64 / (max - min) as f64
         }
         _ => {
@@ -1085,6 +1450,80 @@ fn segment_grid(h: &Header) -> SegmentGrid {
         per_plane: across * down,
         total: across * down * planes,
     }
+}
+
+/// Aggregate decompressed-segment budget: tile padding is
+/// decompressed even where it falls outside the image, and
+/// offsets may repeat one small segment, so per-segment caps
+/// alone allow gigabytes of churn from a small file. Bound
+/// total expected segment bytes by a multiple of the image's
+/// own sample bytes — but floor the cap by one full segment
+/// (all planes of one tile/strip position): a small image in
+/// one large tile is a valid file whose single segment is
+/// mostly padding, and it must not be rejected for geometry
+/// the writer chose. Repetition past that one segment is
+/// what the budget exists to stop.
+fn aggregate_segment_cap(image_sample_bytes: u64, one_full_segment_bytes: u64) -> u64 {
+    image_sample_bytes
+        .saturating_mul(4)
+        .max(16 * 1024 * 1024)
+        .max(one_full_segment_bytes)
+}
+
+/// Expected decompressed size of one segment: (row_bytes,
+/// total_bytes, effective_rows). `None` when the segment is
+/// past [`MAX_SEGMENT_BYTES`]. Subsampled YCbCr stores block
+/// rows (vsub image rows per stored row); planar segments
+/// carry one plane's samples.
+fn segment_expected_bytes(
+    h: &Header,
+    seg_w: usize,
+    stored_rows: usize,
+    plane: usize,
+) -> Option<(u64, u64, usize)> {
+    let subsampled = h.photometric == 6 && h.ycbcr_subsampling != (1, 1);
+    let (hsub, vsub) = (
+        h.ycbcr_subsampling.0 as usize,
+        h.ycbcr_subsampling.1 as usize,
+    );
+    let eff_rows = if subsampled {
+        stored_rows.div_ceil(vsub)
+    } else {
+        stored_rows
+    };
+    let row_bits: u64 = if subsampled {
+        (seg_w.div_ceil(hsub) * (hsub * vsub + 2)) as u64 * h.bits[0] as u64
+    } else if h.planar == 2 {
+        seg_w as u64 * h.bits[plane] as u64
+    } else {
+        seg_w as u64 * h.bits.iter().map(|&b| b as u64).sum::<u64>()
+    };
+    let row_bytes = row_bits.div_ceil(8);
+    let expected = row_bytes
+        .checked_mul(eff_rows as u64)
+        .filter(|&n| n <= MAX_SEGMENT_BYTES)?;
+    Some((row_bytes, expected, eff_rows))
+}
+
+/// Decompressed bytes of one full segment position: a full
+/// tile (padding included) or a full first strip, summed
+/// over planes for planar layout. Zero when a segment is
+/// already past the per-segment cap (the decode loop names
+/// that error; the budget floor must not mask it).
+fn one_full_segment_bytes(h: &Header, grid: &SegmentGrid) -> u64 {
+    let stored_rows = if h.tile.is_some() {
+        grid.seg_h
+    } else {
+        grid.seg_h.min(h.height as usize)
+    };
+    let planes = if h.planar == 2 { h.spp } else { 1 };
+    (0..planes)
+        .map(|plane| {
+            segment_expected_bytes(h, grid.seg_w, stored_rows, plane)
+                .map(|(_, expected, _)| expected)
+                .unwrap_or(0)
+        })
+        .sum()
 }
 
 /// YCbCr (photometric 6, 4:4:4) to RGB. Coefficients and
@@ -1201,6 +1640,52 @@ fn lab_to_rgb_icc(h: &Header, px: &[u16], icc: bool) -> (u16, u16, u16) {
 /// The decoder already returns RGB, so this path composes
 /// pixels directly instead of feeding the sample pipeline
 /// (which would double-convert YCbCr/CMYK).
+/// A present Strip/TileByteCounts tag must cover every
+/// segment with a nonzero count. (An absent tag is the
+/// tolerant case: segments are bounded by expected size
+/// and EOF instead.)
+/// Does the actual segment read `offset..offset+take`
+/// overlap the IFD or tag value arrays? The header check
+/// used the declared byte count, but an under-reported
+/// uncompressed count expands to the expected size, so
+/// the read could still run into the directory.
+fn segment_overlaps_protected(h: &Header, offset: usize, take: usize) -> bool {
+    let end = offset.saturating_add(take);
+    h.protected.iter().any(|&(ps, pe)| offset < pe && ps < end)
+}
+
+fn check_byte_counts(h: &Header, total_segments: usize) -> Result<(), String> {
+    if h.offsets.len() > total_segments {
+        return Err(format!(
+            "TIFF has {} segment offsets for {total_segments} segments",
+            h.offsets.len()
+        ));
+    }
+    if !h.byte_counts_present {
+        // Absent counts read to EOF and silently
+        // truncated unaccounted tail payload; the tag
+        // is required, so refuse rather than guess the
+        // segment extent.
+        return Err("TIFF is missing Strip/TileByteCounts".into());
+    }
+    if h.byte_counts.len() > total_segments {
+        return Err(format!(
+            "TIFF has {} segment byte counts for {total_segments} segments",
+            h.byte_counts.len()
+        ));
+    }
+    if h.byte_counts.len() < total_segments {
+        return Err(format!(
+            "TIFF has {} segment byte counts for {total_segments} segments",
+            h.byte_counts.len()
+        ));
+    }
+    if h.byte_counts[..total_segments].iter().any(|&c| c == 0) {
+        return Err("TIFF segment byte count is zero".into());
+    }
+    Ok(())
+}
+
 fn decode_jpeg_segments(data: &[u8], h: &Header) -> Result<Image, String> {
     match h.photometric {
         0 | 1 if h.spp == 1 => {}
@@ -1233,7 +1718,97 @@ fn decode_jpeg_segments(data: &[u8], h: &Header) -> Result<Image, String> {
             grid.total
         ));
     }
+    check_byte_counts(h, grid.total)?;
+    // JPEG segments carry no alpha channel: extra samples
+    // past the colour channels would be silently dropped.
+    let color_channels = match h.photometric {
+        0 | 1 => 1,
+        2 | 6 => 3,
+        5 => 4,
+        _ => unreachable!(),
+    };
+    if h.spp > color_channels {
+        return Err("TIFF JPEG compression with extra (alpha) samples is not supported".into());
+    }
+    // Same aggregate budget as the sample pipeline: JPEG
+    // tiles are decoded at full tile geometry, padding
+    // included, and offsets may repeat one segment, so a
+    // small image with many tall tiles is the same
+    // decompression bomb in compression 7. Checked up
+    // front, before any segment is decoded. (8-bit samples
+    // only here, so sample bytes = w*ht*spp; one full
+    // segment floors the cap for the valid large-tile case.
+    // Strips partition the image rows, so they never trip it.)
+    let one_segment = (grid.seg_w as u64)
+        .saturating_mul(if h.tile.is_some() {
+            grid.seg_h
+        } else {
+            grid.seg_h.min(ht)
+        } as u64)
+        .saturating_mul(color_channels as u64);
+    let aggregate_cap = aggregate_segment_cap(w as u64 * ht as u64 * h.spp as u64, one_segment);
+    let mut aggregate_expected: u64 = 0;
+    // Declared segment bytes are copied and handed to the JPEG
+    // decoder per segment, and offsets may repeat one segment:
+    // the pixel budget alone let 1M tiles each declaring a
+    // 1 MiB stream (mostly junk after EOI) force ~1 TiB of
+    // copying from a 9 MiB file. Bound total declared bytes,
+    // and validate every segment before the pixel allocation.
+    let mut aggregate_declared: u64 = 0;
+    // Proof15: identical shared segments are decoded
+    // once (memoised), so the declared-byte budget
+    // counts unique extents, not repetitions.
+    let mut seen_extents = std::collections::HashSet::new();
+    for seg in 0..grid.total {
+        let y0 = (seg / grid.across) * grid.seg_h;
+        let stored_rows = if h.tile.is_some() {
+            grid.seg_h
+        } else {
+            grid.seg_h.min(ht - y0)
+        };
+        aggregate_expected = aggregate_expected.saturating_add(
+            (grid.seg_w as u64)
+                .saturating_mul(stored_rows as u64)
+                .saturating_mul(color_channels as u64),
+        );
+        if aggregate_expected > aggregate_cap {
+            return Err("TIFF aggregate segment size exceeds the decode budget".into());
+        }
+        let offset = h.offsets[seg] as usize;
+        let declared = h.byte_counts.get(seg).copied().unwrap_or(0) as usize;
+        let available = data.len().saturating_sub(offset);
+        if offset > data.len() || (h.byte_counts_present && declared > available) {
+            return Err(format!(
+                "TIFF JPEG segment {seg} byte count {declared} runs past the end of the file"
+            ));
+        }
+        if h.byte_counts_present {
+            if seen_extents.insert((offset, declared)) {
+                aggregate_declared = aggregate_declared.saturating_add(declared as u64);
+            }
+            if aggregate_declared > 1024 * 1024 * 1024 {
+                return Err(
+                    "TIFF aggregate declared segment bytes exceed the decode budget".into(),
+                );
+            }
+            if segment_overlaps_protected(h, offset, declared.min(available)) {
+                return Err("TIFF segment data overlaps the image directory or tag values".into());
+            }
+        }
+    }
+    // JPEGTables is copied into every segment stream: cap
+    // segments x tables materialisation work (a 1 MiB table
+    // over 1M tiny tiles is ~1 TiB of copying).
+    let tables_work = (grid.total as u64).saturating_mul(h.jpeg_tables.len() as u64);
+    if tables_work > 1024 * 1024 * 1024 {
+        return Err("TIFF JPEG tables work exceeds the decode budget".into());
+    }
     let mut pixels = vec![0xff00_0000u32; w * ht];
+    // Repeated segment offsets decode once: 10000 tiles
+    // sharing one stream rescanned/redecoded it per tile.
+    let mut segment_cache: std::collections::HashMap<(usize, usize, usize, usize), Image> =
+        std::collections::HashMap::new();
+    let mut cache_bytes = 0usize;
     for seg in 0..grid.total {
         let (gx, gy) = (seg % grid.across, seg / grid.across);
         let (x0, y0) = (gx * grid.seg_w, gy * grid.seg_h);
@@ -1245,6 +1820,11 @@ fn decode_jpeg_segments(data: &[u8], h: &Header) -> Result<Image, String> {
         let offset = h.offsets[seg] as usize;
         let declared = h.byte_counts.get(seg).copied().unwrap_or(0) as usize;
         let available = data.len().saturating_sub(offset);
+        if h.byte_counts_present && declared > available {
+            return Err(format!(
+                "TIFF JPEG segment {seg} byte count {declared} runs past the end of the file"
+            ));
+        }
         let take = if declared == 0 {
             available
         } else {
@@ -1253,17 +1833,65 @@ fn decode_jpeg_segments(data: &[u8], h: &Header) -> Result<Image, String> {
         let raw = data
             .get(offset..offset + take)
             .ok_or("TIFF JPEG segment offset is outside the file")?;
-        let stream = jpeg_segment_stream(raw, &h.jpeg_tables)?;
+        if let Some(cached) = segment_cache.get(&(offset, take, grid.seg_w, stored_rows)) {
+            let decoded = cached.clone();
+            for row in 0..stored_rows {
+                let y = y0 + row;
+                if y >= ht {
+                    break;
+                }
+                for col in 0..grid.seg_w {
+                    let x = x0 + col;
+                    if x >= w {
+                        break;
+                    }
+                    let mut pixel = decoded
+                        .pixels
+                        .get(row * decoded.width as usize + col)
+                        .copied()
+                        .unwrap_or(0xff00_0000);
+                    if h.photometric == 0 {
+                        pixel = 0xff00_0000 | (!pixel & 0x00ff_ffff);
+                    }
+                    pixels[y * w + x] = pixel | 0xff00_0000;
+                }
+            }
+            continue;
+        }
+        let stream = jpeg_segment_stream(raw, &h.jpeg_tables, h.byte_counts_present)?;
+        // The stream's component count must match the
+        // photometric: a colour JPEG in a grayscale TIFF
+        // (or an RGB stream in a CMYK TIFF) decoded with
+        // no ink conversion and reported clean.
+        match jpeg_component_count(&stream) {
+            Some(n) if n == color_channels => {}
+            Some(n) => {
+                return Err(format!(
+                    "TIFF JPEG segment {seg} has {n} components, photometric needs {color_channels}"
+                ));
+            }
+            None => {
+                return Err(format!("TIFF JPEG segment {seg} has no frame header"));
+            }
+        }
         let decoded = render::decode_image(&stream)
             .map_err(|e| format!("TIFF JPEG segment {seg} is corrupt: {e}"))?;
-        if (decoded.width as usize) < grid.seg_w.min(w - x0)
-            || (decoded.height as usize) < stored_rows.min(ht - y0)
-        {
+        // The segment's SOF dimensions are its cell
+        // geometry: a larger stream cropped to the cell (or
+        // a smaller one padded) is a forged segment, not
+        // this tile/strip.
+        if decoded.width as usize != grid.seg_w || decoded.height as usize != stored_rows {
             return Err(format!(
-                "TIFF JPEG segment {seg} decoded to {}x{}, smaller than its {}x{} cell",
+                "TIFF JPEG segment {seg} decoded to {}x{}, not its {}x{} cell",
                 decoded.width, decoded.height, grid.seg_w, stored_rows
             ));
         }
+        cache_bytes = cache_bytes.saturating_add(decoded.pixels.len() * 4);
+        if cache_bytes > 128 * 1024 * 1024 {
+            segment_cache.clear();
+            cache_bytes = decoded.pixels.len() * 4;
+        }
+        segment_cache.insert((offset, take, grid.seg_w, stored_rows), decoded.clone());
         for row in 0..stored_rows {
             let y = y0 + row;
             if y >= ht {
@@ -1293,47 +1921,204 @@ fn decode_jpeg_segments(data: &[u8], h: &Header) -> Result<Image, String> {
 /// Build a decodable JPEG stream from a compression-7
 /// segment: verbatim when it carries its own tables,
 /// otherwise SOI + JPEGTables body + segment body.
-fn jpeg_segment_stream(raw: &[u8], tables: &[u8]) -> Result<Vec<u8>, String> {
+/// End offset (just past EOI) of the JPEG stream in `raw`,
+/// walking markers and entropy data properly. `None` when no
+/// EOI is present (the decoder then names the corruption).
+fn jpeg_stream_end(raw: &[u8]) -> Option<usize> {
+    let mut i = 2usize;
+    loop {
+        if raw.get(i) != Some(&0xff) {
+            return None;
+        }
+        let mut marker_at = i + 1;
+        while raw.get(marker_at) == Some(&0xff) {
+            marker_at += 1;
+        }
+        let marker = *raw.get(marker_at)?;
+        if marker == 0xd9 {
+            return Some(marker_at + 1);
+        }
+        if marker == 0xd8 || marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+            i = marker_at + 1;
+            continue;
+        }
+        let len = u16::from_be_bytes([*raw.get(marker_at + 1)?, *raw.get(marker_at + 2)?]) as usize;
+        if len < 2 {
+            return None;
+        }
+        i = marker_at + 1 + len;
+        if marker == 0xda {
+            // Entropy data: FF00 is a stuffed byte, FFD0-D7
+            // restart markers, anything else ends the scan.
+            loop {
+                if i + 1 >= raw.len() {
+                    return None;
+                }
+                if raw[i] == 0xff {
+                    match raw[i + 1] {
+                        0x00 | 0xd0..=0xd7 => i += 2,
+                        0xff => i += 1,
+                        _ => break,
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Component count from the first SOF marker, walking
+/// segments properly (fill bytes, standalone markers).
+fn jpeg_component_count(raw: &[u8]) -> Option<usize> {
+    let mut i = 2usize;
+    loop {
+        if raw.get(i) != Some(&0xff) {
+            return None;
+        }
+        let mut marker_at = i + 1;
+        while raw.get(marker_at) == Some(&0xff) {
+            marker_at += 1;
+        }
+        let marker = *raw.get(marker_at)?;
+        if marker == 0xda || marker == 0xd9 {
+            return None;
+        }
+        if marker == 0xd8 || marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+            i = marker_at + 1;
+            continue;
+        }
+        let len = u16::from_be_bytes([*raw.get(marker_at + 1)?, *raw.get(marker_at + 2)?]) as usize;
+        if len < 2 {
+            return None;
+        }
+        // SOF0-15 except DHT (C4), JPG (C8), DAC (CC):
+        // payload is precision, height, width, components.
+        if matches!(
+            marker,
+            0xc0 | 0xc1
+                | 0xc2
+                | 0xc3
+                | 0xc5
+                | 0xc6
+                | 0xc7
+                | 0xc9
+                | 0xca
+                | 0xcb
+                | 0xcd
+                | 0xce
+                | 0xcf
+        ) {
+            return raw.get(marker_at + 8).map(|&n| n as usize);
+        }
+        i = marker_at + 1 + len;
+    }
+}
+
+fn jpeg_segment_stream(raw: &[u8], tables: &[u8], exact: bool) -> Result<Vec<u8>, String> {
     if !raw.starts_with(&[0xff, 0xd8]) {
         return Err("TIFF JPEG segment does not start with a JPEG SOI marker".into());
     }
-    // A segment with its own DQT (FF DB) before SOS (FF DA)
-    // is self-contained.
+    // Bytes past EOI are not part of the segment stream: with
+    // a declared byte count they are unaccounted payload
+    // (refused); without one they are the following segments
+    // and must not be copied into every tile's stream.
+    let raw = match jpeg_stream_end(raw) {
+        Some(end) if exact && end < raw.len() => {
+            return Err(format!(
+                "TIFF JPEG segment has {} trailing bytes past EOI",
+                raw.len() - end
+            ));
+        }
+        Some(end) => &raw[..end],
+        None => raw,
+    };
+    // Walk markers properly (fill bytes, standalone markers):
+    // a segment is self-contained only with both DQT and DHT
+    // before SOS. The old scan stopped at the first DQT and
+    // called it table-complete, so a DQT-only segment was
+    // handed to the decoder without Huffman tables.
+    let (mut has_dqt, mut has_dht) = (false, false);
     let mut i = 2usize;
-    let mut has_tables = false;
-    while i + 3 < raw.len() {
-        if raw[i] != 0xff {
+    loop {
+        if raw.get(i) != Some(&0xff) {
             break;
         }
-        let marker = raw[i + 1];
-        if marker == 0xda {
-            break; // SOS: entropy data follows
+        let mut marker_at = i + 1;
+        while raw.get(marker_at) == Some(&0xff) {
+            marker_at += 1;
+        }
+        let Some(&marker) = raw.get(marker_at) else {
+            break;
+        };
+        if marker == 0xda || marker == 0xd9 {
+            break;
         }
         if marker == 0xdb {
-            has_tables = true;
-            break;
+            has_dqt = true;
+        }
+        if marker == 0xc4 {
+            has_dht = true;
         }
         if marker == 0xd8 || marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
-            i += 2;
+            i = marker_at + 1;
             continue;
         }
-        let len = u16::from_be_bytes([raw[i + 2], raw[i + 3]]) as usize;
+        let (Some(&hi), Some(&lo)) = (raw.get(marker_at + 1), raw.get(marker_at + 2)) else {
+            break;
+        };
+        let len = u16::from_be_bytes([hi, lo]) as usize;
         if len < 2 {
             break;
         }
-        i += 2 + len;
+        i = marker_at + 1 + len;
     }
-    if has_tables {
+    if has_dqt && has_dht {
         return Ok(raw.to_vec());
     }
     if tables.is_empty() {
         return Err("TIFF JPEG segment omits its tables and no JPEGTables tag is present".into());
     }
     // JPEGTables is an abbreviated stream: SOI, table
-    // segments, EOI. Splice its body between the segment's
-    // SOI and the rest of the segment.
-    let body = tables.strip_prefix(&[0xff, 0xd8]).unwrap_or(tables);
-    let body = body.strip_suffix(&[0xff, 0xd9]).unwrap_or(body);
+    // segments, EOI. Anything else spliced into the segment
+    // is forged table data.
+    let body = tables
+        .strip_prefix(&[0xff, 0xd8])
+        .and_then(|b| b.strip_suffix(&[0xff, 0xd9]))
+        .ok_or("TIFF JPEGTables is not an abbreviated JPEG stream (SOI..EOI)")?;
+    // Only table segments may splice: APPn/SOF/SOS in
+    // JPEGTables injected metadata/frame headers into
+    // every segment stream. Walk markers exactly; a
+    // literal FFDA inside a table payload is data, not
+    // a scan, so substring search is wrong both ways.
+    {
+        let mut i = 0usize;
+        while i < body.len() {
+            if body.get(i) != Some(&0xff) {
+                return Err("TIFF JPEGTables is not whole table segments".into());
+            }
+            let mut marker_at = i + 1;
+            while body.get(marker_at) == Some(&0xff) {
+                marker_at += 1;
+            }
+            let Some(&marker) = body.get(marker_at) else {
+                return Err("TIFF JPEGTables is truncated".into());
+            };
+            if !matches!(marker, 0xdb | 0xc4 | 0xcc | 0xdd) {
+                return Err(format!(
+                    "TIFF JPEGTables carries a non-table segment FF{marker:02X}"
+                ));
+            }
+            let (Some(&hi), Some(&lo)) = (body.get(marker_at + 1), body.get(marker_at + 2)) else {
+                return Err("TIFF JPEGTables is truncated".into());
+            };
+            let len = u16::from_be_bytes([hi, lo]) as usize;
+            if len < 2 || marker_at + 1 + len > body.len() {
+                return Err("TIFF JPEGTables segment overruns the tag".into());
+            }
+            i = marker_at + 1 + len;
+        }
+    }
     let mut stream = Vec::with_capacity(2 + body.len() + raw.len() - 2);
     stream.extend_from_slice(&[0xff, 0xd8]);
     stream.extend_from_slice(body);
@@ -1417,8 +2202,8 @@ pub fn decode_tiff(data: &[u8]) -> Result<Image, String> {
 /// error, never a wrap to page 0.
 pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
     let (t, ifd0) = Tiff::open(data)?;
-    let (entries, _) = t.page_ifd(ifd0, page)?;
-    let h = header(&t, &entries)?;
+    let (entries, _, ifd_at) = t.page_ifd(ifd0, page)?;
+    let h = header(&t, &entries, ifd_at)?;
     match h.photometric {
         0 | 1 => {}
         2 if h.spp >= 3 => {}
@@ -1466,7 +2251,15 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
         }
     }
     match h.predictor {
-        1 | 2 => {}
+        1 => {}
+        2 => {
+            // Horizontal differencing is defined on integer
+            // samples; on float bit patterns it is a corrupt
+            // tag, not a transform to apply blindly.
+            if h.sample_format.iter().any(|&f| f == 3) {
+                return Err("TIFF horizontal predictor (317=2) on float samples".into());
+            }
+        }
         3 => {
             // The floating-point predictor is defined on
             // float samples; anything else is a corrupt tag,
@@ -1476,8 +2269,49 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
             {
                 return Err("TIFF floating-point predictor (317=3) on non-float samples".into());
             }
+            // The byte-plane shuffle groups by one sample
+            // width; chunky samples of unequal width have no
+            // defined shuffle (and indexing by the first
+            // width overruns the row).
+            if h.planar == 1 && h.bits.iter().any(|&b| b != h.bits[0]) {
+                return Err(
+                    "TIFF floating-point predictor (317=3) with unequal BitsPerSample \
+                     is not supported"
+                        .into(),
+                );
+            }
         }
         other => return Err(format!("TIFF Predictor {other} is not supported")),
+    }
+    // ExtraSamples must describe exactly the samples past
+    // the colour channels (or be absent, the tolerant
+    // writer case). A count mismatch means the alpha
+    // interpretation is guesswork.
+    let color_channels = match h.photometric {
+        0 | 1 | 3 => 1,
+        2 | 6 | 8 | 9 => 3,
+        5 => 4,
+        _ => unreachable!(),
+    };
+    // checked_sub: the photometric guards above already
+    // require spp >= color_channels for every supported
+    // photometric, but the subtraction must stay panic-free
+    // even if a future photometric slips past them.
+    let extra_count = h.spp.checked_sub(color_channels).ok_or_else(|| {
+        format!(
+            "TIFF {} image has {} samples, fewer than its {color_channels} colour channels",
+            photometric_name(h.photometric),
+            h.spp
+        )
+    })?;
+    if !h.extra_samples.is_empty() && h.extra_samples.len() != extra_count {
+        return Err(format!(
+            "TIFF ExtraSamples has {} values for {extra_count} extra sample(s)",
+            h.extra_samples.len()
+        ));
+    }
+    if h.photometric == 3 && h.sample_format[0] != 1 {
+        return Err("TIFF palette index samples must be unsigned integers".into());
     }
     if h.compression == 7 {
         return decode_jpeg_segments(data, &h);
@@ -1490,13 +2324,6 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
             h.width, h.height
         ));
     }
-    // Normalised samples, w*h*spp.
-    let mut samples: Vec<u16> = Vec::new();
-    samples
-        .try_reserve_exact(w * ht * spp)
-        .map_err(|_| "TIFF is too large to decode".to_string())?;
-    samples.resize(w * ht * spp, 0);
-
     // Segment grid: (x0, y0, seg_w, seg_h, plane) per segment index.
     let grid = segment_grid(&h);
     let (seg_w, seg_h, across, per_plane, total_segments) = (
@@ -1512,7 +2339,116 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
             h.offsets.len()
         ));
     }
+    check_byte_counts(&h, total_segments)?;
+    // A subsampled block row covers vsub image rows; when
+    // segments advance by a height that is not a multiple
+    // of vsub, later segments overwrite rows the previous
+    // segment's blocks already claimed.
+    if h.photometric == 6
+        && h.ycbcr_subsampling.1 > 1
+        && seg_h % h.ycbcr_subsampling.1 as usize != 0
+        && ht > seg_h
+    {
+        return Err(format!(
+            "TIFF YCbCr subsampling {}x{} does not divide the segment height {seg_h}",
+            h.ycbcr_subsampling.0, h.ycbcr_subsampling.1
+        ));
+    }
 
+    // Validate compression and segment presence before the
+    // normalised-sample allocation: a 512 MiB buffer must
+    // not be committed for a file that fails on its first
+    // header fact.
+    if !matches!(h.compression, 1 | 5 | 8 | 32773 | 32946) {
+        return Err(format!(
+            "TIFF compression {} is not supported yet",
+            h.compression
+        ));
+    }
+    // Aggregate decompressed-segment budget (see
+    // aggregate_segment_cap): bounded by a multiple of the
+    // image's own sample bytes, floored by one full segment
+    // so a valid small image in one large tile decodes.
+    let max_bps = h.bits.iter().max().copied().unwrap_or(8).div_ceil(8) as u64;
+    let aggregate_cap = aggregate_segment_cap(
+        w as u64 * ht as u64 * spp as u64 * max_bps,
+        one_full_segment_bytes(&h, &grid),
+    );
+    // Preflight every segment (geometry, presence, aggregate
+    // expected and declared bytes) before allocating the
+    // sample buffer: a 200-byte header claiming 8192x8192 RGB
+    // with its strip past EOF allocated and zero-touched
+    // 402 MiB before the first segment check failed. Declared
+    // bytes are bounded in aggregate too: offsets may repeat
+    // one segment, and decompression work follows the
+    // declared stream, not the pixels it yields.
+    {
+        let mut aggregate_expected: u64 = 0;
+        let mut aggregate_declared: u64 = 0;
+        let mut seen_extents = std::collections::HashSet::new();
+        for seg in 0..total_segments {
+            let plane = seg / per_plane;
+            let within = seg % per_plane;
+            let gy = within / across;
+            let y0 = gy * seg_h;
+            let stored_rows = if h.tile.is_some() {
+                seg_h
+            } else {
+                seg_h.min(ht - y0)
+            };
+            let (_, expected, _) = segment_expected_bytes(&h, seg_w, stored_rows, plane)
+                .ok_or("TIFF segment is too large to decode")?;
+            aggregate_expected = aggregate_expected.saturating_add(expected);
+            if aggregate_expected > aggregate_cap {
+                return Err("TIFF aggregate segment size exceeds the decode budget".into());
+            }
+            let offset = h.offsets[seg] as usize;
+            let declared = h.byte_counts.get(seg).copied().unwrap_or(0) as usize;
+            let available = data.len().saturating_sub(offset);
+            if offset > data.len() || (h.byte_counts_present && declared > available) {
+                return Err(format!(
+                    "TIFF segment {seg} byte count {declared} runs past the end of the file"
+                ));
+            }
+            if h.byte_counts_present {
+                if seen_extents.insert((offset, declared)) {
+                    aggregate_declared = aggregate_declared.saturating_add(declared as u64);
+                }
+                if aggregate_declared > 1024 * 1024 * 1024 {
+                    return Err(
+                        "TIFF aggregate declared segment bytes exceed the decode budget".into(),
+                    );
+                }
+            }
+            // Actual read length: absent counts read the
+            // expected size, an under-reported uncompressed
+            // count expands to it.
+            let take = if declared == 0 {
+                (expected as usize).min(available)
+            } else if h.compression == 1 && (declared as u64) < expected {
+                (expected as usize).min(available)
+            } else {
+                declared.min(available)
+            };
+            if segment_overlaps_protected(&h, offset, take) {
+                return Err("TIFF segment data overlaps the image directory or tag values".into());
+            }
+        }
+    }
+    // Normalised samples, w*h*spp.
+    let mut samples: Vec<u16> = Vec::new();
+    samples
+        .try_reserve_exact(w * ht * spp)
+        .map_err(|_| "TIFF is too large to decode".to_string())?;
+    samples.resize(w * ht * spp, 0);
+
+    let mut aggregate_expected: u64 = 0;
+    // Repeated segment offsets decompress once (see the
+    // JPEG path): a PackBits segment of 600k no-op bytes
+    // shared by 2000 tiles was rescanned per tile.
+    let mut segment_cache: std::collections::HashMap<(usize, usize, usize), Vec<u8>> =
+        std::collections::HashMap::new();
+    let mut cache_bytes = 0usize;
     for seg in 0..total_segments {
         let plane = seg / per_plane;
         let within = seg % per_plane;
@@ -1539,26 +2475,21 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
             h.ycbcr_subsampling.0 as usize,
             h.ycbcr_subsampling.1 as usize,
         );
-        let eff_rows = if subsampled {
-            stored_rows.div_ceil(vsub)
-        } else {
-            stored_rows
-        };
-        let row_bits: u64 = if subsampled {
-            (seg_w.div_ceil(hsub) * (hsub * vsub + 2)) as u64 * h.bits[0] as u64
-        } else if h.planar == 2 {
-            seg_w as u64 * h.bits[plane] as u64
-        } else {
-            seg_w as u64 * h.bits.iter().map(|&b| b as u64).sum::<u64>()
-        };
-        let row_bytes = row_bits.div_ceil(8);
-        let expected = row_bytes
-            .checked_mul(eff_rows as u64)
-            .filter(|&n| n <= MAX_SEGMENT_BYTES)
-            .ok_or("TIFF segment is too large to decode")? as usize;
+        let (row_bytes, expected, eff_rows) = segment_expected_bytes(&h, seg_w, stored_rows, plane)
+            .ok_or("TIFF segment is too large to decode")?;
+        aggregate_expected = aggregate_expected.saturating_add(expected);
+        if aggregate_expected > aggregate_cap {
+            return Err("TIFF aggregate segment size exceeds the decode budget".into());
+        }
+        let expected = expected as usize;
         let offset = h.offsets[seg] as usize;
         let declared = h.byte_counts.get(seg).copied().unwrap_or(0) as usize;
         let available = data.len().saturating_sub(offset);
+        if h.byte_counts_present && declared > available {
+            return Err(format!(
+                "TIFF segment {seg} byte count {declared} runs past the end of the file"
+            ));
+        }
         let take = if declared == 0 {
             available
         } else if h.compression == 1 && declared < expected {
@@ -1571,7 +2502,19 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
         let raw = data
             .get(offset..offset + take)
             .ok_or("TIFF segment offset is outside the file")?;
-        let mut bytes = decompress(h.compression, raw, expected)?;
+        let mut bytes = match segment_cache.get(&(offset, take, expected)) {
+            Some(cached) => cached.clone(),
+            None => {
+                let decoded = decompress(h.compression, raw, expected, h.byte_counts_present)?;
+                cache_bytes = cache_bytes.saturating_add(decoded.len());
+                if cache_bytes > 128 * 1024 * 1024 {
+                    segment_cache.clear();
+                    cache_bytes = decoded.len();
+                }
+                segment_cache.insert((offset, take, expected), decoded.clone());
+                decoded
+            }
+        };
         let row_bytes = row_bytes as usize;
         if h.predictor == 3 {
             // Floating-point predictor, per stored row:
@@ -1605,7 +2548,31 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
                 let row = &bytes[r * row_bytes..(r + 1) * row_bytes];
                 let blocks = seg_w.div_ceil(hsub);
                 let count = blocks * (hsub * vsub + 2);
-                let values = unpack_row(row, count, &h.bits, &[0, 1, 2], t.le, h.fill_order);
+                let values = unpack_row(row, count, &h.bits, &[0, 1, 2], t.le, h.fill_order)?;
+                // Float NaN rejection must cover the subsampled
+                // path too (it normalises straight past the
+                // non-subsampled NaN check).
+                if h.sample_format.iter().take(3).any(|&f| f == 3) {
+                    for (i, &raw_v) in values.iter().enumerate() {
+                        let ch = if i % (hsub * vsub + 2) < hsub * vsub {
+                            0
+                        } else if i % (hsub * vsub + 2) == hsub * vsub {
+                            1
+                        } else {
+                            2
+                        };
+                        if h.sample_format[ch] == 3 {
+                            let v = match h.bits[ch] {
+                                16 => half_to_f32(raw_v as u16) as f64,
+                                32 => f32::from_bits(raw_v as u32) as f64,
+                                _ => f64::from_bits(raw_v),
+                            };
+                            if !v.is_finite() {
+                                return Err("TIFF float sample is not finite".into());
+                            }
+                        }
+                    }
+                }
                 let mut at = 0usize;
                 for bx in 0..blocks {
                     let ys = &values[at..at + hsub * vsub];
@@ -1637,7 +2604,7 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
             // padding past the right edge is attacker-declared
             // width that must not size the row allocation.
             let needed = values_per_row.min(w.saturating_sub(x0) * channels.len());
-            let mut raw_row = unpack_row(row, needed, &h.bits, &channels, t.le, h.fill_order);
+            let mut raw_row = unpack_row(row, needed, &h.bits, &channels, t.le, h.fill_order)?;
             if h.predictor == 2 {
                 // Horizontal differencing, modulo 2^bits per channel.
                 let stride = channels.len();
@@ -1658,6 +2625,16 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
                     continue;
                 }
                 let ch = channels[i % channels.len()];
+                if h.sample_format[ch] == 3 {
+                    let v = match h.bits[ch] {
+                        16 => half_to_f32(raw_v as u16) as f64,
+                        32 => f32::from_bits(raw_v as u32) as f64,
+                        _ => f64::from_bits(raw_v),
+                    };
+                    if !v.is_finite() {
+                        return Err("TIFF float sample is not finite".into());
+                    }
+                }
                 samples[(y * w + x) * spp + ch] = normalize(raw_v, h.bits[ch], h.sample_format[ch]);
             }
         }
@@ -1670,12 +2647,24 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
         5 => 4,
         _ => unreachable!(),
     };
-    let alpha_at = if spp > color_channels {
+    // ExtraSamples 0 = unspecified: that sample is not
+    // declared alpha and must not cut transparency into the
+    // picture. Absent tag keeps the tolerant alpha reading.
+    // Alpha may be any extra sample: ExtraSamples [0, 2]
+    // declares the second extra as alpha; reading only the
+    // first forced opacity. Absent tag keeps the tolerant
+    // first-extra reading.
+    let alpha_at = if spp <= color_channels {
+        None
+    } else if h.extra_samples.is_empty() {
         Some(color_channels)
     } else {
-        None
+        h.extra_samples
+            .iter()
+            .position(|&v| v == 1 || v == 2)
+            .map(|i| color_channels + i)
     };
-    let premultiplied = h.extra_samples.first() == Some(&1);
+    let premultiplied = alpha_at.and_then(|i| h.extra_samples.get(i - color_channels)) == Some(&1);
     let mut pixels: Vec<u32> = Vec::new();
     pixels
         .try_reserve_exact(w * ht)
@@ -1728,6 +2717,14 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
             9 => lab_to_rgb_icc(&h, px, true),
             _ => unreachable!(),
         };
+        // Associated alpha applies to every photometric:
+        // palette/CMYK/YCbCr/Lab output was left premultiplied
+        // (darkened) while gray/RGB were corrected.
+        let (r, g, b) = if matches!(h.photometric, 0 | 1 | 2) {
+            (r, g, b)
+        } else {
+            (unpremultiply(r), unpremultiply(g), unpremultiply(b))
+        };
         pixels.push((to_u8(alpha) << 24) | (to_u8(r) << 16) | (to_u8(g) << 8) | to_u8(b));
     }
     Ok(Image::new(h.width, h.height, pixels))
@@ -1740,7 +2737,7 @@ mod tests {
     /// Minimal TIFF builder for fixtures: tags (shorts and longs),
     /// segment payloads; Strip/Tile offset+count tags are inserted.
     /// `tile` selects TileOffsets (324/325) over StripOffsets (273/279).
-    fn build(
+    pub(super) fn build(
         le: bool,
         shorts: Vec<(u16, Vec<u16>)>,
         longs: Vec<(u16, Vec<u32>)>,
@@ -1834,7 +2831,7 @@ mod tests {
         unreachable!()
     }
 
-    fn rgb_tags(w: u32, h: u32) -> (Vec<(u16, Vec<u16>)>, Vec<(u16, Vec<u32>)>) {
+    pub(super) fn rgb_tags(w: u32, h: u32) -> (Vec<(u16, Vec<u16>)>, Vec<(u16, Vec<u32>)>) {
         (
             vec![
                 (258, vec![8, 8, 8]),
@@ -2256,12 +3253,14 @@ mod tests {
             .unwrap_err()
             .contains("does not exist"));
         assert!(tiff_page_info(&data, 3).is_err());
-        // A next-IFD cycle back to page 0 ends the chain at 3.
+        // A next-IFD cycle back to page 0 is corrupt
+        // geometry (the audit errors on it), not a chain
+        // that politely ends at 3 (proof3).
         let mut cyclic = data.clone();
         let last_next = cyclic.len() - 4 - 4; // strip(3+pad) then next field before it
         cyclic[last_next..last_next + 4].copy_from_slice(&8u32.to_le_bytes());
-        assert_eq!(tiff_info(&cyclic).unwrap().pages, 3);
-        assert_eq!(decode_tiff_page(&cyclic, 2).unwrap().pixels, p2.pixels);
+        assert!(tiff_info(&cyclic).unwrap_err().contains("cycles"));
+        assert!(decode_tiff_page(&cyclic, 2).is_err());
     }
 
     #[test]
@@ -2403,7 +3402,7 @@ mod tests {
     ];
     // ImageMagick 6.9 TIFF64: BigTIFF, Deflate + predictor 2,
     // LONG8 strip offset/count.
-    const IMAGEMAGICK_BIGTIFF: &[u8] = &[
+    pub(super) const IMAGEMAGICK_BIGTIFF: &[u8] = &[
         73, 73, 43, 0, 8, 0, 0, 0, 46, 0, 0, 0, 0, 0, 0, 0, 120, 218, 251, 207, 192, 192, 248, 31,
         132, 185, 68, 228, 79, 164, 24, 89, 206, 187, 24, 233, 231, 188, 116, 253, 78, 0, 100, 57,
         9, 58, 16, 0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
@@ -2478,20 +3477,22 @@ mod tests {
     #[test]
     fn jpeg_segment_stream_splicing() {
         // Self-contained segment passes through.
-        let full = [0xff, 0xd8, 0xff, 0xdb, 0, 4, 0, 0, 0xff, 0xda];
-        assert_eq!(jpeg_segment_stream(&full, &[]).unwrap(), full);
+        let full = [
+            0xff, 0xd8, 0xff, 0xdb, 0, 4, 0, 0, 0xff, 0xc4, 0, 4, 0, 0, 0xff, 0xda,
+        ];
+        assert_eq!(jpeg_segment_stream(&full, &[], true).unwrap(), full);
         // Abbreviated segment + tables splice.
         let abbreviated = [0xff, 0xd8, 0xff, 0xc0, 0, 4, 8, 0];
         let tables = [0xff, 0xd8, 0xff, 0xdb, 0, 4, 0, 0, 0xff, 0xd9];
         assert_eq!(
-            jpeg_segment_stream(&abbreviated, &tables).unwrap(),
+            jpeg_segment_stream(&abbreviated, &tables, true).unwrap(),
             vec![0xff, 0xd8, 0xff, 0xdb, 0, 4, 0, 0, 0xff, 0xc0, 0, 4, 8, 0]
         );
         // Abbreviated without tables is a named error.
-        assert!(jpeg_segment_stream(&abbreviated, &[])
+        assert!(jpeg_segment_stream(&abbreviated, &[], true)
             .unwrap_err()
             .contains("JPEGTables"));
-        assert!(jpeg_segment_stream(&[0, 1, 2], &tables).is_err());
+        assert!(jpeg_segment_stream(&[0, 1, 2], &tables, true).is_err());
     }
 
     /// Encode one row with the floating-point predictor
@@ -2742,5 +3743,689 @@ mod chunk4_tests {
         data[bits_at..bits_at + 2].copy_from_slice(&1000u16.to_le_bytes());
         let err = decode_tiff(&data).unwrap_err();
         assert!(err.contains("BitsPerSample"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::tests::{build, rgb_tags};
+    use super::*;
+
+    /// Raw classic-LE TIFF from explicit (tag, type, count,
+    /// value-bytes) entries plus a tail blob (segment data).
+    /// External values sit between the IFD and the tail.
+    fn raw_tiff(entries: &[(u16, u16, u32, Vec<u8>)], tail: &[u8]) -> Vec<u8> {
+        let ifd_len = 2 + entries.len() * 12 + 4;
+        let ext_at = 8 + ifd_len;
+        let mut out = Vec::new();
+        out.extend(b"II");
+        out.extend(42u16.to_le_bytes());
+        out.extend(8u32.to_le_bytes());
+        out.extend((entries.len() as u16).to_le_bytes());
+        let mut ext: Vec<u8> = Vec::new();
+        for (tag, typ, count, bytes) in entries {
+            out.extend(tag.to_le_bytes());
+            out.extend(typ.to_le_bytes());
+            out.extend(count.to_le_bytes());
+            if bytes.len() <= 4 {
+                let mut field = bytes.clone();
+                field.resize(4, 0);
+                out.extend(field);
+            } else {
+                out.extend(((ext_at + ext.len()) as u32).to_le_bytes());
+                ext.extend(bytes);
+                if bytes.len() % 2 == 1 {
+                    ext.push(0);
+                }
+            }
+        }
+        out.extend(0u32.to_le_bytes());
+        out.extend(ext);
+        out.extend(tail);
+        out
+    }
+
+    fn tail_at(entries: &[(u16, u16, u32, Vec<u8>)]) -> u32 {
+        let mut at = 8 + 2 + entries.len() * 12 + 4;
+        for (_, _, _, bytes) in entries {
+            if bytes.len() > 4 {
+                at += bytes.len() + (bytes.len() % 2);
+            }
+        }
+        at as u32
+    }
+
+    fn shorts(vals: &[u16]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+    fn longs(vals: &[u32]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+    fn slongs(vals: &[i32]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// 2x1 RGB8 entries with caller-chosen strip offset/count
+    /// entries (type included, so SLONG forgeries fit).
+    fn rgb2_entries(
+        offset_entry: (u16, u32, Vec<u8>),
+        count_entry: (u16, u32, Vec<u8>),
+    ) -> Vec<(u16, u16, u32, Vec<u8>)> {
+        vec![
+            (256, 4, 1, longs(&[2])),
+            (257, 4, 1, longs(&[1])),
+            (258, 3, 3, shorts(&[8, 8, 8])),
+            (259, 3, 1, shorts(&[1])),
+            (262, 3, 1, shorts(&[2])),
+            (273, offset_entry.0, offset_entry.1, offset_entry.2),
+            (277, 3, 1, shorts(&[3])),
+            (278, 4, 1, longs(&[1])),
+            (279, count_entry.0, count_entry.1, count_entry.2),
+            (284, 3, 1, shorts(&[1])),
+        ]
+    }
+
+    #[test]
+    fn predictor3_unequal_float_widths_refused_not_panic() {
+        // Chunky RGB float with BitsPerSample 32/16/16: the
+        // byte-plane shuffle assumes one width; indexing it
+        // with the first channel's width overruns the row.
+        let strip = [0u8; 16]; // 2 px * (4+2+2) bytes
+        let data = build(
+            true,
+            vec![
+                (258, vec![32, 16, 16]),
+                (259, vec![1]),
+                (262, vec![2]),
+                (277, vec![3]),
+                (284, vec![1]),
+                (317, vec![3]),
+                (339, vec![3, 3, 3]),
+            ],
+            vec![(256, vec![2]), (257, vec![1]), (278, vec![1])],
+            &[&strip],
+            false,
+        );
+        let err = decode_tiff(&data).unwrap_err();
+        assert!(err.contains("predictor"), "{err}");
+    }
+
+    #[test]
+    fn mixed_sample_widths_unpack_as_one_bit_stream() {
+        // BitsPerSample 4/8/8, two pixels packed MSB-first as
+        // a continuous stream: (15,0xAB,0xCD) (0,0x12,0x34).
+        let mut bits: Vec<bool> = Vec::new();
+        let push = |v: u32, n: u32, bits: &mut Vec<bool>| {
+            for i in (0..n).rev() {
+                bits.push((v >> i) & 1 == 1);
+            }
+        };
+        push(15, 4, &mut bits);
+        push(0xAB, 8, &mut bits);
+        push(0xCD, 8, &mut bits);
+        push(0, 4, &mut bits);
+        push(0x12, 8, &mut bits);
+        push(0x34, 8, &mut bits);
+        let mut strip = vec![0u8; bits.len().div_ceil(8)];
+        for (i, b) in bits.iter().enumerate() {
+            if *b {
+                strip[i / 8] |= 1 << (7 - (i % 8));
+            }
+        }
+        let data = build(
+            true,
+            vec![
+                (258, vec![4, 8, 8]),
+                (259, vec![1]),
+                (262, vec![2]),
+                (277, vec![3]),
+                (284, vec![1]),
+            ],
+            vec![(256, vec![2]), (257, vec![1]), (278, vec![1])],
+            &[&strip],
+            false,
+        );
+        assert_eq!(
+            decode_tiff(&data).unwrap().pixels,
+            vec![0xFFFF_ABCD, 0xFF00_1234]
+        );
+    }
+
+    #[test]
+    fn signed_and_unsigned_64_bit_normalize() {
+        assert_eq!(normalize(i64::MIN as u64, 64, 2), 0);
+        assert_eq!(normalize(i64::MAX as u64, 64, 2), 65535);
+        let mid = normalize(0, 64, 2);
+        assert!((32760..=32775).contains(&mid), "{mid}");
+        assert_eq!(normalize(u64::MAX, 64, 1), 65535);
+        assert_eq!(normalize(0, 64, 1), 0);
+        // 63-bit signed extremes.
+        assert_eq!(normalize(1u64 << 62, 63, 2), 0); // -2^62 sign-extended pattern
+        assert_eq!(normalize((1u64 << 62) - 1, 63, 2), 65535);
+    }
+
+    #[test]
+    fn negative_segment_offset_and_count_refused() {
+        let strip: &[u8] = &[255, 0, 0, 0, 255, 0];
+        // SLONG strip offset -8 must not clamp to the header.
+        let entries = rgb2_entries((9, 1, slongs(&[-8])), (4, 1, longs(&[6])));
+        let data = raw_tiff(&entries, strip);
+        assert!(decode_tiff(&data).is_err());
+        // SLONG byte count -1 must not become "to EOF".
+        let mut entries = rgb2_entries((4, 1, longs(&[0])), (9, 1, slongs(&[-1])));
+        let at = tail_at(&entries);
+        entries[5].3 = longs(&[at]);
+        let data = raw_tiff(&entries, strip);
+        assert!(decode_tiff(&data).is_err());
+        // Offset 0 points into the TIFF header itself.
+        let entries = rgb2_entries((4, 1, longs(&[0])), (4, 1, longs(&[6])));
+        let data = raw_tiff(&entries, strip);
+        assert!(decode_tiff(&data).is_err());
+    }
+
+    #[test]
+    fn zero_and_overlong_byte_counts_refused() {
+        let strip: &[u8] = &[255, 0, 0, 0, 255, 0];
+        // Declared count 0 with a real offset: corrupt, not
+        // "read to EOF".
+        let mut entries = rgb2_entries((4, 1, longs(&[0])), (4, 1, longs(&[0])));
+        let at = tail_at(&entries);
+        entries[5].3 = longs(&[at]);
+        let data = raw_tiff(&entries, strip);
+        assert!(decode_tiff(&data).is_err());
+        // PackBits strip that decodes fully but declares a
+        // count running past EOF: the count is a lie.
+        let packed: &[u8] = &[0xFB, 0x40]; // repeat 0x40 x6
+        let mut entries = rgb2_entries((4, 1, longs(&[0])), (4, 1, longs(&[10_000])));
+        entries[3].3 = shorts(&[32773]);
+        let at = tail_at(&entries);
+        entries[5].3 = longs(&[at]);
+        let data = raw_tiff(&entries, packed);
+        assert!(decode_tiff(&data).is_err());
+    }
+
+    #[test]
+    fn duplicate_tags_refused_not_first_wins() {
+        let (shorts, mut longs) = rgb_tags(2, 1);
+        longs.push((256, vec![1])); // second ImageWidth
+        let data = build(true, shorts, longs, &[&[255, 0, 0, 0, 255, 0]], false);
+        let err = decode_tiff(&data).unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+    }
+
+    #[test]
+    fn partial_or_ambiguous_tile_tags_refused() {
+        // TileWidth without TileLength, strips present: the
+        // tile tag must not be silently ignored.
+        let (shorts, mut longs) = rgb_tags(2, 1);
+        longs.push((322, vec![16]));
+        let data = build(
+            true,
+            shorts.clone(),
+            longs,
+            &[&[255, 0, 0, 0, 255, 0]],
+            false,
+        );
+        assert!(decode_tiff(&data).unwrap_err().contains("Tile"));
+        // Both strip and tile offset tags: ambiguous layout.
+        let (shorts, mut longs) = rgb_tags(2, 1);
+        longs.push((322, vec![2]));
+        longs.push((323, vec![1]));
+        longs.push((273, vec![8])); // StripOffsets alongside tiles
+        let data = build(true, shorts, longs, &[&[255, 0, 0, 0, 255, 0]], true);
+        assert!(decode_tiff(&data).is_err());
+    }
+
+    #[test]
+    fn fill_order_and_extra_samples_validated() {
+        let (mut shorts, longs) = rgb_tags(1, 1);
+        shorts.push((266, vec![3]));
+        let data = build(true, shorts, longs.clone(), &[&[9, 9, 9]], false);
+        assert!(decode_tiff(&data).unwrap_err().contains("FillOrder"));
+        // RGB + alpha (spp 4) with two ExtraSamples values.
+        let data = build(
+            true,
+            vec![
+                (258, vec![8, 8, 8, 8]),
+                (259, vec![1]),
+                (262, vec![2]),
+                (277, vec![4]),
+                (284, vec![1]),
+                (338, vec![2, 2]),
+            ],
+            vec![(256, vec![1]), (257, vec![1]), (278, vec![1])],
+            &[&[255, 0, 0, 128]],
+            false,
+        );
+        assert!(decode_tiff(&data).unwrap_err().contains("ExtraSamples"));
+        // ExtraSamples with no extra sample at all.
+        let (mut shorts, longs) = rgb_tags(1, 1);
+        shorts.push((338, vec![2]));
+        let data = build(true, shorts, longs, &[&[9, 9, 9]], false);
+        assert!(decode_tiff(&data).is_err());
+    }
+
+    #[test]
+    fn ycbcr_subsampling_values_and_strip_geometry_validated() {
+        for sub in [[0u16, 0], [5, 1], [1, 9]] {
+            let (mut shorts, longs) = rgb_tags(4, 2);
+            shorts.retain(|(t, _)| *t != 262);
+            shorts.push((262, vec![6]));
+            shorts.push((530, sub.to_vec()));
+            let strip = [128u8; 64];
+            let data = build(true, shorts, longs, &[&strip], false);
+            assert!(decode_tiff(&data).is_err(), "subsampling {sub:?}");
+        }
+        // 2x2 subsampling with RowsPerStrip=1: a block row
+        // covers 2 image rows but strips advance 1, so rows
+        // would be overwritten by the next strip's blocks.
+        let (mut shorts, mut longs) = rgb_tags(2, 4);
+        shorts.retain(|(t, _)| *t != 262);
+        shorts.push((262, vec![6]));
+        shorts.push((530, vec![2, 2]));
+        longs.retain(|(t, _)| *t != 278);
+        longs.push((278, vec![1]));
+        let strip: &[u8] = &[10, 20, 30, 40, 128, 128];
+        let data = build(true, shorts, longs, &[strip, strip, strip, strip], false);
+        assert!(decode_tiff(&data).is_err());
+    }
+
+    #[test]
+    fn truncated_next_page_not_counted() {
+        let (shorts, longs) = rgb_tags(1, 1);
+        let mut data = build(true, shorts, longs, &[&[255, 0, 0]], false);
+        // 10 tags: next-IFD field at 8+2+10*12 = 130.
+        let fake_ifd_at = data.len() as u32;
+        data[130..134].copy_from_slice(&fake_ifd_at.to_le_bytes());
+        data.extend(10u16.to_le_bytes()); // claims 10 entries, none follow
+                                          // Proof3: a truncated next page corrupts the
+                                          // chain; reporting "1 page" hid it. Named error.
+        assert!(tiff_info(&data).unwrap_err().contains("truncated"));
+        assert!(decode_tiff_page(&data, 1).is_err());
+        assert!(decode_tiff(&data).is_err());
+    }
+
+    #[test]
+    fn palette_signed_samples_refused() {
+        let mut cmap = vec![0u16; 3 * 256];
+        cmap[256] = 65535;
+        let data = build(
+            true,
+            vec![
+                (258, vec![8]),
+                (259, vec![1]),
+                (262, vec![3]),
+                (277, vec![1]),
+                (320, cmap),
+                (339, vec![2]), // signed index samples
+            ],
+            vec![(256, vec![1]), (257, vec![1]), (278, vec![1])],
+            &[&[1]],
+            false,
+        );
+        assert!(decode_tiff(&data).is_err());
+    }
+
+    #[test]
+    fn seeded_mutations_of_bigtiff_and_classic_never_panic() {
+        // Deterministic xorshift corpus over the producer
+        // BigTIFF fixture and a classic strip file: every
+        // outcome is an image with consistent geometry, a
+        // named error, or info whose dims match a decode.
+        let (shorts, longs) = rgb_tags(4, 3);
+        let classic = build(true, shorts, longs, &[&[77u8; 36]], false);
+        let seeds: Vec<Vec<u8>> = vec![classic, super::tests::IMAGEMAGICK_BIGTIFF.to_vec()];
+        let mut state = 0x243F_6A88_85A3_08D3u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut decoded = 0usize;
+        for seed in &seeds {
+            for _ in 0..150 {
+                let mut case = seed.clone();
+                for _ in 0..1 + (next() % 6) {
+                    match next() % 4 {
+                        0 => {
+                            let at = (next() as usize) % case.len();
+                            case[at] = next() as u8;
+                        }
+                        1 if case.len() >= 4 => {
+                            let at = (next() as usize) % (case.len() - 3);
+                            let v =
+                                [0u32, 1, 0xFFFF, 0x7FFF_FFFF, 0xFFFF_FFFF][(next() % 5) as usize];
+                            case[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                        2 => {
+                            let cut = (next() as usize) % case.len();
+                            case.truncate(cut.max(1));
+                        }
+                        _ => {
+                            let at = (next() as usize) % case.len();
+                            case[at] ^= 0xFF;
+                        }
+                    }
+                    if case.is_empty() {
+                        case.push(0);
+                    }
+                }
+                // Skip forged huge geometries: the caps are
+                // covered elsewhere, and decoding a mutated
+                // 64-Mpx claim per case would dominate the
+                // suite without adding signal.
+                let huge = tiff_info(&case)
+                    .map(|i| i.width as u64 * i.height as u64 > 1_000_000)
+                    .unwrap_or(false);
+                if !huge {
+                    if let Ok(img) = decode_tiff(&case) {
+                        decoded += 1;
+                        assert_eq!(
+                            img.pixels.len() as u64,
+                            img.width as u64 * img.height as u64
+                        );
+                        assert!(img.width > 0 && img.height > 0);
+                        let info = tiff_info(&case).expect("decoded page has info");
+                        assert_eq!((info.width, info.height), (img.width, img.height));
+                    }
+                }
+                let _ = tiff_page_info(&case, 1);
+                let _ = decode_tiff_page(&case, 1);
+            }
+        }
+        assert!(decoded > 0, "corpus should still decode some cases");
+    }
+}
+
+#[cfg(test)]
+mod proof_tests2 {
+    use super::*;
+
+    #[test]
+    fn bigtiff_reserved_field_refused() {
+        let mut data = Vec::new();
+        data.extend(b"II");
+        data.extend(43u16.to_le_bytes());
+        data.extend(8u16.to_le_bytes());
+        data.extend(1u16.to_le_bytes()); // reserved != 0
+        data.extend(16u64.to_le_bytes());
+        data.extend(0u64.to_le_bytes());
+        assert!(decode_tiff(&data).unwrap_err().contains("reserved"));
+        assert!(tiff_info(&data).is_err());
+    }
+
+    #[test]
+    fn encode_tiff_seeded_roundtrip_alpha_odd_dims() {
+        let mut state = 0x0BAD_5EEDu64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for (w, h) in [(1u32, 1u32), (3, 2), (17, 13), (64, 37)] {
+            let pixels: Vec<u32> = (0..w * h).map(|_| next() as u32).collect();
+            let img = Image::new(w, h, pixels.clone());
+            let enc = encode_tiff(&img);
+            assert!(!enc.is_empty());
+            let dec = decode_tiff(&enc).unwrap();
+            assert_eq!((dec.width, dec.height), (w, h));
+            assert_eq!(dec.pixels, pixels, "{w}x{h}");
+            let info = tiff_info(&enc).unwrap();
+            assert_eq!(info.pages, 1);
+            assert!(!info.big);
+        }
+        // Mismatched buffer refuses instead of writing a
+        // header the strip cannot honour.
+        let bad = Image {
+            width: 4,
+            height: 4,
+            pixels: vec![0; 3],
+        };
+        assert!(encode_tiff(&bad).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof_tests3 {
+    use super::tests::{build, rgb_tags};
+    use super::*;
+
+    #[test]
+    fn bigtiff_ifd_inside_header_refused() {
+        // First-IFD offset 8 points into the BigTIFF header
+        // (the offset field itself would read as a count).
+        let mut data = Vec::new();
+        data.extend(b"II");
+        data.extend(43u16.to_le_bytes());
+        data.extend(8u16.to_le_bytes());
+        data.extend(0u16.to_le_bytes());
+        data.extend(8u64.to_le_bytes());
+        data.extend([0u8; 64]);
+        assert!(decode_tiff(&data).is_err());
+        assert!(tiff_info(&data).is_err());
+    }
+
+    #[test]
+    fn corrupt_present_tags_do_not_become_defaults() {
+        // BitsPerSample present but pointing past EOF must
+        // not silently become 1-bit.
+        let (shorts, longs) = rgb_tags(1, 1);
+        let mut data = build(true, shorts, longs, &[&[0xE0, 0, 0]], false);
+        // Find BitsPerSample entry (tag 258) in the IFD and
+        // point its external array past EOF. IFD at 8, count
+        // at 8..10, entries from 10.
+        let count = u16::from_le_bytes(data[8..10].try_into().unwrap()) as usize;
+        let mut patched = false;
+        for i in 0..count {
+            let e = 10 + i * 12;
+            if u16::from_le_bytes(data[e..e + 2].try_into().unwrap()) == 258 {
+                data[e + 8..e + 12].copy_from_slice(&0xFFFF_FF00u32.to_le_bytes());
+                patched = true;
+            }
+        }
+        assert!(patched);
+        assert!(decode_tiff(&data).is_err());
+        assert!(tiff_info(&data).is_err());
+    }
+
+    #[test]
+    fn unpack_row_huge_count_refused_without_allocating() {
+        let row = [0u8; 16];
+        assert!(unpack_row(&row, 200_000_000, &[1], &[0], true, 1).is_err());
+    }
+
+    #[test]
+    fn aggregate_tile_padding_work_capped() {
+        // 16000x64 gray8, tiles 16x65536: 1000 tiles each
+        // decompressing 1 MiB of padding, all sharing one
+        // PackBits segment. Aggregate segment work must be
+        // capped, not ~1 GiB from a small file.
+        let tiles = 1000u32;
+        let segment: Vec<u8> = {
+            // PackBits: repeat 0x40; 1 MiB = 8192 runs of 128.
+            let mut s = Vec::new();
+            for _ in 0..8192 {
+                s.extend([0x81, 0x40]);
+            }
+            s
+        };
+        let shorts = |vals: &[u16]| {
+            vals.iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let longs = |vals: &[u32]| {
+            vals.iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let mut entries: Vec<(u16, u16, u32, Vec<u8>)> = vec![
+            (256, 4, 1, longs(&[16000])),
+            (257, 4, 1, longs(&[64])),
+            (258, 3, 1, shorts(&[8])),
+            (259, 3, 1, shorts(&[32773])),
+            (262, 3, 1, shorts(&[1])),
+            (277, 3, 1, shorts(&[1])),
+            (322, 4, 1, longs(&[16])),
+            (323, 4, 1, longs(&[65536])),
+            (324, 4, tiles, vec![0u8; tiles as usize * 4]),
+            (
+                325,
+                4,
+                tiles,
+                longs(&vec![segment.len() as u32; tiles as usize]),
+            ),
+        ];
+        // Layout: header 8 + IFD + external arrays + segment.
+        let ext: usize = entries
+            .iter()
+            .filter(|e| e.3.len() > 4)
+            .map(|e| e.3.len() + (e.3.len() % 2))
+            .sum();
+        let seg_at = (8 + 2 + entries.len() * 12 + 4 + ext) as u32;
+        entries[8].3 = longs(&vec![seg_at; tiles as usize]);
+        let mut data = Vec::new();
+        data.extend(b"II");
+        data.extend(42u16.to_le_bytes());
+        data.extend(8u32.to_le_bytes());
+        data.extend((entries.len() as u16).to_le_bytes());
+        let ext_at = 8 + 2 + entries.len() * 12 + 4;
+        let mut ext_blob: Vec<u8> = Vec::new();
+        for (tag, typ, count, bytes) in &entries {
+            data.extend(tag.to_le_bytes());
+            data.extend(typ.to_le_bytes());
+            data.extend(count.to_le_bytes());
+            if bytes.len() <= 4 {
+                let mut f = bytes.clone();
+                f.resize(4, 0);
+                data.extend(f);
+            } else {
+                data.extend(((ext_at + ext_blob.len()) as u32).to_le_bytes());
+                ext_blob.extend(bytes);
+                if bytes.len() % 2 == 1 {
+                    ext_blob.push(0);
+                }
+            }
+        }
+        data.extend(0u32.to_le_bytes());
+        data.extend(ext_blob);
+        assert_eq!(data.len() as u32, seg_at);
+        data.extend(&segment);
+        let err = decode_tiff(&data).unwrap_err();
+        assert!(
+            err.contains("aggregate") || err.contains("segment"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn aggregate_cap_floored_by_one_full_segment() {
+        // 100x100 RGB8 in one 4096x4096 tile: expected
+        // segment bytes 48 MiB, image sample bytes 30_000.
+        // The 16 MiB floor alone rejected this valid file.
+        let one_segment = 4096u64 * 4096 * 3;
+        assert_eq!(one_segment, 48 * 1024 * 1024);
+        assert_eq!(
+            aggregate_segment_cap(100 * 100 * 3, one_segment),
+            one_segment
+        );
+        // Repetition is still bounded: the bomb geometry's
+        // cap stays at the 16 MiB floor, not 1000 segments.
+        assert_eq!(
+            aggregate_segment_cap(16000 * 64, 16 * 65536),
+            16 * 1024 * 1024
+        );
+        // Large images keep the 4x-image bound.
+        assert_eq!(aggregate_segment_cap(10_000_000, 1), 40_000_000);
+    }
+
+    #[test]
+    fn large_tile_small_image_decodes() {
+        // The valid case above end to end: PackBits keeps
+        // the fixture small while the one tile decompresses
+        // to 48 MiB of padding around a 100x100 image.
+        let expected = 4096usize * 4096 * 3;
+        let mut segment = Vec::new();
+        for _ in 0..expected / 128 {
+            segment.extend([0x81, 0x2a]); // PackBits run of 128
+        }
+        let data = build(
+            true,
+            vec![
+                (258, vec![8, 8, 8]),
+                (259, vec![32773]),
+                (262, vec![2]),
+                (277, vec![3]),
+                (284, vec![1]),
+            ],
+            vec![
+                (256, vec![100]),
+                (257, vec![100]),
+                (322, vec![4096]),
+                (323, vec![4096]),
+            ],
+            &[&segment],
+            true,
+        );
+        let img = decode_tiff(&data).unwrap();
+        assert_eq!((img.width, img.height), (100, 100));
+        assert!(img.pixels.iter().all(|&p| p == 0xff2a_2a2a));
+    }
+
+    #[test]
+    fn jpeg_segment_tile_padding_work_capped() {
+        // Same bomb geometry as aggregate_tile_padding_work_
+        // capped (16000x64 gray, 1000 tiles of 16x65536,
+        // ~1 Gpx of padding) under compression 7: the
+        // budget must reject it before any segment decodes,
+        // so the dummy segment bytes never reach the JPEG
+        // decoder and the error names the budget.
+        let dummy: &[u8] = &[0xff, 0xd8, 0xff, 0xd9];
+        let segments: Vec<&[u8]> = vec![dummy; 1000];
+        let data = build(
+            true,
+            vec![
+                (258, vec![8]),
+                (259, vec![7]),
+                (262, vec![1]),
+                (277, vec![1]),
+                (284, vec![1]),
+            ],
+            vec![
+                (256, vec![16000]),
+                (257, vec![64]),
+                (322, vec![16]),
+                (323, vec![65536]),
+            ],
+            &segments,
+            true,
+        );
+        let err = decode_tiff(&data).unwrap_err();
+        assert!(err.contains("aggregate"), "{err}");
+    }
+
+    #[test]
+    fn extra_samples_with_too_few_colour_samples_named_not_panic() {
+        // Photometric RGB (2) with spp=1 and ExtraSamples=[0]:
+        // spp - color_channels would underflow if it were
+        // reached; the named error must come first.
+        let data = build(
+            true,
+            vec![
+                (258, vec![8]),
+                (259, vec![1]),
+                (262, vec![2]),
+                (277, vec![1]),
+                (284, vec![1]),
+                (338, vec![0]),
+            ],
+            vec![(256, vec![1]), (257, vec![1]), (278, vec![1])],
+            &[&[9]],
+            false,
+        );
+        let err = decode_tiff(&data).unwrap_err();
+        assert!(err.contains("fewer than 3"), "{err}");
     }
 }

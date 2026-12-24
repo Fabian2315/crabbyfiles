@@ -26,7 +26,7 @@ default_for = []  # owner decision per platform; empty = claim nothing
 
 [platforms]
 targets = ["windows", "linux", "macos"]
-status = "not-yet-standalone-released"
+status = "released-prerelease-unsigned"
 
 [listing]
 short_description = "Open ZIP, TAR, 7z, RAR, ISO, .deb and more; create ZIP, TAR, TAR.GZ, TAR.XZ and 7z from one small pure-Rust archive manager."

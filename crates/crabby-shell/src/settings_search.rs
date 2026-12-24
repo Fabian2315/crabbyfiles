@@ -2299,13 +2299,20 @@ impl SearchSettings {
 
     /// Parse persisted text. Unknown keys and invalid values fall
     /// back to defaults; the result is sanitized, so a hand-edited
-    /// file can never produce an unsafe configuration.
+    /// file can never produce an unsafe configuration. Duplicate
+    /// restrictive keys (agent permissions, secret redaction, and
+    /// the agent guard booleans) only ever tighten: a repeated
+    /// line appended later cannot weaken an earlier restriction.
     pub fn parse(text: &str) -> Self {
         let mut c = SearchSettings::default();
         let mut roots: Vec<IndexRoot> = Vec::new();
         let mut exclusions: Vec<Exclusion> = Vec::new();
         let mut saw_roots = false;
         let mut saw_exclusions = false;
+        // Restrictive keys already set explicitly in this text;
+        // repeats may only tighten them (see parse docs).
+        let mut seen_permissions: Vec<AgentAction> = Vec::new();
+        let mut seen_restrictive: Vec<&str> = Vec::new();
         for line in text.lines().take(MAX_SETTINGS_TEXT_LINES) {
             if line.chars().count() > MAX_SETTINGS_LINE_CHARS {
                 continue;
@@ -2328,20 +2335,26 @@ impl SearchSettings {
                 "index.enabled" => b(&mut c.index.enabled),
                 "index.root" => {
                     saw_roots = true;
+                    // Exactly the five serialized fields, with real
+                    // booleans: a garbage boolean or a trailing
+                    // field refuses the root outright instead of
+                    // defaulting it to enabled/recursive/content.
                     let f: Vec<&str> = v.split('|').collect();
-                    if let Some(path) = f.first() {
-                        let mut root = IndexRoot::new(&unesc(path));
-                        if let Some(label) = f.get(1) {
-                            let label = unesc(label);
+                    if f.len() == 5 {
+                        if let (Some(enabled), Some(recursive), Some(index_content)) =
+                            (parse_bool(f[2]), parse_bool(f[3]), parse_bool(f[4]))
+                        {
+                            let mut root = IndexRoot::new(&unesc(f[0]));
+                            let label = unesc(f[1]);
                             if !label.trim().is_empty() {
                                 root.label = label;
                             }
-                        }
-                        root.enabled = f.get(2).and_then(|x| parse_bool(x)).unwrap_or(true);
-                        root.recursive = f.get(3).and_then(|x| parse_bool(x)).unwrap_or(true);
-                        root.index_content = f.get(4).and_then(|x| parse_bool(x)).unwrap_or(true);
-                        if roots.len() < MAX_INDEX_ROOTS {
-                            roots.push(root);
+                            root.enabled = enabled;
+                            root.recursive = recursive;
+                            root.index_content = index_content;
+                            if roots.len() < MAX_INDEX_ROOTS {
+                                roots.push(root);
+                            }
                         }
                     }
                 }
@@ -2386,7 +2399,16 @@ impl SearchSettings {
                 "semantic.index_content_snippets" => b(&mut c.semantic.index_content_snippets),
                 "semantic.send_snippets_to_agent" => b(&mut c.semantic.send_snippets_to_agent),
                 "semantic.ask_before_agent_query" => b(&mut c.semantic.ask_before_agent_query),
-                "semantic.redact_secrets" => b(&mut c.semantic.redact_secrets),
+                "semantic.redact_secrets" => {
+                    if let Some(x) = parse_bool(v) {
+                        if seen_restrictive.contains(&k) {
+                            c.semantic.redact_secrets |= x;
+                        } else {
+                            seen_restrictive.push(k);
+                            c.semantic.redact_secrets = x;
+                        }
+                    }
+                }
                 "semantic.include_images_ocr" => b(&mut c.semantic.include_images_ocr),
                 "web.enabled" => b(&mut c.web.enabled),
                 "web.provider" => {
@@ -2468,14 +2490,43 @@ impl SearchSettings {
                             AgentAction::from_str(action),
                             Permission::from_str(permission),
                         ) {
-                            c.agent.set_permission(action, permission);
+                            if seen_permissions.contains(&action) {
+                                // A repeat may only tighten.
+                                let rank = |p: Permission| match p {
+                                    Permission::Deny => 0,
+                                    Permission::Ask => 1,
+                                    Permission::Allow => 2,
+                                };
+                                if rank(permission) < rank(c.agent.permission_for(action)) {
+                                    c.agent.set_permission(action, permission);
+                                }
+                            } else {
+                                seen_permissions.push(action);
+                                c.agent.set_permission(action, permission);
+                            }
                         }
                     }
                 }
                 "agent.require_confirmation_for_mutations" => {
-                    b(&mut c.agent.require_confirmation_for_mutations)
+                    if let Some(x) = parse_bool(v) {
+                        if seen_restrictive.contains(&k) {
+                            c.agent.require_confirmation_for_mutations |= x;
+                        } else {
+                            seen_restrictive.push(k);
+                            c.agent.require_confirmation_for_mutations = x;
+                        }
+                    }
                 }
-                "agent.allow_outside_index_roots" => b(&mut c.agent.allow_outside_index_roots),
+                "agent.allow_outside_index_roots" => {
+                    if let Some(x) = parse_bool(v) {
+                        if seen_restrictive.contains(&k) {
+                            c.agent.allow_outside_index_roots &= x;
+                        } else {
+                            seen_restrictive.push(k);
+                            c.agent.allow_outside_index_roots = x;
+                        }
+                    }
+                }
                 "agent.max_actions_per_session" => {
                     c.agent.max_actions_per_session =
                         v.parse().unwrap_or(c.agent.max_actions_per_session)
@@ -2483,7 +2534,16 @@ impl SearchSettings {
                 "agent.action_timeout_secs" => {
                     c.agent.action_timeout_secs = v.parse().unwrap_or(c.agent.action_timeout_secs)
                 }
-                "agent.sandbox_commands" => b(&mut c.agent.sandbox_commands),
+                "agent.sandbox_commands" => {
+                    if let Some(x) = parse_bool(v) {
+                        if seen_restrictive.contains(&k) {
+                            c.agent.sandbox_commands |= x;
+                        } else {
+                            seen_restrictive.push(k);
+                            c.agent.sandbox_commands = x;
+                        }
+                    }
+                }
                 "audit.enabled" => b(&mut c.audit.enabled),
                 "audit.log_queries" => b(&mut c.audit.log_queries),
                 "audit.log_file_paths" => b(&mut c.audit.log_file_paths),
@@ -3412,5 +3472,51 @@ mod executor_tests {
             ExclusionKind::Glob,
             &"*".repeat(MAX_EXCLUSION_PATTERN_CHARS + 1)
         ));
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    #[test]
+    fn proof15_duplicate_keys_must_not_weaken_restrictions() {
+        // A repeated key later in the file must not silently
+        // weaken an earlier restrictive value (last-wins lets an
+        // appended line undo a deliberate deny / redaction).
+        let parsed = SearchSettings::parse(
+            "agent.permission=delete-file:deny\n\
+             agent.permission=delete-file:allow\n\
+             semantic.redact_secrets=true\n\
+             semantic.redact_secrets=false\n",
+        );
+        assert_eq!(
+            parsed.agent.permission_for(AgentAction::DeleteFile),
+            Permission::Deny,
+            "duplicate agent.permission weakened deny"
+        );
+        assert!(
+            parsed.semantic.redact_secrets,
+            "duplicate semantic.redact_secrets weakened redaction"
+        );
+    }
+
+    #[test]
+    fn proof15_index_root_garbage_booleans_not_fully_enabled() {
+        // Garbage booleans and a trailing extra field must not
+        // default a root to enabled+recursive+index_content.
+        let parsed = SearchSettings::parse(
+            "index.root=/data|Data|bogus|bogus|bogus|extra\n\
+             index.root=/data2|Data2|true|true|true|extra\n",
+        );
+        assert!(
+            parsed
+                .index
+                .roots
+                .iter()
+                .all(|r| !(r.enabled && r.recursive && r.index_content)),
+            "garbage index.root yielded a fully-enabled root: {:?}",
+            parsed.index.roots
+        );
     }
 }

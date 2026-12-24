@@ -129,13 +129,27 @@ impl ItipQueueRequest {
                 "scheduling method {method:?} is not a reply transport method; not queued"
             ));
         }
+        if self.uid.trim().is_empty()
+            || self.uid.len() > 4_096
+            || self.uid.chars().any(|c| c.is_control())
+        {
+            return Err("scheduling reply carries no usable event UID; not queued".into());
+        }
         let to = self.to.trim().to_ascii_lowercase();
         let Some((local, domain)) = to.split_once('@') else {
             return Err("scheduling reply recipient is not a usable address; not queued".into());
         };
         if local.is_empty()
+            || domain.contains('@')
             || !domain.contains('.')
-            || to.chars().any(|c| c.is_control() || c.is_whitespace())
+            || domain.starts_with('.')
+            || domain.ends_with('.')
+            || domain.contains("..")
+            || to.chars().any(|c| {
+                c.is_control()
+                    || c.is_whitespace()
+                    || matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '"' | ',' | ';' | ':')
+            })
         {
             return Err("scheduling reply recipient is not a usable address; not queued".into());
         }
@@ -153,21 +167,71 @@ impl ItipQueueRequest {
         {
             return Err("iMIP content type is not a multipart/alternative; not queued".into());
         }
-        let ics_upper = self.ics.to_ascii_uppercase();
-        if !ics_upper.contains("BEGIN:VCALENDAR")
-            || !ics_upper.contains("END:VCALENDAR")
-            || !ics_upper.contains(&format!("METHOD:{method}"))
+        // Exactly one calendar-level METHOD line, equal to the
+        // declared method. A substring check would accept
+        // METHOD:REPLY quoted in a SUMMARY beside a real
+        // METHOD:CANCEL, or a second conflicting METHOD.
+        let methods: Vec<String> = self
+            .ics
+            .lines()
+            .take_while(|line| !line.trim().eq_ignore_ascii_case("BEGIN:VEVENT"))
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("METHOD")
+                    .then(|| value.trim().to_ascii_uppercase())
+            })
+            .collect();
+        if methods != [method.clone()]
+            || !self
+                .ics
+                .lines()
+                .any(|l| l.trim().eq_ignore_ascii_case("BEGIN:VCALENDAR"))
+            || !self
+                .ics
+                .lines()
+                .any(|l| l.trim().eq_ignore_ascii_case("END:VCALENDAR"))
+            || !self.ics.lines().any(|l| {
+                l.split_once(':').is_some_and(|(name, value)| {
+                    name.trim().eq_ignore_ascii_case("UID") && value.trim() == self.uid.trim()
+                })
+            })
         {
             return Err(format!(
-                "scheduling document does not carry METHOD:{method}; not queued"
+                "scheduling document does not carry exactly METHOD:{method} for its UID; not queued"
             ));
         }
-        if !self.imip_body.contains("text/calendar")
-            || !self.imip_body.contains("BEGIN:VCALENDAR")
+        // The body that will actually be sent must carry this
+        // exact document (line-ending normalised), under the
+        // declared boundary, with a matching method= parameter:
+        // validating one ICS and sending another is the whole
+        // attack this handoff re-validation exists to stop.
+        let boundary = self
+            .imip_content_type
+            .split(';')
+            .find_map(|param| {
+                let (k, v) = param.split_once('=')?;
+                k.trim()
+                    .eq_ignore_ascii_case("boundary")
+                    .then(|| v.trim().trim_matches('"').trim().to_string())
+            })
+            .unwrap_or_default();
+        let normalise = |t: &str| t.replace("\r\n", "\n");
+        let body_method_ok = self.imip_body.lines().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.starts_with("content-type:")
+                && lower.contains("text/calendar")
+                && lower.contains(&format!("method={}", method.to_ascii_lowercase()))
+        });
+        if boundary.is_empty()
+            || boundary.len() > 200
+            || !self.imip_body.contains(&format!("--{boundary}"))
+            || !body_method_ok
+            || !normalise(&self.imip_body).contains(normalise(self.ics.trim()).trim())
             || self.imip_body.contains('\0')
         {
             return Err(
-                "iMIP body does not carry the text/calendar scheduling part; not queued".into(),
+                "iMIP body does not carry the validated scheduling document; not queued".into(),
             );
         }
         if self.imip_body.len() > MAX_ITIP_HANDOFF_BYTES {
@@ -326,7 +390,7 @@ pub fn parse_itip_handoff(text: &str) -> Result<ItipQueueRequest, String> {
         ));
     }
     let mut rest = lines.next().unwrap_or("");
-    let mut field = |rest: &mut &str| -> Option<(String, String)> {
+    let field = |rest: &mut &str| -> Option<(String, String)> {
         let (line, tail) = match rest.split_once('\n') {
             Some((l, t)) => (l, t),
             None => (*rest, ""),
@@ -724,5 +788,37 @@ mod tests {
             format!("{}.handoff", req.queue_id())
         );
         assert_ne!(handoff_file_name(&req), handoff_file_name(&other));
+    }
+    #[test]
+    fn chief1741_handoff_validation_rejects_substituted_documents() {
+        let good = request();
+        assert!(good.validate("me@example.com").is_ok());
+        // METHOD quoted in text beside a different real METHOD.
+        let mut forged = request();
+        forged.ics = forged
+            .ics
+            .replace("METHOD:REPLY", "METHOD:CANCEL\r\nSUMMARY:METHOD:REPLY");
+        assert!(forged.validate("me@example.com").is_err());
+        // Duplicate METHOD lines.
+        let mut dup = request();
+        dup.ics = dup
+            .ics
+            .replace("METHOD:REPLY", "METHOD:REPLY\r\nMETHOD:CANCEL");
+        assert!(dup.validate("me@example.com").is_err());
+        // Body sends a different document than the validated one.
+        let mut swapped = request();
+        swapped.imip_body = swapped.imip_body.replace("UID:evt-1", "UID:other-9");
+        assert!(swapped.validate("me@example.com").is_err());
+        // method= parameter disagrees with the document.
+        let mut param = request();
+        param.imip_body = param.imip_body.replace("method=REPLY", "method=CANCEL");
+        assert!(param.validate("me@example.com").is_err());
+        // Multi-@ recipient and empty UID.
+        let mut addr = request();
+        addr.to = "a@b@evil.example.com".into();
+        assert!(addr.validate("me@example.com").is_err());
+        let mut uid = request();
+        uid.uid = String::new();
+        assert!(uid.validate("me@example.com").is_err());
     }
 }

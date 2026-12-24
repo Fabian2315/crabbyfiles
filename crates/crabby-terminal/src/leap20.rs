@@ -2695,7 +2695,15 @@ pub mod dec_macro {
                 }
                 Some(b']') => {
                     risk.osc = risk.osc.saturating_add(1);
-                    if text[i..].starts_with(b"\x1b]52") {
+                    // Numeric command, padded spellings included.
+                    let payload = &text[i + 2..];
+                    let end = payload
+                        .iter()
+                        .position(|&b| b == 0x07 || b == 0x1b)
+                        .unwrap_or(payload.len());
+                    if crate::vt::classify_osc_payload(&payload[..end]).0
+                        == crate::vt::SequenceKind::Clipboard
+                    {
                         risk.clipboard = true;
                     }
                     i += 2;
@@ -2877,9 +2885,33 @@ pub mod dec_macro {
             return Err(ExpandError::Cycle);
         }
         let text = store.macros.get(&id).ok_or(ExpandError::Undefined)?;
-        let risk = classify(text);
-        if (risk.clipboard || risk.dcs > 0) && !policy.allow_host_state {
-            return Err(ExpandError::HostState);
+        // Host-state gate via the shared VT classification:
+        // a literal OSC-52 prefix check missed padded
+        // `OSC 052`, APC and every other OSC family
+        // (proof 12). Nested DECINVM is the expansion
+        // mechanism itself and is exempt; plain text, SGR,
+        // cursor/edit and charset designation are not host
+        // state. Everything stateful-or-worse is.
+        if !policy.allow_host_state {
+            let report = crate::vt::scan(text);
+            let host_state = report.truncated_input
+                || report.sequences.iter().any(|seq| {
+                    if parse_invoke(seq.bytes(text)).is_some() {
+                        return false;
+                    }
+                    !matches!(
+                        seq.kind,
+                        crate::vt::SequenceKind::Text
+                            | crate::vt::SequenceKind::Control
+                            | crate::vt::SequenceKind::Sgr
+                            | crate::vt::SequenceKind::Cursor
+                            | crate::vt::SequenceKind::Edit
+                            | crate::vt::SequenceKind::Charset
+                    )
+                });
+            if host_state {
+                return Err(ExpandError::HostState);
+            }
         }
         stack.push(id);
         let mut i = 0usize;
