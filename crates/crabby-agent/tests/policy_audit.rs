@@ -576,18 +576,95 @@ fn facade_audit_reports_surface_gaps() {
     // executing verbs are confirmation-gated and plan-bound).
     // media.bookmark stores a sensitive position.
     // mail.run_vacation_trigger queues auto-replies and its
-    // report names the recipients. shell.plan_session_restore
+    // report names the recipients. The Leap-35 office/mail/
+    // calendar/notes *_record/*_apply verbs are deliberately
+    // sensitive+mutating (desc_sensitive_mutating): a
+    // confirmation-gated write over sensitive content, never
+    // a readonly capability. shell.plan_session_restore
     // (Leap-13) is control+confirmation one step from
     // relaunching the desktop and names the user's apps.
     // All are excluded from `readonly`.
     assert_eq!(
         audit.sensitive_mutating,
         vec![
+            "office.writer_tracked_changes_apply",
+            "office.writer_inspector_remove",
+            "office.writer_external_link_update",
+            "office.writer_bibliography_cite",
+            "office.writer_pdf_options_set",
+            "office.writer_figures_index_insert",
+            "office.writer_autocorrect_add",
+            "office.writer_readability_record",
+            "office.sheets_subtotals_record",
+            "office.sheets_defined_names_record",
+            "office.sheets_consolidation_record",
+            "office.slides_handouts_record",
+            "office.slides_slide_master_record",
+            "office.sheets_print_titles_record",
+            "office.slides_theme_variants_record",
+            "office.sheets_cf_manager_record",
+            "office.writer_cross_refs_record",
+            "office.slides_slide_animation_record",
+            "office.slides_slide_transitions_record",
+            "office.writer_sections_record",
+            "office.writer_footnote_manager_record",
+            "office.writer_doc_properties_record",
+            "office.sheets_dv_manager_record",
+            "office.sheets_data_connections_record",
+            "office.slides_presenter_view_record",
+            "office.writer_master_document_record",
+            "office.slides_custom_shows_record",
+            "office.sheets_sparklines_record",
+            "office.sheets_solver_record",
+            "office.writer_text_boxes_record",
+            "office.writer_equations_record",
+            "office.sheets_array_formulas_record",
+            "mail.pgp_import_key",
             "mail.run_vacation_trigger",
+            "mail.queue_vacation_response",
+            "mail.add_contact",
+            "mail.update_contact",
+            "mail.delete_contact",
+            "mail.smime_cert_import",
+            "mail.smime_cert_remove",
+            "mail.snooze_apply",
+            "mail.contact_merge_apply",
+            "mail.mailbox_import_apply",
+            "mail.retention_apply",
+            "mail.identity_upsert",
+            "mail.focus_batch_apply",
+            "calendar.grant_share",
+            "calendar.revoke_share",
+            "calendar.presence_publish_export",
+            "calendar.add_webcal_subscription",
+            "calendar.remove_webcal_subscription",
+            "calendar.poll_finalize",
+            "calendar.resource_book_apply",
+            "calendar.sharing_apply",
+            "calendar.invitee_create",
+            "calendar.event_attachment_add",
+            "calendar.planner_move_apply",
+            "calendar.reminder_escalation_apply",
+            "calendar.focus_block_apply",
+            "calendar.add_task",
+            "calendar.complete_task",
+            "calendar.delete_task",
+            "calendar.add_journal_entry",
+            "calendar.publish_journal_entry",
+            "calendar.delete_journal_entry",
+            "calendar.presence_set_location",
+            "calendar.presence_add_ooo",
+            "calendar.presence_remove_ooo",
+            "calendar.presence_add_focus",
+            "calendar.presence_remove_focus",
             "calendar.send_invitation",
+            "notes.tag_merge_apply",
             "media.bookmark",
             "backup.plan_restore",
             "backup.plan_bundle_import",
+            "backup.plan_shared_store",
+            "backup.plan_shared_gc",
+            "backup.plan_repair",
             "shell.request_screenshot",
             "shell.plan_session_restore",
             "eventviewer.load",
@@ -625,7 +702,10 @@ fn facade_audit_reports_surface_gaps() {
     let audit = crabby_agent::facade_audit_of(&bad);
     assert_eq!(audit.sensitive_mutating, vec!["x.y"]);
     assert_eq!(audit.host_only_without_confirmation, vec!["x.y"]);
-    assert_eq!(audit.mutating_without_confirmation, vec!["x.y"]);
+    // Host-confirmation-only effectively requires confirmation
+    // (fail-closed), so it is not mutating-without-confirmation;
+    // the incoherence is flagged by the host-only list above.
+    assert!(audit.mutating_without_confirmation.is_empty());
     assert_eq!(audit.empty_descriptions, vec!["x.y"]);
     let _ = std::fs::remove_dir_all(&base);
 }

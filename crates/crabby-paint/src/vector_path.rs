@@ -26,6 +26,12 @@ pub const MAX_FLATTENED_POINTS: usize = 65_536;
 pub const MAX_PATH_COORD: f32 = 65_536.0;
 /// Most pixels a raster boolean may evaluate.
 pub const MAX_BOOLEAN_PIXELS: u64 = 16_777_216;
+/// Edge tests one boolean mask may run
+/// (pixels x flattened points of both paths).
+pub const MAX_BOOLEAN_WORK: u64 = 16_777_216;
+/// Stamp pixel visits one [`stroke_path`] may run
+/// (segments x stamps per segment x stamp bbox area).
+pub const MAX_STROKE_WORK: u64 = 268_435_456;
 
 fn finite_pt(p: (f32, f32)) -> bool {
     p.0.is_finite() && p.1.is_finite() && p.0.abs() <= MAX_PATH_COORD && p.1.abs() <= MAX_PATH_COORD
@@ -150,21 +156,24 @@ impl VectorPath {
     }
 
     /// Path from straight-line polygon points (corner nodes).
-    /// Non-finite/out-of-bound points are dropped; capped.
+    /// An invalid or over-cap point list refuses whole
+    /// (empty path) instead of dropping/truncating points
+    /// and joining neighbours that were never adjacent.
     pub fn from_polygon(points: &[(f32, f32)], closed: bool) -> Self {
+        if points.len() > MAX_PATH_NODES || points.iter().any(|p| !finite_pt(*p)) {
+            return Self::new(closed);
+        }
         Self {
-            nodes: points
-                .iter()
-                .filter(|p| finite_pt(**p))
-                .take(MAX_PATH_NODES)
-                .map(|&p| PathNode::corner(p))
-                .collect(),
+            nodes: points.iter().map(|&p| PathNode::corner(p)).collect(),
             closed,
         }
     }
 
     /// Axis-aligned rectangle path (closed, corner nodes).
     pub fn rectangle(x: f32, y: f32, width: f32, height: f32) -> Self {
+        if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+            return Self::new(true);
+        }
         Self::from_polygon(
             &[
                 (x, y),
@@ -180,14 +189,16 @@ impl VectorPath {
     /// constant), symmetric nodes.
     pub fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Self {
         const K: f32 = 0.552_284_8;
-        let (rx, ry) = (rx.abs(), ry.abs());
+        if ![cx, cy, rx, ry].iter().all(|v| v.is_finite()) || rx < 0.0 || ry < 0.0 {
+            return Self::new(true);
+        }
         let node = |anchor: (f32, f32), hin: (f32, f32), hout: (f32, f32)| PathNode {
             anchor,
             handle_in: hin,
             handle_out: hout,
             kind: NodeKind::Symmetric,
         };
-        Self {
+        let path = Self {
             nodes: vec![
                 node(
                     (cx + rx, cy),
@@ -211,6 +222,11 @@ impl VectorPath {
                 ),
             ],
             closed: true,
+        };
+        if path.is_valid() {
+            path
+        } else {
+            Self::new(true)
         }
     }
 
@@ -245,7 +261,11 @@ impl VectorPath {
             Some(node) => {
                 let dx = to.0 - node.anchor.0;
                 let dy = to.1 - node.anchor.1;
-                *node = node.translated(dx, dy);
+                let candidate = node.translated(dx, dy);
+                if !candidate.is_finite() {
+                    return false;
+                }
+                *node = candidate;
                 true
             }
             None => false,
@@ -260,9 +280,11 @@ impl VectorPath {
         if !finite_pt(to) {
             return false;
         }
-        let Some(node) = self.nodes.get_mut(index) else {
+        let Some(slot) = self.nodes.get_mut(index) else {
             return false;
         };
+        let mut owned = *slot;
+        let node = &mut owned;
         if outgoing {
             node.handle_out = to;
         } else {
@@ -302,6 +324,10 @@ impl VectorPath {
                 }
             }
         }
+        if !owned.is_finite() {
+            return false;
+        }
+        *slot = owned;
         true
     }
 
@@ -324,11 +350,13 @@ impl VectorPath {
         Some((self.nodes[index], self.nodes[(index + 1) % n]))
     }
 
-    /// Point on segment `index` at parameter `t` (0..=1,
-    /// clamped), cubic Bézier through the handles.
+    /// Point on segment `index` at parameter `t` (0..=1),
+    /// cubic Bézier through the handles. `None` out of range.
     pub fn point_on_segment(&self, index: usize, t: f32) -> Option<(f32, f32)> {
+        if !(0.0..=1.0).contains(&t) || !self.is_valid() {
+            return None;
+        }
         let (a, b) = self.segment(index)?;
-        let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
         Some(cubic(a.anchor, a.handle_out, b.handle_in, b.anchor, t))
     }
 
@@ -349,7 +377,7 @@ impl VectorPath {
         let q1 = lerp(p1, p2);
         let q2 = lerp(p2, p3);
         let mid = lerp(q1, q2);
-        if !finite_pt(mid) {
+        if ![p1, p2, p3, q1, q2, mid].iter().all(|p| finite_pt(*p)) {
             return false;
         }
         let n = self.nodes.len();
@@ -366,10 +394,19 @@ impl VectorPath {
     }
 
     /// Flatten to a polyline: `segments_per_curve` samples per
-    /// cubic (clamped 1..=256), total capped. Closed paths do
-    /// not repeat the first point at the end.
+    /// cubic (1..=256; empty out of range), total capped.
+    /// Closed paths do not repeat the first point at the end.
     pub fn flatten(&self, segments_per_curve: u32) -> Vec<(f32, f32)> {
-        let per = segments_per_curve.clamp(1, 256) as usize;
+        if !(1..=256).contains(&segments_per_curve) {
+            return Vec::new();
+        }
+        // Adaptive resolution: a max-size path at the requested
+        // resolution would exceed the point cap and silently
+        // lose its tail (length/fill then describe a different
+        // shape). Scale per-curve samples so the whole path
+        // always fits.
+        let segments = self.segment_count().max(1);
+        let per = (segments_per_curve as usize).min((MAX_FLATTENED_POINTS / segments).max(1));
         let mut out: Vec<(f32, f32)> = Vec::new();
         if self.nodes.is_empty() || !self.is_valid() {
             return out;
@@ -446,47 +483,62 @@ impl VectorPath {
     }
 
     pub fn translated(&self, dx: f32, dy: f32) -> Self {
-        if !dx.is_finite() || !dy.is_finite() {
-            return self.clone();
+        if !dx.is_finite() || !dy.is_finite() || !self.is_valid() {
+            return Self::new(self.closed);
         }
-        Self {
+        let out = Self {
             nodes: self.nodes.iter().map(|n| n.translated(dx, dy)).collect(),
             closed: self.closed,
+        };
+        if out.is_valid() {
+            out
+        } else {
+            Self::new(self.closed)
         }
     }
 
-    /// Scale about `centre` (factors clamped to ±1000, NaN→1).
+    /// Scale about `centre` (factors within ±1000; an
+    /// invalid request or result is the empty path).
     pub fn scaled(&self, centre: (f32, f32), sx: f32, sy: f32) -> Self {
-        let fix = |v: f32| {
-            if v.is_nan() {
-                1.0
-            } else {
-                v.clamp(-1000.0, 1000.0)
-            }
-        };
-        let (sx, sy) = (fix(sx), fix(sy));
-        self.map_points(|p| {
+        if !finite_pt(centre)
+            || !(-1000.0..=1000.0).contains(&sx)
+            || !(-1000.0..=1000.0).contains(&sy)
+            || !self.is_valid()
+        {
+            return Self::new(self.closed);
+        }
+        let out = self.map_points(|p| {
             (
                 centre.0 + (p.0 - centre.0) * sx,
                 centre.1 + (p.1 - centre.1) * sy,
             )
-        })
+        });
+        if out.is_valid() {
+            out
+        } else {
+            Self::new(self.closed)
+        }
     }
 
     /// Rotate about `centre` by `degrees` (screen coords:
     /// positive turns clockwise).
     pub fn rotated(&self, centre: (f32, f32), degrees: f32) -> Self {
-        if !degrees.is_finite() {
-            return self.clone();
+        if !degrees.is_finite() || !finite_pt(centre) || !self.is_valid() {
+            return Self::new(self.closed);
         }
         let (sin, cos) = degrees.to_radians().sin_cos();
-        self.map_points(|p| {
+        let out = self.map_points(|p| {
             let (dx, dy) = (p.0 - centre.0, p.1 - centre.1);
             (
                 centre.0 + dx * cos - dy * sin,
                 centre.1 + dx * sin + dy * cos,
             )
-        })
+        });
+        if out.is_valid() {
+            out
+        } else {
+            Self::new(self.closed)
+        }
     }
 
     fn map_points(&self, f: impl Fn((f32, f32)) -> (f32, f32)) -> Self {
@@ -601,6 +653,14 @@ pub fn clip_polygon_convex(subject: &[(f32, f32)], clip: &[(f32, f32)]) -> Vec<(
     if subject.len() < 3 || clip.len() < 3 {
         return Vec::new();
     }
+    // Charge clip x subject (proof round 8): neither
+    // length was capped, and a subject wholly inside the
+    // clip never grows the output, so the output cap
+    // never fired while ~4.3B side tests ran.
+    const MAX_CLIP_WORK: u64 = 16_777_216;
+    if (subject.len() as u64).saturating_mul(clip.len() as u64) > MAX_CLIP_WORK {
+        return Vec::new();
+    }
     if !subject.iter().chain(clip).all(|p| finite_pt(*p)) {
         return Vec::new();
     }
@@ -665,6 +725,15 @@ pub fn boolean_mask(
     if poly_a.len() < 3 || poly_b.len() < 3 {
         return None;
     }
+    // Product budget: per-pixel point-in-polygon over both
+    // flattened paths. Grid and node caps alone allowed
+    // ~10^12 edge tests.
+    let work = (width as u64 * height as u64)
+        .checked_mul((poly_a.len() + poly_b.len()) as u64)
+        .unwrap_or(u64::MAX);
+    if work > MAX_BOOLEAN_WORK {
+        return None;
+    }
     let mut coverage = vec![0u8; (width * height) as usize];
     for y in 0..height {
         for x in 0..width {
@@ -698,6 +767,14 @@ pub fn fill_path(canvas: &mut Canvas, path: &VectorPath, color: u32, rule: FillR
     let x1 = (max_x.ceil() as i32).min(canvas.width as i32 - 1);
     let y0 = (min_y.floor() as i32).max(0);
     let y1 = (max_y.ceil() as i32).min(canvas.height as i32 - 1);
+    // Bounds area x polygon length work budget, like
+    // boolean_mask: point_in_polygon is linear in the
+    // flattened polygon per pixel (~1e12 tests at caps).
+    let area =
+        (x1 as i64 - x0 as i64 + 1).max(0) as u64 * (y1 as i64 - y0 as i64 + 1).max(0) as u64;
+    if area.saturating_mul(polygon.len() as u64) > MAX_BOOLEAN_WORK {
+        return 0;
+    }
     let mut changed = 0;
     for y in y0..=y1 {
         for x in x0..=x1 {
@@ -715,29 +792,65 @@ pub fn fill_path(canvas: &mut Canvas, path: &VectorPath, color: u32, rule: FillR
 }
 
 /// Stroke a path's flattened polyline with round joins
-/// (canvas line segments). Returns segments drawn.
+/// (canvas line segments). Returns segments drawn (those
+/// intersecting the canvas). Non-finite/out-of-range
+/// width, alpha-0 colour, and work past
+/// [`MAX_STROKE_WORK`] refuse whole: 0, canvas unmutated
+/// (proof17; width was silently sanitised, off-canvas
+/// segments counted as drawn, and the segment x stamp x
+/// bbox product was uncharged).
 pub fn stroke_path(canvas: &mut Canvas, path: &VectorPath, width: f32, color: u32) -> usize {
     if canvas.pixels.len() as u64 != canvas.width as u64 * canvas.height as u64 {
+        return 0;
+    }
+    if !width.is_finite() || width <= 0.0 || width > 512.0 || color >> 24 == 0 {
         return 0;
     }
     let pts = path.flatten(24);
     if pts.len() < 2 {
         return 0;
     }
-    let width = if width.is_nan() {
-        1.0
-    } else {
-        width.clamp(0.5, 512.0)
-    };
-    let mut drawn = 0;
-    for pair in pts.windows(2) {
-        canvas.line_shape(pair[0].0, pair[0].1, pair[1].0, pair[1].1, width, color);
-        drawn += 1;
-    }
+    let mut segments: Vec<((f32, f32), (f32, f32))> =
+        pts.windows(2).map(|pair| (pair[0], pair[1])).collect();
     if path.closed {
-        let last = pts[pts.len() - 1];
-        canvas.line_shape(last.0, last.1, pts[0].0, pts[0].1, width, color);
+        segments.push((pts[pts.len() - 1], pts[0]));
+    }
+    let radius = (width / 2.0).max(0.5) as f64;
+    let (cw, ch) = (canvas.width as f64, canvas.height as f64);
+    // Charge stamps x clipped stamp-bbox area per segment
+    // before mutating (Canvas::stroke steps at
+    // max(0.35*radius, 0.6) along the clipped segment).
+    let stamp_w = (2.0 * radius + 3.0).ceil().min(cw);
+    let stamp_h = (2.0 * radius + 3.0).ceil().min(ch);
+    let stamp_area = stamp_w * stamp_h;
+    let step = (radius * 0.35).max(0.6);
+    let max_clipped =
+        ((cw + 2.0 * radius + 2.0).powi(2) + (ch + 2.0 * radius + 2.0).powi(2)).sqrt();
+    let mut work = 0f64;
+    let mut drawn = 0usize;
+    for &((ax, ay), (bx, by)) in &segments {
+        let (ax, ay, bx, by) = (ax as f64, ay as f64, bx as f64, by as f64);
+        // Segment bbox grown by the radius vs the canvas.
+        if ax.min(bx) - radius > cw
+            || ax.max(bx) + radius < 0.0
+            || ay.min(by) - radius > ch
+            || ay.max(by) + radius < 0.0
+        {
+            continue;
+        }
         drawn += 1;
+        let len = (bx - ax).hypot(by - ay).min(max_clipped);
+        let stamps = (len / step).ceil() + 1.0;
+        work += stamps * stamp_area;
+        if work > MAX_STROKE_WORK as f64 {
+            return 0;
+        }
+    }
+    if drawn == 0 {
+        return 0;
+    }
+    for &((ax, ay), (bx, by)) in &segments {
+        canvas.line_shape(ax, ay, bx, by, width, color);
     }
     drawn
 }
@@ -830,7 +943,8 @@ mod tests {
         let (x0, y0, x1, y1) = rotated.bounds().unwrap();
         assert!((x1 - x0 - 10.0).abs() < 0.01 && (y1 - y0 - 10.0).abs() < 0.01);
         assert_eq!(r.reversed().signed_area(), -r.signed_area());
-        assert_eq!(r.scaled((0.0, 0.0), f32::NAN, 1.0).bounds(), r.bounds());
+        // Invalid scale refuses as the empty path (proof22).
+        assert_eq!(r.scaled((0.0, 0.0), f32::NAN, 1.0).bounds(), None);
     }
 
     #[test]
@@ -843,9 +957,10 @@ mod tests {
         assert!(!path.move_node(5, (0.0, 0.0)));
         assert!(path.remove_node(0).is_some());
         assert!(path.remove_node(0).is_none());
-        // Polygon constructor drops hostile points.
+        // Polygon constructor refuses hostile points whole
+        // (proof22), never drops and joins neighbours.
         let p = VectorPath::from_polygon(&[(0.0, 0.0), (f32::NAN, 1.0), (2.0, 2.0)], false);
-        assert_eq!(p.nodes.len(), 2);
+        assert!(p.nodes.is_empty());
     }
 
     #[test]

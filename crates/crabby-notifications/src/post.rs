@@ -19,7 +19,10 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::model::{sanitize_text, Center, NewNotification, PostOutcome, MAX_TITLE_CHARS};
+use crate::digest::{DigestPolicy, DigestStatus};
+use crate::model::{
+    sanitize_text, Center, DigestOutcome, NewNotification, PostOutcome, MAX_TITLE_CHARS,
+};
 use crate::persist;
 
 pub const COALESCE_WINDOW_SECS: i64 = 60;
@@ -50,7 +53,32 @@ pub fn default_store_path_from(
     if let Some(p) = store_env.filter(|p| !p.as_os_str().is_empty()) {
         return Some(p);
     }
-    let absolute = |p: &PathBuf| p.is_absolute();
+    // A base must be a clean absolute directory spelling:
+    // root alone, `.`/`..` components, doubled/trailing
+    // separators, or control/format/Unicode-whitespace chars
+    // name a different (or disguised) directory than the one
+    // shown, so they are refused, never repaired.
+    let absolute = |p: &PathBuf| {
+        if !p.is_absolute() {
+            return false;
+        }
+        let Some(text) = p.to_str() else {
+            return false;
+        };
+        if text.len() <= 1
+            || text.ends_with('/')
+            || text.ends_with('\\')
+            || text.contains("//")
+            || text.contains("\\\\")
+            || text
+                .chars()
+                .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+            || sanitize_text(text, text.chars().count(), false) != text
+        {
+            return false;
+        }
+        !text.split(['/', '\\']).any(|c| c == "." || c == "..")
+    };
     if let Some(x) = xdg_data_home.filter(absolute) {
         return Some(x.join("crabby/notifications.crabby"));
     }
@@ -74,6 +102,17 @@ pub fn post_coalescing(
                     && n.group_key.as_deref() == Some(group.as_str())
                     && n.title == title
                     && (0..=COALESCE_WINDOW_SECS).contains(&now_unix.saturating_sub(n.created_unix))
+                    // Coalescing replaces in place and resets
+                    // read/snooze: folding into a snoozed item
+                    // un-snoozes it, and folding into an expired
+                    // one resurrects it. Those stack fresh.
+                    && !n.is_snoozed(now_unix)
+                    && !n.is_expired(now_unix)
+                    // Never coalesce across the transient
+                    // boundary: that would either persist
+                    // live-only content or make a persistent
+                    // item vanish from store/history.
+                    && n.transient == new.transient
             });
             if let Some(existing) = hit {
                 new.replaces_id = Some(existing.id);
@@ -123,7 +162,9 @@ pub fn post_to_store(
     new: NewNotification,
     now_unix: i64,
 ) -> Result<PostOutcome, String> {
-    post_to_store_with_offset(store, new, now_unix, crate::schedule::discover_offset_min())
+    let clock = crate::tz::discover_local_clock(None, None)
+        .unwrap_or(crate::tz::LocalClock::FixedOffsetMin(0));
+    post_to_store_with_clock(store, new, now_unix, &clock)
 }
 
 /// Like [`post_to_store`] with an explicit local UTC offset
@@ -133,6 +174,22 @@ pub fn post_to_store_with_offset(
     new: NewNotification,
     now_unix: i64,
     offset_min: i32,
+) -> Result<PostOutcome, String> {
+    post_to_store_with_clock(
+        store,
+        new,
+        now_unix,
+        &crate::tz::LocalClock::FixedOffsetMin(offset_min),
+    )
+}
+
+/// Like [`post_to_store`] with an explicit [`crate::tz::LocalClock`]
+/// (DST-aware zone or fixed offset).
+pub fn post_to_store_with_clock(
+    store: &Path,
+    new: NewNotification,
+    now_unix: i64,
+    clock: &crate::tz::LocalClock,
 ) -> Result<PostOutcome, String> {
     // Serialize load-post-save on the store lock: no
     // cooperating poster/GUI/server can rename the store
@@ -152,7 +209,7 @@ pub fn post_to_store_with_offset(
             Err(e) if persist::store_entry_exists(store) => return Err(e),
             Err(_) => Center::default(),
         };
-        center.set_clock_from_unix(now_unix, offset_min);
+        center.set_clock(now_unix, clock);
         let outcome = post_coalescing(&mut center, new.clone(), now_unix)?;
         if let Some(parent) = store.parent() {
             if !parent.as_os_str().is_empty() {
@@ -172,7 +229,9 @@ pub fn post_to_store_with_offset(
 /// One-line machine-readable summary of a store, for `--summary`
 /// and other lanes' health checks. Counts only, no bodies.
 pub fn store_summary_line(store: &Path, now_unix: i64) -> Result<String, String> {
-    store_summary_line_with_offset(store, now_unix, crate::schedule::discover_offset_min())
+    let clock = crate::tz::discover_local_clock(None, None)
+        .unwrap_or(crate::tz::LocalClock::FixedOffsetMin(0));
+    store_summary_line_with_clock(store, now_unix, &clock)
 }
 
 pub fn store_summary_line_with_offset(
@@ -180,12 +239,24 @@ pub fn store_summary_line_with_offset(
     now_unix: i64,
     offset_min: i32,
 ) -> Result<String, String> {
+    store_summary_line_with_clock(
+        store,
+        now_unix,
+        &crate::tz::LocalClock::FixedOffsetMin(offset_min),
+    )
+}
+
+pub fn store_summary_line_with_clock(
+    store: &Path,
+    now_unix: i64,
+    clock: &crate::tz::LocalClock,
+) -> Result<String, String> {
     let mut center = match persist::load(store) {
         Ok(center) => center,
         Err(e) if persist::store_entry_exists(store) => return Err(e),
         Err(_) => Center::default(),
     };
-    center.set_clock_from_unix(now_unix, offset_min);
+    center.set_clock(now_unix, clock);
     center.expire_due(now_unix);
     Ok(format!(
         "live={} unread={} snoozed={} critical={} history={} focus={}",
@@ -196,6 +267,117 @@ pub fn store_summary_line_with_offset(
         center.history().len(),
         center.effective_focus().tag()
     ))
+}
+
+/// Load-mutate-save against the shared store under the
+/// store lock, with the same corrupt-store refusal and
+/// fingerprint retry as [`post_to_store_with_clock`].
+/// `save` false = read-only (status): the file is never
+/// rewritten, so a status check cannot resurrect pruned
+/// state or touch mtimes other writers watch.
+fn with_store<T>(
+    store: &Path,
+    now_unix: i64,
+    clock: &crate::tz::LocalClock,
+    save: bool,
+    mut f: impl FnMut(&mut Center) -> Result<T, String>,
+) -> Result<T, String> {
+    let _lock = persist::acquire_store_lock(store)?;
+    for _attempt in 0..3 {
+        let before = persist::store_fingerprint(store)?;
+        let mut center = match persist::load(store) {
+            Ok(center) => center,
+            Err(e) if persist::store_entry_exists(store) => return Err(e),
+            Err(_) => Center::default(),
+        };
+        center.set_clock(now_unix, clock);
+        let out = f(&mut center)?;
+        if !save {
+            return Ok(out);
+        }
+        if let Some(parent) = store.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
+        }
+        if persist::store_fingerprint(store)? != before {
+            continue;
+        }
+        persist::save_locked(&center, store)?;
+        return Ok(out);
+    }
+    Err("notification store kept changing under concurrent writers; retry".into())
+}
+
+/// Counts-only digest status of a store (CLI `--digest
+/// status`). Read-only: never rewrites the store.
+pub fn digest_status_in_store(
+    store: &Path,
+    now_unix: i64,
+    clock: &crate::tz::LocalClock,
+) -> Result<DigestStatus, String> {
+    with_store(store, now_unix, clock, false, |center| {
+        Ok(center.digest_status(now_unix))
+    })
+}
+
+/// Flush the digest in a store now (CLI `--digest flush`):
+/// drains the queue into one summary notification in the
+/// same store, under the store lock, so a running GUI
+/// merges the result instead of clobbering it.
+pub fn flush_digest_in_store(
+    store: &Path,
+    now_unix: i64,
+    clock: &crate::tz::LocalClock,
+) -> Result<DigestOutcome, String> {
+    with_store(store, now_unix, clock, true, |center| {
+        Ok(center.deliver_due_digest(now_unix, true))
+    })
+}
+
+/// Replace the digest policy in a store (CLI
+/// `--digest on|off` and the interval/threshold/max-age
+/// flags). Returns the applied (clamped) policy.
+pub fn set_digest_policy_in_store(
+    store: &Path,
+    policy: DigestPolicy,
+    now_unix: i64,
+    clock: &crate::tz::LocalClock,
+) -> Result<DigestPolicy, String> {
+    with_store(store, now_unix, clock, true, |center| {
+        Ok(center.set_digest_policy(policy))
+    })
+}
+
+/// Set one app's digest opt-in/opt-out in a store (CLI
+/// `--digest-opt-out` / `--digest-opt-in`). Returns how
+/// many queued entries the opt-out dropped.
+/// Set one app's sound on/off in the shared store (the
+/// `--sound-off`/`--sound-on` CLI path). Future posts only;
+/// live items keep their recorded decision.
+pub fn set_app_sound_in_store(
+    store: &Path,
+    app_id: &str,
+    enabled: bool,
+    now_unix: i64,
+    clock: &crate::tz::LocalClock,
+) -> Result<(), String> {
+    with_store(store, now_unix, clock, true, |center| {
+        center.set_app_sound(app_id, app_id, enabled)
+    })
+}
+
+pub fn set_app_digest_in_store(
+    store: &Path,
+    app_id: &str,
+    enabled: bool,
+    now_unix: i64,
+    clock: &crate::tz::LocalClock,
+) -> Result<usize, String> {
+    with_store(store, now_unix, clock, true, |center| {
+        center.set_app_digest(app_id, app_id, enabled)
+    })
 }
 
 #[cfg(test)]
@@ -273,29 +455,100 @@ mod tests {
     }
 
     #[test]
-    fn default_store_path_absolute_bases_only_no_cwd() {
+    fn digest_store_status_flush_policy_and_optout() {
+        use crate::model::FocusMode;
+        let dir = std::env::temp_dir().join(format!("crabby-notify-digest-{}", std::process::id()));
+        let store = dir.join("notifications.crabby");
+        let clock = crate::tz::LocalClock::FixedOffsetMin(0);
+        // Seed a DND store with two silenced items.
+        let mut center = Center::default();
+        center.focus = FocusMode::DoNotDisturb;
+        center
+            .post(NewNotification::new("mail", "Mail", "One", "secret"), NOW)
+            .unwrap();
+        center
+            .post(NewNotification::new("chat", "Chat", "Two", ""), NOW)
+            .unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        persist::save(&center, &store).unwrap();
+        let before = std::fs::read(&store).unwrap();
+        let status = digest_status_in_store(&store, NOW, &clock).unwrap();
+        assert_eq!(status.queued, 2);
         assert_eq!(
-            default_store_path_from(
-                Some(PathBuf::from("/tmp/crabby-notify-env.crabby")),
-                None,
-                None
-            ),
-            Some(PathBuf::from("/tmp/crabby-notify-env.crabby"))
+            std::fs::read(&store).unwrap(),
+            before,
+            "status is read-only"
+        );
+        // Opt chat out: queued entry dropped in the store.
+        assert_eq!(
+            set_app_digest_in_store(&store, "chat", false, NOW, &clock).unwrap(),
+            1
         );
         assert_eq!(
-            default_store_path_from(None, Some(PathBuf::from("/xdg-data")), None),
-            Some(PathBuf::from("/xdg-data/crabby/notifications.crabby"))
+            digest_status_in_store(&store, NOW, &clock).unwrap().queued,
+            1
+        );
+        // Retune policy, then flush: summary lands in store.
+        let policy = DigestPolicy {
+            interval_secs: 1800,
+            ..DigestPolicy::default()
+        };
+        assert_eq!(
+            set_digest_policy_in_store(&store, policy, NOW, &clock)
+                .unwrap()
+                .interval_secs,
+            1800
+        );
+        let outcome = flush_digest_in_store(&store, NOW, &clock).unwrap();
+        let (summary, post) = outcome.delivered().expect("flushed");
+        assert_eq!(summary.total, 1);
+        assert!(!post.delivery.is_banner(), "store focus is DND");
+        let back = persist::load(&store).unwrap();
+        assert!(back.digest.is_empty());
+        assert!(back
+            .items()
+            .iter()
+            .any(|n| n.app_id == crate::model::DIGEST_APP_ID));
+        assert!(!back.permission("chat").unwrap().digest);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn default_store_path_absolute_bases_only_no_cwd() {
+        #[cfg(not(windows))]
+        let (env_path, xdg, home) = ("/tmp/crabby-notify-env.crabby", "/xdg-data", "/home/u");
+        #[cfg(windows)]
+        let (env_path, xdg, home) = (
+            r"C:\tmp\crabby-notify-env.crabby",
+            r"C:\xdg-data",
+            r"C:\home\u",
+        );
+        assert_eq!(
+            default_store_path_from(Some(PathBuf::from(env_path)), None, None),
+            Some(PathBuf::from(env_path))
+        );
+        assert_eq!(
+            default_store_path_from(None, Some(PathBuf::from(xdg)), None),
+            Some(
+                PathBuf::from(xdg)
+                    .join("crabby")
+                    .join("notifications.crabby")
+            )
         );
         // Relative XDG ignored; absolute HOME used.
         assert_eq!(
             default_store_path_from(
                 None,
                 Some(PathBuf::from("relative")),
-                Some(PathBuf::from("/home/u"))
+                Some(PathBuf::from(home))
             ),
-            Some(PathBuf::from(
-                "/home/u/.local/share/crabby/notifications.crabby"
-            ))
+            Some(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("crabby")
+                    .join("notifications.crabby")
+            )
         );
         // No absolute base: None, never a cwd-relative path.
         assert_eq!(
@@ -307,5 +560,83 @@ mod tests {
             None
         );
         assert_eq!(default_store_path_from(None, None, None), None);
+    }
+
+    #[test]
+    fn proof25_coalescing_does_not_unsnooze_or_resurrect_expired() {
+        let mut center = Center::default();
+        let first = post_coalescing(
+            &mut center,
+            NewNotification::new("mail", "Mail", "Syncing", "10%").group("job"),
+            NOW,
+        )
+        .unwrap();
+        center.snooze(first.id.unwrap(), 60, NOW).unwrap();
+        let second = post_coalescing(
+            &mut center,
+            NewNotification::new("mail", "Mail", "Syncing", "90%").group("job"),
+            NOW + 30,
+        )
+        .unwrap();
+        assert!(!second.replaced, "snoozed item must not be coalesced into");
+        assert_ne!(second.id, first.id);
+        assert!(center.get(first.id.unwrap()).unwrap().is_snoozed(NOW + 30));
+
+        let mut center = Center::default();
+        let mut expiring = NewNotification::new("mail", "Mail", "Syncing", "10%").group("job");
+        expiring.expires_in_secs = Some(10);
+        let first = post_coalescing(&mut center, expiring, NOW).unwrap();
+        let second = post_coalescing(
+            &mut center,
+            NewNotification::new("mail", "Mail", "Syncing", "90%").group("job"),
+            NOW + 30,
+        )
+        .unwrap();
+        assert!(!second.replaced, "expired item must not be resurrected");
+        assert_ne!(second.id, first.id);
+    }
+}
+
+#[cfg(test)]
+mod proof177_tests {
+    use super::*;
+
+    #[test]
+    #[cfg(not(windows))]
+    fn proof177_store_base_hostile_spellings_refused() {
+        for bad in [
+            "/",
+            "/x/../etc",
+            "/x/./y",
+            "//x",
+            "/x//y",
+            "/x/",
+            "/x\u{a0}y",
+            "/x\u{200b}y",
+            "/x\ty",
+        ] {
+            assert_eq!(
+                default_store_path_from(None, Some(PathBuf::from(bad)), None),
+                None,
+                "XDG {bad:?}"
+            );
+            assert_eq!(
+                default_store_path_from(None, None, Some(PathBuf::from(bad))),
+                None,
+                "HOME {bad:?}"
+            );
+        }
+        // A hostile XDG base falls back to a clean HOME, never to
+        // a repaired spelling of itself.
+        assert_eq!(
+            default_store_path_from(
+                None,
+                Some(PathBuf::from("/x/../etc")),
+                Some(PathBuf::from("/home/u"))
+            ),
+            Some(PathBuf::from(
+                "/home/u/.local/share/crabby/notifications.crabby"
+            ))
+        );
     }
 }

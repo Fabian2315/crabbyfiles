@@ -77,7 +77,7 @@ impl RelativeGeo {
             return Self::new(0, 0, 1000, 1000);
         }
         let rel = |v: i32, origin: i32, span: i32| -> u32 {
-            (((v - origin) as i64 * 1000) / span as i64).clamp(0, 1000) as u32
+            (((i64::from(v) - i64::from(origin)) * 1000) / i64::from(span)).clamp(0, 1000) as u32
         };
         let size = |v: i32, span: i32| -> u32 {
             ((v.max(1) as i64 * 1000) / span as i64).clamp(1, 1000) as u32
@@ -98,20 +98,34 @@ impl RelativeGeo {
         if work_area.w <= 0 || work_area.h <= 0 {
             return work_area;
         }
-        let w = ((work_area.w as i64 * self.w_milli as i64) / 1000) as i32;
-        let h = ((work_area.h as i64 * self.h_milli as i64) / 1000) as i32;
+        // Clamp forged milli values before multiplying:
+        // u32::MAX milli cast through i64 overflowed i32 and
+        // wrapped the rect to the opposite side.
+        let milli = |v: u32| i64::from(v.min(1000));
+        let w = ((i64::from(work_area.w) * milli(self.w_milli)) / 1000) as i32;
+        let h = ((i64::from(work_area.h) * milli(self.h_milli)) / 1000) as i32;
         let w = w.max(MIN_WINDOW_W.min(work_area.w)).min(work_area.w);
         let h = h.max(MIN_WINDOW_H.min(work_area.h)).min(work_area.h);
-        let x = work_area.x + ((work_area.w as i64 * self.x_milli as i64) / 1000) as i32;
-        let y = work_area.y + ((work_area.h as i64 * self.y_milli as i64) / 1000) as i32;
+        let x = work_area
+            .x
+            .saturating_add(((i64::from(work_area.w) * milli(self.x_milli)) / 1000) as i32);
+        let y = work_area
+            .y
+            .saturating_add(((i64::from(work_area.h) * milli(self.y_milli)) / 1000) as i32);
         Geo::new(x, y, w, h).clamped_inside(work_area)
     }
 
     pub fn is_valid(&self) -> bool {
         self.w_milli >= 1
             && self.h_milli >= 1
-            && self.x_milli + self.w_milli <= 1000
-            && self.y_milli + self.h_milli <= 1000
+            && self
+                .x_milli
+                .checked_add(self.w_milli)
+                .is_some_and(|v| v <= 1000)
+            && self
+                .y_milli
+                .checked_add(self.h_milli)
+                .is_some_and(|v| v <= 1000)
     }
 }
 
@@ -370,7 +384,7 @@ impl LayoutWindowState {
             Self::Fullscreen => "Fullscreen",
         }
     }
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Normal => "normal",
             Self::Minimized => "minimized",
@@ -378,7 +392,7 @@ impl LayoutWindowState {
             Self::Fullscreen => "fullscreen",
         }
     }
-    fn parse(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
             "normal" => Some(Self::Normal),
             "minimized" => Some(Self::Minimized),
@@ -1465,11 +1479,14 @@ pub fn apply_plan_to_wm(plan: &RestorePlan, wm: &mut Wm) -> (usize, usize, usize
                 always_on_top,
                 ..
             } => {
-                let Some(ws_id) = wm
-                    .workspaces
-                    .get((*workspace).min(wm.workspaces.len().saturating_sub(1)))
-                    .map(|w| w.id)
-                else {
+                // Out-of-range targets are skips, not clamps
+                // to the last workspace / silent no-ops, and
+                // a failed WM operation is not a "moved".
+                let Some(ws_id) = wm.workspaces.get(*workspace).map(|w| w.id) else {
+                    skips += 1;
+                    continue;
+                };
+                let Some(monitor) = wm.monitors.get(*monitor_index).map(|m| m.id) else {
                     skips += 1;
                     continue;
                 };
@@ -1477,16 +1494,14 @@ pub fn apply_plan_to_wm(plan: &RestorePlan, wm: &mut Wm) -> (usize, usize, usize
                     skips += 1;
                     continue;
                 }
-                if let Some(monitor) = wm.monitors.get(*monitor_index).map(|m| m.id) {
-                    let _ = wm.move_window_to_monitor(*window_id, monitor);
-                }
-                let _ = wm.move_window_to_workspace(*window_id, ws_id);
+                let mut ok = wm.move_window_to_monitor(*window_id, monitor).is_ok();
+                ok &= wm.move_window_to_workspace(*window_id, ws_id).is_ok();
                 match geometry {
                     PlacementGeometry::Snap(zone) => {
-                        let _ = wm.snap(*window_id, *zone);
+                        ok &= wm.snap(*window_id, *zone).is_ok();
                     }
                     PlacementGeometry::Relative(_) => {
-                        let _ = wm.set_floating(*window_id, true);
+                        ok &= wm.set_floating(*window_id, true).is_ok();
                         if let Some(w) = wm.window_mut(*window_id) {
                             w.rect = *target;
                             w.restore_rect = *target;
@@ -1497,8 +1512,12 @@ pub fn apply_plan_to_wm(plan: &RestorePlan, wm: &mut Wm) -> (usize, usize, usize
                     w.sticky = *sticky;
                     w.always_on_top = *always_on_top;
                 }
-                let _ = wm.set_state(*window_id, (*state).into());
-                moved += 1;
+                ok &= wm.set_state(*window_id, (*state).into()).is_ok();
+                if ok {
+                    moved += 1;
+                } else {
+                    skips += 1;
+                }
             }
             RestoreStep::LaunchApp { .. } => launches += 1,
             RestoreStep::Skip { .. } => skips += 1,
@@ -1520,22 +1539,32 @@ fn esc(s: &str) -> String {
 }
 
 fn unesc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    // Decode percent-escapes as BYTES, then interpret the
+    // whole result as UTF-8: pushing each byte as a `char`
+    // turned `%C3%A9` into mojibake, and slicing
+    // `s[i + 1..i + 3]` panicked when the bytes after `%`
+    // ended inside a multi-byte char ("%a\u{e9}").
     let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            // Both bytes are ASCII hex, so the slice is on
+            // char boundaries.
             if let Ok(n) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(n as char);
+                out.push(n);
                 i += 3;
                 continue;
             }
         }
-        let len = s[i..].chars().next().map_or(1, char::len_utf8);
-        out.push_str(&s[i..i + len]);
-        i += len;
+        out.push(bytes[i]);
+        i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn bool_str(b: bool) -> &'static str {
@@ -1616,17 +1645,32 @@ impl LayoutStore {
     /// Save the store atomically (write temp + rename in the
     /// same directory) so a crash cannot truncate layouts.
     pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, self.export_text())?;
-        std::fs::rename(&tmp, path)
+        crate::atomic_write_private(path, self.export_text().as_bytes())
     }
 
     /// Load a store file. Missing file = empty store (first
     /// run); a present-but-invalid file is an error, never a
     /// silent reset.
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
+        // Bounded while reading: an oversized file is an
+        // error, never a whole-file slurp then a cap check.
+        match std::fs::File::open(path) {
+            Ok(mut f) => {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                let read = f
+                    .by_ref()
+                    .take(1024 * 1024 + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                if read > 1024 * 1024 {
+                    return Err(format!(
+                        "{} is too large to be a layout store",
+                        path.display()
+                    ));
+                }
+                let text = String::from_utf8(buf)
+                    .map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
                 let mut store = Self::new();
                 store.import_text(&text, ImportOptions::default())?;
                 Ok(store)
@@ -1957,7 +2001,17 @@ impl LayoutStore {
         }
         for mut layout in prepared {
             if report.replaced.contains(&layout.name) {
-                if let Some(existing) = self.layouts.iter_mut().find(|l| l.name == layout.name) {
+                // Names are unique case-insensitively
+                // everywhere else (`name_taken`, `get_by_name`,
+                // the pre-flight above), so the replace target
+                // must match case-insensitively too: an exact
+                // match here turned importing "work" over
+                // "Work" into a duplicate layout.
+                if let Some(existing) = self
+                    .layouts
+                    .iter_mut()
+                    .find(|l| l.name.eq_ignore_ascii_case(&layout.name))
+                {
                     layout.id = existing.id;
                     *existing = layout;
                     continue;
@@ -2520,5 +2574,93 @@ mod tests {
         std::fs::write(&path, "garbage").unwrap();
         assert!(LayoutStore::load_from_path(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn unesc_percent_before_multibyte_never_panics_and_decodes_utf8() {
+        assert_eq!(unesc("%a\u{e9}"), "%a\u{e9}");
+        // Percent-escaped UTF-8 decodes to one char, not mojibake.
+        assert_eq!(unesc("caf%C3%A9"), "caf\u{e9}");
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_import_replace_case_variant_name_replaces_not_duplicates() {
+        let mut store = LayoutStore::new();
+        let id = store.create("Work", "", Vec::new(), 100).unwrap();
+        let text = store.export_text().replace("Work", "work");
+        let report = store
+            .import_text(
+                &text,
+                ImportOptions {
+                    names: ImportNamePolicy::Replace,
+                    hotkeys: ImportHotkeyPolicy::DropConflicting,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.replaced.len(), 1);
+        assert_eq!(store.len(), 1, "case-variant replace duplicated the layout");
+        assert_eq!(store.get_by_name("WORK").unwrap().id, id, "id retained");
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_forged_relative_geo_no_overflow() {
+        let g = RelativeGeo {
+            x_milli: u32::MAX,
+            y_milli: 0,
+            w_milli: 1,
+            h_milli: 1,
+        };
+        assert!(!g.is_valid());
+        let abs = g.to_absolute(Geo::new(0, 0, 1920, 1080));
+        assert!(abs.x >= 0 && abs.x + abs.w <= 1920, "{abs:?}");
+        let rel = RelativeGeo::from_absolute(
+            Geo::new(i32::MAX, i32::MAX, 100, 100),
+            Geo::new(i32::MIN, i32::MIN, 1920, 1080),
+        );
+        assert!(rel.is_valid(), "{rel:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof7c_tests {
+    use super::*;
+    #[test]
+    fn proof7_apply_plan_out_of_range_targets_are_skips_not_moves() {
+        let mut wm = Wm::new();
+        let ws0 = wm.workspaces[0].id;
+        let mon = wm.monitors[0].id;
+        let a = wm.add_window("Editor", "code", ws0, mon).unwrap();
+        let step = |workspace, monitor_index| RestoreStep::MoveWindow {
+            window_id: a,
+            app_id: "code".into(),
+            workspace,
+            monitor_index,
+            target: Geo::new(0, 0, 800, 600),
+            geometry: PlacementGeometry::Relative(RelativeGeo::new(0, 0, 500, 500)),
+            state: LayoutWindowState::Normal,
+            sticky: false,
+            always_on_top: false,
+        };
+        let plan = RestorePlan {
+            layout_id: 1,
+            layout_name: "x".into(),
+            steps: vec![step(999, 0), step(0, 999)],
+            warnings: Vec::new(),
+        };
+        let (moved, _, skips) = apply_plan_to_wm(&plan, &mut wm);
+        assert_eq!((moved, skips), (0, 2));
+        assert_eq!(wm.window(a).unwrap().workspace, ws0);
     }
 }

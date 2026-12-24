@@ -251,9 +251,51 @@ impl Transform {
     }
 }
 
+/// Pure encoders: input is sensitivity-checked, output is
+/// not (an encoded form of ordinary text is a long blob
+/// that merely looks key-shaped; encoding a secret never
+/// happens because the input check refuses it).
+fn is_encoder(transform: Transform) -> bool {
+    matches!(
+        transform,
+        Transform::Base64Encode
+            | Transform::Base64UrlEncode
+            | Transform::HexEncode
+            | Transform::UrlEncode
+            | Transform::HtmlEscape
+    )
+}
+
+/// Decoders/cleaners: the carrier itself may look
+/// sensitive (a long base64/hex blob, ANSI gibberish), so
+/// the input is not checked; the decoded/cleaned output
+/// is, and a secret assignment coming out refuses.
+fn is_decoder(transform: Transform) -> bool {
+    matches!(
+        transform,
+        Transform::Base64Decode
+            | Transform::Base64UrlDecode
+            | Transform::HexDecode
+            | Transform::UrlDecode
+            | Transform::HtmlUnescape
+            | Transform::StripHtml
+            | Transform::StripAnsiEscapes
+            | Transform::Rot13
+    )
+}
+
 /// Apply to an entry, refusing sensitive entries (see module
 /// docs). Errors name the problem; nothing is mutated.
 pub fn apply(entry: &Entry, transform: Transform) -> Result<String, String> {
+    // Length first: an over-cap forged entry is refused
+    // from its size alone, never sensitivity-scanned
+    // (the error must not be a sensitivity oracle).
+    if entry.text.len() > MAX_TRANSFORM_INPUT_BYTES {
+        return Err(format!(
+            "input exceeds {} KiB transform cap",
+            MAX_TRANSFORM_INPUT_BYTES / 1024
+        ));
+    }
     if entry.sensitive || looks_sensitive(&entry.text) {
         return Err("sensitive entries cannot be transformed".into());
     }
@@ -263,8 +305,11 @@ pub fn apply(entry: &Entry, transform: Transform) -> Result<String, String> {
     // ROT13/reversed) does not look sensitive on the way
     // in, and a single decode must not launder it into a
     // fresh, persistable entry. The refusal names the
-    // transform, never the produced text.
-    if looks_sensitive(&out) {
+    // transform, never the produced text. Pure encoders
+    // are exempt: their input was checked, and an encoded
+    // form of ordinary text is a long blob that merely
+    // looks key-shaped.
+    if !is_encoder(transform) && looks_sensitive(&out) {
         return Err(format!(
             "{} produced sensitive-looking text; refusing",
             transform.name()
@@ -274,10 +319,28 @@ pub fn apply(entry: &Entry, transform: Transform) -> Result<String, String> {
 }
 
 pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
+    // Proof round 2: the raw-text entry point carries the
+    // same privacy rule as `apply`. It previously decoded
+    // base64/hex/ROT13/HTML-entity/URL carriers straight
+    // into a secret assignment and returned it, and would
+    // slugify/snake-case a secret into a form the detector
+    // no longer recognises. Sensitive in, or sensitive
+    // out, refuses; the error names only the transform.
+    // Decoders/cleaners check only the output (their
+    // carrier may itself look key-shaped), encoders only
+    // the input (their output blob merely looks key-shaped).
+    // Length first, as in `apply`: no sensitivity scan
+    // (or oracle) for text too large to transform at all.
     if text.len() > MAX_TRANSFORM_INPUT_BYTES {
         return Err(format!(
             "input exceeds {} KiB transform cap",
             MAX_TRANSFORM_INPUT_BYTES / 1024
+        ));
+    }
+    if !is_decoder(transform) && looks_sensitive(text) {
+        return Err(format!(
+            "{} refused: sensitive text cannot be transformed",
+            transform.name()
         ));
     }
     let out = match transform {
@@ -439,6 +502,28 @@ pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
     if out.is_empty() && !text.trim().is_empty() {
         return Err(format!("{} found nothing to keep", transform.label()));
     }
+    // Word-case transforms of whitespace-only input kept
+    // nothing either; reporting success with an empty
+    // result is the same false-ready as `!!!`.
+    if out.is_empty()
+        && !text.is_empty()
+        && matches!(
+            transform,
+            Transform::Slugify
+                | Transform::SnakeCase
+                | Transform::CamelCase
+                | Transform::PascalCase
+                | Transform::ConstantCase
+        )
+    {
+        return Err(format!("{} found nothing to keep", transform.label()));
+    }
+    if !is_encoder(transform) && looks_sensitive(&out) {
+        return Err(format!(
+            "{} produced sensitive-looking text; refusing",
+            transform.name()
+        ));
+    }
     Ok(out)
 }
 
@@ -487,7 +572,24 @@ pub fn pipeline_spec(steps: &[Transform]) -> String {
 /// how big its output is, whether it changed anything, and a
 /// bounded one-line preview. Previews are only ever built
 /// from non-sensitive text (see `preview_pipeline`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PipelineStepPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipelineStepPreview")
+            .field("transform", &self.transform)
+            .field("label", &self.label)
+            .field("input_bytes", &self.input_bytes)
+            .field("output_bytes", &self.output_bytes)
+            .field("output_chars", &self.output_chars)
+            .field("output_lines", &self.output_lines)
+            .field("changed", &self.changed)
+            .field("preview_bytes", &self.preview.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PipelineStepPreview {
     pub transform: Transform,
     pub label: &'static str,
@@ -504,7 +606,18 @@ pub struct PipelineStepPreview {
 /// Result of a pipeline dry-run: per-step previews plus the
 /// final text. Nothing is mutated or stored; the caller
 /// decides whether to add `output` as a new entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PipelinePreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipelinePreview")
+            .field("steps", &self.steps)
+            .field("output_bytes", &self.output.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PipelinePreview {
     pub steps: Vec<PipelineStepPreview>,
     pub output: String,
@@ -558,8 +671,10 @@ fn run_pipeline(text: &str, steps: &[Transform]) -> Result<PipelinePreview, Stri
         // Every intermediate is checked, not just the final
         // output: a secret that exists only mid-pipeline
         // (base64-decoded, then re-encoded) must not ride a
-        // step preview out of the dry-run.
-        if looks_sensitive(&next) {
+        // step preview out of the dry-run. Encoder steps
+        // are exempt as in apply_text (input was checked;
+        // the blob merely looks key-shaped).
+        if !is_encoder(*step) && looks_sensitive(&next) {
             return Err(format!(
                 "pipeline step {} ({}) produced sensitive-looking text; refusing",
                 index + 1,
@@ -582,7 +697,17 @@ fn run_pipeline(text: &str, steps: &[Transform]) -> Result<PipelinePreview, Stri
 /// audit log, or a persisted entry (e.g. base64-decoding an
 /// encoded token). The refusal names the step, never text.
 pub fn preview_pipeline_text(text: &str, steps: &[Transform]) -> Result<PipelinePreview, String> {
-    if looks_sensitive(text) {
+    // A decoder first step may start from a carrier that
+    // itself looks key-shaped; its output is checked in
+    // run_pipeline, so a decoded secret still refuses at
+    // step 1.
+    if text.len() > MAX_TRANSFORM_INPUT_BYTES {
+        return Err(format!(
+            "input exceeds {} KiB transform cap",
+            MAX_TRANSFORM_INPUT_BYTES / 1024
+        ));
+    }
+    if !steps.first().is_some_and(|step| is_decoder(*step)) && looks_sensitive(text) {
         return Err("sensitive text cannot be pipelined".into());
     }
     run_pipeline(text, steps)
@@ -592,6 +717,12 @@ pub fn preview_pipeline_text(text: &str, steps: &[Transform]) -> Result<Pipeline
 /// refused outright, exactly as in `apply` (re-detected from
 /// the text, never trusting the stored flag alone).
 pub fn preview_pipeline(entry: &Entry, steps: &[Transform]) -> Result<PipelinePreview, String> {
+    if entry.text.len() > MAX_TRANSFORM_INPUT_BYTES {
+        return Err(format!(
+            "input exceeds {} KiB transform cap",
+            MAX_TRANSFORM_INPUT_BYTES / 1024
+        ));
+    }
     if entry.sensitive || looks_sensitive(&entry.text) {
         return Err("sensitive entries cannot be transformed".into());
     }
@@ -717,7 +848,8 @@ fn strip_ansi(text: &str) -> String {
             '\u{1b}' => {
                 match chars.get(i + 1) {
                     Some('[') => i = skip_csi(&chars, i + 2),
-                    Some(']') => i = skip_osc(&chars, i + 2),
+                    // OSC/DCS/SOS/PM/APC string sequences.
+                    Some(']' | 'P' | 'X' | '^' | '_') => i = skip_osc(&chars, i + 2),
                     // nF sequences: intermediates 0x20..=0x2F
                     // then a final 0x30..=0x7E (e.g. ESC ( B
                     // charset select); Fe/Fs: one byte
@@ -739,7 +871,7 @@ fn strip_ansi(text: &str) -> String {
                 }
             }
             '\u{9b}' => i = skip_csi(&chars, i + 1),
-            '\u{9d}' => i = skip_osc(&chars, i + 1),
+            '\u{9d}' | '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => i = skip_osc(&chars, i + 1),
             c => {
                 out.push(c);
                 i += 1;
@@ -893,25 +1025,32 @@ fn strip_html(text: &str) -> String {
             // ASCII-lowercasing preserves byte length.
             let tag = text[i + 1..j].trim_start().to_ascii_lowercase();
             i = j + 1;
-            // Drop script/style bodies entirely.
+            // Drop script/style bodies entirely. Tag-name
+            // boundaries include CR and form feed (HTML tag
+            // whitespace), and a fake close (`</scriptx>`)
+            // inside the body does not end the drop.
             for name in ["script", "style"] {
-                if tag == name
-                    || tag.starts_with(&format!("{name} "))
-                    || tag.starts_with(&format!("{name}\t"))
-                    || tag.starts_with(&format!("{name}\n"))
-                    || tag.starts_with(&format!("{name}/"))
-                {
+                let is_drop_tag = tag == name
+                    || tag.strip_prefix(name).is_some_and(|rest| {
+                        rest.starts_with([' ', '\t', '\n', '\r', '\u{c}', '/'])
+                    });
+                if is_drop_tag {
                     let close = format!("</{name}");
-                    match find_ci(&bytes[i..], &close) {
-                        Some(end) => {
-                            i += end;
-                            if let Some(gt) = bytes[i..].iter().position(|&b| b == b'>') {
-                                i += gt + 1;
-                            } else {
-                                i = bytes.len();
-                            }
+                    let mut search = i;
+                    i = bytes.len();
+                    while let Some(end) = find_ci(&bytes[search..], &close) {
+                        let at = search + end;
+                        let after = bytes.get(at + close.len());
+                        if after.is_none_or(|b| {
+                            matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'/' | b'>')
+                        }) {
+                            i = match bytes[at..].iter().position(|&b| b == b'>') {
+                                Some(gt) => at + gt + 1,
+                                None => bytes.len(),
+                            };
+                            break;
                         }
-                        None => i = bytes.len(),
+                        search = at + close.len();
                     }
                 }
             }
@@ -1364,6 +1503,61 @@ fn json_peek(bytes: &[u8], pos: usize) -> Result<u8, String> {
         .ok_or_else(|| "unexpected end of JSON input".to_string())
 }
 
+/// Decode a raw JSON string token (including quotes) for
+/// duplicate-key comparison. Invalid escapes were already
+/// refused by `json_string`; undecodable units compare as
+/// their raw spelling.
+fn decode_json_key(raw: &str) -> String {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|r| r.strip_suffix('"'))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                let unit = u32::from_str_radix(&hex, 16).unwrap_or(0xfffd);
+                if (0xd800..0xdc00).contains(&unit) {
+                    // High surrogate: try to pair.
+                    let rest: String = chars.by_ref().take(6).collect();
+                    if let Some(low_hex) = rest.strip_prefix("\\u") {
+                        let low = u32::from_str_radix(low_hex, 16).unwrap_or(0);
+                        if (0xdc00..0xe000).contains(&low) {
+                            let cp = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
+                            out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                            continue;
+                        }
+                    }
+                    out.push('\u{fffd}');
+                    out.push_str(&rest);
+                } else {
+                    out.push(char::from_u32(unit).unwrap_or('\u{fffd}'));
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 fn json_value(bytes: &[u8], pos: &mut usize, depth: usize, out: &mut String) -> Result<(), String> {
     if depth > JSON_MAX_DEPTH {
         return Err(format!("JSON nested deeper than {JSON_MAX_DEPTH} levels"));
@@ -1378,12 +1572,23 @@ fn json_value(bytes: &[u8], pos: &mut usize, depth: usize, out: &mut String) -> 
                 out.push('}');
                 return Ok(());
             }
+            let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
             loop {
                 json_skip_ws(bytes, pos);
                 if json_peek(bytes, *pos)? != b'"' {
                     return Err("object key must be a string".into());
                 }
+                // Duplicate keys are refused: pretty/minify
+                // have no duplicate-count signal, so keeping
+                // both (or either) would silently preserve
+                // an ambiguous document. Keys compare
+                // decoded (`"a"` vs `"\u0061"`).
+                let key_start = out.len();
                 json_string(bytes, pos, out)?;
+                let raw_key = out[key_start..].to_string();
+                if !seen_keys.insert(decode_json_key(&raw_key)) {
+                    return Err("duplicate object key in JSON".into());
+                }
                 json_skip_ws(bytes, pos);
                 if json_peek(bytes, *pos)? != b':' {
                     return Err("expected ':' after object key".into());
@@ -1572,6 +1777,9 @@ pub fn hex_encode(data: &[u8]) -> String {
 /// trimmed; embedded whitespace, separators, and `0x` prefixes
 /// are refused as ambiguous rather than guessed at.
 pub fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
+    if text.len() > MAX_TRANSFORM_INPUT_BYTES {
+        return Err("hex input exceeds the transform cap".into());
+    }
     let t = text.trim();
     if t.is_empty() {
         return Err("empty hex input".into());
@@ -1657,7 +1865,16 @@ fn b64_val(b: u8, url_safe: bool) -> Result<u32, String> {
 /// (canonical encoding), so "Zg=a", "=Zg=" and "Zh==" are
 /// refused instead of silently reinterpreted.
 fn base64_decode_inner(text: &str, url_safe: bool) -> Result<Vec<u8>, String> {
-    let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if text.len() > MAX_TRANSFORM_INPUT_BYTES {
+        return Err("base64 input exceeds the transform cap".into());
+    }
+    // Strict: embedded whitespace is refused, not
+    // filtered (hex_decode refuses "12 34" the same way);
+    // callers trim outer whitespace before decoding.
+    if text.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err("base64 input contains whitespace".into());
+    }
+    let clean: Vec<u8> = text.bytes().collect();
     if clean.is_empty() {
         // Empty input is an error, not an empty success
         // (hex_decode already refuses it; agree with it).
@@ -2317,7 +2534,7 @@ mod tests {
         assert!(preview_pipeline(&entry, &[Transform::Uppercase]).is_err());
         // A secret that only appears mid-pipeline (decoded,
         // then would be re-encoded) is refused at that step.
-        let encoded = apply_text("token=abc", Transform::Base64Encode).unwrap();
+        let encoded = base64_encode("token=abc".as_bytes());
         let err = preview_pipeline_text(
             &encoded,
             &[Transform::Base64Decode, Transform::Base64Encode],
@@ -2396,10 +2613,7 @@ mod proof_tests {
                 "<p >ghp_</p >123456789".to_string(),
                 Transform::StripHtml,
             ),
-            (
-                apply_text(SECRET, Transform::Rot13).unwrap(),
-                Transform::Rot13,
-            ),
+            ("tuc_123456789".to_string(), Transform::Rot13),
             (
                 // ReverseLines of a two-line secret carrier:
                 // neither line alone looks sensitive, the
@@ -2409,10 +2623,10 @@ mod proof_tests {
             ),
         ];
         for (encoded, transform) in cases {
-            assert!(
-                !looks_sensitive(&encoded),
-                "fixture must start non-sensitive: {encoded:?}"
-            );
+            // Proof round 2 catches some carriers at input
+            // (encoded assignments, escaped prefixes); the
+            // rest are caught by the output check. Either
+            // way the secret must not come back.
             let result = apply(&entry(&encoded), transform);
             assert!(
                 result.is_err(),
@@ -2574,7 +2788,10 @@ mod proof_tests {
             let text: String = (0..len)
                 .map(|_| alphabet[(rng() as usize) % alphabet.len()] as char)
                 .collect();
-            if text.trim().is_empty() {
+            if text.trim().is_empty() || looks_sensitive(&text) {
+                // Round-trips are a property of ordinary
+                // text; sensitive-looking text is refused
+                // by design (proof round 2).
                 continue;
             }
             let encoded = apply_text(&text, Transform::Base64Encode).unwrap();

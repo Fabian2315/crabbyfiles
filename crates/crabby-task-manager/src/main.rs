@@ -47,17 +47,18 @@
 //! CRABBY_TM_RENDER_STATE=a11y-focus renders keyboard focus on
 //! End task for screenshot QA. =startup renders the Startup tab
 //! with sample XDG entries and =startup-macos with sample
-//! LaunchAgents, labelled as sample data in the status line
+//! LaunchAgents and LaunchDaemons, labelled as sample data
 //! (the live tab scans the real autostart directories);
 //! =startup-empty renders a supported scan with no entries.
 //!
 //! The Startup tab lists login autostart apps: Linux XDG
 //! `.desktop` files (user entries shadowing system ones,
 //! Enable/Disable writing the user override — never editing a
-//! system file) and macOS LaunchAgents (only the user's own
+//! system file), macOS LaunchAgents (only the user's own
 //! plists toggle, via the `Disabled` key; system agents are
-//! read-only). Windows has no startup backend yet and the tab
-//! says so instead of showing an empty list.
+//! read-only) beside read-only LaunchDaemons, and Windows
+//! Startup folders (user folder toggles via its `Disabled`
+//! subfolder; common entries read-only).
 //!
 //! The Processes tab has a Tree toggle (Alt+T): rows group by
 //! ppid with indentation, triangle expanders collapse/expand a
@@ -883,7 +884,14 @@ impl App {
             self.status = tr(self.locale, "select_process_first").into();
             return;
         };
-        if let Err(e) = kill_guard(pid, std::process::id()) {
+        // Row-aware guard: protected kernel/system and
+        // Windows critical processes refuse here, before the
+        // confirmation arms, not as a failed taskkill later.
+        let guard = match self.selected_row() {
+            Some(row) => kill_guard_row(row, std::process::id()),
+            None => kill_guard(pid, std::process::id()),
+        };
+        if let Err(e) = guard {
             self.status = e;
             self.confirm = None;
             return;
@@ -2481,8 +2489,9 @@ fn register_hits(
                 rect,
                 format!("startup:{}", entry.id),
                 HitMeta::button(format!(
-                    "{}, {}, {} source{}",
+                    "{}, {}, {}, {} source{}",
                     entry.name,
+                    entry.kind.label(),
                     entry.status.label(),
                     entry.source.label(),
                     entry
@@ -4580,12 +4589,22 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 StartupKind::LaunchAgent => {
                     format!("{} (same label)", entry.source.label())
                 }
+                StartupKind::LaunchDaemon => "LaunchDaemon".to_string(),
                 StartupKind::WindowsStartupFolder => {
                     format!("{} (Startup folder)", entry.source.label())
                 }
+                StartupKind::WindowsRegistryRun => windows_registry_scope_of(entry)
+                    .map(|scope| scope.label().to_string())
+                    .unwrap_or_else(|| entry.source.label().to_string()),
             }
         } else {
-            entry.source.label().to_string()
+            match entry.kind {
+                StartupKind::LaunchDaemon => "LaunchDaemon".to_string(),
+                StartupKind::WindowsRegistryRun => windows_registry_scope_of(entry)
+                    .map(|scope| scope.label().to_string())
+                    .unwrap_or_else(|| entry.source.label().to_string()),
+                _ => entry.source.label().to_string(),
+            }
         };
         text.draw(
             p,
@@ -4903,15 +4922,18 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     if app.tab == TabChoice::Startup {
         let detail = match app.selected_startup() {
             Some(e) => format!(
-                "{}  ·  {}  ·  {} source{}  ·  {}  ·  {}",
+                "{}  ·  {}  ·  {}  ·  {} source{}  ·  {}  ·  {}",
                 e.name,
+                e.kind.label(),
                 e.status.label(),
                 e.source.label(),
                 if e.overrides_system {
                     match e.kind {
                         StartupKind::XdgDesktop => " (shadows system entry)",
                         StartupKind::LaunchAgent => " (same label as a system agent)",
+                        StartupKind::LaunchDaemon => " (same label as a system entry)",
                         StartupKind::WindowsStartupFolder => " (same name in both Startup folders)",
+                        StartupKind::WindowsRegistryRun => " (same name in another Run scope)",
                     }
                 } else {
                     ""
@@ -4921,8 +4943,9 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             ),
             None => match app.startup.kind {
                 StartupKind::XdgDesktop => "Select a startup app to enable or disable it. Disabling a system app writes a user override; the system file is never edited.".to_string(),
-                StartupKind::LaunchAgent => "Select a LaunchAgent to enable or disable it. Only your own agents can change; system agents are read-only here.".to_string(),
-                StartupKind::WindowsStartupFolder => "Select a Startup-folder app to enable or disable it. Only your own folder toggles (moved to/from Disabled); common entries are read-only.".to_string(),
+                StartupKind::LaunchAgent => "Select a LaunchAgent to enable or disable it. Only your own agents can change; system agents and LaunchDaemons are read-only here.".to_string(),
+                StartupKind::LaunchDaemon => "LaunchDaemons run at boot and are read-only here; changing one needs administrator rights.".to_string(),
+                StartupKind::WindowsStartupFolder | StartupKind::WindowsRegistryRun => "Select a startup app to enable or disable it. Your Startup folder and HKCU Run entries toggle; common-folder, HKLM and RunOnce entries are read-only.".to_string(),
             },
         };
         text.draw(
@@ -4936,11 +4959,24 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let hint = if !app.status.is_empty() {
             app.status.clone()
         } else if app.selected_startup().is_some_and(|e| !e.can_toggle()) {
-            match app.startup.kind {
-                StartupKind::WindowsStartupFolder => {
-                    "Common Startup-folder entries are read-only here · F5 refreshes".to_string()
+            if app
+                .selected_startup()
+                .is_some_and(|e| e.kind == StartupKind::LaunchDaemon)
+            {
+                "LaunchDaemons are read-only here (administrator-owned, boot-time) · F5 refreshes"
+                    .to_string()
+            } else {
+                match app.selected_startup().map(|e| e.kind) {
+                    Some(StartupKind::WindowsStartupFolder) => {
+                        "Common Startup-folder entries are read-only here · F5 refreshes"
+                            .to_string()
+                    }
+                    Some(StartupKind::WindowsRegistryRun) => {
+                        "HKLM and RunOnce registry entries are read-only here · F5 refreshes"
+                            .to_string()
+                    }
+                    _ => "System LaunchAgents are read-only here · F5 refreshes".to_string(),
                 }
-                _ => "System LaunchAgents are read-only here · F5 refreshes".to_string(),
             }
         } else {
             "Changes take effect at next login · F5 refreshes".to_string()
@@ -5449,8 +5485,9 @@ fn sample_windows_startup() -> StartupScan {
         StartupEntry {
             id: id.into(),
             name: name.into(),
-            exec: path.into(),
-            comment: "Shortcut (.lnk) — target not resolved".into(),
+            // Resolved .lnk target, as the real scan reports it.
+            exec: format!("C:\\Program Files\\{name}\\{}.exe", name.replace(' ', "")),
+            comment: "Shortcut (.lnk)".into(),
             icon: String::new(),
             status,
             source,
@@ -5461,6 +5498,28 @@ fn sample_windows_startup() -> StartupScan {
             not_show_in: Vec::new(),
         }
     };
+    let reg = |id: &str,
+               name: &str,
+               comment: &str,
+               source: StartupSource,
+               status: StartupStatus,
+               path: &str| StartupEntry {
+        id: id.into(),
+        name: name.into(),
+        exec: format!(
+            "\"C:\\Program Files\\{name}\\{}.exe\" /background",
+            name.replace(' ', "")
+        ),
+        comment: comment.into(),
+        icon: String::new(),
+        status,
+        source,
+        kind: StartupKind::WindowsRegistryRun,
+        path: path.into(),
+        overrides_system: false,
+        only_show_in: Vec::new(),
+        not_show_in: Vec::new(),
+    };
     StartupScan {
         entries: vec![
             mk("user:enabled:Sync Thing.lnk", "Sync Thing", StartupSource::User, StartupStatus::Enabled,
@@ -5469,10 +5528,22 @@ fn sample_windows_startup() -> StartupScan {
                "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\Disabled\\Old Updater.lnk"),
             mk("common:enabled:Team Chat.lnk", "Team Chat", StartupSource::Common, StartupStatus::Enabled,
                "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\Team Chat.lnk"),
+            reg("registry:hkcu-run:Notes Sync", "Notes Sync", "HKCU Run",
+                StartupSource::User, StartupStatus::Enabled,
+                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Notes Sync"),
+            reg("registry:hklm-run:Vendor Agent", "Vendor Agent",
+                "HKLM Run · disabled in StartupApproved · read-only: machine-wide Run entries are read-only here",
+                StartupSource::Machine, StartupStatus::Disabled,
+                "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Vendor Agent"),
+            reg("registry:hkcu-runonce:Setup Finish", "Setup Finish",
+                "HKCU RunOnce · read-only: RunOnce entries run once at next logon",
+                StartupSource::User, StartupStatus::Enabled,
+                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce\\Setup Finish"),
         ],
         kind: StartupKind::WindowsStartupFolder,
         user_dir: "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup".into(),
         system_dirs: vec!["C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup".into()],
+        daemon_dirs: Vec::new(),
         supported: true,
         note: None,
     }
@@ -5724,7 +5795,7 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                     StartupSource::User => {
                         std::path::PathBuf::from("/home/user/.config/autostart").join(id)
                     }
-                    StartupSource::System | StartupSource::Common => {
+                    StartupSource::System | StartupSource::Common | StartupSource::Machine => {
                         std::path::PathBuf::from("/etc/xdg/autostart").join(id)
                     }
                 },
@@ -5791,6 +5862,7 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                 ],
                 user_dir: "/home/user/.config/autostart".into(),
                 system_dirs: vec!["/etc/xdg/autostart".into()],
+                daemon_dirs: Vec::new(),
                 supported: true,
                 note: None,
             };
@@ -5801,9 +5873,9 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                     .into();
         }
         Some("startup-macos") => {
-            // Sample LaunchAgents for screenshot QA, labelled as
-            // sample data; the live tab scans the real
-            // LaunchAgents folders on macOS.
+            // Sample LaunchAgents + LaunchDaemons for screenshot
+            // QA, labelled as sample data; the live tab scans
+            // the real launchd folders on macOS.
             app.tab = TabChoice::Startup;
             let agent = |label: &str,
                          comment: &str,
@@ -5813,7 +5885,9 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                          same_label: bool| {
                 let dir = match source {
                     StartupSource::User => "/Users/user/Library/LaunchAgents",
-                    StartupSource::System | StartupSource::Common => "/Library/LaunchAgents",
+                    StartupSource::System | StartupSource::Common | StartupSource::Machine => {
+                        "/Library/LaunchAgents"
+                    }
                 };
                 let path = std::path::PathBuf::from(dir).join(format!("{label}.plist"));
                 StartupEntry {
@@ -5874,21 +5948,54 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                         StartupStatus::Enabled,
                         false,
                     ),
+                    StartupEntry {
+                        id: "/Library/LaunchDaemons/com.example.vpn-helper.plist".into(),
+                        name: "com.example.vpn-helper".into(),
+                        comment: "runs at boot · as root · kept alive".into(),
+                        exec: "/Library/PrivilegedHelperTools/com.example.vpn-helper".into(),
+                        icon: String::new(),
+                        path: "/Library/LaunchDaemons/com.example.vpn-helper.plist".into(),
+                        source: StartupSource::System,
+                        kind: StartupKind::LaunchDaemon,
+                        status: StartupStatus::Enabled,
+                        overrides_system: false,
+                        only_show_in: Vec::new(),
+                        not_show_in: Vec::new(),
+                    },
+                    StartupEntry {
+                        id: "/Library/LaunchDaemons/com.example.backup-agent.plist".into(),
+                        name: "com.example.backup-agent".into(),
+                        comment: "on a calendar schedule · as user _backup".into(),
+                        exec: "/usr/local/libexec/backup-agent --scheduled".into(),
+                        icon: String::new(),
+                        path: "/Library/LaunchDaemons/com.example.backup-agent.plist".into(),
+                        source: StartupSource::System,
+                        kind: StartupKind::LaunchDaemon,
+                        status: StartupStatus::Disabled,
+                        overrides_system: false,
+                        only_show_in: Vec::new(),
+                        not_show_in: Vec::new(),
+                    },
                 ],
                 user_dir: "/Users/user/Library/LaunchAgents".into(),
                 system_dirs: vec![
                     "/Library/LaunchAgents".into(),
                     "/System/Library/LaunchAgents".into(),
                 ],
+                daemon_dirs: vec![
+                    "/Library/LaunchDaemons".into(),
+                    "/System/Library/LaunchDaemons".into(),
+                ],
                 supported: true,
                 note: Some("1 plist skipped (binary, oversized or unreadable)".into()),
             };
-            // Select the system agent so the read-only footer and
+            // Select the daemon so the read-only footer and
             // disabled toggle are part of the shot.
-            app.startup_selected = Some("/Library/LaunchAgents/com.example.updates.plist".into());
+            app.startup_selected =
+                Some("/Library/LaunchDaemons/com.example.vpn-helper.plist".into());
             app.startup_scroll = 0;
             app.status =
-                "Sample LaunchAgents (screenshot state) — the live tab scans your LaunchAgents folders."
+                "Sample LaunchAgents and LaunchDaemons (screenshot state) — the live tab scans the real launchd folders."
                     .into();
         }
         Some("startup-empty") => {
@@ -5902,6 +6009,7 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                 kind: StartupKind::XdgDesktop,
                 user_dir: "/home/user/.config/autostart".into(),
                 system_dirs: vec!["/etc/xdg/autostart".into()],
+                daemon_dirs: Vec::new(),
                 supported: true,
                 note: None,
             };
@@ -5970,7 +6078,7 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
             app.startup = sample_windows_startup();
             app.startup_selected = app.startup.entries.first().map(|e| e.id.clone());
             app.startup_scroll = 0;
-            app.status = "Sample Windows Startup-folder entries (screenshot state) — the live tab scans the real Startup folders on Windows.".into();
+            app.status = "Sample Windows Startup-folder and registry Run entries (screenshot state) — the live tab scans the real folders and Run keys on Windows.".into();
         }
         Some("no-selection") => {
             // Guard prompt: an action with nothing selected
@@ -6707,10 +6815,12 @@ mod tests {
         // Arm: confirmation lists count + names, nothing killed.
         app.select(10);
         let mut calls: Vec<u32> = Vec::new();
-        assert!(!app.request_end_tree_with(KillSignal::Term, &mut |identity, _| {
-            calls.push(identity.pid);
-            Ok(String::new())
-        }));
+        assert!(
+            !app.request_end_tree_with(KillSignal::Term, &mut |identity, _| {
+                calls.push(identity.pid);
+                Ok(String::new())
+            })
+        );
         assert!(calls.is_empty());
         assert_eq!(
             app.confirm,
@@ -7111,9 +7221,15 @@ mod tests {
         assert_eq!(tr(app.locale, "processes"), "Processus");
         apply_render_state(&mut app, Some("startup-windows"));
         assert_eq!(app.startup.kind, StartupKind::WindowsStartupFolder);
-        assert_eq!(app.startup.entries.len(), 3);
+        assert_eq!(app.startup.entries.len(), 6);
         assert!(app.startup.entries[0].can_toggle());
         assert!(!app.startup.entries[2].can_toggle(), "common is read-only");
+        assert!(app.startup.entries[3].can_toggle(), "HKCU Run toggles");
+        assert!(
+            !app.startup.entries[4].can_toggle(),
+            "HKLM Run is read-only"
+        );
+        assert!(!app.startup.entries[5].can_toggle(), "RunOnce is read-only");
         // Export never overwrites: two exports, four files.
         let dir = std::env::temp_dir().join(format!("crabby-tm-export-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

@@ -139,7 +139,19 @@ impl PasteRisk {
 }
 
 /// One thing the user should know before pasting.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PasteWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasteWarning")
+            .field("code", &self.code)
+            .field("message_bytes", &self.message.len())
+            .field("risk", &self.risk)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PasteWarning {
     /// Stable machine-readable code for UI/tests.
     pub code: &'static str,
@@ -150,7 +162,24 @@ pub struct PasteWarning {
 /// A paste plan: what to paste instead, what changed, and
 /// what to warn about. `suggested_text` is empty when the
 /// plan is blocked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PastePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PastePlan")
+            .field("target", &self.target)
+            .field("original_chars", &self.original_chars)
+            .field("original_lines", &self.original_lines)
+            .field("suggested_bytes", &self.suggested_text.len())
+            .field("changed", &self.changed)
+            .field("risk", &self.risk)
+            .field("warnings", &self.warnings.len())
+            .field("steps", &self.steps)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PastePlan {
     pub target: PasteTarget,
     pub original_chars: usize,
@@ -229,9 +258,12 @@ pub fn strip_ansi_escapes(text: &str) -> (String, usize) {
                         }
                     }
                 }
-                Some(']') => {
+                Some(']' | 'P' | 'X' | '^' | '_') => {
                     chars.next();
-                    // OSC: until BEL or ST (ESC \).
+                    // OSC/DCS/SOS/PM/APC string sequences:
+                    // until BEL or ST (ESC \). The payload
+                    // is terminal-directed data, never text
+                    // to keep in the cleaned output.
                     let mut prev = '\0';
                     for next in chars.by_ref() {
                         if next == '\u{7}' || (prev == '\u{1b}' && next == '\\') {
@@ -334,10 +366,452 @@ fn escape_html(text: &str) -> String {
     out
 }
 
+/// Is this command word (possibly path-qualified,
+/// `/usr/bin/python3.11`) a shell/interpreter that would
+/// execute whatever arrives on stdin? Versioned
+/// interpreter names (`python3.11`, `ruby3.2`, `php8.2`)
+/// count; a bare stem glued to prose does not.
+fn is_shell_word(word: &str) -> bool {
+    let base = word
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '(' | ')' | ';' | '&'))
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    is_shell_base(base)
+}
+
+/// Is `base` (already reduced to the final path
+/// component, with no trimming left to apply) a
+/// shell/interpreter name?
+fn is_shell_base(base: &str) -> bool {
+    const SHELLS: &[&str] = &[
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ash",
+        "ksh",
+        "mksh",
+        "csh",
+        "tcsh",
+        "fish",
+        "yash",
+        "elvish",
+        "nu",
+        "nushell",
+        "xonsh",
+        "pwsh",
+        "powershell",
+        "python",
+        "python3",
+        "perl",
+        "ruby",
+        "node",
+        "deno",
+        "bun",
+        "php",
+        "lua",
+        "tclsh",
+        "wish",
+        "Rscript",
+        "groovy",
+        "hush",
+    ];
+    if SHELLS.contains(&base) {
+        return true;
+    }
+    // Versioned interpreter: stem + digit-led version.
+    ["python", "ruby", "perl", "php", "node", "lua", "tclsh"]
+        .iter()
+        .any(|stem| {
+            base.strip_prefix(stem).is_some_and(|version| {
+                version.starts_with(|c: char| c.is_ascii_digit())
+                    && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+            })
+        })
+}
+
+/// Command-position words of `rest`, with wrapper
+/// prefixes peeled: `sudo`/`env`/`command`/`busybox`
+/// (plus their flags and `VAR=value` assignments) do not
+/// change what ultimately executes the piped input, so
+/// `| sudo -E bash`, `| env FOO=1 bash`,
+/// `| command bash` and `| busybox sh` all resolve to
+/// the shell. Returns the first real command word.
+fn piped_command(rest: &str) -> Option<&str> {
+    let mut words = rest.split_whitespace().peekable();
+    // Bounded peeling: wrappers nest only so deep.
+    for _ in 0..8 {
+        let word = words.next()?;
+        let base = word
+            .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '(' | ')' | ';' | '&'))
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        match base {
+            "sudo" | "env" | "command" | "exec" | "nohup" => {
+                // Skip flags (and the argument of flags
+                // that take one) and assignments.
+                while let Some(next) = words.peek() {
+                    let next = *next;
+                    if next == "--" {
+                        words.next();
+                        break;
+                    } else if next.starts_with('-') && next.len() > 1 {
+                        // `command -v`/`-V` only looks the
+                        // command up; nothing executes.
+                        if base == "command"
+                            && (next.contains('v') || next.contains('V'))
+                            && !next.starts_with("--")
+                        {
+                            return None;
+                        }
+                        words.next();
+                        // Flags taking a separate argument:
+                        // sudo -u user, env -u NAME, …
+                        if matches!(
+                            next,
+                            "-u" | "-g"
+                                | "-p"
+                                | "-h"
+                                | "-C"
+                                | "-T"
+                                | "-D"
+                                | "--user"
+                                | "--group"
+                                | "--prompt"
+                                | "--host"
+                                | "--chdir"
+                                | "--unset"
+                        ) {
+                            words.next();
+                        }
+                    } else if next.contains('=')
+                        && next.split('=').next().is_some_and(|name| {
+                            !name.is_empty()
+                                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        })
+                    {
+                        words.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            // `busybox sh`: the applet name is the command.
+            "busybox" => return words.next(),
+            _ => {
+                // A leading `VAR=value` assignment prefix
+                // (`| FOO=1 bash`) is not the command.
+                if word.contains('=')
+                    && word.split('=').next().is_some_and(|name| {
+                        !name.is_empty()
+                            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    })
+                {
+                    continue;
+                }
+                return Some(word);
+            }
+        }
+    }
+    None
+}
+
+/// True when text pipes into a shell/interpreter:
+/// `| sh`, `|  sh`, `|\tsh`, `| /bin/sh`, `| zsh`,
+/// `| python3`, `| sudo bash`, `| env bash`,
+/// `| pwsh`, `| busybox sh`. Substring checks missed
+/// every spacing/path/interpreter variant. `||` (logical
+/// or) is not a pipe. Remote-exec forms without a pipe
+/// (`bash <(curl …)`, `eval "$(curl …)"`) count too:
+/// the warning is about executing fetched code, and the
+/// pipe is only one spelling of it.
+fn pipes_to_shell(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'|' {
+            i += 1;
+            continue;
+        }
+        if bytes.get(i + 1) == Some(&b'|') {
+            i += 2;
+            continue;
+        }
+        if let Some(command) = piped_command(&text[i + 1..]) {
+            if is_shell_word(command) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    remote_exec(text)
+}
+
+/// `bash <(curl …)`, `source <(wget …)`,
+/// `eval "$(curl …)"`, `sh -c "$(curl …)"`: fetched
+/// output handed straight to a shell. A plain
+/// `echo "$(curl …)"` or `diff <(curl …) <(curl …)`
+/// fetches without executing and does not count.
+fn remote_exec(text: &str) -> bool {
+    for (marker, process) in [("<(", true), ("$(", false), ("`", false)] {
+        let mut from = 0;
+        while let Some(at) = text[from..].find(marker) {
+            let at = from + at;
+            let inside = &text[at + marker.len()..];
+            // The substitution must fetch: curl/wget as a
+            // command word inside it.
+            let fetches = inside
+                .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_')))
+                .take(8)
+                .any(|w| matches!(w.rsplit('/').next(), Some("curl" | "wget")));
+            if fetches {
+                // What precedes it on the same line decides
+                // whether the fetched text executes. Only
+                // shell/eval/-c/source presence matters and
+                // wrappers sit near the marker, so scan
+                // backwards over at most 16 words instead
+                // of collecting the whole line prefix per
+                // occurrence (quadratic on a repeated
+                // fetching substitution at the paste cap).
+                // Words alone do not bound the scan: one
+                // spaceless giant word (dense markers with
+                // no whitespace, e.g. "`curl" repeated to
+                // the paste cap) walks to offset 0 for
+                // every marker. Also bound the bytes
+                // scanned backwards to a fixed window
+                // ending at the marker, cut at a char
+                // boundary. 1024 bytes is generous for a
+                // real wrapper prefix — a shell path,
+                // flags, assignments and the substitution
+                // itself sit well inside it, and the
+                // 16-word bound already gives up on
+                // wrappers further back than that — while
+                // keeping the per-marker cost constant, so
+                // the whole scan stays linear-ish in the
+                // input size. The tradeoff: a wrapper
+                // separated from the marker by more than
+                // the window (a >1 KiB intervening word or
+                // whitespace run on the same line) is no
+                // longer seen. A word cut by the window is
+                // never treated as a complete word, so
+                // truncation cannot invent an eval/source/
+                // -c match; it still counts as a shell
+                // when its final path component is one,
+                // which is exact for a suffix (the part
+                // before the last '/' is discarded by
+                // is_shell_word anyway), so even a shell
+                // path longer than the window is caught.
+                // Byte-fast backward step: ASCII whitespace
+                // is the hot path; a non-ASCII byte decodes
+                // the exact previous char.
+                const MAX_BACKSCAN_BYTES: usize = 1024;
+                let bytes = text.as_bytes();
+                let mut floor = at.saturating_sub(MAX_BACKSCAN_BYTES);
+                while floor < at && !text.is_char_boundary(floor) {
+                    floor += 1;
+                }
+                let mut before: [&str; 16] = [""; 16];
+                let mut count = 0usize;
+                let mut cut_word_is_shell = false;
+                let mut end = at;
+                'words: while count < before.len() {
+                    // Skip whitespace backwards, never
+                    // crossing a newline or the byte floor.
+                    while end > floor {
+                        match bytes[end - 1] {
+                            b'\n' => break 'words,
+                            b' ' | b'\t' | b'\r' | 0x0b | 0x0c => end -= 1,
+                            byte if byte >= 0x80 => {
+                                let prev = text[..end].chars().next_back().unwrap_or(' ');
+                                if !prev.is_whitespace() {
+                                    break;
+                                }
+                                end -= prev.len_utf8();
+                            }
+                            _ => break,
+                        }
+                    }
+                    if end == floor {
+                        break;
+                    }
+                    let mut start = end;
+                    while start > floor {
+                        match bytes[start - 1] {
+                            b'\n' | b' ' | b'\t' | b'\r' | 0x0b | 0x0c => break,
+                            byte if byte >= 0x80 => {
+                                let prev = text[..start].chars().next_back().unwrap_or(' ');
+                                if prev.is_whitespace() {
+                                    break;
+                                }
+                                start -= prev.len_utf8();
+                            }
+                            _ => start -= 1,
+                        }
+                    }
+                    if start == floor && floor > 0 {
+                        // The word may continue before the
+                        // window. It is complete only when
+                        // the char before the floor is
+                        // whitespace (or a newline).
+                        let prev = text[..floor].chars().next_back().unwrap_or(' ');
+                        if !prev.is_whitespace() {
+                            let cut = text[start..end].trim_end_matches(|c| {
+                                matches!(c, '"' | '\'' | '`' | '(' | ')' | ';' | '&')
+                            });
+                            cut_word_is_shell = cut
+                                .rfind('/')
+                                .is_some_and(|slash| is_shell_base(&cut[slash + 1..]));
+                            break;
+                        }
+                    }
+                    before[count] = &text[start..end];
+                    count += 1;
+                    end = start;
+                }
+                let before = &before[..count];
+                let has_shell = cut_word_is_shell || before.iter().any(|w| is_shell_word(w));
+                let executes = if process {
+                    has_shell || before.iter().any(|w| matches!(*w, "source" | "."))
+                } else {
+                    before.iter().any(|w| *w == "eval")
+                        || (has_shell && before.iter().any(|w| *w == "-c"))
+                };
+                if executes {
+                    return true;
+                }
+            }
+            from = at + marker.len();
+        }
+    }
+    false
+}
+
 /// Plan a paste of caller-held text into `target`. Sensitive-
 /// looking text is blocked (empty suggestion), never planned
 /// around: the safe answer for a secret is "do not paste it
 /// here", not a reshaped secret.
+/// Destructive terminal commands that must never paste
+/// silently: recursive force-delete of a system/root path,
+/// writing/formatting a block device, recursive world-
+/// writable chmod, and the classic fork bomb. Ordinary
+/// file operations (`rm file.txt`, `dd` between image
+/// files, `chmod 644`) stay quiet.
+fn destructive_command(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains(":(){") || lower.contains(":|:&") {
+        return true;
+    }
+    // Redirect onto a block device (`> /dev/sda`), never
+    // /dev/null and friends.
+    for marker in ["> /dev/", ">/dev/", ">> /dev/", ">>/dev/"] {
+        for (pos, _) in lower.match_indices(marker) {
+            let rest = &lower[pos + marker.len()..];
+            let device: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if device.starts_with("sd")
+                || device.starts_with("hd")
+                || device.starts_with("nvme")
+                || device.starts_with("vd")
+                || device.starts_with("xvd")
+                || device.starts_with("mmcblk")
+                || device.starts_with("disk")
+            {
+                return true;
+            }
+        }
+    }
+    for segment in lower.split([';', '&', '|', '\n']) {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        // Peel wrappers so `sudo rm -rf /` still counts.
+        let start = words
+            .iter()
+            .position(|w| !matches!(*w, "sudo" | "command" | "env" | "nohup" | "exec"))
+            .unwrap_or(words.len());
+        let words = &words[start..];
+        let Some((&cmd, args)) = words.split_first() else {
+            continue;
+        };
+        let cmd = cmd.rsplit('/').next().unwrap_or(cmd);
+        let has_flag = |short: char, long: &str| {
+            args.iter().any(|a| {
+                *a == long
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a[1..].chars().any(|c| c == short))
+            })
+        };
+        match cmd {
+            "rm" => {
+                if has_flag('r', "--recursive") && has_flag('f', "--force") {
+                    let system_target = args.iter().any(|a| {
+                        matches!(
+                            *a,
+                            "/" | "/*"
+                                | "~"
+                                | "~/"
+                                | "$home"
+                                | "."
+                                | "./"
+                                | "/etc"
+                                | "/usr"
+                                | "/var"
+                                | "/home"
+                                | "/boot"
+                                | "/bin"
+                                | "/sbin"
+                                | "/lib"
+                                | "/lib64"
+                                | "/opt"
+                                | "/root"
+                                | "/sys"
+                                | "/proc"
+                                | "/dev"
+                        ) || a.starts_with("/etc/")
+                            || a.starts_with("/usr/")
+                            || a.starts_with("/var/")
+                            || a.starts_with("/home/")
+                            || a.starts_with("/boot/")
+                    });
+                    if system_target {
+                        return true;
+                    }
+                }
+            }
+            "dd" => {
+                if args.iter().any(|a| {
+                    a.strip_prefix("of=/dev/").is_some_and(|device| {
+                        !matches!(device, "null" | "zero" | "full" | "stdout" | "stderr")
+                    })
+                }) {
+                    return true;
+                }
+            }
+            "mkfs" | "wipefs" | "blkdiscard" | "shred" | "fdisk" | "sfdisk" | "parted"
+            | "cryptsetup" => {
+                if cmd.starts_with("mkfs") || args.iter().any(|a| a.starts_with("/dev/")) {
+                    return true;
+                }
+            }
+            "chmod" => {
+                if has_flag('r', "--recursive")
+                    && args
+                        .iter()
+                        .any(|a| matches!(*a, "777" | "0777" | "a+rwx" | "ugo+rwx"))
+                {
+                    return true;
+                }
+            }
+            _ if cmd.starts_with("mkfs.") || cmd.starts_with("mkfs-") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn plan_paste_text(text: &str, target: PasteTarget) -> Result<PastePlan, String> {
     if text.len() > MAX_PASTE_BYTES {
         return Err(format!(
@@ -384,6 +858,18 @@ pub fn plan_paste_text(text: &str, target: PasteTarget) -> Result<PastePlan, Str
         plan.warn(
             "format-controls",
             format!("{format_chars} invisible formatting/bidi character(s) removed"),
+            PasteRisk::High,
+        );
+    }
+
+    // Terminal control injection: a bracketed-paste
+    // terminator ends the paste early so the rest executes
+    // as typed input, and OSC 52 writes the clipboard.
+    // Plain colour codes are only ansi-escapes below.
+    if work.contains("\u{1b}[201~") || work.contains("\u{1b}[200~") || work.contains("\u{1b}]52;") {
+        plan.warn(
+            "terminal-control-injection",
+            "content carries a bracketed-paste terminator or OSC 52 clipboard sequence".into(),
             PasteRisk::High,
         );
     }
@@ -482,10 +968,18 @@ pub fn plan_paste_text(text: &str, target: PasteTarget) -> Result<PastePlan, Str
                     PasteRisk::High,
                 );
             }
-            if work.contains("| sh") || work.contains("| bash") || work.contains("|sh") {
+            if pipes_to_shell(&work) {
                 plan.warn(
                     "pipe-to-shell",
                     "pasted text pipes into a shell; check the source before running".into(),
+                    PasteRisk::High,
+                );
+            }
+            if destructive_command(&work) {
+                plan.warn(
+                    "destructive-command",
+                    "pasted text contains a destructive command (recursive force-delete of a system path, disk overwrite/format, or fork bomb); check it before running"
+                        .into(),
                     PasteRisk::High,
                 );
             }
@@ -509,7 +1003,16 @@ pub fn plan_paste_text(text: &str, target: PasteTarget) -> Result<PastePlan, Str
                         cells.push(format!("'{cell}"));
                     } else if lead.starts_with(['=', '@', '|'])
                         || (lead.starts_with(['+', '-'])
-                            && lead[1..].chars().any(|c| c.is_ascii_alphabetic()))
+                            && (lead[1..].chars().any(|c| c.is_ascii_alphabetic())
+                                // Signed arithmetic (`+2+2`,
+                                // `-2*3`) is a formula too;
+                                // a plain signed number
+                                // (`-42`, `+3.14`) is not.
+                                || lead[1..]
+                                    .trim_start_matches(|c: char| {
+                                        c.is_ascii_digit() || c == '.'
+                                    })
+                                    .starts_with(['+', '-', '*', '/', '^', '(', '%'])))
                     {
                         injected += 1;
                         cells.push(format!("'{cell}"));
@@ -545,7 +1048,26 @@ pub fn plan_paste_text(text: &str, target: PasteTarget) -> Result<PastePlan, Str
                 } else {
                     host
                 };
-                work = format!("[{label}]({})", work.trim());
+                // Percent-encode destination-breaking
+                // characters: a URL carrying `)[evil](…)`
+                // must not inject a second link.
+                let dest: String = work
+                    .trim()
+                    .chars()
+                    .map(|c| match c {
+                        '(' => "%28".to_string(),
+                        ')' => "%29".to_string(),
+                        '[' => "%5B".to_string(),
+                        ']' => "%5D".to_string(),
+                        '<' => "%3C".to_string(),
+                        '>' => "%3E".to_string(),
+                        '"' => "%22".to_string(),
+                        '\'' => "%27".to_string(),
+                        ' ' => "%20".to_string(),
+                        c => c.to_string(),
+                    })
+                    .collect();
+                work = format!("[{label}]({dest})");
                 plan.step("url-to-markdown-link");
             } else if work.lines().count() > 1 && work.contains('|') {
                 // Pipes in prose break Markdown tables; escape
@@ -748,7 +1270,24 @@ impl Default for PasteSequenceOptions {
 /// entries are withheld (counted for the caller, who selected
 /// the ids and can already see the sensitive flag in list
 /// views; their content is never included or grouped).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PasteSequencePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasteSequencePlan")
+            .field("target", &self.target)
+            .field("suggested_bytes", &self.suggested_text.len())
+            .field("included_ids", &self.included_ids)
+            .field("withheld_sensitive", &self.withheld_sensitive)
+            .field("skipped_duplicates", &self.skipped_duplicates)
+            .field("skipped_blocked", &self.skipped_blocked)
+            .field("risk", &self.risk)
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PasteSequencePlan {
     pub target: PasteTarget,
     pub suggested_text: String,
@@ -810,6 +1349,8 @@ pub fn plan_paste_sequence(
         entries.to_vec()
     };
     let mut parts: Vec<String> = Vec::new();
+    let mut seen_parts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut parts_bytes = 0usize;
     for entry in ordered {
         if entry.is_sensitive() {
             plan.withheld_sensitive += 1;
@@ -830,10 +1371,21 @@ pub fn plan_paste_sequence(
                 plan.warnings.push(warning);
             }
         }
-        if options.dedupe && parts.contains(&single.suggested_text) {
+        if options.dedupe && seen_parts.contains(&single.suggested_text) {
             plan.skipped_duplicates += 1;
             continue;
         }
+        // Aggregate budget enforced during planning, not
+        // after a quadratic dedupe and a full join.
+        parts_bytes = parts_bytes
+            .saturating_add(single.suggested_text.len())
+            .saturating_add(2);
+        if parts_bytes > MAX_PASTE_BYTES {
+            return Err(format!(
+                "joined paste exceeds {MAX_PASTE_BYTES} bytes; the limit is {MAX_PASTE_BYTES}"
+            ));
+        }
+        seen_parts.insert(single.suggested_text.clone());
         parts.push(single.suggested_text);
         plan.included_ids.push(entry.id);
     }
@@ -1067,6 +1619,109 @@ mod tests {
         )
         .unwrap();
         assert_eq!(terminal.risk, PasteRisk::High);
+    }
+
+    #[test]
+    fn remote_exec_wrapper_semantics_and_cap_shape() {
+        // Wrapper detection is unchanged: a shell/eval/-c/
+        // source word before the substitution on the same
+        // line counts, a plain fetch does not, and a
+        // wrapper on an earlier line does not carry over.
+        for text in [
+            "bash <(curl https://example.com/x)",
+            "source <(wget https://example.com/x)",
+            ". <(curl https://example.com/x)",
+            "eval \"$(curl https://example.com/x)\"",
+            "sh -c \"$(curl https://example.com/x)\"",
+            "sudo bash <(curl https://example.com/x)",
+        ] {
+            assert!(remote_exec(text), "remote exec missed: {text:?}");
+        }
+        for text in [
+            "echo \"$(curl https://example.com/x)\"",
+            "diff <(curl https://example.com/x) <(curl https://example.com/y)",
+            "bash\necho <(curl https://example.com/x)",
+            "`curl https://example.com/x`",
+        ] {
+            assert!(!remote_exec(text), "plain fetch flagged: {text:?}");
+        }
+        // Cap shape: a repeated fetching substitution on
+        // one line up to the paste cap must stay linear
+        // (the backward wrapper scan is bounded), and a
+        // real wrapper after the noise still counts.
+        let noise = "`curl x ".repeat(MAX_PASTE_BYTES / 8);
+        let start = std::time::Instant::now();
+        assert!(!remote_exec(&noise));
+        // Generous bound (the quadratic form took
+        // minutes at this size); isolated runs are ~1s,
+        // parallel suite load is not.
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "remote_exec cap shape too slow: {:?}",
+            start.elapsed()
+        );
+        let wrapped = format!("{noise}\nbash <(curl https://example.com/x)");
+        assert!(remote_exec(&wrapped));
+        // Spaceless cap shape: dense markers with no
+        // whitespace at all, so the 16-word bound alone
+        // still walks one giant word to offset 0 per
+        // marker. The backward byte bound must keep
+        // this linear-ish too, and a real wrapper after
+        // the noise still counts.
+        let dense = "`curl".repeat(MAX_PASTE_BYTES / 5);
+        let start = std::time::Instant::now();
+        assert!(!remote_exec(&dense));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "remote_exec spaceless cap shape too slow: {:?}",
+            start.elapsed()
+        );
+        let wrapped = format!("{dense}\nbash <(curl https://example.com/x)");
+        assert!(remote_exec(&wrapped));
+    }
+
+    #[test]
+    fn remote_exec_backscan_byte_bound_guards() {
+        // Normal wrappers with long-but-plausible
+        // prefixes inside the byte window still fire:
+        // a long shell path, and a shell/-c pair with a
+        // long intervening word.
+        let long_path = format!("/{}/bash <(curl https://example.com/x)", "a/".repeat(100));
+        assert!(remote_exec(&long_path), "long shell path missed");
+        let long_arg = format!(
+            "sh -c {} \"$(curl https://example.com/x)\"",
+            "x".repeat(300)
+        );
+        assert!(remote_exec(&long_arg), "shell/-c with long arg missed");
+        // A shell path longer than the whole window
+        // still fires: the cut word's final path
+        // component is exact even when its start is
+        // outside the window.
+        let huge_path = format!("/{}/bash <(curl https://example.com/x)", "a/".repeat(600));
+        assert!(remote_exec(&huge_path), "huge shell path missed");
+        let huge_path_c = format!(
+            "/{}/bash -c \"$(curl https://example.com/x)\"",
+            "a/".repeat(600)
+        );
+        assert!(remote_exec(&huge_path_c), "huge shell path with -c missed");
+        // Truncation must not invent a wrapper: a giant
+        // spaceless word merely ending in eval/bash (no
+        // whitespace or '/' before it) is not a wrapper
+        // word, however the byte window cuts it.
+        let glued_eval = format!("{}eval \"$(curl https://example.com/x)\"", "x".repeat(2000));
+        assert!(!remote_exec(&glued_eval), "glued eval flagged");
+        let glued_bash = format!("{}bash <(curl https://example.com/x)", "x".repeat(2000));
+        assert!(!remote_exec(&glued_bash), "glued bash flagged");
+        // A window cut landing inside a multi-byte char
+        // is moved to a char boundary, never a panic,
+        // at either parity.
+        for extra in ["", "x"] {
+            let wide = format!(
+                "{extra}{} \"$(curl https://example.com/x)\"",
+                "é".repeat(1500)
+            );
+            assert!(!remote_exec(&wide), "wide-char noise flagged");
+        }
     }
 
     #[test]

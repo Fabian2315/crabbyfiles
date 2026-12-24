@@ -21,7 +21,7 @@
 //! entry text. Caps throughout; no panics.
 
 use crate::fuzzy::{damerau_levenshtein, edit_budget};
-use crate::model::{looks_sensitive, History};
+use crate::model::{looks_sensitive, History, MAX_ENTRY_BYTES};
 use std::collections::HashMap;
 
 /// Query byte cap.
@@ -105,7 +105,19 @@ impl Bm25Index {
         let mut docs = Vec::new();
         let mut df: HashMap<String, usize> = HashMap::new();
         let mut total_len = 0usize;
+        // Byte budget charged before the sensitivity
+        // scan: doc/token caps alone let maximal entries
+        // push gigabytes through the detector. Entries
+        // over MAX_ENTRY_BYTES are skipped by length.
+        let mut scan_bytes = 0usize;
         for entry in history.entries.iter().take(MAX_BM25_DOCS) {
+            if entry.text.len() > MAX_ENTRY_BYTES {
+                continue;
+            }
+            if scan_bytes.saturating_add(entry.text.len()) > (1 << 20) {
+                break;
+            }
+            scan_bytes += entry.text.len();
             if entry.is_sensitive() {
                 continue; // excluded and uncounted
             }
@@ -251,7 +263,11 @@ impl Bm25Report {
 
 /// Parse a query into (terms, phrases). `"quoted spans"`
 /// become phrases whose terms also score individually.
-fn parse_query(query: &str) -> (Vec<String>, Vec<Vec<String>>) {
+/// Over-cap queries are refused, never silently truncated:
+/// dropping a term widens the search, and truncating a
+/// phrase awards its bonus for a prefix the user did not
+/// ask for.
+fn parse_query(query: &str) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
     let mut terms: Vec<String> = Vec::new();
     let mut phrases: Vec<Vec<String>> = Vec::new();
     let mut rest = query;
@@ -262,17 +278,28 @@ fn parse_query(query: &str) -> (Vec<String>, Vec<Vec<String>>) {
                 let after = &rest[open + 1..];
                 match after.find('"') {
                     Some(close) => {
-                        let mut phrase = tokenize(&after[..close]);
-                        phrase.truncate(MAX_BM25_PHRASE_TERMS);
-                        if phrase.len() > 1 && phrases.len() < MAX_BM25_PHRASES {
+                        let phrase = tokenize(&after[..close]);
+                        if phrase.len() > MAX_BM25_PHRASE_TERMS {
+                            return Err(format!(
+                                "phrase has more than {MAX_BM25_PHRASE_TERMS} terms"
+                            ));
+                        }
+                        if phrase.len() > 1 {
+                            if phrases.len() >= MAX_BM25_PHRASES {
+                                return Err(format!(
+                                    "query has more than {MAX_BM25_PHRASES} phrases"
+                                ));
+                            }
                             phrases.push(phrase.clone());
                         }
                         terms.extend(phrase);
                         rest = &after[close + 1..];
                     }
                     None => {
-                        terms.extend(tokenize(after));
-                        break;
+                        // An unbalanced quote is a broken
+                        // query, not a phrase to silently
+                        // drop/reinterpret.
+                        return Err("unbalanced quote in query".into());
                     }
                 }
             }
@@ -282,11 +309,13 @@ fn parse_query(query: &str) -> (Vec<String>, Vec<Vec<String>>) {
             }
         }
     }
-    terms.truncate(MAX_BM25_TERMS);
     // Dedupe, preserving order.
     let mut seen = std::collections::HashSet::new();
     terms.retain(|t| seen.insert(t.clone()));
-    (terms, phrases)
+    if terms.len() > MAX_BM25_TERMS {
+        return Err(format!("query has more than {MAX_BM25_TERMS} terms"));
+    }
+    Ok((terms, phrases))
 }
 
 fn phrase_present(stream: &[String], phrase: &[String]) -> bool {
@@ -307,7 +336,7 @@ pub fn bm25_search(history: &History, query: &str, limit: usize) -> Result<Bm25R
         // query must never be reflected in a report.
         return Err("sensitive query is refused".into());
     }
-    let (terms, phrases) = parse_query(query);
+    let (terms, phrases) = parse_query(query)?;
     if terms.is_empty() {
         return Err("query has no searchable terms".into());
     }
@@ -321,7 +350,10 @@ fn search_index(
     phrases: &[Vec<String>],
     limit: usize,
 ) -> Result<Bm25Report, String> {
-    let limit = limit.clamp(1, MAX_BM25_HITS);
+    if limit == 0 {
+        return Err("limit must be at least 1".into());
+    }
+    let limit = limit.min(MAX_BM25_HITS);
     // Resolve each query term to (vocab term, distance,
     // weight): exact if present, else typo expansions.
     let mut resolved: Vec<(String, Vec<(String, usize, f64)>)> = Vec::new();
@@ -423,7 +455,10 @@ pub fn suggest_terms(history: &History, query: &str) -> Result<Vec<(String, Stri
     if looks_sensitive(query) {
         return Err("sensitive query is refused".into());
     }
-    let (terms, _) = parse_query(query);
+    let (terms, _) = parse_query(query)?;
+    if terms.is_empty() {
+        return Err("query has no searchable terms".into());
+    }
     let index = Bm25Index::build(history);
     let mut out = Vec::new();
     for term in terms {
@@ -531,8 +566,9 @@ mod tests {
         assert!(bm25_search(&h, "", 10).is_err());
         assert!(bm25_search(&h, "!!!", 10).is_err());
         assert!(bm25_search(&h, &"x".repeat(2_000), 10).is_err());
-        let r = bm25_search(&h, "\"unclosed phrase hello", 10).unwrap();
-        assert_eq!(r.hits.len(), 1);
+        // Proof round 18: an unbalanced quote is refused,
+        // not silently reinterpreted as plain terms.
+        assert!(bm25_search(&h, "\"unclosed phrase hello", 10).is_err());
         let r2 = bm25_search(&h, "hello hello hello", 10).unwrap();
         assert_eq!(r2.hits[0].contributions.len(), 1);
         assert_eq!(tokenize("Héllo, WÖRLD! a1"), vec!["héllo", "wörld", "a1"]);
@@ -553,16 +589,18 @@ mod tests {
 
     #[test]
     fn phrase_caps_enforced() {
+        // Over-cap queries are refused, not truncated
+        // (proof round 6): a truncated phrase would earn
+        // its bonus for a prefix never asked for.
         let query = (0..50)
             .map(|i| format!("\"alpha{i} beta{i}\""))
             .collect::<Vec<_>>()
             .join(" ");
-        let (_, phrases) = parse_query(&query);
-        assert_eq!(phrases.len(), MAX_BM25_PHRASES);
+        assert!(parse_query(&query).is_err());
         let long_phrase = format!("\"{}\"", "word ".repeat(100));
-        let (_, phrases2) = parse_query(&long_phrase);
-        assert_eq!(phrases2.len(), 1);
-        assert!(phrases2[0].len() <= MAX_BM25_PHRASE_TERMS);
+        assert!(parse_query(&long_phrase).is_err());
+        let (_, phrases) = parse_query("\"alpha beta\" gamma").unwrap();
+        assert_eq!(phrases.len(), 1);
     }
 
     #[test]

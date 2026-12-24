@@ -40,6 +40,14 @@ pub const MAX_TAB_WIDTH: usize = 16;
 /// table, not full UAX #11 — the same honesty rule as
 /// `grapheme.rs`.
 pub fn char_width(ch: char) -> usize {
+    // Canonical invisible-format set is zero-width here too
+    // (proof9: isolates, tags, Egyptian, noncharacters were
+    // width 1, misplacing every caret after them).
+    if crate::unicode_audit::is_invisible_format(ch)
+        || matches!(ch, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+    {
+        return 0;
+    }
     let c = ch as u32;
     if c < 0x20 || (0x7f..0xa0).contains(&c) {
         return 0;
@@ -101,7 +109,9 @@ pub fn visual_col(line: &str, byte_in_line: usize, tab: usize) -> usize {
     let mut col = 0usize;
     let mut pos = 0usize;
     for ch in line.chars() {
-        if pos >= byte_in_line {
+        // Snap down: an offset inside a scalar reports the
+        // column where that scalar starts, never past it.
+        if pos >= byte_in_line || pos + ch.len_utf8() > byte_in_line {
             break;
         }
         if ch == '\t' {
@@ -221,10 +231,12 @@ impl ColumnSelection {
     /// invented.
     pub fn line_ranges(&self, text: &str) -> Vec<(usize, usize, usize)> {
         let rect = self.normalized();
-        let lines: Vec<&str> = text.split('\n').collect();
         let mut out = Vec::new();
         let mut offset = 0usize;
-        for (i, line) in lines.iter().enumerate() {
+        // Stream the split: collecting every line of a huge
+        // document to serve a small block at its top was an
+        // unbounded allocation the caps never accounted for.
+        for (i, line) in text.split('\n').enumerate() {
             if i > rect.bottom || out.len() >= MAX_BLOCK_LINES {
                 break;
             }
@@ -238,10 +250,33 @@ impl ColumnSelection {
         out
     }
 
+    /// Effective spanned height within `text`, refusing past
+    /// [`MAX_BLOCK_LINES`]: block ops used to silently apply
+    /// to only the first capped lines and report success.
+    fn check_height(&self, text: &str) -> Result<BlockRect, String> {
+        let rect = self.normalized();
+        let line_total = text.bytes().filter(|b| *b == b'\n').count() + 1;
+        if rect.top >= line_total {
+            // A block wholly past the document used to report
+            // Ok(unchanged) from every mutating op (proof11).
+            return Err("column block is beyond the document".into());
+        }
+        if rect.top < line_total {
+            let effective = rect.bottom.min(line_total - 1) - rect.top + 1;
+            if effective > MAX_BLOCK_LINES {
+                return Err(format!(
+                    "column block spans {effective} lines (max {MAX_BLOCK_LINES})"
+                ));
+            }
+        }
+        Ok(rect)
+    }
+
     /// The block's text: each line's slice joined by `\n`
     /// (short lines contribute an empty row, preserving shape).
     /// Refuses past [`MAX_BLOCK_BYTES`].
     pub fn extract(&self, text: &str) -> Result<String, String> {
+        self.check_height(text)?;
         let ranges = self.line_ranges(text);
         let total: usize = ranges.iter().map(|(_, s, e)| e - s + 1).sum();
         if total > MAX_BLOCK_BYTES {
@@ -262,10 +297,11 @@ impl ColumnSelection {
     /// Delete the block from `text`, returning the new text.
     /// Lines and their newlines survive; only the rectangle's
     /// columns are removed.
-    pub fn delete(&self, text: &str) -> String {
+    pub fn delete(&self, text: &str) -> Result<String, String> {
+        self.check_height(text)?;
         let ranges = self.line_ranges(text);
         if ranges.is_empty() {
-            return text.to_string();
+            return Ok(text.to_string());
         }
         let mut out = String::with_capacity(text.len());
         let mut pos = 0usize;
@@ -274,7 +310,7 @@ impl ColumnSelection {
             pos = e;
         }
         out.push_str(&text[pos..]);
-        out
+        Ok(out)
     }
 
     /// Insert `insert` at the block's left column on every
@@ -282,35 +318,53 @@ impl ColumnSelection {
     /// Lines shorter than the column are space-padded up to it
     /// so the inserted text aligns. `insert` must be single-line.
     pub fn insert_each_line(&self, text: &str, insert: &str) -> Result<String, String> {
-        if insert.contains('\n') {
+        if insert.contains(['\n', '\r']) {
             return Err("column insert must be a single line".into());
         }
-        let rect = self.normalized();
-        let lines: Vec<&str> = text.split('\n').collect();
-        let height = rect.height().min(MAX_BLOCK_LINES);
-        if insert.len().saturating_mul(height) > MAX_BLOCK_BYTES
-            || text.len().saturating_add(insert.len() * height) > MAX_BLOCK_BYTES * 4
+        let rect = self.check_height(text)?;
+        // Effective height (proof20: unclamped bottom made
+        // a 2-row insert refuse as too large).
+        let line_total = text.bytes().filter(|b| *b == b'\n').count() + 1;
+        let height = rect
+            .height()
+            .min(MAX_BLOCK_LINES)
+            .min(line_total.saturating_sub(rect.top));
+        // Padding counts toward the cap: a hostile left
+        // column (e.g. usize::MAX) previously reached
+        // `" ".repeat(rect.left - have)` unchecked — a huge
+        // allocation / capacity-overflow panic.
+        if rect.left > MAX_BLOCK_BYTES
+            || rect.left.saturating_mul(height) > MAX_BLOCK_BYTES
+            || insert.len().saturating_mul(height) > MAX_BLOCK_BYTES
+            || text
+                .len()
+                .saturating_add(insert.len().saturating_mul(height))
+                .saturating_add(rect.left.saturating_mul(height))
+                > MAX_BLOCK_BYTES * 4
         {
             return Err("column insert too large".into());
         }
-        let mut out: Vec<String> = Vec::with_capacity(lines.len());
-        for (i, line) in lines.iter().enumerate() {
+        // Stream lines into one output; cloning every line
+        // into a Vec<String> first doubled the document.
+        let mut out = String::with_capacity(text.len());
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
             if i >= rect.top && i <= rect.bottom && i - rect.top < MAX_BLOCK_LINES {
                 let at = byte_at_visual_col(line, rect.left, self.tab_width, false);
                 let have = visual_col(line, at, self.tab_width);
-                let mut row = String::with_capacity(line.len() + insert.len() + rect.left);
-                row.push_str(&line[..at]);
+                out.push_str(&line[..at]);
                 if have < rect.left {
-                    row.push_str(&" ".repeat(rect.left - have));
+                    out.extend(std::iter::repeat_n(' ', rect.left - have));
                 }
-                row.push_str(insert);
-                row.push_str(&line[at..]);
-                out.push(row);
+                out.push_str(insert);
+                out.push_str(&line[at..]);
             } else {
-                out.push(line.to_string());
+                out.push_str(line);
             }
         }
-        Ok(out.join("\n"))
+        Ok(out)
     }
 
     /// Replace the block with the rows of `replacement` (split on
@@ -318,18 +372,21 @@ impl ColumnSelection {
     /// delete, extra rows are dropped, so the document's line
     /// count never changes. This is paste-over-block.
     pub fn replace(&self, text: &str, replacement: &str) -> Result<String, String> {
+        self.check_height(text)?;
         if replacement.len() > MAX_BLOCK_BYTES {
             return Err(format!(
                 "column replacement too large (max {MAX_BLOCK_BYTES} bytes)"
             ));
         }
-        let rows: Vec<&str> = replacement.split('\n').collect();
+        // Rows lazily: a replacement of millions of empty
+        // rows must not materialise a Vec of them first.
+        let mut rows = replacement.split('\n');
         let ranges = self.line_ranges(text);
         let mut out = String::with_capacity(text.len() + replacement.len());
         let mut pos = 0usize;
-        for (n, (_, s, e)) in ranges.iter().enumerate() {
+        for (_, s, e) in ranges.iter() {
             out.push_str(&text[pos..*s]);
-            if let Some(row) = rows.get(n) {
+            if let Some(row) = rows.next() {
                 out.push_str(row);
             }
             pos = *e;
@@ -341,7 +398,7 @@ impl ColumnSelection {
     /// Number the block's rows: insert `start, start+step, …`
     /// (zero-padded to the widest value, followed by `suffix`)
     /// at the left column of each spanned line. Returns the new
-    /// text; arithmetic saturates instead of overflowing.
+    /// text; arithmetic is checked and overflow is refused.
     pub fn insert_sequence(
         &self,
         text: &str,
@@ -349,25 +406,41 @@ impl ColumnSelection {
         step: i64,
         suffix: &str,
     ) -> Result<String, String> {
-        if suffix.contains('\n') || suffix.len() > 64 {
+        if suffix.contains(['\n', '\r']) || suffix.len() > 64 {
             return Err("sequence suffix must be a short single line".into());
         }
-        let rect = self.normalized();
-        let lines: Vec<&str> = text.split('\n').collect();
+        let rect = self.check_height(text)?;
+        let line_total = text.bytes().filter(|b| *b == b'\n').count() + 1;
         let height = rect
             .height()
             .min(MAX_BLOCK_LINES)
-            .min(lines.len().saturating_sub(rect.top));
-        let values: Vec<i64> = (0..height)
-            .map(|i| start.saturating_add(step.saturating_mul(i as i64)))
-            .collect();
+            .min(line_total.saturating_sub(rect.top));
+        // Same padding cap as insert_each_line: the left
+        // column is caller-controlled and was repeated
+        // unchecked on every row.
+        if rect.left > MAX_BLOCK_BYTES || rect.left.saturating_mul(height) > MAX_BLOCK_BYTES {
+            return Err("column sequence too large".into());
+        }
+        // Checked in i128: saturating produced duplicate
+        // sequence numbers at the i64 edges (proof11).
+        let mut values: Vec<i64> = Vec::with_capacity(height);
+        for i in 0..height {
+            let value = start as i128 + step as i128 * i as i128;
+            match i64::try_from(value) {
+                Ok(v) => values.push(v),
+                Err(_) => return Err("column sequence overflows i64".into()),
+            }
+        }
         let width = values
             .iter()
             .map(|v| v.to_string().len())
             .max()
             .unwrap_or(1);
-        let mut out: Vec<String> = Vec::with_capacity(lines.len());
-        for (i, line) in lines.iter().enumerate() {
+        let mut out = String::with_capacity(text.len());
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
             if i >= rect.top && i - rect.top < height {
                 let value = values[i - rect.top];
                 let label = if value < 0 {
@@ -377,29 +450,29 @@ impl ColumnSelection {
                 };
                 let at = byte_at_visual_col(line, rect.left, self.tab_width, false);
                 let have = visual_col(line, at, self.tab_width);
-                let mut row = String::new();
-                row.push_str(&line[..at]);
+                out.push_str(&line[..at]);
                 if have < rect.left {
-                    row.push_str(&" ".repeat(rect.left - have));
+                    out.extend(std::iter::repeat_n(' ', rect.left - have));
                 }
-                row.push_str(&label);
-                row.push_str(suffix);
-                row.push_str(&line[at..]);
-                out.push(row);
+                out.push_str(&label);
+                out.push_str(suffix);
+                out.push_str(&line[at..]);
             } else {
-                out.push(line.to_string());
+                out.push_str(line);
             }
         }
-        Ok(out.join("\n"))
+        Ok(out)
     }
 
     /// The block as multi-cursor selections (one per line), so
     /// the existing multi-cursor editing paths can take over.
-    pub fn to_selections(&self, text: &str) -> Vec<Selection> {
-        self.line_ranges(text)
+    pub fn to_selections(&self, text: &str) -> Result<Vec<Selection>, String> {
+        self.check_height(text)?;
+        Ok(self
+            .line_ranges(text)
             .into_iter()
             .map(|(_, s, e)| Selection { anchor: s, head: e })
-            .collect()
+            .collect())
     }
 
     /// Widen/narrow the rectangle horizontally by `delta`
@@ -440,7 +513,10 @@ mod tests {
     #[test]
     fn delete_rectangle_keeps_lines() {
         let sel = ColumnSelection::new(0, 6, 2, 10, 4);
-        assert_eq!(sel.delete(TABLE), "name  city\nalice NYC\nbob   LA\n");
+        assert_eq!(
+            sel.delete(TABLE).unwrap(),
+            "name  city\nalice NYC\nbob   LA\n"
+        );
     }
 
     #[test]
@@ -521,7 +597,7 @@ mod tests {
     #[test]
     fn to_selections_matches_ranges() {
         let sel = ColumnSelection::new(0, 6, 1, 9, 4);
-        let sels = sel.to_selections(TABLE);
+        let sels = sel.to_selections(TABLE).unwrap();
         assert_eq!(sels.len(), 2);
         assert_eq!(&TABLE[sels[0].range().0..sels[0].range().1], "age");
         assert_eq!(&TABLE[sels[1].range().0..sels[1].range().1], "30 ");
@@ -532,7 +608,73 @@ mod tests {
         let sel = ColumnSelection::new(0, 0, 0, 0, 4);
         assert!(sel.normalized().is_caret());
         assert_eq!(sel.extract("").unwrap(), "");
-        assert_eq!(sel.delete(""), "");
+        assert_eq!(sel.delete("").unwrap(), "");
         assert_eq!(sel.insert_each_line("", "#").unwrap(), "#");
+    }
+    #[test]
+    fn proof7_column_over_height_refused_not_partial() {
+        // Block ops silently applied to only the first
+        // MAX_BLOCK_LINES lines and reported success.
+        let text = "ab\n".repeat(MAX_BLOCK_LINES + 5);
+        let sel = ColumnSelection::new(0, 0, MAX_BLOCK_LINES + 4, 1, 4);
+        assert!(sel.extract(&text).is_err());
+        assert!(sel.delete(&text).is_err());
+        assert!(sel.insert_each_line(&text, "#").is_err());
+        assert!(sel.replace(&text, "x").is_err());
+        assert!(sel.insert_sequence(&text, 1, 1, "").is_err());
+        assert!(sel.to_selections(&text).is_err());
+    }
+    #[test]
+    fn proof9_char_width_zero_for_canonical_format_set() {
+        for c in [
+            '\u{e0041}',
+            '\u{e0100}',
+            '\u{fff0}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{206a}',
+            '\u{061c}',
+            '\u{180e}',
+            '\u{00ad}',
+            '\u{2065}',
+            '\u{13430}',
+            '\u{fdd0}',
+            '\u{1fffe}',
+            '\u{e0000}',
+            '\u{034f}',
+        ] {
+            assert_eq!(char_width(c), 0, "U+{:04X}", c as u32);
+        }
+        assert_eq!(char_width('a'), 1);
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_beyond_document_and_sequence_overflow_refused() {
+        let sel = ColumnSelection::new(100, 0, 100, 1, 4);
+        assert!(
+            sel.replace("a\nb", "X").is_err(),
+            "replace past document reported success"
+        );
+        assert!(sel.insert_each_line("a\nb", "X").is_err());
+        assert!(sel.insert_sequence("a\nb", 1, 1, ". ").is_err());
+        assert!(sel.delete("a\nb").is_err());
+        assert!(sel.extract("a\nb").is_err());
+        assert!(sel.to_selections("a\nb").is_err());
+        // Sequence arithmetic must not saturate into duplicate numbers.
+        let rows = ColumnSelection::new(0, 0, 2, 0, 4);
+        assert!(rows
+            .insert_sequence("a\nb\nc", i64::MAX - 1, 1, " ")
+            .is_err());
+        assert!(rows
+            .insert_sequence("a\nb\nc", i64::MIN + 1, -1, " ")
+            .is_err());
+        assert!(rows.insert_sequence("a\nb\nc", 8, 1, " ").is_ok());
+        // Partially overlapping block still works (bottom past end clamps to doc).
+        let partial = ColumnSelection::new(1, 0, 100, 1, 4);
+        assert_eq!(partial.replace("a\nb", "X").unwrap(), "a\nX");
     }
 }
