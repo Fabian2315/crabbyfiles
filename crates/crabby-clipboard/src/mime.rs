@@ -155,7 +155,26 @@ pub fn canonicalize_mime(input: &str) -> Result<MimeType, String> {
             .split_once('=')
             .ok_or_else(|| format!("MIME parameter {part:?} has no '='"))?;
         let name = name.trim().to_ascii_lowercase();
-        let mut value = value.trim().trim_matches('"').to_string();
+        // A quoted value must be quoted as a whole:
+        // `charset="utf-8` / `charset=utf-8"` are
+        // malformed, not values to trim into shape.
+        let raw_value = value.trim();
+        let mut value = if raw_value.starts_with('"') || raw_value.ends_with('"') {
+            if raw_value.len() < 2 || !raw_value.starts_with('"') || !raw_value.ends_with('"') {
+                return Err(format!(
+                    "unbalanced quoted MIME parameter value for {name:?}"
+                ));
+            }
+            let inner = &raw_value[1..raw_value.len() - 1];
+            if inner.contains('"') {
+                return Err(format!(
+                    "unbalanced quoted MIME parameter value for {name:?}"
+                ));
+            }
+            inner.to_string()
+        } else {
+            raw_value.to_string()
+        };
         if name == "charset" {
             value = match value.to_ascii_lowercase().as_str() {
                 "utf8" | "utf-8" => "utf-8".into(),
@@ -340,6 +359,13 @@ pub fn parse_accept(header: &str) -> Result<Vec<AcceptEntry>, String> {
 
 fn range_matches(range: &MimeType, offered: &MimeType) -> u32 {
     // Specificity: exact 2, type/* 1, */* 0; u32::MAX = no match.
+    // A range carrying parameters (`text/plain;charset=
+    // utf-8`) only matches an offered format carrying the
+    // same parameters; ignoring them negotiates a format
+    // the peer never accepted.
+    if !range.params.iter().all(|p| offered.params.contains(p)) {
+        return u32::MAX;
+    }
     if range.essence == "*/*" {
         0
     } else if let Some(ty) = range.essence.strip_suffix("/*") {

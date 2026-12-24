@@ -597,6 +597,18 @@ pub fn morse_timing(
         }
         schedule.push((down, ms));
     };
+    // Unsupported characters change the timing if
+    // silently dropped, and empty input has no schedule
+    // to report ready: refuse both.
+    if text
+        .chars()
+        .any(|c| !c.is_whitespace() && morse_code(c).is_none())
+    {
+        return Err("morse timing input has unsupported characters".into());
+    }
+    if !text.chars().any(|c| morse_code(c).is_some()) {
+        return Err("morse timing input has no encodable characters".into());
+    }
     let words: Vec<&str> = text.split_whitespace().collect();
     for (wi, word) in words.iter().enumerate() {
         if wi > 0 {

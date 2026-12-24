@@ -2639,6 +2639,17 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         "yarn",
         "gem",
         "license",
+        // Round-17 CLI shapes / labels.
+        "glab",
+        "travis",
+        "aria2c",
+        "wmic",
+        "combination",
+        "maiden",
+        "date of birth",
+        "dob",
+        "national insurance",
+        "ni number",
         "product key",
         "activation",
         "serial",
@@ -3123,6 +3134,103 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                     }
                 }
             }
+            // Safe combination: label plus a digit-group
+            // value (`safe combination 12-34-56`). Prose
+            // (`the combination of colours`) has no digits.
+            if word(i) == "combination" {
+                if let Some(next) = tokens.get(i + 1) {
+                    let v = next.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+                    let digits = v.bytes().filter(|b| b.is_ascii_digit()).count();
+                    if digits >= 3
+                        && v.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                        && !v.starts_with('-')
+                        && !v.ends_with('-')
+                    {
+                        return true;
+                    }
+                }
+            }
+            // Security answer / maiden name: label plus a
+            // separator (`:`/`is`/`=`) plus the answer.
+            // Label-only prose (`security answer policy`,
+            // `maiden name field is optional`) has no
+            // separator directly after the label.
+            {
+                let label_len = match (word(i), word(i + 1), word(i + 2)) {
+                    ("security", "question", "answer") => Some(3),
+                    ("security", "answer", _) | ("maiden", "name", _) => Some(2),
+                    ("mother's", "maiden", "name") | ("mothers", "maiden", "name") => Some(3),
+                    _ => None,
+                };
+                if let Some(len) = label_len {
+                    let colon = lower.get(i + len - 1).is_some_and(|t| t.ends_with(':'));
+                    let value = if colon {
+                        tokens.get(i + len)
+                    } else if matches!(word(i + len), "is" | "=") {
+                        tokens.get(i + len + 1)
+                    } else {
+                        None
+                    };
+                    if let Some(value) = value {
+                        let value = value.trim_end_matches(['.', ',', ';']);
+                        let prose = matches!(
+                            value.to_ascii_lowercase().as_str(),
+                            "policy"
+                                | "field"
+                                | "optional"
+                                | "required"
+                                | "wrong"
+                                | "documented"
+                                | "the"
+                                | "a"
+                                | "an"
+                        );
+                        if !prose && value.len() >= 3 && real_value(value) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // Date of birth / national insurance number:
+            // label plus a date- or NI-shaped value.
+            {
+                let dob_len = match (word(i), word(i + 1), word(i + 2)) {
+                    ("date", "of", "birth") => Some(3),
+                    _ if word(i) == "dob" => Some(1),
+                    _ => None,
+                };
+                if let Some(len) = dob_len {
+                    for next in &tokens[i + len..(i + len + 2).min(tokens.len())] {
+                        let v = next.trim_end_matches(['.', ',', ';']);
+                        let digits = v.bytes().filter(|b| b.is_ascii_digit()).count();
+                        if (8..=10).contains(&v.len())
+                            && digits >= 6
+                            && v.bytes()
+                                .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'/'))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                let ni_len = match (word(i), word(i + 1), word(i + 2)) {
+                    ("national", "insurance", "number") => Some(3),
+                    ("ni", "number", _) => Some(2),
+                    _ => None,
+                };
+                if let Some(len) = ni_len {
+                    if let Some(value) = tokens.get(i + len) {
+                        let v = value.trim_end_matches(['.', ',', ';']);
+                        let b = v.as_bytes();
+                        if v.len() == 9
+                            && b[..2].iter().all(|c| c.is_ascii_alphabetic())
+                            && b[2..8].iter().all(|c| c.is_ascii_digit())
+                            && b[8].is_ascii_alphabetic()
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
             // Backup/recovery codes: label plus digit
             // groups (`backup codes 12345678 87654321`).
             // Prose (`backup codes are stored safely`)
@@ -3240,6 +3348,11 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 | ("security", "code")
                 | ("authentication", "code")
                 | ("auth", "code")
+                | ("door", "code")
+                | ("gate", "code")
+                | ("alarm", "code")
+                | ("access", "code")
+                | ("login", "code")
                 | ("2fa", "code")
                 | ("mfa", "code")
         ) || word(i) == "passcode"
@@ -4919,6 +5032,85 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                             if real_value(v) {
                                 return true;
                             }
+                        }
+                    }
+                }
+            }
+            // CI secret setters with space-separated
+            // values: `gh secret set NAME --body <v>`,
+            // `glab variable set NAME <v>`, `travis env
+            // set NAME <v>`. List/prompt forms stay visible.
+            "gh" => {
+                if word(i + 1) == "secret" && word(i + 2) == "set" {
+                    for j in i + 3..(i + 12).min(tokens.len()) {
+                        if matches!(lower[j].as_str(), "--body" | "-b") {
+                            if tokens
+                                .get(j + 1)
+                                .is_some_and(|v| !v.starts_with('-') && real_value(v))
+                            {
+                                return true;
+                            }
+                        } else if let Some(v) = lower[j].strip_prefix("--body=") {
+                            if real_value(v) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            "glab" => {
+                if (word(i + 1) == "variable" || word(i + 1) == "ci")
+                    && tokens.get(i + 4).is_some()
+                    && (word(i + 2) == "set" || word(i + 3) == "set")
+                {
+                    let value_at = if word(i + 2) == "set" { i + 4 } else { i + 5 };
+                    if tokens
+                        .get(value_at)
+                        .is_some_and(|v| !v.starts_with('-') && real_value(v))
+                    {
+                        return true;
+                    }
+                }
+            }
+            "travis" => {
+                if word(i + 1) == "env" && word(i + 2) == "set" {
+                    if tokens
+                        .get(i + 4)
+                        .is_some_and(|v| !v.starts_with('-') && real_value(v))
+                    {
+                        return true;
+                    }
+                }
+            }
+            // aria2 declares the password with a -passwd
+            // flag (`--http-passwd=<v>` / `--ftp-passwd
+            // <v>`), which the generic --password scan
+            // does not see.
+            "aria2c" => {
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    let flag = lower[j].as_str();
+                    if matches!(flag, "--http-passwd" | "--ftp-passwd" | "--passwd") {
+                        if tokens
+                            .get(j + 1)
+                            .is_some_and(|v| !v.starts_with('-') && real_value(v))
+                        {
+                            return true;
+                        }
+                    } else if let Some((name, v)) = flag.split_once('=') {
+                        if matches!(name, "--http-passwd" | "--ftp-passwd" | "--passwd")
+                            && real_value(v)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // WMIC carries `/password:<v>` inline.
+            "wmic" => {
+                for j in i + 1..(i + 16).min(tokens.len()) {
+                    if let Some(v) = lower[j].strip_prefix("/password:") {
+                        if real_value(v) {
+                            return true;
                         }
                     }
                 }

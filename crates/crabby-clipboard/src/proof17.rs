@@ -334,11 +334,9 @@ mod tests {
                 header: vec!["a".into()],
                 rows: vec![vec![cell.into()]],
             };
-            let out = crate::structured::table_to_delimited(
-                &table,
-                crate::structured::Delimiter::Comma,
-            )
-            .unwrap();
+            let out =
+                crate::structured::table_to_delimited(&table, crate::structured::Delimiter::Comma)
+                    .unwrap();
             assert!(
                 out.contains('\''),
                 "formula cell not guarded: {cell:?} -> {out:?}"
@@ -361,13 +359,11 @@ mod tests {
         let two_cards = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bob\r\nEND:VCARD\r\n\
                          BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Alice\r\nEND:VCARD\r\n";
         match crate::cards::parse_vcard(two_cards) {
-            Ok(card) => assert!(
-                !card.warnings.is_empty(),
-                "second vCard silently dropped"
-            ),
+            Ok(card) => assert!(!card.warnings.is_empty(), "second vCard silently dropped"),
             Err(_) => {}
         }
-        let bad_url = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bob\r\nURL:javascript:alert(1)\r\nEND:VCARD\r\n";
+        let bad_url =
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bob\r\nURL:javascript:alert(1)\r\nEND:VCARD\r\n";
         match crate::cards::parse_vcard(bad_url) {
             Ok(card) => assert!(
                 !card.warnings.is_empty(),
@@ -380,10 +376,7 @@ mod tests {
                     BEGIN:VEVENT\r\nUID:2\r\nDTSTAMP:20260101T000000Z\r\n\
                     DTSTART:20260103T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         match crate::cards::parse_icalendar(ical) {
-            Ok(event) => assert!(
-                !event.warnings.is_empty(),
-                "second VEVENT silently dropped"
-            ),
+            Ok(event) => assert!(!event.warnings.is_empty(), "second VEVENT silently dropped"),
             Err(_) => {}
         }
     }
@@ -436,7 +429,12 @@ mod tests {
     #[test]
     fn proof17_top_words_limit_zero_refused() {
         assert!(crate::metrics::top_words("alpha beta alpha", 0).is_err());
-        assert_eq!(crate::metrics::top_words("alpha beta alpha", 1).unwrap().len(), 1);
+        assert_eq!(
+            crate::metrics::top_words("alpha beta alpha", 1)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

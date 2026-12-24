@@ -242,7 +242,17 @@ pub fn is_safe_destination(dest: &str) -> bool {
     match d.split_once(':') {
         Some((scheme, rest)) => {
             let scheme = scheme.to_ascii_lowercase();
-            matches!(scheme.as_str(), "http" | "https" | "mailto" | "tel") && !rest.is_empty()
+            match scheme.as_str() {
+                // http(s) destinations need an authority:
+                // `https://` and `https:example.com` name
+                // no host a browser would visit as written.
+                "http" | "https" => rest
+                    .strip_prefix("//")
+                    .is_some_and(|host| !host.is_empty() && !host.starts_with(['/', '?', '#'])),
+                "mailto" => rest.contains('@'),
+                "tel" => rest.bytes().any(|b| b.is_ascii_digit()),
+                _ => false,
+            }
         }
         // No scheme and no leading slash: a relative path,
         // unless it looks like a Windows drive or contains

@@ -332,6 +332,9 @@ pub fn entry_metrics(entry: &Entry) -> Result<TextMetrics, String> {
 /// `entry_top_words`). Ties break alphabetically for
 /// determinism. `limit` is capped at 100.
 pub fn top_words(text: &str, limit: usize) -> Result<Vec<(String, usize)>, String> {
+    if limit == 0 {
+        return Err("top-words limit must be at least 1".into());
+    }
     if text.len() > MAX_METRICS_INPUT_BYTES {
         return Err("metrics input too large".into());
     }

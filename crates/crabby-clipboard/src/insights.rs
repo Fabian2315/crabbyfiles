@@ -661,7 +661,13 @@ pub fn retention_forecast(
     }
     expired.sort_by(|a, b| a.created_unix.cmp(&b.created_unix).then(a.id.cmp(&b.id)));
     forecast.expired_now = expired.len();
-    forecast.expired_now_ids = expired.iter().map(|e| e.id).collect();
+    // The id list is capped like the schedule;
+    // `expired_now` stays the honest total.
+    forecast.expired_now_ids = expired
+        .iter()
+        .take(MAX_FORECAST_EVENTS)
+        .map(|e| e.id)
+        .collect();
     schedule.sort_by(|a, b| {
         a.expires_unix
             .cmp(&b.expires_unix)

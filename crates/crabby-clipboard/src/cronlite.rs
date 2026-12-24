@@ -551,6 +551,9 @@ impl CronExpr {
     }
 
     pub fn next_n(&self, after_unix: i64, count: usize) -> Result<Vec<i64>, String> {
+        if count == 0 {
+            return Err("cron fire count must be at least 1".into());
+        }
         if count > MAX_CRON_NEXT {
             return Err("too many cron fires requested".into());
         }

@@ -1243,11 +1243,26 @@ pub fn simulate_policies(
     policies: &[SimulatedPolicy],
     now_unix: i64,
 ) -> Result<Vec<PolicySimulation>, String> {
+    if policies.is_empty() {
+        return Err("no policies to simulate".into());
+    }
     if policies.len() > MAX_SIMULATED_POLICIES {
         return Err(format!(
             "{} policies; the limit is {MAX_SIMULATED_POLICIES}",
             policies.len()
         ));
+    }
+    // Names identify results in comparisons: empty,
+    // over-long (SimulatedPolicy::new truncates at 64
+    // chars) or duplicated names make the report
+    // ambiguous, so refuse them instead of guessing.
+    for (index, policy) in policies.iter().enumerate() {
+        if policy.name.trim().is_empty() || policy.name.chars().count() > 64 {
+            return Err("policy name is empty or too long".into());
+        }
+        if policies[..index].iter().any(|p| p.name == policy.name) {
+            return Err(format!("duplicate policy name {:?}", policy.name));
+        }
     }
     // Newest first, as stored; cap the scan like analytics
     // (byte budget charged before the sensitivity scan).

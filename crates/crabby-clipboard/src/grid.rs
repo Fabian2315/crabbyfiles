@@ -179,7 +179,15 @@ pub fn grid_to_aligned_text(table: &Table) -> Result<String, String> {
         let flat: String = text
             .chars()
             .map(|c| {
-                if matches!(c, '\n' | '\r' | '\t') {
+                // Terminal/bidi controls never ride into
+                // aligned text meant for terminals and logs.
+                if c.is_control()
+                    || matches!(
+                        c,
+                        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}' | '\u{61c}' | '\u{feff}'
+                    )
+                {
                     ' '
                 } else {
                     c
@@ -465,7 +473,22 @@ fn is_date_like(t: &str) -> bool {
                 } else {
                     continue;
                 };
-                if (1..=12).contains(&month) && (1..=31).contains(&day) {
+                // The day must exist in that month/year:
+                // 2026-02-31 is not a date.
+                let year = if parts[0].len() == 4 {
+                    nums[0]
+                } else {
+                    nums[2]
+                };
+                let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+                let days_in_month = match month {
+                    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                    4 | 6 | 9 | 11 => 30,
+                    2 if leap => 29,
+                    2 => 28,
+                    _ => 0,
+                };
+                if (1..=12).contains(&month) && day >= 1 && day <= days_in_month {
                     return true;
                 }
             }
@@ -683,14 +706,19 @@ pub fn select_grid_columns(table: &Table, names: &[&str]) -> Result<Table, Strin
             "too many columns selected; the limit is {MAX_TABLE_COLUMNS}"
         ));
     }
-    let mut indexes = Vec::new();
+    let mut indexes: Vec<usize> = Vec::new();
     for name in names {
         match table
             .header
             .iter()
             .position(|h| h.eq_ignore_ascii_case(name.trim()))
         {
-            Some(i) => indexes.push(i),
+            Some(i) => {
+                if indexes.contains(&i) {
+                    return Err(format!("column {name:?} selected twice"));
+                }
+                indexes.push(i)
+            }
             None => return Err(format!("no column named {name:?}")),
         }
     }

@@ -160,10 +160,26 @@ pub fn parse_color(text: &str) -> Result<Rgba, String> {
                 Some((main, alpha)) => (main, Some(alpha.trim())),
                 None => (inner, None),
             };
-            let parts: Vec<&str> = main
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .filter(|p| !p.is_empty())
-                .collect();
+            // One separator grammar only: comma form
+            // (`rgb(1, 2, 3[, a])`) or space form with
+            // slash alpha (`rgb(1 2 3 / a)`). Empty
+            // components and mixed forms are malformed,
+            // not silently dropped/reinterpreted.
+            let parts: Vec<&str> = if main.contains(',') {
+                if alpha.is_some() {
+                    return Err(format!("{t:?} mixes comma and slash-alpha colour syntax"));
+                }
+                let raw: Vec<&str> = main.split(',').map(|p| p.trim()).collect();
+                if raw
+                    .iter()
+                    .any(|p| p.is_empty() || p.contains(char::is_whitespace))
+                {
+                    return Err(format!("{t:?} has an empty colour component"));
+                }
+                raw
+            } else {
+                main.split_whitespace().collect()
+            };
             // Comma syntax carries alpha as a 4th component.
             let (parts, alpha) = if parts.len() == 4 && alpha.is_none() {
                 (parts[..3].to_vec(), Some(parts[3]))
@@ -349,6 +365,12 @@ impl Rgba {
 
     /// Rotate hue by degrees, keeping saturation/lightness.
     pub fn rotate_hue(self, degrees: f64) -> Rgba {
+        if !degrees.is_finite() {
+            // A NaN/infinite rotation is not a colour;
+            // keep the original instead of silently
+            // rendering black.
+            return self;
+        }
         let (h, s, l) = self.to_hsl();
         let (r, g, b) = hsl_to_rgb((h + degrees).rem_euclid(360.0), s, l);
         Rgba { r, g, b, a: self.a }
@@ -364,6 +386,11 @@ pub fn contrast_ratio(a: Rgba, b: Rgba) -> f64 {
 
 /// WCAG grade for a contrast ratio at normal text size.
 pub fn wcag_grade(ratio: f64) -> &'static str {
+    // Contrast ratios live in 1.0..=21.0; anything else
+    // (NaN, infinite, forged) earns no grade.
+    if !ratio.is_finite() || !(1.0..=21.0).contains(&ratio) {
+        return "fails WCAG";
+    }
     if ratio >= 7.0 {
         "AAA"
     } else if ratio >= 4.5 {
@@ -723,6 +750,7 @@ pub fn parse_duration(text: &str) -> Result<i64, String> {
     let mut seen_t = false;
     let mut matched_in_time = false;
     let mut seen_week = false;
+    let mut seen_units: Vec<&'static str> = Vec::new();
     let mut seen_fraction = false;
     // ISO components must appear once, in order, on the
     // correct side of `T`: `P1M` is a month (no fixed
@@ -739,7 +767,14 @@ pub fn parse_duration(text: &str) -> Result<i64, String> {
             last_rank = None;
             continue;
         }
-        if c.is_whitespace() || c == ',' {
+        if c == ',' {
+            // A comma is ambiguous here (`1,5h` is a
+            // decimal comma in much of the world, not
+            // `1` then `5h`); refuse rather than
+            // reinterpret.
+            return Err(format!("bad duration {t:?}"));
+        }
+        if c.is_whitespace() {
             if iso {
                 return Err(format!("bad duration {t:?}"));
             }
@@ -812,6 +847,25 @@ pub fn parse_duration(text: &str) -> Result<i64, String> {
             if number.contains('.') {
                 seen_fraction = true;
             }
+        }
+        // The same unit twice (`1h 2h`) is a malformed
+        // list, not a sum to invent. Canonicalise aliases
+        // so `1h 30min 2 hours` is caught too. ISO order
+        // rules already refuse repeats there.
+        let canonical_unit = match unit.as_str() {
+            "W" | "WEEK" | "WEEKS" => Some("week"),
+            "D" | "DAY" | "DAYS" => Some("day"),
+            "H" | "HOUR" | "HOURS" | "HR" | "HRS" => Some("hour"),
+            "M" | "MIN" | "MINS" | "MINUTE" | "MINUTES" => Some("minute"),
+            "S" | "SEC" | "SECS" | "SECOND" | "SECONDS" => Some("second"),
+            "MS" => Some("millisecond"),
+            _ => None,
+        };
+        if let Some(canon) = canonical_unit {
+            if seen_units.contains(&canon) {
+                return Err(format!("bad duration {t:?}"));
+            }
+            seen_units.push(canon);
         }
         let multiplier = match unit.as_str() {
             // Years/months have no fixed length in seconds.
@@ -1440,8 +1494,26 @@ pub fn parse_quantity(text: &str) -> Result<Quantity, String> {
         .find(|c: char| c.is_ascii_alphabetic() || c == '°')
         .ok_or_else(|| format!("{t:?} has no unit"))?;
     let (number, unit_raw) = t.split_at(split);
+    // Commas are thousands separators only, in strict
+    // grouping (as in grid numbers): `1,5 kg` must not
+    // silently become 15 kg.
+    let number = number.trim();
+    if number.contains(',') {
+        let unsigned = number.strip_prefix(['-', '+']).unwrap_or(number);
+        let int_part = unsigned.split(['.', 'e', 'E']).next().unwrap_or(unsigned);
+        let groups: Vec<&str> = int_part.split(',').collect();
+        let grouping_ok = groups.len() >= 2
+            && (1..=3).contains(&groups[0].len())
+            && groups[0].bytes().all(|b| b.is_ascii_digit())
+            && groups[1..]
+                .iter()
+                .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+            && !unsigned[int_part.len()..].contains(',');
+        if !grouping_ok {
+            return Err(format!("bad number in {t:?}"));
+        }
+    }
     let value: f64 = number
-        .trim()
         .replace(',', "")
         .parse()
         .map_err(|_| format!("bad number in {t:?}"))?;
@@ -1459,6 +1531,14 @@ pub fn parse_quantity(text: &str) -> Result<Quantity, String> {
     // that exists; refuse instead of reporting it ready.
     if dimension == Dimension::Temperature && to_base(quantity) < -273.15 - 1e-9 {
         return Err(format!("{t:?} is below absolute zero"));
+    }
+    // Negative mass/data/volume do not exist either.
+    if matches!(
+        dimension,
+        Dimension::Mass | Dimension::Data | Dimension::Volume
+    ) && value < 0.0
+    {
+        return Err(format!("{t:?} is negative"));
     }
     Ok(quantity)
 }
@@ -1516,6 +1596,13 @@ pub fn convert_quantity(quantity: Quantity, to_unit: &str) -> Result<Quantity, S
     }
     if quantity.dimension == Dimension::Temperature && to_base(quantity) < -273.15 - 1e-9 {
         return Err("quantity is below absolute zero".into());
+    }
+    if matches!(
+        quantity.dimension,
+        Dimension::Mass | Dimension::Data | Dimension::Volume
+    ) && quantity.value < 0.0
+    {
+        return Err("quantity is negative".into());
     }
     let value = from_base(to_base(quantity), unit, dimension);
     if !value.is_finite() {
