@@ -1307,7 +1307,8 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// Thresholding states 1..=3, CellWidth/CellLength
 /// state a positive dithering-matrix dimension
 /// together, FillOrder states 1 or 2, JPEGProc
-/// states 1 or 14, InkSet states 1 or 2, Predictor
+/// states 1 or 14, InkSet states 1 or 2,
+/// NumberOfInks states a positive count, Predictor
 /// states 1..=3 (3, the floating-point
 /// predictor, contradicting a SampleFormat stating
 /// any non-floating-point sample, mixed formats
@@ -1583,6 +1584,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0144
                     | 0x0145
                     | 0x014C
+                    | 0x014D
                     | 0x0152
                     | 0x0153
                     | 0x0154
@@ -2012,6 +2014,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // InkSet: the ink set, 1 CMYK or 2 not
                 // CMYK.
                 0x014C => ty == 3 && n == 1 && matches!(short1(value), 1 | 2),
+                // NumberOfInks: how many inks the image
+                // uses, a positive count.
+                0x014D => ty == 3 && n == 1 && short1(value) > 0,
                 0x0152 => {
                     extra_count = Some(n);
                     ty == 3 && shorts(value).iter().all(|v| *v <= 2)
@@ -4225,7 +4230,10 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// records inside the
 /// element, one non-negative XYZ triple for the
 /// primaries/white/black/luminance tags (white and
-/// matrix-primary Y positive), exact `curv`/`para`
+/// matrix-primary Y positive; a black point stating
+/// Y zero states X and Z zero too, as the meas
+/// backing and view surround XYZ triples do),
+/// exact `curv`/`para`
 /// TRCs (para types
 /// 1..=4 with positive exponent/scale, and for the
 /// piecewise types a positive slope and a breakpoint
@@ -4652,14 +4660,17 @@ fn icc_tag_element_exact(
             // matrix primary Y, and the luminance Y are
             // positive (a stated primary light carries
             // luminance; the black point may state
-            // zero), and lumi states Y only (X and Z
-            // zero).
+            // zero, but then X and Z zero too: Y zero
+            // with X or Z stated is chromaticity y of
+            // zero, no colour), and lumi states Y only
+            // (X and Z zero).
             kind == b"XYZ "
                 && element.len() == 20
                 && [8, 12, 16]
                     .iter()
                     .all(|at| i32::from_be_bytes(element[*at..*at + 4].try_into().unwrap()) >= 0)
                 && (!matches!(sig, b"wtpt" | b"rXYZ" | b"gXYZ" | b"bXYZ") || u32_at(12) != 0)
+                && (sig != b"bkpt" || u32_at(12) != 0 || (u32_at(8) == 0 && u32_at(16) == 0))
                 && (sig != b"lumi" || (u32_at(8) == 0 && u32_at(12) != 0 && u32_at(16) == 0))
         }
         b"tech" | b"ciis" => {
@@ -4682,7 +4693,9 @@ fn icc_tag_element_exact(
         b"dmdd" | b"dmnd" => kind == b"mluc" && mluc_exact(element),
         b"meas" => {
             // measurementType: observer (0 unknown, 1
-            // 1931, 2 1964), measured XYZ, geometry
+            // 1931, 2 1964), measured XYZ (the backing
+            // colour: all zero for a black backing, or
+            // Y positive, as bkpt states), geometry
             // (0 unknown, 1 0/45, 2 0/d), flare as a
             // proportion (u16Fixed16, 0..=1.0), and the
             // standard illuminant (0..=8).
@@ -4692,6 +4705,7 @@ fn icc_tag_element_exact(
                 && [12, 16, 20]
                     .iter()
                     .all(|at| i32::from_be_bytes(element[*at..*at + 4].try_into().unwrap()) >= 0)
+                && (u32_at(16) != 0 || (u32_at(12) == 0 && u32_at(20) == 0))
                 && u32_at(24) <= 2
                 && u32_at(28) <= 0x1_0000
                 && u32_at(32) <= 8
@@ -4699,14 +4713,17 @@ fn icc_tag_element_exact(
         b"view" => {
             // viewingConditionsType: illuminant XYZ
             // (absolute, its Y the luminance lumi
-            // states, so positive), surround XYZ,
-            // standard illuminant 0..=8.
+            // states, so positive), surround XYZ (all
+            // zero for a dark surround, or Y positive,
+            // as bkpt states), standard illuminant
+            // 0..=8.
             kind == b"view"
                 && element.len() == 36
                 && [8, 12, 16, 20, 24, 28]
                     .iter()
                     .all(|at| i32::from_be_bytes(element[*at..*at + 4].try_into().unwrap()) >= 0)
                 && u32_at(12) != 0
+                && (u32_at(24) != 0 || (u32_at(20) == 0 && u32_at(28) == 0))
                 && u32_at(32) <= 8
         }
         b"chrm" => {
@@ -33074,5 +33091,221 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "PNG eXIf InkSet cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof273_heif_icc_zero_y_xyz_triples() {
+        // The XYZ triples that may state zero -- the
+        // bkpt black point (proof266), the meas
+        // measurement-backing XYZ, and the view
+        // surround XYZ (a dark surround, proof269) --
+        // state a real colour or no colour: Y is the
+        // luminance integral, so a triple with Y zero
+        // but X or Z stated has chromaticity y of
+        // zero and states no colour a medium, backing,
+        // or surround can have. All-zero (black/dark)
+        // and any Y-positive triple stay stated. The
+        // meas/view illuminant enum against its XYZ,
+        // resp/devs/bfd internals, and a chromaticity
+        // x of zero stay unpinned (proof264/267/269).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let elem = |kind: &[u8; 4], words: &[u32]| {
+            let mut e = kind.to_vec();
+            e.extend_from_slice(&[0; 4]);
+            for v in words {
+                e.extend_from_slice(&v.to_be_bytes());
+            }
+            e
+        };
+        // bkpt: all zero, or Y positive (below the
+        // D50 wtpt Y, proof266).
+        for (bkpt, label) in [
+            (p234_xyz(0, 0, 0), "pin: bkpt all zero"),
+            (p234_xyz(0xF6D6, 1, 0xD32D), "pin: bkpt Y one unit"),
+            (p234_xyz(0, 0x8000, 0), "pin: bkpt Y only"),
+        ] {
+            add(&extra(b"bkpt", bkpt), true, label);
+        }
+        for (bkpt, label) in [
+            (p234_xyz(0xF6D6, 0, 0), "bkpt X only, Y zero"),
+            (p234_xyz(0, 0, 0xD32D), "bkpt Z only, Y zero"),
+            (p234_xyz(0xF6D6, 0, 0xD32D), "bkpt X/Z, Y zero"),
+        ] {
+            add(&extra(b"bkpt", bkpt), false, label);
+        }
+        // meas: observer, backing XYZ, geometry,
+        // flare, illuminant.
+        let meas = |xyz: [u32; 3]| elem(b"meas", &[1, xyz[0], xyz[1], xyz[2], 1, 0, 1]);
+        for (xyz, label) in [
+            ([0, 0, 0], "pin: meas backing all zero"),
+            ([0xF6D6, 0x1_0000, 0xD32D], "pin: meas backing D50"),
+            ([0, 1, 0], "pin: meas backing Y one unit"),
+        ] {
+            add(&extra(b"meas", meas(xyz)), true, label);
+        }
+        for (xyz, label) in [
+            ([0xF6D6, 0, 0], "meas backing X only, Y zero"),
+            ([0, 0, 0xD32D], "meas backing Z only, Y zero"),
+        ] {
+            add(&extra(b"meas", meas(xyz)), false, label);
+        }
+        // view: D50 illuminant XYZ (Y positive,
+        // proof269), surround XYZ, illuminant enum.
+        let view = |surround: [u32; 3]| {
+            elem(
+                b"view",
+                &[
+                    0xF6D6,
+                    0x1_0000,
+                    0xD32D,
+                    surround[0],
+                    surround[1],
+                    surround[2],
+                    1,
+                ],
+            )
+        };
+        for (surround, label) in [
+            ([0, 0, 0], "pin: view surround all zero"),
+            ([0xF6D6, 0x8000, 0xD32D], "pin: view surround stated"),
+            ([0, 1, 0], "pin: view surround Y one unit"),
+        ] {
+            add(&extra(b"view", view(surround)), true, label);
+        }
+        for (surround, label) in [
+            ([0xF6D6, 0, 0], "view surround X only, Y zero"),
+            ([0, 0, 0xD32D], "view surround Z only, Y zero"),
+            ([0xF6D6, 0, 0xD32D], "view surround X/Z, Y zero"),
+        ] {
+            add(&extra(b"view", view(surround)), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC zero-Y XYZ cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof273_png_exif_number_of_inks() {
+        // NumberOfInks (0x014D, beside InkSet
+        // 0x014C) is a main-IFD SHORT stating how
+        // many inks the image uses: a positive count.
+        // No zero, other form, or other IFD states
+        // it; it previously passed as an unknown tag
+        // in any form or IFD, as InkSet did
+        // (proof272). Whether it agrees with InkSet
+        // (CMYK stating four) or InkNames, and the
+        // DotRange/InkNames forms, stay unpinned, as
+        // does Predictor 2 over complex floating
+        // point (proof264).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let single = |e: Vec<u8>| rgb(exif(ifd(&[e], 0), &[]));
+        for value in [1u16, 4, u16::MAX] {
+            add(
+                &single(entry(0x014D, 3, 1, sh(value))),
+                true,
+                "pin: NumberOfInks positive",
+            );
+        }
+        for (e, label) in [
+            (entry(0x014D, 3, 1, sh(0)), "NumberOfInks zero"),
+            (
+                entry(0x014D, 4, 1, 4u32.to_le_bytes()),
+                "NumberOfInks LONG form",
+            ),
+            (entry(0x014D, 3, 2, [4, 0, 1, 0]), "NumberOfInks count two"),
+        ] {
+            add(&single(e), false, label);
+        }
+        // NumberOfInks does not state in the Exif
+        // IFD: the pointer IFD0 ends at 26.
+        add(
+            &rgb(exif(
+                ifd(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())], 0),
+                &ifd(&[entry(0x014D, 3, 1, sh(4))], 0),
+            )),
+            false,
+            "NumberOfInks in Exif IFD",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf NumberOfInks cases wrong: {bad:?}");
     }
 }
