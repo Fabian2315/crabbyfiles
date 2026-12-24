@@ -39,6 +39,9 @@ pub const MAX_POLYGON_POINTS: usize = 4096;
 /// Largest grow/shrink/feather radius, in pixels.
 pub const MAX_MASK_RADIUS: u32 = 64;
 
+/// Largest eyedropper sample-average radius, in pixels.
+pub const MAX_SAMPLE_RADIUS: u32 = 32;
+
 /// How a new mask combines with the current selection, the
 /// standard Shift/Alt selection-modifier semantics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,6 +261,12 @@ impl SelectionMask {
     /// nothing rather than guessing.
     pub fn polygon(width: u32, height: u32, points: &[(f32, f32)]) -> Self {
         let mut mask = Self::empty(width, height);
+        if mask.width == 0 || mask.height == 0 {
+            // Invalid dimensions: the 0x0 refusal sentinel.
+            // Scanning would clamp against w-1/h-1 = -1 and
+            // panic (proof24).
+            return mask;
+        }
         if points.len() < 3
             || points.len() > MAX_POLYGON_POINTS
             || !points.iter().all(|(x, y)| x.is_finite() && y.is_finite())
@@ -664,6 +673,11 @@ impl Canvas {
     /// replacement identical to a matched pixel still counts
     /// as matched only when it actually differs.
     pub fn replace_color_global(&mut self, target: u32, replacement: u32, tolerance: u8) -> usize {
+        if !self.is_consistent() {
+            // Forged geometry: iterating the raw buffer
+            // mutated pixels no canvas holds (proof24).
+            return 0;
+        }
         // Alpha-0 stored RGB is invisible on both sides, and a
         // transparent replacement writes canonical transparent.
         let canon = |px: u32| if px >> 24 == 0 { 0 } else { px };
@@ -685,7 +699,9 @@ impl Canvas {
     }
 
     /// Average colour (premultiplied) of the square
-    /// neighbourhood of radius `radius` (capped at 32) around
+    /// neighbourhood of radius `radius` (at most
+    /// [`MAX_SAMPLE_RADIUS`]; past it, `None` rather than a
+    /// clamped neighbourhood, proof24) around
     /// a point — an eyedropper with a sample size, so picking
     /// from a noisy/photo area gives the local tone instead
     /// of one stray pixel. `None` when the point is outside
@@ -698,7 +714,10 @@ impl Canvas {
             return None;
         }
         self.get(x, y)?;
-        let radius = radius.min(32) as i32;
+        if radius > MAX_SAMPLE_RADIUS {
+            return None;
+        }
+        let radius = radius as i32;
         let (w, h) = (self.width as i32, self.height as i32);
         // [sum a, sum r*a, sum g*a, sum b*a, count]
         let mut sums = [0u64; 5];

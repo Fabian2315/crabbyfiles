@@ -190,10 +190,40 @@ pub fn parse_icc(bytes: &[u8]) -> Result<IccSummary, String> {
     if !printable_sig(80) && bytes.get(80..84) != Some(&[0, 0, 0, 0]) {
         return Err("ICC creator signature is not printable ASCII".into());
     }
+    // Header semantics (proof24): a nonsense version,
+    // unknown class/space/PCS signatures, or a nonzero
+    // reserved tail is not a profile a transform could
+    // use, however printable its bytes are.
+    let version_major = bytes[8];
+    if !matches!(version_major, 2 | 4 | 5) || bytes[10] != 0 || bytes[11] != 0 {
+        return Err("ICC version is not a known ICC version".into());
+    }
+    const DEVICE_CLASSES: [&[u8; 4]; 7] = [
+        b"mntr", b"prtr", b"scnr", b"link", b"spac", b"abst", b"nmcl",
+    ];
+    const COLOR_SPACES: [&[u8; 4]; 25] = [
+        b"RGB ", b"CMYK", b"GRAY", b"XYZ ", b"Lab ", b"Luv ", b"YCbr", b"Yxy ", b"HSV ", b"HLS ",
+        b"CMY ", b"2CLR", b"3CLR", b"4CLR", b"5CLR", b"6CLR", b"7CLR", b"8CLR", b"9CLR", b"ACLR",
+        b"BCLR", b"CCLR", b"DCLR", b"ECLR", b"FCLR",
+    ];
+    if !DEVICE_CLASSES.contains(&&bytes[12..16].try_into().unwrap())
+        || !COLOR_SPACES.contains(&&bytes[16..20].try_into().unwrap())
+        || !matches!(&bytes[20..24], b"XYZ " | b"Lab ")
+    {
+        return Err("ICC device class/colour space/PCS signature is unknown".into());
+    }
+    if bytes[100..128].iter().any(|&b| b != 0) {
+        return Err("ICC reserved header bytes are not zero".into());
+    }
 
     let mut tags = Vec::new();
     if bytes.len() >= 132 {
         let count = be_u32(bytes, 128).ok_or("truncated ICC tag table")? as usize;
+        if count == 0 {
+            // A profile with no tags defines no transform
+            // (proof24).
+            return Err("ICC profile has no tags".into());
+        }
         if count > MAX_ICC_TAGS {
             return Err(format!("ICC tag count {count} over cap {MAX_ICC_TAGS}"));
         }
@@ -228,6 +258,9 @@ pub fn parse_icc(bytes: &[u8]) -> Result<IccSummary, String> {
             if size == 0 || (offset as usize) < table_end {
                 return Err(format!("ICC tag {sig:?} points into the header/table"));
             }
+            if offset % 4 != 0 {
+                return Err(format!("ICC tag {sig:?} offset is not 4-byte aligned"));
+            }
             tags.push(IccTag {
                 signature: sig,
                 offset,
@@ -244,7 +277,12 @@ pub fn parse_icc(bytes: &[u8]) -> Result<IccSummary, String> {
         device_class: signature(bytes, 12).unwrap_or_default(),
         color_space: signature(bytes, 16).unwrap_or_default(),
         pcs: signature(bytes, 20).unwrap_or_default(),
-        creator: signature(bytes, 80).unwrap_or_default(),
+        // The all-zero creator is absent, not "????".
+        creator: if bytes.get(80..84) == Some(&[0, 0, 0, 0]) {
+            String::new()
+        } else {
+            signature(bytes, 80).unwrap_or_default()
+        },
         rendering_intent: RenderingIntent::from_code(intent_code),
         tags,
     })
@@ -284,9 +322,15 @@ pub fn naive_total_ink(color: u32) -> f32 {
     c + m + y + k
 }
 
+fn valid_ink_limit(ink_limit: f32) -> bool {
+    (1.0..=4.0).contains(&ink_limit)
+}
+
 /// Simulate one pixel through a CMYK soft proof: convert,
 /// scale CMY down proportionally when total ink exceeds
-/// `ink_limit` (clamped 1..=4), convert back. Intent adjusts
+/// `ink_limit` (1..=4; outside it the pixel is returned
+/// unchanged rather than proofed at a clamped/defaulted
+/// limit, proof24), convert back. Intent adjusts
 /// the simulation slightly: Saturation boosts saturation
 /// before conversion, Perceptual compresses towards mid-grey
 /// by 5%, colorimetric intents pass through. Alpha preserved;
@@ -297,7 +341,10 @@ pub fn soft_proof_pixel(color: u32, intent: RenderingIntent, ink_limit: f32) -> 
     if alpha == 0 {
         return 0;
     }
-    let limit = clamp_or(ink_limit, 1.0, 4.0, 3.0);
+    if !valid_ink_limit(ink_limit) {
+        return color;
+    }
+    let limit = ink_limit;
     let prepared = match intent {
         RenderingIntent::Saturation => {
             // Push each channel away from the mean by 10%.
@@ -333,7 +380,7 @@ pub fn soft_proof_pixel(color: u32, intent: RenderingIntent, ink_limit: f32) -> 
 /// Apply [`soft_proof_pixel`] to every pixel; returns how
 /// many changed. Inconsistent canvases are left alone.
 pub fn apply_soft_proof(canvas: &mut Canvas, intent: RenderingIntent, ink_limit: f32) -> usize {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !valid_ink_limit(ink_limit) {
         return 0;
     }
     let mut changed = 0;
@@ -371,16 +418,19 @@ impl GamutReport {
 }
 
 pub fn gamut_report(canvas: &Canvas, ink_limit: f32) -> GamutReport {
-    let limit = clamp_or(ink_limit, 1.0, 4.0, 3.0);
     let mut report = GamutReport {
         total_pixels: 0,
         out_of_gamut: 0,
         max_ink: 0.0,
-        ink_limit: limit,
+        ink_limit,
     };
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !valid_ink_limit(ink_limit) {
+        // Zeroed refusal, like an inconsistent canvas; the
+        // limit reported is the one asked for, not a
+        // clamped substitute (proof24).
         return report;
     }
+    let limit = ink_limit;
     for &px in &canvas.pixels {
         report.total_pixels += 1;
         if (px >> 24) & 0xff < 128 {
@@ -402,10 +452,10 @@ pub fn gamut_warning_mask(canvas: &Canvas, ink_limit: f32) -> Option<Canvas> {
     // Full consistency, not just buffer length: Canvas::new
     // clamps dimensions, so a 10000x1 hand-built canvas
     // would otherwise yield a silently truncated 8192x1 mask.
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !valid_ink_limit(ink_limit) {
         return None;
     }
-    let limit = clamp_or(ink_limit, 1.0, 4.0, 3.0);
+    let limit = ink_limit;
     let mut mask = Canvas::new(canvas.width, canvas.height, 0);
     for (dst, &src) in mask.pixels.iter_mut().zip(&canvas.pixels) {
         if (src >> 24) & 0xff >= 128 && naive_total_ink(src) > limit {
@@ -501,9 +551,9 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
             return Ok(segments);
         }
         if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
-            segments.push(JpegSegment { marker, length: 0 });
-            at += 2;
-            continue;
+            // Restart/TEM markers only occur inside scan
+            // data; before SOS they are corrupt (proof24).
+            return Err(format!("JPEG restart/TEM marker FF{marker:02X} before SOS"));
         }
         let hi = *bytes.get(at + 2).ok_or("truncated JPEG segment")? as u16;
         let lo = *bytes.get(at + 3).ok_or("truncated JPEG segment")? as u16;
@@ -521,7 +571,46 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
         segments.push(JpegSegment { marker, length });
         at = next;
         if marker == 0xDA {
-            return Ok(segments); // entropy data follows; stop
+            // Entropy data follows, but a truncated scan
+            // (no EOI) is not a complete JPEG to certify
+            // (proof24). Walk it honouring byte stuffing
+            // (FF00) and restart markers; require at least
+            // one entropy byte and a final EOI.
+            let mut i = at;
+            let mut entropy = 0usize;
+            loop {
+                let Some(&b) = bytes.get(i) else {
+                    return Err("JPEG scan is truncated (no EOI)".into());
+                };
+                if b != 0xFF {
+                    entropy += 1;
+                    i += 1;
+                    continue;
+                }
+                let Some(&m) = bytes.get(i + 1) else {
+                    return Err("JPEG scan is truncated (no EOI)".into());
+                };
+                match m {
+                    0x00 => {
+                        entropy += 1;
+                        i += 2;
+                    }
+                    0xFF => i += 1, // fill byte
+                    0xD0..=0xD7 => i += 2,
+                    0xD9 => {
+                        if entropy == 0 {
+                            return Err("JPEG scan has no entropy data".into());
+                        }
+                        if i + 2 != bytes.len() {
+                            return Err("trailing bytes after JPEG EOI".into());
+                        }
+                        return Ok(segments);
+                    }
+                    _ => {
+                        return Err(format!("unexpected JPEG marker FF{m:02X} in scan data"));
+                    }
+                }
+            }
         }
     }
 }
@@ -561,12 +650,26 @@ fn valid_exif_datetime(s: &str) -> bool {
             None
         }
     };
-    let year_ok = b[..4].iter().all(|c| c.is_ascii_digit());
-    match (num(5), num(8), num(11), num(14), num(17)) {
-        (Some(mo), Some(d), Some(h), Some(mi), Some(sec)) => {
-            year_ok
+    let year = std::str::from_utf8(&b[..4])
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok());
+    match (year, num(5), num(8), num(11), num(14), num(17)) {
+        (Some(year), Some(mo), Some(d), Some(h), Some(mi), Some(sec)) => {
+            // A real calendar date (proof24): February 31
+            // and year zero never happened. The all-zero
+            // "unknown" spelling is handled by the caller.
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let days_in_month = match mo {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 if leap => 29,
+                2 => 28,
+                _ => 0,
+            };
+            year >= 1
                 && (1..=12).contains(&mo)
-                && (1..=31).contains(&d)
+                && d >= 1
+                && d <= days_in_month
                 && h <= 23
                 && mi <= 59
                 && sec <= 60
@@ -747,13 +850,21 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
                         return Err(format!("EXIF tag {tag:#06x} count is not 1"));
                     }
                     if want == 5 {
-                        let den = if little {
-                            u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]])
-                        } else {
-                            u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]])
+                        let read = |b: &[u8]| {
+                            if little {
+                                u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                            } else {
+                                u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+                            }
                         };
+                        let (num, den) = (read(&raw[..4]), read(&raw[4..8]));
                         if den == 0 {
                             return Err(format!("EXIF tag {tag:#06x} denominator is zero"));
+                        }
+                        if num == 0 {
+                            return Err(format!(
+                                "EXIF tag {tag:#06x} resolution numerator is zero"
+                            ));
                         }
                     }
                 }

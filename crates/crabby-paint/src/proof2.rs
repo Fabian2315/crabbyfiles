@@ -746,6 +746,7 @@ mod tests {
         // Proof round 11 (chief-call): header signatures
         // must be printable, so the fixture carries real
         // class/space/PCS signatures like a real profile.
+        icc[8..12].copy_from_slice(&0x0430_0000u32.to_be_bytes()); // v4.3 (proof24)
         icc[12..16].copy_from_slice(b"mntr");
         icc[16..20].copy_from_slice(b"RGB ");
         icc[20..24].copy_from_slice(b"XYZ ");

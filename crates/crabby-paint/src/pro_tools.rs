@@ -1703,11 +1703,14 @@ pub fn seam_score(canvas: &Canvas) -> Option<SeamScore> {
 }
 
 /// True when both seams score at most `tolerance`
-/// (clamped 0..=255; non-finite means exact-only).
+/// (0..=255; outside it, false rather than a clamped/
+/// defaulted verdict, proof24).
 pub fn is_seamless(canvas: &Canvas, tolerance: f32) -> bool {
-    let tol = clamp_or(tolerance, 0.0, 255.0, 0.0);
+    if !(0.0..=255.0).contains(&tolerance) {
+        return false;
+    }
     seam_score(canvas)
-        .map(|s| s.vertical_seam <= tol && s.horizontal_seam <= tol)
+        .map(|s| s.vertical_seam <= tolerance && s.horizontal_seam <= tolerance)
         .unwrap_or(false)
 }
 
@@ -1763,8 +1766,11 @@ fn mix_px(a: u32, b: u32, t: f32) -> u32 {
 }
 
 /// Make a canvas tile seamlessly by cross-blending opposite
-/// edges over `blend` pixels (clamped to half the smaller
-/// side; 0 is a no-op). The outermost columns/rows become
+/// edges over `blend` pixels (at most half the larger side,
+/// per-axis; past it, false unmutated instead of clamped,
+/// proof24). Blend 0 is a no-op that only reports success
+/// when the canvas already tiles exactly. The outermost
+/// columns/rows become
 /// exact averages of each other, so the seam score drops to
 /// ~0; interior detail further than `blend` from an edge is
 /// untouched. Returns false for an inconsistent canvas.
@@ -1773,13 +1779,20 @@ pub fn make_seamless(canvas: &mut Canvas, blend: u32) -> bool {
         return false;
     }
     let (w, h) = (canvas.width, canvas.height);
+    if blend > w.max(h) / 2 {
+        return false;
+    }
+    if blend == 0 {
+        return is_seamless(canvas, 0.0);
+    }
     // Per-axis blends: a 1xN canvas can still blend its rows
     // (and Nx1 its columns). A shared min() made blend 0 and
     // reported seamless without touching the seam.
     let blend_x = blend.min(w / 2);
     let blend_y = blend.min(h / 2);
     if blend_x == 0 && blend_y == 0 {
-        return true;
+        // 1x1: the single pixel tiles against itself.
+        return is_seamless(canvas, 0.0);
     }
     // Columns first, then rows on the result (corners get
     // both blends, which keeps all four edges consistent).
@@ -1806,7 +1819,7 @@ pub fn make_seamless(canvas: &mut Canvas, blend: u32) -> bool {
     true
 }
 
-/// A `cols` x `rows` tiling preview (each clamped 1..=16,
+/// A `cols` x `rows` tiling preview (each 1..=16, refused past it,
 /// output still bounded by [`MAX_PRO_PIXELS`] and
 /// [`MAX_CANVAS_DIM`]).
 pub fn tile_preview(canvas: &Canvas, cols: u32, rows: u32) -> Option<Canvas> {
@@ -2060,15 +2073,26 @@ impl MeasureUnit {
     }
 }
 
+fn valid_dpi(dpi: f32) -> bool {
+    (1.0..=2400.0).contains(&dpi)
+}
+
 /// DPI clamp: 1..=2400, non-finite falls back to the screen
-/// standard 96.
+/// standard 96. Explicit repair opt-in; the measure/ruler/
+/// convert consumers refuse an out-of-range DPI instead of
+/// silently applying this (proof24).
 pub fn sanitize_dpi(dpi: f32) -> f32 {
     clamp_or(dpi, 1.0, 2400.0, 96.0)
 }
 
-/// Convert a length between units at `dpi`. Non-finite input
-/// converts to 0 rather than propagating NaN into a UI label.
+/// Convert a length between units at `dpi` (1..=2400;
+/// outside it, NaN rather than a sanitised conversion,
+/// proof24). Non-finite input converts to 0 rather than
+/// propagating NaN into a UI label.
 pub fn convert_length(value: f32, from: MeasureUnit, to: MeasureUnit, dpi: f32) -> f32 {
+    if !valid_dpi(dpi) {
+        return f32::NAN;
+    }
     if !value.is_finite() {
         return 0.0;
     }
@@ -2095,6 +2119,9 @@ pub fn measure_points(
     dpi: f32,
     unit: MeasureUnit,
 ) -> Option<Measurement> {
+    if !valid_dpi(dpi) {
+        return None;
+    }
     let a = sane_point(a)?;
     let b = sane_point(b)?;
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
@@ -2130,20 +2157,26 @@ fn format_tick_value(v: f32) -> String {
 
 /// Ruler ticks along an axis of `length_px` pixels: minor
 /// ticks at a nice 1/2/5 step in `unit` chosen so spacing is
-/// at least `min_spacing_px` (clamped 4..=512), majors every
-/// fifth tick. At most [`MAX_RULER_TICKS`] ticks; empty for a
-/// non-finite or non-positive length.
+/// at least `min_spacing_px` (4..=512), majors every
+/// fifth tick. At most [`MAX_RULER_TICKS`] ticks; empty for
+/// a length outside `0..=MAX_CANVAS_DIM`, a DPI outside
+/// 1..=2400, or spacing outside 4..=512 (proof24: none of
+/// these clamp/default into a different ruler).
 pub fn ruler_ticks(
     length_px: f32,
     dpi: f32,
     unit: MeasureUnit,
     min_spacing_px: f32,
 ) -> Vec<RulerTick> {
-    if !length_px.is_finite() || length_px <= 0.0 {
+    if !length_px.is_finite()
+        || length_px <= 0.0
+        || length_px > MAX_CANVAS_DIM as f32
+        || !valid_dpi(dpi)
+        || !(4.0..=512.0).contains(&min_spacing_px)
+    {
         return Vec::new();
     }
-    let length_px = length_px.min(MAX_CANVAS_DIM as f32);
-    let min_spacing = clamp_or(min_spacing_px, 4.0, 512.0, 10.0);
+    let min_spacing = min_spacing_px;
     let px_per_unit = unit.px_per_unit(dpi);
     // Smallest nice step (1/2/5 x 10^k units) whose pixel
     // spacing clears the minimum.
@@ -2219,7 +2252,13 @@ impl GuideSet {
     }
 
     fn remove_near(list: &mut Vec<f32>, pos: f32, tolerance: f32) -> Option<f32> {
-        let tol = clamp_or(tolerance, 0.0, 10_000.0, 0.0);
+        // Invalid tolerance refuses unmutated instead of
+        // clamping/defaulting to a different search radius
+        // (proof24).
+        if !(0.0..=10_000.0).contains(&tolerance) {
+            return None;
+        }
+        let tol = tolerance;
         let (index, _) = list
             .iter()
             .enumerate()

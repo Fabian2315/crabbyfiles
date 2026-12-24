@@ -497,14 +497,21 @@ pub fn merge_similar(map: &SuperpixelMap, threshold: f32) -> SuperpixelMap {
 /// flood), 4-connected. Every pixel takes the label of the
 /// seed whose flood reaches it first, so boundaries settle
 /// on gradient ridges. Returns row-major labels, or `None`
-/// on an inconsistent canvas, no in-bounds seeds, or seeds
-/// past [`MAX_WATERSHED_SEEDS`] after filtering (extra seeds
-/// are ignored, not an error — see code: input is truncated).
+/// on an inconsistent canvas, no seeds, seeds past
+/// [`MAX_WATERSHED_SEEDS`], an out-of-bounds seed, or a
+/// duplicate seed coordinate (proof24: none of these are
+/// truncated/dropped into a complete-looking flood).
 pub fn watershed(canvas: &Canvas, seeds: &[(u32, u32, u32)]) -> Option<Vec<u32>> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || seeds.len() > MAX_WATERSHED_SEEDS {
         return None;
     }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
+    if seeds
+        .iter()
+        .any(|&(x, y, _)| x as usize >= w || y as usize >= h)
+    {
+        return None;
+    }
     // Gradient magnitude (Sobel on luma), scaled to u32 keys.
     let field: Vec<f32> = canvas.pixels.iter().map(|&px| luma(px)).collect();
     let gradient = |x: usize, y: usize| -> u32 {
@@ -526,13 +533,10 @@ pub fn watershed(canvas: &Canvas, seeds: &[(u32, u32, u32)]) -> Option<Vec<u32>>
     let mut heap: BinaryHeap<Reverse<(u32, u64, usize, u32)>> = BinaryHeap::new();
     let mut order = 0u64;
     let mut seeded = 0usize;
-    for &(x, y, label) in seeds.iter().take(MAX_WATERSHED_SEEDS) {
-        if x as usize >= w || y as usize >= h {
-            continue;
-        }
+    for &(x, y, label) in seeds {
         let idx = y as usize * w + x as usize;
         if visited[idx] {
-            continue;
+            return None;
         }
         visited[idx] = true;
         labels[idx] = label;

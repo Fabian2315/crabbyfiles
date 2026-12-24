@@ -152,6 +152,10 @@ pub struct FontCatalog {
 /// is trimmed and capped at [`MAX_FAMILY_NAME_BYTES`] on a
 /// char boundary.
 pub fn sanitize_family_name(raw: &str) -> String {
+    sanitize_family_name_capped(raw, MAX_FAMILY_NAME_BYTES)
+}
+
+fn sanitize_family_name_capped(raw: &str, cap: usize) -> String {
     let mut out = String::new();
     let mut pending_space = false;
     for c in raw.chars() {
@@ -163,13 +167,13 @@ pub fn sanitize_family_name(raw: &str) -> String {
             continue;
         }
         if pending_space {
-            if out.len() + 1 >= MAX_FAMILY_NAME_BYTES {
+            if out.len() + 1 >= cap {
                 break;
             }
             out.push(' ');
             pending_space = false;
         }
-        if out.len() + c.len_utf8() > MAX_FAMILY_NAME_BYTES {
+        if out.len() + c.len_utf8() > cap {
             break;
         }
         out.push(c);
@@ -265,6 +269,14 @@ fn sort_families(families: &mut [FontFamily]) {
 /// Unicode case-insensitive. No fuzzy matching: a name that
 /// is not installed is a fallback, not a guess.
 fn find_family(families: &[FontFamily], name: &str) -> Option<usize> {
+    // Identity lookup must not truncate: a request whose
+    // sanitised form passes the byte cap is a different,
+    // longer name than any catalog family, not a match for
+    // the family sharing its first cap bytes (proof24).
+    // The capped sanitiser stays for display/grouping.
+    if sanitize_family_name_capped(name, usize::MAX).len() > MAX_FAMILY_NAME_BYTES {
+        return None;
+    }
     let wanted = sanitize_family_name(name).to_lowercase();
     if wanted.is_empty() {
         return None;

@@ -328,6 +328,7 @@ pub mod proof20;
 pub mod proof21;
 pub mod proof22;
 pub mod proof23;
+pub mod proof24;
 pub mod proof3;
 pub mod proof4;
 pub mod proof5;
@@ -400,7 +401,9 @@ pub use project::{
     decode_project, encode_project, is_project, save_project_file, try_encode_project,
     PROJECT_EXTENSION,
 };
-pub use selection_mask::{CombineOp, SelectionMask, MAX_MASK_RADIUS, MAX_POLYGON_POINTS};
+pub use selection_mask::{
+    CombineOp, SelectionMask, MAX_MASK_RADIUS, MAX_POLYGON_POINTS, MAX_SAMPLE_RADIUS,
+};
 pub use studio::{
     add_border, arrow_head_points, arrow_shape, clone_stamp, content_bounds, cubic_bezier_points,
     draw_cubic_bezier, draw_quadratic_bezier, export_scaled, export_size, quadratic_bezier_points,
