@@ -27,7 +27,7 @@
 //! - Caps: row/line counts and total cells are bounded; excess
 //!   is reported in the plan, not allocated.
 
-use crate::width::{cluster_width, clusters, str_width, Ambiguous};
+use crate::width::{cluster_ranges, cluster_width, str_width, Ambiguous};
 
 /// Max old rows accepted.
 pub const MAX_ROWS: usize = 200_000;
@@ -371,33 +371,75 @@ fn hard_wrap_capped(text: &str, cols: usize, amb: Ambiguous, max_rows: usize) ->
     if text.is_empty() {
         return vec![String::new()];
     }
-    let cluster_list: Vec<&str> = clusters(text).iter().map(|&(s, e)| &text[s..e]).collect();
+    // Stream clusters (proof22): materialising every
+    // cluster first meant the row cap could not stop
+    // anything, and one mega zero-width cluster landed
+    // whole in a single row. Rows are also byte-capped;
+    // a cluster past the cap is split across rows at
+    // char boundaries so concatenation stays lossless.
+    // Chief-call: 8192-byte row cap, split not truncate.
+    const MAX_ROW_BYTES: usize = 8192;
     let mut rows = Vec::new();
-    // Caller checks len > budget; never materialise more
-    // than max_rows+1 rows however long the line is.
     let row_cap = max_rows.saturating_add(1);
     let mut current = String::new();
     let mut used = 0usize;
-    for cluster in cluster_list {
+    for (s, e) in cluster_ranges(text) {
+        let cluster = &text[s..e];
         let w = cluster_width(cluster, amb);
         if w > 0 && used + w > cols && used > 0 {
-            // An over-wide cluster at line start is emitted
-            // alone below; pushing the empty current row
-            // first would fabricate a blank row.
             rows.push(std::mem::take(&mut current));
             if rows.len() >= row_cap {
                 return rows;
             }
             used = 0;
         }
-        current.push_str(cluster);
+        if cluster.len() <= MAX_ROW_BYTES
+            && !current.is_empty()
+            && current.len() + cluster.len() > MAX_ROW_BYTES
+        {
+            rows.push(std::mem::take(&mut current));
+            if rows.len() >= row_cap {
+                return rows;
+            }
+            used = 0;
+        }
+        let mut rest = cluster;
+        while !rest.is_empty() {
+            let room = MAX_ROW_BYTES - current.len();
+            if rest.len() <= room {
+                current.push_str(rest);
+                break;
+            }
+            if room == 0 {
+                rows.push(std::mem::take(&mut current));
+                if rows.len() >= row_cap {
+                    return rows;
+                }
+                used = 0;
+                continue;
+            }
+            let mut cut = room.min(rest.len());
+            while cut > 0 && !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if cut == 0 {
+                rows.push(std::mem::take(&mut current));
+                if rows.len() >= row_cap {
+                    return rows;
+                }
+                used = 0;
+                continue;
+            }
+            current.push_str(&rest[..cut]);
+            rest = &rest[cut..];
+            rows.push(std::mem::take(&mut current));
+            if rows.len() >= row_cap {
+                return rows;
+            }
+            used = 0;
+        }
         used = used.saturating_add(w);
         if used >= cols {
-            // Row exactly full: close it now so a following
-            // zero-width cluster starts the next row with its
-            // base — except zero-width clusters belong to the
-            // previous base, handled because clusters() already
-            // grouped them.
             rows.push(std::mem::take(&mut current));
             if rows.len() >= row_cap {
                 return rows;

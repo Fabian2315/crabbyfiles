@@ -387,18 +387,31 @@ impl ModeState {
     /// behaviour), reported in the returned count of modes
     /// whose value actually moved.
     pub fn restore(&mut self, ids: &[ModeId]) -> usize {
-        let mut moved = 0;
+        // Net movement (proof22): restoring saved exclusive
+        // siblings in sequence flips each on and clears
+        // the previous; counting per-step changes claimed
+        // moved=2 for a final state where one mode moved.
+        // Duplicates count once.
+        let mut unique: Vec<ModeId> = Vec::new();
         for &id in ids.iter().take(MAX_MODES_PER_SEQUENCE) {
+            if !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        let before: Vec<bool> = unique.iter().map(|&id| self.is_set(id)).collect();
+        for &id in &unique {
             if let Some(info) = mode_info(id) {
                 if info.permanence == Mutable {
                     let target = self.saved.get(&id).copied().unwrap_or(info.default_set);
-                    if let ChangeOutcome::Applied { changed: true } = self.set(id, target) {
-                        moved += 1;
-                    }
+                    self.set(id, target);
                 }
             }
         }
-        moved
+        unique
+            .iter()
+            .zip(before)
+            .filter(|(&id, was)| self.is_set(id) != *was)
+            .count()
     }
 
     /// Modes currently away from their power-on default, in
@@ -423,6 +436,14 @@ impl ModeState {
     /// Encode the DECRPM reply for one query:
     /// `CSI ? Pm ; Ps $ y` or `CSI Pm ; Ps $ y`.
     pub fn reply(&self, id: ModeId) -> Vec<u8> {
+        // Out-of-domain mode numbers mint no reply
+        // (proof22): the module's own parser refuses 0
+        // and >MAX_MODE_NUMBER, so answering for them
+        // fabricates a wire form. In-domain unknown modes
+        // still answer status 0. Chief-call: empty reply.
+        if id.number == 0 || id.number > MAX_MODE_NUMBER {
+            return Vec::new();
+        }
         let prefix = if id.private { "\x1b[?" } else { "\x1b[" };
         format!("{prefix}{};{}$y", id.number, self.status(id).code()).into_bytes()
     }
@@ -567,23 +588,40 @@ pub fn apply_change(state: &mut ModeState, change: &ModeChange) -> Vec<ChangeOut
                 .collect()
         }
         ModeChange::Restore(ids) => {
-            // Report per-mode movement (proof15): restore
-            // flips modes back, and `changed: false`
-            // unconditionally told redraw/damage counters
-            // nothing moved.
+            // Net movement per unique mode, reported on its
+            // first occurrence only (proof22): duplicate
+            // outcomes double-counted change, and exclusive
+            // siblings flipping in sequence claimed more
+            // movement than the final state shows. Outcome
+            // count stays capped per occurrence (pinned).
             let capped: Vec<ModeId> = ids.iter().take(MAX_MODES_PER_SEQUENCE).copied().collect();
-            let before: Vec<bool> = capped
+            let mut unique: Vec<ModeId> = Vec::new();
+            for &id in &capped {
+                if !unique.contains(&id) {
+                    unique.push(id);
+                }
+            }
+            let before: Vec<bool> = unique
                 .iter()
                 .map(|&id| state.status(id).is_effective_set())
                 .collect();
             state.restore(&capped);
+            let mut reported: Vec<ModeId> = Vec::new();
             capped
                 .iter()
-                .zip(before)
-                .map(|(&id, was)| match outcome_for(state, id) {
-                    ChangeOutcome::Applied { .. } => ChangeOutcome::Applied {
-                        changed: state.status(id).is_effective_set() != was,
-                    },
+                .map(|&id| match outcome_for(state, id) {
+                    ChangeOutcome::Applied { .. } => {
+                        let first = !reported.contains(&id);
+                        reported.push(id);
+                        let was = unique
+                            .iter()
+                            .position(|u| *u == id)
+                            .map(|i| before[i])
+                            .unwrap_or(false);
+                        ChangeOutcome::Applied {
+                            changed: first && state.status(id).is_effective_set() != was,
+                        }
+                    }
                     other => other,
                 })
                 .collect()

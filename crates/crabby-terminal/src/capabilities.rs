@@ -351,8 +351,12 @@ pub fn is_sane_term(value: &str) -> bool {
 /// controls and escape bytes, cap length, trim. XTVERSION replies
 /// are program-controlled text; they reach window titles and logs.
 pub fn sanitize_terminal_text(value: &str) -> String {
+    // Examined input is bounded too (proof22): filtering
+    // before taking scanned an unbounded hidden prefix to
+    // find 128 visible chars.
     let mut out: String = value
         .chars()
+        .take(512)
         .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(128)
         .collect();

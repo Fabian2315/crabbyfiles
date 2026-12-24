@@ -192,7 +192,9 @@ impl MacroPlan {
             self.steps.len().min(MAX_STEPS),
             text_bytes.min(MAX_TEXT_BYTES),
             delay_ms.min(MAX_TOTAL_DELAY_MS),
-            if self.submits_command {
+            // Derived from steps, never the forged flag
+            // (proof22).
+            if steps_submit(self.steps.iter().take(MAX_STEPS)) {
                 ", submits a command"
             } else {
                 ""
@@ -306,6 +308,11 @@ fn unquote(raw: &str) -> Result<String, MacroError> {
             c if c.is_control() => {
                 return Err(err("raw control character in macro text; use an escape"));
             }
+            // Bidi/spoof-format text reads differently
+            // from how it types (proof22).
+            c if crate::proof3::is_spoof_format(c) => {
+                return Err(err("spoof-format character in macro text"));
+            }
             c => out.push(c),
         }
     }
@@ -331,7 +338,7 @@ fn parse_delay(raw: &str) -> Result<u64, MacroError> {
         .then(|| digits.parse().ok())
         .flatten()
         .filter(|v| *v > 0)
-        .ok_or_else(|| err(format!("bad delay '{raw}' (use e.g. 250ms or 1s)")))?;
+        .ok_or_else(|| err("bad delay (use e.g. 250ms or 1s)"))?;
     let ms = value.saturating_mul(multiplier);
     if ms > MAX_DELAY_MS {
         return Err(err(format!(
@@ -344,7 +351,7 @@ fn parse_delay(raw: &str) -> Result<u64, MacroError> {
 fn parse_step(raw: &str) -> Result<MacroStep, MacroError> {
     let (verb, rest) = raw
         .split_once(char::is_whitespace)
-        .ok_or_else(|| err(format!("macro step '{raw}' needs a verb and a value")))?;
+        .ok_or_else(|| err("macro step needs a verb and a value"))?;
     let rest = rest.trim();
     match verb.to_ascii_lowercase().as_str() {
         "text" => {
@@ -365,14 +372,106 @@ fn parse_step(raw: &str) -> Result<MacroStep, MacroError> {
         }
         "delay" => Ok(MacroStep::DelayMs(parse_delay(rest)?)),
         "action" => {
-            let action = Action::parse(rest)
-                .ok_or_else(|| err(format!("unknown terminal action '{rest}'")))?;
+            let action = Action::parse(rest).ok_or_else(|| err("unknown terminal action"))?;
             Ok(MacroStep::Action(action))
         }
-        other => Err(err(format!(
-            "unknown macro step verb '{other}' (text, key, delay, action)"
-        ))),
+        // Never echo the verb/rest/raw step (proof22):
+        // the rejected text may be exactly the secret.
+        _other => Err(err("unknown macro step verb (text, key, delay, action)")),
     }
+}
+
+/// Whether these steps submit a command, derived from
+/// the steps themselves (proof22).
+fn steps_submit<'a>(steps: impl Iterator<Item = &'a MacroStep>) -> bool {
+    steps.into_iter().any(|step| match step {
+        MacroStep::Text(text) => text.contains('\n') || text.contains('\r'),
+        MacroStep::Key(chord) => {
+            chord.key == crate::keybindings::Key::Enter
+                || (chord.modifiers.ctrl
+                    && matches!(
+                        chord.key,
+                        crate::keybindings::Key::Char('m' | 'M' | 'j' | 'J')
+                    ))
+        }
+        MacroStep::Action(action) => *action == Action::Paste,
+        MacroStep::DelayMs(_) => false,
+    })
+}
+
+/// The exact warnings the parser emits for these steps
+/// (proof22): validate_set compares a forged plan's
+/// warnings against this, so omitting the destructive
+/// warning — or inventing reassurance — is invalid.
+fn expected_warnings(steps: &[MacroStep], total_delay_ms: u64, submits: bool) -> Vec<String> {
+    let mut warnings: Vec<String> = Vec::new();
+    for step in steps {
+        match step {
+            MacroStep::Text(text) => {
+                if text.chars().any(|c| matches!(c, ';' | '|' | '&' | '$' | '`')) {
+                    warnings.push(
+                        "text contains shell metacharacters; it will be typed verbatim".into(),
+                    );
+                }
+            }
+            MacroStep::Key(chord) => {
+                if chord.modifiers.ctrl
+                    && matches!(
+                        chord.key,
+                        crate::keybindings::Key::Char(
+                            'c' | 'C' | 'd' | 'D' | 'z' | 'Z' | 'u' | 'U' | 'w' | 'W' | 'k'
+                                | 'K' | '\\'
+                        )
+                    )
+                {
+                    warnings.push(
+                        "macro sends a shell control key (interrupt/EOF/suspend/erase); confirmation is advised"
+                            .into(),
+                    );
+                }
+            }
+            MacroStep::Action(action) => match action {
+                Action::Paste => warnings.push(
+                    "macro pastes clipboard text, which may submit commands; confirmation is advised"
+                        .into(),
+                ),
+                Action::CloseTab | Action::ClosePane => warnings.push(
+                    "macro performs a destructive action (closes a tab/pane); confirmation is advised"
+                        .into(),
+                ),
+                Action::NewTab
+                | Action::DuplicateTab
+                | Action::ReopenClosedTab
+                | Action::SplitRight
+                | Action::SplitDown
+                | Action::ExportTranscript
+                | Action::CopyLastCommandOutput
+                | Action::Settings
+                | Action::RenameTab => warnings.push(format!(
+                    "macro runs the {} action; confirmation is advised",
+                    action.name()
+                )),
+                _ => {}
+            },
+            MacroStep::DelayMs(_) => {}
+        }
+    }
+    if total_delay_ms > 2_000 {
+        warnings.push(format!(
+            "macro waits {total_delay_ms} ms in total; the pane will feel stuck"
+        ));
+    }
+    if submits {
+        warnings.push("macro submits a command (newline/Enter); confirmation is advised".into());
+    }
+    let mut unique: Vec<String> = Vec::new();
+    for warning in warnings {
+        if !unique.contains(&warning) {
+            unique.push(warning);
+        }
+    }
+    unique.truncate(8);
+    unique
 }
 
 /// Parse and validate one macro definition line:
@@ -420,7 +519,6 @@ pub fn parse_definition(line: &str) -> Result<MacroPlan, MacroError> {
     let mut total_text_bytes = 0usize;
     let mut total_delay_ms = 0u64;
     let mut submits_command = false;
-    let mut warnings = Vec::new();
     for raw in &raw_steps {
         let step = parse_step(raw)?;
         match &step {
@@ -434,14 +532,6 @@ pub fn parse_definition(line: &str) -> Result<MacroPlan, MacroError> {
                 if text.contains('\n') {
                     submits_command = true;
                 }
-                if text
-                    .chars()
-                    .any(|c| matches!(c, ';' | '|' | '&' | '$' | '`'))
-                {
-                    warnings.push(
-                        "text contains shell metacharacters; it will be typed verbatim".into(),
-                    );
-                }
             }
             MacroStep::Key(chord) => {
                 // Ctrl+M / Ctrl+J type CR/LF: they submit
@@ -454,33 +544,6 @@ pub fn parse_definition(line: &str) -> Result<MacroPlan, MacroError> {
                 if chord.key == crate::keybindings::Key::Enter || ctrl_submit {
                     submits_command = true;
                 }
-                // Shell-control chords interrupt/EOF/suspend/
-                // erase: a plan that sends them is not a
-                // benign staging macro (proof round 9).
-                if chord.modifiers.ctrl
-                    && matches!(
-                        chord.key,
-                        crate::keybindings::Key::Char(
-                            'c' | 'C'
-                                | 'd'
-                                | 'D'
-                                | 'z'
-                                | 'Z'
-                                | 'u'
-                                | 'U'
-                                | 'w'
-                                | 'W'
-                                | 'k'
-                                | 'K'
-                                | '\\'
-                        )
-                    )
-                {
-                    warnings.push(
-                        "macro sends a shell control key (interrupt/EOF/suspend/erase);                          confirmation is advised"
-                            .into(),
-                    );
-                }
             }
             MacroStep::DelayMs(ms) => {
                 total_delay_ms += ms;
@@ -491,40 +554,8 @@ pub fn parse_definition(line: &str) -> Result<MacroPlan, MacroError> {
                 }
             }
             MacroStep::Action(action) => {
-                // Actions with effects beyond staging text
-                // must be flagged like a submitting newline:
-                // paste can insert (and submit) clipboard
-                // text, close-tab/close-pane destroy state,
-                // splits/new tabs spawn shells (proof 9).
-                match action {
-                    Action::Paste => {
-                        submits_command = true;
-                        warnings.push(
-                            "macro pastes clipboard text, which may submit commands;                              confirmation is advised"
-                                .into(),
-                        );
-                    }
-                    Action::CloseTab | Action::ClosePane => {
-                        warnings.push(
-                            "macro performs a destructive action (closes a tab/pane);                              confirmation is advised"
-                                .into(),
-                        );
-                    }
-                    Action::NewTab
-                    | Action::DuplicateTab
-                    | Action::ReopenClosedTab
-                    | Action::SplitRight
-                    | Action::SplitDown
-                    | Action::ExportTranscript
-                    | Action::CopyLastCommandOutput
-                    | Action::Settings
-                    | Action::RenameTab => {
-                        warnings.push(format!(
-                            "macro runs the {} action; confirmation is advised",
-                            action.name()
-                        ));
-                    }
-                    _ => {}
+                if *action == Action::Paste {
+                    submits_command = true;
                 }
             }
         }
@@ -556,25 +587,9 @@ pub fn parse_definition(line: &str) -> Result<MacroPlan, MacroError> {
         return Err(err("macro text looks secret-bearing and was refused; \
              macros must not store credentials"));
     }
-    if total_delay_ms > 2_000 {
-        warnings.push(format!(
-            "macro waits {total_delay_ms} ms in total; the pane will feel stuck"
-        ));
-    }
-    if submits_command {
-        warnings.push("macro submits a command (newline/Enter); confirmation is advised".into());
-    }
-    // Global dedup + cap: alternating warnings survived
-    // consecutive dedup and the parser produced plans its
-    // own validate_set rejects for >8 warnings (proof 18).
-    let mut unique: Vec<String> = Vec::new();
-    for warning in warnings {
-        if !unique.contains(&warning) {
-            unique.push(warning);
-        }
-    }
-    unique.truncate(8);
-    let warnings = unique;
+    // One warning computation, shared with validate_set
+    // (proof22): parser and validator cannot drift.
+    let warnings = expected_warnings(&steps, total_delay_ms, submits_command);
     Ok(MacroPlan {
         name: name.to_string(),
         trigger,
@@ -740,9 +755,10 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
                         submits = true;
                     }
                     if text.is_empty()
-                        || text
-                            .chars()
-                            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+                        || text.chars().any(|c| {
+                            (c.is_control() && !matches!(c, '\n' | '\t'))
+                                || crate::proof3::is_spoof_format(c)
+                        })
                     {
                         bad = Some("text step is empty or carries controls");
                     }
@@ -803,6 +819,9 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
                 || submits != plan.submits_command)
         {
             bad = Some("plan totals/flags do not match its steps");
+        }
+        if bad.is_none() && plan.warnings != expected_warnings(&plan.steps, delay_ms, submits) {
+            bad = Some("plan warnings do not match its steps");
         }
         if let Some(reason) = bad {
             conflicts.push(invalid(reason));

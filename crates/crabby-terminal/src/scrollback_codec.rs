@@ -964,23 +964,32 @@ pub fn summary(stats: &ArchiveStats) -> String {
 /// Assumes log-like compressibility; the estimate says so by
 /// being an estimate, and the real codec is the authority.
 pub fn estimate(lines: usize, avg_bytes: usize) -> ArchiveStats {
-    let lines = lines.min(MAX_LINES);
+    // Honest retention (proof22): the old estimate
+    // claimed impossible retained lines with zero
+    // dropped when the archive-byte cap bit, and hid
+    // lines past MAX_LINES entirely.
     let avg = avg_bytes.min(MAX_LINE_BYTES);
-    let orig = lines
-        .saturating_mul(avg.saturating_add(1))
-        .min(MAX_ARCHIVE_BYTES);
+    let per_line = avg.saturating_add(1);
+    let retained = lines
+        .min(MAX_LINES)
+        .min(MAX_ARCHIVE_BYTES / per_line.max(1));
+    let orig = retained.saturating_mul(per_line).min(MAX_ARCHIVE_BYTES);
     let blocks = orig
         .div_ceil(TARGET_BLOCK_BYTES)
-        .max(usize::from(lines > 0));
+        .max(usize::from(retained > 0));
     // ~350 permille is typical for build-log text with this codec.
     let encoded = orig.saturating_mul(350) / 1000 + blocks.saturating_mul(16);
     ArchiveStats {
-        lines,
+        lines: retained,
         blocks,
         orig_bytes: orig,
         encoded_bytes: encoded,
-        truncated_lines: 0,
-        dropped_lines: 0,
+        truncated_lines: if avg_bytes > MAX_LINE_BYTES {
+            retained
+        } else {
+            0
+        },
+        dropped_lines: lines.saturating_sub(retained),
     }
 }
 

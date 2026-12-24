@@ -386,11 +386,21 @@ pub fn diff_sessions(current: &SessionState, saved: &SessionState) -> SessionDif
     // position+remove pool was O(n·m), so a forged
     // oversized session hung the confirm-before-restore
     // path quadratically.
-    fn key(t: &TabState) -> (bool, &PathBuf) {
-        (matches!(t.profile, ProfileKind::PowerShell), &t.cwd)
+    // Tab identity includes title/custom flag (proof22):
+    // a retitle or reorder silently changed which shell
+    // is active. Title compared bounded (titles are
+    // capped at restore; chief-call).
+    fn key(t: &TabState) -> (bool, &PathBuf, String, bool, usize) {
+        (
+            matches!(t.profile, ProfileKind::PowerShell),
+            &t.cwd,
+            t.title.chars().take(128).collect(),
+            t.custom_title,
+            t.title.len(),
+        )
     }
-    let mut pool: Vec<(bool, &PathBuf)> = current.tabs.iter().map(key).collect();
-    let mut want: Vec<(bool, &PathBuf)> = saved.tabs.iter().map(key).collect();
+    let mut pool: Vec<_> = current.tabs.iter().map(key).collect();
+    let mut want: Vec<_> = saved.tabs.iter().map(key).collect();
     pool.sort();
     want.sort();
     let mut kept = 0usize;
@@ -428,7 +438,15 @@ pub fn diff_sessions(current: &SessionState, saved: &SessionState) -> SessionDif
             }
             _ => true,
         },
-        active_changes: current.active != saved.active,
+        active_changes: current.active != saved.active
+            || match (
+                current.tabs.get(current.active),
+                saved.tabs.get(saved.active),
+            ) {
+                (Some(a), Some(b)) => key(a) != key(b),
+                (None, None) => false,
+                _ => true,
+            },
     }
 }
 
@@ -465,8 +483,26 @@ pub fn needs_confirmation(diff: &SessionDiff, plan: &RestorePlan) -> bool {
     // tabs[*].action is a third spawn claim an executor
     // may trust; count it too (proof 19).
     let tab_spawns = plan.tabs.iter().filter(|t| t.action.spawns_now()).count();
+    // Deferred tabs are still shells (proof22):
+    // relabelling spawns as deferred bypassed the
+    // >4-shell confirmation. Chief-call: total shells.
+    let deferred_steps = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s, RestoreStep::CreateDeferredTab(_)))
+        .count();
+    let deferred_tabs = plan
+        .tabs
+        .iter()
+        .filter(|t| matches!(t.action, TabAction::Defer { .. }))
+        .count();
+    let shells = plan
+        .spawn_now
+        .max(spawn_steps)
+        .max(tab_spawns)
+        .saturating_add(plan.deferred.max(deferred_steps).max(deferred_tabs));
     diff.tabs_removed > 0
-        || plan.spawn_now.max(spawn_steps).max(tab_spawns) > 4
+        || shells > 4
         || plan.skipped.max(skipped) > 0
         || plan.fallback_cwds.max(fallback) > 0
 }

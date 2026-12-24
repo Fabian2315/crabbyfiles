@@ -139,67 +139,117 @@ pub fn cluster_width(cluster: &str, ambiguous: Ambiguous) -> usize {
 /// Concatenating the ranges reproduces the input exactly, always —
 /// reflow and truncation rely on that round-trip.
 pub fn clusters(text: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let mut start = 0usize;
-    let mut chars = text.char_indices().peekable();
-    let mut ri_pending = false; // last base was an unpaired regional indicator
-    let mut join_next = false; // previous scalar was ZWJ
-    while let Some((idx, c)) = chars.next() {
-        let cp = c as u32;
-        let end = idx + c.len_utf8();
-        let attaches = is_combining(cp)
-            || is_variation_selector(cp)
-            || (0x1F3FB..=0x1F3FF).contains(&cp)
-            || cp == 0x20E3
-            || cp == 0x200D;
-        if idx == start {
-            // First scalar of a cluster.
-            ri_pending = is_regional_indicator(cp);
-            join_next = cp == 0x200D;
+    cluster_ranges(text).collect()
+}
+
+/// Streaming form of [`clusters`] (proof22, chief-call:
+/// new pub API): yields the same ranges without
+/// materialising the whole input first, so a caller with
+/// a row/output cap can stop early.
+pub fn cluster_ranges(text: &str) -> ClusterRanges<'_> {
+    ClusterRanges {
+        chars: text.char_indices().peekable(),
+        text_len: text.len(),
+        start: None,
+        ri_pending: false,
+        join_next: false,
+        queued: None,
+        done: false,
+    }
+}
+
+/// Iterator returned by [`cluster_ranges`].
+pub struct ClusterRanges<'a> {
+    chars: std::iter::Peekable<std::str::CharIndices<'a>>,
+    text_len: usize,
+    start: Option<usize>,
+    ri_pending: bool,
+    join_next: bool,
+    queued: Option<(usize, usize)>,
+    done: bool,
+}
+
+impl Iterator for ClusterRanges<'_> {
+    type Item = (usize, usize);
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(range) = self.queued.take() {
+            return Some(range);
+        }
+        if self.done {
+            return None;
+        }
+        while let Some((idx, c)) = self.chars.next() {
+            let cp = c as u32;
+            let end = idx + c.len_utf8();
+            let attaches = is_combining(cp)
+                || is_variation_selector(cp)
+                || (0x1F3FB..=0x1F3FF).contains(&cp)
+                || cp == 0x20E3
+                || cp == 0x200D;
+            let Some(start) = self.start else {
+                // First scalar of a cluster.
+                self.start = Some(idx);
+                self.ri_pending = is_regional_indicator(cp);
+                self.join_next = cp == 0x200D;
+                if c == '\r' {
+                    if let Some(&(_, '\n')) = self.chars.peek() {
+                        let _ = self.chars.next();
+                        self.start = None;
+                        self.ri_pending = false;
+                        self.join_next = false;
+                        return Some((idx, end + 1));
+                    }
+                }
+                continue;
+            };
+            if attaches || self.join_next {
+                self.join_next = cp == 0x200D;
+                if !attaches {
+                    self.ri_pending = is_regional_indicator(cp);
+                }
+                continue;
+            }
+            if self.ri_pending && is_regional_indicator(cp) {
+                self.ri_pending = false;
+                continue;
+            }
+            // Boundary before this scalar.
+            self.start = Some(idx);
+            self.ri_pending = is_regional_indicator(cp);
+            self.join_next = false;
             if c == '\r' {
-                if let Some(&(_, '\n')) = chars.peek() {
-                    let _ = chars.next();
-                    out.push((start, end + 1));
-                    start = end + 1;
-                    ri_pending = false;
-                    join_next = false;
+                if let Some(&(_, '\n')) = self.chars.peek() {
+                    let _ = self.chars.next();
+                    self.queued = Some((idx, end + 1));
+                    self.start = None;
+                    self.ri_pending = false;
                 }
             }
-            continue;
+            return Some((start, idx));
         }
-        if attaches || join_next {
-            join_next = cp == 0x200D;
-            if !attaches {
-                // The scalar after a ZWJ is a new base; it may
-                // itself be a regional indicator starting a pair.
-                ri_pending = is_regional_indicator(cp);
-            }
-            continue;
+        self.done = true;
+        match self.start.take() {
+            Some(start) if start < self.text_len => Some((start, self.text_len)),
+            _ => None,
         }
-        if ri_pending && is_regional_indicator(cp) {
-            ri_pending = false;
-            continue;
-        }
-        // Boundary before this scalar.
-        out.push((start, idx));
-        start = idx;
-        ri_pending = is_regional_indicator(cp);
-        join_next = false;
-        if c == '\r' {
-            if let Some(&(_, '\n')) = chars.peek() {
-                let _ = chars.next();
-                out.push((start, end + 1));
-                start = end + 1;
-                ri_pending = false;
-            }
-        }
-        let _ = bytes;
     }
-    if start < text.len() {
-        out.push((start, text.len()));
+}
+
+/// Longest prefix of `text` within `max_chars` scalars
+/// that does not split a cluster (proof22, chief-call:
+/// new pub API). A scalar cap alone kept half a flag.
+pub fn truncate_chars_cluster_safe(text: &str, max_chars: usize) -> &str {
+    let mut kept = 0usize;
+    let mut end = 0usize;
+    for (s, e) in cluster_ranges(text) {
+        let n = text[s..e].chars().count();
+        if kept + n > max_chars {
+            break;
+        }
+        kept += n;
+        end = e;
     }
-    out
+    &text[..end]
 }
 
 /// Truncate to at most `max_cells` cells, appending `ellipsis`

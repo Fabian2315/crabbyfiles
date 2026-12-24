@@ -53,6 +53,11 @@ pub enum ShellDialect {
 
 impl ShellDialect {
     pub fn from_name(name: &str) -> Option<Self> {
+        // Bound before lowercasing the whole input
+        // (proof22): shell names are short.
+        if name.len() > 64 {
+            return None;
+        }
         match name.trim().to_ascii_lowercase().as_str() {
             "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "posix" => Some(Self::Posix),
             "fish" => Some(Self::Fish),
@@ -362,7 +367,9 @@ pub fn file_uri_to_path(uri: &str) -> Result<String, &'static str> {
     // (proof 19).
     let bytes = decoded.as_bytes();
     if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
-        if bytes.len() == 3 || matches!(bytes[3], b'/' | b'\\') {
+        // `/C:` alone is drive-relative too (proof22);
+        // only `/C:/…` (or backslash) is absolute.
+        if bytes.len() > 3 && matches!(bytes[3], b'/' | b'\\') {
             return Ok(decoded[1..].to_string());
         }
         return Err("file URI with a drive-relative path is not a local path");

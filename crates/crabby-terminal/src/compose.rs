@@ -465,6 +465,18 @@ impl Composer {
         {
             return ComposeOutcome::Cancelled;
         }
+        // Enter/Tab/CR are keys, not compose-sequence
+        // characters (proof22): accumulating them emitted
+        // them later glued to the next char. Flush any
+        // pending accent/sequence literally, then the key.
+        if matches!(c, '\t' | '\r' | '\n') && self.is_pending() {
+            let prefix = match std::mem::replace(&mut self.state, State::Idle) {
+                State::Idle => String::new(),
+                State::Dead(key) => key.accent().to_string(),
+                State::Compose(seq) => seq.iter().collect(),
+            };
+            return ComposeOutcome::Emit(format!("{prefix}{c}"));
+        }
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle => ComposeOutcome::Emit(c.to_string()),
             State::Dead(key) => {

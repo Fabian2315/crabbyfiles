@@ -958,7 +958,14 @@ pub fn validate_format(format: &str) -> Vec<String> {
         Err(e) => return vec![e],
     };
     let mut issues = Vec::new();
-    fn walk(segments: &[Segment], issues: &mut Vec<String>) {
+    // Inherited fg/bg (proof22): [[x](fg:black)](bg:black)
+    // is black-on-black, but each group alone looked
+    // unknowable and passed.
+    fn walk(
+        segments: &[Segment],
+        issues: &mut Vec<String>,
+        inherited: (Option<Colour>, Option<Colour>),
+    ) {
         for segment in segments {
             match segment {
                 Segment::Module(name) => {
@@ -967,14 +974,19 @@ pub fn validate_format(format: &str) -> Vec<String> {
                     }
                 }
                 Segment::Styled { children, style } => {
-                    if let Some(ratio) = style.contrast_ratio() {
+                    let effective = Style {
+                        fg: style.fg.or(inherited.0),
+                        bg: style.bg.or(inherited.1),
+                        ..*style
+                    };
+                    if let Some(ratio) = effective.contrast_ratio() {
                         if ratio < 4.5 {
                             issues.push(format!(
                                 "styled group contrast {ratio:.2}:1 is below WCAG AA 4.5:1"
                             ));
                         }
                     }
-                    walk(children, issues);
+                    walk(children, issues, (effective.fg, effective.bg));
                 }
                 Segment::Conditional(children) => {
                     // A conditional renders only when a
@@ -994,13 +1006,13 @@ pub fn validate_format(format: &str) -> Vec<String> {
                             "conditional group has no module and can never render".to_string(),
                         );
                     }
-                    walk(children, issues);
+                    walk(children, issues, inherited);
                 }
                 Segment::Text(_) => {}
             }
         }
     }
-    walk(&segments, &mut issues);
+    walk(&segments, &mut issues, (None, None));
     issues
 }
 
@@ -1118,6 +1130,10 @@ pub fn decode_ps1(
     // unknown escape char raw, ESC included).
     const MAX_PS1_CHARS: usize = 4096;
     const MAX_NOTES: usize = 16;
+    // Output cap too (proof22): `\u` repeated at the
+    // input cap amplified a 512-char user into a megabyte
+    // silently. Chief-call: 8192 bytes, noted.
+    const MAX_OUTPUT_BYTES: usize = 8192;
     let mut out = String::new();
     let mut notes = Vec::new();
     let mut chars = ps1.chars().take(MAX_PS1_CHARS).peekable();
@@ -1126,6 +1142,10 @@ pub fn decode_ps1(
         notes.push("PS1 truncated at the examined bound".to_string());
     }
     while let Some(c) = chars.next() {
+        if out.len() >= MAX_OUTPUT_BYTES {
+            notes.push("PS1 output truncated at the output bound".to_string());
+            break;
+        }
         if c != '\\' {
             out.push(c);
             continue;
@@ -1163,6 +1183,15 @@ pub fn decode_ps1(
             }
             None => out.push('\\'),
         }
+        if out.len() > MAX_OUTPUT_BYTES {
+            let mut end = MAX_OUTPUT_BYTES;
+            while end > 0 && !out.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.truncate(end);
+            notes.push("PS1 output truncated at the output bound".to_string());
+            break;
+        }
     }
     (out, notes)
 }
@@ -1190,6 +1219,40 @@ pub fn encode_ps1(ansi: &str) -> String {
         }
         let c = chars[i];
         match c {
+            // C1 introducers (proof22): stripping only the
+            // introducer left the payload as literal text
+            // (`31m`, `52;c;…`). Consume the whole C1
+            // sequence; chief-call: drop, don't wrap.
+            '\u{9b}' => {
+                let mut j = i + 1;
+                while j < chars.len() && ('\x20'..='\x3f').contains(&chars[j]) {
+                    j += 1;
+                }
+                if j < chars.len() && ('\x40'..='\x7e').contains(&chars[j]) {
+                    i = j + 1;
+                } else {
+                    break;
+                }
+            }
+            '\u{9d}' | '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => {
+                let mut j = i + 1;
+                let mut end = None;
+                while j < chars.len() {
+                    if chars[j] == '\x07' || chars[j] == '\u{9c}' {
+                        end = Some(j + 1);
+                        break;
+                    }
+                    if chars[j] == '\x1b' && chars.get(j + 1) == Some(&'\\') {
+                        end = Some(j + 2);
+                        break;
+                    }
+                    j += 1;
+                }
+                match end {
+                    Some(end) => i = end,
+                    None => break,
+                }
+            }
             '\x1b' => {
                 // Find the end (exclusive) of the sequence.
                 let mut end = None;

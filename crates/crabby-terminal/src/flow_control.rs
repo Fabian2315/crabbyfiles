@@ -164,6 +164,15 @@ impl RateEstimator {
     pub fn observe(&mut self, bytes: usize, now_ms: u64) {
         let bytes = (bytes.min(MAX_EVENT_BYTES)) as u64;
         self.total_bytes = self.total_bytes.saturating_add(bytes);
+        // Clock regression (proof22): bytes observed while
+        // the clock ran backwards used to accumulate in
+        // pending/buckets, then divide by the next tiny
+        // forward interval into a fabricated peak. They
+        // count toward the total only; rate/burst state
+        // keeps the last forward timestamp. Chief-call.
+        if self.last_ms.is_some_and(|last| now_ms < last) {
+            return;
+        }
         self.pending_bytes = self.pending_bytes.saturating_add(bytes);
         // Burst buckets.
         let bucket_start = now_ms - (now_ms % BURST_BUCKET_MS);

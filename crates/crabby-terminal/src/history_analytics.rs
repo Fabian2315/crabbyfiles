@@ -274,7 +274,14 @@ pub fn analyze(records: &[CommandRecord], top_n: usize) -> HistoryStats {
     // Only the surviving top-N are sanitised; secret-marker
     // commands are redacted wholesale, never echoed with
     // the secret intact (proof14 late audit).
-    slowest_refs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    // Tie-break on a bounded prefix only (proof22):
+    // comparing whole commands made equal-duration sorts
+    // memcmp huge shared prefixes. Stable sort keeps
+    // input order past the prefix. Chief-call.
+    slowest_refs.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.chars().take(64).cmp(b.0.chars().take(64)))
+    });
     slowest_refs.truncate(top_n);
     stats.slowest = slowest_refs
         .into_iter()

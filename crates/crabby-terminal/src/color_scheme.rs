@@ -384,7 +384,9 @@ impl SchemeReport {
     /// nothing (every `ratio < NaN` is false), so it must
     /// not pass (proof round 11).
     fn demand_sane(&self) -> bool {
-        self.min_ratio.is_finite() && self.min_ratio >= 1.0
+        // Contrast ratios live in 1.0..=21.0 (proof22):
+        // an impossible demand/ratio is forged, not fact.
+        self.min_ratio.is_finite() && (1.0..=21.0).contains(&self.min_ratio)
     }
 
     pub fn failures(&self) -> Vec<&ColorCheck> {
@@ -393,7 +395,12 @@ impl SchemeReport {
         }
         self.checks
             .iter()
-            .filter(|c| !c.passes || !c.ratio.is_finite() || c.ratio < self.min_ratio)
+            .filter(|c| {
+                !c.passes
+                    || !c.ratio.is_finite()
+                    || !(1.0..=21.0).contains(&c.ratio)
+                    || c.ratio < self.min_ratio
+            })
             .collect()
     }
 
@@ -731,6 +738,9 @@ pub fn load_scheme(text: &str) -> (ColorScheme, Vec<String>, bool) {
     let (scheme, repaired) = if report.passes() {
         (parsed.scheme, false)
     } else {
+        // The repair notice must survive the problems cap
+        // (proof22): reserve its slot.
+        problems.truncate(7);
         problems.push(format!(
             "scheme failed contrast ({}); colours repaired to pass",
             report.summary()

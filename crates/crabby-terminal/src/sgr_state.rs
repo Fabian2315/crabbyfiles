@@ -820,10 +820,13 @@ impl AttrPatch {
 /// Counts-only summary for agent/audit surfaces.
 pub fn summary(attrs: &Attrs, depth: ColorDepth) -> String {
     let t = transition(Attrs::default(), *attrs, depth);
+    // Count after downgrade (proof22): mono claimed an
+    // active colour its own param count said was absent.
+    let effective = downgrade(*attrs, depth);
     format!(
         "sgr state: {} active attribute(s), underline {}, {} param byte(s) from default at {}",
-        attrs.active_count(),
-        attrs.underline.name(),
+        effective.active_count(),
+        effective.underline.name(),
         t.params.len(),
         depth.name()
     )
