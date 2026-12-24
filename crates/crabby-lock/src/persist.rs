@@ -1179,6 +1179,9 @@ mod proof14_tests {
     fn proof14_conflicting_duplicate_prefs_fall_back_to_safe_defaults() {
         let prefs = LockPrefs::deserialize("crabby-lock\t1\nidle\tnever\nidle\t1\nprivacy\tshow-all\nprivacy\thide-all\nsuspend\t0\nsuspend\t1\n");
         let d = LockPrefs::default();
+        // Main's exact writer grammar (proof154) supersedes
+        // proof24's stricter-duplicate rule: conflicting
+        // duplicates are not writer shape, defaults stand.
         assert_eq!(
             prefs.policy.idle_minutes, d.policy.idle_minutes,
             "weaker idle won"
@@ -1273,5 +1276,25 @@ mod proof154_tests {
                 "{bad:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_conflicting_duplicate_never_weakens_strict_first() {
+        // Main's exact-writer-grammar contract (proof154) is
+        // stricter than proof24's stricter-duplicate rule and
+        // supersedes it: a file with conflicting duplicates is
+        // not writer shape, so nothing in it applies and the
+        // defaults stand whole -- a duplicate can never weaken
+        // (or strengthen) any field piecemeal.
+        let text = "crabby-lock\t1\nmedia\t0\nmedia\t1\nswitching\t0\nswitching\t1\
+                    privacy\thide-all\nprivacy\tshow-all\nidle\t1\nidle\tnever\
+                    suspend\t1\nsuspend\t0\ngrace\t0\ngrace\t60\n";
+        assert_eq!(LockPrefs::deserialize(text), LockPrefs::default());
+        let text = "crabby-lock\t1\nmedia\t1\nmedia\t0\nidle\tnever\nidle\t2\n";
+        assert_eq!(LockPrefs::deserialize(text), LockPrefs::default());
     }
 }

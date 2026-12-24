@@ -1091,6 +1091,11 @@ pub fn workspace_overview(wm: &Wm) -> Vec<WorkspaceCard> {
 pub fn alt_tab_filter(wm: &Wm, query: &str) -> Vec<u64> {
     // Cap the query: typeahead never needs more than a title.
     let q: String = sanitize_display_text(query, MAX_TITLE_CHARS).to_lowercase();
+    // A non-empty raw query that sanitises empty (spoof-only)
+    // matches nothing (proof24), not the full MRU.
+    if q.is_empty() && !query.trim().is_empty() {
+        return Vec::new();
+    }
     // Forged MRU duplicates/dangling ids are one/no window
     // (proof23), and matching is against the sanitised
     // label the user actually sees.
@@ -1705,5 +1710,23 @@ mod proof23_tests {
         wm.mru = vec![id, id, 999_999];
         assert_eq!(alt_tab_filter(&wm, ""), vec![id]);
         assert_eq!(alt_tab_filter(&wm, "real"), vec![id]);
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    use crate::demo_wm;
+    #[test]
+    fn proof24_alt_tab_filter_spoof_only_query_matches_nothing() {
+        let wm = demo_wm();
+        assert!(
+            alt_tab_filter(&wm, "\u{202e}\u{200b}").is_empty(),
+            "spoof-only query returned full MRU"
+        );
+        assert!(
+            !alt_tab_filter(&wm, "").is_empty(),
+            "empty query should list MRU"
+        );
     }
 }

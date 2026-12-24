@@ -1481,7 +1481,14 @@ impl Wm {
         {
             let w = self.window_mut(id).expect("checked above");
             match (w.state, target) {
-                (cur, t) if cur == t => return Ok(()),
+                // Same-state is not a no-op success on forged
+                // state (proof24): repair geometry here and
+                // focus below, then retile.
+                (cur, t) if cur == t => match t {
+                    WindowState::Maximized => w.rect = area,
+                    WindowState::Fullscreen => w.rect = full,
+                    _ => {}
+                },
                 (WindowState::Fullscreen, WindowState::Minimized) => {
                     return Err("exit fullscreen before minimizing".into());
                 }
@@ -2710,5 +2717,62 @@ mod proof23_tests {
             always_on_top: false,
         });
         assert_ne!(wm.focused, Some(w.id), "focus stranded on minimized window");
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_alt_tab_begin_dedupes_forged_mru() {
+        let mut wm = demo_wm();
+        let a = wm.windows[0].id;
+        let b = wm.windows[1].id;
+        wm.mru = vec![a, a, b];
+        let session = wm.alt_tab_begin(false);
+        // Main also appends live windows missing from the MRU
+        // after the MRU prefix; the proof24 invariant is that
+        // the duplicate collapses and quick Alt-Tab picks b.
+        assert_eq!(
+            &session.order[..2],
+            &[a, b],
+            "duplicate MRU in alt-tab order"
+        );
+        let mut deduped = session.order.clone();
+        deduped.sort_unstable();
+        deduped.dedup();
+        assert_eq!(deduped.len(), session.order.len(), "duplicate id in order");
+        assert_eq!(session.selected(), Some(b));
+    }
+    #[test]
+    fn proof24_set_state_same_state_repairs_focus_and_geometry() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        wm.window_mut(id).unwrap().state = WindowState::Minimized;
+        wm.focused = Some(id);
+        wm.set_state(id, WindowState::Minimized).unwrap();
+        assert_ne!(wm.focused, Some(id), "focus stranded on minimized window");
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let area = wm
+            .monitor(wm.window(id).unwrap().monitor)
+            .unwrap()
+            .work_area;
+        {
+            let w = wm.window_mut(id).unwrap();
+            w.state = WindowState::Maximized;
+            w.rect = Geo {
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 10,
+            };
+        }
+        wm.set_state(id, WindowState::Maximized).unwrap();
+        assert_eq!(
+            wm.window(id).unwrap().rect,
+            area,
+            "maximized geometry not repaired"
+        );
     }
 }

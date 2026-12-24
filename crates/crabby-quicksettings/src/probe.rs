@@ -172,10 +172,11 @@ pub fn parse_battery(capacity: &str, status: &str, name: &str) -> Option<Battery
     ) {
         return None;
     }
-    // Incoherent status/capacity (proof13): "Full" at 0% is
-    // a broken/forged readout, not a plugged-in full battery
-    // that suppresses low-battery logic.
-    if percent == 0 && status == "Full" {
+    // Incoherent status/capacity (proof13/proof24): "Full"
+    // below 90% (real full reports 95-100) or "Not charging"
+    // at 0% is a broken/forged readout, not a plugged-in
+    // full battery that suppresses low-battery logic.
+    if (percent < 90 && status == "Full") || (percent == 0 && status == "Not charging") {
         return None;
     }
     Some(Battery {
@@ -659,7 +660,7 @@ mod tests {
         // Proof12: garbage status is no readout at all.
         assert!(parse_battery("50", "garbage", "BAT0").is_none());
         assert!(parse_battery("50", "Not charging", "BAT0").unwrap().plugged);
-        assert!(parse_battery("50", "Full", "BAT0").unwrap().plugged);
+        assert!(parse_battery("99", "Full", "BAT0").unwrap().plugged);
         let probe = Probe {
             bluetooth_present: true,
             ..Default::default()
@@ -977,5 +978,23 @@ mod proof23_tests {
         }
         .seed_state(&mut s);
         assert_eq!(s.brightness, 70, "forged 255 seeded as full brightness");
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_battery_full_at_low_percent_not_plugged_full() {
+        assert!(
+            parse_battery("20", "Full", "BAT0").is_none(),
+            "20% Full claimed full"
+        );
+        assert!(parse_battery("89", "Full", "BAT0").is_none());
+        assert!(
+            parse_battery("0", "Not charging", "BAT0").is_none(),
+            "0% not-charging claimed plugged"
+        );
+        assert!(parse_battery("99", "Full", "BAT0").is_some());
     }
 }

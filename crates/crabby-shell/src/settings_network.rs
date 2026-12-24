@@ -4093,8 +4093,10 @@ fn radio_apply(
     if let Ok(out) = run_argv(runner, attempted, &["nmcli", "radio", what]) {
         if out.success {
             let reported = out.stdout.trim().to_ascii_lowercase();
-            let enabled = reported.starts_with("enabled") || reported == "on";
-            let disabled = reported.starts_with("disabled") || reported == "off";
+            // Exact vocabulary only (proof24): "enabled-ish"
+            // or "enabled\njunk" is not evidence.
+            let enabled = matches!(reported.as_str(), "enabled" | "on");
+            let disabled = matches!(reported.as_str(), "disabled" | "off");
             if (on && disabled) || (!on && enabled) {
                 return BackendOutcome::new(
                     BackendStatus::Failed,
@@ -4111,6 +4113,15 @@ fn radio_apply(
                     attempted.clone(),
                 );
             }
+            // Successful probe, garbage answer: fail closed
+            // rather than Applied with no read-back.
+            return BackendOutcome::new(
+                BackendStatus::Failed,
+                format!(
+                    "radio {what} {state} ran but read-back was unrecognised ({reported:?}); not claiming success"
+                ),
+                attempted.clone(),
+            );
         }
     }
     BackendOutcome::new(
@@ -5953,5 +5964,29 @@ mod proof10b_tests {
         assert!(parse_if_inet6(&format!("{addr} 02 40 20 80 eth0\n")).len() == 1);
         assert!(parse_if_inet6(&format!("{addr} 02 ff 20 80 eth0\n")).is_empty());
         assert!(parse_if_inet6(&format!("{addr} 02 40 20 80 eth0 junk\n")).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+    #[test]
+    fn proof24_radio_readback_exact_vocabulary() {
+        for reported in ["enabled-ish", "enabled\njunk", "disabledx"] {
+            let runner = MockRunner::new()
+                .on(&["nmcli", "radio", "wifi", "on"], CommandOutput::ok(""))
+                .on(
+                    &["nmcli", "radio", "wifi"],
+                    CommandOutput::ok(format!("{reported}\n")),
+                );
+            let out = apply_agent_action_with(&AgentAction::SetWifiEnabled(true), &runner);
+            assert_eq!(
+                out.status,
+                BackendStatus::Failed,
+                "read-back {reported:?} claimed applied: {}",
+                out.message
+            );
+        }
     }
 }

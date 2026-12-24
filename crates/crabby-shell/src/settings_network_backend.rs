@@ -555,9 +555,9 @@ pub struct FirewallProbe {
 
 pub fn parse_ufw_status(text: &str) -> Option<bool> {
     let first = text.lines().next()?.trim().to_ascii_lowercase();
-    if first.starts_with("status: active") {
+    if first == "status: active" {
         Some(true)
-    } else if first.starts_with("status: inactive") {
+    } else if first == "status: inactive" {
         Some(false)
     } else {
         None
@@ -1219,5 +1219,21 @@ mod proof15_tests {
             matches!(outcome, NetOutcome::Unverified { .. }),
             "substring read-back false-verified a different SSID: {outcome:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_ufw_status_exact() {
+        assert_eq!(parse_ufw_status("Status: active\n"), Some(true));
+        assert_eq!(parse_ufw_status("Status: inactive\n"), Some(false));
+        assert_eq!(
+            parse_ufw_status("Status: activex\n"),
+            None,
+            "forged active claimed firewall on"
+        );
+        assert_eq!(parse_ufw_status("Status: inactive (something)\n"), None);
     }
 }

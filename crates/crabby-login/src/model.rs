@@ -947,6 +947,11 @@ impl GreeterController {
     /// Route one typed character: counted-and-discarded normally,
     /// into the secure buffer (length mirror only) in greetd mode.
     pub fn entry_push(&mut self, c: char) -> bool {
+        // Entry only at the greeter with a user selected
+        // (proof24), mirroring crabby-lock.
+        if self.phase != GreeterPhase::Greeter || self.users.is_empty() {
+            return false;
+        }
         match &mut self.secure_entry {
             Some(secure) => {
                 if !secure.push(self.entry.kind, c) {
@@ -2352,5 +2357,28 @@ mod proof23_tests {
                 "invisible {c:?} accepted into masked entry"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_entry_push_refused_after_sign_in_or_no_user() {
+        let mut c = GreeterController::new(
+            sample_users(),
+            sample_sessions(),
+            "sample".into(),
+            "sample".into(),
+        );
+        c.enable_secure_entry();
+        c.phase = GreeterPhase::SignedInDemo;
+        assert!(!c.entry_push('x'), "secret accepted after sign-in");
+        assert_eq!(c.entry.len(), 0);
+        let mut empty =
+            GreeterController::new(Vec::new(), sample_sessions(), "s".into(), "s".into());
+        empty.enable_secure_entry();
+        assert!(!empty.entry_push('x'), "secret accepted with no user");
+        assert_eq!(empty.entry.len(), 0);
     }
 }

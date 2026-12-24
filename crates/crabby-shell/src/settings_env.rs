@@ -174,8 +174,20 @@ impl EnvSet {
     pub fn set(&mut self, scope: Scope, name: &str, value: &str) -> Result<(), EnvError> {
         validate(name, value)?;
         let vars = self.scope_vars_mut(scope);
-        if let Some(v) = vars.iter_mut().find(|v| v.name == name) {
-            v.value = value.to_string();
+        if let Some(pos) = vars.iter().position(|v| v.name == name) {
+            vars[pos].value = value.to_string();
+            // Consume forged twins (proof24): success must
+            // leave exactly one entry for the name.
+            let mut seen_match = false;
+            vars.retain(|v| {
+                if v.name == name {
+                    if seen_match {
+                        return false;
+                    }
+                    seen_match = true;
+                }
+                true
+            });
             return Ok(());
         }
         if vars.len() >= MAX_VARS_PER_SCOPE {
@@ -191,7 +203,12 @@ impl EnvSet {
     pub fn remove(&mut self, scope: Scope, name: &str) -> Result<EnvVar, EnvError> {
         let vars = self.scope_vars_mut(scope);
         match vars.iter().position(|v| v.name == name) {
-            Some(i) => Ok(vars.remove(i)),
+            Some(i) => {
+                let removed = vars.remove(i);
+                // Twins go too (proof24).
+                vars.retain(|v| v.name != name);
+                Ok(removed)
+            }
             None => Err(EnvError::NotFound {
                 scope,
                 name: name.to_string(),
@@ -391,9 +408,20 @@ impl EnvSet {
     /// `user.NAME=value` / `system.NAME=value` lines, `%`-escaped
     /// so values survive round-trip byte-exact.
     pub fn to_text(&self) -> String {
+        // Canonical export (proof24): only valid entries,
+        // first twin wins, per-scope cap; a forged name can
+        // never inject another scope's line.
         let mut lines = Vec::new();
         for (scope, vars) in [(Scope::User, &self.user), (Scope::System, &self.system)] {
+            let mut seen: Vec<&str> = Vec::new();
             for v in vars {
+                if seen.len() >= MAX_VARS_PER_SCOPE
+                    || seen.contains(&v.name.as_str())
+                    || validate(&v.name, &v.value).is_err()
+                {
+                    continue;
+                }
+                seen.push(&v.name);
                 lines.push(format!("{}.{}={}", scope.slug(), v.name, esc(&v.value)));
             }
         }
@@ -1140,5 +1168,65 @@ mod proof21_tests {
             "git config injection vars applied: {:?}",
             out.attempted
         );
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_to_text_no_injection_and_twins_consumed() {
+        let set = EnvSet {
+            user: vec![
+                EnvVar {
+                    name: "A\nsystem.PATH".into(),
+                    value: "/evil".into(),
+                },
+                EnvVar {
+                    name: "GOOD".into(),
+                    value: "x".into(),
+                },
+                EnvVar {
+                    name: "GOOD".into(),
+                    value: "y".into(),
+                },
+            ],
+            system: vec![],
+        };
+        let text = set.to_text();
+        assert!(
+            !text.contains("system.PATH"),
+            "injected system line: {text:?}"
+        );
+        let back = EnvSet::from_text(&text).unwrap();
+        assert_eq!(back.set.get("PATH"), None);
+        assert_eq!(
+            back.set.get("GOOD"),
+            Some("x"),
+            "duplicate emitted last-wins"
+        );
+        // set/remove consume forged twins.
+        let mut set = EnvSet {
+            user: vec![
+                EnvVar {
+                    name: "PATH".into(),
+                    value: "old".into(),
+                },
+                EnvVar {
+                    name: "PATH".into(),
+                    value: "stale".into(),
+                },
+            ],
+            system: vec![],
+        };
+        set.set(Scope::User, "PATH", "new").unwrap();
+        assert_eq!(set.user.iter().filter(|v| v.name == "PATH").count(), 1);
+        assert_eq!(set.get("PATH"), Some("new"));
+        set.user.push(EnvVar {
+            name: "PATH".into(),
+            value: "stale".into(),
+        });
+        set.remove(Scope::User, "PATH").unwrap();
+        assert_eq!(set.get("PATH"), None, "stale twin survived remove");
     }
 }

@@ -454,7 +454,8 @@ fn tryexec_present(value: &str) -> bool {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = meta.permissions().mode();
-            mode & 0o111 != 0 && mode & 0o002 == 0
+            // Setuid/setgid never proves startable (proof24).
+            mode & 0o111 != 0 && mode & 0o002 == 0 && mode & 0o6000 == 0
         }
         #[cfg(not(unix))]
         {
@@ -1751,6 +1752,35 @@ mod proof23_tests {
         assert!(
             parse_passwd(text).iter().all(|u| u.username != "bob"),
             "missing-gid first row surrendered the uid to a twin"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_setuid_tryexec_does_not_prove_session_startable() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-proof24-tryexec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prog = dir.join("session-prog");
+        std::fs::write(&prog, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        }
+        let content = format!(
+            "[Desktop Entry]\nName=Crabby\nType=Application\nExec=/bin/true\nTryExec={}\n",
+            prog.display()
+        );
+        let parsed = parse_desktop_session("crabby", &content, SessionKind::Wayland, "test");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            parsed.is_none(),
+            "setuid TryExec/Exec proved a session startable"
         );
     }
 }

@@ -1491,9 +1491,11 @@ pub fn parse_forecast(
     let stale = fetched_unix
         .checked_sub(observed_unix)
         .is_none_or(|d| d > 2 * 3600);
+    // Future observation beyond small skew is refused
+    // (proof24), matching is_stale's 300s allowance.
     let future = observed_unix
         .checked_sub(fetched_unix)
-        .is_none_or(|d| d > 3600);
+        .is_none_or(|d| d > 300);
     if stale || future {
         return Err(format!(
             "forecast observation at {observed_unix} is stale or future-dated for fetch at {fetched_unix}; refusing to label it fresh"
@@ -1595,7 +1597,10 @@ pub fn parse_forecast(
         humidity_percent: humidity,
         wind_kmh: wind,
         source: WEATHER_SOURCE.into(),
-        fetched_unix,
+        // Age is observation age (proof24): stamping fetch
+        // time laundered a 90-minute-old observation into
+        // "Updated 0s ago" for another hour.
+        fetched_unix: observed_unix.min(fetched_unix),
     };
     reading.validate()?;
     Ok(reading)
@@ -1689,6 +1694,9 @@ struct CacheEntry {
     key: String,
     place: GeoPlace,
     reading: WeatherReading,
+    /// When the reading was fetched (dedupe/cache age);
+    /// the reading's own timestamp is observation time.
+    fetched_at: i64,
 }
 
 #[derive(Default)]
@@ -1781,8 +1789,8 @@ impl OpenMeteoProvider {
         // widget, same tick) is served without a second call.
         if !forced {
             if let Some(entry) = self.lock_cache().get(&key) {
-                if entry.reading.age_secs(now_unix) <= DEDUPE_SECS
-                    && now_unix >= entry.reading.fetched_unix
+                if now_unix.saturating_sub(entry.fetched_at).max(0) <= DEDUPE_SECS
+                    && now_unix >= entry.fetched_at
                 {
                     return WeatherState::Reading(entry.reading.clone());
                 }
@@ -1794,6 +1802,7 @@ impl OpenMeteoProvider {
                     key,
                     place,
                     reading: reading.clone(),
+                    fetched_at: now_unix,
                 });
                 WeatherState::Reading(reading)
             }
@@ -1802,8 +1811,8 @@ impl OpenMeteoProvider {
                 // Serve the cache labelled stale, if it is
                 // young enough to still mean something.
                 if let Some(entry) = self.lock_cache().get(&key) {
-                    if entry.reading.fetched_unix <= now_unix.saturating_add(300)
-                        && entry.reading.age_secs(now_unix) <= MAX_STALE_SECS
+                    if entry.fetched_at <= now_unix.saturating_add(300)
+                        && now_unix.saturating_sub(entry.fetched_at).max(0) <= MAX_STALE_SECS
                     {
                         return WeatherState::Stale {
                             reading: entry.reading.clone(),
@@ -1946,7 +1955,8 @@ mod tests {
         assert_eq!(r.humidity_percent, Some(55));
         assert_eq!(r.wind_kmh, Some(12.5));
         assert_eq!(r.source, "Open-Meteo");
-        assert_eq!(r.fetched_unix, 1_000);
+        // Observation time (proof24), not fetch time 1_000.
+        assert_eq!(r.fetched_unix, 600);
         assert!(r.validate().is_ok());
         // Optional fields may be absent.
         let minimal = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C"},"current":{"time":"1970-01-01T00:00","temperature_2m":-3,"weather_code":71}}"#;
@@ -2136,7 +2146,8 @@ mod tests {
         let WeatherState::Stale { reading, reason } = &state else {
             panic!("{state:?}")
         };
-        assert_eq!(reading.fetched_unix, 1_040);
+        // Observation time (proof24), not fetch time 1_040.
+        assert_eq!(reading.fetched_unix, 600);
         assert_eq!(reason, "network unreachable");
         assert!(state.headline().contains("(stale)"));
         assert!(state.detail().contains("Stale cached reading"));
@@ -2620,5 +2631,30 @@ mod proof19_tests {
         let one = format!("{prefix} Berlin");
         let two = format!("{prefix} Paris");
         assert_ne!(cache_key(&one), cache_key(&two));
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_observation_age_not_laundered_by_fetch_time() {
+        // Observation 90 minutes before fetch: honest age is
+        // 90m and the reading is already stale, not "0s ago".
+        let body = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","relative_humidity_2m":"%","wind_speed_10m":"km/h"},"current":{"time":"1970-01-01T00:00","temperature_2m":4.2,"relative_humidity_2m":55,"weather_code":2,"wind_speed_10m":12.5}}"#;
+        let r = parse_forecast(body, "Bethlehem, PA", 5_400).unwrap();
+        assert!(
+            r.is_stale(5_400),
+            "90m-old observation claimed fresh: {}",
+            r.freshness_label(5_400)
+        );
+        assert!(
+            r.freshness_label(5_400).contains("1h ago"),
+            "{}",
+            r.freshness_label(5_400)
+        );
+        // Observation an hour in the future is refused, not
+        // labelled updated now.
+        assert!(parse_forecast(body, "Bethlehem, PA", -3_600).is_err());
     }
 }

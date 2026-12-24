@@ -85,7 +85,13 @@ impl DigestSchedule {
     pub fn new(id: &str, hour: u16, minute: u16, weekday_mask: u8) -> Self {
         Self {
             id: id.to_string(),
-            minute_of_day: hour.saturating_mul(60).saturating_add(minute),
+            // Invalid components stay invalid (proof24):
+            // 1:90 must not normalise to 02:30.
+            minute_of_day: if hour > 23 || minute > 59 {
+                1_440
+            } else {
+                hour * 60 + minute
+            },
             weekday_mask,
             enabled: true,
         }
@@ -623,7 +629,11 @@ fn mask_has(mask: u8, weekday_index: usize) -> bool {
 /// current minute, plus that schedule's id. A release in the
 /// current minute is "due", not "next" (see `due_schedule`).
 pub fn next_release(policy: &DigestPolicy, clock: &DigestClock) -> Option<(i64, String)> {
-    if !policy.enabled || clock.minute_of_day >= 1_440 {
+    // Schedule math validates the whole policy (proof24).
+    if !policy.enabled
+        || clock.minute_of_day >= 1_440
+        || !validate_digest_policy(policy, clock).is_empty()
+    {
         return None;
     }
     let today = clock.weekday.index();
@@ -655,7 +665,10 @@ pub fn next_release(policy: &DigestPolicy, clock: &DigestClock) -> Option<(i64, 
 /// `[now - due_window, now]`, most recent first; ties break
 /// by schedule id so the result is deterministic.
 pub fn due_schedule(policy: &DigestPolicy, clock: &DigestClock) -> Option<String> {
-    if !policy.enabled || clock.minute_of_day >= 1_440 {
+    if !policy.enabled
+        || clock.minute_of_day >= 1_440
+        || !validate_digest_policy(policy, clock).is_empty()
+    {
         return None;
     }
     let today = clock.weekday.index();
@@ -747,7 +760,14 @@ pub fn plan_notification_digest(
 
     // Eligible digest candidates, before collapse/caps.
     let mut candidates: Vec<&Notification> = Vec::new();
+    let mut seen_ids: Vec<u64> = Vec::new();
     for n in items {
+        // Duplicate ids collapse first-wins (proof24).
+        if seen_ids.contains(&n.id) {
+            bump(ExcludeReason::DuplicateCollapsed, &mut excluded);
+            continue;
+        }
+        seen_ids.push(n.id);
         let app = n.app.trim();
         if app.is_empty() || app.chars().count() > MAX_APP_CHARS {
             bump(ExcludeReason::InvalidItem, &mut excluded);
@@ -1397,5 +1417,46 @@ mod proof23_tests {
             "digest count wrapped: {}",
             section.summary()
         );
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    fn proof24_clock() -> DigestClock {
+        DigestClock {
+            now_unix: 1_000_000,
+            weekday: Weekday::Monday,
+            minute_of_day: 9 * 60,
+        }
+    }
+    #[test]
+    fn proof24_schedule_math_validates_and_dup_ids_collapse() {
+        assert!(
+            DigestSchedule::new("x", 1, 90, 0b1_1111).minute_of_day >= 1_440,
+            "1:90 normalised to 02:30"
+        );
+        assert!(DigestSchedule::new("x", 24, 0, 0b1_1111).minute_of_day >= 1_440);
+        let mut p = DigestPolicy::default();
+        p.schedules = vec![DigestSchedule::new("morning", 8, 0, 0xFF)];
+        p.due_window_mins = 9_999;
+        assert_eq!(
+            next_release(&p, &proof24_clock()),
+            None,
+            "mask 0xFF treated as every day"
+        );
+        assert_eq!(
+            due_schedule(&p, &proof24_clock()),
+            None,
+            "huge due window clamped"
+        );
+        // Duplicate notification ids appear once.
+        let p = DigestPolicy::default();
+        let items = vec![
+            Notification::new(7, "Mail", "Hi", "b", Urgency::Critical, 999_000),
+            Notification::new(7, "Mail", "Hi again", "b", Urgency::Critical, 999_100),
+        ];
+        let plan = plan_notification_digest(&items, &p, &proof24_clock());
+        assert_eq!(plan.deliver_now, vec![7], "duplicate id delivered twice");
     }
 }

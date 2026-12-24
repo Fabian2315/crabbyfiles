@@ -471,7 +471,10 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
 /// the session command). Outside system dirs, own-group
 /// writable (umask 002) is ordinary.
 fn program_trusted(path: &Path, mode: u32, uid: u32) -> bool {
-    if mode & 0o111 == 0 || mode & 0o002 != 0 {
+    // Setuid/setgid is a privilege wrapper whatever its name
+    // (proof24): greetd would run it as the user, so a
+    // setuid-root session program elevates.
+    if mode & 0o111 == 0 || mode & 0o002 != 0 || mode & 0o6000 != 0 {
         return false;
     }
     if path.starts_with("/usr") || path.starts_with("/bin") || path.starts_with("/etc") {
@@ -1986,5 +1989,23 @@ mod proof23_tests {
         }
         assert!(is_wrapper_program("/usr/bin/script"));
         assert!(is_wrapper_program("/bin/busybox.static"));
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_setuid_setgid_session_program_not_trusted() {
+        assert!(
+            !program_trusted(Path::new("/usr/bin/session"), 0o4755, 0),
+            "setuid trusted"
+        );
+        assert!(
+            !program_trusted(Path::new("/usr/bin/session"), 0o2755, 0),
+            "setgid trusted"
+        );
+        assert!(!program_trusted(Path::new("/home/u/session"), 0o4755, 1000));
+        assert!(program_trusted(Path::new("/usr/bin/session"), 0o0755, 0));
     }
 }

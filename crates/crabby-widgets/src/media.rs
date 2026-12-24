@@ -620,6 +620,29 @@ fn is_sv_dict(value: &Value) -> bool {
 /// presented a controllable session from conflicting values
 /// (proof15). Identical repeats are the same reading and
 /// collapse (main, proof176).
+/// True when any of `keys` occurs more than once at all,
+/// identical repeats included (proof24: duplicate Identity
+/// is ambiguous attribution even when the copies agree).
+fn has_duplicate_key(value: &Value, keys: &[&str]) -> bool {
+    let Value::Array { items, .. } = unvariant(value) else {
+        return false;
+    };
+    let mut seen: Vec<&str> = Vec::new();
+    for item in items {
+        if let Value::DictEntry(key, _) = item {
+            if let Value::String(key) = key.as_ref() {
+                if keys.contains(&key.as_str()) {
+                    if seen.contains(&key.as_str()) {
+                        return true;
+                    }
+                    seen.push(key.as_str());
+                }
+            }
+        }
+    }
+    false
+}
+
 fn has_conflicting_duplicate_key(value: &Value, keys: &[&str]) -> bool {
     let Value::Array { items, .. } = unvariant(value) else {
         return false;
@@ -716,9 +739,15 @@ pub fn session_from_properties(
     let duration_secs = prop_micros(&metadata, "mpris:length")
         .filter(|m| *m > 0)
         .map(micros_to_secs);
-    let position_secs = prop_micros(&props, "Position")
-        .or(position_override.filter(|m| (0..=MAX_TRACK_MICROS).contains(m)))
-        .map(micros_to_secs);
+    // Present-but-malformed Position is evidence, not an
+    // omission (proof24): the override only fills a truly
+    // absent Position.
+    let position_secs = if prop(&props, "Position").is_some() {
+        prop_micros(&props, "Position")
+    } else {
+        position_override.filter(|m| (0..=MAX_TRACK_MICROS).contains(m))
+    }
+    .map(micros_to_secs);
     // A position past the duration (stale metadata) is
     // dropped, not displayed as fact.
     let position_secs = match (position_secs, duration_secs) {
@@ -728,7 +757,11 @@ pub fn session_from_properties(
     // Never sanitise a track id into a different object path:
     // it is either already a strict object path or absent.
     let track_id = prop_string(&metadata, "mpris:trackid").filter(|t| valid_track_id(t));
+    // Duplicate Identity is ambiguous attribution
+    // (proof24): serve no claimed identity, fall back to
+    // the bus-name suffix.
     let identity = root_props
+        .filter(|r| !has_duplicate_key(r, &["Identity"]))
         .map(|r| dict_entries(r, MAX_PROPERTIES))
         .and_then(|root| prop_string(&root, "Identity"))
         .map(|i| sanitize_media_text(&i, MAX_IDENTITY_CHARS))
@@ -2820,6 +2853,68 @@ mod proof20_tests {
         assert_eq!(
             sanitize_media_text(&format!("{}Song", " ".repeat(1000)), 200),
             "Song"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    fn proof24_dict(entries: Vec<(&str, Value)>) -> Value {
+        Value::dict(
+            "s",
+            "v",
+            entries
+                .into_iter()
+                .map(|(k, v)| (Value::String(k.to_string()), Value::variant(v).unwrap()))
+                .collect(),
+        )
+    }
+    fn proof24_player(position: Value) -> Value {
+        proof24_dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("CanPlay", Value::Bool(true)),
+            ("CanPause", Value::Bool(true)),
+            ("Position", position),
+            (
+                "Metadata",
+                proof24_dict(vec![
+                    ("xesam:title", Value::String("Song".into())),
+                    ("mpris:length", Value::Int64(200_000_000)),
+                ]),
+            ),
+        ])
+    }
+    #[test]
+    fn proof24_duplicate_identity_and_malformed_position_fail_closed() {
+        let root = proof24_dict(vec![
+            ("Identity", Value::String("Spotify".into())),
+            ("Identity", Value::String("Evil".into())),
+        ]);
+        let s = session_from_properties(
+            "org.mpris.MediaPlayer2.spotify",
+            &proof24_player(Value::Int64(1_000_000)),
+            Some(&root),
+            None,
+        );
+        assert!(
+            s.as_ref()
+                .map(|s| !s.source.contains("Spotify"))
+                .unwrap_or(true),
+            "duplicate Identity first-wins attribution: {s:?}"
+        );
+        // Present-but-malformed Position must not be rescued by
+        // the override (documented for omitted Position only).
+        let s = session_from_properties(
+            "org.mpris.MediaPlayer2.spotify",
+            &proof24_player(Value::String("garbage".into())),
+            None,
+            Some(42_000_000),
+        )
+        .unwrap();
+        assert_eq!(
+            s.position_secs, None,
+            "malformed Position replaced by override"
         );
     }
 }
