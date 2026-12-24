@@ -38851,4 +38851,145 @@ mod proof223b_tests {
             "PNG eXIf JPEGTables old-JPEG tag cases wrong: {bad:?}"
         );
     }
+    #[test]
+    fn proof289_png_exif_jpeg_tables_dht_symbol_caps() {
+        // A Huffman table states the symbols it
+        // decodes (proof287/288): a DC table states
+        // magnitude categories 0..=11, twelve
+        // symbols at most, and an AC table the 162
+        // run/size symbols (0x00/0xF0 plus run
+        // 0..=15 at sizes 1..=10) -- the caps the
+        // TIFF JPEGDCTables/JPEGACTables already
+        // state for the same tables (proof282).
+        // The JPEGTables DHT states the same table
+        // by its class byte, so a DC table past
+        // twelve symbols or an AC table past 162
+        // states symbols past the class's whole
+        // symbol set, however valid each symbol
+        // and the code counts are.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let exif = |entries: &[Vec<u8>]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d
+        };
+        let seg = |marker: u8, payload: &[u8]| {
+            let mut s = vec![0xFF, marker];
+            s.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            s.extend_from_slice(payload);
+            s
+        };
+        let stated = |bytes: &[u8]| {
+            let mut d = exif(&[entry(0x015B, 7, bytes.len() as u32, 26u32.to_le_bytes())]);
+            d.extend_from_slice(bytes);
+            rgb(d)
+        };
+        let stream = |segments: &[Vec<u8>]| {
+            let mut t = vec![0xFF, 0xD8];
+            for s in segments {
+                t.extend_from_slice(s);
+            }
+            t.extend_from_slice(&[0xFF, 0xD9]);
+            t
+        };
+        // One table, every code eight bits long, so
+        // the counts never oversubscribe the code.
+        let dht = |head: u8, symbols: &[u8]| {
+            let mut counts = [0u8; 16];
+            counts[7] = symbols.len() as u8;
+            let mut p = vec![head];
+            p.extend_from_slice(&counts);
+            p.extend_from_slice(symbols);
+            seg(0xC4, &p)
+        };
+        let dc: Vec<u8> = (0..=11).collect();
+        let mut ac: Vec<u8> = vec![0x00, 0xF0];
+        for run in 0..=15u8 {
+            for size in 1..=10u8 {
+                ac.push((run << 4) | size);
+            }
+        }
+        let mut dc_over = dc.clone();
+        dc_over.push(0);
+        let mut ac_over = ac.clone();
+        ac_over.push(0x00);
+        for (png, label) in [
+            (
+                stated(&stream(&[dht(0x00, &dc)])),
+                "pin: JPEGTables DHT DC twelve categories",
+            ),
+            (
+                stated(&stream(&[dht(0x10, &ac)])),
+                "pin: JPEGTables DHT AC 162 symbols",
+            ),
+            (
+                stated(&stream(&[dht(0x01, &[0, 11])])),
+                "pin: JPEGTables DHT DC few symbols",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                stated(&stream(&[dht(0x00, &dc_over)])),
+                "JPEGTables DHT DC thirteen symbols",
+            ),
+            (
+                stated(&stream(&[dht(0x03, &dc_over)])),
+                "JPEGTables DHT DC id3 thirteen symbols",
+            ),
+            (
+                stated(&stream(&[dht(0x10, &ac_over)])),
+                "JPEGTables DHT AC 163 symbols",
+            ),
+            (
+                stated(&stream(&[dht(0x00, &[0, 1]), dht(0x11, &ac_over)])),
+                "JPEGTables DHT second table AC 163 symbols",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf JPEGTables DHT symbol cap cases wrong: {bad:?}"
+        );
+    }
 }
