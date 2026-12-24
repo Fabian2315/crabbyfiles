@@ -392,6 +392,13 @@ fn sensitive_name(name: &str) -> bool {
         ".github_token",
         "github_token",
         ".gitlab-token",
+        ".vault-token",
+        ".terraformrc",
+        "kubeconfig",
+        ".dockerconfigjson",
+        "dockerconfigjson",
+        ".gnupg",
+        "gnupg",
     ];
     let folded_lower = folded.to_ascii_lowercase();
     // Hyphen spellings of the underscore credential names,
@@ -463,6 +470,9 @@ fn sensitive_component(rel: &Path) -> Option<String> {
     // spellings, and a leading dot on the parent directory
     // (`.docker/`, `.git/`) do not launder the pair.
     fn pair_part(part: &str) -> String {
+        // An ADS spelling (`hosts.yml:evil`) names a
+        // stream of the credential file itself.
+        let part = part.split(':').next().unwrap_or(part);
         let mut part = part.trim_end_matches(['.', ' ']).to_string();
         // Editor autosave wrapper (`#hosts.yml#`) likewise.
         if part.len() > 2 && part.starts_with('#') && part.ends_with('#') {
@@ -504,6 +514,9 @@ fn sensitive_component(rel: &Path) -> Option<String> {
             || (parent == "m2" && matches!(leaf.as_str(), "settings.xml" | "settings-security.xml"))
             || (matches!(parent.as_str(), "sbt" | "ivy2") && leaf == ".credentials")
             || (parent == "fly" && leaf == "config.yml")
+            || (parent == "glab-cli" && leaf == "config.yml")
+            || (parent == "gcloud" && leaf == "credentials.db")
+            || (parent == "azure" && leaf == "azureprofile.json")
         {
             return Some(pair[1].to_string());
         }
