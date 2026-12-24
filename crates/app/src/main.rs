@@ -2436,8 +2436,13 @@ fn sidebar_x(w: f32) -> f32 {
 /// Draw `label` aligned to the sidebar's leading edge (left in LTR,
 /// right in RTL) at inset `pad` from that edge.
 fn sidebar_text_x(text: &TextRenderer, label: &str, size: f32, w: f32, pad: f32) -> f32 {
-    if i18n::is_rtl() {
-        w - pad - text.width(label, size)
+    sidebar_text_x_for(text.width(label, size), w, pad, i18n::is_rtl())
+}
+/// Pure form of `sidebar_text_x` (`rtl` passed in so geometry is
+/// unit-testable without the global locale).
+fn sidebar_text_x_for(label_w: f32, w: f32, pad: f32, rtl: bool) -> f32 {
+    if rtl {
+        w - pad - label_w
     } else {
         pad
     }
@@ -2532,6 +2537,19 @@ fn tab_close_rect(tab: Rect, rtl: bool) -> Rect {
         Rect::new(tab.left() + 6.0, tab.top() + 5.0, 20.0, 20.0)
     } else {
         Rect::new(tab.right() - 26.0, tab.top() + 5.0, 20.0, 20.0)
+    }
+}
+
+/// Tab title x: 12px from the leading edge (left in LTR, right
+/// in RTL), so in RTL the title sits opposite the close button
+/// (which mirrors to the tab's left) instead of under it. The
+/// label is fit to `tab.width() - 44.0` by the caller, which
+/// keeps a 6px gap to the close rect in both directions.
+fn tab_title_x(tab: Rect, label_w: f32, rtl: bool) -> f32 {
+    if rtl {
+        tab.right() - 12.0 - label_w
+    } else {
+        tab.left() + 12.0
     }
 }
 
@@ -2897,7 +2915,14 @@ impl App {
                 .map(|x| x.title.clone())
                 .unwrap_or_default();
             let label = text.fit(&title, 13.0, r.width() - 44.0);
-            text.draw(p, &label, r.left() + 12.0, r.center().y + 5.0, 13.0, t.text);
+            text.draw(
+                p,
+                &label,
+                tab_title_x(r, text.width(&label, 13.0), i18n::is_rtl()),
+                r.center().y + 5.0,
+                13.0,
+                t.text,
+            );
             // Zero-size close rect = tab too narrow for a close
             // button (see tab_close_rect); draw no glyph.
             if close.width() > 0.0 {
@@ -6562,6 +6587,53 @@ pub(crate) fn register_click(
 #[cfg(test)]
 mod perf_tests {
     use super::*;
+
+    #[test]
+    fn tab_title_and_sidebar_hint_mirror_in_rtl_seeded() {
+        // Seeded LCG: deterministic tab/sidebar geometry sweep.
+        let mut seed = 0x775_u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for _ in 0..512 {
+            let tab_w = 48.0 + (next() % 400) as f32;
+            let tab_x = (next() % 900) as f32;
+            let tab = Rect::new(tab_x, 6.0, tab_w, TABS_H - 8.0);
+            // Label is fit to tab width - 44 in draw().
+            let label_w = ((next() % 1000) as f32 / 1000.0) * (tab_w - 44.0);
+            for rtl in [false, true] {
+                let x = tab_title_x(tab, label_w, rtl);
+                let close = tab_close_rect(tab, rtl);
+                assert!(close.width() > 0.0);
+                // Title never overlaps the close button and keeps
+                // its 12px inset from the leading edge.
+                if rtl {
+                    assert_eq!(x + label_w, tab.right() - 12.0);
+                    assert!(x >= close.right(), "rtl title {x} under close {close:?}");
+                } else {
+                    assert_eq!(x, tab.left() + 12.0);
+                    assert!(x + label_w <= close.left());
+                }
+            }
+            // Exact mirror symmetry about the tab center.
+            assert_eq!(
+                tab_title_x(tab, label_w, true),
+                tab.left() + tab.right() - tab_title_x(tab, label_w, false) - label_w
+            );
+            // Sidebar hint/header text: 18px from the leading
+            // edge of the (mirrored) sidebar, never fixed at x=18
+            // when the sidebar sits on the right.
+            let w = 800.0 + (next() % 1200) as f32;
+            let hint_w = ((next() % 1000) as f32 / 1000.0) * (SIDEBAR_W - 36.0);
+            assert_eq!(sidebar_text_x_for(hint_w, w, 18.0, false), 18.0);
+            let rtl_x = sidebar_text_x_for(hint_w, w, 18.0, true);
+            assert_eq!(rtl_x + hint_w, w - 18.0);
+            assert!(rtl_x >= w - SIDEBAR_W, "rtl hint outside sidebar");
+        }
+    }
 
     #[test]
     fn damage_region_bounds() {
