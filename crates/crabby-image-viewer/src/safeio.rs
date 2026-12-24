@@ -270,14 +270,18 @@ pub fn write_atomic_private(
     // Fixed short temp name: embedding the target name
     // pushed a valid 255-byte sidecar name past the
     // component limit, so it could never be saved.
-    // Preserve an existing file's permission bits: the
-    // temp is created 0600, and renaming it over a 0644
-    // sidecar silently tightened access for other
-    // readers. New files stay private (0600).
+    // Preserve an existing file's permission bits
+    // (special bits included): the temp is created 0600,
+    // and renaming it over a 0644 sidecar silently
+    // tightened access for other readers, or dropped a
+    // setuid/setgid bit outright. New files stay 0600.
+    // Ownership/xattrs cannot be carried by a rename of
+    // a fresh temp without privileges; see proof17
+    // chief-calls.
     #[cfg(unix)]
     let existing_mode = std::fs::symlink_metadata(path).ok().and_then(|meta| {
         use std::os::unix::fs::PermissionsExt;
-        meta.is_file().then(|| meta.permissions().mode() & 0o777)
+        meta.is_file().then(|| meta.permissions().mode() & 0o7777)
     });
     let mut last_err = None;
     for _ in 0..16 {

@@ -805,7 +805,9 @@ fn namespace_ok(xml: &str, prefix: &str, uri: &str) -> bool {
         if declarations > 0 {
             any_declaration = true;
         }
-        let own_decl: Option<String> = if declarations > values.len() {
+        let own_decl: Option<String> = if declarations > 1 || declarations > values.len() {
+            // Duplicate xmlns:<prefix> on one element is
+            // not well-formed; first-wins hid the second.
             Some(String::new()) // malformed: not the namespace
         } else {
             values.into_iter().next()
@@ -1823,6 +1825,7 @@ fn photoshop_irb_presence(mut data: &[u8], want: u16) -> IrbPresence<'_> {
 pub fn parse_iim(data: &[u8]) -> IptcMetadata {
     let mut out = IptcMetadata::default();
     let mut seen_keywords = std::collections::HashSet::new();
+    let mut keywords_overflow = false;
     let mut seen_singletons = std::collections::HashSet::new();
     let mut ambiguous = std::collections::HashSet::new();
     let mut pos = 0usize;
@@ -1857,6 +1860,12 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
                 value = (value << 8) | b as usize;
             }
             pos += len_bytes;
+            // Canonical form only: extended lengths exist
+            // for values past the short form, encoded in
+            // the fewest bytes (no leading zeros).
+            if value < 0x8000 || capped[pos - len_bytes] == 0 {
+                return IptcMetadata::default();
+            }
             value
         } else {
             raw_len
@@ -1922,8 +1931,15 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
                 out.headline.get_or_insert(text);
             }
             25 => {
-                if out.keywords.len() < MAX_KEYWORDS && seen_keywords.insert(text.clone()) {
-                    out.keywords.push(text);
+                if seen_keywords.insert(text.clone()) {
+                    if out.keywords.len() < MAX_KEYWORDS {
+                        out.keywords.push(text);
+                    } else {
+                        // Past the cap the list would be
+                        // partial-as-complete; void it
+                        // (headline etc. still report).
+                        keywords_overflow = true;
+                    }
                 }
             }
             55 => {
@@ -1953,6 +1969,9 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
     let tail = &capped[pos..];
     if !(tail.is_empty() || (tail.len() <= 3 && tail.iter().all(|&b| b == 0))) {
         return IptcMetadata::default();
+    }
+    if keywords_overflow {
+        out.keywords.clear();
     }
     out
 }
@@ -2148,6 +2167,16 @@ fn validate_jpeg_coding_segment(marker: u8, seg: &[u8], what: &str) -> Result<()
                 return bad("DNL/DRI");
             }
         }
+        0xEE if seg.starts_with(b"Adobe") => {
+            if !crate::hostile::jpeg_app_shape_ok(marker, seg) {
+                return Err(format!("{what}: malformed Adobe APP14 segment"));
+            }
+        }
+        0xE0 if seg.starts_with(b"JFXX\0") => {
+            if !crate::hostile::jpeg_app_shape_ok(marker, seg) {
+                return Err(format!("{what}: malformed JFXX APP0 segment"));
+            }
+        }
         0xE0 if seg.starts_with(b"JFIF\0") => {
             // JFIF APP0 shape at parity with audit:
             // version 1.x, density unit 0..=2 with nonzero
@@ -2196,6 +2225,10 @@ struct JpegCodingState {
     referenced_dac: std::collections::HashSet<u8>,
     sof_sampling: std::collections::HashMap<u8, (u8, u8)>,
     sof_height: u16,
+    sof_width: u16,
+    last_scan_ids: Vec<u8>,
+    seen_adobe: bool,
+    seen_jfxx: bool,
     sof_precision: u8,
     dri: Option<u16>,
     seen_sos: bool,
@@ -2223,6 +2256,7 @@ impl JpegCodingState {
                 self.sof_marker = Some(marker);
                 if seg.len() >= 6 {
                     self.sof_height = u16::from_be_bytes([seg[1], seg[2]]);
+                    self.sof_width = u16::from_be_bytes([seg[3], seg[4]]);
                     self.sof_precision = seg[0];
                     self.sof_ids = (0..seg[5] as usize)
                         .filter_map(|c| seg.get(6 + 3 * c).copied())
@@ -2293,7 +2327,22 @@ impl JpegCodingState {
                     }
                 }
             }
+            0xEE if seg.starts_with(b"Adobe") => {
+                if self.seen_adobe {
+                    return Err(format!("{what}: JPEG has duplicate Adobe APP14 segments"));
+                }
+                self.seen_adobe = true;
+            }
+            0xE0 if seg.starts_with(b"JFXX\0") => {
+                if self.seen_jfxx {
+                    return Err(format!("{what}: JPEG has duplicate JFXX APP0 segments"));
+                }
+                self.seen_jfxx = true;
+            }
             0xDD if seg.len() == 2 => {
+                if self.dri.is_some() {
+                    return Err(format!("{what}: JPEG DRI redefines the restart interval"));
+                }
                 self.dri = Some(u16::from_be_bytes([seg[0], seg[1]]));
             }
             0xDC if seg.len() == 2 => {
@@ -2310,6 +2359,7 @@ impl JpegCodingState {
                         "{what}: JPEG scan has {n} components (max 4 interleaved)"
                     ));
                 }
+                self.last_scan_ids = (0..n).filter_map(|c| seg.get(1 + 2 * c).copied()).collect();
                 // Spectral selection by process.
                 if seg.len() >= 4 + 2 * n {
                     let (ss, se, ah_al) = (seg[1 + 2 * n], seg[2 + 2 * n], seg[3 + 2 * n]);
@@ -2453,6 +2503,7 @@ impl JpegCodingState {
     /// RST0..RST7 from RST0 at each scan.
     fn observe_entropy(&self, entropy: &[u8], what: &str) -> Result<(), String> {
         let mut expected = 0u8;
+        let mut rst_count = 0u64;
         let mut i = 0usize;
         while i + 1 < entropy.len() {
             if entropy[i] == 0xFF {
@@ -2468,6 +2519,7 @@ impl JpegCodingState {
                             return Err(format!("{what}: JPEG restart marker sequence broken"));
                         }
                         expected = (expected + 1) % 8;
+                        rst_count += 1;
                         i += 2;
                     }
                     0xFF => i += 1,
@@ -2475,6 +2527,25 @@ impl JpegCodingState {
                 }
             } else {
                 i += 1;
+            }
+        }
+        // Restart-marker count is exact against MCU
+        // geometry (audit parity): RSTn follows every
+        // interval except the last.
+        if let Some(interval) = self.dri.filter(|v| *v > 0) {
+            if let Some(mcus) = crate::hostile::jpeg_scan_mcus(
+                self.sof_width as u64,
+                self.sof_height as u64,
+                &self.sof_sampling,
+                &self.last_scan_ids,
+                self.lossless(),
+            ) {
+                let want = mcus.saturating_sub(1) / interval as u64;
+                if rst_count != want {
+                    return Err(format!(
+                        "{what}: JPEG scan of {mcus} MCUs at DRI {interval} carries {rst_count} restart markers, not {want}"
+                    ));
+                }
             }
         }
         Ok(())
@@ -3133,7 +3204,7 @@ pub(crate) fn inflate_zlib_exact(stream: &[u8], cap: usize) -> Option<Vec<u8>> {
 
 /// A PNG iCCP body (name, compression byte, zlib profile)
 /// whose profile is exactly its declared ICC size.
-fn png_iccp_profile_exact(body: &[u8]) -> bool {
+pub(crate) fn png_iccp_profile_exact(body: &[u8]) -> bool {
     let Some(nul) = body.iter().position(|&b| b == 0) else {
         return false;
     };
@@ -3312,10 +3383,10 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
                 palette_entries = Some(len / 3);
                 false
             }
-            b"gAMA" => len != 4,
-            b"cHRM" => len != 32,
+            b"gAMA" | b"cHRM" | b"pHYs" | b"cICP" | b"mDCv" => {
+                !crate::hostile::png_ancillary_value_ok(kind, body)
+            }
             b"sRGB" => len != 1 || body[0] > 3,
-            b"pHYs" => len != 9,
             b"acTL" => len != 8,
             b"fcTL" => len != 26,
             b"fdAT" => len < 4,
@@ -3597,6 +3668,17 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             b"ANMF" if len < 16 => {
                 return Err("strip metadata: WebP ANMF chunk is truncated".into());
             }
+            b"ALPH" => {
+                if !crate::hostile::webp_alph_ok(&data[pos + 8..pos + 8 + len])
+                    || image_before
+                    || seen_singletons.iter().any(|k| k == b"VP8L")
+                {
+                    return Err("strip metadata: WebP ALPH chunk is malformed/misplaced".into());
+                }
+            }
+            b"VP8L" if seen_singletons.iter().any(|k| k == b"ALPH") => {
+                return Err("strip metadata: WebP ALPH chunk beside VP8L".into());
+            }
             _ => {}
         }
         if matches!(kind, b"VP8 " | b"VP8L") && len > 0 {
@@ -3702,6 +3784,9 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
     }
     if !seen_image {
         return Err("strip metadata: WebP has no image chunk".into());
+    }
+    if !seen_vp8x && seen_singletons.iter().any(|k| k == b"ALPH") {
+        return Err("strip metadata: WebP ALPH chunk without VP8X".into());
     }
     // VP8X flags must describe the chunks that remain: a
     // header claiming ICC/alpha/animation with no such
@@ -4247,10 +4332,9 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
         let malformed_kept = match kind {
             b"IEND" => len != 0,
             b"PLTE" => len == 0 || len % 3 != 0 || len > 768,
-            b"gAMA" => len != 4,
-            b"cHRM" => len != 32,
+            b"gAMA" | b"cHRM" | b"pHYs" | b"cICP" | b"mDCv" | b"tEXt" | b"zTXt" | b"iTXt"
+            | b"iCCP" => !crate::hostile::png_ancillary_value_ok(kind, body),
             b"sRGB" => len != 1 || body[0] > 3,
-            b"pHYs" => len != 9,
             b"acTL" => len != 8,
             b"fcTL" => len != 26,
             b"fdAT" => len < 4,
@@ -4277,6 +4361,9 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
             b"hIST" => palette_entries.is_none_or(|n| len != n * 2),
             _ => false,
         };
+        if kind == b"eXIf" && seen_idat {
+            return Err("embed XMP: PNG eXIf chunk after IDAT".into());
+        }
         if malformed_kept {
             return Err(format!(
                 "embed XMP: PNG {} chunk is malformed",
@@ -4428,6 +4515,16 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
             // Strip refuses this; embed kept it verbatim.
             return Err("embed XMP: WebP ANIM chunk is not 6 bytes".into());
         }
+        if kind == b"ALPH"
+            && (!crate::hostile::webp_alph_ok(&data[pos + 8..pos + 8 + len])
+                || seen_image
+                || seen_singletons.iter().any(|k| k == b"VP8L"))
+        {
+            return Err("embed XMP: WebP ALPH chunk is malformed/misplaced".into());
+        }
+        if kind == b"VP8L" && seen_singletons.iter().any(|k| k == b"ALPH") {
+            return Err("embed XMP: WebP ALPH chunk beside VP8L".into());
+        }
         if kind == b"XMP " {
             replaced = true;
         } else if kind == b"VP8X" {
@@ -4519,6 +4616,9 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
     }
     if !seen_image {
         return Err("embed XMP: WebP has no image chunk".into());
+    }
+    if !has_vp8x && seen_singletons.iter().any(|k| k == b"ALPH") {
+        return Err("embed XMP: WebP ALPH chunk without VP8X".into());
     }
     if !has_vp8x {
         // Promote simple -> extended: synthesize VP8X from the
