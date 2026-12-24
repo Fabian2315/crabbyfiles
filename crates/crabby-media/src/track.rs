@@ -1448,6 +1448,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut min_values, mut max_values) = (None::<Vec<u16>>, None::<Vec<u16>>);
         let (mut smin_values, mut smax_values) = (None::<Vec<f64>>, None::<Vec<f64>>);
         let (mut ycbcr_tag, mut refbw_tag, mut gray_tag) = (false, false, false);
+        let mut ccitt_tag = false;
         let (mut white_point, mut primaries) = (None::<Vec<(u32, u32)>>, None::<Vec<(u32, u32)>>);
         let (mut composite_state, mut source_number, mut source_times) =
             (None::<u16>, false, false);
@@ -1584,6 +1585,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0121
                     | 0x0122
                     | 0x0123
+                    | 0x0124
+                    | 0x0125
                     | 0x0128
                     | 0x0129
                     | 0x012D
@@ -1881,6 +1884,18 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     gray_tag = true;
                     gray_curve_count = Some(n);
                     ty == 3 && n >= 2 && n.is_power_of_two()
+                }
+                // T4Options/T6Options: the CCITT Group
+                // 3 / Group 4 encoding option words, one
+                // LONG each. T4 states bits 0..=2 (2-D
+                // encoding, uncompressed allowed, fill
+                // bits added); T6 states only bit 1
+                // (uncompressed allowed); every other
+                // bit is reserved zero. Agreement with
+                // a stated Compression is checked below.
+                0x0124 | 0x0125 => {
+                    ccitt_tag = true;
+                    ty == 4 && n == 1 && longs(value)[0] & !if tag == 0x0124 { 7 } else { 2 } == 0
                 }
                 0x0129 => {
                     // PageNumber: page, then total pages
@@ -2778,6 +2793,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
             {
                 return false;
             }
+        }
+        // The CCITT option words state their Group
+        // 3 / Group 4 encoding, so beside a stated
+        // Compression (uncompressed or JPEG, the
+        // stated values) they state nothing; with
+        // no compression stated they state alone,
+        // as the photometric-gated tags do.
+        if ccitt_tag && compression.is_some() {
+            return false;
         }
         // WhitePoint is the chromaticity of the white
         // the three primaries mix to: a non-negative
@@ -5626,7 +5650,9 @@ fn icc_tag_element_exact(
 /// spaces a LUT; output profiles also carry `gamt`,
 /// the gamut and preview tags state an output
 /// profile only, the transform LUTs state their
-/// class (link/abst their one A2B0, nmcl no LUT),
+/// class (link/abst their one A2B0, nmcl no LUT)
+/// and the profile sequence tag states a device
+/// link only,
 /// the `view` illuminant Y is positive and `lumi`
 /// and `view` agree on that
 /// absolute illuminant Y when both are stated, the
@@ -5988,6 +6014,13 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         || (class == b"nmcl" && any_lut(&[b"A2B0", b"A2B1", b"A2B2"]))
         || (matches!(class, b"link" | b"abst") && any_lut(&[b"A2B1", b"A2B2"]))
     {
+        return None;
+    }
+    // The profile sequence tag likewise states the
+    // device-link class only: it names the sequence
+    // of profiles the link transform was built
+    // from, which no other class's transform is.
+    if class != b"link" && has(b"pseq") {
         return None;
     }
     // A matrix/TRC model states PCSXYZ: the matrix
