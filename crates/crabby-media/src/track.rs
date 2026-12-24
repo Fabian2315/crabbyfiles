@@ -36645,4 +36645,347 @@ mod proof223b_tests {
             "PNG eXIf JPEG table/lossless cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof283_heif_icc_private_dict_psei_mft() {
+        // A private tag carrying a defined element
+        // type states that type's form (proof282):
+        // dictType as meta states it (records of
+        // name/value offset+size pairs, display
+        // pairs unstated or whole mluc, strings
+        // whole past the table, names unique, zero
+        // padding outside stated ranges),
+        // profileSequenceIdentifierType (psei) as
+        // psid states it (a count of 16-byte profile
+        // IDs with mluc descriptions, consumed
+        // whole), and lut8/lut16 (mft1/mft2) as the
+        // transform tags state them (channel counts
+        // 1..=15, grid at least 2, tables and CLUT
+        // of exactly the stated size) -- with no
+        // channel agreement, since a private tag
+        // states no direction.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.push((b"zzzz", element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let dict = |count: u32, record_size: u32, records: &[&[(u32, u32)]], tail: &[u8]| {
+            let mut e = b"dict".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&count.to_be_bytes());
+            e.extend_from_slice(&record_size.to_be_bytes());
+            for record in records {
+                for (offset, size) in *record {
+                    e.extend_from_slice(&offset.to_be_bytes());
+                    e.extend_from_slice(&size.to_be_bytes());
+                }
+            }
+            e.extend_from_slice(tail);
+            e
+        };
+        let psei = |entries: usize| {
+            let mut e = b"psei".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&(entries as u32).to_be_bytes());
+            for i in 0..entries {
+                e.extend_from_slice(&[7 + i as u8; 16]);
+                e.extend_from_slice(&p234_mluc());
+            }
+            e
+        };
+        for (element, label) in [
+            (
+                dict(1, 16, &[&[(32, 4), (36, 4)]], b"namevalu"),
+                "pin: private dict one record",
+            ),
+            (
+                dict(1, 24, &[&[(40, 4), (44, 4), (0, 0)]], b"namevalu"),
+                "pin: private dict display unstated",
+            ),
+            (
+                dict(
+                    1,
+                    24,
+                    &[&[(40, 4), (44, 4), (48, 32)]],
+                    &[b"namevalu".as_slice(), &p234_mluc()].concat(),
+                ),
+                "pin: private dict display name",
+            ),
+            (psei(1), "pin: private psei one entry"),
+            (psei(2), "pin: private psei two entries"),
+            (p236_mft2(3, 3), "pin: private mft2 3x3"),
+            (p236_mft2(1, 1), "pin: private mft2 1x1"),
+            (p236_mft1(3, 3, 2), "pin: private mft1 3x3"),
+            (p236_mft1(1, 4, 2), "pin: private mft1 1x4"),
+        ] {
+            add(&extra(element), true, label);
+        }
+        let mut psei_count_two = psei(1);
+        psei_count_two[8..12].copy_from_slice(&2u32.to_be_bytes());
+        let mut psei_trailing = psei(1);
+        psei_trailing.extend_from_slice(&[0; 4]);
+        let mut psei_bad_desc = psei(1);
+        psei_bad_desc[28..32].copy_from_slice(b"text");
+        let mut psei_truncated = psei(1);
+        psei_truncated.truncate(20);
+        let mut mft2_inputs_zero = p236_mft2(3, 3);
+        mft2_inputs_zero[8] = 0;
+        let mut mft2_outputs_16 = p236_mft2(3, 3);
+        mft2_outputs_16[9] = 16;
+        let mut mft2_grid_one = p236_mft2(3, 3);
+        mft2_grid_one[10] = 1;
+        let mut mft2_reserved = p236_mft2(3, 3);
+        mft2_reserved[11] = 1;
+        let mut mft2_in_entries_zero = p236_mft2(3, 3);
+        mft2_in_entries_zero[48..50].copy_from_slice(&0u16.to_be_bytes());
+        let mut mft2_truncated = p236_mft2(3, 3);
+        mft2_truncated.truncate(mft2_truncated.len() - 4);
+        let mut mft2_trailing = p236_mft2(3, 3);
+        mft2_trailing.extend_from_slice(&[0; 4]);
+        let mut mft1_grid_one = p236_mft1(3, 3, 2);
+        mft1_grid_one[10] = 1;
+        let mut mft1_truncated = p236_mft1(3, 3, 2);
+        mft1_truncated.truncate(mft1_truncated.len() - 4);
+        for (element, label) in [
+            (dict(0, 16, &[], b""), "private dict count zero"),
+            (
+                dict(1, 20, &[&[(36, 4), (40, 4), (0, 0)]], b"namevalu"),
+                "private dict record size 20",
+            ),
+            (
+                dict(1, 16, &[&[(16, 4), (36, 4)]], b"namevalu"),
+                "private dict name in record table",
+            ),
+            (
+                dict(1, 16, &[&[(32, 100), (36, 4)]], b"namevalu"),
+                "private dict name past element",
+            ),
+            (
+                dict(
+                    2,
+                    16,
+                    &[&[(48, 4), (52, 4)], &[(48, 4), (56, 4)]],
+                    b"namevalu1234",
+                ),
+                "private dict duplicate names",
+            ),
+            (
+                dict(1, 16, &[&[(36, 4), (40, 4)]], b"\x01\0\0\0namevalu"),
+                "private dict nonzero padding",
+            ),
+            (
+                dict(1, 24, &[&[(40, 4), (44, 4), (48, 0)]], b"namevalu"),
+                "private dict display half-stated",
+            ),
+            (
+                dict(1, 16, &[&[(32, 3), (36, 4)]], b"namevalu"),
+                "private dict odd-size name",
+            ),
+            (psei(0), "private psei count zero"),
+            (psei_count_two, "private psei count past entries"),
+            (psei_trailing, "private psei trailing bytes"),
+            (psei_bad_desc, "private psei description not mluc"),
+            (psei_truncated, "private psei profile ID truncated"),
+            (mft2_inputs_zero, "private mft2 inputs zero"),
+            (mft2_outputs_16, "private mft2 outputs 16"),
+            (mft2_grid_one, "private mft2 grid one"),
+            (mft2_reserved, "private mft2 reserved byte"),
+            (mft2_in_entries_zero, "private mft2 input entries zero"),
+            (mft2_truncated, "private mft2 truncated"),
+            (mft2_trailing, "private mft2 trailing bytes"),
+            (mft1_grid_one, "private mft1 grid one"),
+            (mft1_truncated, "private mft1 truncated"),
+        ] {
+            add(&extra(element), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC private dict/psei/mft cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof283_png_exif_jpeg_tables_tag() {
+        // JPEGTables (0x015B, between Indexed and
+        // OPIProxy): BYTE/UNDEFINED bytes stating an
+        // abbreviated JPEG stream -- SOI, whole table
+        // segments only (DQT/DHT/DAC/DRI), EOI -- for
+        // compression-7 segments that omit their
+        // tables, so beside a stated Compression it
+        // states neither uncompressed (1) nor the
+        // interchange JPEG (6). It states in the main
+        // IFD, as the other JPEG tags do (proof282).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>]| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d
+        };
+        let exif = |entries: &[Vec<u8>]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd(entries));
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        // SOI, DQT (one 8-bit table), DHT (one table,
+        // two symbols), EOI: 96 bytes.
+        let tables = {
+            let mut t = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+            t.extend_from_slice(&[16u8; 64]);
+            t.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x15, 0x00]);
+            t.extend_from_slice(&[0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            t.extend_from_slice(&[0, 1, 0xFF, 0xD9]);
+            t
+        };
+        let dri_tables = {
+            let mut t = vec![0xFF, 0xD8, 0xFF, 0xDD, 0x00, 0x04, 0x00, 0x08];
+            t.extend_from_slice(&tables[2..]);
+            t
+        };
+        // One-entry IFD0 ends at 26, two-entry at 38.
+        let stated = |ty: u16, bytes: &[u8]| {
+            let mut d = exif(&[entry(0x015B, ty, bytes.len() as u32, 26u32.to_le_bytes())]);
+            d.extend_from_slice(bytes);
+            rgb(d)
+        };
+        add(&stated(7, &tables), true, "pin: JPEGTables UNDEFINED");
+        add(&stated(1, &tables), true, "pin: JPEGTables BYTE");
+        add(&stated(7, &dri_tables), true, "pin: JPEGTables with DRI");
+        let mut no_soi = tables.clone();
+        no_soi[1] = 0xD9;
+        let mut no_eoi = tables.clone();
+        let last = no_eoi.len() - 1;
+        no_eoi[last] = 0xD8;
+        let mut app0 = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00];
+        app0.extend_from_slice(&tables[2..]);
+        let mut sof0 = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x04, 0x00, 0x00];
+        sof0.extend_from_slice(&tables[2..]);
+        let mut overrun = tables.clone();
+        overrun[4..6].copy_from_slice(&0x0400u16.to_be_bytes());
+        let mut short_len = tables.clone();
+        short_len[4..6].copy_from_slice(&1u16.to_be_bytes());
+        let mut garbage = vec![0xFF, 0xD8, 0x00];
+        garbage.extend_from_slice(&tables[2..]);
+        let mut trailing = tables.clone();
+        trailing.push(0);
+        for (png, label) in [
+            (
+                {
+                    let mut d = exif(&[entry(
+                        0x015B,
+                        3,
+                        (tables.len() / 2) as u32,
+                        26u32.to_le_bytes(),
+                    )]);
+                    d.extend_from_slice(&tables);
+                    rgb(d)
+                },
+                "JPEGTables SHORT type",
+            ),
+            (stated(7, &no_soi), "JPEGTables no SOI"),
+            (stated(7, &no_eoi), "JPEGTables no EOI"),
+            (stated(7, &[0xFF, 0xD8, 0xFF, 0xD9]), "JPEGTables no tables"),
+            (stated(7, &app0), "JPEGTables APP0 segment"),
+            (stated(7, &sof0), "JPEGTables SOF0 segment"),
+            (stated(7, &overrun), "JPEGTables segment overrun"),
+            (stated(7, &short_len), "JPEGTables segment length one"),
+            (stated(7, &garbage), "JPEGTables garbage before segment"),
+            (stated(7, &trailing), "JPEGTables trailing byte"),
+        ] {
+            add(&png, false, label);
+        }
+        // Beside a stated Compression: JPEGTables
+        // states compression 7, neither 1 nor 6.
+        for (compression, label) in [
+            (1u16, "JPEGTables beside uncompressed"),
+            (6, "JPEGTables beside interchange JPEG"),
+        ] {
+            let mut d = exif(&[
+                entry(0x0103, 3, 1, sh(compression)),
+                entry(0x015B, 7, tables.len() as u32, 38u32.to_le_bytes()),
+            ]);
+            d.extend_from_slice(&tables);
+            add(&rgb(d), false, label);
+        }
+        // In the Exif IFD: IFD0 ends at 26, the Exif
+        // IFD at 44, the tables past it.
+        let mut d = exif(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())]);
+        d.extend_from_slice(&ifd(&[entry(
+            0x015B,
+            7,
+            tables.len() as u32,
+            44u32.to_le_bytes(),
+        )]));
+        d.extend_from_slice(&tables);
+        add(&rgb(d), false, "JPEGTables in Exif IFD");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf JPEGTables cases wrong: {bad:?}"
+        );
+    }
 }
