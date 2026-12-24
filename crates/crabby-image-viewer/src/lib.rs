@@ -56,6 +56,7 @@
 //! - [`proof18`]: hostile/false-ready depth round 18.
 //! - [`proof19`]: hostile/false-ready depth round 19.
 //! - [`proof20`]: hostile/false-ready depth round 20.
+//! - [`proof21`]: hostile/false-ready depth round 21.
 //! - [`hostile`]: strict structural audit (false-ready /
 //!   hostile-input findings per container) plus the seeded
 //!   mutation/truncation corpus harness over every parser.
@@ -96,6 +97,7 @@ pub mod proof18;
 pub mod proof19;
 pub mod proof2;
 pub mod proof20;
+pub mod proof21;
 pub mod proof3;
 pub mod proof4;
 pub mod proof5;
@@ -134,9 +136,9 @@ pub use filters::{
     resize_image, Filter, Resample,
 };
 pub use formats::{
-    decode_farbfeld, decode_ico, decode_pam, decode_pcx, decode_pfm, decode_qoi, decode_tga,
-    encode_farbfeld, encode_gif, encode_pam, encode_pcx, encode_qoi, encode_tga, is_farbfeld,
-    is_ico, is_pam, is_pcx, is_pfm, is_qoi, is_tga,
+    decode_farbfeld, decode_ico, decode_pam, decode_pbm, decode_pcx, decode_pfm, decode_qoi,
+    decode_tga, encode_farbfeld, encode_gif, encode_pam, encode_pcx, encode_qoi, encode_tga,
+    is_farbfeld, is_ico, is_pam, is_pbm, is_pcx, is_pfm, is_qoi, is_tga,
 };
 pub use gallery::{is_image_path, scan_gallery, scan_gallery_capped, Gallery, MAX_GALLERY};
 pub use hostile::{
@@ -253,6 +255,12 @@ fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
             formats::decode_ico(data)
         } else {
             Err(format!("ICO has no page {}", page.saturating_add(1)))
+        }
+    } else if formats::is_pbm(data) {
+        if page == 0 {
+            formats::decode_pbm(data)
+        } else {
+            Err(format!("PBM has no page {}", page.saturating_add(1)))
         }
     } else if formats::is_pam(data) {
         if page == 0 {

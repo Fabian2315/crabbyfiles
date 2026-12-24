@@ -405,6 +405,12 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32, Option<u16>)> {
 /// claimed from them.
 fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
     let end = data.len();
+    // The declared RIFF size must account for every byte:
+    // scanning past it counts smuggled frames for the
+    // budget, but a size lie is itself audit-invalid and
+    // the player must not play the container.
+    let riff_size = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
+    let riff_mismatch = riff_size.checked_add(8) != Some(end);
     let mut pos = 12usize;
     let (mut frames, mut canvas) = (0usize, None);
     let mut rect_pixels: u64 = 0;
@@ -413,8 +419,10 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
     // Frame rects (x, y, w, h), checked against the canvas
     // at the end (VP8X order is itself part of the check).
     let mut rects: Vec<(u64, u64, u64, u64)> = Vec::new();
-    let mut invalid = false;
+    let mut invalid = riff_mismatch;
     let mut seen_still = false;
+    let mut metadata_after_frame = false;
+    let mut seen_metadata: Vec<[u8; 4]> = Vec::new();
     while pos + 8 <= end {
         let kind = &data[pos..pos + 4];
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
@@ -436,6 +444,11 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
             }
             seen_vp8x = true;
             if len >= 10 {
+                // Reserved flag bits / reserved bytes are
+                // audit errors the player ignored.
+                if body[0] & 0b1100_0001 != 0 || body[1..4].iter().any(|&b| b != 0) {
+                    invalid = true;
+                }
                 vp8x_flags = Some(body[0]);
                 let w = (body[4] as u32 | (body[5] as u32) << 8 | (body[6] as u32) << 16) + 1;
                 let h = (body[7] as u32 | (body[8] as u32) << 8 | (body[9] as u32) << 16) + 1;
@@ -444,6 +457,33 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
         }
         if kind == b"VP8 " || kind == b"VP8L" || kind == b"ALPH" {
             seen_still = true;
+        }
+        // Metadata placement mirrors audit: ICCP precedes
+        // the animation, EXIF/XMP follow all frames, each
+        // at most once; unknown top-level chunks are not
+        // part of an animated WebP the player certifies.
+        match kind {
+            b"VP8X" | b"ANIM" | b"ANMF" | b"VP8 " | b"VP8L" | b"ALPH" => {}
+            b"ICCP" | b"EXIF" | b"XMP " => {
+                let key: [u8; 4] = kind.try_into().unwrap();
+                if seen_metadata.contains(&key) {
+                    invalid = true;
+                }
+                seen_metadata.push(key);
+                if kind == b"ICCP" && (seen_anim || frames > 0) {
+                    invalid = true;
+                }
+                if kind != b"ICCP" && frames > 0 {
+                    metadata_after_frame = true;
+                }
+                if kind != b"ICCP" && frames == 0 && seen_anim {
+                    invalid = true;
+                }
+            }
+            _ => invalid = true,
+        }
+        if kind == b"ANMF" && metadata_after_frame {
+            invalid = true;
         }
         if kind == b"ANIM" {
             if seen_anim || len != 6 || frames > 0 {
@@ -862,6 +902,43 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
                 break;
             }
             _ => {
+                // Ancillary chunks anywhere (not just before
+                // IDAT) must be well-formed: a post-IDAT gAMA
+                // of length 3 or a non-letter chunk type
+                // audited as an error yet played.
+                if !kind.iter().all(|b| b.is_ascii_alphabetic())
+                    || !crate::hostile::png_ancillary_value_ok(kind, chunk)
+                {
+                    return None;
+                }
+                if seen_idat
+                    && matches!(
+                        kind,
+                        b"gAMA"
+                            | b"cHRM"
+                            | b"sRGB"
+                            | b"iCCP"
+                            | b"sBIT"
+                            | b"bKGD"
+                            | b"hIST"
+                            | b"tRNS"
+                            | b"pHYs"
+                            | b"cICP"
+                            | b"mDCv"
+                            | b"cLLI"
+                            | b"eXIf"
+                            | b"sPLT"
+                            | b"oFFs"
+                            | b"pCAL"
+                            | b"sCAL"
+                            | b"sTER"
+                            | b"gIFg"
+                            | b"gIFt"
+                            | b"gIFx"
+                    )
+                {
+                    return None;
+                }
                 if kind == b"PLTE" {
                     if seen_plte || seen_idat {
                         return None;

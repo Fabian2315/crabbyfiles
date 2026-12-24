@@ -789,7 +789,15 @@ impl DuplicateScan {
             // recommended one (most pixels, sharpest,
             // largest, earliest); a forged keeper marked
             // the best photo reclaimable.
-            if group.max_distance > 64 {
+            // A Near claim past the product's scan cap
+            // (the agent clamps distance to 20) cannot
+            // certify itself: the claimed distance doubled
+            // as the near-match threshold below, so two
+            // opposite-hash photos forged at distance 64
+            // counted reclaimable bytes.
+            if group.max_distance > 64
+                || (group.kind == DuplicateKind::Near && group.max_distance > 20)
+            {
                 continue;
             }
             let recommended = members

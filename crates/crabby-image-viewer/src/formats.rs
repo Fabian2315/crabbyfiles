@@ -907,6 +907,21 @@ fn decode_ico_dib(d: &[u8], entry_w: u32, entry_h: u32) -> Result<Image, String>
             }
         }
     }
+    // Sub-byte padding bits inside the final used XOR
+    // byte (1bpp/4bpp widths that do not fill it) are
+    // padding too, not pixels.
+    if bpp < 8 {
+        let bits_used = (w as usize * bpp as usize) % 8;
+        if bits_used != 0 {
+            let pad_mask = (1u8 << (8 - bits_used)) - 1;
+            for y in 0..h as usize {
+                let row = xor_at + y * xor_row;
+                if d.get(row + xor_used - 1).is_some_and(|b| b & pad_mask != 0) {
+                    return Err("ICO: XOR sub-byte padding bits are not zero".into());
+                }
+            }
+        }
+    }
     let palette = |idx: usize| -> Result<u32, String> {
         // An index past the declared palette is corrupt data,
         // not a black pixel: silently substituting black is a
@@ -982,6 +997,17 @@ fn decode_ico_dib(d: &[u8], entry_w: u32, entry_h: u32) -> Result<Image, String>
     }
     if d.len() >= mask_at + mask_row * h as usize {
         let mask_used = (w as usize).div_ceil(8);
+        // AND-mask bits past the width inside the final
+        // used byte are padding, like the row bytes.
+        if w % 8 != 0 {
+            let pad_mask = (1u8 << (8 - (w % 8))) - 1;
+            for y in 0..h as usize {
+                let row = mask_at + y * mask_row;
+                if d[row + mask_used - 1] & pad_mask != 0 {
+                    return Err("ICO: AND mask padding bits are not zero".into());
+                }
+            }
+        }
         if mask_used < mask_row {
             for y in 0..h as usize {
                 let row = mask_at + y * mask_row;
@@ -1000,6 +1026,116 @@ fn decode_ico_dib(d: &[u8], entry_w: u32, entry_h: u32) -> Result<Image, String>
                     out[(y * w + x) as usize] &= 0x00ff_ffff;
                 }
             }
+        }
+    }
+    Ok(Image::new(w, h, out))
+}
+
+// ---------------------------------------------------------------- PBM
+
+pub fn is_pbm(data: &[u8]) -> bool {
+    data.len() >= 3
+        && data[0] == b'P'
+        && matches!(data[1], b'1' | b'4')
+        && data[2].is_ascii_whitespace()
+}
+
+/// Netpbm PBM (P1 plain / P4 raw): 1 = black, 0 = white.
+/// The gallery listed .pbm and format_name recognised the
+/// magic, but no decoder claimed it — every PBM failed to
+/// open. Strict like the other own decoders: exact raster
+/// length, zero pad bits, no trailing payload.
+pub fn decode_pbm(data: &[u8]) -> Result<Image, String> {
+    if !is_pbm(data) {
+        return Err("PBM: bad magic".into());
+    }
+    let binary = data[1] == b'4';
+    let mut pos = 2usize;
+    let next_token = |pos: &mut usize| -> Result<u32, String> {
+        loop {
+            while *pos < data.len() && data[*pos].is_ascii_whitespace() {
+                *pos += 1;
+            }
+            if *pos < data.len() && data[*pos] == b'#' {
+                while *pos < data.len() && data[*pos] != b'\n' {
+                    *pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let start = *pos;
+        while *pos < data.len() && data[*pos].is_ascii_digit() {
+            *pos += 1;
+        }
+        if start == *pos || *pos - start > 10 {
+            return Err("PBM: bad header token".into());
+        }
+        std::str::from_utf8(&data[start..*pos])
+            .unwrap()
+            .parse::<u32>()
+            .map_err(|_| "PBM: bad header token".to_string())
+    };
+    let w = next_token(&mut pos)?;
+    let h = next_token(&mut pos)?;
+    let n = check_dims(w, h, "PBM")?;
+    // Allocate only after the raster proves its length:
+    // a 100M-pixel claim over a tiny file must not
+    // materialise the pixel buffer first.
+    let mut out: Vec<u32> = Vec::new();
+    if binary {
+        // Exactly one whitespace separator before the raster.
+        if pos >= data.len() || !data[pos].is_ascii_whitespace() {
+            return Err("PBM: missing raster separator".into());
+        }
+        let raster = &data[pos + 1..];
+        let row = (w as usize).div_ceil(8);
+        if raster.len() != row * h as usize {
+            return Err("PBM: raster length disagrees with geometry".into());
+        }
+        if w % 8 != 0 {
+            let pad_mask = (1u8 << (8 - (w % 8))) - 1;
+            for y in 0..h as usize {
+                if raster[y * row + row - 1] & pad_mask != 0 {
+                    return Err("PBM: row padding bits are not zero".into());
+                }
+            }
+        }
+        out = vec![0u32; n];
+        for y in 0..h {
+            for x in 0..w {
+                let byte = raster[y as usize * row + x as usize / 8];
+                let black = (byte >> (7 - x % 8)) & 1 == 1;
+                out[(y * w + x) as usize] = if black { 0xFF00_0000 } else { 0xFFFF_FFFF };
+            }
+        }
+    } else {
+        // Push as samples arrive (bounded by input size),
+        // never pre-size from the claimed geometry.
+        out.reserve(n.min(data.len()));
+        let mut count = 0usize;
+        while pos < data.len() {
+            let b = data[pos];
+            pos += 1;
+            match b {
+                b'0' | b'1' => {
+                    if count >= n {
+                        return Err("PBM: more samples than geometry".into());
+                    }
+                    out.push(if b == b'1' { 0xFF00_0000 } else { 0xFFFF_FFFF });
+                    count += 1;
+                }
+                b'#' => {
+                    while pos < data.len() && data[pos] != b'\n' {
+                        pos += 1;
+                    }
+                }
+                _ if b.is_ascii_whitespace() => {}
+                _ => return Err("PBM: sample is not 0/1".into()),
+            }
+        }
+        if count != n {
+            return Err("PBM: fewer samples than geometry".into());
         }
     }
     Ok(Image::new(w, h, out))

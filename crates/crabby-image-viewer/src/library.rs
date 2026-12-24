@@ -207,6 +207,9 @@ pub struct PhotoLibrary {
     /// not quadratic in catalog size (the agent Favorites
     /// path inserts the whole gallery, then applies).
     path_index: HashMap<PathBuf, usize>,
+    /// Live photo ids, so insert's unused-id check is
+    /// O(1) instead of a full scan per insert.
+    id_index: std::collections::HashSet<u64>,
     /// `get_mut` may have mutated a path/id: the index is
     /// rebuilt before the next insert/apply trusts it.
     index_dirty: bool,
@@ -262,6 +265,7 @@ impl PhotoLibrary {
             user_albums: Vec::new(),
             next_id: 1,
             path_index: HashMap::new(),
+            id_index: Default::default(),
             index_dirty: false,
         }
     }
@@ -306,10 +310,13 @@ impl PhotoLibrary {
             // last-wins collect made insert() return the
             // mutated duplicate's id for the original.
             let mut index = std::collections::HashMap::with_capacity(self.photos.len());
+            let mut ids = std::collections::HashSet::with_capacity(self.photos.len());
             for (i, p) in self.photos.iter().enumerate() {
                 index.entry(normalized_path(&p.path)).or_insert(i);
+                ids.insert(p.id);
             }
             self.path_index = index;
+            self.id_index = ids;
             self.index_dirty = false;
         }
     }
@@ -329,7 +336,7 @@ impl PhotoLibrary {
         // A forged id (via get_mut) must not be reissued:
         // two photos sharing an id made get/remove hit
         // both or the wrong one.
-        while self.photos.iter().any(|p| p.id == self.next_id) {
+        while self.id_index.contains(&self.next_id) {
             if self.next_id == u64::MAX {
                 return 0;
             }
@@ -356,6 +363,7 @@ impl PhotoLibrary {
             .take(MAX_PHOTO_TAGS)
             .collect();
         let id = photo.id;
+        self.id_index.insert(id);
         self.path_index
             .insert(normalized_path(&photo.path), self.photos.len());
         self.photos.push(photo);
@@ -366,6 +374,7 @@ impl PhotoLibrary {
         let before = self.photos.len();
         self.photos.retain(|p| p.id != id);
         if self.photos.len() != before {
+            self.id_index.remove(&id);
             self.path_index = self
                 .photos
                 .iter()
@@ -927,10 +936,13 @@ impl PhotoLibrary {
                 .chars()
                 .filter(|c| !is_forbidden_text_char(*c))
                 .collect();
+            // Trim: "Coast" and "Coast " folders produced
+            // visually identical album names, and
+            // "Favorites " evaded reserved qualification.
             if cleaned.trim().is_empty() {
                 "Library".to_string()
             } else {
-                cleaned
+                cleaned.trim().to_string()
             }
         };
         let mut reserved: std::collections::HashSet<String> =
@@ -1029,11 +1041,11 @@ impl PhotoLibrary {
         // two albums sharing one name.
         let mut seen_names: std::collections::HashSet<String> = Default::default();
         for album in &mut albums {
-            if !seen_names.insert(album.name.to_lowercase()) {
+            if !seen_names.insert(album.name.trim().to_lowercase()) {
                 let mut n = 2usize;
                 loop {
-                    let candidate = format!("{} ({n})", album.name);
-                    if seen_names.insert(candidate.to_lowercase()) {
+                    let candidate = format!("{} ({n})", album.name.trim());
+                    if seen_names.insert(candidate.trim().to_lowercase()) {
                         album.name = candidate;
                         break;
                     }
@@ -1076,73 +1088,70 @@ impl PhotoLibrary {
                 .chars()
                 .filter(|c| !is_forbidden_text_char(*c))
                 .collect();
+            // Trim: "Coast" and "Coast " folders produced
+            // visually identical album names, and
+            // "Favorites " evaded reserved qualification.
             if cleaned.trim().is_empty() {
                 "Library".to_string()
             } else {
-                cleaned
+                cleaned.trim().to_string()
             }
         };
+        // Precompute the month/user name sets once: the
+        // per-folder loop scanned every photo (format! +
+        // to_lowercase each) and every user album, making
+        // one create_album folders x photos.
+        let name_lower = name.to_lowercase();
+        let mut month_names: std::collections::HashSet<String> = Default::default();
+        for p in &self.photos {
+            if p.taken_secs > 0 {
+                let (year, month) = year_month(p.taken_secs);
+                month_names.insert(format!("{} {}", month_name(month), year).to_lowercase());
+            }
+        }
+        let user_names: std::collections::HashSet<String> = self
+            .user_albums
+            .iter()
+            .map(|a| a.name.trim().to_lowercase())
+            .collect();
+        let bases: Vec<(PathBuf, String)> = folders
+            .into_keys()
+            .map(|parent| {
+                let base = clean_name(
+                    &parent
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Library".to_string()),
+                );
+                (parent, base)
+            })
+            .collect();
         let mut basename_counts: HashMap<String, usize> = HashMap::new();
-        for parent in folders.keys() {
-            let base = clean_name(
-                &parent
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Library".to_string()),
-            );
+        for (_, base) in &bases {
             *basename_counts.entry(base.to_lowercase()).or_default() += 1;
         }
-        for parent in folders.keys() {
-            let base = clean_name(
-                &parent
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Library".to_string()),
-            );
+        for (parent, base) in &bases {
+            let base_lower = base.to_lowercase();
             // Mirror albums(): reserved smart/month/user
             // names also force qualification.
             let reserved_base = ["all photos", "favorites", "top rated", "undated"]
-                .contains(&base.to_lowercase().as_str())
-                || self
-                    .user_albums
-                    .iter()
-                    .any(|a| a.name.trim().to_lowercase() == base.to_lowercase())
-                || self.photos.iter().any(|p| {
-                    p.taken_secs > 0 && {
-                        let (year, month) = year_month(p.taken_secs);
-                        format!("{} {}", month_name(month), year).to_lowercase()
-                            == base.to_lowercase()
-                    }
-                });
-            let qualified = if basename_counts
-                .get(&base.to_lowercase())
-                .copied()
-                .unwrap_or(0)
-                > 1
-                || reserved_base
-            {
-                format!("{base} ({})", clean_name(&parent.display().to_string()))
-            } else {
-                base.clone()
-            };
-            if base.to_lowercase() == name.to_lowercase()
-                || qualified.to_lowercase() == name.to_lowercase()
-            {
+                .contains(&base_lower.as_str())
+                || user_names.contains(&base_lower)
+                || month_names.contains(&base_lower);
+            let qualified =
+                if basename_counts.get(&base_lower).copied().unwrap_or(0) > 1 || reserved_base {
+                    format!("{base} ({})", clean_name(&parent.display().to_string()))
+                } else {
+                    base.clone()
+                };
+            if base_lower == name_lower || qualified.to_lowercase() == name_lower {
                 return true;
             }
         }
         // Month albums exist only for dated photos; a
         // pre-1970 photo is Undated, so its civil month
         // name is not reserved.
-        self.photos.iter().any(|p| {
-            if p.taken_secs > 0 {
-                let (year, month) = year_month(p.taken_secs);
-                if format!("{} {}", month_name(month), year).to_lowercase() == name.to_lowercase() {
-                    return true;
-                }
-            }
-            false
-        })
+        month_names.contains(&name_lower)
     }
 
     /// Create a user album; duplicate names (case-insensitive) are

@@ -26,20 +26,29 @@ impl Recents {
         // a unique entry behind twelve copies of one path.
         // Identity is the library's lexical normalisation,
         // so `sub/../a.jpg` is the same recent as `a.jpg`.
-        let mut seen: Vec<PathBuf> = Vec::new();
+        // Raw-spelling duplicates short-circuit before
+        // normalisation allocates per forged copy; the
+        // recorded path's identity is computed once.
+        let path_identity = crate::library::normalized_path(&path);
+        let mut seen: std::collections::HashSet<PathBuf> = Default::default();
         let mut kept: Vec<PathBuf> = Vec::new();
         for p in self.paths.drain(..) {
             if kept.len() >= MAX_RECENTS {
                 break;
             }
-            if p.as_os_str().is_empty() {
+            // Exact copies of a kept/recorded path skip
+            // normalisation (kept is capped at MAX_RECENTS,
+            // so this stays a tiny memcmp loop).
+            if p.as_os_str().is_empty()
+                || p.as_os_str() == path.as_os_str()
+                || kept.iter().any(|k| k.as_os_str() == p.as_os_str())
+            {
                 continue;
             }
             let identity = crate::library::normalized_path(&p);
-            if identity == crate::library::normalized_path(&path) || seen.contains(&identity) {
+            if identity == path_identity || !seen.insert(identity) {
                 continue;
             }
-            seen.push(identity);
             kept.push(p);
         }
         self.paths = kept;
@@ -50,6 +59,7 @@ impl Recents {
     pub fn to_text(&self) -> String {
         let mut out = String::from("# Crabby Image Viewer recent photos\n");
         let mut written: Vec<PathBuf> = Vec::new();
+        let mut written_raw: Vec<&std::path::Path> = Vec::new();
         for p in self.paths.iter() {
             if written.len() >= MAX_RECENTS {
                 break;
@@ -67,6 +77,7 @@ impl Recents {
             // escaped form is never shorter than the raw
             // path, so past the load cap it cannot fit.
             if p.as_os_str().is_empty()
+                || written_raw.iter().any(|w| w.as_os_str() == p.as_os_str())
                 || p.as_os_str().len() as u64 > crate::safeio::MAX_PREFS_BYTES
                 || written.contains(&crate::library::normalized_path(p))
             {
@@ -160,6 +171,7 @@ impl Recents {
                 continue;
             }
             written.push(crate::library::normalized_path(p));
+            written_raw.push(p.as_path());
         }
         out
     }

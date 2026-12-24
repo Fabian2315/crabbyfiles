@@ -431,7 +431,8 @@ impl EditStack {
     }
 
     /// Render-canonical form: both flips compose to a
-    /// half turn, sub-threshold straighten is skipped
+    /// half turn, flip_v folds to flip_h + half turn,
+    /// sub-threshold straighten is skipped
     /// by render. Stored stack is untouched (the
     /// panel's flip toggles are user state).
     pub(crate) fn canonical(self) -> Self {
@@ -439,6 +440,13 @@ impl EditStack {
         if c.flip_h && c.flip_v {
             c.quarter_turns = (c.quarter_turns + 2) % 4;
             c.flip_h = false;
+            c.flip_v = false;
+        } else if c.flip_v {
+            // Dihedral equivalence: flip_v after the turns
+            // is flip_h after a half-turn more ((1,flip_h)
+            // and (3,flip_v) render pixel-identically).
+            c.quarter_turns = (c.quarter_turns + 2) % 4;
+            c.flip_h = true;
             c.flip_v = false;
         }
         if c.straighten_deg.abs() <= 0.001 {
@@ -849,7 +857,11 @@ impl EditHistory {
     }
 
     pub fn commit_from(&mut self, label: impl Into<String>, start: EditStack) -> bool {
-        if self.current == start.clamped() {
+        // Semantic no-op drag (render-identity end state)
+        // records nothing, like apply_with_filter; the
+        // redo future still clears — the drag branched.
+        if EditStack::render_equivalent(self.current, start) {
+            self.future.clear();
             return false;
         }
         self.past.push((
@@ -1482,8 +1494,12 @@ fn export_candidate(desired: &Path, n: u32) -> PathBuf {
     // exceeded 255 bytes (ENAMETOOLONG), defeating the
     // stem cap. 32 bytes matches the agent copy namer.
     let ext_bytes = ext_bytes.map(|mut e| {
+        let was_utf8 = std::str::from_utf8(&e).is_ok();
         e.truncate(32);
-        if std::str::from_utf8(&e).is_err() {
+        // Only repair a split UTF-8 sequence; a genuinely
+        // non-UTF8 extension survives byte-exact (popping
+        // until valid erased it: photo.\xffjpg -> photo.).
+        if was_utf8 {
             while std::str::from_utf8(&e).is_err() && !e.is_empty() {
                 e.pop();
             }

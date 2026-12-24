@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 /// absent: listing a file we cannot decode would be a broken
 /// promise in the filmstrip.
 pub const IMAGE_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ppm", "pgm", "pbm", "tif", "tiff", "svg", "qoi",
-    "tga", "icb", "vda", "vst", "ico", "cur", "pam", "pfm", "ff", "pcx",
+    "png", "jpg", "jpeg", "jfif", "gif", "webp", "bmp", "ppm", "pgm", "pbm", "pnm", "tif", "tiff",
+    "svg", "qoi", "tga", "icb", "vda", "vst", "ico", "cur", "pam", "pfm", "ff", "pcx",
 ];
 
 pub fn is_image_path(path: &Path) -> bool {
@@ -282,11 +282,18 @@ impl Gallery {
     /// must not navigate them as distinct stops, the
     /// same filtering `new` applies.
     fn effective(&self) -> Vec<&Path> {
+        // Raw-spelling duplicates short-circuit before
+        // normalized_path allocates: a duplicate-heavy
+        // forged vec paid a PathBuf allocation + hash
+        // per duplicate on every accessor.
         let mut seen: std::collections::HashSet<PathBuf> = Default::default();
+        let mut seen_raw: std::collections::HashSet<&Path> = Default::default();
         self.paths
             .iter()
             .filter(|p| {
-                !p.as_os_str().is_empty() && seen.insert(crate::library::normalized_path(p))
+                !p.as_os_str().is_empty()
+                    && seen_raw.insert(p.as_path())
+                    && seen.insert(crate::library::normalized_path(p))
             })
             .map(|p| p.as_path())
             .collect()
@@ -317,36 +324,50 @@ impl Gallery {
         }
     }
     pub(crate) fn effective_paths(&self) -> Vec<PathBuf> {
+        self.effective_paths_and_current().0
+    }
+    /// Effective paths and the selected position in them,
+    /// from one effective pass: list/health/view verbs
+    /// each rebuilt the deduped list two-three times,
+    /// rescanning a duplicate-heavy forged vec per call.
+    pub(crate) fn effective_paths_and_current(&self) -> (Vec<PathBuf>, usize) {
         let paths = self.effective();
-        if paths.len() <= MAX_GALLERY {
-            return paths.iter().map(|p| p.to_path_buf()).collect();
+        if paths.is_empty() {
+            return (Vec::new(), 0);
         }
-        let selected = self.selected().map(|p| crate::library::normalized_path(p));
-        let selected_pos = selected.as_ref().and_then(|sel| {
-            paths
-                .iter()
-                .position(|p| crate::library::normalized_path(p) == *sel)
-        });
+        let selected: &Path = match self
+            .paths
+            .get(self.index)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            Some(p) => p.as_path(),
+            None => paths[self.index % paths.len()],
+        };
+        let sel = crate::library::normalized_path(selected);
+        let selected_pos = paths
+            .iter()
+            .position(|p| crate::library::normalized_path(p) == sel)
+            .unwrap_or(0);
+        if paths.len() <= MAX_GALLERY {
+            return (
+                paths.iter().map(|p| p.to_path_buf()).collect(),
+                selected_pos,
+            );
+        }
         let mut out: Vec<PathBuf> = paths[..MAX_GALLERY]
             .iter()
             .map(|p| p.to_path_buf())
             .collect();
-        if selected_pos.is_some_and(|pos| pos >= MAX_GALLERY) {
+        if selected_pos >= MAX_GALLERY {
             out.truncate(MAX_GALLERY - 1);
-            out.push(paths[selected_pos.unwrap()].to_path_buf());
+            out.push(paths[selected_pos].to_path_buf());
+            return (out, MAX_GALLERY - 1);
         }
-        out
+        (out, selected_pos)
     }
     /// Position of the selected photo in effective_paths.
     pub(crate) fn current_pos(&self) -> usize {
-        let Some(selected) = self.selected() else {
-            return 0;
-        };
-        let sel = crate::library::normalized_path(selected);
-        self.effective_paths()
-            .iter()
-            .position(|p| crate::library::normalized_path(p) == sel)
-            .unwrap_or(0)
+        self.effective_paths_and_current().1
     }
     /// Rewrite forged state to the effective gallery so
     /// index-based mutation lands on the listed photo.
@@ -370,7 +391,9 @@ impl Gallery {
         self.effective_paths().len()
     }
     pub fn is_empty(&self) -> bool {
-        self.effective().is_empty()
+        // Early exit: effective() normalises/hashes the
+        // whole forged vec to answer a yes/no question.
+        !self.paths.iter().any(|p| !p.as_os_str().is_empty())
     }
     pub fn current(&self) -> Option<&Path> {
         // index is a public field: a forged value must

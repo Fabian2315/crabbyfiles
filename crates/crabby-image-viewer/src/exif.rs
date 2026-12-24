@@ -107,7 +107,7 @@ pub fn format_name(data: &[u8]) -> &'static str {
 /// SVG is XML: an `<svg` root (optionally after a BOM,
 /// whitespace, XML prolog, comments or doctype), not any
 /// HTML page that embeds one.
-fn is_svg(data: &[u8]) -> bool {
+pub(crate) fn is_svg(data: &[u8]) -> bool {
     let head = &data[..data.len().min(4096)];
     let text = String::from_utf8_lossy(head);
     let mut rest = text.trim_start_matches('\u{FEFF}').trim_start();
@@ -168,7 +168,7 @@ fn is_svg(data: &[u8]) -> bool {
 }
 
 pub fn human_bytes(n: u64) -> String {
-    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB", "PB"];
+    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB", "PB", "EB"];
     let mut v = n as f64;
     let mut u = 0;
     while v >= 1024.0 && u < UNITS.len() - 1 {
@@ -487,13 +487,19 @@ impl<'a> Tiff<'a> {
         // Slice-cap before allocating: only the first bytes can
         // survive the field cap in push().
         let bytes = self.value_bytes(entry, ty, count)?;
-        // An interior NUL ends the string: filtering it
-        // out concatenated the smuggled tail onto the
-        // field ("CC-1\0GPS" read as "CC-1GPS").
-        let bytes = match bytes.iter().position(|&b| b == 0) {
-            Some(end) => &bytes[..end],
-            None => bytes,
+        // ASCII is NUL-terminated; only NUL padding may
+        // follow the terminator. A nonzero tail or a
+        // missing terminator voids the field instead of
+        // reporting the truncated prefix ("Canon\0JUNK"
+        // read as Camera make = Canon; audit errors
+        // tiff-bad-ascii-value on both shapes).
+        let Some(end) = bytes.iter().position(|&b| b == 0) else {
+            return None;
         };
+        if bytes[end..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        let bytes = &bytes[..end];
         let bytes = &bytes[..bytes.len().min(MAX_FIELD_CHARS * 4)];
         Some(
             String::from_utf8_lossy(bytes)
@@ -656,6 +662,7 @@ impl<'a> Tiff<'a> {
             return ranges;
         };
         let mut queue = vec![ifd0];
+        let mut queued: std::collections::HashSet<usize> = [ifd0].into_iter().collect();
         let mut visited = std::collections::HashSet::new();
         while let Some(ifd) = queue.pop() {
             if ifd < if self.big { 16 } else { 8 }
@@ -726,7 +733,12 @@ impl<'a> Tiff<'a> {
                         _ => self.u64(at + j * 8).and_then(|v| usize::try_from(v).ok()),
                     };
                     if let Some(v) = v.filter(|&v| v != 0) {
-                        queue.push(v);
+                        // Dedupe queue pushes: 512 pointer
+                        // entries x 64 targets each queued
+                        // the same directories repeatedly.
+                        if queued.insert(v) {
+                            queue.push(v);
+                        }
                     }
                 }
             }
@@ -737,7 +749,9 @@ impl<'a> Tiff<'a> {
                 self.u32(next_at).map(|v| v as usize)
             };
             if let Some(next) = next.filter(|&v| v != 0) {
-                queue.push(next);
+                if queued.insert(next) {
+                    queue.push(next);
+                }
             }
         }
         ranges
@@ -782,6 +796,11 @@ impl<'a> Tiff<'a> {
         if ifd_end > self.data.len() {
             return out;
         }
+        // Directory ranges are computed once per entries()
+        // call, not per external-value entry: the walk is
+        // up to 64 IFDs x 512 entries, and recomputing it
+        // per entry made EXIF parsing quadratic.
+        let mut ranges: Option<Vec<(usize, usize)>> = None;
         for i in 0..count {
             let e = ifd + header_size + i * entry_size;
             let (tag, ty, count) = if self.big {
@@ -819,9 +838,12 @@ impl<'a> Tiff<'a> {
                         Some(off)
                             if off < header_len
                                 || (off < ifd_end && off.saturating_add(total) > ifd)
-                                || self.directory_ranges().iter().any(|&(ds, de)| {
-                                    off < de && ds < off.saturating_add(total)
-                                }) =>
+                                || ranges
+                                    .get_or_insert_with(|| self.directory_ranges())
+                                    .iter()
+                                    .any(|&(ds, de)| {
+                                        off < de && ds < off.saturating_add(total)
+                                    }) =>
                         {
                             continue;
                         }
