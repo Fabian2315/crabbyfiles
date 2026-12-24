@@ -70,12 +70,13 @@ impl Leap33Dialog {
 
 pub(crate) fn leap33_door_rects(app: &App, l: &Layout) -> [Rect; 4] {
     let above = leap32_door_rects(app, l);
-    let y = above[0].bottom() + 3.0;
+    let m = sidebar_metrics(app, l);
+    let y = above[0].bottom() + m.mini_gap;
     [
-        Rect::new(above[0].x(), y, above[0].width(), 17.0),
-        Rect::new(above[1].x(), y, above[1].width(), 17.0),
-        Rect::new(above[2].x(), y, above[2].width(), 17.0),
-        Rect::new(above[3].x(), y, above[3].width(), 17.0),
+        Rect::new(above[0].x(), y, above[0].width(), m.mini_h),
+        Rect::new(above[1].x(), y, above[1].width(), m.mini_h),
+        Rect::new(above[2].x(), y, above[2].width(), m.mini_h),
+        Rect::new(above[3].x(), y, above[3].width(), m.mini_h),
     ]
 }
 
@@ -100,7 +101,7 @@ pub(crate) fn draw_leap33_doors(app: &App, text: &Text, p: &mut Painter, l: &Lay
             p,
             &text.fit(app.t(key), 9.5, btn.width() - 4.0),
             btn.center().x,
-            btn.y() + 12.0,
+            btn.y() + btn.height() - 5.0,
             9.5,
             NAVY_TEXT,
         );

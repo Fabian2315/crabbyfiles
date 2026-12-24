@@ -7,6 +7,19 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail: sidebar overlap fix (#991)
+
+- Sidebar layout now interpolates roomy/compact/minimum metrics
+  from the available height, reserves a bottom band for the
+  rules/outbox summary, and anchors the tool stack below the
+  last folder row, so Spam/Trash no longer overlap Smart
+  folders/OpenPGP keys and the summary no longer crosses the
+  bottom door row at the default 1240x780 size (100%/125%/150%,
+  all themes). Folder rows window around the selection when
+  there are too many to fit. Regression tests assert pairwise
+  non-overlap of every sidebar surface. Native X11 re-capture
+  at 125%/150% still owed (see docs/TESTING_BACKLOG.md).
+
 ### Paint: fractional-scale screenshot QA (#777)
 
 - Add Light, Dark and Glass captures of the demo artwork at 125% and
