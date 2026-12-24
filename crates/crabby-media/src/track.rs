@@ -1297,8 +1297,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// length in IFD1 under Compression 6 naming a JPEG
 /// stream inside the profile, or StripOffsets with
 /// matching StripByteCounts naming strip data inside
-/// the profile in whichever IFD states the pair,
-/// never both; GPS
+/// the profile in whichever IFD states the pair, or
+/// TileOffsets with matching TileByteCounts naming
+/// tile data likewise under a whole TileWidth/
+/// TileLength geometry, never more than one layout;
+/// GPS
 /// references pair with their values (latitude,
 /// longitude, altitude, speed, track, image
 /// direction, and destination latitude, longitude,
@@ -1370,6 +1373,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // Pair state for this IFD.
         let mut strip_offsets: Option<Vec<u32>> = None;
         let mut strip_counts: Option<Vec<u32>> = None;
+        let mut tile_offsets: Option<Vec<u32>> = None;
+        let mut tile_counts: Option<Vec<u32>> = None;
+        let (mut tile_width, mut tile_length) = (false, false);
         let mut jpeg_offset: Option<u32> = None;
         let mut jpeg_length: Option<u32> = None;
         let mut compression: Option<u16> = None;
@@ -1509,6 +1515,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x013C
                     | 0x013E
                     | 0x013F
+                    | 0x0142
+                    | 0x0143
+                    | 0x0144
+                    | 0x0145
                     | 0x0152
                     | 0x0201
                     | 0x0202
@@ -1748,6 +1758,30 @@ fn png_exif_exact(data: &[u8]) -> bool {
                             u128::from(pair[0].0) * u128::from(pair[1].1)
                                 < u128::from(pair[1].0) * u128::from(pair[0].1)
                         })
+                }
+                0x0142 => {
+                    tile_width = true;
+                    dim(ty, n, value)
+                }
+                0x0143 => {
+                    tile_length = true;
+                    dim(ty, n, value)
+                }
+                0x0144 => {
+                    tile_offsets = Some(match ty {
+                        3 => shorts(value).iter().map(|v| u32::from(*v)).collect(),
+                        4 => longs(value),
+                        _ => return false,
+                    });
+                    true
+                }
+                0x0145 => {
+                    tile_counts = Some(match ty {
+                        3 => shorts(value).iter().map(|v| u32::from(*v)).collect(),
+                        4 => longs(value),
+                        _ => return false,
+                    });
+                    true
                 }
                 0x0152 => {
                     extra_count = Some(n);
@@ -2291,6 +2325,37 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     return false;
                 }
                 value_ranges.push((offset, offset + length));
+            }
+            _ => return false,
+        }
+        // Tile geometry is whole or absent, and the
+        // tile pair states tile data under it in
+        // whichever IFD states the pair, as strips do;
+        // strip, tile, and JPEG layouts never combine.
+        if tile_width != tile_length {
+            return false;
+        }
+        match (&tile_offsets, &tile_counts) {
+            (None, None) => {}
+            (Some(offsets), Some(counts)) => {
+                if !tile_width
+                    || offsets.len() != counts.len()
+                    || counts.iter().any(|c| *c == 0)
+                    || strip_offsets.is_some()
+                    || jpeg_offset.is_some()
+                {
+                    return false;
+                }
+                for (offset, count) in offsets.iter().zip(counts) {
+                    let (offset, count) = (*offset as usize, *count as usize);
+                    if offset < 8
+                        || offset % 2 != 0
+                        || offset.checked_add(count).is_none_or(|e| e > data.len())
+                    {
+                        return false;
+                    }
+                    value_ranges.push((offset, offset + count));
+                }
             }
             _ => return false,
         }
@@ -3684,7 +3749,12 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// `rcs2` set with its channel/measurement-count
 /// header; the internals of those four, including
 /// `resp` measurement signatures, are not
-/// confirmable here and stay unpinned). Tags without
+/// confirmable here and stay unpinned). `crdi` is a
+/// `text` element, `meta` a `dict` element (its
+/// dictionary internals stay unpinned), `ps2i` a
+/// `sig` element (its values stay unpinned), and
+/// `ps2s`/`psd0`..=`psd3` are `data` elements whose
+/// flag states ASCII (0) or binary (1) data. Tags without
 /// a fixed form here (private tags) are opaque and
 /// need only a trailing-space-padded element type
 /// signature; no form is claimed for them.
@@ -4549,6 +4619,26 @@ fn icc_tag_element_exact(
             // internals are not confirmable here and
             // stay unpinned.
             kind == sig
+        }
+        b"crdi" => kind == b"text" && text_exact(element),
+        b"meta" => {
+            // Metadata tag: a dict element; its
+            // dictionary internals are not confirmable
+            // here and stay unpinned.
+            kind == b"dict"
+        }
+        b"ps2i" => {
+            // PostScript rendering intent: a sig
+            // element of exactly one value; its values
+            // are not confirmable here and stay
+            // unpinned.
+            kind == b"sig " && element.len() == 12
+        }
+        b"ps2s" | b"psd0" | b"psd1" | b"psd2" | b"psd3" => {
+            // PostScript CSA/CRD tags: data elements
+            // whose flag states ASCII (0) or binary
+            // (1) data before the payload.
+            kind == b"data" && element.len() >= 12 && u32_at(8) <= 1
         }
         // Any other tag (private tags included) is
         // opaque beyond a trailing-space-padded
@@ -26276,5 +26366,410 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "PNG eXIf strip range cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof252_heif_icc_remaining_fixed_tag_forms() {
+        // The remaining fixed ICC tags state their
+        // element type, as resp/devs/scrn/bfd do
+        // (proof246): crdi is a text element, as targ
+        // is; meta is a dict element (its dictionary
+        // internals stay unpinned, as devs internals
+        // do); ps2i is a sig element (its rendering-
+        // intent values stay unpinned here); ps2s and
+        // psd0..=psd3 are data elements stating a data
+        // flag of 0 (ASCII) or 1 (binary) before their
+        // payload. No other element type states these
+        // tags.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let elem = |kind: &[u8; 4], payload: &[u8]| {
+            let mut e = kind.to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(payload);
+            e
+        };
+        let data = |flag: u32| {
+            let mut payload = flag.to_be_bytes().to_vec();
+            payload.extend_from_slice(b"ps");
+            elem(b"data", &payload)
+        };
+        // Pins: each tag in its stated element form.
+        add(
+            &extra(b"crdi", elem(b"text", b"crd\0")),
+            true,
+            "pin: crdi text element",
+        );
+        add(
+            &extra(b"meta", elem(b"dict", &[0; 4])),
+            true,
+            "pin: meta dict element",
+        );
+        add(
+            &extra(b"ps2i", elem(b"sig ", b"perc")),
+            true,
+            "pin: ps2i sig element",
+        );
+        add(&extra(b"ps2s", data(0)), true, "pin: ps2s data ASCII");
+        add(&extra(b"psd0", data(1)), true, "pin: psd0 data binary");
+        add(&extra(b"psd3", data(0)), true, "pin: psd3 data ASCII");
+        // crdi: text only, NUL-terminated, as targ.
+        add(&extra(b"crdi", p234_mluc()), false, "crdi mluc element");
+        add(
+            &extra(b"crdi", elem(b"text", b"crd")),
+            false,
+            "crdi text no terminator",
+        );
+        add(
+            &extra(b"crdi", elem(b"sig ", b"crd ")),
+            false,
+            "crdi sig element",
+        );
+        // meta: dict only.
+        add(
+            &extra(b"meta", elem(b"text", b"meta\0")),
+            false,
+            "meta text element",
+        );
+        add(
+            &extra(b"meta", elem(b"zzzz", &[0; 4])),
+            false,
+            "meta unknown element type",
+        );
+        // ps2i: a sig element of exactly one value.
+        add(
+            &extra(b"ps2i", elem(b"text", b"perc\0")),
+            false,
+            "ps2i text element",
+        );
+        add(
+            &extra(b"ps2i", elem(b"sig ", b"perc\0\0\0\0")),
+            false,
+            "ps2i sig trailing bytes",
+        );
+        add(
+            &extra(b"ps2i", elem(b"sig ", &[])),
+            false,
+            "ps2i sig no value",
+        );
+        // ps2s/psd0..=psd3: data elements whose flag
+        // states ASCII (0) or binary (1).
+        add(
+            &extra(b"ps2s", elem(b"text", b"ps\0")),
+            false,
+            "ps2s text element",
+        );
+        add(&extra(b"ps2s", data(2)), false, "ps2s data flag 2");
+        add(
+            &extra(b"ps2s", elem(b"data", &[])),
+            false,
+            "ps2s data no flag",
+        );
+        add(&extra(b"psd1", data(999)), false, "psd1 data flag 999");
+        add(
+            &extra(b"psd2", elem(b"sig ", b"psd2")),
+            false,
+            "psd2 sig element",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC remaining fixed-tag cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof252_png_exif_tile_pair_ranges() {
+        // TileOffsets/TileByteCounts are the tile
+        // layout's blob pair, as StripOffsets/
+        // StripByteCounts are the strip layout's
+        // (proof251): SHORT-or-LONG forms, stated
+        // together with matching nonzero counts,
+        // naming tile data inside the profile in
+        // whichever IFD states the pair, under a whole
+        // TileWidth/TileLength geometry (positive
+        // SHORT-or-LONG dimensions, both or neither;
+        // tile offsets without tile dimensions state
+        // no layout). Strip and tile layouts are
+        // mutually exclusive, as the JPEG thumbnail
+        // pair and strips already are. Tile dimensions
+        // alone state geometry without data here and
+        // stay pinned valid; whether tile counts must
+        // cover a stated image size stays unpinned.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        // Whole tile layout in IFD0: 4 entries end at 62.
+        let tiled = |width: Vec<u8>, length: Vec<u8>, offset: u32, count: u32, extra: &[u8]| {
+            rgb(exif(
+                ifd(
+                    &[
+                        width,
+                        length,
+                        entry(0x0144, 4, 1, lg(offset)),
+                        entry(0x0145, 4, 1, lg(count)),
+                    ],
+                    0,
+                ),
+                extra,
+            ))
+        };
+        let dims = || (entry(0x0142, 4, 1, lg(16)), entry(0x0143, 4, 1, lg(16)));
+        let (w, l) = dims();
+        add(
+            &tiled(w, l, 62, 4, &[1, 2, 3, 4]),
+            true,
+            "pin: IFD0 tile layout inside",
+        );
+        let (w, l) = dims();
+        add(
+            &rgb(exif(ifd(&[w, l], 0), &[])),
+            true,
+            "pin: tile dimensions alone",
+        );
+        // SHORT forms, as strips state.
+        add(
+            &rgb(exif(
+                ifd(
+                    &[
+                        entry(0x0142, 3, 1, sh(16)),
+                        entry(0x0143, 3, 1, sh(16)),
+                        entry(0x0144, 3, 1, sh(62)),
+                        entry(0x0145, 3, 1, sh(4)),
+                    ],
+                    0,
+                ),
+                &[1, 2, 3, 4],
+            )),
+            true,
+            "pin: tile layout SHORT forms",
+        );
+        // Pair/geometry stated whole.
+        add(
+            &rgb(exif(
+                ifd(
+                    &[entry(0x0144, 4, 1, lg(38)), entry(0x0145, 4, 1, lg(4))],
+                    0,
+                ),
+                &[1, 2, 3, 4],
+            )),
+            false,
+            "tile pair without dimensions",
+        );
+        add(
+            &rgb(exif(
+                ifd(
+                    &[
+                        entry(0x0142, 4, 1, lg(16)),
+                        entry(0x0144, 4, 1, lg(50)),
+                        entry(0x0145, 4, 1, lg(4)),
+                    ],
+                    0,
+                ),
+                &[1, 2, 3, 4],
+            )),
+            false,
+            "TileWidth without TileLength",
+        );
+        add(
+            &rgb(exif(
+                ifd(
+                    &[
+                        entry(0x0143, 4, 1, lg(16)),
+                        entry(0x0144, 4, 1, lg(50)),
+                        entry(0x0145, 4, 1, lg(4)),
+                    ],
+                    0,
+                ),
+                &[1, 2, 3, 4],
+            )),
+            false,
+            "TileLength without TileWidth",
+        );
+        add(
+            &rgb(exif(ifd(&[entry(0x0144, 4, 1, lg(26))], 0), &[1, 2, 3, 4])),
+            false,
+            "TileOffsets without TileByteCounts",
+        );
+        add(
+            &rgb(exif(ifd(&[entry(0x0145, 4, 1, lg(4))], 0), &[])),
+            false,
+            "TileByteCounts without TileOffsets",
+        );
+        // Two offsets, one count: array at 62, data at 70.
+        let (w, l) = dims();
+        let mut extra = lg(70).to_vec();
+        extra.extend_from_slice(&lg(74));
+        extra.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        add(
+            &rgb(exif(
+                ifd(
+                    &[
+                        w,
+                        l,
+                        entry(0x0144, 4, 2, lg(62)),
+                        entry(0x0145, 4, 1, lg(4)),
+                    ],
+                    0,
+                ),
+                &extra,
+            )),
+            false,
+            "tile offsets/counts mismatch",
+        );
+        let (w, l) = dims();
+        add(&tiled(w, l, 62, 0, &[]), false, "tile byte count zero");
+        // Ranges lie inside the profile, word-aligned,
+        // outside the header and every IFD, as strips.
+        for (offset, count, label) in [
+            (999u32, 4u32, "tile past profile end"),
+            (62, 99, "tile count past end"),
+            (63, 2, "tile offset odd"),
+            (0, 4, "tile in header"),
+            (20, 4, "tile inside IFD0"),
+        ] {
+            let (w, l) = dims();
+            add(&tiled(w, l, offset, count, &[1, 2, 3, 4]), false, label);
+        }
+        // Dimension forms: positive SHORT-or-LONG.
+        add(
+            &tiled(entry(0x0142, 4, 1, lg(0)), dims().1, 62, 4, &[1, 2, 3, 4]),
+            false,
+            "TileWidth zero",
+        );
+        add(
+            &tiled(
+                dims().0,
+                entry(0x0143, 2, 2, [b'1', 0, 0, 0]),
+                62,
+                4,
+                &[1, 2, 3, 4],
+            ),
+            false,
+            "TileLength ASCII form",
+        );
+        // Strip and tile layouts never both: 6 entries
+        // end at 86, strip data at 86, tile data at 90.
+        add(
+            &rgb(exif(
+                ifd(
+                    &[
+                        entry(0x0111, 4, 1, lg(86)),
+                        entry(0x0117, 4, 1, lg(4)),
+                        entry(0x0142, 4, 1, lg(16)),
+                        entry(0x0143, 4, 1, lg(16)),
+                        entry(0x0144, 4, 1, lg(90)),
+                        entry(0x0145, 4, 1, lg(4)),
+                    ],
+                    0,
+                ),
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+            )),
+            false,
+            "strip and tile layouts both",
+        );
+        // SubIFD tile layout: pointer IFD0 ends at 26,
+        // SubIFD 4 entries end at 80.
+        let sub = |offset: u32, extra: &[u8]| {
+            let (w, l) = dims();
+            let mut d = ifd(
+                &[
+                    w,
+                    l,
+                    entry(0x0144, 4, 1, lg(offset)),
+                    entry(0x0145, 4, 1, lg(4)),
+                ],
+                0,
+            );
+            d.extend_from_slice(extra);
+            rgb(exif(ifd(&[entry(0x014A, 4, 1, lg(26))], 0), &d))
+        };
+        add(
+            &sub(80, &[1, 2, 3, 4]),
+            true,
+            "pin: SubIFD tile layout inside",
+        );
+        add(&sub(999, &[]), false, "SubIFD tile past profile end");
+        add(&sub(26, &[1, 2, 3, 4]), false, "SubIFD tile inside SubIFD");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf tile pair cases wrong: {bad:?}");
     }
 }
