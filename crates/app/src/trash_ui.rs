@@ -14,10 +14,38 @@
 //! recovery). On Windows/macOS deletions go to
 //! the OS Recycle Bin/Trash, so this browser states that
 //! honestly instead of pretending to list them.
+//!
+//! Depth (Explorer next9): filter by name/original path
+//! (`/` focuses the field), sort cycle (newest/oldest/name/
+//! size/path), restore into the current folder, aggregate
+//! stats, structural health check with orphan purge, and a
+//! retention prune (30/90/365-day horizon) whose reviewed plan is bound to
+//! its core fingerprint — the second press deletes exactly
+//! the planned set, never whatever drifted in meanwhile.
+//!
+//! Multi-volume (chief lane 1, 2026-12-22): the listing merges
+//! the home trash with every per-volume `.Trash/<uid>` /
+//! `.Trash-<uid>` root core discovers; rows from a volume name
+//! their mount, checked items are keyed by root+name (the same
+//! trash name on two volumes is two items), and restore /
+//! delete / empty / prune / health / orphan purge all route
+//! to the owning root. A root that cannot be read is counted
+//! in the summary instead of hiding the others.
 
 use crate::*;
 
-const TRASH_VISIBLE: usize = 8;
+const TRASH_VISIBLE: usize = 6;
+/// Button ids in draw/click order (two rows of four).
+pub(crate) const TRASH_BUTTONS: [&str; 8] = [
+    "restore",
+    "restore-here",
+    "delete",
+    "empty",
+    "sort",
+    "prune",
+    "purge",
+    "close",
+];
 const TRASH_ROW_H: f32 = 46.0;
 
 /// Pending permanent action awaiting its second confirmation.
@@ -25,35 +53,45 @@ const TRASH_ROW_H: f32 = 46.0;
 pub(crate) enum TrashConfirm {
     DeleteSelected,
     EmptyAll,
+    PurgeOrphans,
 }
 
 pub(crate) struct TrashDlg {
-    pub entries: Vec<crabby_core::TrashEntry>,
+    pub entries: Vec<crabby_core::RootedTrashEntry>,
+    /// Trash roots that could not be listed last refresh.
+    pub problems: usize,
     pub selected: usize,
     pub scroll: usize,
     pub confirm: Option<TrashConfirm>,
     /// Status line inside the dialog (last action result).
     pub note: String,
+    /// Filter field (name / original path); `/` focuses it.
+    pub query: TextField,
+    pub search_focus: bool,
     pub sort: crabby_core::TrashSort,
-    /// Checked trash names for batch restore/delete; empty
-    /// means actions apply to the selected row only.
-    pub checked: std::collections::HashSet<String>,
+    /// Checked items (root+name) for batch restore/delete;
+    /// empty means actions apply to the selected row only.
+    pub checked: std::collections::HashSet<crabby_core::TrashEntryKey>,
     /// Retention horizon for the next prune preview.
     pub prune_days: i64,
-    /// Reviewed prune plan awaiting its confirming press.
+    /// Reviewed prune plan awaiting its confirming press
+    /// (button, chip, or second P all apply this same plan).
     pub prune: Option<crabby_core::PrunePlan>,
     /// Health check found orphans; next H purges them.
     pub health_armed: bool,
 }
 
 impl TrashDlg {
-    pub(crate) fn new(entries: Vec<crabby_core::TrashEntry>) -> TrashDlg {
+    pub(crate) fn new(entries: Vec<crabby_core::RootedTrashEntry>) -> TrashDlg {
         TrashDlg {
             entries,
+            problems: 0,
             selected: 0,
             scroll: 0,
             confirm: None,
             note: String::new(),
+            query: TextField::new(ui::WidgetId(61), &i18n::t("trashui.search_ph")),
+            search_focus: false,
             sort: crabby_core::TrashSort::DeletedNewest,
             checked: std::collections::HashSet::new(),
             prune_days: 30,
@@ -82,19 +120,21 @@ impl TrashDlg {
         }
     }
 
-    /// Names a batch action applies to: checked set when
+    /// Items a batch action applies to: checked set when
     /// non-empty (in listing order), else the selected row.
-    fn action_names(&self) -> Vec<String> {
+    /// Keys carry the owning root, so a same-named item on
+    /// another volume is never swept into the batch.
+    fn action_keys(&self) -> Vec<crabby_core::TrashEntryKey> {
         if self.checked.is_empty() {
             self.entries
                 .get(self.selected)
-                .map(|e| vec![e.item.name.clone()])
+                .map(|e| vec![e.key()])
                 .unwrap_or_default()
         } else {
             self.entries
                 .iter()
-                .filter(|e| self.checked.contains(&e.item.name))
-                .map(|e| e.item.name.clone())
+                .filter(|e| self.checked.contains(&e.key()))
+                .map(|e| e.key())
                 .collect()
         }
     }
@@ -116,51 +156,182 @@ impl TrashDlg {
     }
 
     fn total_bytes(&self) -> u64 {
-        self.entries.iter().map(|e| e.size.bytes).sum()
+        self.entries.iter().map(|e| e.entry.size.bytes).sum()
     }
 }
 
 impl App {
     /// Open the Trash browser (command palette).
     pub(crate) fn open_trash_browser(&mut self) {
-        let trash = crabby_core::Trash::home();
-        let entries = trash
-            .entries(crabby_core::TrashSort::DeletedNewest)
-            .unwrap_or_default();
-        self.trash_dlg = Some(TrashDlg::new(entries));
+        let listing = crabby_core::MultiTrash::discover_current()
+            .entries(crabby_core::TrashSort::DeletedNewest);
+        let mut dlg = TrashDlg::new(listing.entries);
+        dlg.problems = listing.problems.len();
+        self.trash_dlg = Some(dlg);
         self.focus = Focus::None;
     }
 
     fn refresh_trash_dlg(&mut self, note: String) {
-        let trash = crabby_core::Trash::home();
+        let multi = crabby_core::MultiTrash::discover_current();
         if let Some(dlg) = &mut self.trash_dlg {
-            dlg.entries = trash.entries(dlg.sort).unwrap_or_default();
+            let listing = multi.search_entries(dlg.query.text(), dlg.sort);
+            dlg.entries = listing.entries;
+            dlg.problems = listing.problems.len();
             dlg.confirm = None;
             dlg.prune = None;
             dlg.health_armed = false;
             dlg.checked
-                .retain(|name| dlg.entries.iter().any(|e| &e.item.name == name));
+                .retain(|key| dlg.entries.iter().any(|e| &e.key() == key));
             dlg.note = note;
             dlg.clamp();
         }
         self.reload();
     }
 
-    fn trash_restore_selected(&mut self) {
+    /// Re-list under the current filter/sort without a note.
+    fn relist_trash_dlg(&mut self) {
+        let multi = crabby_core::MultiTrash::discover_current();
+        if let Some(dlg) = &mut self.trash_dlg {
+            let listing = multi.search_entries(dlg.query.text(), dlg.sort);
+            dlg.entries = listing.entries;
+            dlg.problems = listing.problems.len();
+            dlg.confirm = None;
+            dlg.prune = None;
+            dlg.health_armed = false;
+            dlg.clamp();
+        }
+    }
+
+    pub(crate) fn trash_text(&mut self, s: &str) -> bool {
+        let Some(dlg) = &mut self.trash_dlg else {
+            return false;
+        };
+        if dlg.search_focus {
+            dlg.query.insert(s);
+            self.relist_trash_dlg();
+        }
+        true
+    }
+
+    pub(crate) fn trash_sort_label(sort: crabby_core::TrashSort) -> String {
+        i18n::t(TrashDlg::sort_label_key(sort))
+    }
+
+    pub(crate) fn trash_button_label(&self, id: &str) -> String {
+        match id {
+            "restore" => i18n::t("trashui.restore"),
+            "restore-here" => i18n::t("trashui.restore_here"),
+            "delete" => i18n::t("trashui.delete_forever"),
+            "empty" => i18n::t("trashui.empty_all"),
+            "sort" => i18n::tf(
+                "trashui.sort",
+                &[(
+                    "sort",
+                    &Self::trash_sort_label(
+                        self.trash_dlg.as_ref().map(|d| d.sort).unwrap_or_default(),
+                    ),
+                )],
+            ),
+            "prune" => i18n::t("trashui.prune"),
+            "purge" => i18n::t("trashui.purge"),
+            _ => i18n::t("common.close"),
+        }
+    }
+
+    pub(crate) fn trash_action(&mut self, id: &str) {
+        match id {
+            "restore" => self.trash_restore_selected(),
+            "restore-here" => self.trash_restore_here(),
+            "delete" => self.trash_delete_selected(),
+            "empty" => self.trash_empty_all(),
+            "sort" => self.trash_cycle_sort(),
+            "prune" => self.trash_prune(false),
+            "purge" => self.trash_purge_orphans(),
+            "health" => self.trash_health(),
+            "search" => {
+                if let Some(dlg) = &mut self.trash_dlg {
+                    dlg.search_focus = true;
+                }
+            }
+            _ => self.trash_dlg = None,
+        }
+    }
+
+    fn trash_restore_here(&mut self) {
         let Some(dlg) = &self.trash_dlg else { return };
-        let names = dlg.action_names();
-        if names.is_empty() {
+        let Some(entry) = dlg.entries.get(dlg.selected) else {
+            return;
+        };
+        let key = entry.key();
+        let label = entry.item.original_name();
+        let dest_dir = self.tab_ref().current.clone();
+        let multi = crabby_core::MultiTrash::discover_current();
+        match multi.restore_to(&key, &dest_dir) {
+            Ok(dest) => {
+                let note = i18n::tf(
+                    "trashui.restored",
+                    &[("name", &label), ("path", &dest.display().to_string())],
+                );
+                self.tab().status = note.clone();
+                self.refresh_trash_dlg(note);
+            }
+            Err(error) => {
+                if let Some(dlg) = &mut self.trash_dlg {
+                    dlg.note = i18n::tf(
+                        "trashui.failed",
+                        &[("name", &label), ("error", &error.to_string())],
+                    );
+                }
+            }
+        }
+    }
+
+    fn trash_purge_orphans(&mut self) {
+        let armed = self
+            .trash_dlg
+            .as_ref()
+            .is_some_and(|d| d.confirm == Some(TrashConfirm::PurgeOrphans));
+        if !armed {
+            if let Some(dlg) = &mut self.trash_dlg {
+                dlg.confirm = Some(TrashConfirm::PurgeOrphans);
+                dlg.note = i18n::t("trashui.purge_confirm");
+            }
             return;
         }
-        let trash = crabby_core::Trash::home();
-        if names.len() == 1 {
+        let multi = crabby_core::MultiTrash::discover_current();
+        let (purge, problems) = multi.purge_orphans();
+        let mut note = i18n::tf(
+            "trashui.purged",
+            &[
+                ("files", &i18n::fmt_int(purge.files_removed as i64)),
+                ("infos", &i18n::fmt_int(purge.infos_removed as i64)),
+            ],
+        );
+        if !problems.is_empty() {
+            note.push_str(" · ");
+            note.push_str(&i18n::tf(
+                "trashui.roots_unavailable",
+                &[("count", &i18n::fmt_int(problems.len() as i64))],
+            ));
+        }
+        self.refresh_trash_dlg(note);
+    }
+
+    fn trash_restore_selected(&mut self) {
+        let Some(dlg) = &self.trash_dlg else { return };
+        let keys = dlg.action_keys();
+        if keys.is_empty() {
+            return;
+        }
+        let multi = crabby_core::MultiTrash::discover_current();
+        if keys.len() == 1 {
             let label = dlg
                 .entries
                 .iter()
-                .find(|e| e.item.name == names[0])
+                .find(|e| e.key() == keys[0])
                 .map(|e| e.item.original_name())
                 .unwrap_or_default();
-            match trash.restore_with(&names[0], crabby_core::RestorePolicy::UniqueSibling) {
+            match multi.restore_with(&keys[0], crabby_core::RestorePolicy::UniqueSibling) {
                 Ok(dest) => {
                     let note = i18n::tf(
                         "trashui.restored",
@@ -180,7 +351,7 @@ impl App {
             }
             return;
         }
-        let report = trash.restore_many(&names, crabby_core::RestorePolicy::UniqueSibling);
+        let report = multi.restore_many(&keys, crabby_core::RestorePolicy::UniqueSibling);
         let note = i18n::tf(
             "trashui.restored_many",
             &[
@@ -200,19 +371,19 @@ impl App {
             }
             return;
         }
-        let names = dlg.action_names();
-        if names.is_empty() {
+        let keys = dlg.action_keys();
+        if keys.is_empty() {
             return;
         }
-        let trash = crabby_core::Trash::home();
-        if names.len() == 1 {
+        let multi = crabby_core::MultiTrash::discover_current();
+        if keys.len() == 1 {
             let label = dlg
                 .entries
                 .iter()
-                .find(|e| e.item.name == names[0])
+                .find(|e| e.key() == keys[0])
                 .map(|e| e.item.original_name())
                 .unwrap_or_default();
-            match trash.delete_item(&names[0]) {
+            match multi.delete_item(&keys[0]) {
                 Ok(()) => {
                     let note = i18n::tf("trashui.deleted", &[("name", &label)]);
                     self.refresh_trash_dlg(note);
@@ -229,7 +400,7 @@ impl App {
             }
             return;
         }
-        let report = trash.delete_many(&names);
+        let report = multi.delete_many(&keys);
         let note = i18n::tf(
             "trashui.deleted_many",
             &[
@@ -244,12 +415,14 @@ impl App {
         let Some(dlg) = &mut self.trash_dlg else {
             return;
         };
-        let selected_name = dlg.entries.get(dlg.selected).map(|e| e.item.name.clone());
+        let selected_key = dlg.entries.get(dlg.selected).map(|e| e.key());
         dlg.sort = TrashDlg::next_sort(dlg.sort);
-        let trash = crabby_core::Trash::home();
-        dlg.entries = trash.entries(dlg.sort).unwrap_or_default();
-        if let Some(name) = selected_name {
-            if let Some(index) = dlg.entries.iter().position(|e| e.item.name == name) {
+        let listing =
+            crabby_core::MultiTrash::discover_current().search_entries(dlg.query.text(), dlg.sort);
+        dlg.entries = listing.entries;
+        dlg.problems = listing.problems.len();
+        if let Some(key) = selected_key {
+            if let Some(index) = dlg.entries.iter().position(|e| e.key() == key) {
                 dlg.selected = index;
             }
         }
@@ -266,9 +439,9 @@ impl App {
     fn trash_toggle_checked(&mut self) {
         if let Some(dlg) = &mut self.trash_dlg {
             if let Some(entry) = dlg.entries.get(dlg.selected) {
-                let name = entry.item.name.clone();
-                if !dlg.checked.remove(&name) {
-                    dlg.checked.insert(name);
+                let key = entry.key();
+                if !dlg.checked.remove(&key) {
+                    dlg.checked.insert(key);
                 }
                 dlg.confirm = None;
             }
@@ -295,11 +468,11 @@ impl App {
             }
             return;
         }
-        let trash = crabby_core::Trash::home();
+        let multi = crabby_core::MultiTrash::discover_current();
         if let Some(plan) = dlg.prune.clone() {
             let fingerprint = plan.fingerprint();
             let bytes = plan.bytes_to_reclaim;
-            match trash.apply_prune(&plan, &fingerprint) {
+            match multi.apply_prune(&plan, &fingerprint) {
                 Ok(report) => {
                     let note = i18n::tf(
                         "trashui.prune_done",
@@ -329,7 +502,8 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        match trash.plan_prune(&policy, now) {
+        let (plan, _problems) = multi.plan_prune(&policy, now);
+        match Ok::<_, std::io::Error>(plan) {
             Ok(plan) if plan.is_empty() => {
                 if let Some(dlg) = &mut self.trash_dlg {
                     dlg.note = i18n::tf(
@@ -365,61 +539,49 @@ impl App {
     /// only (malformed-but-paired payloads stay recoverable).
     fn trash_health(&mut self) {
         let Some(dlg) = &self.trash_dlg else { return };
-        let trash = crabby_core::Trash::home();
+        let multi = crabby_core::MultiTrash::discover_current();
         if dlg.health_armed {
-            match trash.purge_orphans() {
-                Ok(purge) => {
-                    let note = i18n::tf(
-                        "trashui.health_purged",
-                        &[
-                            ("files", &i18n::fmt_int(purge.files_removed as i64)),
-                            ("infos", &i18n::fmt_int(purge.infos_removed as i64)),
-                        ],
-                    );
-                    self.refresh_trash_dlg(note);
-                }
-                Err(error) => {
-                    if let Some(dlg) = &mut self.trash_dlg {
-                        dlg.health_armed = false;
-                        dlg.note = error.to_string();
-                    }
-                }
-            }
+            let (purge, _problems) = multi.purge_orphans();
+            let note = i18n::tf(
+                "trashui.health_purged",
+                &[
+                    ("files", &i18n::fmt_int(purge.files_removed as i64)),
+                    ("infos", &i18n::fmt_int(purge.infos_removed as i64)),
+                ],
+            );
+            self.refresh_trash_dlg(note);
             return;
         }
-        match trash.health() {
-            Ok(health) if health.is_clean() => {
-                if let Some(dlg) = &mut self.trash_dlg {
-                    dlg.note = i18n::tf(
-                        "trashui.health_clean",
-                        &[("healthy", &i18n::fmt_int(health.healthy_items as i64))],
-                    );
-                }
-            }
-            Ok(health) => {
-                let orphans = health.orphan_files.len() + health.orphan_infos.len();
-                let note = i18n::tf(
-                    "trashui.health_problems",
-                    &[
-                        ("orphans", &i18n::fmt_int(orphans as i64)),
-                        (
-                            "malformed",
-                            &i18n::fmt_int(health.malformed_infos.len() as i64),
-                        ),
-                        ("healthy", &i18n::fmt_int(health.healthy_items as i64)),
-                    ],
+        let health = multi.health();
+        if health.is_clean() {
+            if let Some(dlg) = &mut self.trash_dlg {
+                dlg.note = i18n::tf(
+                    "trashui.health_clean",
+                    &[("healthy", &i18n::fmt_int(health.healthy_items() as i64))],
                 );
-                if let Some(dlg) = &mut self.trash_dlg {
-                    // Arm only when there is something purgeable.
-                    dlg.health_armed = orphans > 0;
-                    dlg.confirm = None;
-                    dlg.note = note;
-                }
             }
-            Err(error) => {
-                if let Some(dlg) = &mut self.trash_dlg {
-                    dlg.note = error.to_string();
-                }
+        } else {
+            let orphans = health.orphan_count();
+            let mut note = i18n::tf(
+                "trashui.health_problems",
+                &[
+                    ("orphans", &i18n::fmt_int(orphans as i64)),
+                    ("malformed", &i18n::fmt_int(health.malformed_count() as i64)),
+                    ("healthy", &i18n::fmt_int(health.healthy_items() as i64)),
+                ],
+            );
+            if !health.problems.is_empty() {
+                note.push_str(" · ");
+                note.push_str(&i18n::tf(
+                    "trashui.roots_unavailable",
+                    &[("count", &i18n::fmt_int(health.problems.len() as i64))],
+                ));
+            }
+            if let Some(dlg) = &mut self.trash_dlg {
+                // Arm only when there is something purgeable.
+                dlg.health_armed = orphans > 0;
+                dlg.confirm = None;
+                dlg.note = note;
             }
         }
     }
@@ -435,47 +597,50 @@ impl App {
             }
             return;
         }
-        let trash = crabby_core::Trash::home();
-        match trash.empty() {
-            Ok(count) => {
-                let note = i18n::tf(
-                    "trashui.emptied",
-                    &[("count", &i18n::fmt_int(count as i64))],
-                );
-                self.tab().status = note.clone();
-                self.refresh_trash_dlg(note);
-            }
-            Err(error) => {
-                if let Some(dlg) = &mut self.trash_dlg {
-                    dlg.confirm = None;
-                    dlg.note = error.to_string();
-                }
-            }
+        let multi = crabby_core::MultiTrash::discover_current();
+        let (count, problems) = multi.empty_all();
+        let mut note = i18n::tf(
+            "trashui.emptied",
+            &[("count", &i18n::fmt_int(count as i64))],
+        );
+        if !problems.is_empty() {
+            note.push_str(" · ");
+            note.push_str(&i18n::tf(
+                "trashui.roots_unavailable",
+                &[("count", &i18n::fmt_int(problems.len() as i64))],
+            ));
         }
+        self.tab().status = note.clone();
+        self.refresh_trash_dlg(note);
     }
 
-    fn trash_rect(dlg: &TrashDlg, w: f32, h: f32) -> Rect {
-        let bw = 640.0f32.min(w - 40.0);
+    pub(crate) fn trash_rect(dlg: &TrashDlg, w: f32, h: f32) -> Rect {
+        let bw = 700.0f32.min(w - 40.0);
         let rows = dlg.entries.len().clamp(1, TRASH_VISIBLE) as f32;
-        let bh = 130.0 + rows * TRASH_ROW_H + 96.0;
+        let bh = 156.0 + rows * TRASH_ROW_H + 164.0;
         Rect::new((w - bw) / 2.0, ((h - bh) / 2.0).max(16.0), bw, bh)
     }
 
-    fn trash_row_rect(r: Rect, visible_row: usize) -> Rect {
+    pub(crate) fn trash_search_rect(r: Rect) -> Rect {
+        Rect::new(r.left() + 24.0, r.top() + 112.0, r.width() - 48.0, 36.0)
+    }
+
+    pub(crate) fn trash_row_rect(r: Rect, visible_row: usize) -> Rect {
         Rect::new(
             r.left() + 16.0,
-            r.top() + 130.0 + visible_row as f32 * TRASH_ROW_H,
+            r.top() + 156.0 + visible_row as f32 * TRASH_ROW_H,
             r.width() - 32.0,
             TRASH_ROW_H - 4.0,
         )
     }
 
-    /// Footer buttons: Restore / Delete forever / Empty / Close.
-    fn trash_button_rect(r: Rect, index: usize) -> Rect {
+    /// Footer buttons, two rows of four (TRASH_BUTTONS order).
+    pub(crate) fn trash_button_rect(r: Rect, index: usize) -> Rect {
+        let (row, col) = (index / 4, index % 4);
         let bw = (r.width() - 48.0 - 24.0) / 4.0;
         Rect::new(
-            r.left() + 24.0 + index as f32 * (bw + 8.0),
-            r.bottom() - 84.0,
+            r.left() + 24.0 + col as f32 * (bw + 8.0),
+            r.bottom() - 126.0 + row as f32 * 42.0,
             bw,
             34.0,
         )
@@ -520,6 +685,31 @@ impl App {
                 ("size", &i18n::fmt_size(dlg.total_bytes())),
             ],
         );
+        let stats = crabby_core::trash_service::stats_of_rooted(&dlg.entries);
+        let summary = format!(
+            "{} · {}",
+            summary,
+            i18n::tf(
+                "trashui.stats",
+                &[
+                    ("items", &i18n::fmt_int(stats.items as i64)),
+                    ("dirs", &i18n::fmt_int(stats.dirs as i64)),
+                    ("files", &i18n::fmt_int(stats.total_files as i64)),
+                ],
+            )
+        );
+        let summary = if dlg.problems > 0 {
+            format!(
+                "{} · {}",
+                summary,
+                i18n::tf(
+                    "trashui.roots_unavailable",
+                    &[("count", &i18n::fmt_int(dlg.problems as i64))],
+                )
+            )
+        } else {
+            summary
+        };
         text.draw(
             p,
             &text.fit(&summary, 12.5, r.width() - 48.0),
@@ -560,16 +750,27 @@ impl App {
                 if armed { t.accent_text } else { t.text_muted },
             );
         }
+        self.draw_field(
+            p,
+            text,
+            Self::trash_search_rect(r),
+            &dlg.query,
+            dlg.search_focus,
+        );
         if dlg.entries.is_empty() {
             #[cfg(any(windows, target_os = "macos"))]
             let empty = i18n::t("trashui.empty_os");
             #[cfg(not(any(windows, target_os = "macos")))]
-            let empty = i18n::t("trashui.empty");
+            let empty = if dlg.query.text().trim().is_empty() {
+                i18n::t("trashui.empty")
+            } else {
+                i18n::t("trashui.no_match")
+            };
             text.draw(
                 p,
                 &text.fit(&empty, 13.0, r.width() - 48.0),
                 r.left() + 24.0,
-                r.top() + 158.0,
+                r.top() + 180.0,
                 13.0,
                 t.text_muted,
             );
@@ -586,7 +787,7 @@ impl App {
             }
             // Checkbox: checked items form the batch set.
             let box_rect = Rect::new(rect.left() + 12.0, rect.top() + 8.0, 16.0, 16.0);
-            let checked = dlg.checked.contains(&entry.item.name);
+            let checked = dlg.checked.contains(&entry.key());
             p.rounded_rect(box_rect, 3.0, if checked { t.accent } else { t.control });
             p.border(box_rect, 3.0, 1.0, t.border);
             if checked {
@@ -626,6 +827,11 @@ impl App {
                 .take(16)
                 .collect::<String>();
             let mut sub = format!("{} · {}", entry.item.original_path.display(), date);
+            let origin = entry.root.origin_label();
+            if !origin.is_empty() {
+                sub.push_str(" · ");
+                sub.push_str(&i18n::tf("trashui.volume", &[("mount", &origin)]));
+            }
             if entry.original_occupied {
                 sub.push_str(" · ");
                 sub.push_str(&i18n::t("trashui.occupied"));
@@ -655,6 +861,7 @@ impl App {
         let note = match dlg.confirm {
             Some(TrashConfirm::DeleteSelected) => i18n::t("trashui.confirm_delete"),
             Some(TrashConfirm::EmptyAll) => i18n::t("trashui.confirm_empty"),
+            Some(TrashConfirm::PurgeOrphans) => dlg.note.clone(),
             None => dlg.note.clone(),
         };
         if !note.is_empty() {
@@ -667,24 +874,21 @@ impl App {
                 p,
                 &text.fit(&note, 12.0, r.width() - 48.0),
                 r.left() + 24.0,
-                r.bottom() - 96.0 + 14.0,
+                r.bottom() - 140.0 + 14.0,
                 12.0,
                 color,
             );
         }
-        let labels = [
-            i18n::t("trashui.restore"),
-            i18n::t("trashui.delete_forever"),
-            i18n::t("trashui.empty_all"),
-            i18n::t("trashui.close"),
-        ];
-        for (index, label) in labels.iter().enumerate() {
+        for (index, id) in TRASH_BUTTONS.iter().enumerate() {
+            let label = self.trash_button_label(id);
             let rect = Self::trash_button_rect(r, index);
-            let armed = (index == 1 && dlg.confirm == Some(TrashConfirm::DeleteSelected))
-                || (index == 2 && dlg.confirm == Some(TrashConfirm::EmptyAll));
+            let armed = (*id == "delete" && dlg.confirm == Some(TrashConfirm::DeleteSelected))
+                || (*id == "empty" && dlg.confirm == Some(TrashConfirm::EmptyAll))
+                || (*id == "prune" && dlg.prune.is_some())
+                || (*id == "purge" && dlg.confirm == Some(TrashConfirm::PurgeOrphans));
             p.rounded_rect(rect, 6.0, if armed { t.danger } else { t.control });
             p.border(rect, 6.0, 1.0, t.border);
-            let fitted = text.fit(label, 12.5, rect.width() - 12.0);
+            let fitted = text.fit(&label, 12.5, rect.width() - 12.0);
             text.draw(
                 p,
                 &fitted,
@@ -696,7 +900,7 @@ impl App {
         }
         text.draw(
             p,
-            &i18n::t("trashui.hint"),
+            &text.fit(&i18n::t("trashui.hint2"), 11.5, r.width() - 48.0),
             r.left() + 24.0,
             r.bottom() - 20.0,
             11.5,
@@ -725,14 +929,15 @@ impl App {
                 return true;
             }
         }
-        for index in 0..4 {
+        if Self::trash_search_rect(r).contains(pt) {
+            if let Some(dlg) = &mut self.trash_dlg {
+                dlg.search_focus = true;
+            }
+            return true;
+        }
+        for (index, id) in TRASH_BUTTONS.iter().enumerate() {
             if Self::trash_button_rect(r, index).contains(pt) {
-                match index {
-                    0 => self.trash_restore_selected(),
-                    1 => self.trash_delete_selected(),
-                    2 => self.trash_empty_all(),
-                    _ => self.trash_dlg = None,
-                }
+                self.trash_action(id);
                 return true;
             }
         }
@@ -756,11 +961,45 @@ impl App {
     }
 
     pub(crate) fn trash_key(&mut self, key: Key, mods: Modifiers) -> bool {
-        if self.trash_dlg.is_none() {
+        let Some(dlg) = &self.trash_dlg else {
             return false;
+        };
+        if dlg.search_focus {
+            match key {
+                Key::Escape => {
+                    if let Some(dlg) = &mut self.trash_dlg {
+                        dlg.search_focus = false;
+                    }
+                }
+                Key::Enter => {
+                    if let Some(dlg) = &mut self.trash_dlg {
+                        dlg.search_focus = false;
+                    }
+                }
+                Key::Up | Key::Down => {
+                    // Fall through to row selection below by
+                    // clearing focus first.
+                    if let Some(dlg) = &mut self.trash_dlg {
+                        dlg.search_focus = false;
+                    }
+                    return self.trash_key(key, mods);
+                }
+                _ => {
+                    if let Some(dlg) = &mut self.trash_dlg {
+                        Self::edit_field_key(&mut dlg.query, key, mods);
+                    }
+                    self.relist_trash_dlg();
+                }
+            }
+            return true;
         }
         match key {
             Key::Escape => self.trash_dlg = None,
+            Key::Char('/') => {
+                if let Some(dlg) = &mut self.trash_dlg {
+                    dlg.search_focus = true;
+                }
+            }
             Key::Enter => self.trash_restore_selected(),
             Key::Delete => self.trash_delete_selected(),
             Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End => {
@@ -781,18 +1020,20 @@ impl App {
                 }
             }
             Key::Char('r' | 'R') => self.trash_restore_selected(),
+            Key::Char('t' | 'T') => self.trash_restore_here(),
             Key::Char('e' | 'E') => self.trash_empty_all(),
             Key::Space => self.trash_toggle_checked(),
             Key::Char('s' | 'S') => self.trash_cycle_sort(),
             Key::Char('p') => self.trash_prune(false),
             Key::Char('P') => self.trash_prune(true),
             Key::Char('h' | 'H') => self.trash_health(),
+            Key::Char('g' | 'G') => self.trash_purge_orphans(),
             Key::Char('a' | 'A') if mods.primary() => {
                 if let Some(dlg) = &mut self.trash_dlg {
                     if dlg.checked.len() == dlg.entries.len() && !dlg.entries.is_empty() {
                         dlg.checked.clear();
                     } else {
-                        dlg.checked = dlg.entries.iter().map(|e| e.item.name.clone()).collect();
+                        dlg.checked = dlg.entries.iter().map(|e| e.key()).collect();
                     }
                     dlg.confirm = None;
                 }
@@ -807,23 +1048,34 @@ impl App {
 mod tests {
     use super::*;
 
-    fn entry(name: &str) -> crabby_core::TrashEntry {
-        crabby_core::TrashEntry {
-            item: crabby_core::TrashItem {
-                name: name.to_string(),
-                trashed_path: PathBuf::from("/trash/files").join(name),
-                original_path: PathBuf::from("/home/user").join(name),
-                deletion_date: "2026-12-18T09:15:00".to_string(),
-                is_dir: false,
+    fn entry(name: &str) -> crabby_core::RootedTrashEntry {
+        entry_on("/trash", name)
+    }
+
+    fn entry_on(root: &str, name: &str) -> crabby_core::RootedTrashEntry {
+        crabby_core::RootedTrashEntry {
+            root: crabby_core::TrashRootRef::volume(
+                PathBuf::from(root),
+                PathBuf::from("/media/usb"),
+            ),
+            entry: crabby_core::TrashEntry {
+                item: crabby_core::TrashItem {
+                    name: name.to_string(),
+                    name_os: std::ffi::OsString::from(name),
+                    trashed_path: PathBuf::from("/trash/files").join(name),
+                    original_path: PathBuf::from("/home/user").join(name),
+                    deletion_date: "2026-12-18T09:15:00".to_string(),
+                    is_dir: false,
+                },
+                size: crabby_core::TrashSize {
+                    bytes: 1,
+                    files: 1,
+                    dirs: 0,
+                    truncated: false,
+                },
+                deleted_unix: None,
+                original_occupied: false,
             },
-            size: crabby_core::TrashSize {
-                bytes: 1,
-                files: 1,
-                dirs: 0,
-                truncated: false,
-            },
-            deleted_unix: None,
-            original_occupied: false,
         }
     }
 
@@ -843,16 +1095,47 @@ mod tests {
     }
 
     #[test]
-    fn action_names_checked_set_wins_else_selected() {
-        let mut dlg = TrashDlg::new(vec![entry("a"), entry("b"), entry("c")]);
+    fn action_keys_checked_set_wins_else_selected() {
+        // Same trash name on two roots: checking one must not
+        // sweep in the other volume's copy.
+        let mut dlg = TrashDlg::new(vec![
+            entry_on("/home-trash", "a"),
+            entry("b"),
+            entry_on("/usb-trash", "a"),
+        ]);
         dlg.selected = 1;
-        assert_eq!(dlg.action_names(), vec!["b".to_string()]);
-        dlg.checked.insert("c".to_string());
-        dlg.checked.insert("a".to_string());
+        assert_eq!(dlg.action_keys(), vec![entry("b").key()]);
+        dlg.checked.insert(entry_on("/usb-trash", "a").key());
+        dlg.checked.insert(entry_on("/home-trash", "a").key());
         // Listing order, not insertion order.
-        assert_eq!(dlg.action_names(), vec!["a".to_string(), "c".to_string()]);
+        assert_eq!(
+            dlg.action_keys(),
+            vec![
+                entry_on("/home-trash", "a").key(),
+                entry_on("/usb-trash", "a").key()
+            ]
+        );
         dlg.checked.clear();
         dlg.entries.clear();
-        assert!(dlg.action_names().is_empty());
+        assert!(dlg.action_keys().is_empty());
+    }
+
+    #[test]
+    fn trash_dialog_sort_cycle_and_search_focus() {
+        let mut app = App::new();
+        app.open_trash_browser();
+        let first = app.trash_dlg.as_ref().unwrap().sort;
+        app.trash_action("sort");
+        assert_ne!(app.trash_dlg.as_ref().unwrap().sort, first);
+        // '/' focuses the filter; typed text filters, Esc unfocuses
+        // before it closes.
+        assert!(app.trash_key(Key::Char('/'), Modifiers::NONE));
+        assert!(app.trash_dlg.as_ref().unwrap().search_focus);
+        assert!(app.trash_text("zzz-no-match"));
+        assert!(app.trash_dlg.as_ref().unwrap().entries.is_empty());
+        assert!(app.trash_key(Key::Escape, Modifiers::NONE));
+        assert!(app.trash_dlg.is_some());
+        assert!(app.trash_key(Key::Escape, Modifiers::NONE));
+        assert!(app.trash_dlg.is_none());
     }
 }

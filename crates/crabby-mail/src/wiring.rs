@@ -55,7 +55,8 @@ use crate::protocol::{
     ImapClient, ImapSearch, MailError, QueueState, Secret, SmtpClient, SyncReport, Transport,
 };
 use crate::{
-    is_valid_email, Account, FolderKind, MailStore, PendingAppend, ServerConfig, SyncState, TlsMode,
+    is_valid_email, Account, FolderKind, JmapAccountConfig, JmapAuthMode, MailStore, PendingAppend,
+    Pop3AccountConfig, ServerConfig, SyncState, TlsMode,
 };
 
 /// Environment variable read once at startup for the account
@@ -617,17 +618,56 @@ impl Drop for SessionVault {
 
 // ---------------------------------------------------------------- account setup
 
+/// Which transport an account uses. Applying one type clears
+/// the other's configuration (see `Account::jmap`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccountProtocol {
+    #[default]
+    ImapSmtp,
+    /// POP3 download (UIDL-deduped into the local Inbox)
+    /// plus SMTP submission.
+    Pop3Smtp,
+    Jmap,
+}
+
+impl AccountProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            AccountProtocol::ImapSmtp => "IMAP / SMTP",
+            AccountProtocol::Pop3Smtp => "POP3 / SMTP",
+            AccountProtocol::Jmap => "JMAP",
+        }
+    }
+}
+
 /// Editable account-setup form. `password` lives only in this
 /// struct until `apply` moves it into a `Secret`; it is masked
-/// in the UI and never serialized.
+/// in the UI and never serialized. For JMAP it holds the
+/// Bearer token or app password, per `jmap_auth`.
 #[derive(Clone)]
 pub struct AccountSetupForm {
+    pub protocol: AccountProtocol,
+    /// JMAP session discovery URL; blank derives
+    /// `https://<email domain>/.well-known/jmap` on apply.
+    pub jmap_session_url: String,
+    pub jmap_username: String,
+    pub jmap_auth: JmapAuthMode,
+    /// API endpoint recorded from the last session object
+    /// (display only in the dialog; re-fetched every sync).
+    pub jmap_api_url: String,
     pub display_name: String,
     pub email: String,
     pub imap_host: String,
     pub imap_port: String,
     pub imap_tls: TlsMode,
     pub imap_username: String,
+    pub pop3_host: String,
+    pub pop3_port: String,
+    pub pop3_tls: TlsMode,
+    pub pop3_username: String,
+    /// POP3 only: delete each message on the server after a
+    /// complete download. Default off (leave on server).
+    pub pop3_delete_after_download: bool,
     pub smtp_host: String,
     pub smtp_port: String,
     pub smtp_tls: TlsMode,
@@ -653,12 +693,22 @@ impl fmt::Debug for AccountSetupForm {
 impl Default for AccountSetupForm {
     fn default() -> Self {
         Self {
+            protocol: AccountProtocol::ImapSmtp,
+            jmap_session_url: String::new(),
+            jmap_username: String::new(),
+            jmap_auth: JmapAuthMode::Bearer,
+            jmap_api_url: String::new(),
             display_name: String::new(),
             email: String::new(),
             imap_host: String::new(),
             imap_port: "993".into(),
             imap_tls: TlsMode::ImplicitTls,
             imap_username: String::new(),
+            pop3_host: String::new(),
+            pop3_port: "995".into(),
+            pop3_tls: TlsMode::ImplicitTls,
+            pop3_username: String::new(),
+            pop3_delete_after_download: false,
             smtp_host: String::new(),
             smtp_port: "587".into(),
             smtp_tls: TlsMode::StartTls,
@@ -686,11 +736,26 @@ impl AccountSetupForm {
                 form.imap_tls = imap.tls;
                 form.imap_username = imap.username.clone();
             }
+            if let Some(pop3) = &acc.pop3 {
+                form.protocol = AccountProtocol::Pop3Smtp;
+                form.pop3_host = pop3.server.host.clone();
+                form.pop3_port = pop3.server.port.to_string();
+                form.pop3_tls = pop3.server.tls;
+                form.pop3_username = pop3.server.username.clone();
+                form.pop3_delete_after_download = pop3.delete_after_download;
+            }
             if let Some(smtp) = &acc.smtp {
                 form.smtp_host = smtp.host.clone();
                 form.smtp_port = smtp.port.to_string();
                 form.smtp_tls = smtp.tls;
                 form.smtp_username = smtp.username.clone();
+            }
+            if let Some(jmap) = &acc.jmap {
+                form.protocol = AccountProtocol::Jmap;
+                form.jmap_session_url = jmap.session_url.clone();
+                form.jmap_username = jmap.username.clone();
+                form.jmap_auth = jmap.auth_mode;
+                form.jmap_api_url = jmap.api_url.clone().unwrap_or_default();
             }
         }
         form
@@ -700,12 +765,22 @@ impl AccountSetupForm {
     /// is an obvious fake and renders masked.
     pub fn demo() -> Self {
         Self {
+            protocol: AccountProtocol::ImapSmtp,
+            jmap_session_url: String::new(),
+            jmap_username: String::new(),
+            jmap_auth: JmapAuthMode::Bearer,
+            jmap_api_url: String::new(),
             display_name: "Demo User".into(),
             email: "demo@example.com".into(),
             imap_host: "imap.example.com".into(),
             imap_port: "993".into(),
             imap_tls: TlsMode::ImplicitTls,
             imap_username: "demo@example.com".into(),
+            pop3_host: "pop.example.com".into(),
+            pop3_port: "995".into(),
+            pop3_tls: TlsMode::ImplicitTls,
+            pop3_username: "demo@example.com".into(),
+            pop3_delete_after_download: false,
             smtp_host: "smtp.example.com".into(),
             smtp_port: "587".into(),
             smtp_tls: TlsMode::StartTls,
@@ -713,6 +788,110 @@ impl AccountSetupForm {
             password: "demo-app-password".into(),
             errors: Vec::new(),
             notice: "Screenshot demo values - no real account is contacted.".into(),
+        }
+    }
+
+    /// Deterministic fake JMAP values for screenshot QA. The
+    /// token is an obvious fake and renders masked.
+    pub fn demo_jmap() -> Self {
+        Self {
+            protocol: AccountProtocol::Jmap,
+            jmap_session_url: "https://example.com/.well-known/jmap".into(),
+            jmap_username: "demo@example.com".into(),
+            jmap_auth: JmapAuthMode::Bearer,
+            jmap_api_url: "https://jmap.example.com/api/".into(),
+            display_name: "Demo User".into(),
+            email: "demo@example.com".into(),
+            password: "demo-jmap-token".into(),
+            errors: Vec::new(),
+            notice: "Screenshot demo values - no real account is contacted.".into(),
+            ..Self::default()
+        }
+    }
+
+    /// Leap-25: fill the server fields from an
+    /// autodiscovery result. Only selectable (TLS, usable
+    /// auth) servers are applied; IMAP is preferred when
+    /// offered, otherwise a POP3 server fills a POP3/SMTP
+    /// form. The password field is never touched, nothing
+    /// is saved or contacted, and the notice names the
+    /// source so the user can check the servers before
+    /// saving. Returns the notice.
+    pub fn apply_discovery(
+        &mut self,
+        result: &crate::autodiscovery::DiscoveryResult,
+    ) -> Result<String, String> {
+        use crate::autodiscovery::DiscoveredKind;
+        let imap = result.best(DiscoveredKind::Imap);
+        let pop3 = result.best(DiscoveredKind::Pop3);
+        let smtp = result.best(DiscoveredKind::Smtp);
+        if imap.is_none() && pop3.is_none() && smtp.is_none() {
+            return Err(format!(
+                "Discovery found no usable IMAP, POP3, or SMTP server. {}",
+                result.warnings.join(" ")
+            ));
+        }
+        if imap.is_none() {
+            if let Some(server) = pop3 {
+                self.protocol = AccountProtocol::Pop3Smtp;
+                self.pop3_host = server.host.clone();
+                self.pop3_port = server.port.to_string();
+                self.pop3_tls = server.tls;
+                if !server.username.is_empty() {
+                    self.pop3_username = server.username.clone();
+                }
+            }
+        } else {
+            self.protocol = AccountProtocol::ImapSmtp;
+        }
+        if let Some(server) = imap {
+            self.imap_host = server.host.clone();
+            self.imap_port = server.port.to_string();
+            self.imap_tls = server.tls;
+            if !server.username.is_empty() {
+                self.imap_username = server.username.clone();
+            }
+        }
+        if let Some(server) = smtp {
+            self.smtp_host = server.host.clone();
+            self.smtp_port = server.port.to_string();
+            self.smtp_tls = server.tls;
+            if !server.username.is_empty() {
+                self.smtp_username = server.username.clone();
+            }
+        }
+        let mut notice = result.summary();
+        let oauth_only = [imap, pop3, smtp].into_iter().flatten().any(|server| {
+            !server.auth.is_empty()
+                && server
+                    .auth
+                    .iter()
+                    .all(|a| *a == crate::autodiscovery::DiscoveredAuth::OAuth2)
+        });
+        if oauth_only {
+            notice.push_str(" This provider expects OAuth2 sign-in; a password may be refused.");
+        }
+        if !result.warnings.is_empty() {
+            notice.push(' ');
+            notice.push_str(&result.warnings.join(" "));
+        }
+        self.errors.clear();
+        self.notice = notice.clone();
+        Ok(notice)
+    }
+
+    /// Session URL that will be used: the typed value, or the
+    /// RFC 8620 well-known derivation from the email domain.
+    pub fn resolved_jmap_session_url(&self) -> String {
+        let typed = self.jmap_session_url.trim();
+        if !typed.is_empty() {
+            return typed.to_string();
+        }
+        match self.email.trim().rsplit_once('@') {
+            Some((_, domain)) if !domain.is_empty() => {
+                format!("https://{domain}/.well-known/jmap")
+            }
+            _ => String::new(),
         }
     }
 
@@ -733,13 +912,51 @@ impl AccountSetupForm {
         if !is_valid_email(self.email.trim()) {
             errors.push("Enter a valid email address.".into());
         }
+        if self.protocol == AccountProtocol::Jmap {
+            let url = self.resolved_jmap_session_url();
+            if let Err(e) = validate_jmap_session_url(&url) {
+                errors.push(e);
+            }
+            if self
+                .jmap_username
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            {
+                errors.push("JMAP username must not contain spaces.".into());
+            }
+            if self
+                .password
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            {
+                errors.push("The JMAP token / app password must not contain spaces.".into());
+            }
+            if self.password.is_empty() && !has_credential {
+                errors.push(match self.jmap_auth {
+                    JmapAuthMode::Bearer => {
+                        "Enter the JMAP Bearer token (held for this session only, never saved), or set CRABBY_MAIL_PASSWORD."
+                    }
+                    JmapAuthMode::Basic => {
+                        "Enter the JMAP app password (held for this session only, never saved), or set CRABBY_MAIL_PASSWORD."
+                    }
+                }
+                .into());
+            }
+            return errors;
+        }
+        let incoming = if self.protocol == AccountProtocol::Pop3Smtp {
+            ("POP3", &self.pop3_host, &self.pop3_port, self.pop3_tls)
+        } else {
+            ("IMAP", &self.imap_host, &self.imap_port, self.imap_tls)
+        };
         for (label, host, port, tls) in [
-            ("IMAP", &self.imap_host, &self.imap_port, self.imap_tls),
+            incoming,
             ("SMTP", &self.smtp_host, &self.smtp_port, self.smtp_tls),
         ] {
             if !is_valid_host(host.trim()) {
                 errors.push(format!(
-                    "{label} server must be a hostname like imap.example.com."
+                    "{label} server must be a hostname like {}.example.com.",
+                    label.to_ascii_lowercase()
                 ));
             }
             match port.trim().parse::<u32>() {
@@ -752,10 +969,12 @@ impl AccountSetupForm {
                 ));
             }
         }
-        for (label, username) in [
-            ("IMAP username", &self.imap_username),
-            ("SMTP username", &self.smtp_username),
-        ] {
+        let incoming_user = if self.protocol == AccountProtocol::Pop3Smtp {
+            ("POP3 username", &self.pop3_username)
+        } else {
+            ("IMAP username", &self.imap_username)
+        };
+        for (label, username) in [incoming_user, ("SMTP username", &self.smtp_username)] {
             if username
                 .chars()
                 .any(|c| c.is_whitespace() || c.is_control())
@@ -810,23 +1029,84 @@ impl AccountSetupForm {
             Some(id) => id.to_string(),
             None => store.add_account(&display_name, &email),
         };
-        let imap = ServerConfig {
-            host: self.imap_host.trim().to_string(),
-            port: self.imap_port.trim().parse().unwrap_or(993),
-            tls: self.imap_tls,
-            username: self.username_or_email(&self.imap_username),
-        };
-        let smtp = ServerConfig {
-            host: self.smtp_host.trim().to_string(),
-            port: self.smtp_port.trim().parse().unwrap_or(587),
-            tls: self.smtp_tls,
-            username: self.username_or_email(&self.smtp_username),
-        };
         if let Some(acc) = store.accounts.iter_mut().find(|a| a.id == account_id) {
             acc.display_name = display_name;
             acc.email = email;
-            acc.imap = Some(imap);
-            acc.smtp = Some(smtp);
+            match self.protocol {
+                AccountProtocol::ImapSmtp => {
+                    acc.imap = Some(ServerConfig {
+                        host: self.imap_host.trim().to_string(),
+                        port: self.imap_port.trim().parse().unwrap_or(993),
+                        tls: self.imap_tls,
+                        username: self.username_or_email(&self.imap_username),
+                    });
+                    acc.smtp = Some(ServerConfig {
+                        host: self.smtp_host.trim().to_string(),
+                        port: self.smtp_port.trim().parse().unwrap_or(587),
+                        tls: self.smtp_tls,
+                        username: self.username_or_email(&self.smtp_username),
+                    });
+                    acc.pop3 = None;
+                    acc.jmap = None;
+                }
+                AccountProtocol::Pop3Smtp => {
+                    let server = ServerConfig {
+                        host: self.pop3_host.trim().to_string(),
+                        port: self.pop3_port.trim().parse().unwrap_or(995),
+                        tls: self.pop3_tls,
+                        username: self.username_or_email(&self.pop3_username),
+                    };
+                    // Seen UIDLs belong to one mailbox on one
+                    // server: keep them across an edit that
+                    // does not change host/username (dropping
+                    // them would re-download everything), and
+                    // reset them when it does (another mailbox's
+                    // UIDLs must never suppress new mail).
+                    let seen_uidls = acc
+                        .pop3
+                        .take()
+                        .filter(|old| {
+                            old.server.host == server.host && old.server.username == server.username
+                        })
+                        .map(|old| old.seen_uidls)
+                        .unwrap_or_default();
+                    acc.pop3 = Some(Pop3AccountConfig {
+                        server,
+                        delete_after_download: self.pop3_delete_after_download,
+                        seen_uidls,
+                    });
+                    acc.smtp = Some(ServerConfig {
+                        host: self.smtp_host.trim().to_string(),
+                        port: self.smtp_port.trim().parse().unwrap_or(587),
+                        tls: self.smtp_tls,
+                        username: self.username_or_email(&self.smtp_username),
+                    });
+                    acc.imap = None;
+                    acc.jmap = None;
+                }
+                AccountProtocol::Jmap => {
+                    // Preserve recorded session state when the
+                    // endpoint/username did not change, so an
+                    // edit does not force a full resync; a
+                    // changed endpoint resets it honestly.
+                    let session_url = self.resolved_jmap_session_url();
+                    let username = self.username_or_email(&self.jmap_username);
+                    let previous = acc
+                        .jmap
+                        .take()
+                        .filter(|old| old.session_url == session_url && old.username == username);
+                    acc.jmap = Some(match previous {
+                        Some(mut old) => {
+                            old.auth_mode = self.jmap_auth;
+                            old
+                        }
+                        None => JmapAccountConfig::new(&session_url, &username, self.jmap_auth),
+                    });
+                    acc.imap = None;
+                    acc.smtp = None;
+                    acc.pop3 = None;
+                }
+            }
             acc.auth_method = crate::AuthMethod::Password;
             // Configured, not connected: only a finished sync
             // cycle may claim Connected.
@@ -863,9 +1143,41 @@ pub fn is_valid_host(host: &str) -> bool {
     })
 }
 
-/// True when the account has both servers configured.
+/// True when the account can sync: IMAP+SMTP, POP3+SMTP,
+/// or a JMAP session endpoint configured.
 pub fn account_is_configured(account: Option<&Account>) -> bool {
-    account.is_some_and(|a| a.imap.is_some() && a.smtp.is_some())
+    account.is_some_and(|a| {
+        a.jmap.is_some()
+            || (a.imap.is_some() && a.smtp.is_some())
+            || (a.pop3.is_some() && a.smtp.is_some())
+    })
+}
+
+/// JMAP session URL rules (RFC 8620 section 2): HTTPS only,
+/// no userinfo (credentials never ride in a URL that could
+/// be logged), no whitespace/control characters, bounded.
+pub fn validate_jmap_session_url(url: &str) -> Result<(), String> {
+    if url.is_empty() {
+        return Err("Enter the JMAP session URL, or a valid email so it can be derived.".into());
+    }
+    if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("JMAP session URL is too long or contains spaces.".into());
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err("JMAP session URL must start with https:// - plaintext is refused.".into());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("JMAP session URL must name a host without embedded credentials.".into());
+    }
+    let host = authority
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(authority);
+    if !is_valid_host(host.trim_matches(['[', ']'])) && host != "localhost" {
+        return Err("JMAP session URL host must be a hostname like example.com.".into());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- queue status
@@ -977,11 +1289,11 @@ impl SyncPhase {
         match self {
             SyncPhase::NotConfigured => "No account connected",
             SyncPhase::Ready => "Account configured - not synced yet",
-            SyncPhase::Connecting => "Syncing (IMAP + Outbox)...",
+            SyncPhase::Connecting => "Syncing...",
             // The cycle's connections close when it finishes
             // (IDLE is a separate watcher with its own label),
             // so this must not claim a live connection.
-            SyncPhase::Connected => "Last sync succeeded (IMAP/SMTP over TLS)",
+            SyncPhase::Connected => "Last sync succeeded",
             SyncPhase::Offline => "Offline - queued mail will retry",
             SyncPhase::Failed => "Sync failed - mail stays queued",
         }
@@ -1039,7 +1351,7 @@ impl SyncSession {
         if !account_is_configured(store.account(account_id)) {
             self.phase = SyncPhase::NotConfigured;
             self.last_error = Some(
-                "No mail account configured yet. Open Account to add IMAP/SMTP servers.".into(),
+                "No mail account configured yet. Open Account to add IMAP/SMTP or POP3/SMTP servers, or a JMAP session.".into(),
             );
             return Err(self.last_error.clone().unwrap());
         }
@@ -1123,11 +1435,19 @@ pub struct CycleOutcome {
     pub uploaded_drafts: usize,
     /// Sent messages still awaiting APPEND after this cycle.
     pub pending_appends: usize,
+    /// Interpreted IMAP session profile summary (RFC 9051
+    /// rev1/rev2, REPLACE, RFC 9738 limits) from the sync
+    /// connection, when one was made. Shown in diagnostics;
+    /// never fabricated for JMAP/demo accounts.
+    pub imap_session: Option<String>,
 }
 
 impl CycleOutcome {
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
+        if let Some(session) = &self.imap_session {
+            parts.push(session.clone());
+        }
         if let Some(sync) = &self.sync {
             parts.push(format!(
                 "synced {} folders, {} new, {} already present",
@@ -1173,6 +1493,51 @@ impl CycleOutcome {
                     sync.move_errors.len(),
                     sync.move_errors.join("; ")
                 ));
+            }
+            if sync.jmap_edits_pushed > 0 {
+                parts.push(format!(
+                    "pushed {} local edit(s) to the server",
+                    sync.jmap_edits_pushed
+                ));
+            }
+            if sync.jmap_destroys_pushed > 0 {
+                parts.push(format!(
+                    "permanently deleted {} on the server",
+                    sync.jmap_destroys_pushed
+                ));
+            }
+            if sync.jmap_edit_conflicts > 0 {
+                parts.push(format!(
+                    "{} local edit(s) conflicted with another client and stay queued",
+                    sync.jmap_edit_conflicts
+                ));
+            }
+            if sync.jmap_edits_pending > 0 {
+                parts.push(format!(
+                    "{} local edit(s) still queued for the server",
+                    sync.jmap_edits_pending
+                ));
+            }
+            if sync.folders_pruned > 0 {
+                parts.push(format!(
+                    "{} deleted server mailbox(es) pruned",
+                    sync.folders_pruned
+                ));
+            }
+            if sync.initial_sync_incomplete {
+                parts.push("initial sync incomplete; older mail not fetched yet".into());
+            }
+            if sync.vacation_pushed {
+                parts.push("vacation reply updated on the server".into());
+            }
+            if let Some(e) = &sync.vacation_error {
+                parts.push(e.clone());
+            }
+            if let Some(e) = &sync.quota_error {
+                parts.push(format!("quota not refreshed: {e}"));
+            }
+            if !sync.jmap_edit_errors.is_empty() {
+                parts.push(sync.jmap_edit_errors.join("; "));
             }
             if !sync.folder_errors.is_empty() {
                 parts.push(format!(
@@ -1437,11 +1802,15 @@ pub fn attempt_pending_appends<T: Transport>(
 
 /// Upload changed compose drafts to the server Drafts folder.
 /// A draft whose revision was already uploaded is skipped; an
-/// edited draft APPENDs a fresh copy and best-effort removes
-/// the previous server copy (UID STORE \Deleted + UID EXPUNGE,
-/// UIDPLUS only — without it the old copy stays rather than
-/// expunging other clients' deleted mail). Returns
-/// (uploaded, first warning).
+/// edited draft with a known server UID is replaced
+/// atomically with `UID REPLACE` (RFC 8508) when the server
+/// advertises REPLACE, else APPENDs a fresh copy and
+/// best-effort removes the previous server copy (UID STORE
+/// \Deleted + UID EXPUNGE, UIDPLUS only — without it the old
+/// copy stays rather than expunging other clients' deleted
+/// mail). A REPLACE refusal falls back to the APPEND path in
+/// the same cycle, with the refusal named in the warning.
+/// Returns (uploaded, first warning).
 pub fn upload_drafts_with_client<T: Transport>(
     store: &mut MailStore,
     account_id: &str,
@@ -1473,6 +1842,34 @@ pub fn upload_drafts_with_client<T: Transport>(
             continue;
         };
         let old_uid = draft.remote_uid;
+        // Atomic path: REPLACE names the old message in the
+        // selected folder, so select Drafts first. Only when
+        // the previous copy's UID is known and REPLACE is
+        // advertised; anything else keeps the APPEND path.
+        if let Some(old) = old_uid {
+            if client.supports_replace() && client.select(&drafts_folder).is_ok() {
+                match client.replace_draft(old, &drafts_folder, &draft, from.clone(), now_unix) {
+                    Ok(result) => {
+                        uploaded += 1;
+                        if let Some(stored) = store.drafts.iter_mut().find(|d| d.id == id) {
+                            // No APPENDUID (no UIDPLUS): the new
+                            // UID is unknown, not the old one.
+                            stored.remote_uid = result.uid;
+                            stored.remote_uid_validity = result.uid_validity;
+                            stored.uploaded_revision = Some(draft.revision);
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        if first_warning.is_none() {
+                            first_warning = Some(format!(
+                                "atomic draft replace refused ({e}); fell back to APPEND"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         match client.append_draft(&drafts_folder, &draft, from.clone(), now_unix) {
             Ok(result) => {
                 uploaded += 1;
@@ -1558,6 +1955,7 @@ pub fn perform_cycle_auth_with_clients<T: Transport, U: Transport>(
     };
     let mut outcome = CycleOutcome {
         sync: Some(sync),
+        imap_session: Some(imap.session_profile().summary()),
         ..CycleOutcome::default()
     };
     match smtp {
@@ -1619,6 +2017,19 @@ pub fn perform_live_cycle(
     vault: &mut SessionVault,
     now_unix: i64,
 ) -> CycleOutcome {
+    perform_live_cycle_with_progress(store, account_id, vault, now_unix, &mut |_| true)
+}
+
+/// [`perform_live_cycle`] with JMAP initial-sync paging
+/// progress/cancellation (Leap-24). The callback returns
+/// `false` to cancel paging; IMAP cycles ignore it.
+pub fn perform_live_cycle_with_progress(
+    store: &mut MailStore,
+    account_id: &str,
+    vault: &mut SessionVault,
+    now_unix: i64,
+    progress: &mut dyn FnMut(&crate::jmap_sync::JmapSyncProgress) -> bool,
+) -> CycleOutcome {
     let email = store
         .account(account_id)
         .map(|a| a.email.clone())
@@ -1645,7 +2056,266 @@ pub fn perform_live_cycle(
             ..CycleOutcome::default()
         };
     };
-    perform_live_cycle_auth(store, account_id, &auth, now_unix)
+    perform_live_cycle_auth_with_progress(store, account_id, &auth, now_unix, progress)
+}
+
+/// Build the per-cycle JMAP credential from the vault
+/// credential without exposing the secret outside the
+/// crate (Leap-24 GUI event watcher).
+pub fn jmap_auth_for(
+    config: &JmapAccountConfig,
+    auth: &AuthCredential,
+) -> crate::jmap_sync::JmapAuth {
+    crate::jmap_sync::JmapAuth::from_secret(
+        config.auth_mode,
+        &config.username,
+        auth.secret().expose(),
+        auth.is_oauth(),
+    )
+}
+
+/// One JMAP cycle: sync, then drain due outbox entries via
+/// EmailSubmission. A submission refusal (no capability,
+/// read-only, no identity) is a warning with mail left
+/// queued, never a fake send; a sync failure is fatal for
+/// the cycle like the IMAP leg.
+fn perform_jmap_cycle_auth(
+    store: &mut MailStore,
+    account_id: &str,
+    config: &JmapAccountConfig,
+    auth: &AuthCredential,
+    now_unix: i64,
+    progress: &mut dyn FnMut(&crate::jmap_sync::JmapSyncProgress) -> bool,
+) -> CycleOutcome {
+    let jmap_auth = crate::jmap_sync::JmapAuth::from_secret(
+        config.auth_mode,
+        &config.username,
+        auth.secret().expose(),
+        auth.is_oauth(),
+    );
+    let transport = crate::jmap_sync::HttpsJmapTransport;
+    let sync = match crate::jmap_sync::sync_jmap_account_with_progress(
+        store,
+        account_id,
+        &transport,
+        jmap_auth.clone(),
+        now_unix,
+        progress,
+    ) {
+        Ok(report) => report,
+        Err(e) => {
+            return CycleOutcome {
+                error: Some(e),
+                offline: false,
+                ..CycleOutcome::default()
+            }
+        }
+    };
+    let due_before = store
+        .outbox_queue
+        .iter()
+        .any(|q| q.account_id == account_id && q.is_due(now_unix));
+    let mut outcome = CycleOutcome {
+        sync: Some(sync),
+        smtp_skipped_nothing_due: !due_before,
+        ..CycleOutcome::default()
+    };
+    if due_before {
+        match crate::jmap_sync::submit_jmap_queued(
+            store, account_id, &transport, jmap_auth, now_unix,
+        ) {
+            Ok(drain) => {
+                if !drain.failed_ids.is_empty() {
+                    merge_warning(
+                        &mut outcome,
+                        QueueStatus::summarize(store, account_id, now_unix)
+                            .last_error
+                            .map(|e| format!("send failed, will retry: {e}")),
+                    );
+                }
+                outcome.drain = Some(drain);
+            }
+            Err(e) => merge_warning(&mut outcome, Some(e)),
+        }
+    }
+    outcome
+}
+
+/// One POP3 download pass on an already-connected client:
+/// authenticate, fetch only messages whose UIDL is not in
+/// the account's persisted seen set, import them into the
+/// local Inbox (labelled `pop3:<uidl>`, local rules run as
+/// for IMAP imports), and record their UIDLs as seen.
+/// Seen state is persisted only for messages actually
+/// imported here: if the pass aborts mid-download, nothing
+/// new is marked seen, so the next pass re-fetches instead
+/// of losing mail. Deletion on the server happens only
+/// when the account opted in, and commits on `QUIT`.
+pub fn perform_pop3_download_with_client<T: Transport>(
+    store: &mut MailStore,
+    account_id: &str,
+    auth: &AuthCredential,
+    now_unix: i64,
+    client: &mut crate::pop3::Pop3Client<T>,
+) -> Result<(SyncReport, Option<String>), MailError> {
+    let account = store
+        .account(account_id)
+        .cloned()
+        .ok_or_else(|| MailError::NotConfigured("unknown account"))?;
+    let config = account
+        .pop3
+        .clone()
+        .ok_or_else(|| MailError::NotConfigured("no POP3 server configured".into()))?;
+    client.authenticate(
+        &config.server.username,
+        auth,
+        &config.server.host,
+        config.server.port,
+    )?;
+    let mut seen = config.seen_set();
+    let options = crate::pop3::Pop3FetchOptions {
+        delete_after_download: config.delete_after_download,
+        max_messages: SYNC_LIMIT_PER_FOLDER,
+        ..Default::default()
+    };
+    let report = client.fetch_new(&mut seen, &options)?;
+    let committed = client.quit()?;
+    let inbox_id = store
+        .system_folder(account_id, FolderKind::Inbox)
+        .map(|f| f.id.clone())
+        .ok_or_else(|| MailError::NotConfigured("account has no Inbox folder".into()))?;
+    let mut imported = 0usize;
+    let mut imported_uidls: Vec<String> = Vec::new();
+    for downloaded in &report.downloaded {
+        // A UIDL already imported (e.g. seen state was reset
+        // by a server change) is not duplicated locally.
+        let label = format!("pop3:{}", downloaded.uidl);
+        if store
+            .messages
+            .iter()
+            .any(|m| m.account_id == account_id && m.labels.contains(&label))
+        {
+            imported_uidls.push(downloaded.uidl.clone());
+            continue;
+        }
+        let text = String::from_utf8_lossy(&downloaded.raw);
+        let mut msg =
+            crate::parse_mime_message(&text).into_message(account_id, &inbox_id, now_unix);
+        msg.labels.push(label);
+        let new_id = store.add_message(msg);
+        let _ = crate::apply_rules(store, &new_id);
+        imported += 1;
+        imported_uidls.push(downloaded.uidl.clone());
+    }
+    if let Some(acc) = store.accounts.iter_mut().find(|a| a.id == account_id) {
+        if let Some(pop3) = acc.pop3.as_mut() {
+            pop3.record_seen(imported_uidls.iter().map(String::as_str));
+        }
+        acc.sync_state = SyncState::Connected;
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    if !report.failures.is_empty() {
+        warnings.push(format!(
+            "{} POP3 message(s) could not be downloaded and will retry: {}",
+            report.failures.len(),
+            report
+                .failures
+                .iter()
+                .map(|(uidl, why)| format!("{uidl}: {why}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    if report.deferred > 0 {
+        warnings.push(format!(
+            "{} more POP3 message(s) waiting; sync again to continue",
+            report.deferred
+        ));
+    }
+    if !report.delete_failures.is_empty() {
+        warnings.push(format!(
+            "{} downloaded message(s) could not be deleted on the server and remain there",
+            report.delete_failures.len()
+        ));
+    }
+    if committed > 0 {
+        warnings.push(format!(
+            "deleted {committed} downloaded message(s) on the POP3 server (opt-in)"
+        ));
+    }
+    let sync = SyncReport {
+        folders_seen: 1,
+        folders_synced: 1,
+        inbox_exists: (report.downloaded.len() + report.skipped_seen) as u32,
+        imported,
+        already_present: report.skipped_seen,
+        ..SyncReport::default()
+    };
+    Ok((
+        sync,
+        if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join("; "))
+        },
+    ))
+}
+
+/// One POP3/SMTP cycle: POP3 download into the Inbox, then
+/// the SMTP outbox drain. There is no server Sent/Drafts to
+/// file into (POP3 has no folders), so sent mail stays in
+/// the local Sent folder only and no APPEND is queued.
+fn perform_pop3_cycle_auth(
+    store: &mut MailStore,
+    account_id: &str,
+    auth: &AuthCredential,
+    now_unix: i64,
+) -> CycleOutcome {
+    let Some(config) = store.account(account_id).and_then(|a| a.pop3.clone()) else {
+        return CycleOutcome {
+            error: Some("no POP3 server configured".into()),
+            ..CycleOutcome::default()
+        };
+    };
+    let mut client = match crate::pop3::Pop3Client::connect(&config.server) {
+        Ok(client) => client,
+        Err(e) => return outcome_error(&e),
+    };
+    let (sync, warning) =
+        match perform_pop3_download_with_client(store, account_id, auth, now_unix, &mut client) {
+            Ok(pair) => pair,
+            Err(e) => return outcome_error(&e),
+        };
+    let due_before = store
+        .outbox_queue
+        .iter()
+        .any(|q| q.account_id == account_id && q.is_due(now_unix));
+    let mut outcome = CycleOutcome {
+        sync: Some(sync),
+        smtp_skipped_nothing_due: !due_before,
+        ..CycleOutcome::default()
+    };
+    merge_warning(&mut outcome, warning);
+    if due_before {
+        match send_queued_auth(store, account_id, auth, now_unix) {
+            Ok(drain) => {
+                if !drain.failed_ids.is_empty() {
+                    merge_warning(
+                        &mut outcome,
+                        QueueStatus::summarize(store, account_id, now_unix)
+                            .last_error
+                            .map(|e| format!("send failed, will retry: {e}")),
+                    );
+                }
+                outcome.drain = Some(drain);
+            }
+            Err(e) => {
+                outcome.error = Some(format!("POP3 downloaded, but SMTP failed: {e}"));
+                outcome.offline = matches!(e, MailError::Io(_));
+            }
+        }
+    }
+    outcome
 }
 
 /// [`perform_live_cycle`] with an explicit credential (mock /
@@ -1656,6 +2326,30 @@ pub fn perform_live_cycle_auth(
     auth: &AuthCredential,
     now_unix: i64,
 ) -> CycleOutcome {
+    perform_live_cycle_auth_with_progress(store, account_id, auth, now_unix, &mut |_| true)
+}
+
+/// [`perform_live_cycle_auth`] with JMAP paging progress.
+pub fn perform_live_cycle_auth_with_progress(
+    store: &mut MailStore,
+    account_id: &str,
+    auth: &AuthCredential,
+    now_unix: i64,
+    progress: &mut dyn FnMut(&crate::jmap_sync::JmapSyncProgress) -> bool,
+) -> CycleOutcome {
+    // JMAP accounts (Leap-23) run the JMAP cycle instead:
+    // session discovery + Mailbox/Email sync, then outbox
+    // submission. The vault secret is the Bearer token or
+    // app password per the account's configured mode; an
+    // OAuth access token is always Bearer.
+    if let Some(config) = store.account(account_id).and_then(|a| a.jmap.clone()) {
+        return perform_jmap_cycle_auth(store, account_id, &config, auth, now_unix, progress);
+    }
+    // POP3/SMTP accounts download by UIDL and send by SMTP;
+    // there is no IMAP leg (no server folders to file into).
+    if store.account(account_id).is_some_and(|a| a.pop3.is_some()) {
+        return perform_pop3_cycle_auth(store, account_id, auth, now_unix);
+    }
     let sync = match sync_account_auth(store, account_id, auth, now_unix) {
         Ok(report) => report,
         Err(e) => return outcome_error(&e),
@@ -1795,6 +2489,38 @@ pub fn perform_live_attachment_refetch(
         .account(account_id)
         .cloned()
         .ok_or_else(|| format!("unknown account {account_id}"))?;
+    // JMAP accounts fetch the recorded blob instead of an
+    // IMAP MIME part (Leap-23).
+    if let Some(jmap_config) = account.jmap.clone() {
+        let keychain = crate::SystemSecretStore::new();
+        vault
+            .ensure_fresh(
+                &crate::oauth::HttpsTokenEndpoint,
+                Some(&keychain),
+                &account.email,
+                now_unix,
+            )
+            .map_err(|e| format!("{e} - attachment not fetched"))?;
+        let auth = vault.auth_credential().ok_or_else(|| {
+            "no credential available for this session - open Account and enter it, \
+             then click the attachment again"
+                .to_string()
+        })?;
+        let jmap_auth = crate::jmap_sync::JmapAuth::from_secret(
+            jmap_config.auth_mode,
+            &jmap_config.username,
+            auth.secret().expose(),
+            auth.is_oauth(),
+        );
+        return crate::jmap_sync::fetch_jmap_attachment(
+            store,
+            account_id,
+            message_id,
+            attachment_index,
+            &crate::jmap_sync::HttpsJmapTransport,
+            jmap_auth,
+        );
+    }
     let config = account.imap.clone().ok_or_else(|| {
         "no IMAP server configured for this account - open Account to set one up".to_string()
     })?;
@@ -1829,6 +2555,53 @@ pub fn perform_live_attachment_refetch(
         let label = attachment_refetch_error_label(&e);
         scrub(&label, Some(auth.secret()))
     })
+}
+
+/// Production VacationResponse refresh for the GUI dialog
+/// (Leap-24): refresh OAuth if needed, discover the JMAP
+/// session, fetch the singleton and cache it on the store.
+/// Refuses by name for non-JMAP accounts and sessions
+/// without the vacation capability; a queued update is
+/// left for the sync cycle to push.
+pub fn perform_live_vacation_refresh(
+    store: &mut MailStore,
+    account_id: &str,
+    vault: &mut SessionVault,
+    now_unix: i64,
+) -> Result<crate::JmapVacation, String> {
+    let account = store
+        .account(account_id)
+        .cloned()
+        .ok_or_else(|| format!("unknown account {account_id}"))?;
+    let Some(jmap_config) = account.jmap.clone() else {
+        return Err(
+            "VacationResponse needs a JMAP account; this account has no JMAP configuration".into(),
+        );
+    };
+    let keychain = crate::SystemSecretStore::new();
+    vault.ensure_fresh(
+        &crate::oauth::HttpsTokenEndpoint,
+        Some(&keychain),
+        &account.email,
+        now_unix,
+    )?;
+    let auth = vault.auth_credential().ok_or_else(|| {
+        "no credential available for this session - open Account and enter it, then reopen the vacation reply dialog"
+            .to_string()
+    })?;
+    let jmap_auth = crate::jmap_sync::JmapAuth::from_secret(
+        jmap_config.auth_mode,
+        &jmap_config.username,
+        auth.secret().expose(),
+        auth.is_oauth(),
+    );
+    crate::jmap_sync::refresh_jmap_vacation(
+        store,
+        account_id,
+        &crate::jmap_sync::HttpsJmapTransport,
+        jmap_auth,
+        now_unix,
+    )
 }
 
 /// Write an OAuth-signed-in account into the store: provider
@@ -2227,6 +3000,7 @@ mod tests {
             password: FAKE_PASSWORD.into(),
             errors: Vec::new(),
             notice: String::new(),
+            ..AccountSetupForm::default()
         }
     }
 
@@ -3276,6 +4050,83 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[test]
+    fn draft_upload_uses_atomic_replace_when_advertised() {
+        let (mut store, acc) = configured_store_with_queue();
+        let mut draft = ComposeDraft::new("draft-1", &acc, NOW);
+        draft.to = vec!["maya@example.com".into()];
+        draft.subject = "Draft subject".into();
+        draft.body = "Edited body".into();
+        draft.revision = 4;
+        draft.uploaded_revision = Some(3);
+        draft.remote_uid = Some(41);
+        draft.remote_uid_validity = Some(55);
+        store.drafts.push(draft);
+        let (port, server) = mock_server(|r, w| {
+            send(w, "* OK [CAPABILITY IMAP4rev1 IMAP4rev2 REPLACE] ready\r\n");
+            loop {
+                let line = recv(r);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = line.split_whitespace().next().unwrap_or("a000").to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1 IMAP4rev2 REPLACE\r\n");
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" ENABLE") {
+                    send(w, "* ENABLED IMAP4rev2\r\n");
+                    send(w, &format!("{tag} OK enabled\r\n"));
+                } else if upper.contains(" LIST") {
+                    send(w, "* LIST (\\HasNoChildren \\Drafts) \"/\" \"Drafts\"\r\n");
+                    send(w, &format!("{tag} OK list done\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 1 EXISTS\r\n* OK [UIDVALIDITY 55] v\r\n");
+                    send(w, &format!("{tag} OK selected\r\n"));
+                } else if upper.contains("UID REPLACE") {
+                    assert!(line.contains("UID REPLACE 41"), "{line}");
+                    let n: usize = line
+                        .rsplit('{')
+                        .next()
+                        .and_then(|x| x.trim_end_matches(['}', '+']).parse().ok())
+                        .unwrap_or(0);
+                    let mut buf = vec![0u8; n + 2];
+                    use std::io::Read as _;
+                    let _ = r.read_exact(&mut buf);
+                    assert!(String::from_utf8_lossy(&buf).contains("Edited body"));
+                    send(w, "* OK [APPENDUID 55 42] Replacement Message ready\r\n");
+                    send(w, "* 2 EXISTS\r\n* 1 EXPUNGE\r\n");
+                    send(w, &format!("{tag} OK Replace completed\r\n"));
+                } else if upper.contains(" APPEND")
+                    || upper.contains("UID STORE")
+                    || upper.contains("UID EXPUNGE")
+                {
+                    panic!("atomic REPLACE path must not APPEND/STORE/EXPUNGE: {line}");
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let secret = Secret::new(FAKE_PASSWORD);
+        let mut imap = ImapClient::new(connect_mock(port)).unwrap();
+        imap.login("demo@example.com", &secret).unwrap();
+        assert!(imap.imap4rev2_enabled());
+        let (uploaded, warning) = upload_drafts_with_client(&mut store, &acc, &mut imap, NOW);
+        assert_eq!(uploaded, 1, "{warning:?}");
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!(store.drafts[0].remote_uid, Some(42));
+        assert_eq!(store.drafts[0].remote_uid_validity, Some(55));
+        assert_eq!(store.drafts[0].uploaded_revision, Some(4));
+        let _ = imap.logout();
+        server.join().unwrap();
+    }
+
     // ---------------- persistent IDLE session ----------------
 
     #[test]
@@ -3342,5 +4193,239 @@ mod tests {
         assert_eq!(rounds, 1, "first round quiet, second resyncs");
         let _ = imap.logout();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn apply_discovery_fills_servers_and_never_touches_password() {
+        let mut form = AccountSetupForm::default();
+        form.email = "ada@example.com".into();
+        form.password = "keep-me".into();
+        let result = crate::autodiscovery::parse_autoconfig(
+            br#"<?xml version="1.0"?>
+<clientConfig version="1.1"><emailProvider id="example.com">
+<domain>example.com</domain><displayName>Example Mail</displayName>
+<incomingServer type="imap"><hostname>imap.example.com</hostname><port>993</port>
+<socketType>SSL</socketType><authentication>password-cleartext</authentication>
+<username>%EMAILADDRESS%</username></incomingServer>
+<outgoingServer type="smtp"><hostname>smtp.example.com</hostname><port>587</port>
+<socketType>STARTTLS</socketType><authentication>password-cleartext</authentication>
+<username>%EMAILLOCALPART%</username></outgoingServer>
+</emailProvider></clientConfig>"#,
+            "ada@example.com",
+            "https://autoconfig.example.com/mail/config-v1.1.xml",
+        )
+        .unwrap();
+        let notice = form.apply_discovery(&result).unwrap();
+        assert_eq!(form.imap_host, "imap.example.com");
+        assert_eq!(form.imap_port, "993");
+        assert_eq!(form.smtp_host, "smtp.example.com");
+        assert_eq!(form.smtp_username, "ada");
+        assert_eq!(form.password, "keep-me");
+        assert!(notice.contains("nothing was contacted with your password"));
+    }
+
+    fn pop3_form() -> AccountSetupForm {
+        AccountSetupForm {
+            protocol: AccountProtocol::Pop3Smtp,
+            display_name: "Demo User".into(),
+            email: "demo@example.com".into(),
+            pop3_host: "pop.example.com".into(),
+            pop3_port: "995".into(),
+            pop3_tls: TlsMode::ImplicitTls,
+            pop3_username: String::new(),
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: "587".into(),
+            smtp_tls: TlsMode::StartTls,
+            smtp_username: String::new(),
+            password: FAKE_PASSWORD.into(),
+            ..AccountSetupForm::default()
+        }
+    }
+
+    #[test]
+    fn pop3_setup_applies_clears_other_kinds_and_preserves_seen() {
+        let mut store = MailStore::new();
+        let mut form = pop3_form();
+        assert!(
+            form.validate(false).is_empty(),
+            "{:?}",
+            form.validate(false)
+        );
+        let (id, secret) = form.apply(&mut store, None, false).unwrap();
+        assert!(secret.is_some());
+        let acc = store.account(&id).unwrap();
+        assert!(acc.pop3.is_some() && acc.imap.is_none() && acc.jmap.is_none());
+        assert!(acc.smtp.is_some());
+        assert!(account_is_configured(Some(acc)));
+        assert_eq!(
+            acc.pop3.as_ref().unwrap().server.username,
+            "demo@example.com"
+        );
+        assert!(!acc.pop3.as_ref().unwrap().delete_after_download);
+        // Seen UIDLs survive a re-save with the same server,
+        // and reset when the host changes.
+        store.accounts[0]
+            .pop3
+            .as_mut()
+            .unwrap()
+            .record_seen(["uidl-1", "uidl-2"]);
+        let mut form = AccountSetupForm::from_account(store.account(&id));
+        assert_eq!(form.protocol, AccountProtocol::Pop3Smtp);
+        assert_eq!(form.pop3_host, "pop.example.com");
+        form.apply(&mut store, Some(&id), true).unwrap();
+        assert_eq!(
+            store
+                .account(&id)
+                .unwrap()
+                .pop3
+                .as_ref()
+                .unwrap()
+                .seen_uidls,
+            vec!["uidl-1".to_string(), "uidl-2".to_string()]
+        );
+        let mut form = AccountSetupForm::from_account(store.account(&id));
+        form.pop3_host = "pop.other.example.com".into();
+        form.apply(&mut store, Some(&id), true).unwrap();
+        assert!(store
+            .account(&id)
+            .unwrap()
+            .pop3
+            .as_ref()
+            .unwrap()
+            .seen_uidls
+            .is_empty());
+        // Plaintext POP3 is refused like plaintext IMAP.
+        let mut form = pop3_form();
+        form.pop3_tls = TlsMode::None;
+        assert!(form
+            .validate(false)
+            .iter()
+            .any(|e| e.contains("POP3 must use")));
+    }
+
+    #[test]
+    fn apply_discovery_selects_pop3_when_no_imap_offered() {
+        let mut form = AccountSetupForm::default();
+        form.email = "ada@example.com".into();
+        form.password = "keep-me".into();
+        let result = crate::autodiscovery::parse_autoconfig(
+            br#"<?xml version="1.0"?>
+<clientConfig version="1.1"><emailProvider id="example.com">
+<domain>example.com</domain><displayName>Example Mail</displayName>
+<incomingServer type="pop3"><hostname>pop.example.com</hostname><port>995</port>
+<socketType>SSL</socketType><authentication>password-cleartext</authentication>
+<username>%EMAILADDRESS%</username></incomingServer>
+<outgoingServer type="smtp"><hostname>smtp.example.com</hostname><port>587</port>
+<socketType>STARTTLS</socketType><authentication>password-cleartext</authentication>
+<username>%EMAILADDRESS%</username></outgoingServer>
+</emailProvider></clientConfig>"#,
+            "ada@example.com",
+            "https://autoconfig.example.com/mail/config-v1.1.xml",
+        )
+        .unwrap();
+        let notice = form.apply_discovery(&result).unwrap();
+        assert_eq!(form.protocol, AccountProtocol::Pop3Smtp);
+        assert_eq!(form.pop3_host, "pop.example.com");
+        assert_eq!(form.pop3_port, "995");
+        assert_eq!(form.smtp_host, "smtp.example.com");
+        assert_eq!(form.password, "keep-me");
+        assert!(notice.contains("POP3 pop.example.com:995"), "{notice}");
+    }
+
+    struct Pop3Script {
+        incoming: std::io::Cursor<Vec<u8>>,
+        sent: Vec<u8>,
+    }
+    impl Read for Pop3Script {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.incoming.read(buf)
+        }
+    }
+    impl Write for Pop3Script {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.sent.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Transport for Pop3Script {
+        fn is_encrypted(&self) -> bool {
+            true
+        }
+        fn start_tls(&mut self, _host: &str) -> crate::MailResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pop3_download_imports_new_only_and_persists_seen_uidls() {
+        let mut store = MailStore::new();
+        let mut form = pop3_form();
+        let (id, _) = form.apply(&mut store, None, false).unwrap();
+        store.accounts[0]
+            .pop3
+            .as_mut()
+            .unwrap()
+            .record_seen(["seen-1"]);
+        // Greeting, CAPA (no SASL: USER/PASS), auth, UIDL with
+        // one seen + one new, RETR the new one, QUIT. No DELE:
+        // leave-on-server is the default.
+        let script = concat!(
+            "+OK ready\r\n",
+            "+OK caps\r\nTOP\r\nUIDL\r\nUSER\r\n.\r\n",
+            "+OK user\r\n+OK ready\r\n",
+            "+OK 2 messages\r\n1 seen-1\r\n2 new-2\r\n.\r\n",
+            "+OK 120 octets\r\n",
+            "From: Maya <maya@example.com>\r\n",
+            "To: demo@example.com\r\n",
+            "Subject: POP3 hello\r\n",
+            "Message-ID: <pop3-hello@example.com>\r\n",
+            "\r\n",
+            "Downloaded by POP3.\r\n",
+            ".\r\n",
+            "+OK bye\r\n",
+        );
+        let mut client = crate::pop3::Pop3Client::new(Pop3Script {
+            incoming: std::io::Cursor::new(script.as_bytes().to_vec()),
+            sent: Vec::new(),
+        })
+        .unwrap();
+        let auth = AuthCredential::password(FAKE_PASSWORD.to_string());
+        let (sync, warning) =
+            perform_pop3_download_with_client(&mut store, &id, &auth, NOW, &mut client).unwrap();
+        assert_eq!(sync.imported, 1);
+        assert_eq!(sync.already_present, 1);
+        assert!(warning.is_none(), "{warning:?}");
+        let inbox = store
+            .system_folder(&id, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let msg = store
+            .messages
+            .iter()
+            .find(|m| m.folder_id == inbox)
+            .expect("imported into Inbox");
+        assert_eq!(msg.subject, "POP3 hello");
+        assert!(msg.labels.contains(&"pop3:new-2".to_string()));
+        assert_eq!(
+            store
+                .account(&id)
+                .unwrap()
+                .pop3
+                .as_ref()
+                .unwrap()
+                .seen_uidls,
+            vec!["new-2".to_string(), "seen-1".to_string()]
+        );
+        // Seen state survives a store round-trip, so the next
+        // launch does not re-download.
+        let back = MailStore::deserialize(&store.serialize()).unwrap();
+        let pop3 = back.account(&id).unwrap().pop3.as_ref().unwrap();
+        assert_eq!(pop3.server.host, "pop.example.com");
+        assert_eq!(pop3.seen_uidls.len(), 2);
+        assert!(!pop3.delete_after_download);
     }
 }

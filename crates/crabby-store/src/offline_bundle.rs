@@ -590,8 +590,16 @@ pub fn verify_bundle_contents(
         return Err(format!("over the {MAX_BUNDLE_ITEMS}-item bundle cap"));
     }
     let mut report = BundleContentsReport::default();
-    let planned: BTreeMap<&str, &BundleItem> =
-        plan.items.iter().map(|i| (i.app_id.as_str(), i)).collect();
+    // Duplicate planned records are inconsistent facts, not
+    // last-wins: report them and never call the bundle exact.
+    let mut planned: BTreeMap<&str, &BundleItem> = BTreeMap::new();
+    for item in &plan.items {
+        if planned.insert(item.app_id.as_str(), item).is_some()
+            && !report.duplicates.contains(&item.app_id)
+        {
+            report.duplicates.push(item.app_id.clone());
+        }
+    }
     let mut seen: HashSet<&str> = HashSet::new();
     for artifact in present {
         if !seen.insert(artifact.app_id.as_str()) {
@@ -873,6 +881,32 @@ mod tests {
         });
         let report = verify_bundle_contents(&p, &extra).unwrap();
         assert!(!report.complete && report.extra.len() == 1);
+    }
+
+    #[test]
+    fn proof51_duplicate_planned_items_are_not_complete() {
+        let offered = vec![entry("com.example.a", "1.0.0", 10)];
+        let mut p = plan(
+            &["com.example.a"],
+            &[],
+            &offered,
+            &[],
+            &BundlePolicy::default(),
+        );
+        // A second planned record for the same app (different
+        // version) must not resolve last-wins to complete.
+        let mut dup = p.items[0].clone();
+        dup.version = Version::parse("2.0.0").unwrap();
+        p.items.push(dup);
+        let present = vec![PresentArtifact {
+            app_id: "com.example.a".into(),
+            version: "2.0.0".into(),
+            size_bytes: 10,
+            sha256_hex: "a".repeat(64),
+        }];
+        let report = verify_bundle_contents(&p, &present).unwrap();
+        assert!(!report.complete, "{}", report.summary());
+        assert!(!report.duplicates.is_empty(), "{report:?}");
     }
 
     #[test]
