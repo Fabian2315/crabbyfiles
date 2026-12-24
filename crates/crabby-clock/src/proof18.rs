@@ -131,9 +131,14 @@ mod tests {
         let mut overdue = CountdownTimer::new(1, "old", 60_000);
         overdue.start(1_000);
         a.timers.push(overdue);
+        // Proof 21: a forged timer refuses the read
+        // outright instead of being skipped under an Ok
+        // that reads as "nothing running".
         let mut invalid = CountdownTimer::new(2, "bad", -5_000);
         invalid.state = TimerState::Running;
         a.timers.push(invalid);
+        assert!(a.next_timer(now).is_err());
+        a.timers.pop();
         assert_eq!(a.next_timer(now).unwrap(), None);
         let mut live = CountdownTimer::new(3, "live", 60_000);
         live.start(now * 1000);

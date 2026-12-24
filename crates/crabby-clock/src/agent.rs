@@ -499,9 +499,105 @@ impl AgentApi {
         Ok(())
     }
 
+    /// Alarm state a read verb may answer over. The pub
+    /// fields can be pushed past construction, and reads
+    /// answered Ok/None/empty over forged alarms (duplicate
+    /// or invalid ids, impossible times, unpersistable
+    /// labels/snoozes, over-cap counts) as if the schedule
+    /// were honestly empty (proof 21). `now_unix` applies
+    /// the loader's snooze cap when the verb has one.
+    fn alarms_readable(&self, now_unix: Option<i64>) -> Result<(), String> {
+        if self.alarms.len() > MAX_ALARMS {
+            return Err(format!("too many alarms (cap {MAX_ALARMS})"));
+        }
+        let timer_ids: std::collections::HashSet<u64> = self.timers.iter().map(|t| t.id).collect();
+        let mut seen = std::collections::HashSet::new();
+        for a in &self.alarms {
+            if a.id == 0 || a.id == u64::MAX || !seen.insert(a.id) || timer_ids.contains(&a.id) {
+                return Err(format!(
+                    "alarm id {} is zero, maximal or duplicated; refusing to read",
+                    a.id
+                ));
+            }
+            if !a.is_valid_time() || !label_persistable(&a.label) {
+                return Err(format!(
+                    "alarm {} is in a state the store would refuse",
+                    a.id
+                ));
+            }
+            if let Some(until) = a.snooze_until_unix {
+                if !a.enabled
+                    || !(1..=crate::persist::MAX_UNIX_SECS).contains(&until)
+                    || now_unix.is_some_and(|now| until > now.saturating_add(8 * 86_400))
+                {
+                    return Err(format!("alarm {} snooze is unpersistable", a.id));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Timer counterpart of [`Self::alarms_readable`]:
+    /// every timer must be persistable, ids unique in the
+    /// shared space, and a running end within the loader's
+    /// duration-plus-skew window at `now_unix`.
+    fn timers_readable(&self, now_unix: Option<i64>) -> Result<(), String> {
+        if self.timers.len() > MAX_TIMERS {
+            return Err(format!("too many timers (cap {MAX_TIMERS})"));
+        }
+        let alarm_ids: std::collections::HashSet<u64> = self.alarms.iter().map(|a| a.id).collect();
+        let mut seen = std::collections::HashSet::new();
+        for t in &self.timers {
+            if !seen.insert(t.id) || alarm_ids.contains(&t.id) || !timer_persistable(t) {
+                return Err(format!(
+                    "timer {} is duplicated or in a state the store would refuse",
+                    t.id
+                ));
+            }
+            if let (Some(now), TimerState::Running, Some(end)) = (now_unix, t.state, t.ends_at_ms())
+            {
+                let limit = now
+                    .saturating_mul(1000)
+                    .saturating_add(t.duration_ms)
+                    .saturating_add(86_400_000);
+                if end > limit {
+                    return Err(format!(
+                        "timer {} running end is beyond its duration; refusing to read",
+                        t.id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Focus counterpart: plan/goal reads refuse forged
+    /// config/counters/state instead of projecting from
+    /// clamped nonsense (proof 21).
+    /// Stopwatch counterpart: forged laps refuse instead
+    /// of reading Ok(None), which is indistinguishable
+    /// from "no laps yet" (proof 21).
+    fn stopwatch_readable(&self) -> Result<(), String> {
+        if self.stopwatch.laps_consistent() {
+            Ok(())
+        } else {
+            Err("stopwatch laps are inconsistent; refusing to read".into())
+        }
+    }
+
+    fn focus_readable(&self, now_unix: i64) -> Result<(), String> {
+        if focus_persistable(&self.focus, now_unix.saturating_mul(1000)) {
+            Ok(())
+        } else {
+            Err("focus session is in a state the store would refuse".into())
+        }
+    }
+
     /// Read-gated health summary (counts/posture only).
     pub fn health(&self) -> Result<HealthInfo, String> {
         self.read_gate()?;
+        self.alarms_readable(None)?;
+        self.timers_readable(None)?;
         Ok(HealthInfo {
             alarms: self.alarms.len(),
             enabled_alarms: self.alarms.iter().filter(|a| a.enabled).count(),
@@ -535,6 +631,7 @@ impl AgentApi {
     pub fn next_alarm(&self, now_unix: i64) -> Result<Option<(u64, i64)>, String> {
         self.read_gate()?;
         self.offset_gate()?;
+        self.alarms_readable(Some(now_unix))?;
         Ok(self
             .alarms
             .iter()
@@ -577,6 +674,7 @@ impl AgentApi {
     /// at now+60.5s has not finished at now+60.
     pub fn next_timer(&self, now_unix: i64) -> Result<Option<(u64, i64)>, String> {
         self.read_gate()?;
+        self.timers_readable(Some(now_unix))?;
         Ok(self
             .timers
             .iter()
@@ -669,6 +767,7 @@ impl AgentApi {
         if !(1..=64).contains(&count) {
             return Err("count must be 1..=64".into());
         }
+        self.alarms_readable(Some(now_unix))?;
         Ok(upcoming_alarms(
             &self.alarms,
             now_unix,
@@ -714,6 +813,7 @@ impl AgentApi {
         if !(1..=64).contains(&count) {
             return Err("count must be 1..=64".into());
         }
+        self.focus_readable(now_unix)?;
         Ok(self.focus.plan(now_unix.saturating_mul(1000), count))
     }
 
@@ -721,6 +821,7 @@ impl AgentApi {
     /// `None` before the first lap.
     pub fn lap_insights(&self) -> Result<Option<LapInsights>, String> {
         self.read_gate()?;
+        self.stopwatch_readable()?;
         Ok(self.stopwatch.lap_insights())
     }
 
@@ -737,6 +838,7 @@ impl AgentApi {
         if !(0..=7 * 86_400).contains(&window_secs) || !(0..=3600).contains(&within_secs) {
             return Err("window must be 0..=7 days, within 0..=3600 seconds".into());
         }
+        self.alarms_readable(Some(now_unix))?;
         Ok(alarm_collisions(
             &self.alarms,
             now_unix,
@@ -758,6 +860,7 @@ impl AgentApi {
         if !(1..=48).contains(&goal_sessions) {
             return Err("goal sessions must be 1..=48".into());
         }
+        self.focus_readable(now_unix)?;
         let local_day = now_unix
             .saturating_add(self.offset_min as i64 * 60)
             .div_euclid(86_400);
@@ -771,6 +874,7 @@ impl AgentApi {
     pub fn alarms_ics(&self, now_unix: i64) -> Result<String, String> {
         self.read_gate()?;
         self.offset_gate()?;
+        self.alarms_readable(Some(now_unix))?;
         self.ics_cap_gate()?;
         Ok(alarms_ics(&self.alarms, now_unix, self.offset_min))
     }
@@ -801,6 +905,7 @@ impl AgentApi {
         if effective_offset_checked(city, now_unix).is_none() {
             return Err(format!("{city_name} is not modelled at that instant"));
         }
+        self.alarms_readable(Some(now_unix))?;
         self.ics_cap_gate()?;
         Ok(Some(alarms_ics_tz(&self.alarms, now_unix, city)))
     }
@@ -995,6 +1100,7 @@ impl AgentApi {
         if !(0..=30 * 86_400).contains(&horizon_secs) {
             return Err("horizon must be 0..=30 days".into());
         }
+        self.timers_readable(Some(now_unix))?;
         Ok(timer_finish_timeline(
             &self.timers,
             now_unix.saturating_mul(1000),
@@ -1013,6 +1119,7 @@ impl AgentApi {
         if target_total_ms <= 0 || !(1..=1000).contains(&total_laps) {
             return Err("target must be positive and total_laps 1..=1000".into());
         }
+        self.stopwatch_readable()?;
         Ok(pace_plan(&self.stopwatch, target_total_ms, total_laps))
     }
 
@@ -1399,10 +1506,9 @@ impl AgentApi {
     pub fn lap_analytics(&self) -> Result<Option<crate::leap10::LapAnalytics>, String> {
         self.read_gate()?;
         // Same forged-lap gate as lap_insights: mapping to
-        // bare lap_ms discarded the inconsistency (proof 16).
-        if !self.stopwatch.laps_consistent() {
-            return Ok(None);
-        }
+        // bare lap_ms discarded the inconsistency (proof
+        // 16); refusal, not Ok(None), since proof 21.
+        self.stopwatch_readable()?;
         let laps: Vec<i64> = self.stopwatch.laps.iter().map(|l| l.lap_ms).collect();
         Ok(crate::leap10::lap_analytics(&laps))
     }

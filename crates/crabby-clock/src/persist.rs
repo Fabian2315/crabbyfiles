@@ -428,11 +428,13 @@ fn sanitised_alarms(alarms: &[Alarm], now_unix: Option<i64>) -> Vec<Alarm> {
 }
 
 /// Canonical writer form for a known-header store/alarms
-/// text: LF endings, no blank lines, no leading/trailing
-/// whitespace, no tabs, single-space field separators
-/// (free-text tails may carry internal double spaces,
-/// but may not start with one), and for v5 the writer's
-/// record order with no duplicate pins. Aliases of the
+/// text: LF endings with a final newline, no blank lines,
+/// no leading/trailing whitespace, no tabs, single-space
+/// field separators (free-text tails may carry internal
+/// double spaces, but may not start with one), the
+/// writer's record order in every store version, and for
+/// v5 no duplicate pins and no free text the loader would
+/// silently clean. Aliases of the
 /// same state loaded silently before (proof 20); a
 /// hand-edited or mangled copy is refused, not guessed.
 /// Called only after the header refusal check, so a
@@ -441,6 +443,12 @@ fn sanitised_alarms(alarms: &[Alarm], now_unix: Option<i64>) -> Vec<Alarm> {
 fn validate_canonical_form(text: &str, store_version: Option<u8>) -> Result<(), String> {
     if text.contains('\r') || text.contains('\t') {
         return Err("non-canonical line endings or tabs in clock store".into());
+    }
+    // Every writer record ends with LF; a missing final
+    // newline is a truncated write, not a complete store
+    // (proof 21).
+    if !text.ends_with('\n') {
+        return Err("non-canonical missing final newline in clock store".into());
     }
     // Writer record order (v5): seen, prefs, pins, alarms,
     // snoozes, timers, focus, stopwatch, laps. Alarms were
@@ -507,12 +515,34 @@ fn validate_canonical_form(text: &str, store_version: Option<u8>) -> Result<(), 
         if !separator_ok {
             return Err(bad("field separators"));
         }
-        if store_version == Some(5) {
+        // Record order is the writer's in every store
+        // version (minus records that version lacks), not
+        // just v5: a legacy store with a snooze before its
+        // alarm loaded through the out-of-order alarm
+        // pre-parse (proof 21, completing proof 20).
+        if store_version.is_some() {
             if let Some(r) = rank(kind) {
                 if r < last_rank {
                     return Err(bad("record order"));
                 }
                 last_rank = r;
+            }
+        }
+        if store_version == Some(5) {
+            // v5 free text the loader would silently clean
+            // (format/control characters) is not writer
+            // output; legacy stores keep sanitise-on-load.
+            let free_text: Option<&str> = match kind {
+                "alarm" => line.splitn(6, ' ').nth(5),
+                "timer" => line.splitn(9, ' ').nth(8),
+                "pin" => line.get(4..),
+                "prefs" => line.split_once(" selected=").map(|(_, sel)| sel),
+                _ => None,
+            };
+            if let Some(tail) = free_text {
+                if clean_label(tail) != tail {
+                    return Err(bad("free text the loader would rewrite"));
+                }
             }
             if kind == "pin" {
                 // The v5 writer never duplicates a pin and
@@ -530,11 +560,20 @@ fn validate_canonical_form(text: &str, store_version: Option<u8>) -> Result<(), 
 }
 
 pub fn serialize_alarms(alarms: &[Alarm]) -> String {
+    serialize_alarms_inner(alarms, true)
+}
+
+/// `budget` drops whole alarm+snooze units past the
+/// loader's aggregate byte cap: per-record caps alone let
+/// 4096 wide-char labels serialise unloadably (proof 21).
+/// The checked/save forms pass `false` so over-budget
+/// state refuses there instead of dropping silently.
+fn serialize_alarms_inner(alarms: &[Alarm], budget: bool) -> String {
     let mut out = String::from(HEADER);
     out.push('\n');
     for a in sanitised_alarms(alarms, None) {
         let days: String = a.days.iter().map(|d| if *d { '1' } else { '0' }).collect();
-        out.push_str(&format!(
+        let mut unit = format!(
             "alarm {} {:02}:{:02} {} {} {}\n",
             a.id,
             a.hour,
@@ -542,13 +581,18 @@ pub fn serialize_alarms(alarms: &[Alarm]) -> String {
             days,
             if a.enabled { 1 } else { 0 },
             a.label
-        ));
+        );
         // Snooze rides in its own record (as in the v5
         // store): dropping it here silently lost state the
-        // fallible save path refuses to drop (proof 16).
+        // fallible save path refuses to drop (proof 16), so
+        // the budget keeps or drops the pair together.
         if let Some(until) = a.snooze_until_unix {
-            out.push_str(&format!("snooze {} {}\n", a.id, until));
+            unit.push_str(&format!("snooze {} {}\n", a.id, until));
         }
+        if budget && (out.len() + unit.len()) as u64 > MAX_STORE_BYTES {
+            continue;
+        }
+        out.push_str(&unit);
     }
     out
 }
@@ -571,6 +615,10 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
     }
     validate_canonical_form(text, None)?;
     let mut alarms: Vec<Alarm> = Vec::new();
+    // The writer emits a snooze immediately after its
+    // alarm; interleaved placement is a non-canonical
+    // alias (proof 21).
+    let mut prev_alarm_id: Option<u64> = None;
     for (n, line) in lines.enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -593,11 +641,17 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
             if sp.next().is_some() {
                 return Err(parse("snooze record"));
             }
+            if prev_alarm_id != Some(id) {
+                return Err(parse("snooze not immediately after its alarm"));
+            }
+            prev_alarm_id = None;
             match alarms.iter_mut().find(|a| a.id == id) {
-                Some(alarm) if alarm.snooze_until_unix.is_none() => {
+                // A disabled alarm's snooze is state the
+                // writer never emits (proof 21).
+                Some(alarm) if alarm.snooze_until_unix.is_none() && alarm.enabled => {
                     alarm.snooze_until_unix = Some(until)
                 }
-                _ => return Err(parse("snooze for unknown or duplicate alarm")),
+                _ => return Err(parse("snooze for unknown, duplicate or disabled alarm")),
             }
             continue;
         }
@@ -646,6 +700,7 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
         if label.is_empty() {
             return Err(parse("label"));
         }
+        prev_alarm_id = Some(id);
         alarms.push(Alarm {
             id,
             label,
@@ -667,7 +722,7 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
 /// documented-lossy sanitiser.
 pub fn checked_serialize_alarms(alarms: &[Alarm]) -> Result<String, String> {
     validate_alarms(alarms)?;
-    let text = serialize_alarms(alarms);
+    let text = serialize_alarms_inner(alarms, false);
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
             "serialised clock alarms are {} bytes; the limit is {MAX_STORE_BYTES}",
@@ -976,13 +1031,24 @@ fn state_from_key(s: &str) -> Option<TimerState> {
 /// survives a restart; `now_ms` also snapshots paused
 /// remaining time and the last-seen stamp.
 pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
+    serialize_store_full_inner(store, now_ms, true)
+}
+
+/// `budget` drops whole pin/alarm/timer/lap records past
+/// the loader's aggregate byte cap (reserving room for
+/// the focus/stopwatch tail), so the infallible form
+/// always emits loadable text; the checked/save forms
+/// pass `false` and refuse over-budget state instead of
+/// dropping it silently (proof 21).
+fn serialize_store_full_inner(store: &Store, now_ms: i64, budget: bool) -> String {
     // The infallible serialiser is a documented-lossy
     // sanitiser: every field is clamped/dropped into the
     // loader's accepted form instead of emitted unloadably
     // (proof 20, completing proof 19's cycles clamp).
-    // State `validate_store` accepts passes through
-    // unchanged, so the checked form stays exact; the
-    // aggregate byte cap remains the checked form's gate.
+    // State `validate_store` accepts and that fits the
+    // byte budget passes through unchanged, so the
+    // checked form stays exact.
+    let tail_reserve = if budget { 1024 } else { 0 };
     let now_ms = now_ms.clamp(0, MAX_UNIX_MS);
     let now_unix = now_ms / 1000;
     let mut out = String::from(STORE_HEADER_V5);
@@ -1038,13 +1104,22 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
         }
         let name = sanitised_city(name);
         if !name.is_empty() && pin_seen.insert(name.clone()) {
-            out.push_str(&format!("pin {name}\n"));
+            let line = format!("pin {name}\n");
+            if budget && (out.len() + line.len() + tail_reserve) as u64 > MAX_STORE_BYTES {
+                continue;
+            }
+            out.push_str(&line);
         }
     }
     let alarms = sanitised_alarms(&store.alarms, Some(now_unix));
+    // Snooze records follow the alarm block; reserve their
+    // bytes as each alarm is kept so the budget never
+    // keeps an alarm and drops its snooze.
+    let mut snooze_lines: Vec<String> = Vec::new();
+    let mut snooze_bytes = 0usize;
     for a in &alarms {
         let days: String = a.days.iter().map(|d| if *d { '1' } else { '0' }).collect();
-        out.push_str(&format!(
+        let line = format!(
             "alarm {} {:02}:{:02} {} {} {}\n",
             a.id,
             a.hour,
@@ -1052,12 +1127,25 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
             days,
             if a.enabled { 1 } else { 0 },
             a.label
-        ));
-    }
-    for a in &alarms {
-        if let Some(until) = a.snooze_until_unix {
-            out.push_str(&format!("snooze {} {}\n", a.id, until));
+        );
+        let snooze_line = a
+            .snooze_until_unix
+            .map(|until| format!("snooze {} {}\n", a.id, until));
+        let extra = snooze_line.as_ref().map_or(0, |l| l.len());
+        if budget
+            && (out.len() + line.len() + snooze_bytes + extra + tail_reserve) as u64
+                > MAX_STORE_BYTES
+        {
+            continue;
         }
+        out.push_str(&line);
+        if let Some(snooze_line) = snooze_line {
+            snooze_bytes += snooze_line.len();
+            snooze_lines.push(snooze_line);
+        }
+    }
+    for line in snooze_lines {
+        out.push_str(&line);
     }
     // One id space across alarms and timers, as the loader
     // enforces: colliding/duplicate/invalid timer ids drop.
@@ -1070,7 +1158,6 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
         if !valid_id(t.id) || !timer_ids.insert(t.id) {
             continue;
         }
-        timers_written += 1;
         let duration = t.duration_ms.clamp(1, MAX_TIMER_DURATION_MS);
         let cycles_total = t.cycles_total.clamp(1, 999);
         // A live timer must have cycles left: clamping done
@@ -1109,7 +1196,7 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
             (TimerState::Idle, _) => (TimerState::Idle, duration, -1),
             (TimerState::Finished, _) => (TimerState::Finished, 0, -1),
         };
-        out.push_str(&format!(
+        let line = format!(
             "timer {} {} {} {} {} {} {} {}\n",
             t.id,
             duration,
@@ -1119,7 +1206,12 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
             cycles_total,
             cycles_done,
             sanitised_label(&t.label, "Timer")
-        ));
+        );
+        if budget && (out.len() + line.len() + tail_reserve) as u64 > MAX_STORE_BYTES {
+            continue;
+        }
+        timers_written += 1;
+        out.push_str(&line);
     }
     if let Some(f) = &store.focus {
         let focus_minutes = f.focus_minutes.clamp(1, 240);
@@ -1244,7 +1336,11 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
             {
                 break;
             }
-            out.push_str(&format!("lap {} {}\n", lap.lap_ms, lap.total_ms));
+            let line = format!("lap {} {}\n", lap.lap_ms, lap.total_ms);
+            if budget && (out.len() + line.len()) as u64 > MAX_STORE_BYTES {
+                break;
+            }
+            out.push_str(&line);
             prev_total = lap.total_ms;
         }
     }
@@ -1256,7 +1352,7 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
 /// unloadably (proof 18).
 pub fn checked_serialize_store_full(store: &Store, now_ms: i64) -> Result<String, String> {
     validate_store(store, now_ms)?;
-    let text = serialize_store_full(store, now_ms);
+    let text = serialize_store_full_inner(store, now_ms, false);
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
             "serialised clock store is {} bytes; the limit is {MAX_STORE_BYTES}",
@@ -1353,13 +1449,15 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
     validate_canonical_form(text, Some(version))?;
     let mut store = Store::default();
     // Reuse the strict v1 alarm parser over alarm lines only.
-    let alarm_text = format!(
-        "{HEADER}\n{}",
-        text.lines()
-            .filter(|l| l.trim_start().starts_with("alarm "))
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
+    let alarm_lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.trim_start().starts_with("alarm "))
+        .collect();
+    let alarm_text = if alarm_lines.is_empty() {
+        format!("{HEADER}\n")
+    } else {
+        format!("{HEADER}\n{}\n", alarm_lines.join("\n"))
+    };
     store.alarms = deserialize_alarms(&alarm_text)?;
     let mut seen_seen = false;
     let mut seen_prefs = false;
@@ -1553,6 +1651,18 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 .ok_or_else(|| parse("snooze time"))?;
             if parts.next().is_some() || snoozed.contains(&id) {
                 return Err(parse("snooze record"));
+            }
+            // The writer emits snoozes in alarm order; a
+            // shuffled snooze block is a hand-edited alias
+            // (proof 21).
+            let alarm_pos = store.alarms.iter().position(|a| a.id == id);
+            let last_pos = snoozed
+                .last()
+                .and_then(|last| store.alarms.iter().position(|a| a.id == *last));
+            if let (Some(pos), Some(last)) = (alarm_pos, last_pos) {
+                if pos < last {
+                    return Err(parse("snooze record order"));
+                }
             }
             snoozed.push(id);
             match store.alarms.iter_mut().find(|a| a.id == id) {
@@ -1760,7 +1870,12 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                     // is at least the phase length; below
                     // that a completion mints a session for
                     // a fraction of the phase (proof 18).
+                    // The writer omits the field when the
+                    // credit equals the phase length;
+                    // spelling it out is a non-canonical
+                    // alias (proof 21).
                     if !matches!(state, TimerState::Running | TimerState::Paused)
+                        || credit == phase_ms
                         || !(remaining.max(phase_ms)..=cap).contains(&credit)
                     {
                         return Err(parse("focus phase credit"));
@@ -1846,8 +1961,12 @@ fn parse_prefs(rest: &str, version: u8) -> Option<ClockPrefs> {
     let mut custom = None;
     let mut locale = None;
     let mut seconds = None;
+    // The writer emits fields in one order per version;
+    // reordered fields are a hand-edited alias (proof 21).
+    let mut keys: Vec<&str> = Vec::new();
     for field in fields.split_whitespace() {
         let (key, value) = field.split_once('=')?;
+        keys.push(key);
         match key {
             "hour12" if hour12.is_none() => hour12 = Some(parse_flag(value)?),
             "sort" if sort.is_none() => sort = Some(parse_flag(value)?),
@@ -1866,6 +1985,14 @@ fn parse_prefs(rest: &str, version: u8) -> Option<ClockPrefs> {
         }
     }
     if version >= 5 && (locale.is_none() || seconds.is_none()) {
+        return None;
+    }
+    let expected: &[&str] = if version >= 5 {
+        &["hour12", "sort", "custom", "locale", "seconds"]
+    } else {
+        &["hour12", "sort", "custom"]
+    };
+    if keys != expected {
         return None;
     }
     let selected = clean_label(selected);
@@ -2134,7 +2261,7 @@ pub fn save_store_full(store: &Store, now_ms: i64, path: &Path) -> Result<(), St
     {
         return Err(refusal);
     }
-    let text = serialize_store_full(store, now_ms);
+    let text = serialize_store_full_inner(store, now_ms, false);
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
             "serialised clock store is {} bytes; the limit is {MAX_STORE_BYTES}, refusing to save",

@@ -534,8 +534,11 @@ mod tests {
                 night: true,
             },
         ];
+        // Proof 21 bounds rules to a year of consecutive
+        // nights; 366 still exercises the saturating path
+        // this fixture was built for.
         let rules = FatigueRules {
-            max_consecutive_nights: usize::MAX,
+            max_consecutive_nights: 366,
             ..FatigueRules::default()
         };
         let report = evaluate_roster(&shifts, &rules).unwrap();
