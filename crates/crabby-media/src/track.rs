@@ -1325,8 +1325,10 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// planes of 2^BitsPerSample entries when both state
 /// (every stated sample depth agreeing); ColorMap
 /// states a palette image, the YCbCr tags a YCbCr
-/// image, and ReferenceBlackWhite an RGB or YCbCr
-/// image, when PhotometricInterpretation states.
+/// image (YCbCrCoefficients positive luma weights
+/// summing to exactly one), and ReferenceBlackWhite
+/// an RGB or YCbCr image, when
+/// PhotometricInterpretation states.
 /// TileWidth/TileLength are multiples of 16,
 /// StripOffsets states ceil(ImageLength /
 /// RowsPerStrip) strips (times SamplesPerPixel
@@ -1840,10 +1842,22 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         })
                 }
                 0x0211 => {
-                    // YCbCrCoefficients: luma weights, each
-                    // at most one.
+                    // YCbCrCoefficients: the luma weights
+                    // (LumaRed, LumaGreen, LumaBlue) of
+                    // the RGB to YCbCr transform. Y is
+                    // their weighted sum and Cb/Cr are
+                    // scaled colour differences from it,
+                    // so each weight is positive and the
+                    // three sum to exactly one.
                     ycbcr_tag = true;
-                    ty == 5 && n == 3 && rats(value).iter().all(|r| r.0 <= r.1)
+                    let r = rats(value);
+                    ty == 5
+                        && n == 3
+                        && r.iter().all(|r| r.0 > 0 && r.0 < r.1)
+                        && u128::from(r[0].0) * u128::from(r[1].1) * u128::from(r[2].1)
+                            + u128::from(r[1].0) * u128::from(r[0].1) * u128::from(r[2].1)
+                            + u128::from(r[2].0) * u128::from(r[0].1) * u128::from(r[1].1)
+                            == u128::from(r[0].1) * u128::from(r[1].1) * u128::from(r[2].1)
                 }
                 0x0214 => {
                     // ReferenceBlackWhite: black below
@@ -4103,7 +4117,9 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// padding), `ps2i` a
 /// `sig` element stating a rendering intent
 /// (`perc`/`relc`/`sat `/`absc`), `clro` a
-/// permutation of every channel, and
+/// permutation of every channel, `chrm` one CIE xy
+/// pair per channel (a stated phosphor type's pairs
+/// are that standard set's primaries), and
 /// `psid` a `psei` set of 16-byte profile IDs with
 /// mluc descriptions, `ps2s`/`psd0`..=`psd3` are
 /// `data` elements whose flag states ASCII (0,
@@ -4523,18 +4539,39 @@ fn icc_tag_element_exact(
             // count, a phosphor type (0 unknown, 1
             // BT.709, 2 SMPTE RP145, 3 EBU, 4 P22), and
             // one CIE xy pair (u16Fixed16) per channel.
+            // A stated phosphor type names a standard
+            // set of three primaries, so the pairs are
+            // that set's coordinates in R/G/B order, to
+            // the u16Fixed16 encoding (either rounding)
+            // of the stated thousandths; type 0 states
+            // its own pairs.
             if kind != b"chrm" || element.len() < 12 {
                 return false;
             }
             let count = u16::from_be_bytes(element[8..10].try_into().unwrap());
             let phosphor = u16::from_be_bytes(element[10..12].try_into().unwrap());
+            // Standard primaries in thousandths, R/G/B.
+            let row: Option<[(u64, u64); 3]> = match phosphor {
+                0 => None,
+                1 => Some([(640, 330), (300, 600), (150, 60)]),
+                2 => Some([(630, 340), (310, 595), (155, 70)]),
+                3 => Some([(640, 330), (290, 600), (150, 60)]),
+                4 => Some([(625, 340), (280, 605), (155, 70)]),
+                _ => return false,
+            };
             count == u16::from(channels)
-                && phosphor <= 4
                 && element.len() == 12 + 8 * count as usize
+                && row.is_none_or(|_| count == 3)
                 && (0..count as usize).all(|i| {
                     let x = u32_at(12 + 8 * i) as u64;
                     let y = u32_at(16 + 8 * i) as u64;
-                    (x != 0 || y != 0) && x + y <= 0x1_0000
+                    (x != 0 || y != 0)
+                        && x + y <= 0x1_0000
+                        && row.is_none_or(|row| {
+                            let (want_x, want_y) = row[i];
+                            (x * 1000).abs_diff(want_x * 65536) <= 1000
+                                && (y * 1000).abs_diff(want_y * 65536) <= 1000
+                        })
                 })
         }
         b"clro" => {
@@ -30883,6 +30920,236 @@ mod proof223b_tests {
         assert!(
             bad.is_empty(),
             "PNG eXIf Predictor mixed-format cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof264_heif_icc_chrm_phosphor_rows() {
+        // A stated phosphor/colorant type (1 BT.709,
+        // 2 SMPTE RP145, 3 EBU Tech. 3213-E, 4 P22)
+        // names a standard set of three primaries, so
+        // the stated CIE xy pairs are that set's
+        // coordinates (to the u16Fixed16 encoding of
+        // the stated thousandths), in R/G/B order.
+        // Type 0 (unknown) states its own pairs.
+        // resp/devs/bfd internals stay unpinned: their
+        // layouts would contradict the header-only
+        // forms pinned as unpinned in proof246/260, so
+        // no tightening is claimed here without
+        // revising those pins.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != b"chrm");
+            tags.push((b"chrm", element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        // Coordinates in thousandths, R/G/B.
+        let rows: [[(u32, u32); 3]; 4] = [
+            [(640, 330), (300, 600), (150, 60)],
+            [(630, 340), (310, 595), (155, 70)],
+            [(640, 330), (290, 600), (150, 60)],
+            [(625, 340), (280, 605), (155, 70)],
+        ];
+        let chrm = |phosphor: u16, pairs: &[(u32, u32)]| {
+            let mut e = b"chrm".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&3u16.to_be_bytes());
+            e.extend_from_slice(&phosphor.to_be_bytes());
+            for (x, y) in pairs {
+                // Nearest u16Fixed16 encoding.
+                e.extend_from_slice(&((x * 65536 + 500) / 1000).to_be_bytes());
+                e.extend_from_slice(&((y * 65536 + 500) / 1000).to_be_bytes());
+            }
+            e
+        };
+        for (i, row) in rows.iter().enumerate() {
+            add(
+                &extra(chrm(i as u16 + 1, row)),
+                true,
+                [
+                    "pin: chrm BT.709 row",
+                    "pin: chrm RP145 row",
+                    "pin: chrm EBU row",
+                    "pin: chrm P22 row",
+                ][i],
+            );
+        }
+        // The truncated encoding pinned in proof243.
+        let mut trunc = b"chrm".to_vec();
+        trunc.extend_from_slice(&[0; 4]);
+        trunc.extend_from_slice(&3u16.to_be_bytes());
+        trunc.extend_from_slice(&1u16.to_be_bytes());
+        for v in [0xA3D7u32, 0x547A, 0x4CCD, 0x999A, 0x2666, 0x0F5C] {
+            trunc.extend_from_slice(&v.to_be_bytes());
+        }
+        add(&extra(trunc), true, "pin: chrm BT.709 truncated encoding");
+        add(
+            &extra(chrm(0, &[(100, 200), (300, 400), (200, 100)])),
+            true,
+            "pin: chrm unknown phosphor own pairs",
+        );
+        for (phosphor, pairs, label) in [
+            (1u16, &rows[3][..], "chrm BT.709 stating P22 primaries"),
+            (2, &rows[0][..], "chrm RP145 stating BT.709 primaries"),
+            (3, &rows[0][..], "chrm EBU stating BT.709 green"),
+            (4, &rows[2][..], "chrm P22 stating EBU primaries"),
+            (
+                1,
+                &[(150, 60), (300, 600), (640, 330)][..],
+                "chrm BT.709 red/blue swapped",
+            ),
+            (
+                1,
+                &[(640, 330), (640, 330), (150, 60)][..],
+                "chrm BT.709 green states red",
+            ),
+            (
+                1,
+                &[(650, 330), (300, 600), (150, 60)][..],
+                "chrm BT.709 red x off by 0.010",
+            ),
+            (
+                4,
+                &[(625, 340), (280, 605), (155, 80)][..],
+                "chrm P22 blue y off by 0.010",
+            ),
+        ] {
+            add(&extra(chrm(phosphor, pairs)), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC chrm phosphor-row cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof264_png_exif_ycbcr_coefficients_sum() {
+        // YCbCrCoefficients are the luma weights
+        // (LumaRed, LumaGreen, LumaBlue) of the RGB to
+        // YCbCr transform: Y is their weighted sum and
+        // Cb/Cr are scaled colour differences from it,
+        // so each weight is positive (the green weight
+        // divides in the inverse, the red/blue weights
+        // scale the differences) and the three sum to
+        // exactly one, as BT.601/BT.709/BT.2020 state.
+        // Predictor 2 over complex floating point and
+        // Predictor 3 over unequal BitsPerSample stay
+        // unpinned: no confirmable rule for them is
+        // stated here.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let case = |coeffs: &[(u32, u32); 3]| {
+            // One main-IFD entry; its external value
+            // sits past the IFD0 ending at 26.
+            let mut exif = b"II*\0".to_vec();
+            exif.extend_from_slice(&8u32.to_le_bytes());
+            exif.extend_from_slice(&1u16.to_le_bytes());
+            exif.extend_from_slice(&0x0211u16.to_le_bytes());
+            exif.extend_from_slice(&5u16.to_le_bytes());
+            exif.extend_from_slice(&3u32.to_le_bytes());
+            exif.extend_from_slice(&26u32.to_le_bytes());
+            exif.extend_from_slice(&0u32.to_le_bytes());
+            for (num, den) in coeffs {
+                exif.extend_from_slice(&num.to_le_bytes());
+                exif.extend_from_slice(&den.to_le_bytes());
+            }
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        for (coeffs, label) in [
+            (
+                [(299, 1000), (587, 1000), (114, 1000)],
+                "pin: YCbCrCoefficients BT.601 sum",
+            ),
+            (
+                [(2126, 10000), (7152, 10000), (722, 10000)],
+                "pin: YCbCrCoefficients BT.709 sum",
+            ),
+            (
+                [(2627, 10000), (6780, 10000), (593, 10000)],
+                "pin: YCbCrCoefficients BT.2020 sum",
+            ),
+            ([(1, 3), (1, 3), (1, 3)], "pin: YCbCrCoefficients thirds"),
+            (
+                [(300, 1000), (590, 1000), (110, 1000)],
+                "pin: YCbCrCoefficients FCC sum",
+            ),
+        ] {
+            add(&case(&coeffs), true, label);
+        }
+        for (coeffs, label) in [
+            (
+                [(299, 1000), (587, 1000), (113, 1000)],
+                "YCbCrCoefficients sum below one",
+            ),
+            (
+                [(299, 1000), (587, 1000), (115, 1000)],
+                "YCbCrCoefficients sum past one",
+            ),
+            ([(1, 10), (1, 10), (1, 10)], "YCbCrCoefficients sum 0.3"),
+            ([(1, 2), (1, 2), (1, 2)], "YCbCrCoefficients sum 1.5"),
+            ([(1, 1), (1, 1), (1, 1)], "YCbCrCoefficients each one"),
+            (
+                [(299, 1000), (0, 1), (701, 1000)],
+                "YCbCrCoefficients zero green",
+            ),
+            (
+                [(0, 1), (587, 1000), (413, 1000)],
+                "YCbCrCoefficients zero red",
+            ),
+            (
+                [(299, 1000), (701, 1000), (0, 1)],
+                "YCbCrCoefficients zero blue",
+            ),
+            ([(1, 1), (0, 1), (0, 1)], "YCbCrCoefficients red only"),
+        ] {
+            add(&case(&coeffs), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf YCbCrCoefficients sum cases wrong: {bad:?}"
         );
     }
 }
