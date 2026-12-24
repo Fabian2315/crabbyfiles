@@ -2286,12 +2286,18 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                     // Segment payloads state the
                                     // table forms a JPEG stream
                                     // states: DQT whole tables
-                                    // (pq 0/1, tq 0..=3), DHT
+                                    // (pq 0/1, tq 0..=3, nonzero
+                                    // quantization values), DHT
                                     // whole tables (class 0/1,
                                     // id 0..=3, at most 256
-                                    // symbols), DRI exactly its
-                                    // two-byte interval; DAC
-                                    // internals stay unpinned.
+                                    // symbols, code counts never
+                                    // oversubscribing a canonical
+                                    // Huffman code), DRI exactly
+                                    // its two-byte interval, DAC
+                                    // whole two-byte conditioning
+                                    // tables (class 0/1, id
+                                    // 0..=3; the conditioning
+                                    // byte stays unpinned).
                                     let payload = &body[marker_at + 3..marker_at + 1 + len];
                                     let payload_exact = match marker {
                                         0xDB => {
@@ -2304,6 +2310,19 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                                     let (pq, tq) = (rest[0] >> 4, rest[0] & 0x0F);
                                                     let table = 1 + 64 * (pq as usize + 1);
                                                     if pq > 1 || tq > 3 || rest.len() < table {
+                                                        break false;
+                                                    }
+                                                    // Quantization
+                                                    // values divide
+                                                    // the coefficients:
+                                                    // none is zero.
+                                                    let values = &rest[1..table];
+                                                    let zero = if pq == 0 {
+                                                        values.contains(&0)
+                                                    } else {
+                                                        values.chunks_exact(2).any(|v| v == [0, 0])
+                                                    };
+                                                    if zero {
                                                         break false;
                                                     }
                                                     rest = &rest[table..];
@@ -2326,13 +2345,36 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                                         .iter()
                                                         .map(|c| *c as usize)
                                                         .sum();
-                                                    if symbols > 256 || rest.len() < 17 + symbols {
+                                                    // The counts state
+                                                    // a canonical
+                                                    // Huffman code:
+                                                    // sum of 2^-length
+                                                    // over the codes
+                                                    // is at most one
+                                                    // (scaled by
+                                                    // 2^16 here).
+                                                    let kraft: u32 = rest[1..17]
+                                                        .iter()
+                                                        .enumerate()
+                                                        .map(|(i, c)| u32::from(*c) << (15 - i))
+                                                        .sum();
+                                                    if symbols > 256
+                                                        || kraft > 0x1_0000
+                                                        || rest.len() < 17 + symbols
+                                                    {
                                                         break false;
                                                     }
                                                     rest = &rest[17 + symbols..];
                                                 }
                                         }
                                         0xDD => payload.len() == 2,
+                                        0xCC => {
+                                            !payload.is_empty()
+                                                && payload.len() % 2 == 0
+                                                && payload.chunks_exact(2).all(|table| {
+                                                    table[0] >> 4 <= 1 && table[0] & 0x0F <= 3
+                                                })
+                                        }
                                         _ => true,
                                     };
                                     if !payload_exact {
@@ -4771,7 +4813,9 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// form (XYZ/sig/dtim, the fixed-point arrays,
 /// text/desc/mluc, data, curv/para, dict, psei,
 /// mft1/mft2 and mAB/mBA with no channel
-/// agreement, pseq, ncl2/ncol, scrn, rcs2); only an
+/// agreement, pseq, ncl2/ncol, scrn, rcs2,
+/// meas/view, chrm/clro/vcgt with the profile's
+/// channel count, clrt); only an
 /// undefined element type is opaque beyond its
 /// trailing-space-padded signature.
 fn icc_tag_element_exact(
@@ -5598,6 +5642,189 @@ fn icc_tag_element_exact(
                 (flag == 0 || u32_at(at) > 0) && u32_at(at + 4) < 360 << 16 && u32_at(at + 8) <= 7
             })
     };
+    let meas_exact = || {
+        // measurementType: observer (0 unknown, 1
+        // 1931, 2 1964), measured XYZ (the backing
+        // colour: all zero for a black backing, or
+        // Y positive, as bkpt states), geometry
+        // (0 unknown, 1 0/45, 2 0/d), flare as a
+        // proportion (u16Fixed16, 0..=1.0), and the
+        // standard illuminant (0..=8).
+        kind == b"meas"
+            && element.len() == 36
+            && u32_at(8) <= 2
+            && [12, 16, 20]
+                .iter()
+                .all(|at| i32::from_be_bytes(element[*at..*at + 4].try_into().unwrap()) >= 0)
+            && (u32_at(16) != 0 || (u32_at(12) == 0 && u32_at(20) == 0))
+            && u32_at(24) <= 2
+            && u32_at(28) <= 0x1_0000
+            && u32_at(32) <= 8
+    };
+    let view_exact = || {
+        // viewingConditionsType: illuminant XYZ
+        // (absolute, its Y the luminance lumi
+        // states, so positive), surround XYZ (all
+        // zero for a dark surround, or Y positive,
+        // as bkpt states), standard illuminant
+        // 0..=8.
+        kind == b"view"
+            && element.len() == 36
+            && [8, 12, 16, 20, 24, 28]
+                .iter()
+                .all(|at| i32::from_be_bytes(element[*at..*at + 4].try_into().unwrap()) >= 0)
+            && u32_at(12) != 0
+            && (u32_at(24) != 0 || (u32_at(20) == 0 && u32_at(28) == 0))
+            && u32_at(32) <= 8
+    };
+    let chrm_exact = || {
+        // chromaticityType: the profile's channel
+        // count, a phosphor type (0 unknown, 1
+        // BT.709, 2 SMPTE RP145, 3 EBU, 4 P22), and
+        // one CIE xy pair (u16Fixed16) per channel
+        // (y positive: a stated colourant light
+        // carries luminance).
+        // A stated phosphor type names a standard
+        // set of three primaries, so the pairs are
+        // that set's coordinates in R/G/B order, to
+        // the u16Fixed16 encoding (either rounding)
+        // of the stated thousandths; type 0 states
+        // its own pairs. Three pairs are the R/G/B
+        // primaries spanning the gamut triangle,
+        // so they neither coincide nor lie on one
+        // line (nonzero signed area).
+        if kind != b"chrm" || element.len() < 12 {
+            return false;
+        }
+        let count = u16::from_be_bytes(element[8..10].try_into().unwrap());
+        let phosphor = u16::from_be_bytes(element[10..12].try_into().unwrap());
+        // Standard primaries in thousandths, R/G/B.
+        let row: Option<[(u64, u64); 3]> = match phosphor {
+            0 => None,
+            1 => Some([(640, 330), (300, 600), (150, 60)]),
+            2 => Some([(630, 340), (310, 595), (155, 70)]),
+            3 => Some([(640, 330), (290, 600), (150, 60)]),
+            4 => Some([(625, 340), (280, 605), (155, 70)]),
+            _ => return false,
+        };
+        count == u16::from(channels)
+            && element.len() == 12 + 8 * count as usize
+            && row.is_none_or(|_| count == 3)
+            && (0..count as usize).all(|i| {
+                let x = u32_at(12 + 8 * i) as u64;
+                let y = u32_at(16 + 8 * i) as u64;
+                y != 0
+                    && x + y <= 0x1_0000
+                    && row.is_none_or(|row| {
+                        let (want_x, want_y) = row[i];
+                        (x * 1000).abs_diff(want_x * 65536) <= 1000
+                            && (y * 1000).abs_diff(want_y * 65536) <= 1000
+                    })
+            })
+            && (count != 3 || {
+                let pair = |i: usize| {
+                    (
+                        i128::from(u32_at(12 + 8 * i)),
+                        i128::from(u32_at(16 + 8 * i)),
+                    )
+                };
+                let (x1, y1) = pair(0);
+                let (x2, y2) = pair(1);
+                let (x3, y3) = pair(2);
+                (x2 - x1) * (y3 - y1) != (y2 - y1) * (x3 - x1)
+            })
+    };
+    let clro_exact = || {
+        // colorantOrderType: a count, then that many
+        // channel indices naming every channel of
+        // the profile exactly once, in lay-down
+        // order.
+        if kind != b"clro" || element.len() < 12 {
+            return false;
+        }
+        let count = u32_at(8) as usize;
+        count == channels as usize
+            && element.len() == 12 + count
+            && element[12..].iter().all(|c| *c < channels)
+            && element[12..]
+                .iter()
+                .enumerate()
+                .all(|(i, c)| !element[12 + i + 1..].contains(c))
+    };
+    let clrt_exact = || {
+        // colorantTableType (the clrt input table
+        // and the clot output table alike): a count,
+        // then entries
+        // of a distinct non-empty 32-byte name and
+        // three PCS values (in a v4 Lab PCS the
+        // first is an L* encoding, at most 65280;
+        // in an XYZ PCS, Y zero states X and Z
+        // zero too).
+        if kind != b"clrt" || element.len() < 12 {
+            return false;
+        }
+        let count = u32_at(8) as usize;
+        if count == 0 || element.len() != 12 + 38 * count {
+            return false;
+        }
+        let mut names: Vec<&[u8]> = Vec::new();
+        for i in 0..count {
+            let field = &element[12 + 38 * i..12 + 38 * i + 32];
+            let text_len = field.iter().position(|b| *b == 0).unwrap_or(32);
+            if text_len == 0
+                || !field[..text_len].iter().all(|b| (0x20..=0x7E).contains(b))
+                || !field[text_len..].iter().all(|b| *b == 0)
+                || names.contains(&&field[..text_len])
+                || (lab_pcs
+                    && u16::from_be_bytes(
+                        element[12 + 38 * i + 32..12 + 38 * i + 34]
+                            .try_into()
+                            .unwrap(),
+                    ) > 65280)
+                || (pcs_xyz
+                    && element[12 + 38 * i + 34..12 + 38 * i + 36] == [0, 0]
+                    && (element[12 + 38 * i + 32..12 + 38 * i + 34] != [0, 0]
+                        || element[12 + 38 * i + 36..12 + 38 * i + 38] != [0, 0]))
+            {
+                return false;
+            }
+            names.push(&field[..text_len]);
+        }
+        true
+    };
+    let vcgt_exact = || {
+        // The Apple video-card gamma tag states its
+        // own element: gammaType 0 a formula
+        // (u16Fixed16 gamma, min, max with gamma
+        // positive and 0 <= min < max <= 1), 1 a
+        // table (one channel or the profile's
+        // channel count, nonzero entries of one or
+        // two bytes, consumed whole).
+        if kind != b"vcgt" || element.len() < 12 {
+            return false;
+        }
+        match u32_at(8) {
+            0 => {
+                element.len() == 24
+                    && u32_at(12) > 0
+                    && u32_at(16) < u32_at(20)
+                    && u32_at(20) <= 0x1_0000
+            }
+            1 => {
+                if element.len() < 18 {
+                    return false;
+                }
+                let count = u16::from_be_bytes(element[12..14].try_into().unwrap());
+                let entries = u16::from_be_bytes(element[14..16].try_into().unwrap());
+                let size = u16::from_be_bytes(element[16..18].try_into().unwrap());
+                (count == 1 || count == u16::from(channels))
+                    && entries > 0
+                    && matches!(size, 1 | 2)
+                    && element.len() == 18 + count as usize * entries as usize * size as usize
+            }
+            _ => false,
+        }
+    };
     match sig {
         b"desc" => match kind {
             b"mluc" => mluc_exact(element),
@@ -5646,156 +5873,11 @@ fn icc_tag_element_exact(
         }
         b"targ" => kind == b"text" && text_exact(element),
         b"dmdd" | b"dmnd" => kind == b"mluc" && mluc_exact(element),
-        b"meas" => {
-            // measurementType: observer (0 unknown, 1
-            // 1931, 2 1964), measured XYZ (the backing
-            // colour: all zero for a black backing, or
-            // Y positive, as bkpt states), geometry
-            // (0 unknown, 1 0/45, 2 0/d), flare as a
-            // proportion (u16Fixed16, 0..=1.0), and the
-            // standard illuminant (0..=8).
-            kind == b"meas"
-                && element.len() == 36
-                && u32_at(8) <= 2
-                && [12, 16, 20]
-                    .iter()
-                    .all(|at| i32::from_be_bytes(element[*at..*at + 4].try_into().unwrap()) >= 0)
-                && (u32_at(16) != 0 || (u32_at(12) == 0 && u32_at(20) == 0))
-                && u32_at(24) <= 2
-                && u32_at(28) <= 0x1_0000
-                && u32_at(32) <= 8
-        }
-        b"view" => {
-            // viewingConditionsType: illuminant XYZ
-            // (absolute, its Y the luminance lumi
-            // states, so positive), surround XYZ (all
-            // zero for a dark surround, or Y positive,
-            // as bkpt states), standard illuminant
-            // 0..=8.
-            kind == b"view"
-                && element.len() == 36
-                && [8, 12, 16, 20, 24, 28]
-                    .iter()
-                    .all(|at| i32::from_be_bytes(element[*at..*at + 4].try_into().unwrap()) >= 0)
-                && u32_at(12) != 0
-                && (u32_at(24) != 0 || (u32_at(20) == 0 && u32_at(28) == 0))
-                && u32_at(32) <= 8
-        }
-        b"chrm" => {
-            // chromaticityType: the profile's channel
-            // count, a phosphor type (0 unknown, 1
-            // BT.709, 2 SMPTE RP145, 3 EBU, 4 P22), and
-            // one CIE xy pair (u16Fixed16) per channel
-            // (y positive: a stated colourant light
-            // carries luminance).
-            // A stated phosphor type names a standard
-            // set of three primaries, so the pairs are
-            // that set's coordinates in R/G/B order, to
-            // the u16Fixed16 encoding (either rounding)
-            // of the stated thousandths; type 0 states
-            // its own pairs. Three pairs are the R/G/B
-            // primaries spanning the gamut triangle,
-            // so they neither coincide nor lie on one
-            // line (nonzero signed area).
-            if kind != b"chrm" || element.len() < 12 {
-                return false;
-            }
-            let count = u16::from_be_bytes(element[8..10].try_into().unwrap());
-            let phosphor = u16::from_be_bytes(element[10..12].try_into().unwrap());
-            // Standard primaries in thousandths, R/G/B.
-            let row: Option<[(u64, u64); 3]> = match phosphor {
-                0 => None,
-                1 => Some([(640, 330), (300, 600), (150, 60)]),
-                2 => Some([(630, 340), (310, 595), (155, 70)]),
-                3 => Some([(640, 330), (290, 600), (150, 60)]),
-                4 => Some([(625, 340), (280, 605), (155, 70)]),
-                _ => return false,
-            };
-            count == u16::from(channels)
-                && element.len() == 12 + 8 * count as usize
-                && row.is_none_or(|_| count == 3)
-                && (0..count as usize).all(|i| {
-                    let x = u32_at(12 + 8 * i) as u64;
-                    let y = u32_at(16 + 8 * i) as u64;
-                    y != 0
-                        && x + y <= 0x1_0000
-                        && row.is_none_or(|row| {
-                            let (want_x, want_y) = row[i];
-                            (x * 1000).abs_diff(want_x * 65536) <= 1000
-                                && (y * 1000).abs_diff(want_y * 65536) <= 1000
-                        })
-                })
-                && (count != 3 || {
-                    let pair = |i: usize| {
-                        (
-                            i128::from(u32_at(12 + 8 * i)),
-                            i128::from(u32_at(16 + 8 * i)),
-                        )
-                    };
-                    let (x1, y1) = pair(0);
-                    let (x2, y2) = pair(1);
-                    let (x3, y3) = pair(2);
-                    (x2 - x1) * (y3 - y1) != (y2 - y1) * (x3 - x1)
-                })
-        }
-        b"clro" => {
-            // colorantOrderType: a count, then that many
-            // channel indices naming every channel of
-            // the profile exactly once, in lay-down
-            // order.
-            if kind != b"clro" || element.len() < 12 {
-                return false;
-            }
-            let count = u32_at(8) as usize;
-            count == channels as usize
-                && element.len() == 12 + count
-                && element[12..].iter().all(|c| *c < channels)
-                && element[12..]
-                    .iter()
-                    .enumerate()
-                    .all(|(i, c)| !element[12 + i + 1..].contains(c))
-        }
-        b"clrt" | b"clot" => {
-            // colorantTableType (the clrt input table
-            // and the clot output table alike): a count,
-            // then entries
-            // of a distinct non-empty 32-byte name and
-            // three PCS values (in a v4 Lab PCS the
-            // first is an L* encoding, at most 65280;
-            // in an XYZ PCS, Y zero states X and Z
-            // zero too).
-            if kind != b"clrt" || element.len() < 12 {
-                return false;
-            }
-            let count = u32_at(8) as usize;
-            if count == 0 || element.len() != 12 + 38 * count {
-                return false;
-            }
-            let mut names: Vec<&[u8]> = Vec::new();
-            for i in 0..count {
-                let field = &element[12 + 38 * i..12 + 38 * i + 32];
-                let text_len = field.iter().position(|b| *b == 0).unwrap_or(32);
-                if text_len == 0
-                    || !field[..text_len].iter().all(|b| (0x20..=0x7E).contains(b))
-                    || !field[text_len..].iter().all(|b| *b == 0)
-                    || names.contains(&&field[..text_len])
-                    || (lab_pcs
-                        && u16::from_be_bytes(
-                            element[12 + 38 * i + 32..12 + 38 * i + 34]
-                                .try_into()
-                                .unwrap(),
-                        ) > 65280)
-                    || (pcs_xyz
-                        && element[12 + 38 * i + 34..12 + 38 * i + 36] == [0, 0]
-                        && (element[12 + 38 * i + 32..12 + 38 * i + 34] != [0, 0]
-                            || element[12 + 38 * i + 36..12 + 38 * i + 38] != [0, 0]))
-                {
-                    return false;
-                }
-                names.push(&field[..text_len]);
-            }
-            true
-        }
+        b"meas" => meas_exact(),
+        b"view" => view_exact(),
+        b"chrm" => chrm_exact(),
+        b"clro" => clro_exact(),
+        b"clrt" | b"clot" => clrt_exact(),
         b"rTRC" | b"gTRC" | b"bTRC" | b"kTRC" => match kind {
             b"curv" => {
                 // Count 0 is identity, count 1 a positive
@@ -5850,39 +5932,7 @@ fn icc_tag_element_exact(
         b"psid" => psei_exact(),
         b"pseq" => pseq_exact(),
         b"ncl2" | b"ncol" => kind == sig && named_exact(),
-        b"vcgt" => {
-            // The Apple video-card gamma tag states its
-            // own element: gammaType 0 a formula
-            // (u16Fixed16 gamma, min, max with gamma
-            // positive and 0 <= min < max <= 1), 1 a
-            // table (one channel or the profile's
-            // channel count, nonzero entries of one or
-            // two bytes, consumed whole).
-            if kind != b"vcgt" || element.len() < 12 {
-                return false;
-            }
-            match u32_at(8) {
-                0 => {
-                    element.len() == 24
-                        && u32_at(12) > 0
-                        && u32_at(16) < u32_at(20)
-                        && u32_at(20) <= 0x1_0000
-                }
-                1 => {
-                    if element.len() < 18 {
-                        return false;
-                    }
-                    let count = u16::from_be_bytes(element[12..14].try_into().unwrap());
-                    let entries = u16::from_be_bytes(element[14..16].try_into().unwrap());
-                    let size = u16::from_be_bytes(element[16..18].try_into().unwrap());
-                    (count == 1 || count == u16::from(channels))
-                        && entries > 0
-                        && matches!(size, 1 | 2)
-                        && element.len() == 18 + count as usize * entries as usize * size as usize
-                }
-                _ => false,
-            }
-        }
+        b"vcgt" => vcgt_exact(),
         b"calt" => {
             // calibrationDateTimeTag: a dtim element
             // stating a real calendar date and time of
@@ -5971,7 +6021,11 @@ fn icc_tag_element_exact(
         // channel agreement: a private tag states
         // no direction), pseq its profile entries,
         // ncl2/ncol their named colours, scrn its
-        // screens, and rcs2 its header.
+        // screens, rcs2 its header, meas/view their
+        // measurement/viewing forms, chrm/clro/vcgt
+        // theirs with the profile's channel count
+        // (as scrn states), and clrt its colorant
+        // table.
         // Only an undefined element type is opaque
         // beyond its trailing-space-padded signature.
         _ => match kind {
@@ -6029,6 +6083,12 @@ fn icc_tag_element_exact(
             b"ncl2" | b"ncol" => named_exact(),
             b"scrn" => scrn_exact(),
             b"rcs2" => rcs2_exact(),
+            b"meas" => meas_exact(),
+            b"view" => view_exact(),
+            b"chrm" => chrm_exact(),
+            b"clro" => clro_exact(),
+            b"clrt" => clrt_exact(),
+            b"vcgt" => vcgt_exact(),
             _ => {
                 kind[0] != b' '
                     && kind.iter().all(|b| (0x20..=0x7E).contains(b))
