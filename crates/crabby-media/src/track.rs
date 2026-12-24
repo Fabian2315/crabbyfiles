@@ -2290,7 +2290,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                     // quantization values), DHT
                                     // whole tables (class 0/1,
                                     // id 0..=3, at most 256
-                                    // symbols, code counts never
+                                    // symbols (at least one),
+                                    // code counts never
                                     // oversubscribing a canonical
                                     // Huffman code), DRI exactly
                                     // its two-byte interval, DAC
@@ -2358,7 +2359,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                                         .enumerate()
                                                         .map(|(i, c)| u32::from(*c) << (15 - i))
                                                         .sum();
-                                                    if symbols > 256
+                                                    if symbols == 0
+                                                        || symbols > 256
                                                         || kraft > 0x1_0000
                                                         || rest.len() < 17 + symbols
                                                     {
@@ -3120,7 +3122,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // table is 64 nonzero values, a Huffman
         // table 16 count bytes and that many symbols
         // (at most 12 DC categories, each a category
-        // 0..=11, or 162 AC symbols).
+        // 0..=11, or 162 AC symbols), the counts
+        // stating a canonical Huffman code (never
+        // oversubscribing it, as the JPEGTables DHT
+        // states).
         for (tag, offsets) in &jpeg_tables {
             for offset in offsets {
                 let offset = *offset as usize;
@@ -3141,8 +3146,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     let symbols: usize =
                         data[offset..offset + 16].iter().map(|c| *c as usize).sum();
                     let most = if *tag == 0x0208 { 12 } else { 162 };
+                    // Scaled by 2^16, as in the
+                    // JPEGTables DHT check.
+                    let kraft: u32 = data[offset..offset + 16]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| u32::from(*c) << (15 - i))
+                        .sum();
                     if symbols == 0
                         || symbols > most
+                        || kraft > 0x1_0000
                         || offset
                             .checked_add(16 + symbols)
                             .is_none_or(|e| e > data.len())
@@ -6009,12 +6022,14 @@ fn icc_tag_element_exact(
         // opaque in what it means, but an element
         // carrying a defined tag type signature
         // states that type's form, as the known tags
-        // carrying it do: XYZType whole triples,
+        // carrying it do: XYZType whole non-negative
+        // triples (Y zero only all-zero),
         // signatureType one signature, dateTimeType
         // a real date/time, the fixed-point array
         // types whole values, text/desc/mluc their
         // text forms, dataType its ASCII/binary
-        // flag, curv/para their curve forms, dict
+        // flag (an ASCII payload printable text),
+        // curv/para their curve forms, dict
         // its records, psei its profile IDs with
         // descriptions, mft1/mft2 their LUT
         // tables/CLUT and mAB/mBA their stages (no
@@ -6029,7 +6044,19 @@ fn icc_tag_element_exact(
         // Only an undefined element type is opaque
         // beyond its trailing-space-padded signature.
         _ => match kind {
-            b"XYZ " => element.len() >= 20 && (element.len() - 8) % 12 == 0,
+            // XYZType triples are CIE XYZ colours as
+            // the XYZ tags state them: non-negative,
+            // Y zero only for the all-zero triple.
+            b"XYZ " => {
+                element.len() >= 20
+                    && (element.len() - 8) % 12 == 0
+                    && (0..(element.len() - 8) / 12).all(|i| {
+                        let at = 8 + 12 * i;
+                        [at, at + 4, at + 8].iter().all(|at| {
+                            i32::from_be_bytes(element[*at..*at + 4].try_into().unwrap()) >= 0
+                        }) && (u32_at(at + 4) != 0 || (u32_at(at) == 0 && u32_at(at + 8) == 0))
+                    })
+            }
             b"sig " => {
                 element.len() == 12
                     && (element[8..12] == [0, 0, 0, 0]
@@ -6067,7 +6094,19 @@ fn icc_tag_element_exact(
             b"text" => text_exact(element),
             b"desc" => desc_exact(element),
             b"mluc" => mluc_exact(element),
-            b"data" => element.len() >= 12 && u32_at(8) <= 1,
+            // dataType: the flag states ASCII (0) or
+            // binary (1) data, as the PostScript tags
+            // state it; an ASCII payload is printable
+            // text (tab/CR/LF whitespace), a binary
+            // payload opaque.
+            b"data" => {
+                element.len() >= 12
+                    && u32_at(8) <= 1
+                    && (u32_at(8) == 1
+                        || element[12..].iter().all(|b| {
+                            (0x20..=0x7E).contains(b) || matches!(b, b'\r' | b'\n' | b'\t')
+                        }))
+            }
             b"curv" => {
                 element.len() >= 12
                     && (element.len() - 12) % 2 == 0
