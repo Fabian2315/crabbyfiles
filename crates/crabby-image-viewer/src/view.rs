@@ -357,12 +357,14 @@ pub fn blit_transformed(
     {
         return;
     }
-    // A non-positive/non-finite device scale is forged
-    // state, not a request to paint at a clamped scale.
-    if !device_scale.is_finite() || device_scale <= 0.0 {
+    // A device scale outside the range real displays
+    // report is forged state, not a request to paint at
+    // a silently clamped geometry (the image landed at
+    // the wrong size/position while looking painted).
+    if !device_scale.is_finite() || !(0.25..=16.0).contains(&device_scale) {
         return;
     }
-    let k = device_scale.clamp(0.25, 16.0);
+    let k = device_scale;
     let rect = t.display_rect(vp, img.width, img.height);
     let clip = match rect.intersect(vp) {
         Some(r) => r,

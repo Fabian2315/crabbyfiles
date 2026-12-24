@@ -1840,6 +1840,14 @@ pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
                                         // Palette info (bytes 68-69): 1 = colour, 2 = grayscale.
                                         // A grayscale 8bpp file has no trailer palette and its
                                         // indices are intensities, not palette entries.
+                                        // DPI fields (bytes 12..16) are physical resolution:
+                                        // zero on either axis is a forged header (every
+                                        // writer emits a real density).
+    let hdpi = u16::from_le_bytes([data[12], data[13]]);
+    let vdpi = u16::from_le_bytes([data[14], data[15]]);
+    if hdpi == 0 || vdpi == 0 {
+        return Err("PCX: zero DPI in header".into());
+    }
     let palette_info = u16::from_le_bytes([data[68], data[69]]);
     if palette_info == 0 || palette_info > 2 {
         return Err(format!("PCX: palette info {palette_info} is not defined"));
@@ -1961,6 +1969,19 @@ pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
             } else {
                 row[filled] = byte;
                 filled += 1;
+            }
+        }
+        // Padding bits inside the final packed byte
+        // (width not a whole number of pixels per byte)
+        // are defined zero too.
+        if bpp < 8 {
+            let used_bits = (w as usize * bpp) % 8;
+            if used_bits != 0 {
+                let pad_mask = (1u8 << (8 - used_bits)) - 1;
+                let last = (w as usize * bpp).div_ceil(8) - 1;
+                if (0..planes).any(|plane| row[plane * bpl + last] & pad_mask != 0) {
+                    return Err("PCX: non-zero padding bits in final packed byte".into());
+                }
             }
         }
         // Scanline padding past the packed width is
@@ -2409,6 +2430,8 @@ mod tests {
         // 256-colour: 2x1 indices 1,2 with trailer palette.
         let mut data = vec![0u8; 128];
         data[0] = 0x0A;
+        data[12] = 72; // hdpi (proof16: zero DPI refused)
+        data[14] = 72; // vdpi
         data[1] = 5;
         data[2] = 1;
         data[3] = 8;
@@ -2428,6 +2451,8 @@ mod tests {
         // EGA 1bpp 4 planes: pixel0 index 0b0101=5, pixel1 0.
         let mut ega = vec![0u8; 128];
         ega[0] = 0x0A;
+        ega[12] = 72; // hdpi (proof16: zero DPI refused)
+        ega[14] = 72; // vdpi
         ega[1] = 5;
         ega[2] = 1;
         ega[3] = 1;
@@ -2445,6 +2470,8 @@ mod tests {
         // Mono packed, zero header palette means black/white.
         let mut mono = vec![0u8; 128];
         mono[0] = 0x0A;
+        mono[12] = 72; // hdpi (proof16: zero DPI refused)
+        mono[14] = 72; // vdpi
         mono[1] = 5;
         mono[2] = 1;
         mono[3] = 1;
@@ -2488,6 +2515,8 @@ mod chunk4_tests {
         // the preflight, not allocate the 100 Mpx canvas.
         let mut data = vec![0u8; 128];
         data[0] = 0x0A;
+        data[12] = 72; // hdpi (proof16: zero DPI refused)
+        data[14] = 72; // vdpi
         data[1] = 5;
         data[2] = 1;
         data[3] = 8;
@@ -2802,6 +2831,8 @@ mod proof_tests2 {
         // the missing 350 rows.
         let mut data = vec![0u8; 128];
         data[0] = 0x0A;
+        data[12] = 72; // hdpi (proof16: zero DPI refused)
+        data[14] = 72; // vdpi
         data[1] = 5;
         data[2] = 1;
         data[3] = 8;

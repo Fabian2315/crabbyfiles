@@ -427,6 +427,10 @@ fn parse_lut(t: &[u8], pcs_lab: bool) -> Option<Lut> {
     if t.len() < 48 || t[8] != 3 || t[9] != 3 {
         return None;
     }
+    // Reserved field and pad byte are defined zero.
+    if t[4..8].iter().any(|&b| b != 0) || t[11] != 0 {
+        return None;
+    }
     let grid = t[10] as usize;
     if !(2..=64).contains(&grid) {
         return None;
@@ -496,6 +500,11 @@ fn parse_lut(t: &[u8], pcs_lab: bool) -> Option<Lut> {
         read(t, &mut pos, out_entries)?,
         read(t, &mut pos, out_entries)?,
     ];
+    // Exact tag body: a tail past the output tables is
+    // unaccounted payload (zero alignment padding aside).
+    if t[pos..].iter().any(|&b| b != 0) {
+        return None;
+    }
     Some(Lut {
         matrix,
         input,
@@ -638,9 +647,9 @@ fn curve_len(t: &[u8]) -> Option<usize> {
     Some((raw + 3) & !3)
 }
 
-fn parse_curves(t: &[u8], offset: usize) -> Option<Option<[Trc; 3]>> {
+fn parse_curves(t: &[u8], offset: usize) -> Option<(Option<[Trc; 3]>, usize)> {
     if offset == 0 {
-        return Some(None);
+        return Some((None, 0));
     }
     let mut curves = Vec::with_capacity(3);
     let mut at = offset;
@@ -650,11 +659,19 @@ fn parse_curves(t: &[u8], offset: usize) -> Option<Option<[Trc; 3]>> {
         curves.push(parse_trc(slice.get(..len)?)?);
         at += len;
     }
-    Some(Some([curves.remove(0), curves.remove(0), curves.remove(0)]))
+    Some((
+        Some([curves.remove(0), curves.remove(0), curves.remove(0)]),
+        at,
+    ))
 }
 
 fn parse_mab(t: &[u8], pcs_lab: bool) -> Option<Mab> {
     if t.get(..4)? != b"mAB " || t.len() < 32 || t[8] != 3 || t[9] != 3 {
+        return None;
+    }
+    // Reserved bytes (4..8 and the pad after channel
+    // counts) are defined zero.
+    if t[4..8].iter().any(|&b| b != 0) || t[10] != 0 || t[11] != 0 {
         return None;
     }
     let offset = |i: usize| -> Option<usize> {
@@ -664,12 +681,20 @@ fn parse_mab(t: &[u8], pcs_lab: bool) -> Option<Mab> {
     // tag) is forged geometry, not a stage.
     for i in 0..5 {
         let at = offset(i)?;
-        if at != 0 && !(32..t.len()).contains(&at) {
+        // Stage offsets are 4-byte aligned.
+        if at != 0 && (!(32..t.len()).contains(&at) || at % 4 != 0) {
             return None;
         }
     }
+    // Stage extents for exact accounting: every byte past
+    // the header is stage data or zero padding, and
+    // stages do not overlap/alias each other.
+    let mut extents: Vec<(usize, usize)> = Vec::new();
     // Offsets: B curves, matrix, M curves, CLUT, A curves.
-    let b_curves = parse_curves(t, offset(0)?)?;
+    let (b_curves, b_end) = parse_curves(t, offset(0)?)?;
+    if offset(0)? != 0 {
+        extents.push((offset(0)?, b_end));
+    }
     let matrix = match offset(1)? {
         0 => None,
         at => {
@@ -681,10 +706,14 @@ fn parse_mab(t: &[u8], pcs_lab: bool) -> Option<Mab> {
                 }
                 off[r] = s15(t.get(at + 36 + r * 4..)?)?;
             }
+            extents.push((at, at + 48));
             Some((m, off))
         }
     };
-    let m_curves = parse_curves(t, offset(2)?)?;
+    let (m_curves, m_end) = parse_curves(t, offset(2)?)?;
+    if offset(2)? != 0 {
+        extents.push((offset(2)?, m_end));
+    }
     let clut = match offset(3)? {
         0 => None,
         at => {
@@ -705,6 +734,10 @@ fn parse_mab(t: &[u8], pcs_lab: bool) -> Option<Mab> {
             if precision != 1 && precision != 2 {
                 return None;
             }
+            // CLUT header pad bytes are defined zero.
+            if head[17..20].iter().any(|&b| b != 0) {
+                return None;
+            }
             let nodes = grid.checked_pow(3)?;
             let values = nodes.checked_mul(3)?;
             let need = values.checked_mul(precision as usize)?;
@@ -717,13 +750,34 @@ fn parse_mab(t: &[u8], pcs_lab: bool) -> Option<Mab> {
                     u16::from_be_bytes(body[i * 2..i * 2 + 2].try_into().ok()?) as f64 / 65535.0
                 });
             }
+            extents.push((at, at + 20 + need));
             Some((
                 grid,
                 flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
             ))
         }
     };
-    let a_curves = parse_curves(t, offset(4)?)?;
+    let (a_curves, a_end) = parse_curves(t, offset(4)?)?;
+    if offset(4)? != 0 {
+        extents.push((offset(4)?, a_end));
+    }
+    // Exact accounting: extents inside the tag, pairwise
+    // disjoint, and every other byte past the header is
+    // zero padding (a tail/gap payload converted anyway).
+    extents.sort_unstable();
+    for pair in extents.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return None;
+        }
+    }
+    if extents.iter().any(|&(_, end)| end > t.len()) {
+        return None;
+    }
+    for (i, &byte) in t.iter().enumerate().skip(32) {
+        if byte != 0 && !extents.iter().any(|&(lo, hi)| i >= lo && i < hi) {
+            return None;
+        }
+    }
     // Only four stage combinations are legal mAB (ICC.1
     // lutAtoBType): B; M+matrix+B; A+CLUT+B;
     // A+CLUT+M+matrix+B. Anything else (A-only, CLUT-only,

@@ -267,6 +267,35 @@ mod tests {
         v.extend([0x11, 0x22, 0xFF, 0x00, 0x33]); // entropy incl. stuffed FF
         v
     }
+    fn sof2(w: u16, h: u16) -> Vec<u8> {
+        // Progressive frame (proof16: duplicate baseline
+        // scans are refused, so interleaved-XMP fixtures
+        // use a real DC + AC scan pair).
+        jpeg_segment(
+            0xC2,
+            &[
+                8,
+                (h >> 8) as u8,
+                h as u8,
+                (w >> 8) as u8,
+                w as u8,
+                1,
+                1,
+                0x11,
+                0,
+            ],
+        )
+    }
+    fn sos_dc() -> Vec<u8> {
+        let mut v = jpeg_segment(0xDA, &[1, 1, 0, 0, 0, 0]);
+        v.extend([0x11, 0x22]);
+        v
+    }
+    fn sos_ac() -> Vec<u8> {
+        let mut v = jpeg_segment(0xDA, &[1, 1, 0, 1, 63, 0]);
+        v.extend([0x33, 0x44]);
+        v
+    }
     fn jpeg_tables() -> Vec<u8> {
         let mut v = jpeg_segment(0xDB, &{
             let mut b = vec![0u8];
@@ -422,10 +451,10 @@ mod tests {
         // removes it.
         let mut prog = vec![0xFF, 0xD8];
         prog.extend(jpeg_tables());
-        prog.extend(sof0(2, 2));
-        prog.extend(sos());
+        prog.extend(sof2(2, 2));
+        prog.extend(sos_dc());
         prog.extend(xmp_app1("Interleaved"));
-        prog.extend(sos());
+        prog.extend(sos_ac());
         prog.extend([0xFF, 0xD9]);
         assert_eq!(
             crate::xmp_metadata(&prog).title.as_deref(),
@@ -445,10 +474,10 @@ mod tests {
         // Old packet between scans.
         let mut prog = vec![0xFF, 0xD8];
         prog.extend(jpeg_tables());
-        prog.extend(sof0(2, 2));
-        prog.extend(sos());
+        prog.extend(sof2(2, 2));
+        prog.extend(sos_dc());
         prog.extend(xmp_app1("Old"));
-        prog.extend(sos());
+        prog.extend(sos_ac());
         prog.extend([0xFF, 0xD9]);
         let (tagged, report) = crate::embed_xmp(&prog, &meta).unwrap();
         assert!(report.replaced_existing);
@@ -630,6 +659,8 @@ mod tests {
         // Grayscale 8bpp version 5, palette info 2, no trailer.
         let mut gray = vec![0u8; 128];
         gray[0] = 0x0A;
+        gray[12] = 72; // hdpi (proof16: zero DPI refused)
+        gray[14] = 72; // vdpi
         gray[1] = 5;
         gray[2] = 1;
         gray[3] = 8;
@@ -649,6 +680,8 @@ mod tests {
         // Heavily padded bytes-per-line is valid-large, not forged.
         let mut padded = vec![0u8; 128];
         padded[0] = 0x0A;
+        padded[12] = 72; // hdpi (proof16: zero DPI refused)
+        padded[14] = 72; // vdpi
         padded[1] = 5;
         padded[2] = 1;
         padded[3] = 8;

@@ -512,6 +512,8 @@ mod tests {
         // resync and show different colours.
         let mut data = vec![0u8; 128];
         data[0] = 0x0A;
+        data[12] = 72; // hdpi (proof16: zero DPI refused)
+        data[14] = 72; // vdpi
         data[1] = 5;
         data[2] = 1;
         data[3] = 8;
@@ -870,6 +872,8 @@ mod tests {
         let pcx = |version: u8, palette_info: u16| -> Vec<u8> {
             let mut data = vec![0u8; 128];
             data[0] = 0x0A;
+            data[12] = 72; // hdpi (proof16: zero DPI refused)
+            data[14] = 72; // vdpi
             data[1] = version;
             data[2] = 1;
             data[3] = 8;

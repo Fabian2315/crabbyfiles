@@ -730,28 +730,23 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
 /// than the well-known one (undeclared is the tolerant
 /// default real packets rely on).
 fn namespace_ok(xml: &str, prefix: &str, uri: &str) -> bool {
-    // Only a declaration inside a tag, outside quoted
-    // values, rebinds the prefix: a quoted mention
-    // (`note='xmlns:dc="urn:evil"'`) or one in text
-    // content voided every dc field. Whitespace around
-    // `=` is valid XML and handled by the attribute scan.
+    // Scope-aware: a declaration binds the prefix only
+    // for the element carrying it and its descendants.
+    // A correct declaration inside a closed sibling does
+    // not validate a later use, and an evil declaration
+    // inside a closed sibling does not void one. Only a
+    // declaration inside a tag, outside quoted values,
+    // counts. Undeclared everywhere stays tolerant (real
+    // packets rely on it); declared somewhere but never
+    // in scope for a use does not validate that use.
     let decl = format!("xmlns:{prefix}");
-    // First use of the prefix (element or attribute): a
-    // correct declaration in a later sibling is not in
-    // scope for it and must not retroactively validate.
-    let first_use = [
-        xml.find(&format!("<{prefix}:")),
-        xml.find(&format!(" {prefix}:")),
-        xml.find(&format!("\t{prefix}:")),
-        xml.find(&format!("\n{prefix}:")),
-    ]
-    .into_iter()
-    .flatten()
-    .min();
-    let mut decl_before_use = false;
+    // Stack of (element name, declaration for this
+    // prefix on that element; empty string = malformed).
+    let mut stack: Vec<(String, Option<String>)> = Vec::new();
     let mut any_declaration = false;
+    let mut saw_use = false;
+    let mut undeclared_use = false;
     let mut rest = xml;
-    let mut offset = 0usize;
     loop {
         let Some(at) = rest.find('<') else {
             break;
@@ -761,11 +756,26 @@ fn namespace_ok(xml: &str, prefix: &str, uri: &str) -> bool {
             break;
         };
         let tag = &tail[..end];
-        // A declaration-shaped attribute with an empty or
-        // malformed value is not the well-known namespace
-        // either: attr_values_in_tag only returns
-        // well-formed non-empty quoted values, so count
-        // declarations outside quotes and compare.
+        rest = &tail[end + 1..];
+        if let Some(close_name) = tag.strip_prefix('/') {
+            let name = close_name.trim();
+            // Pop to the matching open element (tolerant
+            // of mismatched nesting in hostile packets).
+            if let Some(pos) = stack.iter().rposition(|(n, _)| n == name) {
+                stack.truncate(pos);
+            }
+            continue;
+        }
+        if tag.starts_with('!') || tag.starts_with('?') {
+            continue;
+        }
+        let self_closing = tag.trim_end().ends_with('/');
+        let name_end = tag
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .unwrap_or(tag.len());
+        let name = &tag[..name_end];
+        // Declaration on this element (well-formed value
+        // or a malformed declaration-shaped attribute).
         let values = attr_values_in_tag(tag, &decl);
         let mut declarations = 0usize;
         {
@@ -792,28 +802,73 @@ fn namespace_ok(xml: &str, prefix: &str, uri: &str) -> bool {
                 pos += c.len_utf8();
             }
         }
-        if declarations > values.len() {
-            return false;
-        }
         if declarations > 0 {
             any_declaration = true;
         }
-        for value in values {
-            if value != uri {
-                return false;
+        let own_decl: Option<String> = if declarations > values.len() {
+            Some(String::new()) // malformed: not the namespace
+        } else {
+            values.into_iter().next()
+        };
+        // Uses: this element's name, or an attribute name
+        // in this tag, carrying the prefix.
+        let element_use = name
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(':'));
+        let attr_use = {
+            let needle = format!("{prefix}:");
+            let mut quote: Option<char> = None;
+            let mut pos = 0usize;
+            let mut found = false;
+            while pos < tag.len() {
+                let c = tag[pos..].chars().next().unwrap();
+                match quote {
+                    Some(q) if c == q => quote = None,
+                    Some(_) => {}
+                    None if c == '"' || c == '\'' => quote = Some(c),
+                    None if tag[pos..].starts_with(&needle)
+                        && pos > 0
+                        && tag[..pos]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|p| p.is_whitespace()) =>
+                    {
+                        found = true;
+                        break;
+                    }
+                    None => {}
+                }
+                pos += c.len_utf8();
             }
-            // Declaration tag starts at offset+at; a use
-            // inside the same tag is in scope.
-            if first_use.is_none_or(|use_at| offset + at <= use_at) {
-                decl_before_use = true;
+            found
+        };
+        if element_use || attr_use {
+            saw_use = true;
+            // Nearest in-scope declaration: this element,
+            // then ancestors innermost-first.
+            let in_scope = own_decl
+                .clone()
+                .or_else(|| stack.iter().rev().find_map(|(_, d)| d.clone()));
+            match in_scope {
+                Some(value) => {
+                    if value != uri {
+                        return false;
+                    }
+                }
+                None => {
+                    // Decided after the walk: a declaration
+                    // may still sit later in the packet.
+                    undeclared_use = true;
+                }
             }
         }
-        offset += at + 1 + end + 1;
-        rest = &tail[end + 1..];
+        if !self_closing {
+            stack.push((name.to_string(), own_decl));
+        }
     }
-    // Undeclared stays tolerant; declared correctly only
-    // after the first use does not validate that use.
-    first_use.is_none() || decl_before_use || !any_declaration
+    // A use with no in-scope declaration validates only
+    // when the prefix is declared nowhere in the packet.
+    !(saw_use && undeclared_use && any_declaration)
 }
 
 /// An XMP date is an ISO-8601 calendar date, optionally with
@@ -2054,6 +2109,16 @@ fn validate_jpeg_coding_segment(marker: u8, seg: &[u8], what: &str) -> Result<()
                 if symbols == 0 || symbols > 256 {
                     return bad("DHT");
                 }
+                if at + 17 + symbols > seg.len() {
+                    return bad("DHT");
+                }
+                let mut seen_symbols = std::collections::HashSet::new();
+                if seg[at + 17..at + 17 + symbols]
+                    .iter()
+                    .any(|sym| !seen_symbols.insert(*sym))
+                {
+                    return Err(format!("{what}: JPEG DHT lists a symbol twice"));
+                }
                 let kraft: f64 = seg[at + 1..at + 17]
                     .iter()
                     .enumerate()
@@ -2083,6 +2148,25 @@ fn validate_jpeg_coding_segment(marker: u8, seg: &[u8], what: &str) -> Result<()
                 return bad("DNL/DRI");
             }
         }
+        0xE0 if seg.starts_with(b"JFIF\0") => {
+            // JFIF APP0 shape at parity with audit:
+            // version 1.x, density unit 0..=2 with nonzero
+            // densities, thumbnail exactly 3*tx*ty bytes.
+            let be16 = |at: usize| {
+                seg.get(at..at + 2)
+                    .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                    .unwrap_or(0)
+            };
+            let ok = seg.len() >= 14
+                && seg[5] == 1
+                && seg[6] <= 2
+                && seg[7] <= 2
+                && (seg[7] == 0 || (be16(8) > 0 && be16(10) > 0))
+                && seg.len() == 14 + 3 * seg[12] as usize * seg[13] as usize;
+            if !ok {
+                return Err(format!("{what}: malformed JFIF APP0 segment"));
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -2110,6 +2194,13 @@ struct JpegCodingState {
     referenced_dqt: std::collections::HashSet<u8>,
     referenced_dht: std::collections::HashSet<u8>,
     referenced_dac: std::collections::HashSet<u8>,
+    sof_sampling: std::collections::HashMap<u8, (u8, u8)>,
+    sof_height: u16,
+    sof_precision: u8,
+    dri: Option<u16>,
+    seen_sos: bool,
+    seen_dnl: bool,
+    coverage: std::collections::HashMap<u8, [Option<u8>; 64]>,
 }
 
 impl JpegCodingState {
@@ -2131,11 +2222,20 @@ impl JpegCodingState {
             0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
                 self.sof_marker = Some(marker);
                 if seg.len() >= 6 {
+                    self.sof_height = u16::from_be_bytes([seg[1], seg[2]]);
+                    self.sof_precision = seg[0];
                     self.sof_ids = (0..seg[5] as usize)
                         .filter_map(|c| seg.get(6 + 3 * c).copied())
                         .collect();
                     self.sof_quant = (0..seg[5] as usize)
                         .filter_map(|c| seg.get(8 + 3 * c).copied())
+                        .collect();
+                    self.sof_sampling = (0..seg[5] as usize)
+                        .filter_map(|c| {
+                            let id = *seg.get(6 + 3 * c)?;
+                            let sampling = *seg.get(7 + 3 * c)?;
+                            Some((id, (sampling >> 4, sampling & 0x0F)))
+                        })
                         .collect();
                 }
             }
@@ -2193,6 +2293,16 @@ impl JpegCodingState {
                     }
                 }
             }
+            0xDD if seg.len() == 2 => {
+                self.dri = Some(u16::from_be_bytes([seg[0], seg[1]]));
+            }
+            0xDC if seg.len() == 2 => {
+                let value = u16::from_be_bytes([seg[0], seg[1]]);
+                if self.seen_dnl || !self.seen_sos || self.sof_height != 0 || value == 0 {
+                    return Err(format!("{what}: JPEG DNL outside its one legal position"));
+                }
+                self.seen_dnl = true;
+            }
             0xDA if !seg.is_empty() => {
                 let n = seg[0] as usize;
                 if n > 4 {
@@ -2206,9 +2316,9 @@ impl JpegCodingState {
                     let ok = if self.lossless() {
                         ss <= 7 && se == 0 && ah_al >> 4 == 0
                     } else if self.progressive() {
-                        // DC scan (Ss=0) or single-component
-                        // AC scan (Ss>=1).
-                        ss == 0 || n == 1
+                        // DC scan Ss=Se=0 (interleaved
+                        // allowed) or single-component AC.
+                        (ss == 0 && se == 0) || (ss >= 1 && n == 1)
                     } else {
                         ss == 0 && se == 63 && ah_al == 0
                     };
@@ -2258,17 +2368,130 @@ impl JpegCodingState {
                                     "{what}: JPEG Huffman table {key:02X} never defined"
                                 ));
                             }
+                            if class == 0 && !self.lossless() {
+                                // 12-bit samples reach DC
+                                // category 12 (audit parity).
+                                let dc_cap = if self.sof_precision >= 12 { 12 } else { 11 };
+                                if let Some(table) = self.dht.get(&key) {
+                                    if table[17..].iter().any(|&sym| sym > dc_cap) {
+                                        return Err(format!(
+                                            "{what}: JPEG DC Huffman table symbol past {dc_cap}"
+                                        ));
+                                    }
+                                }
+                            }
                             self.referenced_dht.insert(key);
                         }
                     }
                 }
+                // MCU block budget + coefficient coverage
+                // at parity with audit (proof16).
+                if n > 1 {
+                    let blocks: u32 = (0..n)
+                        .filter_map(|c| seg.get(1 + 2 * c))
+                        .filter_map(|id| self.sof_sampling.get(id))
+                        .map(|&(hs, vs)| hs as u32 * vs as u32)
+                        .sum();
+                    if blocks > 10 {
+                        return Err(format!(
+                            "{what}: JPEG interleaved MCU holds {blocks} blocks (max 10)"
+                        ));
+                    }
+                }
+                if seg.len() >= 4 + 2 * n {
+                    let (ss, se, ah_al) = (seg[1 + 2 * n], seg[2 + 2 * n], seg[3 + 2 * n]);
+                    let (ah, al) = (ah_al >> 4, ah_al & 0x0F);
+                    if ss <= se && se <= 63 {
+                        for c in 0..n {
+                            let Some(&id) = seg.get(1 + 2 * c) else {
+                                continue;
+                            };
+                            let progressive = self.progressive();
+                            let state = self.coverage.entry(id).or_insert([None; 64]);
+                            if progressive {
+                                if ss >= 1 && state[0].is_none() {
+                                    return Err(format!(
+                                        "{what}: JPEG component {id} AC scan before its DC scan"
+                                    ));
+                                }
+                                for coeff in ss..=se {
+                                    match state[coeff as usize] {
+                                        None if ah != 0 => {
+                                            return Err(format!(
+                                                "{what}: JPEG component {id} refinement without initial scan"
+                                            ));
+                                        }
+                                        Some(prev_al) if ah != prev_al || al + 1 != ah => {
+                                            return Err(format!(
+                                                "{what}: JPEG component {id} bad successive-approximation refinement"
+                                            ));
+                                        }
+                                        _ => {}
+                                    }
+                                    state[coeff as usize] = Some(al);
+                                }
+                            } else {
+                                if state.iter().any(|v| v.is_some()) {
+                                    return Err(format!(
+                                        "{what}: JPEG component {id} scanned twice"
+                                    ));
+                                }
+                                *state = [Some(0); 64];
+                            }
+                        }
+                    }
+                }
+                self.seen_sos = true;
             }
             _ => {}
         }
         Ok(())
     }
 
+    /// Validate restart markers inside one scan's entropy
+    /// data: they exist only under a nonzero DRI and cycle
+    /// RST0..RST7 from RST0 at each scan.
+    fn observe_entropy(&self, entropy: &[u8], what: &str) -> Result<(), String> {
+        let mut expected = 0u8;
+        let mut i = 0usize;
+        while i + 1 < entropy.len() {
+            if entropy[i] == 0xFF {
+                match entropy[i + 1] {
+                    0x00 => i += 2,
+                    0xD0..=0xD7 => {
+                        if self.dri.is_none_or(|v| v == 0) {
+                            return Err(format!(
+                                "{what}: JPEG restart marker with no restart interval"
+                            ));
+                        }
+                        if entropy[i + 1] != 0xD0 + expected {
+                            return Err(format!("{what}: JPEG restart marker sequence broken"));
+                        }
+                        expected = (expected + 1) % 8;
+                        i += 2;
+                    }
+                    0xFF => i += 1,
+                    _ => break,
+                }
+            } else {
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
     fn finish(&self, what: &str) -> Result<(), String> {
+        if self.progressive()
+            && self.sof_ids.iter().any(|id| {
+                self.coverage
+                    .get(id)
+                    .is_none_or(|state| state.iter().any(|v| *v != Some(0)))
+            })
+        {
+            return Err(format!(
+                "{what}: JPEG progressive scans do not cover every coefficient to Al=0"
+            ));
+        }
         if self.sof_ids.iter().any(|id| !self.scanned.contains(id)) {
             return Err(format!(
                 "{what}: JPEG scan coverage is incomplete (unscanned frame components)"
@@ -2756,6 +2979,7 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
                     i += 1;
                 }
             };
+            coding.observe_entropy(&data[entropy_at..end], "strip metadata")?;
             if end == entropy_at {
                 // SOS immediately followed by EOI: no entropy
                 // data, no MCU, no image to strip clean.
@@ -2781,9 +3005,9 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             break;
         }
         if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
-            out.extend_from_slice(&[0xFF, marker]);
-            pos = marker_at + 1;
-            continue;
+            // Standalone markers outside entropy data are
+            // framing junk, not image data to carry through.
+            return Err("strip metadata: standalone JPEG marker outside scan".into());
         }
         if marker == 0x00 || marker == 0xD8 {
             return Err("strip metadata: malformed JPEG marker".into());
@@ -3804,9 +4028,7 @@ fn embed_jpeg(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
             return Err("embed XMP: malformed JPEG marker".into());
         }
         if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
-            out.extend_from_slice(&data[pos..marker_at + 1]);
-            pos = marker_at + 1;
-            continue;
+            return Err("embed XMP: standalone JPEG marker outside scan".into());
         }
         let len_at = marker_at + 1;
         let len = u16::from_be_bytes([
@@ -3900,6 +4122,7 @@ fn embed_jpeg(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
                     i += 1;
                 }
             };
+            coding.observe_entropy(&data[pos..end], "embed XMP")?;
             if end == pos {
                 return Err("embed XMP: JPEG scan has no entropy data".into());
             }
@@ -4769,7 +4992,7 @@ mod tests {
         // JPEG with JFIF APP0 + EXIF APP1 preserved.
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 16];
         jpeg.extend(b"JFIF\0");
-        jpeg.extend([0; 9]);
+        jpeg.extend([1, 1, 0, 0, 1, 0, 1, 0, 0]); // v1.1, no thumbnail
         jpeg.extend([0xFF, 0xE1, 0, 8]);
         jpeg.extend(b"Exif\0\0");
         jpeg.extend([0xFF, 0xDB, 0, 67, 0]);

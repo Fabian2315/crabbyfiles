@@ -420,6 +420,8 @@ mod tests {
         // Valid 2x1 grayscale 8bpp version 5.
         let mut gray = vec![0u8; 128];
         gray[0] = 0x0A;
+        gray[12] = 72; // hdpi (proof16: zero DPI refused)
+        gray[14] = 72; // vdpi
         gray[1] = 5;
         gray[2] = 1;
         gray[3] = 8;
@@ -437,6 +439,8 @@ mod tests {
         // Grayscale palette-info on a planar-RGB file.
         let mut planar = vec![0u8; 128];
         planar[0] = 0x0A;
+        planar[12] = 72; // hdpi (proof16: zero DPI refused)
+        planar[14] = 72; // vdpi
         planar[1] = 5;
         planar[2] = 1;
         planar[3] = 8;
