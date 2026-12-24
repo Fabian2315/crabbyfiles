@@ -27,6 +27,22 @@ pub const MAX_SERIALIZED_BYTES: usize = 16_000_000;
 /// without it, squashing could hold up to `MAX_NODES` full texts
 /// (each up to `MAX_TEXT_BYTES`) in memory at once.
 pub const MAX_SQUASH_TEXT_BYTES: usize = 32_000_000;
+/// Aggregate cap on replay work (bytes memmoved/compared/
+/// copied) along any root -> node path in a tree accepted
+/// by [`UndoTree::deserialize`]: per-node and serialised
+/// caps alone allowed
+/// 20k one-byte inserts at offset 0 into a 200k text —
+/// ~4 GB of memmove from a ~1 MB file (proof15).
+/// Deserialise refuses past the budget instead of grinding.
+pub const MAX_DESERIALIZE_REPLAY_BYTES: usize = 64_000_000;
+/// Aggregate cap on replay work for interactive
+/// [`UndoTree::goto`] / [`UndoTree::text_at`] (proof16:
+/// only deserialize was budgeted, so jumping across 20k
+/// one-byte inserts at offset 0 of a 200k text memmoved
+/// ~4 GiB). Single undo/redo steps charge one text
+/// length and stay available; long jumps refuse instead
+/// of grinding, and the tree does not move.
+pub const MAX_REPLAY_BYTES: usize = 64_000_000;
 
 pub type NodeId = usize;
 pub const ROOT: NodeId = 0;
@@ -74,6 +90,29 @@ pub struct UndoTree {
     current: NodeId,
     root_text: String,
     current_text: String,
+    /// Escaped stored-delta accounting, capped at
+    /// MAX_SERIALIZED_BYTES so a legitimately built tree
+    /// always round-trips through serialize/deserialize and
+    /// aggregate memory stays bounded (per-node caps alone
+    /// allowed ~800 GB of retained deltas).
+    stored_bytes: usize,
+}
+
+fn escaped_len(s: &str) -> usize {
+    s.bytes()
+        .map(|b| {
+            if matches!(b, b'\\' | b'\t' | b'\n' | b'\r') {
+                2
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+fn node_cost(label: &str, removed: &str, inserted: &str) -> usize {
+    // 64 covers the serialised line's fixed fields/numbers.
+    64 + escaped_len(label) + escaped_len(removed) + escaped_len(inserted)
 }
 
 impl UndoTree {
@@ -95,9 +134,20 @@ impl UndoTree {
                 depth: 0,
             }],
             current: ROOT,
+            stored_bytes: 64 + escaped_len(initial_text) + node_cost("initial", "", ""),
             root_text: initial_text.to_string(),
             current_text: initial_text.to_string(),
         })
+    }
+
+    fn recompute_stored(&mut self) {
+        self.stored_bytes = 64
+            + escaped_len(&self.root_text)
+            + self
+                .nodes
+                .iter()
+                .map(|n| node_cost(&n.label, &n.removed, &n.inserted))
+                .sum::<usize>();
     }
 
     pub fn current(&self) -> NodeId {
@@ -156,6 +206,11 @@ impl UndoTree {
         if new_len > MAX_TEXT_BYTES {
             return Err("resulting text exceeds cap".to_string());
         }
+        let label: String = label.chars().take(MAX_LABEL_CHARS).collect();
+        let cost = node_cost(&label, removed, inserted);
+        if self.stored_bytes.saturating_add(cost) > MAX_SERIALIZED_BYTES {
+            return Err("history stored-delta cap reached; prune or squash first".to_string());
+        }
         let id = self.nodes.len();
         let depth = self.nodes[self.current].depth.saturating_add(1);
         self.nodes.push(HistoryNode {
@@ -163,13 +218,14 @@ impl UndoTree {
             parent: Some(self.current),
             children: Vec::new(),
             preferred_child: None,
-            label: label.chars().take(MAX_LABEL_CHARS).collect(),
+            label,
             timestamp: now,
             pos,
             removed: removed.to_string(),
             inserted: inserted.to_string(),
             depth,
         });
+        self.stored_bytes += cost;
         let parent = self.current;
         self.nodes[parent].children.push(id);
         self.nodes[parent].preferred_child = Some(id);
@@ -257,9 +313,50 @@ impl UndoTree {
         Some(path)
     }
 
+    /// Charge replay work for a sequence of
+    /// `(pos, from_len, to_len)` delta applications starting
+    /// from a text of `start_len`. The initial clone costs
+    /// `start_len` once; each application memmoves only the
+    /// tail after the edit (proof23: charging the whole
+    /// text per delta made a legitimately built tree —
+    /// 1 MiB root, 100 EOF appends — fail its own
+    /// serialize/deserialize round-trip, although each
+    /// append moves ~no tail; deserialize already charged
+    /// tail-aware). Edits at offset 0 still charge ~the
+    /// whole text each, as they should.
+    fn charge_replay(
+        start_len: usize,
+        deltas: impl Iterator<Item = (usize, usize, usize)>,
+    ) -> Result<(), String> {
+        let mut len = start_len;
+        let mut work = start_len;
+        for (pos, from, to) in deltas {
+            let tail = len.saturating_sub(pos.saturating_add(from));
+            work = work
+                .saturating_add(tail)
+                .saturating_add(from)
+                .saturating_add(to);
+            if work > MAX_REPLAY_BYTES {
+                return Err("history replay work budget exceeded; undo/redo in steps".to_string());
+            }
+            len = len
+                .checked_sub(from)
+                .and_then(|n| n.checked_add(to))
+                .ok_or("corrupt node")?;
+        }
+        Ok(())
+    }
+
     /// Reconstruct the text at any node without moving current.
     pub fn text_at(&self, id: NodeId) -> Result<String, String> {
         let path = self.path_to(id).ok_or("unknown node")?;
+        Self::charge_replay(
+            self.root_text.len(),
+            path.iter().skip(1).map(|&node_id| {
+                let node = &self.nodes[node_id];
+                (node.pos, node.removed.len(), node.inserted.len())
+            }),
+        )?;
         let mut text = self.root_text.clone();
         for node_id in path.into_iter().skip(1) {
             let node = &self.nodes[node_id];
@@ -303,30 +400,43 @@ impl UndoTree {
         if self.current_text.len() > MAX_TEXT_BYTES {
             return Err("current text exceeds cap".to_string());
         }
-        let mut text = self.current_text.clone();
-        let mut steps = 0usize;
-        // Up from current to (excluding) lca. Steps are bounded by
-        // node count; each apply re-checks boundaries and text cap.
+        // Plan the walk and charge replay work before
+        // cloning/applying anything (proof16), so a refused
+        // goto mutates nothing.
+        let mut up: Vec<NodeId> = Vec::new();
         let mut cursor = self.current;
         while cursor != lca {
-            if steps > self.nodes.len() {
+            if up.len() > self.nodes.len() {
                 return Err("corrupt parent chain".to_string());
             }
-            let node = self.nodes[cursor].clone();
-            self.apply_inverse(&mut text, &node)?;
-            cursor = node.parent.ok_or("corrupt parent chain")?;
-            steps += 1;
+            up.push(cursor);
+            cursor = self.nodes[cursor].parent.ok_or("corrupt parent chain")?;
         }
-        // Down from lca to target: take the path suffix after the
-        // LCA itself (not `depth`, which a forged graph could lie
-        // about). Preferred-child pointers are only updated once
-        // every delta has applied, so a failed goto mutates nothing.
         let down_path = self.path_to(target).ok_or("unknown node")?;
         let lca_at = down_path
             .iter()
             .position(|&id| id == lca)
             .ok_or("no common ancestor")?;
         let down: Vec<NodeId> = down_path[lca_at + 1..].to_vec();
+        Self::charge_replay(
+            self.current_text.len(),
+            up.iter()
+                .map(|&id| {
+                    let node = &self.nodes[id];
+                    (node.pos, node.inserted.len(), node.removed.len())
+                })
+                .chain(down.iter().map(|&id| {
+                    let node = &self.nodes[id];
+                    (node.pos, node.removed.len(), node.inserted.len())
+                })),
+        )?;
+        let mut text = self.current_text.clone();
+        let mut steps = 0usize;
+        for &node_id in &up {
+            let node = self.nodes[node_id].clone();
+            self.apply_inverse(&mut text, &node)?;
+            steps += 1;
+        }
         for &node_id in &down {
             let node = self.nodes[node_id].clone();
             self.apply_forward(&mut text, &node)?;
@@ -532,9 +642,30 @@ impl UndoTree {
             let p = new_nodes[i].parent.unwrap_or(0);
             new_nodes[i].depth = new_nodes[p].depth + 1;
         }
+        // Refuse before committing if the squashed tree
+        // would no longer round-trip (proof24): recomputed
+        // single-range deltas can each approach whole-text
+        // size, so squash returned Ok with a serialised
+        // form past MAX_SERIALIZED_BYTES that deserialize
+        // then rejected. Accounting matches
+        // `recompute_stored` (64 + escaped root + per-node
+        // node_cost), which upper-bounds the actual
+        // serialised length: header/root/current lines fit
+        // in the top-level 64, and a node line's fixed
+        // fields (ids, timestamp, pos, tabs) fit in
+        // node_cost's 64. So stored <= cap guarantees
+        // serialize() <= cap and deserialize accepts it.
+        let new_stored = new_nodes.iter().fold(
+            64usize.saturating_add(escaped_len(&self.root_text)),
+            |acc, n| acc.saturating_add(node_cost(&n.label, &n.removed, &n.inserted)),
+        );
+        if new_stored > MAX_SERIALIZED_BYTES {
+            return Err("squash would exceed the serialised-size cap; prune first".to_string());
+        }
         let removed_count = self.nodes.len() - new_nodes.len();
         self.current = remap[self.current];
         self.nodes = new_nodes;
+        self.recompute_stored();
         // Preferred child along the current branch.
         let branch = self.current_branch();
         for w in branch.windows(2) {
@@ -558,36 +689,25 @@ impl UndoTree {
             }
             v
         };
-        // Candidate subtrees: children of current-branch nodes that
-        // are not themselves on the current branch.
+        // Remove oldest side-branch leaves one at a time
+        // (proof17: removing whole candidate subtrees
+        // overshot the budget, destroying a whole branch
+        // to save one node). A leaf is a non-current node
+        // whose children are all already removed.
         let mut removed = vec![false; self.nodes.len()];
         let mut remaining = self.nodes.len();
-        let mut candidates: Vec<NodeId> = self
-            .nodes
-            .iter()
-            .filter(|n| !on_current[n.id] && n.parent.map(|p| on_current[p]).unwrap_or(false))
-            .map(|n| n.id)
-            .collect();
-        candidates.sort_by_key(|&id| self.nodes[id].timestamp);
-        for cand in candidates {
-            if remaining <= budget {
-                break;
-            }
-            // Collect subtree.
-            let mut stack = vec![cand];
-            let mut subtree = Vec::new();
-            while let Some(n) = stack.pop() {
-                subtree.push(n);
-                for &c in &self.nodes[n].children {
-                    stack.push(c);
-                }
-            }
-            for n in subtree {
-                if !removed[n] {
-                    removed[n] = true;
-                    remaining -= 1;
-                }
-            }
+        while remaining > budget {
+            let leaf = self
+                .nodes
+                .iter()
+                .filter(|n| {
+                    !on_current[n.id] && !removed[n.id] && n.children.iter().all(|c| removed[*c])
+                })
+                .min_by_key(|n| (n.timestamp, n.id))
+                .map(|n| n.id);
+            let Some(leaf) = leaf else { break };
+            removed[leaf] = true;
+            remaining -= 1;
         }
         if remaining == self.nodes.len() {
             return Ok(0);
@@ -626,18 +746,23 @@ impl UndoTree {
         let count = self.nodes.len() - new_nodes.len();
         self.current = remap[self.current];
         self.nodes = new_nodes;
+        self.recompute_stored();
         Ok(count)
     }
 
     /// Serialise: header line with escaped root text, one line per
     /// node, current id last. Fields are tab-separated with `\t`,
-    /// `\n`, `\\` escaping inside text fields.
+    /// `\n`, `\\` escaping inside text fields. The ninth node
+    /// field is the preferred child (-1 for none): dropping it
+    /// made redo after a round-trip take the last-created
+    /// branch instead of the preferred one. The reader still
+    /// accepts legacy eight-field node lines.
     pub fn serialize(&self) -> String {
         let mut out = String::from("crabby-undo-tree/1\n");
         out.push_str(&format!("root\t{}\n", escape(&self.root_text)));
         for n in &self.nodes {
             out.push_str(&format!(
-                "node\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "node\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 n.id,
                 n.parent.map(|p| p as i64).unwrap_or(-1),
                 n.timestamp,
@@ -645,6 +770,7 @@ impl UndoTree {
                 escape(&n.label),
                 escape(&n.removed),
                 escape(&n.inserted),
+                n.preferred_child.map(|p| p as i64).unwrap_or(-1),
             ));
         }
         out.push_str(&format!("current\t{}\n", self.current));
@@ -661,6 +787,9 @@ impl UndoTree {
         }
         let mut root_text: Option<String> = None;
         let mut raw_nodes: Vec<HistoryNode> = Vec::new();
+        // Explicit preferred child per node from the ninth
+        // field; outer None = legacy line without the field.
+        let mut explicit_preferred: Vec<Option<Option<NodeId>>> = Vec::new();
         let mut current: Option<NodeId> = None;
         for line in lines {
             let fields: Vec<&str> = line.split('\t').collect();
@@ -675,7 +804,7 @@ impl UndoTree {
                     }
                     root_text = Some(text);
                 }
-                Some("node") if fields.len() == 8 => {
+                Some("node") if fields.len() == 8 || fields.len() == 9 => {
                     if raw_nodes.len() >= MAX_NODES {
                         return Err("too many nodes".to_string());
                     }
@@ -715,6 +844,21 @@ impl UndoTree {
                     {
                         return Err("history node exceeds caps".to_string());
                     }
+                    let preferred = if fields.len() == 9 {
+                        let raw: i64 = fields[8]
+                            .parse()
+                            .map_err(|_| "bad preferred child".to_string())?;
+                        if raw == -1 {
+                            Some(None)
+                        } else if raw < 0 {
+                            return Err("bad preferred child".to_string());
+                        } else {
+                            Some(Some(raw as usize))
+                        }
+                    } else {
+                        None
+                    };
+                    explicit_preferred.push(preferred);
                     raw_nodes.push(HistoryNode {
                         id,
                         parent,
@@ -773,6 +917,64 @@ impl UndoTree {
                 raw_nodes[i].depth = raw_nodes[p].depth + 1;
             }
         }
+        // Explicit preferred children override the legacy
+        // last-created default, and must name a real child.
+        for (i, preferred) in explicit_preferred.iter().enumerate() {
+            if let Some(preferred) = preferred {
+                if let Some(child) = preferred {
+                    if raw_nodes[*child.min(&raw_nodes.len().saturating_sub(1))].parent != Some(i)
+                        || *child >= raw_nodes.len()
+                    {
+                        return Err("preferred child is not a child of its node".to_string());
+                    }
+                }
+                raw_nodes[i].preferred_child = *preferred;
+            }
+        }
+        // Validate every branch's delta against its parent's
+        // text length (parents precede children, so lengths
+        // derive in one pass). Only the path to `current`
+        // was validated before, so a forged side branch with
+        // an inapplicable delta was accepted and exploded
+        // later on goto/redo_to. Removed-content matching on
+        // side branches is not checked (that needs replaying
+        // every branch); length/position honesty is.
+        let mut text_lens: Vec<usize> = vec![0; raw_nodes.len()];
+        text_lens[ROOT] = root_text.len();
+        // Replay-work budget (proof15): reconstructing any
+        // node's text applies each delta on the root -> node
+        // path with `replace_range`, memmoving the tail
+        // after the edit. Charge tail + removed + inserted
+        // per node, cumulative root -> node in this same
+        // parent-first pass, and refuse if *any* path
+        // exceeds the cap: budgeting only root -> current
+        // let a forged side chain (current at the root)
+        // deserialize and land quadratic replay on a later
+        // goto/text_at/redo. Inverse replay charges the
+        // same tail, so a goto between two budgeted nodes
+        // is bounded by twice the cap.
+        let mut replay_work: Vec<usize> = vec![0; raw_nodes.len()];
+        for i in 1..raw_nodes.len() {
+            let parent = raw_nodes[i].parent.unwrap_or(ROOT);
+            let parent_len = text_lens[parent];
+            let node = &raw_nodes[i];
+            if node.pos > parent_len || node.pos.saturating_add(node.removed.len()) > parent_len {
+                return Err("history node delta does not fit its parent text".to_string());
+            }
+            let len = parent_len - node.removed.len() + node.inserted.len();
+            if len > MAX_TEXT_BYTES {
+                return Err("history node text exceeds cap".to_string());
+            }
+            text_lens[i] = len;
+            let tail = parent_len - node.pos - node.removed.len();
+            replay_work[i] = replay_work[parent]
+                .saturating_add(tail)
+                .saturating_add(node.removed.len())
+                .saturating_add(node.inserted.len());
+            if replay_work[i] > MAX_DESERIALIZE_REPLAY_BYTES {
+                return Err("history replay work exceeds cap".to_string());
+            }
+        }
         let current = current.ok_or("missing current id")?;
         if current >= raw_nodes.len() {
             return Err("current id out of range".to_string());
@@ -782,7 +984,9 @@ impl UndoTree {
             current: ROOT,
             root_text,
             current_text: String::new(),
+            stored_bytes: 0,
         };
+        tree.recompute_stored();
         tree.current_text = tree.text_at(ROOT)?;
         tree.goto(current)?;
         Ok(tree)
@@ -1194,5 +1398,231 @@ mod tests {
             assert!(t.redo().unwrap());
         }
         assert_eq!(t.text(), expected);
+    }
+    #[test]
+    fn proof4_aggregate_delta_cap_round_trips() {
+        // Alternating full-text commits must hit an aggregate
+        // stored-delta cap (refused whole), and whatever tree
+        // was built must serialise within the deserialize cap.
+        let big_a = "a".repeat(MAX_TEXT_BYTES);
+        let big_b = "b".repeat(MAX_TEXT_BYTES);
+        let mut t = UndoTree::new(&big_a, 0).unwrap();
+        let mut refused = false;
+        for i in 0..10 {
+            let (from, to) = if i % 2 == 0 {
+                (&big_a, &big_b)
+            } else {
+                (&big_b, &big_a)
+            };
+            if t.commit(0, from, to, "swap", i).is_err() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "aggregate delta cap never refused");
+        let data = t.serialize();
+        assert!(data.len() <= MAX_SERIALIZED_BYTES, "{}", data.len());
+        assert!(UndoTree::deserialize(&data).is_ok());
+    }
+    #[test]
+    fn proof8_preferred_child_survives_round_trip() {
+        // Serialize dropped preferred_child; deserialize made
+        // the last-created child preferred, so redo after a
+        // round-trip took the wrong branch.
+        let mut t = UndoTree::new("hello", 0).unwrap();
+        let a = t.commit(5, "", " A", "a", 1).unwrap();
+        t.undo().unwrap();
+        t.commit(5, "", " B", "b", 2).unwrap();
+        t.undo().unwrap();
+        t.redo_to(a).unwrap();
+        t.undo().unwrap();
+        let mut r = UndoTree::deserialize(&t.serialize()).unwrap();
+        r.redo().unwrap();
+        assert_eq!(r.text(), "hello A");
+        // A forged side branch whose delta cannot apply to its
+        // parent text (pos past parent end) was accepted; only
+        // the path to current was validated.
+        let forged = "crabby-undo-tree/1\nroot\thello\n\
+            node\t0\t-1\t0\t0\t\t\t\n\
+            node\t1\t0\t1\t5\tok\t\t A\n\
+            node\t2\t0\t2\t999\tbad\t\t B\n\
+            current\t1\n";
+        assert!(UndoTree::deserialize(forged).is_err());
+    }
+
+    // A deliberately simple model: a complete immutable text snapshot for
+    // each history node. It never applies or inverts UndoTree's deltas.
+    #[derive(Debug)]
+    struct SnapshotModel {
+        states: Vec<String>,
+        parents: Vec<Option<usize>>,
+        children: Vec<Vec<usize>>,
+        preferred: Vec<Option<usize>>,
+        current: usize,
+    }
+
+    impl SnapshotModel {
+        fn new(text: &str) -> Self {
+            Self {
+                states: vec![text.to_owned()],
+                parents: vec![None],
+                children: vec![Vec::new()],
+                preferred: vec![None],
+                current: 0,
+            }
+        }
+
+        fn edit(&mut self, start: usize, end: usize, replacement: &str) -> usize {
+            if start == end && replacement.is_empty() {
+                return self.current;
+            }
+            let mut text = self.states[self.current].clone();
+            text.replace_range(start..end, replacement);
+            let id = self.states.len();
+            self.states.push(text);
+            self.parents.push(Some(self.current));
+            self.children.push(Vec::new());
+            self.preferred.push(None);
+            self.children[self.current].push(id);
+            self.preferred[self.current] = Some(id);
+            self.current = id;
+            id
+        }
+
+        fn visit(&mut self, target: usize) {
+            // Walking from a target directly to the model root defines
+            // the preferred child of every ancestor on the selected branch.
+            let mut child = target;
+            while let Some(parent) = self.parents[child] {
+                self.preferred[parent] = Some(child);
+                child = parent;
+            }
+            self.current = target;
+        }
+
+        fn undo(&mut self) -> bool {
+            if let Some(parent) = self.parents[self.current] {
+                self.visit(parent);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn redo(&mut self) -> bool {
+            if let Some(child) = self.preferred[self.current] {
+                self.visit(child);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    // Xorshift64: reproducible, no wall clock or new dependency.
+    fn next_index(state: &mut u64, len: usize) -> usize {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state % len as u64) as usize
+    }
+
+    #[test]
+    fn branching_undo_matches_snapshot_model() {
+        let inserts = ["a", "é", "☕", "\n", "🎉", "xy", "\t"];
+        for seed in [0xA162_2521_u64, 0x6011_0B2B, 0xDEAD_BEEF] {
+            let mut rng = seed;
+            let mut tree = UndoTree::new("café ☕", 0).unwrap();
+            let mut model = SnapshotModel::new("café ☕");
+            let mut counts = [0_usize; 5];
+
+            for step in 0..1500 {
+                let operation = next_index(&mut rng, counts.len());
+                counts[operation] += 1;
+                let context = format!("seed={seed:#x} step={step} op={operation}");
+                match operation {
+                    0 | 1 => {
+                        let text = &model.states[model.current];
+                        let boundaries: Vec<_> = text
+                            .char_indices()
+                            .map(|(i, _)| i)
+                            .chain(std::iter::once(text.len()))
+                            .collect();
+                        let from = next_index(&mut rng, boundaries.len());
+                        let (start, end, replacement) = if operation == 0 {
+                            let pos = boundaries[from];
+                            (pos, pos, inserts[next_index(&mut rng, inserts.len())])
+                        } else {
+                            let to = next_index(&mut rng, boundaries.len());
+                            (boundaries[from.min(to)], boundaries[from.max(to)], "")
+                        };
+                        let expected = model.edit(start, end, replacement);
+                        let actual = tree
+                            .commit_range(start, end, replacement, "seeded", step)
+                            .unwrap_or_else(|err| panic!("{context}: {err}"));
+                        assert_eq!(actual, expected, "{context}");
+                    }
+                    2 => assert_eq!(tree.undo().unwrap(), model.undo(), "{context}"),
+                    3 => assert_eq!(tree.redo().unwrap(), model.redo(), "{context}"),
+                    4 => {
+                        let target = next_index(&mut rng, model.states.len());
+                        model.visit(target);
+                        tree.goto(target)
+                            .unwrap_or_else(|err| panic!("{context}: {err}"));
+                    }
+                    _ => unreachable!(),
+                }
+
+                assert_eq!(tree.current(), model.current, "{context}");
+                assert_eq!(tree.text(), model.states[model.current], "{context}");
+                assert_eq!(tree.node_count(), model.states.len(), "{context}");
+                assert_eq!(
+                    tree.can_undo(),
+                    model.parents[model.current].is_some(),
+                    "{context}"
+                );
+                assert_eq!(
+                    tree.can_redo(),
+                    model.preferred[model.current].is_some(),
+                    "{context}"
+                );
+                let sample = next_index(&mut rng, model.states.len());
+                assert_eq!(
+                    tree.text_at(sample).unwrap(),
+                    model.states[sample],
+                    "{context}"
+                );
+            }
+            assert!(counts.iter().all(|&count| count > 0), "seed={seed:#x}");
+            assert!(model.children.iter().any(|c| c.len() > 1), "seed={seed:#x}");
+        }
+    }
+
+    #[test]
+    fn branching_undo_root_and_leaf_are_noops() {
+        let mut tree = UndoTree::new("root", 0).unwrap();
+        let root = tree.current();
+        assert!(!tree.undo().unwrap());
+        assert_eq!(tree.current(), root);
+        assert_eq!(tree.text(), "root");
+
+        let a = tree.commit(4, "", " A", "first", 1).unwrap();
+        assert!(tree.undo().unwrap());
+        let b = tree.commit(4, "", " B", "second", 2).unwrap();
+        assert!(!tree.redo().unwrap());
+        assert_eq!(tree.current(), b);
+        assert_eq!(tree.text(), "root B");
+
+        assert!(tree.undo().unwrap());
+        assert!(tree.redo_to(a).unwrap());
+        assert_eq!(tree.text(), "root A");
+        assert!(!tree.redo().unwrap());
+        assert_eq!(tree.current(), a);
+        assert!(tree.undo().unwrap());
+        assert!(!tree.undo().unwrap());
+        assert_eq!(tree.text(), "root");
+        assert!(tree.redo().unwrap());
+        assert_eq!(tree.current(), a);
+        assert_eq!(tree.text(), "root A");
     }
 }

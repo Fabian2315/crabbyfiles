@@ -61,17 +61,35 @@ def check(path):
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError:
         return [f"{path}: not valid UTF-8"]
-    if any((ord(c) < 32 or 127 <= ord(c) <= 159)
-           and c not in "\n\t\r" for c in text):
-        return [f"{path}: contains control characters"]
-    for lineno, raw in enumerate(text.splitlines(), 1):
-        line = raw.strip()
+    # Canonical form only, matching the harness consumer
+    # (qemu-install-test.sh plan_value: sed -n 's/^key=//p').
+    # A lenient spelling the checker stripped into validity --
+    # leading space, spaces around '=', trailing space, CRLF,
+    # a Unicode line separator splitlines() honoured -- read
+    # back empty/different through sed: checker-OK, harness-
+    # broken (false-ready). Bidi/zero-width spoofing refuses
+    # too, as in check-persistence.py.
+    if any((ord(c) < 32 or 127 <= ord(c) <= 159) and c != "\n"
+           or ord(c) in (0x2028, 0x2029, 0xfeff)
+           or 0x200b <= ord(c) <= 0x200f
+           or 0x202a <= ord(c) <= 0x202e
+           or 0x2066 <= ord(c) <= 0x2069
+           or (c.isspace() and c not in " \t\n") for c in text):
+        return [f"{path}: contains control or non-canonical "
+                "whitespace characters"]
+    for lineno, raw in enumerate(text.split("\n"), 1):
+        line = raw.strip(" \t")
         if not line or line.startswith("#"):
+            continue
+        if raw != line or any(c in raw for c in " \t"):
+            problems.append(
+                f"{path}:{lineno}: not canonical key=value "
+                f"(no surrounding/internal whitespace): {raw!r}")
             continue
         if "=" not in line:
             problems.append(f"{path}:{lineno}: not key=value: {line!r}")
             continue
-        key, value = (part.strip() for part in line.split("=", 1))
+        key, value = line.split("=", 1)
         if key not in ALLOWED:
             problems.append(f"{path}:{lineno}: unknown key {key!r} "
                             "(plans name no target/device/shell)")

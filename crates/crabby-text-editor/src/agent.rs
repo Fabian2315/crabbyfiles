@@ -88,7 +88,7 @@ use crate::table_ops::{infer_schema, ColumnSchema};
 use crate::textobjects::{expand_selection, text_object, Scope, TextObjectKind};
 use crate::tsquery::{query_report as ts_query_report, QueryReport};
 use crate::unicode_audit::{audit_unicode, UnicodeAudit};
-use crate::{Document, Editor};
+use crate::{Document, Editor, Language};
 use std::path::{Path, PathBuf};
 
 /// Cap on matches returned by one search.
@@ -259,6 +259,26 @@ impl AgentApi {
         }
     }
 
+    /// read_gate for &mut verbs: a permission denial is
+    /// audited like every other refusal (proof23 batch 2:
+    /// these verbs logged successes and content refusals
+    /// but left no trail on denial). The &self readers
+    /// (health/list_tabs) cannot log and keep read_gate.
+    fn read_gate_audited(&mut self, action: &str, now: i64) -> Result<(), String> {
+        if self.permissions.can_read {
+            Ok(())
+        } else {
+            self.log(
+                now,
+                action,
+                "refused: permission denied (can_read)".into(),
+                false,
+                "no state changed",
+            );
+            Err("permission denied: agent may not read editor state".into())
+        }
+    }
+
     fn summary(&self, index: usize, doc: &Document) -> TabSummary {
         let (caret_line, caret_col) = doc.line_col(doc.cursor);
         TabSummary {
@@ -395,14 +415,16 @@ impl AgentApi {
         let doc = &self.editor.tabs[tab];
         let title = audit_title(&doc.title());
         // Bound the clone: 500 lines of a hostile document can
-        // still be one enormous line each.
-        let total_bytes: usize = (start..start.saturating_add(count.min(MAX_LINES)))
-            .take_while(|&i| i < doc.line_count())
-            .map(|i| {
-                let (a, b) = doc.line_range(i);
-                b - a
-            })
-            .sum();
+        // still be one enormous line each. One forward pass:
+        // line_count/line_range/line_text each rescanned from
+        // byte 0 per line, quadratic near the end of a big doc.
+        let wanted: Vec<&str> = doc
+            .text
+            .split('\n')
+            .skip(start)
+            .take(count.min(MAX_LINES))
+            .collect();
+        let total_bytes: usize = wanted.iter().map(|l| l.len()).sum();
         if total_bytes > MAX_DOCUMENT_BYTES {
             self.log(
                 now,
@@ -415,10 +437,7 @@ impl AgentApi {
                 "requested lines too large for agent read (max {MAX_DOCUMENT_BYTES} bytes)"
             ));
         }
-        let lines: Vec<String> = (start..start.saturating_add(count.min(MAX_LINES)))
-            .take_while(|&i| i < doc.line_count())
-            .map(|i| doc.line_text(i).to_string())
-            .collect();
+        let lines: Vec<String> = wanted.iter().map(|l| l.to_string()).collect();
         self.log(
             now,
             "read_lines",
@@ -487,13 +506,29 @@ impl AgentApi {
                     starts.len() <= MAX_MATCHES - out.len()
                 },
             );
+            // Starts ascend: resolve line/col/line-text in one
+            // forward walk instead of line_col + line_text
+            // rescanning from byte 0 per match.
+            let (mut cursor, mut line, mut line_start, mut col) = (0usize, 0usize, 0usize, 0usize);
             for start in starts {
                 if out.len() >= MAX_MATCHES {
                     capped = true;
                     break;
                 }
-                let (line, col) = doc.line_col(start);
-                let line_text: String = doc.line_text(line).chars().take(200).collect();
+                let segment = &doc.text[cursor..start];
+                if let Some(rel) = segment.rfind('\n') {
+                    line += segment.bytes().filter(|&b| b == b'\n').count();
+                    line_start = cursor + rel + 1;
+                    col = segment[rel + 1..].chars().count();
+                } else {
+                    col += segment.chars().count();
+                }
+                cursor = start;
+                let line_text: String = doc.text[line_start..]
+                    .chars()
+                    .take_while(|&c| c != '\n')
+                    .take(200)
+                    .collect();
                 out.push(SearchMatch {
                     tab: t,
                     line,
@@ -1676,7 +1711,10 @@ impl AgentApi {
 
     /// Save a tab to `path`. Needs `can_save` and confirmation;
     /// refuses to overwrite an existing file that is not the
-    /// tab's own path, and the parent directory must exist.
+    /// tab's own path, refuses a path another tab owns (even
+    /// when the file was deleted since it was opened —
+    /// proof24: two tabs must not end up owning one path),
+    /// and the parent directory must exist.
     pub fn save_as(
         &mut self,
         tab: usize,
@@ -1691,6 +1729,19 @@ impl AgentApi {
             std::fs::canonicalize(p).ok() == std::fs::canonicalize(path).ok()
                 && std::fs::canonicalize(path).is_ok()
         });
+        if path_owned_by_other_tab(&self.editor, tab, path) {
+            self.log(
+                now,
+                "save_as",
+                format!("refused save_as from tab {tab}: target owned by another tab"),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "target path is owned by another tab; save_as never takes over another tab's path"
+                    .into(),
+            );
+        }
         // symlink_metadata, not exists(): a dangling symlink
         // must not be followed into creating a file at its
         // target, outside the directory the caller named.
@@ -1723,9 +1774,12 @@ impl AgentApi {
     /// in-memory edit: trim trailing whitespace per line,
     /// collapse runs of 3+ blank lines to one blank line, and
     /// end a non-empty document with exactly one newline.
-    /// Indentation and content are never rewritten, so this is
-    /// safe for any language. Returns whether text changed;
-    /// a no-op does not dirty the tab or push undo history.
+    /// Indentation and content are never rewritten:
+    /// language-aware (proof24) so Python triple-quoted
+    /// literal content and Markdown hard breaks / fenced
+    /// code survive byte-identical. Returns whether text
+    /// changed; a no-op does not dirty the tab or push undo
+    /// history.
     pub fn format_document(
         &mut self,
         tab: usize,
@@ -1735,7 +1789,10 @@ impl AgentApi {
         self.gate("format_document", confirmed, now)?;
         self.doc_or_err("format_document", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
-        let formatted = format_whitespace(&self.editor.tabs[tab].text);
+        let formatted = format_whitespace(
+            &self.editor.tabs[tab].text,
+            self.editor.tabs[tab].language(),
+        );
         if formatted == self.editor.tabs[tab].text {
             self.log(
                 now,
@@ -1878,8 +1935,16 @@ impl AgentApi {
         self.doc_or_err("sort_lines", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let done = doc.sort_lines(descending);
+        if !done {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -1910,8 +1975,16 @@ impl AgentApi {
         self.doc_or_err("trim_trailing_whitespace", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let changed = doc.trim_trailing_whitespace();
+        if changed == 0 {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -1931,8 +2004,16 @@ impl AgentApi {
         self.doc_or_err("reverse_lines", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let done = doc.reverse_lines();
+        if !done {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -1956,8 +2037,16 @@ impl AgentApi {
         self.doc_or_err("remove_duplicate_lines", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let removed = doc.remove_duplicate_lines();
+        if removed == 0 {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -1993,10 +2082,69 @@ impl AgentApi {
             );
             return Err("indent width must be between 1 and 16".into());
         }
+        // Project the converted size first (proof22):
+        // tab expansion grew the document past the agent
+        // size cap that other growing edits enforce, and
+        // the document-level expansion budget alone
+        // allowed it. Refuse growth past the cap with no
+        // state changed; a conversion that shrinks an
+        // already over-cap document still proceeds.
+        {
+            let text = &self.editor.tabs[tab].text;
+            let current = text.len();
+            let limit = MAX_DOCUMENT_BYTES.max(current);
+            let mut projected = text.bytes().filter(|b| *b == b'\n').count();
+            for line in text.split('\n') {
+                let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+                let (indent, rest) = line.split_at(indent_len);
+                let new_len = if rest.is_empty() || indent.is_empty() {
+                    line.len()
+                } else {
+                    let mut col = 0usize;
+                    for c in indent.chars() {
+                        col = if c == '\t' {
+                            (col / width + 1).saturating_mul(width)
+                        } else {
+                            col.saturating_add(1)
+                        };
+                    }
+                    let new_indent_len = if to_tabs {
+                        col / width + col % width
+                    } else {
+                        col
+                    };
+                    rest.len().saturating_add(new_indent_len)
+                };
+                projected = projected.saturating_add(new_len);
+                if projected > limit {
+                    break;
+                }
+            }
+            if projected > MAX_DOCUMENT_BYTES && projected > current {
+                self.log(
+                    now,
+                    "convert_indentation",
+                    format!("refused indentation conversion on tab {tab}: document size cap"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!(
+                    "document would exceed agent size cap (max {MAX_DOCUMENT_BYTES} bytes)"
+                ));
+            }
+        }
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let changed = doc.convert_indentation(to_tabs, width);
+        if changed == 0 {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -2027,7 +2175,7 @@ impl AgentApi {
     ) -> Result<usize, String> {
         self.gate("adjust_number", confirmed, now)?;
         self.doc_or_err("adjust_number", tab, now)?;
-        if delta == 0 || delta.abs() > 1000 {
+        if delta == 0 || delta.unsigned_abs() > 1000 {
             self.log(
                 now,
                 "adjust_number",
@@ -2039,8 +2187,16 @@ impl AgentApi {
         }
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let adjusted = doc.adjust_number(delta);
+        if adjusted == 0 {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -2065,8 +2221,16 @@ impl AgentApi {
         self.doc_or_err("transpose_chars", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let done = doc.transpose_chars();
+        if !done {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -2189,7 +2353,7 @@ impl AgentApi {
         query: &str,
         now: i64,
     ) -> Result<Vec<(usize, String, i32)>, String> {
-        self.read_gate()?;
+        self.read_gate_audited("fuzzy_rank_tabs", now)?;
         let titles: Vec<String> = self.editor.tabs.iter().map(|d| d.title()).collect();
         let ranked = fuzzy_rank(query, &titles, 50);
         let out: Vec<(usize, String, i32)> = ranked
@@ -2240,8 +2404,16 @@ impl AgentApi {
         self.doc_or_err("sort_lines_mode", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let done = doc.sort_lines_mode(mode, descending, unique);
+        if !done {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -2503,7 +2675,7 @@ impl AgentApi {
     /// caller-supplied, so this needs only `can_read`; the
     /// abbreviation itself is never audited, only sizes.
     pub fn emmet_expand(&mut self, abbr: &str, now: i64) -> Result<Expansion, String> {
-        self.read_gate()?;
+        self.read_gate_audited("emmet_expand", now)?;
         match expand_emmet(abbr) {
             Ok(expansion) => {
                 self.log(
@@ -2540,7 +2712,7 @@ impl AgentApi {
         output: &str,
         now: i64,
     ) -> Result<QuickfixParseReport, String> {
-        self.read_gate()?;
+        self.read_gate_audited("quickfix_parse", now)?;
         const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
         if output.len() > MAX_OUTPUT_BYTES {
             self.log(
@@ -2887,7 +3059,7 @@ impl AgentApi {
         sequence: &str,
         now: i64,
     ) -> Result<KeymapPlan, String> {
-        self.read_gate()?;
+        self.read_gate_audited("keymap_plan", now)?;
         match plan_keymap(profile, sequence) {
             Ok(plan) => {
                 self.log(
@@ -2931,7 +3103,7 @@ impl AgentApi {
         repeat: usize,
         now: i64,
     ) -> Result<PlaybackPlan, String> {
-        self.read_gate()?;
+        self.read_gate_audited("macro_plan", now)?;
         let result = MacroLibrary::from_text(definition)
             .and_then(|library| expand_macro(&library, entry, repeat));
         match result {
@@ -3270,8 +3442,9 @@ impl AgentApi {
         self.doc_or_err("phonetic_suggestions_tab", tab, now)?;
         let text = &self.editor.tabs[tab].text;
         let mut vocab: Vec<&str> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for w in text.split(|c: char| !c.is_ascii_alphabetic()) {
-            if w.len() >= 2 && vocab.len() < 20_000 && !vocab.contains(&w) {
+            if w.len() >= 2 && vocab.len() < 20_000 && seen.insert(w) {
                 vocab.push(w);
             }
         }
@@ -3294,9 +3467,22 @@ impl AgentApi {
     pub fn syntax_tree_tab(&mut self, tab: usize, now: i64) -> Result<SyntaxTreeStats, String> {
         self.body_gate("syntax_tree_tab", tab, now)?;
         self.doc_or_err("syntax_tree_tab", tab, now)?;
-        let stats = parse_syntax_tree(&self.editor.tabs[tab].text)
-            .map(|t| t.stats())
-            .unwrap_or_default();
+        // Propagate parse refusal (proof22): over-cap
+        // text reported zeroed stats as success (audit
+        // ok), indistinguishable from an empty document.
+        let stats = match parse_syntax_tree(&self.editor.tabs[tab].text) {
+            Ok(tree) => tree.stats(),
+            Err(e) => {
+                self.log(
+                    now,
+                    "syntax_tree_tab",
+                    format!("refused syntax-tree tab {tab}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
         self.log(
             now,
             "syntax_tree_tab",
@@ -3407,7 +3593,22 @@ impl AgentApi {
         self.body_gate("ts_query_tab", tab, now)?;
         self.doc_or_err("ts_query_tab", tab, now)?;
         let text = &self.editor.tabs[tab].text;
-        let tree = parse_syntax_tree(text).map_err(|e| e)?;
+        // Parse refusal is audited like the invalid-query
+        // refusal below (proof23: it propagated with no
+        // audit entry, invisible in the log).
+        let tree = match parse_syntax_tree(text) {
+            Ok(tree) => tree,
+            Err(e) => {
+                self.log(
+                    now,
+                    "ts_query_tab",
+                    format!("ts query on tab {tab}: parse refused"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
         let report = ts_query_report(query, &tree, text).map_err(|e| {
             self.log(
                 now,
@@ -3656,6 +3857,14 @@ impl AgentApi {
                 "new_name is the current file name".into(),
             ));
         }
+        if path_owned_by_other_tab(&self.editor, tab, &new) {
+            return Err(refuse(
+                self,
+                format!("refused rename of tab {tab}: target owned by another tab"),
+                "target path is owned by another tab; rename never takes over another tab's path"
+                    .into(),
+            ));
+        }
         if std::fs::symlink_metadata(&new).is_ok() {
             return Err(refuse(
                 self,
@@ -3791,59 +4000,84 @@ fn for_each_match(
                     .map_or(true, |c| !is_word_char(c)))
     };
     if case_sensitive {
-        let mut pos = 0usize;
-        while pos < text.len() {
-            let Some(rel) = text[pos..].find(query) else {
-                return;
-            };
-            let start = pos + rel;
+        // KMP candidate stream: restarting find() after each
+        // whole-word rejection re-preprocessed a long needle
+        // per candidate (quadratic on near-match floods).
+        // Accepted matches still skip to their end; rejected
+        // candidates still allow the next overlapping match.
+        let mut allowed_from = 0usize;
+        let mut stopped = false;
+        crate::for_each_kmp_match(text, query, &mut |start| {
+            if stopped || start < allowed_from {
+                return !stopped;
+            }
             let end = start + query.len();
             if word_ok(start, end) {
+                allowed_from = end;
                 if !visit(start, end) {
-                    return;
+                    stopped = true;
+                    return false;
                 }
-                pos = end;
             } else {
-                // Advance one char past this candidate, exactly
-                // like find_all, so an overlapping later match
-                // is still found.
-                pos = start + text[start..].chars().next().map_or(1, |c| c.len_utf8());
+                allowed_from = start + text[start..].chars().next().map_or(1, |c| c.len_utf8());
             }
-        }
+            true
+        });
         return;
     }
-    // Case-insensitive: rolling char window, comparing
-    // per-char lowercase like find_all.
+    // Case-insensitive: KMP over chars (equivalence classes
+    // are lowercase forms, as in Document::find_all). The
+    // old rolling window compared the whole needle at every
+    // position: needle x document quadratic at the query and
+    // document caps, with no matches to trip the early stop.
     let needle: Vec<char> = query.chars().collect();
-    let mut window: std::collections::VecDeque<(usize, char)> = std::collections::VecDeque::new();
-    let mut before: Option<char> = None;
+    let eq = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
+    let mut pi = vec![0usize; needle.len()];
+    let mut j = 0usize;
+    for i in 1..needle.len() {
+        while j > 0 && !eq(needle[i], needle[j]) {
+            j = pi[j - 1];
+        }
+        if eq(needle[i], needle[j]) {
+            j += 1;
+        }
+        pi[i] = j;
+    }
+    // Ring of the last needle.len()+1 (byte, char) pairs, to
+    // recover the match start and the char before it.
+    let mut ring: std::collections::VecDeque<(usize, char)> = std::collections::VecDeque::new();
+    let mut j = 0usize;
     let mut iter = text.char_indices().peekable();
     while let Some((byte, ch)) = iter.next() {
-        window.push_back((byte, ch));
-        if window.len() < needle.len() {
-            continue;
+        ring.push_back((byte, ch));
+        if ring.len() > needle.len() + 1 {
+            ring.pop_front();
         }
-        if window.len() > needle.len() {
-            before = window.pop_front().map(|(_, c)| c);
+        while j > 0 && !eq(ch, needle[j]) {
+            j = pi[j - 1];
         }
-        let matches = window
-            .iter()
-            .zip(&needle)
-            .all(|((_, a), b)| a.to_lowercase().eq(b.to_lowercase()));
-        if !matches {
-            continue;
+        if eq(ch, needle[j]) {
+            j += 1;
         }
-        let next_ch = iter.peek().map(|&(_, c)| c);
-        let ok = !whole_word
-            || (before.map_or(true, |c| !is_word_char(c))
-                && next_ch.map_or(true, |c| !is_word_char(c)));
-        if ok {
-            let start = window.front().map_or(byte, |&(b, _)| b);
-            if !visit(start, byte + ch.len_utf8()) {
-                return;
+        if j == needle.len() {
+            let start = ring[ring.len() - needle.len()].0;
+            let before = if ring.len() > needle.len() {
+                Some(ring[ring.len() - needle.len() - 1].1)
+            } else {
+                None
+            };
+            let next_ch = iter.peek().map(|&(_, c)| c);
+            let ok = !whole_word
+                || (before.map_or(true, |c| !is_word_char(c))
+                    && next_ch.map_or(true, |c| !is_word_char(c)));
+            if ok {
+                if !visit(start, byte + ch.len_utf8()) {
+                    return;
+                }
+                j = 0;
+            } else {
+                j = pi[j - 1];
             }
-            before = Some(ch);
-            window.clear();
         }
     }
 }
@@ -3868,35 +4102,248 @@ pub(crate) fn valid_basename(name: &str) -> bool {
         && name != ".."
         && !name.ends_with(['.', ' '])
         && !name.chars().any(|c| {
-            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            // Format chars spoof the displayed name/extension
+            // (report<RTLO>cod.exe); controls alone missed them.
+            crate::unicode_audit::is_display_hostile(c)
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
+}
+
+/// True when a tab other than `tab` owns `target`'s path
+/// (proof24: the filesystem check alone missed a target
+/// whose file was deleted since the other tab opened it,
+/// leaving two tabs owning one path).
+fn path_owned_by_other_tab(editor: &Editor, tab: usize, target: &Path) -> bool {
+    let target = normalize_path_for_compare(target);
+    editor.tabs.iter().enumerate().any(|(idx, doc)| {
+        idx != tab
+            && doc
+                .path
+                .as_deref()
+                .is_some_and(|p| normalize_path_for_compare(p) == target)
+    })
+}
+
+/// Canonical form where possible (the path itself, else
+/// its parent directory plus file name — the file may not
+/// exist yet/anymore), lexical absolute normalization
+/// (`.`/`..` folded) otherwise.
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+                return canonical_parent.join(name);
+            }
+        }
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Byte spans of Python triple-quoted string *contents*,
+/// plus whether the text ends inside one. Comments and
+/// single-line strings are skipped so a `"""` inside them
+/// does not open a phantom literal.
+fn python_triple_spans(text: &str) -> (Vec<(usize, usize)>, bool) {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < text.len() {
+        let c = text[i..].chars().next().unwrap();
+        match c {
+            '#' => {
+                i = text[i..].find('\n').map_or(text.len(), |e| i + e);
+            }
+            '"' | '\'' => {
+                let triple =
+                    bytes.get(i + 1) == Some(&(c as u8)) && bytes.get(i + 2) == Some(&(c as u8));
+                if triple {
+                    let content_start = i + 3;
+                    let mut j = content_start;
+                    let mut closed = false;
+                    while j < text.len() {
+                        if bytes[j] == b'\\' {
+                            j = (j + 2).min(text.len());
+                            continue;
+                        }
+                        if bytes[j] == c as u8
+                            && bytes.get(j + 1) == Some(&(c as u8))
+                            && bytes.get(j + 2) == Some(&(c as u8))
+                        {
+                            spans.push((content_start, j));
+                            i = j + 3;
+                            closed = true;
+                            break;
+                        }
+                        j += text[j..].chars().next().unwrap().len_utf8();
+                    }
+                    if !closed {
+                        spans.push((content_start, text.len()));
+                        return (spans, true);
+                    }
+                } else {
+                    // Single-line string: skip to its close
+                    // (or EOL when unterminated).
+                    let mut j = i + 1;
+                    while j < text.len() {
+                        match bytes[j] {
+                            b'\\' => j = (j + 2).min(text.len()),
+                            b'\n' => break,
+                            b if b == c as u8 => {
+                                j += 1;
+                                break;
+                            }
+                            _ => j += text[j..].chars().next().unwrap().len_utf8(),
+                        }
+                    }
+                    i = j;
+                }
+            }
+            _ => i += c.len_utf8(),
+        }
+    }
+    (spans, false)
+}
+
+/// Byte spans of Markdown fenced code blocks (fence lines
+/// included), plus whether the text ends inside one.
+fn markdown_fence_spans(text: &str) -> (Vec<(usize, usize)>, bool) {
+    fn fence(line: &str) -> Option<(u8, usize, &str)> {
+        let indent = line.bytes().take_while(|b| *b == b' ').count();
+        if indent > 3 {
+            return None;
+        }
+        let rest = &line[indent..];
+        let marker = *rest.as_bytes().first()?;
+        if marker != b'`' && marker != b'~' {
+            return None;
+        }
+        let count = rest.bytes().take_while(|b| *b == marker).count();
+        if count < 3 {
+            return None;
+        }
+        Some((marker, count, &rest[count..]))
+    }
+    let mut spans = Vec::new();
+    let mut open: Option<(u8, usize, usize)> = None; // marker, count, block start
+    let mut offset = 0usize;
+    for line in text.split('\n') {
+        let line_start = offset;
+        let line_end = offset + line.len();
+        offset = line_end + 1;
+        match open {
+            None => {
+                if let Some((marker, count, info)) = fence(line) {
+                    // A backtick fence's info string cannot
+                    // contain backticks (that is inline code).
+                    if marker != b'`' || !info.contains('`') {
+                        open = Some((marker, count, line_start));
+                    }
+                }
+            }
+            Some((marker, count, block_start)) => {
+                if let Some((close_marker, close_count, info)) = fence(line) {
+                    if close_marker == marker && close_count >= count && info.trim().is_empty() {
+                        spans.push((block_start, line_end));
+                        open = None;
+                    }
+                }
+            }
+        }
+    }
+    match open {
+        Some((_, _, block_start)) => {
+            spans.push((block_start, text.len()));
+            (spans, true)
+        }
+        None => (spans, false),
+    }
 }
 
 /// The whitespace rules behind `format_document`, pure so the
 /// adapter/tests can reason about them without a tab.
-pub(crate) fn format_whitespace(text: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
+/// Language-aware (proof24): lines touching Python
+/// triple-quoted literal content or a Markdown fenced code
+/// block are preserved byte-identical (blank runs and
+/// trailing spaces inside are content), and Markdown hard
+/// breaks (2+ trailing spaces) survive the trailing trim.
+/// Other languages keep the plain rules.
+pub(crate) fn format_whitespace(text: &str, lang: Language) -> String {
+    let (protected_spans, ends_in_literal) = match lang {
+        Language::Python => python_triple_spans(text),
+        Language::Markdown => markdown_fence_spans(text),
+        _ => (Vec::new(), false),
+    };
+    let mut out: Vec<(String, bool)> = Vec::new();
     let mut blank_run = 0usize;
-    for line in text.lines() {
+    let mut offset = 0usize;
+    for line in text.split('\n') {
+        let line_start = offset;
+        let line_end = offset + line.len();
+        offset = line_end + 1;
+        let protected = protected_spans
+            .iter()
+            .any(|&(start, end)| line_start < end && start <= line_end);
+        if protected {
+            out.push((line.to_string(), true));
+            blank_run = 0;
+            continue;
+        }
         let trimmed = line.trim_end();
         if trimmed.is_empty() {
             blank_run += 1;
             if blank_run <= 1 && !out.is_empty() {
-                out.push("");
+                out.push((String::new(), false));
             }
         } else {
             blank_run = 0;
-            out.push(trimmed);
+            let mut processed = trimmed.to_string();
+            if lang == Language::Markdown {
+                let without_cr = line.strip_suffix('\r').unwrap_or(line);
+                let trailing_spaces = without_cr.len() - without_cr.trim_end_matches(' ').len();
+                if trailing_spaces >= 2 {
+                    processed.push_str(&" ".repeat(trailing_spaces));
+                }
+            }
+            out.push((processed, false));
         }
     }
-    while out.last().is_some_and(|l| l.is_empty()) {
+    while out
+        .last()
+        .is_some_and(|(line, protected)| line.is_empty() && !protected)
+    {
         out.pop();
     }
     if out.is_empty() {
         return String::new();
     }
-    let mut joined = out.join("\n");
-    joined.push('\n');
+    let mut joined = out
+        .iter()
+        .map(|(line, _)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Appending the final newline inside an unterminated
+    // literal would rewrite its content.
+    if !(ends_in_literal && !text.ends_with('\n')) {
+        joined.push('\n');
+    }
     joined
 }
 
@@ -4347,6 +4794,10 @@ mod tests {
         assert_eq!(api.editor.tabs[0].text, "\tx = 42\ny\n");
         assert!(api.adjust_number(0, 0, true, now).is_err());
         assert!(api.adjust_number(0, 100_000, true, now).is_err());
+        // i64::MIN must refuse, not panic/wrap past the bound.
+        assert!(api.adjust_number(0, i64::MIN, true, now).is_err());
+        assert!(api.adjust_number(0, i64::MAX, true, now).is_err());
+        assert_eq!(api.editor.tabs[0].text, "\tx = 42\ny\n");
         // Reverse + transpose, each one undo step.
         assert!(api.reverse_lines(0, true, now).unwrap());
         assert_eq!(api.editor.tabs[0].text, "y\n\tx = 42\n");
@@ -4771,7 +5222,9 @@ mod leap9_agent_tests {
             can_read_body: true,
             ..Default::default()
         };
-        let mut api = AgentApi::new(editor_with(&text), perms);
+        let mut editor = Editor::new();
+        editor.tabs[0] = Document::from_path(PathBuf::from("/tmp/notes.txt"), text.clone());
+        let mut api = AgentApi::new(editor, perms);
         assert!(api.rope_stats_tab(0, now).is_err());
         assert!(api.audit().iter().any(|e| !e.ok));
     }
@@ -5109,5 +5562,77 @@ mod leap16_agent_tests {
             assert!(names.contains(&name), "{name}");
         }
         assert_eq!(names.len(), 78);
+    }
+
+    #[test]
+    fn proof6_case_insensitive_search_is_linear() {
+        // Rolling-window compare was needle x document: this
+        // shape (2k needle, 2M doc, no match) was ~4B char
+        // comparisons.
+        let text = "a".repeat(2_000_000);
+        let query = format!("{}b", "a".repeat(2_047));
+        let mut count = 0usize;
+        for_each_match(&text, &query, false, false, &mut |_, _| {
+            count += 1;
+            true
+        });
+        assert_eq!(count, 0);
+        // Semantics preserved incl. whole-word fallback.
+        let mut spans = Vec::new();
+        for_each_match("Aa aA aa", "aa", false, true, &mut |s, e| {
+            spans.push((s, e));
+            true
+        });
+        assert_eq!(spans, vec![(0, 2), (3, 5), (6, 8)]);
+    }
+    #[test]
+    fn proof7b_read_search_tail_and_whole_word_flood() {
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        // 20k lines; read/search at the tail must be one pass.
+        let mut text = String::new();
+        for i in 0..20_000 {
+            text.push_str(&format!("line {i} filler\n"));
+        }
+        text.push_str("needle here\n");
+        let mut editor = Editor::new();
+        editor.tabs[0] = Document::from_path(PathBuf::from("/tmp/notes.txt"), text.clone());
+        let mut api = AgentApi::new(editor, perms);
+        let now = 1_700_000_100;
+        let lines = api.read_lines(0, 19_999, 2, now).unwrap();
+        assert_eq!(
+            lines,
+            vec!["line 19999 filler".to_string(), "needle here".to_string()]
+        );
+        let hits = api.search(Some(0), "needle", true, true, now).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 20_000);
+        assert_eq!(hits[0].col, 0);
+        // Whole-word near-match flood: long needle, every
+        // candidate rejected by the following word char.
+        let flood = format!("{}b", "a".repeat(200_000));
+        let mut editor2 = Editor::new();
+        editor2.tabs[0] = Document::from_path(PathBuf::from("/tmp/notes.txt"), flood);
+        let mut api2 = AgentApi::new(editor2, perms);
+        let query = "a".repeat(2_000);
+        let hits = api2.search(Some(0), &query, true, true, now).unwrap();
+        assert!(hits.is_empty());
+    }
+    #[test]
+    fn proof9_basename_rejects_format_spoofing() {
+        for name in [
+            "report\u{202e}cod.exe",
+            "a\u{e0041}.txt",
+            "a\u{13430}.txt",
+            "a\u{2060}.txt",
+            "a\u{fdd0}.txt",
+            "a\u{fff9}.txt",
+            "a\u{00ad}.txt",
+        ] {
+            assert!(!valid_basename(name), "{name:?} accepted");
+        }
+        assert!(valid_basename("résumé.txt"));
     }
 }

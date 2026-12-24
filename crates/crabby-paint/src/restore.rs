@@ -89,13 +89,12 @@ impl Psf {
         })
     }
 
-    /// Gaussian PSF, `sigma` in pixels (clamped), radius
-    /// covering about 3 sigma.
+    /// Gaussian PSF, `sigma` in pixels (0.1..=16.0), radius
+    /// covering about 3 sigma. Out-of-range sigma refuses.
     pub fn gaussian(sigma: f32) -> Option<Self> {
-        if !sigma.is_finite() || sigma <= 0.0 {
+        if !(0.1..=16.0).contains(&sigma) {
             return None;
         }
-        let sigma = sigma.clamp(0.1, 16.0);
         let radius = ((sigma * 3.0).ceil() as usize).clamp(1, MAX_PSF_SIDE / 2);
         let side = 2 * radius + 1;
         let mut kernel = vec![0.0f32; side * side];
@@ -114,10 +113,12 @@ impl Psf {
     /// coordinates). Samples the segment densely so diagonal
     /// motion has no gaps.
     pub fn motion(length: f32, angle_deg: f32) -> Option<Self> {
-        if !length.is_finite() || !angle_deg.is_finite() || length < 1.0 {
+        if !(1.0..=MAX_PSF_SIDE as f32).contains(&length) || !angle_deg.is_finite() {
             return None;
         }
-        let length = length.clamp(1.0, MAX_PSF_SIDE as f32);
+        // Reduce first, as in filters::motion_blur_kernel:
+        // a huge finite angle must not reach to_radians().
+        let angle_deg = angle_deg.rem_euclid(360.0);
         let radius = ((length / 2.0).ceil() as usize).clamp(1, MAX_PSF_SIDE / 2);
         let side = 2 * radius + 1;
         let theta = angle_deg.to_radians();
@@ -149,10 +150,9 @@ impl Psf {
     /// Uniform disk (defocus/bokeh) PSF of `radius` pixels,
     /// anti-aliased at the rim by coverage sampling.
     pub fn disk(radius: f32) -> Option<Self> {
-        if !radius.is_finite() || radius < 0.5 {
+        if !(0.5..=(MAX_PSF_SIDE / 2) as f32).contains(&radius) {
             return None;
         }
-        let radius = radius.clamp(0.5, (MAX_PSF_SIDE / 2) as f32);
         let r = radius.ceil() as usize;
         let side = 2 * r + 1;
         let mut kernel = vec![0.0f32; side * side];
@@ -188,10 +188,9 @@ impl Psf {
     /// `scale` sets the first zero at about `3.83 * scale`
     /// pixels.
     pub fn airy(scale: f32) -> Option<Self> {
-        if !scale.is_finite() || scale <= 0.0 {
+        if !(0.2..=8.0).contains(&scale) {
             return None;
         }
-        let scale = scale.clamp(0.2, 8.0);
         let radius = ((scale * 8.0).ceil() as usize).clamp(1, MAX_PSF_SIDE / 2);
         let side = 2 * radius + 1;
         let mut kernel = vec![0.0f32; side * side];
@@ -247,7 +246,10 @@ impl Psf {
             return false;
         }
         let mass: f64 = self.kernel.iter().map(|&k| k as f64).sum();
-        mass > 0.0 && mass.is_finite()
+        // Constructors normalise mass to 1: a forged kernel
+        // with mass 100 amplified instead of blurring
+        // (proof16).
+        mass.is_finite() && (mass - 1.0).abs() <= 1e-3
     }
 }
 
@@ -279,9 +281,14 @@ fn channels(canvas: &Canvas) -> Option<(usize, usize, [Vec<f32>; 3])> {
     }
     let mut rgb = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
     for (i, &px) in canvas.pixels.iter().enumerate() {
-        rgb[0][i] = ((px >> 16) & 0xff) as f32 / 255.0;
-        rgb[1][i] = ((px >> 8) & 0xff) as f32 / 255.0;
-        rgb[2][i] = (px & 0xff) as f32 / 255.0;
+        // Premultiplied channels: restoration filters spread
+        // energy between neighbours, so stored RGB under
+        // alpha 0 must contribute nothing. `assemble`
+        // unpremultiplies by the template alpha.
+        let a = ((px >> 24) & 0xff) as f32 / 255.0;
+        rgb[0][i] = ((px >> 16) & 0xff) as f32 / 255.0 * a;
+        rgb[1][i] = ((px >> 8) & 0xff) as f32 / 255.0 * a;
+        rgb[2][i] = (px & 0xff) as f32 / 255.0 * a;
     }
     Some((canvas.width as usize, canvas.height as usize, rgb))
 }
@@ -296,7 +303,16 @@ fn assemble(template: &Canvas, rgb: &[Vec<f32>; 3]) -> Canvas {
                 0
             }
         };
-        *px = (*px & 0xff00_0000) | (c(rgb[0][i]) << 16) | (c(rgb[1][i]) << 8) | c(rgb[2][i]);
+        let a = (*px >> 24) & 0xff;
+        if a == 0 {
+            *px = 0;
+        } else {
+            let un = 255.0 / a as f32;
+            *px = (*px & 0xff00_0000)
+                | (c(rgb[0][i] * un) << 16)
+                | (c(rgb[1][i] * un) << 8)
+                | c(rgb[2][i] * un);
+        }
     }
     out
 }
@@ -347,7 +363,7 @@ pub fn convolve_psf(canvas: &Canvas, psf: &Psf) -> Option<Canvas> {
 }
 
 /// Richardson–Lucy deconvolution of `canvas` blurred by
-/// `psf`. Iterations are clamped to [`MAX_RL_ITERATIONS`];
+/// `psf`. Iterations must be in 1..=[`MAX_RL_ITERATIONS`];
 /// more iterations sharpen more but amplify noise — 10–50
 /// is the useful range for photographs. The estimate stays
 /// non-negative by construction.
@@ -355,8 +371,11 @@ pub fn richardson_lucy(canvas: &Canvas, psf: &Psf, iterations: u32) -> Option<Ca
     if !psf.is_valid() {
         return None;
     }
+    if iterations == 0 || iterations > MAX_RL_ITERATIONS {
+        return None;
+    }
     let (w, h, observed) = channels(canvas)?;
-    let iters = iterations.clamp(1, MAX_RL_ITERATIONS);
+    let iters = iterations;
     if !work_ok(w * h, psf, iters.saturating_mul(2)) {
         return None;
     }
@@ -416,7 +435,7 @@ fn fft2(data: &mut [(f64, f64)], w: usize, h: usize, inverse: bool) -> bool {
 /// to powers of two, so the convolution is circular —
 /// expect some wrap-around at the edges on strong blurs.
 pub fn wiener_deconvolve(canvas: &Canvas, psf: &Psf, noise_to_signal: f32) -> Option<Canvas> {
-    if !noise_to_signal.is_finite() || noise_to_signal <= 0.0 || !psf.is_valid() {
+    if !(1e-8..=1.0).contains(&noise_to_signal) || !psf.is_valid() {
         return None;
     }
     let (w, h, rgb) = channels(canvas)?;
@@ -441,7 +460,7 @@ pub fn wiener_deconvolve(canvas: &Canvas, psf: &Psf, noise_to_signal: f32) -> Op
     if !fft2(&mut psf_spec, pw, ph, false) {
         return None;
     }
-    let k = noise_to_signal.clamp(1e-8, 1.0) as f64;
+    let k = noise_to_signal as f64;
     let mut out = [
         vec![0.0f32; w * h],
         vec![0.0f32; w * h],
@@ -499,12 +518,13 @@ pub fn non_local_means(
     search_radius: u32,
     h: f32,
 ) -> Option<Canvas> {
-    if !h.is_finite() || h <= 0.0 {
+    if !(1e-4..=2.0).contains(&h) || patch_radius > MAX_NLM_PATCH || search_radius > MAX_NLM_SEARCH
+    {
         return None;
     }
     let (w, hgt, rgb) = channels(canvas)?;
-    let pr = patch_radius.min(MAX_NLM_PATCH) as i32;
-    let sr = search_radius.min(MAX_NLM_SEARCH) as i32;
+    let pr = patch_radius as i32;
+    let sr = search_radius as i32;
     let patch = (2 * pr + 1) as usize;
     let search = (2 * sr + 1) as usize;
     let work = (w * hgt)
@@ -513,7 +533,7 @@ pub fn non_local_means(
     if work > 1_073_741_824 {
         return None;
     }
-    let h2 = (h.clamp(1e-4, 2.0) as f64).powi(2);
+    let h2 = (h as f64).powi(2);
     let at = |field: &[f32], x: i32, y: i32| -> f32 {
         field[y.clamp(0, hgt as i32 - 1) as usize * w + x.clamp(0, w as i32 - 1) as usize]
     };
@@ -572,18 +592,18 @@ pub fn non_local_means(
 /// Total-variation denoising (Rudin–Osher–Fatemi) by
 /// Chambolle's dual projection. `lambda` is the fidelity
 /// weight: smaller `lambda` flattens more (typical
-/// `0.02..=0.2` for values in `0..=1`). Iterations clamped
-/// to [`MAX_TV_ITERATIONS`], work capped.
+/// `0.02..=0.2` for values in `0..=1`). Lambda must be in
+/// 1e-4..=10.0 and iterations in 1..=[`MAX_TV_ITERATIONS`];
+/// work capped.
 pub fn tv_denoise(canvas: &Canvas, lambda: f32, iterations: u32) -> Option<Canvas> {
-    if !lambda.is_finite() || lambda <= 0.0 {
+    if !(1e-4..=10.0).contains(&lambda) || iterations == 0 || iterations > MAX_TV_ITERATIONS {
         return None;
     }
     let (w, h, rgb) = channels(canvas)?;
-    let iters = iterations.clamp(1, MAX_TV_ITERATIONS) as usize;
+    let iters = iterations as usize;
     if (w * h).checked_mul(iters).map_or(true, |x| x > 536_870_912) {
         return None;
     }
-    let lambda = lambda.clamp(1e-4, 10.0);
     let tau = 0.02f32; // Chambolle step, <= 1/8 for stability
     let mut out = [
         vec![0.0f32; w * h],
@@ -639,13 +659,22 @@ pub fn tv_denoise(canvas: &Canvas, lambda: f32, iterations: u32) -> Option<Canva
 /// impulse; pixels that are not impulses pass through
 /// unchanged, so detail survives.
 pub fn adaptive_median(canvas: &Canvas, max_radius: u32) -> Option<Canvas> {
+    if max_radius == 0 || max_radius > 8 {
+        return None;
+    }
     let (w, h, rgb) = channels(canvas)?;
-    let max_r = max_radius.clamp(1, 8) as i32;
-    let work = (w * h).checked_mul((2 * max_r as usize + 1).pow(2))?;
+    let max_r = max_radius as i32;
+    // Charge what actually runs (proof round 8): 3
+    // channels x every radius 1..=max_r (a flat image
+    // grows the window at every pixel), not one max-size
+    // window. The old charge undercounted by ~10x.
+    let window_taps: usize = (1..=max_r as usize).map(|r| (2 * r + 1).pow(2)).sum();
+    let work = (w * h).checked_mul(window_taps)?.checked_mul(3)?;
     if work > 268_435_456 {
         return None;
     }
     let mut out = rgb.clone();
+    let mut window: Vec<f32> = Vec::new();
     for ch in 0..3 {
         let field = &rgb[ch];
         for y in 0..h as i32 {
@@ -653,7 +682,7 @@ pub fn adaptive_median(canvas: &Canvas, max_radius: u32) -> Option<Canvas> {
                 let centre = field[y as usize * w + x as usize];
                 let mut r = 1i32;
                 loop {
-                    let mut window: Vec<f32> = Vec::new();
+                    window.clear();
                     for wy in (y - r).max(0)..=(y + r).min(h as i32 - 1) {
                         for wx in (x - r).max(0)..=(x + r).min(w as i32 - 1) {
                             window.push(field[wy as usize * w + wx as usize]);
@@ -1018,11 +1047,18 @@ mod tests {
             assert!(richardson_lucy(&a, psf, 10).is_none(), "{psf:?}");
             assert!(wiener_deconvolve(&a, psf, 1e-3).is_none(), "{psf:?}");
         }
-        // A hand-built but valid (unnormalised) kernel works.
-        let ok = Psf {
+        // A hand-built normalised kernel works; an
+        // unnormalised one (mass 9) refuses (proof16).
+        let unnormalised = Psf {
             width: 3,
             height: 3,
             kernel: vec![1.0; 9],
+        };
+        assert!(convolve_psf(&a, &unnormalised).is_none());
+        let ok = Psf {
+            width: 3,
+            height: 3,
+            kernel: vec![1.0 / 9.0; 9],
         };
         assert!(convolve_psf(&a, &ok).is_some());
         assert!(wiener_deconvolve(&a, &ok, 1e-3).is_some());

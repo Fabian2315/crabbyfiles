@@ -1724,36 +1724,120 @@ pub fn parse_proc_net_dev(text: &str) -> BTreeMap<String, InterfaceCounters> {
 /// Default IPv4 gateway from `/proc/net/route` (little-endian hex).
 /// Returns (interface, gateway).
 pub fn parse_default_gateway_v4(text: &str) -> Option<(String, String)> {
-    for line in text.lines().skip(1) {
+    // A real default route: destination and mask all-zero,
+    // 8-hex gateway, UP+GATEWAY flags, canonical metric, and
+    // the lowest metric wins (ties via different gateways are
+    // ambiguous). Only the actual header line is skipped, so
+    // a headerless file keeps its first route.
+    let canonical = |v: &str| {
+        !v.is_empty()
+            && v.bytes().all(|b| b.is_ascii_digit())
+            && !(v.len() > 1 && v.starts_with('0'))
+    };
+    let mut best: Option<(u32, String, String)> = None;
+    let mut ambiguous = false;
+    for line in text.lines().take(65_536) {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() >= 3 && f[1] == "00000000" && f[2] != "00000000" {
-            let v = u32::from_str_radix(f[2], 16).ok()?;
-            let gw = Ipv4Addr::new(
-                (v & 0xff) as u8,
-                ((v >> 8) & 0xff) as u8,
-                ((v >> 16) & 0xff) as u8,
-                ((v >> 24) & 0xff) as u8,
-            );
-            return Some((f[0].to_string(), gw.to_string()));
+        if f.len() != 11 || f[0] == "Iface" {
+            continue;
+        }
+        if f[1] != "00000000" || f[7] != "00000000" {
+            continue;
+        }
+        if f[2].len() != 8
+            || !f[2].bytes().all(|b| b.is_ascii_hexdigit())
+            || f[2] == "00000000"
+            || f[3].len() != 4
+            || !f[3].bytes().all(|b| b.is_ascii_hexdigit())
+            || !canonical(f[6])
+            || f[0].is_empty()
+            || f[0].len() > 32
+            || !f[0]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+        {
+            continue;
+        }
+        let flags = u32::from_str_radix(f[3], 16).ok()?;
+        if flags & 0x3 != 0x3 {
+            continue;
+        }
+        let metric: u32 = f[6].parse().ok()?;
+        let v = u32::from_str_radix(f[2], 16).ok()?;
+        let gw = Ipv4Addr::new(
+            (v & 0xff) as u8,
+            ((v >> 8) & 0xff) as u8,
+            ((v >> 16) & 0xff) as u8,
+            ((v >> 24) & 0xff) as u8,
+        )
+        .to_string();
+        match &best {
+            None => best = Some((metric, f[0].to_string(), gw)),
+            Some((m, _, _)) if metric < *m => {
+                best = Some((metric, f[0].to_string(), gw));
+                ambiguous = false;
+            }
+            Some((m, iface, prev_gw)) if metric == *m && (iface != f[0] || *prev_gw != gw) => {
+                ambiguous = true;
+            }
+            _ => {}
         }
     }
-    None
+    if ambiguous {
+        None
+    } else {
+        best.map(|(_, iface, gw)| (iface, gw))
+    }
 }
 
 /// Default IPv6 gateway from `/proc/net/ipv6_route`: destination and
 /// next-hop are 32 hex chars; default route destination is all zeros.
 pub fn parse_default_gateway_v6(text: &str) -> Option<String> {
-    for line in text.lines() {
+    let mut best: Option<(u32, String)> = None;
+    let mut ambiguous = false;
+    for line in text.lines().take(65_536) {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() >= 10 && f[0].chars().all(|c| c == '0') && f[1] == "00" {
-            if let Some(addr) = parse_hex_ipv6(f[4]) {
-                if addr != Ipv6Addr::UNSPECIFIED {
-                    return Some(addr.to_string());
-                }
+        if f.len() != 10 {
+            continue;
+        }
+        // Exact kernel shape: 32-hex dest/source/next-hop,
+        // zero prefix lengths, 8-hex metric/flags.
+        if f[0].len() != 32
+            || !f[0].bytes().all(|c| c == b'0')
+            || f[1] != "00"
+            || f[2].len() != 32
+            || !f[2].bytes().all(|b| b.is_ascii_hexdigit())
+            || f[3] != "00"
+            || f[5].len() != 8
+            || !f[5].bytes().all(|b| b.is_ascii_hexdigit())
+            || f[8].len() != 8
+            || !f[8].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        let Some(addr) = parse_hex_ipv6(f[4]) else {
+            continue;
+        };
+        if addr == Ipv6Addr::UNSPECIFIED {
+            continue;
+        }
+        let metric = u32::from_str_radix(f[5], 16).ok()?;
+        let gw = addr.to_string();
+        match &best {
+            None => best = Some((metric, gw)),
+            Some((m, _)) if metric < *m => {
+                best = Some((metric, gw));
+                ambiguous = false;
             }
+            Some((m, prev)) if metric == *m && *prev != gw => ambiguous = true,
+            _ => {}
         }
     }
-    None
+    if ambiguous {
+        None
+    } else {
+        best.map(|(_, gw)| gw)
+    }
 }
 
 fn parse_hex_ipv6(hex: &str) -> Option<Ipv6Addr> {
@@ -1767,15 +1851,31 @@ fn parse_hex_ipv6(hex: &str) -> Option<Ipv6Addr> {
 /// flags iface. Returns (iface, "addr/prefix") pairs.
 pub fn parse_if_inet6(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for line in text.lines() {
+    for line in text.lines().take(65_536) {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 6 {
+        if f.len() != 6
+            || f[1].len() != 2
+            || f[2].len() != 2
+            || f[3].len() != 2
+            || f[4].len() != 2
+            || ![f[1], f[2], f[3], f[4]]
+                .iter()
+                .all(|v| v.bytes().all(|b| b.is_ascii_hexdigit()))
+            || f[5].is_empty()
+            || f[5].len() > 32
+        {
             continue;
         }
         let (Some(addr), Ok(prefix)) = (parse_hex_ipv6(f[0]), u32::from_str_radix(f[2], 16)) else {
             continue;
         };
-        out.push((f[5].to_string(), format!("{addr}/{prefix}")));
+        if prefix > 128 {
+            continue;
+        }
+        let pair = (f[5].to_string(), format!("{addr}/{prefix}"));
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
     }
     out
 }
@@ -3993,8 +4093,10 @@ fn radio_apply(
     if let Ok(out) = run_argv(runner, attempted, &["nmcli", "radio", what]) {
         if out.success {
             let reported = out.stdout.trim().to_ascii_lowercase();
-            let enabled = reported.starts_with("enabled") || reported == "on";
-            let disabled = reported.starts_with("disabled") || reported == "off";
+            // Exact vocabulary only (proof24): "enabled-ish"
+            // or "enabled\njunk" is not evidence.
+            let enabled = matches!(reported.as_str(), "enabled" | "on");
+            let disabled = matches!(reported.as_str(), "disabled" | "off");
             if (on && disabled) || (!on && enabled) {
                 return BackendOutcome::new(
                     BackendStatus::Failed,
@@ -4011,6 +4113,15 @@ fn radio_apply(
                     attempted.clone(),
                 );
             }
+            // Successful probe, garbage answer: fail closed
+            // rather than Applied with no read-back.
+            return BackendOutcome::new(
+                BackendStatus::Failed,
+                format!(
+                    "radio {what} {state} ran but read-back was unrecognised ({reported:?}); not claiming success"
+                ),
+                attempted.clone(),
+            );
         }
     }
     BackendOutcome::new(
@@ -5792,5 +5903,90 @@ mod executor_tests {
         );
         assert_eq!(out.status, BackendStatus::Refused);
         assert!(out.message.contains("never runs sudo"));
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    const HDR: &str = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n";
+
+    #[test]
+    fn proof10_default_gateway_requires_real_default_route() {
+        // Mask /32 + no flags: not a default route.
+        let t = format!("{HDR}eth0 00000000 0101A8C0 0000 0 0 999 FFFFFFFF 0 0 0\n");
+        assert_eq!(parse_default_gateway_v4(&t), None);
+        // Short gateway hex is not a canonical address field.
+        let t = format!("{HDR}eth0 00000000 1 0003 0 0 100 00000000 0 0 0\n");
+        assert_eq!(parse_default_gateway_v4(&t), None);
+        // Lowest metric wins, not first row.
+        let t = format!(
+            "{HDR}eth0 00000000 0101A8C0 0003 0 0 600 00000000 0 0 0\n\
+             wlan0 00000000 0201A8C0 0003 0 0 100 00000000 0 0 0\n"
+        );
+        assert_eq!(
+            parse_default_gateway_v4(&t),
+            Some(("wlan0".to_string(), "192.168.1.2".to_string()))
+        );
+        // Headerless file: first data row is not eaten as a header,
+        // and a header-looking junk row cannot become a gateway.
+        let t = "eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n";
+        assert_eq!(
+            parse_default_gateway_v4(t),
+            Some(("eth0".to_string(), "192.168.1.1".to_string()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof10b_tests {
+    use super::*;
+    #[test]
+    fn proof10_ipv6_route_exact_shape() {
+        let gw = "fe800000000000000000000000000001";
+        let ok = format!(
+            "{z} 00 {z} 00 {gw} 00000400 0 0 00000003 eth0\n",
+            z = "0".repeat(32)
+        );
+        assert!(parse_default_gateway_v6(&ok).is_some(), "{ok}");
+        // Short destination field is not the all-zero default.
+        let short = format!(
+            "0 00 {z} 00 {gw} 00000400 0 0 00000003 eth0\n",
+            z = "0".repeat(32)
+        );
+        assert_eq!(parse_default_gateway_v6(&short), None);
+        // Extra trailing field / non-hex metric.
+        let extra = format!("{} junk\n", ok.trim_end());
+        assert_eq!(parse_default_gateway_v6(&extra), None);
+        // if_inet6 prefix beyond 128 is not an address row.
+        let addr = "fe800000000000000000000000000001";
+        assert!(parse_if_inet6(&format!("{addr} 02 40 20 80 eth0\n")).len() == 1);
+        assert!(parse_if_inet6(&format!("{addr} 02 ff 20 80 eth0\n")).is_empty());
+        assert!(parse_if_inet6(&format!("{addr} 02 40 20 80 eth0 junk\n")).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+    #[test]
+    fn proof24_radio_readback_exact_vocabulary() {
+        for reported in ["enabled-ish", "enabled\njunk", "disabledx"] {
+            let runner = MockRunner::new()
+                .on(&["nmcli", "radio", "wifi", "on"], CommandOutput::ok(""))
+                .on(
+                    &["nmcli", "radio", "wifi"],
+                    CommandOutput::ok(format!("{reported}\n")),
+                );
+            let out = apply_agent_action_with(&AgentAction::SetWifiEnabled(true), &runner);
+            assert_eq!(
+                out.status,
+                BackendStatus::Failed,
+                "read-back {reported:?} claimed applied: {}",
+                out.message
+            );
+        }
     }
 }

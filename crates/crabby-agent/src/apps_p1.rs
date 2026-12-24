@@ -69,6 +69,8 @@ pub struct P1Options {
     /// Host-pinned Ed25519 store signing key; `None` = no installs.
     pub store_pinned_key: Option<[u8; 32]>,
     pub store_channel: String,
+    /// Host store home for the journaled on-disk batch verbs;
+    /// `None` = those verbs refuse honestly (no home invented).
     /// Host-configured store home for `store.import_preview`
     /// (read-only preview against persisted state); `None`
     /// keeps the verb facade-refused, never simulated.
@@ -263,6 +265,13 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "list_downloads"
                 | "list_reading_list"
                 | "export_reading_list"
+                // Offline snapshot reads carry the captured
+                // page title/URL and paragraph text (export is
+                // the bulk HTML form): sensitive like
+                // export_reading_list. (clear_reading_snapshot
+                // is a destructive mutation, always confirmed.)
+                | "reading_snapshot"
+                | "export_reading_snapshot"
                 // Suggestion rows are bookmark/reading/history
                 // URLs+titles (history only with its facade
                 // grant, but the rows are sensitive either way).
@@ -333,12 +342,109 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // message/account ids and hold reasons: queue
                 // metadata like list_deferrals.
                 | "plan_outbox_drain"
+                // Capability text can fingerprint the provider.
+                | "plan_imap_session"
                 // Safety report carries link URLs/hosts, sender
                 // signals and attachment names/reasons.
                 | "assess_message_safety"
                 // CardDAV preview lines name contact uids and
                 // sync decisions over supplied address-book data.
                 | "carddav_sync_preview"
+                // Leap-15 PGP/quota (wired Leap-23): key
+                // summaries name user ids (names/addresses),
+                // assess is an audited body read returning
+                // recovered text, import's argument may be
+                // secret key material (audit detail must be
+                // redacted), and quota roots can name the
+                // account identity.
+                | "pgp_key_summaries"
+                | "pgp_assess_message"
+                | "pgp_import_key"
+                | "mailbox_quota"
+                // Leap-24: vacation subject/body and pending
+                // edit targets are personal content/metadata;
+                // the queued vacation body argument must not
+                // reach audit detail either.
+                | "vacation_response"
+                | "queue_vacation_response"
+                | "pending_jmap_edits"
+                // Leap-25 autodiscovery: the address, the
+                // provider hosts and the suggested usernames.
+                | "autodiscovery_plan"
+                | "parse_discovery_document"
+                // Leap-26: contact names/addresses/phones,
+                // delivery recipient lines, ARC sealers and
+                // CardDAV server/username are personal data;
+                // mutation arguments name contacts too.
+                | "search_contacts"
+                | "add_contact"
+                | "update_contact"
+                | "delete_contact"
+                | "delivery_reports"
+                | "arc_assessment"
+                | "arc_verify"
+                // Leap-28: DKIM signers, TNEF sender/attachment
+                // names and S/MIME certificate subjects are
+                // personal metadata.
+                | "dkim_verify"
+                | "tnef_inspect"
+                | "smime_assess"
+                | "carddav_status"
+                // Leap-29: server script names/owner, the
+                // conversation graph, and duplicate subjects/
+                // senders are personal metadata. (Bus returns
+                // counts/rollups for thread/duplicate verbs.)
+                | "managesieve_plan"
+                | "managesieve_parse"
+                | "thread_grouping"
+                | "duplicate_assess"
+                // Leap-30: list targets/hosts, Autocrypt peer
+                // addresses/fingerprints, compose recipient
+                // readiness are personal metadata.
+                | "mailing_list_assess"
+                | "autocrypt_assess"
+                | "compose_crypto_plan"
+                // Leap-31: cert subjects/emails, template
+                // bodies, reminder subjects are personal.
+                | "smime_cert_list"
+                | "smime_cert_assess"
+                | "smime_cert_import"
+                | "smime_cert_remove"
+                | "template_list"
+                | "template_render_plan"
+                | "reminder_assess"
+                | "snooze_plan"
+                | "snooze_apply"
+                // Leap-32: contact groups/birthdays, import
+                // subjects/senders, export manifest subjects,
+                // smart-folder queries, diagnostics account
+                // metadata are personal.
+                | "contact_group_list"
+                | "contact_merge_plan"
+                | "contact_merge_apply"
+                | "mailbox_import_plan"
+                | "mailbox_import_apply"
+                | "mailbox_export_plan"
+                | "smart_folder_list"
+                | "smart_folder_assess"
+                | "account_diagnostics"
+                // Leap-33: retention subjects, source headers,
+                // print body, identity addresses/signatures.
+                | "smart_query_validate"
+                | "retention_policy_list"
+                | "retention_dry_run"
+                | "retention_apply"
+                | "message_source_inspect"
+                | "print_preview_plan"
+                | "identity_list"
+                | "identity_upsert"
+                // Leap-34: focus subjects/senders, waiting-on
+                // recipients, attachment names, folder sizes.
+                | "focus_queue"
+                | "focus_batch_apply"
+                | "waiting_on_list"
+                | "attachment_audit"
+                | "folder_forecast"
         ) | (
             "calendar",
             "get_event"
@@ -375,11 +481,107 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "presence_focus_audit"
                 | "presence_ooo_conflicts"
                 | "presence_next_up"
+                // Leap-25 sharing/free-busy: grantee
+                // addresses and busy spans are personal
+                // schedule metadata; grant/revoke arguments
+                // name the grantee too.
+                | "list_shares"
+                | "grant_share"
+                | "revoke_share"
+                | "export_freebusy"
+                // Leap-26: task/journal titles and presence
+                // mutations reveal schedule and location.
+                | "list_tasks"
+                | "add_task"
+                | "complete_task"
+                | "delete_task"
+                | "add_journal_entry"
+                | "publish_journal_entry"
+                | "delete_journal_entry"
+                | "presence_set_location"
+                | "presence_add_ooo"
+                | "presence_remove_ooo"
+                | "presence_add_focus"
+                | "presence_remove_focus"
+                // Leap-27 publish preview/export reveal
+                // location/OOO/free-busy to a named audience.
+                | "presence_publish_preview"
+                | "presence_publish_export"
+                // Leap-28: scheduling addresses/free-busy and
+                // feed URLs (tokenised) are personal metadata.
+                | "schedule_discovery_parse"
+                | "schedule_response_parse"
+                | "freebusy_query_plan"
+                | "webcal_subscriptions"
+                | "add_webcal_subscription"
+                | "remove_webcal_subscription"
+                // Leap-29: conflict titles/attendees and
+                // import titles/UIDs are schedule metadata.
+                // (Timezone conversion/generation name no
+                // personal data and stay readonly.)
+                | "conflict_assess"
+                | "import_classify"
+                // Leap-30: poll titles/invitees, template
+                // titles/attendees, series scope are schedule
+                // metadata. poll_finalize mutates (destructive
+                // class, always confirmed).
+                | "poll_list"
+                | "poll_assess"
+                | "poll_finalize"
+                | "template_list"
+                | "template_apply_plan"
+                | "occurrence_scope_plan"
+                // Leap-31: categories/sets, working hours,
+                // OOO, travel, agenda, birthdays are schedule
+                // metadata.
+                | "category_list"
+                | "working_hours_assess"
+                | "ooo_plan"
+                | "travel_assess"
+                | "agenda_assess"
+                | "agenda_export_plan"
+                | "birthday_plan"
+                // Leap-32: resource bookings, sharing
+                // invitees/roles, heatmap activity are
+                // schedule metadata.
+                | "resource_list"
+                | "resource_assess"
+                | "resource_book_plan"
+                | "resource_book_apply"
+                | "sharing_assess"
+                | "sharing_plan"
+                | "sharing_apply"
+                | "year_heatmap_assess"
+                // Leap-33: picker/invitee/attachment/search/
+                // planner/travel/escalation schedule metadata.
+                | "booking_picker_plan"
+                | "invitee_create"
+                | "event_attachment_list"
+                | "event_attachment_add"
+                | "event_search_filter"
+                | "planner_move_plan"
+                | "planner_move_apply"
+                | "travel_dual_zone"
+                | "reminder_escalation_list"
+                | "reminder_escalation_apply"
+                // Leap-34: load/RSVP/series schedule metadata.
+                | "meeting_load"
+                | "focus_blocks"
+                | "focus_block_apply"
+                | "rsvp_tracker"
+                | "conflict_alternatives"
+                | "series_health"
         ) | (
             "notes",
             "read_note"
                 | "search_notes"
                 | "export_notes"
+                // Leap-34: note titles/tags/link graph.
+                | "note_health"
+                | "tag_taxonomy"
+                | "tag_merge_apply"
+                | "hub_notes"
+                | "checklist_rollup"
                 | "list_notes"
                 | "list_reminders"
                 | "list_revisions"
@@ -395,7 +597,11 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "list_pages"
         ) | (
             "archive",
-            "read_entry" | "list" | "test_integrity" | "health"
+            // package_info lines name the package identity,
+            // description and member/script names: archive
+            // content metadata like list/health. (probe is
+            // structural counts/warnings only.)
+            "read_entry" | "list" | "test_integrity" | "health" | "package_info"
         ) | (
             "backup",
             "list_jobs" | "list_snapshots" | "history" | "verify" | "plan_restore"
@@ -417,13 +623,109 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-14 drill plan names the selected
                 // snapshot id, like the coverage plan.
                 | "restore_drill_plan"
-                // Rotation plan names snapshot ids and signing
-                // key ids, like the restore-point plans.
-                | "rotation_plan"
+                // Leap-28: timeline report lines carry paths;
+                // daemon/orchestration rows carry job ids and
+                // schedule state; repair plan carries paths.
+                // Leap-29: shared-store plans carry job ids,
+                // store/job paths and chunk hashes.
+                | "timeline_report" | "daemon_status"
+                | "orchestration_plan" | "orchestration_simulate" | "plan_repair"
+                // Leap-31: signature verdicts/key ids, rotation
+                // fingerprint, service-plan paths/steps and
+                // local schedule rows are job/path metadata.
+                | "verify_signatures" | "rotation_plan" | "service_plan"
+                | "local_next_runs" | "local_due"
+                // Leap-33: verification schedule/history
+                // names job + snapshot ids and health.
+                | "verification_schedule"
+                // Leap-34: recovery-kit plan names job,
+                // target path and key fingerprint.
+                | "recovery_kit_plan"
+                // Leap-35: transfer-window assessment
+                // names job + schedule/bandwidth policy.
+                | "transfer_window_assess"
+                // Leap-36: zone tick plan names jobs +
+                // schedules; target health names paths.
+                | "zone_tick_plan" | "target_health_list"
+                // Leap-37: templates name sources/destinations.
+                | "job_templates_list"
+                // Leap-38: set export names sources/destinations.
+                | "backup_set_export"
+                // Leap-39: remap plans name paths; deps
+                // order names jobs/groups.
+                | "restore_remap_plan" | "job_deps_order"
+                // Leap-40: hook plans name programs;
+                // media plans name pool items.
+                | "job_hooks_plan" | "media_rotation_plan"
+                // Leap-41: audit plans name jobs and
+                // encryption posture.
+                | "encryption_audit_plan"
+                // Leap-42: tag/priority plans name jobs
+                // and restore points.
+                | "restore_tags_plan" | "job_priority_plan"
+                // Leap-44: health plan names jobs and
+                // their outcome history.
+                | "job_health_plan"
+                // Leap-45: compare plan names restore
+                // points, tags and pins.
+                | "restore_compare_plan"
+                // Leap-46: notification plan names rules,
+                // channels and quiet windows.
+                | "notification_rules_plan" | "catalog_search_plan" | "catalog_search_all"
+                | "plan_shared_store" | "plan_shared_gc"
+        ) | (
+            "store",
+            // Leap-28: remote URLs/source label, import
+            // preview app ids, uninstall plan app ids.
+            "remote_status" | "import_preview" | "uninstall_plan" | "updates_report"
+                // Leap-31: library findings name installed
+                // app ids/versions and on-disk state.
+                | "library_audit"
+                // Leap-32: wishlist names user-picked apps.
+                | "wishlist_list"
+                // Leap-33: reviews carry user-written
+                // text; queue names apps/download state.
+                | "reviews_list" | "download_queue_list"
+                // Leap-34: storage sizes name apps; gift
+                // validation takes a code argument (masked
+                // in every output, never logged).
+                | "storage_usage_list" | "gift_code_validate"
+                // Leap-35: sharing names members/apps;
+                // bundle quote names owned apps/prices.
+                | "sharing_list" | "bundle_quote"
+                // Leap-36: price history names apps/prices.
+                | "price_history_list"
+                // Leap-37: declarations name apps/permissions.
+                | "app_detail_list"
+                // Leap-38: compat names apps/device profile.
+                | "app_compat_check"
+                // Leap-39: editorial names curated apps;
+                // parental names family profile + app.
+                | "editorial_list" | "parental_check"
+                // Leap-40: preorder/addons name apps,
+                // prices and ownership.
+                | "preorder_list" | "addons_list"
+                // Leap-41: notes diff names app/versions;
+                // grants name apps/permissions.
+                | "update_notes_diff_list" | "sandbox_grants_list"
+                // Leap-42: responses name reviews/apps;
+                // facets name recorded catalog apps.
+                | "dev_responses_list" | "search_facets_list"
+                // Leap-43: bundle depth names bundles/
+                // ownership; region pricing names apps
+                // and regional prices.
+                | "bundle_depth_list" | "region_pricing_list"
+                // Leap-44: subscriptions name apps,
+                // plans and prices.
+                | "subscriptions_list"
+                // Leap-45: scheduling names apps/windows;
+                // approvals name family profiles/apps.
+                | "update_scheduling_list" | "family_approvals_list"
+                // Leap-46: history names apps/downloads;
+                // verification names developer checks.
+                | "download_history_list" | "developer_verification_list" | "ratings_histogram_list"
         ) | (
             "media",
-            // Export text carries filesystem paths (facade
-            // control verb); import summary names the playlist.
             "search" | "player_info" | "queue" | "bookmark" | "export_playlist"
         )
     )
@@ -508,6 +810,24 @@ fn paths_json(paths: &[PathBuf]) -> Json {
 
 fn strs_json(items: &[String]) -> Json {
     Json::Arr(items.iter().map(Json::s).collect())
+}
+
+fn presence_publish_policy(
+    args: &Json,
+) -> Result<crabby_calendar::presence_publish::PresencePublishPolicy, BusError> {
+    Ok(crabby_calendar::presence_publish::PresencePublishPolicy {
+        enabled: opt_bool(args, "enabled", false)?,
+        audience: opt_str(args, "audience")?.unwrap_or_default().to_string(),
+        include_location: opt_bool(args, "include_location", false)?,
+        include_focus: opt_bool(args, "include_focus", false)?,
+        include_focus_labels: false,
+        include_ooo: opt_bool(args, "include_ooo", false)?,
+        include_ooo_message: false,
+        include_delegate: false,
+        include_freebusy: opt_bool(args, "include_freebusy", false)?,
+        horizon_days: opt_i64(args, "horizon_days")?.unwrap_or(14).clamp(1, 90),
+        expires_unix: None,
+    })
 }
 
 fn ok_read(result: Json) -> Result<CallOutcome, BusError> {
@@ -890,6 +1210,16 @@ impl SemanticApp for BrowserApp {
                     ],
                 ),
                 verb("export_reading_list", false, &[]),
+                // Leap-19 offline snapshots: reads are
+                // sensitive (captured text); clear is
+                // destructive, always confirmed.
+                verb("reading_snapshot", false, &[("id", "integer", true)]),
+                verb(
+                    "export_reading_snapshot",
+                    false,
+                    &[("id", "integer", false)],
+                ),
+                destructive("clear_reading_snapshot", &[("id", "integer", true)]),
                 destructive("import_reading_list", &[("html", "string", true)]),
                 destructive("clear_read_reading_items", &[]),
                 destructive("remove_bookmark", &[("id", "integer", true)]),
@@ -1748,6 +2078,51 @@ impl SemanticApp for BrowserApp {
                     ("items", Json::Num(self.api.reading_list.len() as f64)),
                     ("html", Json::s(html)),
                 ]))
+            }
+            "reading_snapshot" => {
+                let view = self
+                    .api
+                    .reading_snapshot(arg_u64(args, "id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("id", Json::Num(view.id as f64)),
+                    ("title", Json::s(view.title)),
+                    ("url", Json::s(view.url)),
+                    ("captured_unix", Json::Num(view.captured_unix as f64)),
+                    ("word_count", Json::Num(view.word_count as f64)),
+                    ("reading_minutes", Json::Num(view.reading_minutes as f64)),
+                    ("sha256", Json::s(view.sha256)),
+                    ("has_favicon", Json::Bool(view.has_favicon)),
+                    (
+                        "paragraphs",
+                        Json::Arr(view.paragraphs.iter().map(Json::s).collect()),
+                    ),
+                ]))
+            }
+            "export_reading_snapshot" => {
+                let id = opt_u64(args, "id")?;
+                let html = self
+                    .api
+                    .export_reading_snapshot(id, now)
+                    .map_err(classify)?;
+                let snapshots = match id {
+                    Some(_) => 1,
+                    None => self.api.reading_list.snapshot_count(),
+                };
+                ok_read(Json::obj(vec![
+                    ("snapshots", Json::Num(snapshots as f64)),
+                    ("html", Json::s(html)),
+                ]))
+            }
+            "clear_reading_snapshot" => {
+                let id = arg_u64(args, "id")?;
+                self.api
+                    .clear_reading_snapshot(id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("id", Json::Num(id as f64))]),
+                    "deleted snapshot cannot be restored; re-save the loaded page to capture a new one",
+                )
             }
             "import_reading_list" => {
                 let added = self
@@ -3197,6 +3572,96 @@ fn address_json(a: &crabby_mail::Address) -> Json {
     ])
 }
 
+fn contact_json(c: &crabby_mail::Contact) -> Json {
+    Json::obj(vec![
+        ("id", Json::s(&c.id)),
+        ("name", Json::s(c.label())),
+        ("display_name", Json::s(&c.display_name)),
+        (
+            "emails",
+            Json::Arr(
+                c.emails
+                    .iter()
+                    .map(|e| {
+                        Json::obj(vec![
+                            ("address", Json::s(&e.address)),
+                            ("kind", Json::s(e.kind.label())),
+                            ("preferred", Json::Bool(e.preferred)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "phones",
+            Json::Arr(
+                c.phones
+                    .iter()
+                    .map(|p| {
+                        Json::obj(vec![
+                            ("number", Json::s(&p.number)),
+                            ("kind", Json::s(p.kind.label())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("organization", Json::s(&c.organization)),
+        ("title", Json::s(&c.title)),
+        ("groups", strs_json(&c.groups)),
+        ("favorite", Json::Bool(c.favorite)),
+    ])
+}
+
+/// Build/edit a contact from bus args. With `base`, fields
+/// not supplied keep their existing values (update); without,
+/// a fresh contact is built (add).
+fn contact_from_args(
+    args: &Json,
+    base: Option<crabby_mail::Contact>,
+) -> Result<crabby_mail::Contact, BusError> {
+    let mut contact = base.unwrap_or_default();
+    if let Some(name) = opt_str(args, "name")? {
+        contact.display_name = name.to_string();
+    }
+    if let Some(email) = opt_str(args, "email")? {
+        if email.trim().is_empty() {
+            contact.emails.clear();
+        } else if let Some(first) = contact.emails.first_mut() {
+            first.address = email.trim().to_string();
+            first.preferred = true;
+        } else {
+            contact.emails.push(crabby_mail::ContactEmail {
+                address: email.trim().to_string(),
+                kind: crabby_mail::EmailKind::Home,
+                preferred: true,
+            });
+        }
+    }
+    if let Some(phone) = opt_str(args, "phone")? {
+        if phone.trim().is_empty() {
+            contact.phones.clear();
+        } else if let Some(first) = contact.phones.first_mut() {
+            first.number = phone.trim().to_string();
+        } else {
+            contact.phones.push(crabby_mail::ContactPhone {
+                number: phone.trim().to_string(),
+                kind: crabby_mail::EmailKind::Home,
+            });
+        }
+    }
+    if let Some(org) = opt_str(args, "organization")? {
+        contact.organization = org.to_string();
+    }
+    if args.get("groups").is_some() {
+        contact.groups = opt_str_arr(args, "groups")?;
+    }
+    if args.get("favorite").is_some() {
+        contact.favorite = opt_bool(args, "favorite", false)?;
+    }
+    Ok(contact)
+}
+
 impl SemanticApp for MailApp {
     fn app_id(&self) -> &'static str {
         "mail"
@@ -3274,6 +3739,269 @@ impl SemanticApp for MailApp {
                 // (sensitive at the bus: domains/identities).
                 verb("sender_authentication", false, &[("id", "string", true)]),
                 verb("calendar_invite", false, &[("id", "string", true)]),
+                // Leap-15 PGP + quota facade verbs, wired
+                // Leap-23 (they landed without adapter rows).
+                // Summaries/assess/quota are sensitive reads
+                // (see is_sensitive); assess is additionally
+                // facade-gated on the body grant. Import is a
+                // trust decision: destructive-class
+                // (confirmation always, facade enforces it
+                // too) and sensitive so a secret key block
+                // argument never reaches audit detail.
+                verb("pgp_key_summaries", false, &[]),
+                verb("pgp_assess_message", false, &[("id", "string", true)]),
+                destructive(
+                    "pgp_import_key",
+                    &[
+                        ("key_block", "string", false),
+                        ("key_block_hex", "string", false),
+                    ],
+                ),
+                verb("mailbox_quota", false, &[("account_id", "string", true)]),
+                // Leap-24 JMAP vacation + pending edits.
+                // Reads are sensitive (subject/body, edit
+                // targets); queueing is destructive-class
+                // (always confirms, facade gates on the send
+                // grant too) with undo restoring the previous
+                // queued update.
+                verb(
+                    "vacation_response",
+                    false,
+                    &[("account_id", "string", true)],
+                ),
+                destructive(
+                    "queue_vacation_response",
+                    &[
+                        ("account_id", "string", true),
+                        ("enabled", "boolean", true),
+                        ("from_date", "string", false),
+                        ("to_date", "string", false),
+                        ("subject", "string", false),
+                        ("text_body", "string", false),
+                    ],
+                ),
+                verb(
+                    "pending_jmap_edits",
+                    false,
+                    &[("account_id", "string", true)],
+                ),
+                // Leap-25 autodiscovery: stateless plan/parse
+                // (no network, no credentials in the facade);
+                // live discovery is the GUI Find-settings flow.
+                verb("autodiscovery_plan", false, &[("email", "string", true)]),
+                verb(
+                    "parse_discovery_document",
+                    false,
+                    &[
+                        ("source", "string", true),
+                        ("email", "string", true),
+                        ("document", "string", true),
+                    ],
+                ),
+                // Leap-26 contacts / delivery / ARC / CardDAV.
+                verb("search_contacts", false, &[("query", "string", false)]),
+                verb(
+                    "add_contact",
+                    true,
+                    &[
+                        ("name", "string", false),
+                        ("email", "string", false),
+                        ("phone", "string", false),
+                        ("organization", "string", false),
+                        ("groups", "array", false),
+                        ("favorite", "boolean", false),
+                    ],
+                ),
+                verb(
+                    "update_contact",
+                    true,
+                    &[
+                        ("id", "string", true),
+                        ("name", "string", false),
+                        ("email", "string", false),
+                        ("phone", "string", false),
+                        ("organization", "string", false),
+                        ("groups", "array", false),
+                        ("favorite", "boolean", false),
+                    ],
+                ),
+                destructive("delete_contact", &[("id", "string", true)]),
+                verb("delivery_reports", false, &[("account_id", "string", true)]),
+                verb("arc_assessment", false, &[("id", "string", true)]),
+                // Leap-27 cryptographic ARC verification over
+                // caller-supplied raw bytes; txt_records are
+                // "name=record" strings, DNS only on request.
+                verb(
+                    "arc_verify",
+                    false,
+                    &[
+                        ("raw_message", "string", true),
+                        ("txt_records", "array", false),
+                        ("fetch_dns", "boolean", false),
+                    ],
+                ),
+                // Leap-28 DKIM crypto verification, TNEF
+                // decode and S/MIME assessment over
+                // caller-supplied bytes (base64 for binary).
+                verb(
+                    "dkim_verify",
+                    false,
+                    &[
+                        ("raw_message", "string", true),
+                        ("txt_records", "array", false),
+                        ("fetch_dns", "boolean", false),
+                    ],
+                ),
+                verb("tnef_inspect", false, &[("data_base64", "string", true)]),
+                verb(
+                    "smime_assess",
+                    false,
+                    &[
+                        ("der_base64", "string", true),
+                        ("detached_content", "string", false),
+                    ],
+                ),
+                verb("carddav_status", false, &[]),
+                // Leap-29 ManageSieve plan/parse, conversation
+                // grouping and duplicate assessment: all
+                // read-only; thread/duplicate bus replies are
+                // counts/rollups only.
+                verb(
+                    "managesieve_plan",
+                    false,
+                    &[
+                        ("capability_text", "string", true),
+                        ("channel", "string", true),
+                    ],
+                ),
+                verb("managesieve_parse", false, &[("text", "string", true)]),
+                verb("thread_grouping", false, &[("folder_id", "string", false)]),
+                verb("duplicate_assess", false, &[("folder_id", "string", false)]),
+                // Leap-30 assess/plan only.
+                verb("mailing_list_assess", false, &[("id", "string", true)]),
+                verb("autocrypt_assess", false, &[("recipients", "array", true)]),
+                verb(
+                    "compose_crypto_plan",
+                    false,
+                    &[
+                        ("recipients", "array", true),
+                        ("want_sign", "boolean", false),
+                        ("want_encrypt", "boolean", false),
+                        ("protect_subject", "boolean", false),
+                        ("subject", "string", false),
+                    ],
+                ),
+                // Leap-31 certs/templates/reminders.
+                verb("smime_cert_list", false, &[]),
+                verb(
+                    "smime_cert_assess",
+                    false,
+                    &[("email", "string", true), ("purpose", "string", false)],
+                ),
+                destructive(
+                    "smime_cert_import",
+                    &[
+                        ("pem_text", "string", true),
+                        ("identity_email", "string", false),
+                        ("keychain_handle", "string", false),
+                    ],
+                ),
+                destructive("smime_cert_remove", &[("fingerprint", "string", true)]),
+                verb("template_list", false, &[]),
+                verb("template_render_plan", false, &[("id", "string", true)]),
+                verb("reminder_assess", false, &[]),
+                verb(
+                    "snooze_plan",
+                    false,
+                    &[
+                        ("id", "string", true),
+                        ("preset", "string", false),
+                        ("custom_unix", "integer", false),
+                    ],
+                ),
+                destructive(
+                    "snooze_apply",
+                    &[
+                        ("id", "string", true),
+                        ("preset", "string", false),
+                        ("custom_unix", "integer", false),
+                    ],
+                ),
+                // Leap-32 contacts/import/smart/diagnostics.
+                verb("contact_group_list", false, &[]),
+                verb(
+                    "contact_merge_plan",
+                    false,
+                    &[("keep_id", "string", true), ("other_id", "string", true)],
+                ),
+                destructive(
+                    "contact_merge_apply",
+                    &[
+                        ("keep_id", "string", true),
+                        ("other_id", "string", true),
+                        ("take_other", "array", false),
+                    ],
+                ),
+                verb(
+                    "mailbox_import_plan",
+                    false,
+                    &[("account_id", "string", false), ("text", "string", true)],
+                ),
+                destructive(
+                    "mailbox_import_apply",
+                    &[
+                        ("account_id", "string", true),
+                        ("folder_id", "string", true),
+                        ("text", "string", true),
+                    ],
+                ),
+                verb(
+                    "mailbox_export_plan",
+                    false,
+                    &[
+                        ("scope", "string", false),
+                        ("id", "string", true),
+                        ("format", "string", false),
+                    ],
+                ),
+                verb("smart_folder_list", false, &[]),
+                verb(
+                    "smart_folder_assess",
+                    false,
+                    &[("name", "string", true), ("query", "string", true)],
+                ),
+                verb(
+                    "account_diagnostics",
+                    false,
+                    &[("account_id", "string", false)],
+                ),
+                // Leap-33 query/retention/source/identities.
+                verb("smart_query_validate", false, &[("query", "string", true)]),
+                verb("retention_policy_list", false, &[]),
+                verb("retention_dry_run", false, &[]),
+                destructive("retention_apply", &[]),
+                verb("message_source_inspect", false, &[("id", "string", true)]),
+                verb("print_preview_plan", false, &[("id", "string", true)]),
+                verb("identity_list", false, &[]),
+                destructive(
+                    "identity_upsert",
+                    &[
+                        ("display_name", "string", true),
+                        ("email", "string", true),
+                        ("reply_to", "string", false),
+                        ("signature_text", "string", false),
+                        ("crypto_default", "string", false),
+                    ],
+                ),
+                // Leap-34 focus/waiting/attachment/forecast.
+                verb("focus_queue", false, &[("limit", "integer", false)]),
+                destructive(
+                    "focus_batch_apply",
+                    &[("action", "string", true), ("ids", "string", true)],
+                ),
+                verb("waiting_on_list", false, &[("min_days", "integer", false)]),
+                verb("attachment_audit", false, &[]),
+                verb("folder_forecast", false, &[]),
                 verb(
                     "create_rsvp_draft",
                     true,
@@ -3424,6 +4152,19 @@ impl SemanticApp for MailApp {
                         ("account_batch_cap", "integer", false),
                         ("domain_batch_cap", "integer", false),
                         ("batch_cap", "integer", false),
+                    ],
+                ),
+                // IMAP session profile: stateless read over
+                // caller-supplied capability text; sensitive
+                // (provider fingerprint), nothing contacted.
+                verb(
+                    "plan_imap_session",
+                    false,
+                    &[
+                        ("capabilities", "string", true),
+                        ("enabled", "string", false),
+                        ("batch_total", "integer", false),
+                        ("chunk", "integer", false),
                     ],
                 ),
                 verb(
@@ -4809,6 +5550,60 @@ impl SemanticApp for MailApp {
                     ),
                 ]))
             }
+            "plan_imap_session" => {
+                let batch_total = opt_u64(args, "batch_total")?.unwrap_or(0) as usize;
+                let chunk = opt_u64(args, "chunk")?.unwrap_or(200) as usize;
+                let profile = self
+                    .api
+                    .plan_imap_session(
+                        arg_str(args, "capabilities")?,
+                        opt_str(args, "enabled")?.unwrap_or(""),
+                        batch_total,
+                        chunk,
+                        now,
+                    )
+                    .map_err(classify)?;
+                let batches = profile.limits.plan_batches(
+                    crabby_mail::LimitKind::Save,
+                    batch_total,
+                    chunk.max(1),
+                );
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(profile.summary())),
+                    ("detail_lines", strs_json(&profile.detail_lines())),
+                    ("rev2_advertised", Json::Bool(profile.rev2_advertised)),
+                    ("rev2_enabled", Json::Bool(profile.rev2_enabled)),
+                    ("utf8_session", Json::Bool(profile.utf8_session)),
+                    ("replace_advertised", Json::Bool(profile.replace_advertised)),
+                    (
+                        "message_limit",
+                        profile
+                            .limits
+                            .message_limit
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "save_limit",
+                        profile
+                            .limits
+                            .save_limit
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("implied_only", strs_json(&profile.implied_only)),
+                    (
+                        "save_batches",
+                        Json::Arr(batches.iter().map(|n| Json::Num(*n as f64)).collect()),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "stateless session-profile plan; no server contacted and no credentials held",
+                        ),
+                    ),
+                ]))
+            }
             "plan_outbox_drain" => {
                 let mut policy = crabby_mail::OutboxPolicy::default();
                 if let Some(n) = opt_u64(args, "max_attempts")? {
@@ -4870,6 +5665,1954 @@ impl SemanticApp for MailApp {
                         "note",
                         Json::s(
                             "read-only outbox drain plan; metadata only, nothing sent and no state changed (no SMTP transport in the facade)",
+                        ),
+                    ),
+                ]))
+            }
+            // Leap-15 PGP verbs (wired Leap-23). Summaries are
+            // metadata only; assess is a facade body-gated,
+            // audited read whose recovered text rides only
+            // under that grant; import always confirms in the
+            // facade as well as at the bus, and its undo
+            // removes exactly the keys this import added
+            // (merged updates cannot be unmerged and are
+            // reported as such, never faked).
+            "pgp_key_summaries" => {
+                let summaries = self.api.pgp_key_summaries(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("keys", strs_json(&summaries)),
+                    ("count", Json::Num(summaries.len() as f64)),
+                    (
+                        "note",
+                        Json::s(
+                            "keyring summaries only (key id, user id, trust, status); no secret material",
+                        ),
+                    ),
+                ]))
+            }
+            "pgp_assess_message" => {
+                let result = self
+                    .api
+                    .pgp_assess_message(arg_str(args, "id")?, now)
+                    .map_err(classify)?;
+                let kind = match result.kind {
+                    crabby_mail::MessageSecurityKind::None => "none",
+                    crabby_mail::MessageSecurityKind::InlineSigned => "inline_signed",
+                    crabby_mail::MessageSecurityKind::Clearsigned => "clearsigned",
+                    crabby_mail::MessageSecurityKind::Encrypted => "encrypted",
+                    crabby_mail::MessageSecurityKind::SignedAttachment => "signed_attachment",
+                    crabby_mail::MessageSecurityKind::PublicKeyAttached => "public_key_attached",
+                };
+                ok_read(Json::obj(vec![
+                    ("kind", Json::s(kind)),
+                    (
+                        "verdicts",
+                        Json::Arr(
+                            result
+                                .verdicts
+                                .iter()
+                                .map(|v| {
+                                    Json::obj(vec![
+                                        ("valid", Json::Bool(v.is_valid())),
+                                        (
+                                            "signer_key_id",
+                                            v.signer_key_id
+                                                .as_ref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        (
+                                            "signer_user_id",
+                                            v.signer_user_id
+                                                .as_ref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        (
+                                            "signer_fingerprint",
+                                            v.signer_fingerprint
+                                                .as_ref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        (
+                                            "trust",
+                                            v.trust
+                                                .map(|t| Json::s(t.label()))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        (
+                                            "created_unix",
+                                            v.created
+                                                .map(|c| Json::Num(c as f64))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        ("detail", Json::s(&v.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "recovered_text",
+                        result
+                            .recovered_text
+                            .as_ref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("banner", Json::s(&result.banner)),
+                    ("needs_passphrase", Json::Bool(result.needs_passphrase)),
+                    (
+                        "recipient_key_ids",
+                        strs_json(&result.recipient_key_ids),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only assessment; no passphrase is accepted here, a locked key reports needs_passphrase",
+                        ),
+                    ),
+                ]))
+            }
+            "pgp_import_key" => {
+                let key_block: Vec<u8> = match (
+                    opt_str(args, "key_block")?,
+                    opt_str(args, "key_block_hex")?,
+                ) {
+                    (Some(text), None) => text.as_bytes().to_vec(),
+                    (None, Some(hex)) => hex_decode(hex)?,
+                    _ => {
+                        return Err(BusError::InvalidInput {
+                            reason:
+                                "exactly one of key_block (armored) or key_block_hex (binary) is required"
+                                    .into(),
+                        })
+                    }
+                };
+                let before: std::collections::BTreeSet<String> = self
+                    .api
+                    .keyring
+                    .keys
+                    .iter()
+                    .map(|k| k.fingerprint_hex())
+                    .collect();
+                let report = self
+                    .api
+                    .pgp_import_key(&key_block, confirmed, now)
+                    .map_err(classify)?;
+                let added: Vec<String> = report
+                    .fingerprints
+                    .iter()
+                    .filter(|f| !before.contains(*f))
+                    .cloned()
+                    .collect();
+                let result = Json::obj(vec![
+                    ("added", Json::Num(report.added as f64)),
+                    ("updated", Json::Num(report.updated as f64)),
+                    ("fingerprints", strs_json(&report.fingerprints)),
+                    ("warnings", strs_json(&report.warnings)),
+                    (
+                        "note",
+                        Json::s(
+                            "imported into the facade keyring; trust of existing keys is never silently changed and persisting the keyring is the host's job",
+                        ),
+                    ),
+                ]);
+                if added.is_empty() {
+                    ok_mutated(
+                        result,
+                        "no new key added; merged updates cannot be unmerged",
+                    )
+                } else {
+                    ok_undoable(
+                        result,
+                        format!("Remove {} imported OpenPGP key(s)", added.len()),
+                        Json::obj(vec![
+                            ("op", Json::s("remove_pgp_keys")),
+                            ("fingerprints", strs_json(&added)),
+                        ]),
+                    )
+                }
+            }
+            // Leap-15 quota (wired Leap-23): snapshots the sync
+            // cycle last fetched; empty means unknown, never
+            // presented as ok. No live fetch in the facade.
+            "mailbox_quota" => {
+                let account_id = arg_str(args, "account_id")?.to_string();
+                let snapshots = self.api.mailbox_quota(&account_id, now).map_err(classify)?;
+                let known = !snapshots.is_empty();
+                ok_read(Json::obj(vec![
+                    ("account_id", Json::s(account_id)),
+                    ("known", Json::Bool(known)),
+                    (
+                        "snapshots",
+                        Json::Arr(
+                            snapshots
+                                .iter()
+                                .map(|snap| {
+                                    Json::obj(vec![
+                                        ("mailbox", Json::s(&snap.mailbox)),
+                                        ("root", Json::s(&snap.quota.root)),
+                                        ("pressure", Json::s(snap.quota.pressure().label())),
+                                        ("fetched_at_unix", Json::Num(snap.fetched_at_unix as f64)),
+                                        ("stale", Json::Bool(snap.is_stale(now))),
+                                        ("summary", Json::s(snap.summary(now))),
+                                        (
+                                            "resources",
+                                            Json::Arr(
+                                                snap.quota
+                                                    .resources
+                                                    .iter()
+                                                    .map(|r| {
+                                                        Json::obj(vec![
+                                                            ("name", Json::s(&r.name)),
+                                                            ("usage", Json::Num(r.usage as f64)),
+                                                            ("limit", Json::Num(r.limit as f64)),
+                                                            (
+                                                                "unit",
+                                                                r.unit()
+                                                                    .map(Json::s)
+                                                                    .unwrap_or(Json::Null),
+                                                            ),
+                                                            (
+                                                                "percent_tenths",
+                                                                r.percent_tenths()
+                                                                    .map(|n| Json::Num(n as f64))
+                                                                    .unwrap_or(Json::Null),
+                                                            ),
+                                                            (
+                                                                "pressure",
+                                                                Json::s(r.pressure().label()),
+                                                            ),
+                                                        ])
+                                                    })
+                                                    .collect(),
+                                            ),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s(if known {
+                            "server-reported quota from the last sync (IMAP or JMAP); no live fetch in the facade"
+                        } else {
+                            "quota unknown for this account (server does not advertise quota, or never synced); not assumed ok"
+                        }),
+                    ),
+                ]))
+            }
+            // Leap-24: JMAP VacationResponse cached state,
+            // queued update, and pending local edits. Reads
+            // are sensitive; queueing always confirms in the
+            // facade as well as at the bus, and its undo
+            // restores the previously queued update (or
+            // cancels the queue when there was none). Nothing
+            // here claims the server applied anything.
+            "vacation_response" => {
+                let account_id = arg_str(args, "account_id")?.to_string();
+                let view = self
+                    .api
+                    .vacation_response(&account_id, now)
+                    .map_err(classify)?;
+                let vacation_json = |v: &crabby_mail::JmapVacation| {
+                    Json::obj(vec![
+                        ("enabled", Json::Bool(v.enabled)),
+                        (
+                            "from_date",
+                            v.from_date.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "to_date",
+                            v.to_date.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "subject",
+                            v.subject.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "text_body",
+                            v.text_body.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        ("summary", Json::s(v.summary())),
+                    ])
+                };
+                ok_read(Json::obj(vec![
+                    ("account_id", Json::s(account_id)),
+                    ("is_jmap", Json::Bool(view.is_jmap)),
+                    ("known", Json::Bool(view.known)),
+                    (
+                        "vacation",
+                        view.vacation
+                            .as_ref()
+                            .map(vacation_json)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "fetched_at_unix",
+                        view.fetched_unix
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "pending",
+                        view.pending
+                            .as_ref()
+                            .map(|pending| {
+                                Json::obj(vec![
+                                    ("vacation", vacation_json(&pending.vacation)),
+                                    ("queued_unix", Json::Num(pending.queued_unix as f64)),
+                                    ("attempts", Json::Num(pending.attempts as f64)),
+                                    (
+                                        "last_error",
+                                        pending
+                                            .last_error
+                                            .as_ref()
+                                            .map(Json::s)
+                                            .unwrap_or(Json::Null),
+                                    ),
+                                ])
+                            })
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "note",
+                        Json::s(if view.known {
+                            "cached server VacationResponse from the last sync; a pending update is queued, not applied; no live fetch in the facade"
+                        } else if view.is_jmap {
+                            "vacation response unknown for this account (never fetched); not assumed disabled"
+                        } else {
+                            "not a JMAP account; no VacationResponse"
+                        }),
+                    ),
+                ]))
+            }
+            "queue_vacation_response" => {
+                let account_id = arg_str(args, "account_id")?.to_string();
+                let vacation = crabby_mail::JmapVacation {
+                    enabled: args.get("enabled").and_then(Json::as_bool).ok_or_else(|| {
+                        BusError::InvalidInput {
+                            reason: "missing boolean argument \"enabled\"".into(),
+                        }
+                    })?,
+                    from_date: opt_str(args, "from_date")?.map(str::to_string),
+                    to_date: opt_str(args, "to_date")?.map(str::to_string),
+                    subject: opt_str(args, "subject")?.map(str::to_string),
+                    text_body: opt_str(args, "text_body")?.map(str::to_string),
+                    html_body: None,
+                };
+                let summary = vacation.summary();
+                let previous = self
+                    .api
+                    .queue_vacation_response(&account_id, vacation, confirmed, now)
+                    .map_err(classify)?;
+                let previous_json = previous
+                    .as_ref()
+                    .map(|pending| {
+                        Json::obj(vec![
+                            ("enabled", Json::Bool(pending.vacation.enabled)),
+                            (
+                                "from_date",
+                                pending
+                                    .vacation
+                                    .from_date
+                                    .as_ref()
+                                    .map(Json::s)
+                                    .unwrap_or(Json::Null),
+                            ),
+                            (
+                                "to_date",
+                                pending
+                                    .vacation
+                                    .to_date
+                                    .as_ref()
+                                    .map(Json::s)
+                                    .unwrap_or(Json::Null),
+                            ),
+                            (
+                                "subject",
+                                pending
+                                    .vacation
+                                    .subject
+                                    .as_ref()
+                                    .map(Json::s)
+                                    .unwrap_or(Json::Null),
+                            ),
+                            (
+                                "text_body",
+                                pending
+                                    .vacation
+                                    .text_body
+                                    .as_ref()
+                                    .map(Json::s)
+                                    .unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .unwrap_or(Json::Null);
+                ok_undoable(
+                    Json::obj(vec![
+                        ("account_id", Json::s(&account_id)),
+                        ("queued", Json::Bool(true)),
+                        ("summary", Json::s(summary)),
+                        (
+                            "note",
+                            Json::s(
+                                "queued for the next JMAP sync cycle; not applied until the server accepts it",
+                            ),
+                        ),
+                    ]),
+                    format!("Restore previous queued vacation reply for {account_id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_vacation_queue")),
+                        ("id", Json::s(account_id)),
+                        ("previous", previous_json),
+                    ]),
+                )
+            }
+            "pending_jmap_edits" => {
+                let account_id = arg_str(args, "account_id")?.to_string();
+                let edits = self
+                    .api
+                    .pending_jmap_edits(&account_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("account_id", Json::s(account_id)),
+                    ("count", Json::Num(edits.len() as f64)),
+                    (
+                        "edits",
+                        Json::Arr(
+                            edits
+                                .iter()
+                                .map(|edit| {
+                                    Json::obj(vec![
+                                        ("email_id", Json::s(&edit.email_id)),
+                                        (
+                                            "message_id",
+                                            edit.message_id
+                                                .as_ref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        ("summary", Json::s(edit.summary())),
+                                        ("destroy", Json::Bool(edit.destroy)),
+                                        ("attempts", Json::Num(edit.attempts as f64)),
+                                        (
+                                            "last_error",
+                                            edit.last_error
+                                                .as_ref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "local edits not yet accepted by the server; pushed by the next JMAP sync cycle",
+                        ),
+                    ),
+                ]))
+            }
+            "autodiscovery_plan" => {
+                let plan = self
+                    .api
+                    .autodiscovery_plan(arg_str(args, "email")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("email", Json::s(&plan.email)),
+                    ("domain", Json::s(&plan.domain)),
+                    (
+                        "candidates",
+                        Json::Arr(
+                            plan.candidates
+                                .iter()
+                                .map(|c| {
+                                    Json::obj(vec![
+                                        ("source", Json::s(c.source.label())),
+                                        ("url", Json::s(&c.url)),
+                                        ("method", Json::s(c.method)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "srv_names",
+                        Json::Arr(
+                            plan.srv_names
+                                .iter()
+                                .map(Json::s)
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "HTTPS only, hosts pinned to the domain or its subdomains; no credential is ever sent; SRV names are listed here; live RFC 6186 SRV lookup runs in the GUI Find-settings flow, never with a credential",
+                        ),
+                    ),
+                ]))
+            }
+            "parse_discovery_document" => {
+                let result = self
+                    .api
+                    .parse_discovery_document(
+                        arg_str(args, "source")?,
+                        arg_str(args, "email")?,
+                        arg_str(args, "document")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                let server = |s: &crabby_mail::autodiscovery::DiscoveredServer| {
+                    Json::obj(vec![
+                        ("kind", Json::s(s.kind.label())),
+                        ("host", Json::s(&s.host)),
+                        ("port", Json::Num(f64::from(s.port))),
+                        ("tls", Json::s(s.tls.as_str())),
+                        (
+                            "auth",
+                            Json::Arr(s.auth.iter().map(|a| Json::s(a.label())).collect()),
+                        ),
+                        ("username", Json::s(&s.username)),
+                        ("selectable", Json::Bool(s.selectable())),
+                        ("summary", Json::s(s.summary())),
+                    ])
+                };
+                ok_read(Json::obj(vec![
+                    ("source", Json::s(result.source.label())),
+                    ("source_url", Json::s(&result.source_url)),
+                    ("provider_id", Json::s(&result.provider_id)),
+                    ("provider_name", Json::s(&result.provider_name)),
+                    (
+                        "servers",
+                        Json::Arr(result.servers.iter().map(server).collect()),
+                    ),
+                    (
+                        "best_imap",
+                        result
+                            .best(crabby_mail::autodiscovery::DiscoveredKind::Imap)
+                            .map(server)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "best_smtp",
+                        result
+                            .best(crabby_mail::autodiscovery::DiscoveredKind::Smtp)
+                            .map(server)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "warnings",
+                        Json::Arr(result.warnings.iter().map(Json::s).collect()),
+                    ),
+                    ("summary", Json::s(result.summary())),
+                ]))
+            }
+            // Leap-26 contacts / delivery / ARC / CardDAV.
+            "search_contacts" => {
+                let contacts = self
+                    .api
+                    .search_contacts(opt_str(args, "query")?.unwrap_or(""), now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(contacts.len() as f64)),
+                    (
+                        "contacts",
+                        Json::Arr(contacts.iter().map(contact_json).collect()),
+                    ),
+                ]))
+            }
+            "add_contact" => {
+                let contact = contact_from_args(args, None)?;
+                let stored = self
+                    .api
+                    .add_contact(contact, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("contact", contact_json(&stored))]),
+                    "Delete the added contact".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_contact")),
+                        ("id", Json::s(&stored.id)),
+                    ]),
+                )
+            }
+            "update_contact" => {
+                let id = arg_str(args, "id")?.to_string();
+                let base = self.api.store.address_book.contact(&id).cloned();
+                let Some(base) = base else {
+                    return Err(BusError::Failed {
+                        reason: format!("no contact {id}"),
+                    });
+                };
+                let edited = contact_from_args(args, Some(base))?;
+                let previous = self
+                    .api
+                    .update_contact(edited, confirmed, now)
+                    .map_err(classify)?;
+                let current = self.api.store.address_book.contact(&id).cloned();
+                ok_undoable(
+                    Json::obj(vec![
+                        (
+                            "contact",
+                            current.as_ref().map(contact_json).unwrap_or(Json::Null),
+                        ),
+                        ("previous", contact_json(&previous)),
+                    ]),
+                    "Restore the previous contact".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_contact")),
+                        (
+                            "vcard",
+                            Json::s(crabby_mail::write_vcards(std::slice::from_ref(&previous))),
+                        ),
+                    ]),
+                )
+            }
+            "delete_contact" => {
+                let id = arg_str(args, "id")?.to_string();
+                let deleted = self
+                    .api
+                    .delete_contact(&id, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("deleted", contact_json(&deleted))]),
+                    "Restore the deleted contact".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_contact")),
+                        (
+                            "vcard",
+                            Json::s(crabby_mail::write_vcards(std::slice::from_ref(&deleted))),
+                        ),
+                    ]),
+                )
+            }
+            "delivery_reports" => {
+                let account_id = arg_str(args, "account_id")?.to_string();
+                let reports = self
+                    .api
+                    .delivery_reports(&account_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(reports.len() as f64)),
+                    (
+                        "reports",
+                        Json::Arr(
+                            reports
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("message_id", Json::s(&r.message_id)),
+                                        ("subject", Json::s(&r.subject)),
+                                        ("from", Json::s(&r.from)),
+                                        ("date_unix", Json::Num(r.date_unix as f64)),
+                                        (
+                                            "kind",
+                                            Json::s(match r.kind {
+                                                crabby_mail::delivery::ReportKind::DeliveryStatus => {
+                                                    "delivery-status"
+                                                }
+                                                crabby_mail::delivery::ReportKind::Disposition => {
+                                                    "disposition"
+                                                }
+                                            }),
+                                        ),
+                                        ("summary", Json::s(&r.summary)),
+                                        ("lines", strs_json(&r.lines)),
+                                        ("hard_bounces", Json::Num(r.hard_bounces as f64)),
+                                        ("unmatched", Json::Num(r.unmatched as f64)),
+                                        (
+                                            "failed_addresses",
+                                            strs_json(&r.failed_addresses),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only; nothing is resent automatically, and a displayed MDN is not proof of reading",
+                        ),
+                    ),
+                ]))
+            }
+            "arc_assessment" => {
+                let id = arg_str(args, "id")?.to_string();
+                let assessment = self.api.arc_assessment(&id, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("message_id", Json::s(id)),
+                    (
+                        "assessment",
+                        match &assessment {
+                            Some(a) => Json::obj(vec![
+                                ("summary", Json::s(&a.summary)),
+                                ("lines", strs_json(&a.lines)),
+                                ("structurally_valid", Json::Bool(a.structurally_valid)),
+                            ]),
+                            None => Json::Null,
+                        },
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "structural check only; ARC signatures are not cryptographically verified, so this is not authentication",
+                        ),
+                    ),
+                ]))
+            }
+            "managesieve_plan" => {
+                let (caps, plan) = self
+                    .api
+                    .managesieve_plan(
+                        arg_str(args, "capability_text")?,
+                        arg_str(args, "channel")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("mechanism", Json::s(&plan.mechanism)),
+                    (
+                        "steps",
+                        Json::Arr(
+                            plan.steps
+                                .iter()
+                                .map(|step| Json::s(step.as_str()))
+                                .collect(),
+                        ),
+                    ),
+                    ("notes", strs_json(&plan.notes)),
+                    ("sasl", strs_json(&caps.sasl)),
+                    ("sieve_capabilities", strs_json(&caps.sieve_capabilities)),
+                    ("starttls", Json::Bool(caps.starttls)),
+                    (
+                        "implementation",
+                        caps.implementation
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "note",
+                        Json::s("plan only; no server contacted and no credential accepted, stored, or logged"),
+                    ),
+                ]))
+            }
+            "managesieve_parse" => {
+                let (caps, scripts, response) = self
+                    .api
+                    .managesieve_parse(arg_str(args, "text")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("sasl", strs_json(&caps.sasl)),
+                    ("sieve_capabilities", strs_json(&caps.sieve_capabilities)),
+                    ("starttls", Json::Bool(caps.starttls)),
+                    ("notify", strs_json(&caps.notify)),
+                    ("language", strs_json(&caps.language)),
+                    (
+                        "max_redirects",
+                        caps.max_redirects
+                            .map(|v| Json::Num(v as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "scripts",
+                        Json::Arr(
+                            scripts
+                                .iter()
+                                .map(|script| {
+                                    Json::obj(vec![
+                                        ("name", Json::s(&script.name)),
+                                        ("active", Json::Bool(script.active)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "response_code",
+                        response
+                            .as_ref()
+                            .and_then(|r| r.code.as_deref())
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "note",
+                        Json::s("parsed locally; script bodies are not returned"),
+                    ),
+                ]))
+            }
+            "thread_grouping" => {
+                let view = self
+                    .api
+                    .thread_grouping(opt_str(args, "folder_id")?, now)
+                    .map_err(classify)?;
+                // Counts/rollups only at the bus: no subjects,
+                // participants, or message ids.
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&view.summary)),
+                    ("thread_count", Json::Num(view.thread_count as f64)),
+                    ("message_count", Json::Num(view.message_count as f64)),
+                    (
+                        "placeholder_count",
+                        Json::Num(view.placeholder_count as f64),
+                    ),
+                    (
+                        "threads",
+                        Json::Arr(
+                            view.rows
+                                .iter()
+                                .filter(|row| row.is_thread_header)
+                                .map(|row| {
+                                    Json::obj(vec![
+                                        ("count", Json::Num(row.thread_count as f64)),
+                                        ("unread", Json::Num(row.unread as f64)),
+                                        ("flagged", Json::Num(row.flagged as f64)),
+                                        ("attachments", Json::Num(row.attachments as f64)),
+                                        ("latest_unix", Json::Num(row.latest_unix as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]))
+            }
+            "duplicate_assess" => {
+                let report = self
+                    .api
+                    .duplicate_assess(opt_str(args, "folder_id")?, now)
+                    .map_err(classify)?;
+                // Counts/kinds only at the bus: no subjects,
+                // senders, or message ids.
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&report.summary())),
+                    ("scanned", Json::Num(report.scanned as f64)),
+                    ("exact_groups", Json::Num(report.exact_groups as f64)),
+                    ("near_groups", Json::Num(report.near_groups as f64)),
+                    (
+                        "redundant_messages",
+                        Json::Num(report.redundant_messages as f64),
+                    ),
+                    ("truncated", Json::Bool(report.truncated)),
+                    (
+                        "groups",
+                        Json::Arr(
+                            report
+                                .groups
+                                .iter()
+                                .map(|group| {
+                                    Json::obj(vec![
+                                        ("kind", Json::s(group.kind.as_str())),
+                                        ("copies", Json::Num(group.members.len() as f64)),
+                                        ("rationale", Json::s(&group.rationale)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("assess-only; nothing moved or deleted")),
+                ]))
+            }
+
+            "mailing_list_assess" => {
+                let (info, plans, one_click) = self
+                    .api
+                    .mailing_list_assess(arg_str(args, "id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&info.summary())),
+                    ("is_mailing_list", Json::Bool(info.is_mailing_list())),
+                    ("list_id", info.list_id.as_deref().map(Json::s).unwrap_or(Json::Null)),
+                    ("one_click_offered", Json::Bool(info.one_click)),
+                    ("warnings", strs_json(&info.warnings)),
+                    ("plans", Json::Arr(plans.iter().map(|pl| Json::obj(vec![
+                        ("kind", Json::s(pl.kind.as_str())),
+                        ("label", Json::s(&pl.label)),
+                        ("target", Json::s(&pl.target)),
+                        ("host_or_address", Json::s(&pl.host_or_address)),
+                        ("actionable", Json::Bool(pl.actionable)),
+                        ("requires_confirm", Json::Bool(pl.requires_confirm)),
+                        ("note", Json::s(&pl.note)),
+                    ])).collect())),
+                    ("one_click_plan", match &one_click {
+                        Some(oc) => Json::obj(vec![
+                            ("url", Json::s(&oc.url)),
+                            ("host", Json::s(&oc.host)),
+                            ("method", Json::s(oc.method)),
+                            ("content_type", Json::s(oc.content_type)),
+                            ("body", Json::s(oc.body)),
+                            ("requires_confirm", Json::Bool(oc.requires_confirm)),
+                            ("state", Json::s(oc.state_label)),
+                            ("summary", Json::s(&oc.summary())),
+                        ]),
+                        None => Json::Null,
+                    }),
+                    ("note", Json::s("assess/plan only; nothing fetched, followed, posted, or unsubscribed; http targets are never actionable")),
+                ]))
+            }
+            "autocrypt_assess" => {
+                let recipients = str_arr(args, "recipients")?;
+                let readiness = self
+                    .api
+                    .autocrypt_assess(&recipients, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&readiness.summary())),
+                    ("own_prefer_encrypt", Json::Bool(readiness.own_prefer_encrypt)),
+                    ("warnings", strs_json(&readiness.warnings)),
+                    ("rows", Json::Arr(readiness.rows.iter().map(|r| Json::obj(vec![
+                        ("addr", Json::s(&r.addr)),
+                        ("state", Json::s(r.state)),
+                        ("fingerprint", r.fingerprint.as_deref().map(Json::s).unwrap_or(Json::Null)),
+                        ("last_seen_unix", r.last_seen_unix.map(|v| Json::Num(v as f64)).unwrap_or(Json::Null)),
+                        ("freshness", Json::s(r.freshness.as_str())),
+                        ("has_usable_key", Json::Bool(r.has_usable_key)),
+                        ("warning", r.warning.as_deref().map(Json::s).unwrap_or(Json::Null)),
+                    ])).collect())),
+                    ("note", Json::s("assess only; harvested Autocrypt keys are unverified, presence is not trust")),
+                ]))
+            }
+            "compose_crypto_plan" => {
+                let recipients = str_arr(args, "recipients")?;
+                let plan = self
+                    .api
+                    .compose_crypto_plan(
+                        &recipients,
+                        opt_bool(args, "want_sign", true)?,
+                        opt_bool(args, "want_encrypt", true)?,
+                        opt_bool(args, "protect_subject", false)?,
+                        opt_str(args, "subject")?.unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("decision", Json::s(plan.decision.as_str())),
+                    ("downgrade_recipients", strs_json(&plan.downgrade_recipients)),
+                    ("requires_plaintext_confirm", Json::Bool(plan.requires_plaintext_confirm)),
+                    ("warnings", strs_json(&plan.warnings)),
+                    ("outer_subject", Json::s(&plan.outer_subject)),
+                    ("inner_headers", Json::Arr(plan.inner_headers.iter().map(|(k,v)| Json::obj(vec![("name", Json::s(k)),("value", Json::s(v))])).collect())),
+                    ("execution_label", Json::s(&plan.execution_label)),
+                    ("rows", Json::Arr(plan.rows.iter().map(|r| Json::obj(vec![
+                        ("addr", Json::s(&r.addr)),
+                        ("pgp", Json::s(r.pgp.as_str())),
+                        ("pgp_fingerprint", r.pgp_fingerprint.as_deref().map(Json::s).unwrap_or(Json::Null)),
+                        ("smime", Json::s(r.smime.as_str())),
+                        ("smime_subject", r.smime_subject.as_deref().map(Json::s).unwrap_or(Json::Null)),
+                        ("autocrypt_mutual", r.autocrypt_mutual.map(Json::Bool).unwrap_or(Json::Null)),
+                    ])).collect())),
+                    ("note", Json::s("plan only; nothing signed, encrypted, or sent; S/MIME compose is plan-only; send-affecting change always-confirm in GUI")),
+                ]))
+            }
+            "smime_cert_list" => {
+                let certs = self.api.smime_cert_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(certs.len() as f64)),
+                    ("certs", Json::Arr(certs.iter().map(|c| Json::obj(vec![
+                        ("fingerprint", Json::s(&c.fingerprint)),
+                        ("subject", Json::s(&c.subject)),
+                        ("issuer", Json::s(&c.issuer)),
+                        ("serial_hex", Json::s(&c.serial_hex)),
+                        ("validity", Json::s(c.validity_label(now))),
+                        ("emails", strs_json(&c.emails())),
+                        ("key_usage", strs_json(&c.key_usage)),
+                        ("ext_key_usage", strs_json(&c.ext_key_usage)),
+                        ("summary", Json::s(&c.summary(now))),
+                    ])).collect())),
+                    ("note", Json::s("public certificates only; private keys are never imported or stored; chain not validated")),
+                ]))
+            }
+            "smime_cert_assess" => {
+                let (cert, warnings, plan) = self
+                    .api
+                    .smime_cert_assess(
+                        arg_str(args, "email")?,
+                        opt_str(args, "purpose")?.unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("found", Json::Bool(cert.is_some())),
+                    (
+                        "subject",
+                        cert.as_ref()
+                            .map(|c| Json::s(&c.subject))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "validity",
+                        cert.as_ref()
+                            .map(|c| Json::s(c.validity_label(now)))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("warnings", strs_json(&warnings)),
+                    ("signing_plan", Json::s(&plan.summary())),
+                    (
+                        "missing_piece",
+                        plan.missing_piece
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "note",
+                        Json::s("assess only; chain trust and revocation are not validated"),
+                    ),
+                ]))
+            }
+            "smime_cert_import" => {
+                let added = self
+                    .api
+                    .smime_cert_import(
+                        arg_str(args, "pem_text")?,
+                        opt_str(args, "identity_email")?.unwrap_or_default(),
+                        opt_str(args, "keychain_handle")?.unwrap_or_default(),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(Json::obj(vec![
+                    ("added", Json::Num(added as f64)),
+                    ("note", Json::s("public certificates imported; private-key blocks are refused and never stored")),
+                ]), "remove the certificate by fingerprint to undo")
+            }
+            "smime_cert_remove" => {
+                let removed = self
+                    .api
+                    .smime_cert_remove(arg_str(args, "fingerprint")?, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("removed", Json::Bool(removed))]),
+                    "re-import the public certificate to undo",
+                )
+            }
+            "template_list" => {
+                let templates = self.api.template_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(templates.len() as f64)),
+                    (
+                        "templates",
+                        Json::Arr(
+                            templates
+                                .iter()
+                                .map(|t| {
+                                    Json::obj(vec![
+                                        ("id", Json::s(&t.id)),
+                                        ("name", Json::s(&t.name)),
+                                        ("category", Json::s(&t.category)),
+                                        ("summary", Json::s(&t.summary())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]))
+            }
+            "template_render_plan" => {
+                let rendered = self
+                    .api
+                    .template_render_plan(arg_str(args, "id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("subject", Json::s(&rendered.subject)),
+                    ("body", Json::s(&rendered.body)),
+                    (
+                        "unknown_placeholders",
+                        strs_json(&rendered.unknown_placeholders),
+                    ),
+                    ("missing_values", strs_json(&rendered.missing_values)),
+                    (
+                        "note",
+                        Json::s("render-plan with sample values; nothing inserted or sent"),
+                    ),
+                ]))
+            }
+            "reminder_assess" => {
+                let assessment = self.api.reminder_assess(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&assessment.summary())),
+                    ("badge_count", Json::Num(assessment.badge_count() as f64)),
+                    (
+                        "rows",
+                        Json::Arr(
+                            assessment
+                                .rows
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("kind", Json::s(r.kind.as_str())),
+                                        ("message_id", Json::s(&r.message_id)),
+                                        ("subject", Json::s(&r.subject)),
+                                        ("due_unix", Json::Num(r.due_unix as f64)),
+                                        ("state", Json::s(r.state.as_str())),
+                                        ("thread_size", Json::Num(r.thread_size as f64)),
+                                        ("detail", Json::s(&r.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("assess only; nothing is sent automatically"),
+                    ),
+                ]))
+            }
+            "snooze_plan" => {
+                let (until, label) = self
+                    .api
+                    .snooze_plan(
+                        arg_str(args, "id")?,
+                        opt_str(args, "preset")?.unwrap_or_default(),
+                        opt_i64(args, "custom_unix")?.unwrap_or(0),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("until_unix", Json::Num(until as f64)),
+                    ("plan", Json::s(&label)),
+                    ("note", Json::s("plan only; snooze_apply is always-confirm")),
+                ]))
+            }
+            "snooze_apply" => {
+                let until = self
+                    .api
+                    .snooze_apply(
+                        arg_str(args, "id")?,
+                        opt_str(args, "preset")?.unwrap_or_default(),
+                        opt_i64(args, "custom_unix")?.unwrap_or(0),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("until_unix", Json::Num(until as f64)),
+                        ("note", Json::s("snoozed; resurfaces with a badge")),
+                    ]),
+                    "unsnooze the message to undo",
+                )
+            }
+            "contact_group_list" => {
+                let groups = self.api.contact_group_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(groups.len() as f64)),
+                    (
+                        "groups",
+                        Json::Arr(
+                            groups
+                                .iter()
+                                .map(|g| {
+                                    Json::obj(vec![
+                                        ("name", Json::s(&g.name)),
+                                        ("members", Json::Num(g.members as f64)),
+                                        ("with_email", Json::Num(g.with_email as f64)),
+                                        ("without_email", strs_json(&g.without_email)),
+                                        ("summary", Json::s(&g.summary())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("read only; birthday records are sourced from real contacts"),
+                    ),
+                ]))
+            }
+            "contact_merge_plan" => {
+                let plan = self
+                    .api
+                    .contact_merge_plan(arg_str(args, "keep_id")?, arg_str(args, "other_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("reason", Json::s(&plan.reason)),
+                    ("conflicts", Json::Num(plan.conflicts() as f64)),
+                    (
+                        "fields",
+                        Json::Arr(
+                            plan.fields
+                                .iter()
+                                .map(|f| {
+                                    Json::obj(vec![
+                                        ("field", Json::s(f.field)),
+                                        ("keep_value", Json::s(&f.keep_value)),
+                                        ("other_value", Json::s(&f.other_value)),
+                                        ("conflict", Json::Bool(f.conflict)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("plan only; never auto-merge, apply is always-confirm"),
+                    ),
+                ]))
+            }
+            "contact_merge_apply" => {
+                let take_other = str_arr(args, "take_other").unwrap_or_default();
+                let id = self
+                    .api
+                    .contact_merge_apply(
+                        arg_str(args, "keep_id")?,
+                        arg_str(args, "other_id")?,
+                        &take_other,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("surviving_id", Json::s(&id)),
+                        ("note", Json::s("merged with explicit field choices")),
+                    ]),
+                    "re-import the merged-away vCard to undo",
+                )
+            }
+            "mailbox_import_plan" => {
+                let plan = self
+                    .api
+                    .mailbox_import_plan(
+                        opt_str(args, "account_id")?.unwrap_or_default(),
+                        arg_str(args, "text")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("format", Json::s(plan.format)),
+                    ("importable", Json::Num(plan.importable as f64)),
+                    ("duplicates", Json::Num(plan.duplicates as f64)),
+                    (
+                        "quarantine",
+                        Json::Arr(
+                            plan.quarantine
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("index", Json::Num(r.index as f64)),
+                                        ("subject", Json::s(&r.subject)),
+                                        ("detail", Json::s(&r.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "rows",
+                        Json::Arr(
+                            plan.rows
+                                .iter()
+                                .take(50)
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("index", Json::Num(r.index as f64)),
+                                        ("subject", Json::s(&r.subject)),
+                                        ("from", Json::s(&r.from)),
+                                        ("verdict", Json::s(r.verdict)),
+                                        ("detail", Json::s(&r.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("dry-run only; nothing imported or written")),
+                ]))
+            }
+            "mailbox_import_apply" => {
+                let (imported, duplicates, unparseable) = self
+                    .api
+                    .mailbox_import_apply(
+                        arg_str(args, "account_id")?,
+                        arg_str(args, "folder_id")?,
+                        arg_str(args, "text")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("imported", Json::Num(imported as f64)),
+                        ("duplicates", Json::Num(duplicates as f64)),
+                        ("unparseable", Json::Num(unparseable as f64)),
+                        (
+                            "note",
+                            Json::s("imported into the local store; no file writes"),
+                        ),
+                    ]),
+                    "delete the imported messages to undo",
+                )
+            }
+            "mailbox_export_plan" => {
+                let manifest = self
+                    .api
+                    .mailbox_export_plan(
+                        opt_str(args, "scope")?.unwrap_or("folder"),
+                        arg_str(args, "id")?,
+                        opt_str(args, "format")?.unwrap_or("mbox"),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&manifest.summary())),
+                    ("manifest_json", Json::s(&manifest.to_json())),
+                    ("count", Json::Num(manifest.entries.len() as f64)),
+                    ("total_bytes", Json::Num(manifest.total_bytes as f64)),
+                    ("note", Json::s("manifest only; no file written, checksums are FNV-1a integrity not security")),
+                ]))
+            }
+            "smart_folder_list" => {
+                let folders = self.api.smart_folder_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(folders.len() as f64)),
+                    (
+                        "folders",
+                        Json::Arr(
+                            folders
+                                .iter()
+                                .map(|(name, query, pinned, count)| {
+                                    Json::obj(vec![
+                                        ("name", Json::s(name)),
+                                        ("query", Json::s(query)),
+                                        ("pinned", Json::Bool(*pinned)),
+                                        ("live_count", Json::Num(*count as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]))
+            }
+            "smart_folder_assess" => {
+                let (problems, count) = self
+                    .api
+                    .smart_folder_assess(arg_str(args, "name")?, arg_str(args, "query")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("problems", strs_json(&problems)),
+                    ("live_count", Json::Num(count as f64)),
+                    ("note", Json::s("assess only; nothing saved")),
+                ]))
+            }
+            "account_diagnostics" => {
+                let (diag, steps) = self
+                    .api
+                    .account_diagnostics(opt_str(args, "account_id")?.unwrap_or_default(), now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&diag.summary())),
+                    ("email_redacted", Json::s(&diag.email_redacted)),
+                    ("reachability", Json::s(diag.reachability)),
+                    ("auth_method", Json::s(&diag.auth_method)),
+                    ("tls_summary", Json::s(&diag.tls_summary)),
+                    ("quota_summary", Json::s(&diag.quota_summary)),
+                    ("redacted_report", Json::s(&diag.redacted_report())),
+                    (
+                        "test_plan",
+                        Json::Arr(
+                            steps
+                                .iter()
+                                .map(|s| {
+                                    Json::obj(vec![
+                                        ("step", Json::s(s.step)),
+                                        ("target", Json::s(&s.target)),
+                                        ("state", Json::s(s.state)),
+                                        ("detail", Json::s(&s.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "redacted assess only; no server contacted, credentials never shown",
+                        ),
+                    ),
+                ]))
+            }
+            "smart_query_validate" => {
+                let valid = self
+                    .api
+                    .smart_query_validate(arg_str(args, "query")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("valid", Json::Bool(valid)),
+                    ("note", Json::s("assess only; error names the bad operator")),
+                ]))
+            }
+            "retention_policy_list" => {
+                let book = self.api.retention_policy_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&book.summary())),
+                    ("policies", Json::Num(book.policies.len() as f64)),
+                    ("legal_holds", Json::Num(book.legal_holds.len() as f64)),
+                    (
+                        "note",
+                        Json::s("read only; policies never run without dry-run and confirmation"),
+                    ),
+                ]))
+            }
+            "retention_dry_run" => {
+                let run = self.api.retention_dry_run(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&run.summary())),
+                    ("affected", Json::Num(run.affected as f64)),
+                    ("exempt_legal_hold", Json::Num(run.exempt_legal_hold as f64)),
+                    (
+                        "rows",
+                        Json::Arr(
+                            run.rows
+                                .iter()
+                                .take(50)
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("message_id", Json::s(&r.message_id)),
+                                        ("subject", Json::s(&r.subject)),
+                                        ("verdict", Json::s(r.verdict)),
+                                        ("reason", Json::s(&r.reason)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("dry-run only; nothing moved")),
+                ]))
+            }
+            "retention_apply" => {
+                let (archived, trashed, skipped) =
+                    self.api.retention_apply(confirmed, now).map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("archived", Json::Num(archived as f64)),
+                        ("trashed", Json::Num(trashed as f64)),
+                        ("skipped", Json::Num(skipped as f64)),
+                        (
+                            "note",
+                            Json::s(
+                                "Archive/Trash only; legal hold exempt, never permanent delete",
+                            ),
+                        ),
+                    ]),
+                    "move messages back to undo",
+                )
+            }
+            "message_source_inspect" => {
+                let out = self
+                    .api
+                    .message_source_inspect(arg_str(args, "id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&out.summary())),
+                    ("auth_summary", Json::s(&out.auth_summary)),
+                    ("auth_verdict", Json::s(out.auth_verdict)),
+                    ("redacted_copy", Json::s(&out.redacted_copy())),
+                    ("note", Json::s(out.note)),
+                ]))
+            }
+            "print_preview_plan" => {
+                let out = self
+                    .api
+                    .print_preview_plan(arg_str(args, "id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&out.summary())),
+                    ("subject", Json::s(&out.subject)),
+                    ("html_bytes", Json::Num(out.to_html().len() as f64)),
+                    ("note", Json::s("plan only; escaped HTML, no file written")),
+                ]))
+            }
+            "identity_list" => {
+                let rows = self.api.identity_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(rows.len() as f64)),
+                    (
+                        "identities",
+                        Json::Arr(
+                            rows.iter()
+                                .map(|i| {
+                                    Json::obj(vec![
+                                        ("id", Json::s(&i.id)),
+                                        ("summary", Json::s(&i.summary())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("read only; no private keys are stored")),
+                ]))
+            }
+            "identity_upsert" => {
+                let id = self
+                    .api
+                    .identity_upsert(
+                        arg_str(args, "display_name")?,
+                        arg_str(args, "email")?,
+                        opt_str(args, "reply_to")?.unwrap_or_default(),
+                        opt_str(args, "signature_text")?.unwrap_or_default(),
+                        opt_str(args, "crypto_default")?.unwrap_or("none"),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("id", Json::s(&id)),
+                        (
+                            "note",
+                            Json::s("identity saved; private keys stay in keychain/keyring"),
+                        ),
+                    ]),
+                    "remove the identity to undo",
+                )
+            }
+            "focus_queue" => {
+                let rows = self
+                    .api
+                    .focus_queue(
+                        opt_i64(args, "limit")?.unwrap_or(50).clamp(1, 500) as usize,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(rows.len() as f64)),
+                    (
+                        "rows",
+                        Json::Arr(
+                            rows.iter()
+                                .take(50)
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("message_id", Json::s(&r.message_id)),
+                                        ("subject", Json::s(&r.subject)),
+                                        ("sender", Json::s(&r.sender)),
+                                        ("score", Json::Num(r.score as f64)),
+                                        ("reasons", strs_json(&r.reasons)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("explainable local heuristic; snoozed mail hidden until due"),
+                    ),
+                ]))
+            }
+            "focus_batch_apply" => {
+                let ids: Vec<String> = arg_str(args, "ids")?
+                    .split(',')
+                    .map(|i| i.trim().to_string())
+                    .filter(|i| !i.is_empty())
+                    .collect();
+                let (done, skipped) = self
+                    .api
+                    .focus_batch_apply(arg_str(args, "action")?, &ids, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("done", Json::Num(done as f64)),
+                        ("skipped", Json::Num(skipped as f64)),
+                        (
+                            "note",
+                            Json::s("archive/flag/snooze/mark-read only; never delete"),
+                        ),
+                    ]),
+                    "move messages back or unsnooze to undo",
+                )
+            }
+            "waiting_on_list" => {
+                let rows = self
+                    .api
+                    .waiting_on_list(opt_i64(args, "min_days")?.unwrap_or(3), now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(rows.len() as f64)),
+                    (
+                        "rows",
+                        Json::Arr(
+                            rows.iter()
+                                .take(50)
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("message_id", Json::s(&r.message_id)),
+                                        ("subject", Json::s(&r.subject)),
+                                        ("recipients", strs_json(&r.recipients)),
+                                        ("sent_days_ago", Json::Num(r.sent_days_ago as f64)),
+                                        ("nudge_draft", Json::s(&r.nudge_draft)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("no stored reply references it; nudge is text only, nothing sent"),
+                    ),
+                ]))
+            }
+            "attachment_audit" => {
+                let audit = self.api.attachment_audit(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&audit.summary())),
+                    ("risky", Json::Num(audit.risky as f64)),
+                    ("disguised", Json::Num(audit.disguised as f64)),
+                    ("large", Json::Num(audit.large as f64)),
+                    ("duplicate_groups", Json::Num(audit.duplicate_groups as f64)),
+                    (
+                        "rows",
+                        Json::Arr(
+                            audit
+                                .rows
+                                .iter()
+                                .take(50)
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("filename", Json::s(&r.filename)),
+                                        ("verdict", Json::s(r.verdict)),
+                                        ("detail", Json::s(&r.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("name/size verdicts; files never opened or deleted"),
+                    ),
+                ]))
+            }
+            "folder_forecast" => {
+                let rows = self.api.folder_forecast(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    (
+                        "folders",
+                        Json::Arr(
+                            rows.iter()
+                                .map(|f| {
+                                    Json::obj(vec![
+                                        ("folder", Json::s(&f.folder_name)),
+                                        ("summary", Json::s(&f.summary())),
+                                        ("bytes", Json::Num(f.bytes as f64)),
+                                        ("daily_growth_bytes", Json::Num(f.daily_growth_bytes)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("30-day extrapolation; quota ETA only when recorded"),
+                    ),
+                ]))
+            }
+            "carddav_status" => {
+                let config = self.api.carddav_status(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("configured", Json::Bool(config.is_some())),
+                    (
+                        "config",
+                        match &config {
+                            Some(c) => Json::obj(vec![
+                                ("server_url", Json::s(&c.server_url)),
+                                ("username", Json::s(&c.username)),
+                                ("collection_href", Json::s(&c.collection_href)),
+                                ("collection_name", Json::s(&c.collection_name)),
+                                (
+                                    "last_sync_unix",
+                                    c.last_sync_unix
+                                        .map(|t| Json::Num(t as f64))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                ("last_error", Json::s(&c.last_error)),
+                                (
+                                    "sync_token_stored",
+                                    Json::Bool(
+                                        crabby_mail::CardDavState::parse(&c.state)
+                                            .map(|st| !st.sync_token.is_empty())
+                                            .unwrap_or(false),
+                                    ),
+                                ),
+                                (
+                                    "synced_entries",
+                                    Json::Num(
+                                        crabby_mail::CardDavState::parse(&c.state)
+                                            .map(|st| st.entries.len())
+                                            .unwrap_or(0) as f64,
+                                    ),
+                                ),
+                            ]),
+                            None => Json::Null,
+                        },
+                    ),
+                    (
+                        "contacts",
+                        Json::Num(self.api.store.address_book.contacts.len() as f64),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "status only; no password is held or persisted, and live CardDAV sync stays in the GUI Contacts dialog",
+                        ),
+                    ),
+                ]))
+            }
+
+            "arc_verify" => {
+                let raw = arg_str(args, "raw_message")?.as_bytes().to_vec();
+                let mut records = std::collections::BTreeMap::new();
+                if args.get("txt_records").is_some() {
+                    for entry in str_arr(args, "txt_records")? {
+                        let Some((name, record)) = entry.split_once('=') else {
+                            return Err(BusError::InvalidInput {
+                                reason: "txt_records entries must be \"name=record\"".into(),
+                            });
+                        };
+                        records.insert(name.trim().to_ascii_lowercase(), record.trim().to_string());
+                    }
+                }
+                let fetch_dns = opt_bool(args, "fetch_dns", false)?;
+                let report = self
+                    .api
+                    .arc_verify(&raw, &records, fetch_dns, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("verdict", Json::s(report.verdict.as_str())),
+                    ("summary", Json::s(&report.summary)),
+                    (
+                        "instances",
+                        Json::Arr(
+                            report
+                                .instances
+                                .iter()
+                                .map(|i| {
+                                    Json::obj(vec![
+                                        ("instance", Json::Num(i.instance as f64)),
+                                        ("domain", Json::s(&i.domain)),
+                                        ("selector", Json::s(&i.selector)),
+                                        ("algorithm", Json::s(&i.algorithm)),
+                                        ("checked", Json::s(&i.checked)),
+                                        ("ok", Json::Bool(i.ok)),
+                                        ("detail", Json::s(&i.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("warnings", strs_json(&report.warnings)),
+                    (
+                        "note",
+                        Json::s(
+                            "cryptographic check over caller-supplied raw bytes; DNS is unauthenticated (no DNSSEC) and a pass does not make the sealer trustworthy",
+                        ),
+                    ),
+                ]))
+            }
+            "dkim_verify" => {
+                let raw = arg_str(args, "raw_message")?.as_bytes().to_vec();
+                let mut records = std::collections::BTreeMap::new();
+                if args.get("txt_records").is_some() {
+                    for entry in str_arr(args, "txt_records")? {
+                        let Some((name, record)) = entry.split_once('=') else {
+                            return Err(BusError::InvalidInput {
+                                reason: "txt_records entries must be \"name=record\"".into(),
+                            });
+                        };
+                        records.insert(name.trim().to_ascii_lowercase(), record.trim().to_string());
+                    }
+                }
+                let report = self
+                    .api
+                    .dkim_verify(&raw, &records, opt_bool(args, "fetch_dns", false)?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("verdict", Json::s(report.verdict.as_str())),
+                    ("summary", Json::s(&report.summary)),
+                    ("from_domain", Json::s(&report.from_domain)),
+                    (
+                        "signatures",
+                        Json::Arr(
+                            report
+                                .signatures
+                                .iter()
+                                .map(|sig| {
+                                    Json::obj(vec![
+                                        ("domain", Json::s(&sig.domain)),
+                                        ("selector", Json::s(&sig.selector)),
+                                        ("algorithm", Json::s(&sig.algorithm)),
+                                        ("identity", Json::s(&sig.identity)),
+                                        ("aligned_with_from", Json::Bool(sig.aligned_with_from)),
+                                        ("ok", Json::Bool(sig.ok)),
+                                        ("unverifiable", Json::Bool(sig.unverifiable)),
+                                        ("detail", Json::s(&sig.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("warnings", strs_json(&report.warnings)),
+                    (
+                        "note",
+                        Json::s(
+                            "cryptographic check over caller-supplied raw bytes; DNS is unauthenticated (no DNSSEC) and a pass does not make the sender trustworthy",
+                        ),
+                    ),
+                ]))
+            }
+            "tnef_inspect" => {
+                let data =
+                    crabby_mail::base64_decode(arg_str(args, "data_base64")?).ok_or_else(|| {
+                        BusError::InvalidInput {
+                            reason: "data_base64 is not valid base64".into(),
+                        }
+                    })?;
+                let decoded = self.api.tnef_inspect(&data, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&decoded.summary())),
+                    (
+                        "subject",
+                        decoded
+                            .subject
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "sender_name",
+                        decoded
+                            .sender_name
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "sender_email",
+                        decoded
+                            .sender_email
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("has_body_text", Json::Bool(decoded.body_text.is_some())),
+                    ("has_rtf_body", Json::Bool(decoded.body_rtf.is_some())),
+                    (
+                        "attachments",
+                        Json::Arr(
+                            decoded
+                                .attachments
+                                .iter()
+                                .map(|att| {
+                                    Json::obj(vec![
+                                        ("filename", Json::s(&att.filename)),
+                                        ("content_type", Json::s(&att.content_type)),
+                                        ("size_bytes", Json::Num(att.declared_size as f64)),
+                                        ("embedded", Json::Bool(att.embedded)),
+                                        ("hidden", Json::Bool(att.hidden)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("warnings", strs_json(&decoded.warnings)),
+                    (
+                        "note",
+                        Json::s("decoded in memory only; nothing imported, written, or executed"),
+                    ),
+                ]))
+            }
+            "smime_assess" => {
+                let der =
+                    crabby_mail::base64_decode(arg_str(args, "der_base64")?).ok_or_else(|| {
+                        BusError::InvalidInput {
+                            reason: "der_base64 is not valid base64".into(),
+                        }
+                    })?;
+                let detached = opt_str(args, "detached_content")?.map(|s| s.as_bytes());
+                let report = self
+                    .api
+                    .smime_assess(&der, detached, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("kind", Json::s(report.kind.as_str())),
+                    ("summary", Json::s(&report.summary)),
+                    ("signatures_verify", Json::Bool(report.signatures_verify())),
+                    (
+                        "encapsulated_content_type",
+                        Json::s(&report.encapsulated_content_type),
+                    ),
+                    (
+                        "certificates",
+                        Json::Arr(
+                            report
+                                .certificates
+                                .iter()
+                                .map(|cert| {
+                                    Json::obj(vec![
+                                        ("subject", Json::s(&cert.subject)),
+                                        ("issuer", Json::s(&cert.issuer)),
+                                        ("serial_hex", Json::s(&cert.serial_hex)),
+                                        ("key_algorithm", Json::s(&cert.key_algorithm)),
+                                        ("self_signed_name", Json::Bool(cert.self_signed_name)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "signers",
+                        Json::Arr(
+                            report
+                                .signers
+                                .iter()
+                                .map(|signer| {
+                                    Json::obj(vec![
+                                        ("subject", Json::s(&signer.subject)),
+                                        ("digest_algorithm", Json::s(&signer.digest_algorithm)),
+                                        (
+                                            "signature_algorithm",
+                                            Json::s(&signer.signature_algorithm),
+                                        ),
+                                        ("ok", Json::Bool(signer.ok)),
+                                        ("unverifiable", Json::Bool(signer.unverifiable)),
+                                        ("detail", Json::s(&signer.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "recipients",
+                        Json::Arr(
+                            report
+                                .recipients
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("kind", Json::s(&r.kind)),
+                                        ("detail", Json::s(&r.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("encryption_algorithm", Json::s(&report.encryption_algorithm)),
+                    ("warnings", strs_json(&report.warnings)),
+                    (
+                        "note",
+                        Json::s(
+                            "signature verification against embedded certificates only; chain not validated and a pass is not trust; encrypted data is never decrypted",
                         ),
                     ),
                 ]))
@@ -5058,6 +7801,92 @@ impl SemanticApp for MailApp {
                 }
                 Ok(Json::obj(vec![("unqueued", Json::Arr(unqueued))]))
             }
+            Some("remove_pgp_keys") => {
+                let fingerprints = str_arr(&token.payload, "fingerprints").unwrap_or_default();
+                let before = self.api.keyring.keys.len();
+                self.api
+                    .keyring
+                    .keys
+                    .retain(|k| !fingerprints.contains(&k.fingerprint_hex()));
+                let removed = before - self.api.keyring.keys.len();
+                if removed == 0 {
+                    return Err(BusError::Failed {
+                        reason: "imported OpenPGP keys are already gone".into(),
+                    });
+                }
+                Ok(Json::obj(vec![("removed_keys", Json::Num(removed as f64))]))
+            }
+            Some("restore_vacation_queue") => {
+                let previous = token.payload.get("previous").cloned().unwrap_or(Json::Null);
+                if matches!(previous, Json::Null) {
+                    let dropped = self.api.store.cancel_pending_vacation(&id);
+                    if dropped.is_none() {
+                        return Err(BusError::Failed {
+                            reason: "queued vacation reply is already gone".into(),
+                        });
+                    }
+                    Ok(Json::obj(vec![
+                        ("account_id", Json::s(id)),
+                        ("queued", Json::Bool(false)),
+                    ]))
+                } else {
+                    let vacation = crabby_mail::JmapVacation {
+                        enabled: previous
+                            .get("enabled")
+                            .and_then(Json::as_bool)
+                            .unwrap_or(false),
+                        from_date: previous
+                            .get("from_date")
+                            .and_then(Json::as_str)
+                            .map(str::to_string),
+                        to_date: previous
+                            .get("to_date")
+                            .and_then(Json::as_str)
+                            .map(str::to_string),
+                        subject: previous
+                            .get("subject")
+                            .and_then(Json::as_str)
+                            .map(str::to_string),
+                        text_body: previous
+                            .get("text_body")
+                            .and_then(Json::as_str)
+                            .map(str::to_string),
+                        html_body: None,
+                    };
+                    self.api.store.queue_vacation_response(&id, vacation, now);
+                    Ok(Json::obj(vec![
+                        ("account_id", Json::s(id)),
+                        ("queued", Json::Bool(true)),
+                    ]))
+                }
+            }
+            Some("delete_contact") => {
+                let deleted = self.api.delete_contact(&id, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("deleted", contact_json(&deleted))]))
+            }
+            Some("restore_contact") => {
+                let vcard = token
+                    .payload
+                    .get("vcard")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let (contacts, _report) = crabby_mail::parse_vcards(&vcard);
+                let Some(contact) = contacts.into_iter().next() else {
+                    return Err(BusError::Failed {
+                        reason: "contact snapshot is unreadable".into(),
+                    });
+                };
+                let id = contact.id.clone();
+                if self.api.store.address_book.contact(&id).is_some() {
+                    self.api
+                        .update_contact(contact, true, now)
+                        .map_err(classify)?;
+                } else {
+                    self.api.add_contact(contact, true, now).map_err(classify)?;
+                }
+                Ok(Json::obj(vec![("restored", Json::s(id))]))
+            }
             Some("cancel_deferral") => {
                 let kind = defer_kind(&token.payload)?;
                 let target_id = opt_str(&token.payload, "target_id")?.unwrap_or("");
@@ -5136,6 +7965,23 @@ impl CalendarApp {
         }
         key
     }
+}
+
+fn share_json(grant: &crabby_calendar::ShareGrant) -> Json {
+    Json::obj(vec![
+        ("calendar_id", Json::s(&grant.calendar_id)),
+        ("grantee", Json::s(&grant.grantee)),
+        ("permission", Json::s(grant.permission.name())),
+        ("permission_label", Json::s(grant.permission.label())),
+        ("granted_at_unix", Json::Num(grant.granted_at_unix as f64)),
+        (
+            "expires_at_unix",
+            grant
+                .expires_at_unix
+                .map(|e| Json::Num(e as f64))
+                .unwrap_or(Json::Null),
+        ),
+    ])
 }
 
 fn dt_json(dt: crabby_calendar::DateTime) -> Json {
@@ -5252,6 +8098,105 @@ fn attendee_arg(item: &Json) -> Result<crabby_calendar::AttendeeAvailability, Bu
         }
     }
     Ok(attendee)
+}
+
+fn task_json(t: &crabby_calendar::Task) -> Json {
+    Json::obj(vec![
+        ("uid", Json::s(&t.uid)),
+        ("calendar_id", Json::s(&t.calendar_id)),
+        ("summary", Json::s(&t.summary)),
+        ("description", Json::s(&t.description)),
+        ("location", Json::s(&t.location)),
+        ("status", Json::s(t.status.ics_name())),
+        ("priority", Json::Num(f64::from(t.priority))),
+        ("percent_complete", Json::Num(f64::from(t.percent_complete))),
+        ("due", t.due.map(dt_json).unwrap_or(Json::Null)),
+        ("due_all_day", Json::Bool(t.due_all_day)),
+        ("starts", t.starts.map(dt_json).unwrap_or(Json::Null)),
+        (
+            "completed_at",
+            t.completed_at.map(dt_json).unwrap_or(Json::Null),
+        ),
+        ("categories", strs_json(&t.categories)),
+        ("recurring", Json::Bool(t.recurrence.is_some())),
+    ])
+}
+
+fn journal_json(e: &crabby_calendar::JournalEntry) -> Json {
+    Json::obj(vec![
+        ("uid", Json::s(&e.uid)),
+        ("calendar_id", Json::s(&e.calendar_id)),
+        ("summary", Json::s(&e.summary)),
+        ("status", Json::s(e.status.ics_name())),
+        ("starts", e.starts.map(dt_json).unwrap_or(Json::Null)),
+        ("categories", strs_json(&e.categories)),
+        ("excerpt", Json::s(e.excerpt(160))),
+        ("word_count", Json::Num(e.word_count() as f64)),
+    ])
+}
+
+fn ooo_json(b: &crabby_calendar::OutOfOffice) -> Json {
+    Json::obj(vec![
+        ("start", dt_json(b.start)),
+        ("end", dt_json(b.end)),
+        ("message", Json::s(&b.message)),
+        (
+            "delegate",
+            b.delegate.as_ref().map(Json::s).unwrap_or(Json::Null),
+        ),
+        (
+            "policy",
+            Json::s(match b.policy {
+                crabby_calendar::OooDeclinePolicy::DeclineNew => "decline-new",
+                crabby_calendar::OooDeclinePolicy::DeclineAll => "decline-all",
+                crabby_calendar::OooDeclinePolicy::NotifyOnly => "notify-only",
+            }),
+        ),
+    ])
+}
+
+fn focus_json(w: &crabby_calendar::FocusWindow) -> Json {
+    Json::obj(vec![
+        (
+            "weekdays",
+            Json::Arr(
+                w.weekdays
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, on)| **on)
+                    .map(|(i, _)| Json::Num(i as f64))
+                    .collect(),
+            ),
+        ),
+        ("start_minute", Json::Num(f64::from(w.start_minute))),
+        ("end_minute", Json::Num(f64::from(w.end_minute))),
+        ("label", Json::s(&w.label)),
+    ])
+}
+
+fn location_from_args(args: &Json) -> Result<crabby_calendar::WorkingLocation, BusError> {
+    match opt_str(args, "location")?.unwrap_or("office") {
+        "home" => Ok(crabby_calendar::WorkingLocation::Home),
+        "office" => Ok(crabby_calendar::WorkingLocation::Office),
+        "off" => Ok(crabby_calendar::WorkingLocation::Off),
+        "custom" => Ok(crabby_calendar::WorkingLocation::Custom(
+            opt_str(args, "custom_name")?
+                .unwrap_or("Custom")
+                .to_string(),
+        )),
+        other => Err(BusError::InvalidInput {
+            reason: format!("location must be home, office, off, or custom (got {other:?})"),
+        }),
+    }
+}
+
+fn location_payload(loc: &crabby_calendar::WorkingLocation) -> (String, String) {
+    match loc {
+        crabby_calendar::WorkingLocation::Home => ("home".into(), String::new()),
+        crabby_calendar::WorkingLocation::Office => ("office".into(), String::new()),
+        crabby_calendar::WorkingLocation::Off => ("off".into(), String::new()),
+        crabby_calendar::WorkingLocation::Custom(name) => ("custom".into(), name.clone()),
+    }
 }
 
 impl SemanticApp for CalendarApp {
@@ -5473,6 +8418,36 @@ impl SemanticApp for CalendarApp {
                         ("reminder_minutes", "array", false),
                     ],
                 ),
+                // Leap-25 sharing/delegation + free-busy:
+                // list/export are sensitive reads (grantee
+                // addresses, busy spans); grant/revoke are
+                // confirmation-gated local mutations (no
+                // server ACL changes; undo restores).
+                verb("list_shares", false, &[]),
+                verb(
+                    "grant_share",
+                    true,
+                    &[
+                        ("calendar_id", "string", true),
+                        ("grantee", "string", true),
+                        ("permission", "string", true),
+                        ("expires_at_unix", "integer", false),
+                    ],
+                ),
+                verb(
+                    "revoke_share",
+                    true,
+                    &[("calendar_id", "string", true), ("grantee", "string", true)],
+                ),
+                verb(
+                    "export_freebusy",
+                    false,
+                    &[
+                        ("owner", "string", true),
+                        ("start_unix", "integer", true),
+                        ("end_unix", "integer", true),
+                    ],
+                ),
                 // Presence reads: sensitive (location, OOO,
                 // meeting titles); instants read as UTC.
                 verb(
@@ -5490,6 +8465,404 @@ impl SemanticApp for CalendarApp {
                 ),
                 verb("presence_ooo_conflicts", false, &[]),
                 verb("presence_next_up", false, &[("at_unix", "integer", false)]),
+                // Leap-27 presence publishing gates: preview
+                // is a sensitive read; export is destructive-
+                // class (confirmation) and sends nothing.
+                verb(
+                    "presence_publish_preview",
+                    false,
+                    &[
+                        ("audience", "string", false),
+                        ("enabled", "boolean", false),
+                        ("include_location", "boolean", false),
+                        ("include_focus", "boolean", false),
+                        ("include_ooo", "boolean", false),
+                        ("include_freebusy", "boolean", false),
+                        ("horizon_days", "integer", false),
+                        ("date_unix", "integer", false),
+                    ],
+                ),
+                destructive(
+                    "presence_publish_export",
+                    &[
+                        ("audience", "string", false),
+                        ("enabled", "boolean", false),
+                        ("include_location", "boolean", false),
+                        ("include_focus", "boolean", false),
+                        ("include_ooo", "boolean", false),
+                        ("include_freebusy", "boolean", false),
+                        ("horizon_days", "integer", false),
+                        ("date_unix", "integer", false),
+                    ],
+                ),
+                // Leap-28 CalDAV scheduling parses/plans and
+                // WebCal subscriptions. Add/remove confirm
+                // (destructive class); nothing is fetched or
+                // sent by these verbs.
+                verb(
+                    "schedule_discovery_parse",
+                    false,
+                    &[
+                        ("xml", "string", true),
+                        ("base_url", "string", true),
+                        ("dav_options", "string", false),
+                    ],
+                ),
+                verb("schedule_response_parse", false, &[("xml", "string", true)]),
+                verb(
+                    "freebusy_query_plan",
+                    false,
+                    &[
+                        ("organizer", "string", true),
+                        ("attendees", "array", true),
+                        ("start_unix", "integer", true),
+                        ("end_unix", "integer", true),
+                    ],
+                ),
+                verb("webcal_subscriptions", false, &[]),
+                destructive(
+                    "add_webcal_subscription",
+                    &[("name", "string", false), ("url", "string", true)],
+                ),
+                destructive(
+                    "remove_webcal_subscription",
+                    &[("calendar_id", "string", true)],
+                ),
+                // Leap-29 timezone conversion / VTIMEZONE
+                // generation (readonly), conflict assessment
+                // and import classification (sensitive reads;
+                // plan/classify only, nothing mutated).
+                verb(
+                    "timezone_convert",
+                    false,
+                    &[
+                        ("zone_id", "string", true),
+                        ("unix", "integer", true),
+                        ("direction", "string", true),
+                        ("gap_policy", "string", false),
+                        ("overlap_policy", "string", false),
+                    ],
+                ),
+                verb("vtimezone_generate", false, &[("zone_id", "string", true)]),
+                verb(
+                    "conflict_assess",
+                    false,
+                    &[
+                        ("calendar_id", "string", false),
+                        ("title", "string", false),
+                        ("start_unix", "integer", true),
+                        ("end_unix", "integer", true),
+                        ("all_day", "boolean", false),
+                        ("busy", "boolean", false),
+                        ("attendees", "array", false),
+                    ],
+                ),
+                verb("import_classify", false, &[("ics_text", "string", true)]),
+                // Leap-30 polls/templates/scope.
+                verb("poll_list", false, &[]),
+                verb(
+                    "poll_assess",
+                    false,
+                    &[("id", "string", true), ("zone_id", "string", false)],
+                ),
+                destructive(
+                    "poll_finalize",
+                    &[
+                        ("id", "string", true),
+                        ("slot_id", "string", true),
+                        ("calendar_id", "string", false),
+                    ],
+                ),
+                verb("template_list", false, &[]),
+                verb(
+                    "template_apply_plan",
+                    false,
+                    &[("id", "string", true), ("start_unix", "integer", true)],
+                ),
+                verb(
+                    "occurrence_scope_plan",
+                    false,
+                    &[
+                        ("series_id", "string", true),
+                        ("occurrence_unix", "integer", true),
+                        ("scope", "string", true),
+                        ("delete", "boolean", false),
+                    ],
+                ),
+                // Leap-31 categories/work-hours/agenda (assess/plan).
+                verb("category_list", false, &[]),
+                verb(
+                    "working_hours_assess",
+                    false,
+                    &[
+                        ("from_unix", "integer", false),
+                        ("to_unix", "integer", false),
+                    ],
+                ),
+                verb(
+                    "ooo_plan",
+                    false,
+                    &[("index", "integer", false), ("template", "string", false)],
+                ),
+                verb(
+                    "travel_assess",
+                    false,
+                    &[
+                        ("before_minutes", "integer", false),
+                        ("after_minutes", "integer", false),
+                        ("from_unix", "integer", false),
+                        ("to_unix", "integer", false),
+                    ],
+                ),
+                verb(
+                    "agenda_assess",
+                    false,
+                    &[("from_unix", "integer", false), ("days", "integer", false)],
+                ),
+                verb(
+                    "agenda_export_plan",
+                    false,
+                    &[
+                        ("from_unix", "integer", false),
+                        ("days", "integer", false),
+                        ("format", "string", false),
+                    ],
+                ),
+                verb(
+                    "birthday_plan",
+                    false,
+                    &[
+                        ("contacts", "array", true),
+                        ("calendar_id", "string", false),
+                        ("from_unix", "integer", false),
+                    ],
+                ),
+                // Leap-32 resources/sharing/year.
+                verb("resource_list", false, &[]),
+                verb(
+                    "resource_assess",
+                    false,
+                    &[
+                        ("resource_id", "string", true),
+                        ("from_unix", "integer", false),
+                        ("to_unix", "integer", false),
+                    ],
+                ),
+                verb(
+                    "resource_book_plan",
+                    false,
+                    &[
+                        ("resource_id", "string", true),
+                        ("event_id", "string", true),
+                        ("from_unix", "integer", true),
+                        ("to_unix", "integer", true),
+                        ("attendees", "integer", false),
+                    ],
+                ),
+                destructive(
+                    "resource_book_apply",
+                    &[
+                        ("resource_id", "string", true),
+                        ("event_id", "string", true),
+                        ("from_unix", "integer", true),
+                        ("to_unix", "integer", true),
+                        ("force", "boolean", false),
+                    ],
+                ),
+                verb("sharing_assess", false, &[("calendar_id", "string", false)]),
+                verb(
+                    "sharing_plan",
+                    false,
+                    &[
+                        ("calendar_id", "string", true),
+                        ("address", "string", true),
+                        ("share_role", "string", false),
+                    ],
+                ),
+                destructive(
+                    "sharing_apply",
+                    &[
+                        ("calendar_id", "string", true),
+                        ("address", "string", true),
+                        ("share_role", "string", false),
+                        ("act_on_behalf", "boolean", false),
+                    ],
+                ),
+                verb(
+                    "year_heatmap_assess",
+                    false,
+                    &[("year", "integer", false), ("category", "string", false)],
+                ),
+                // Leap-33 picker/invitee/attach/search/planner/travel/escalation.
+                verb(
+                    "booking_picker_plan",
+                    false,
+                    &[
+                        ("event_id", "string", true),
+                        ("resource_id", "string", true),
+                    ],
+                ),
+                destructive(
+                    "invitee_create",
+                    &[
+                        ("calendar_id", "string", false),
+                        ("address", "string", true),
+                        ("share_role", "string", false),
+                    ],
+                ),
+                verb(
+                    "event_attachment_list",
+                    false,
+                    &[("event_id", "string", true)],
+                ),
+                destructive(
+                    "event_attachment_add",
+                    &[
+                        ("event_id", "string", true),
+                        ("name", "string", true),
+                        ("reference", "string", true),
+                    ],
+                ),
+                verb(
+                    "event_search_filter",
+                    false,
+                    &[
+                        ("text", "string", false),
+                        ("attendee", "string", false),
+                        ("location", "string", false),
+                        ("category", "string", false),
+                    ],
+                ),
+                verb(
+                    "planner_move_plan",
+                    false,
+                    &[("event_id", "string", true), ("minutes", "integer", false)],
+                ),
+                destructive(
+                    "planner_move_apply",
+                    &[
+                        ("event_id", "string", true),
+                        ("minutes", "integer", false),
+                        ("force", "boolean", false),
+                    ],
+                ),
+                verb(
+                    "travel_dual_zone",
+                    false,
+                    &[
+                        ("event_id", "string", true),
+                        ("home_zone", "string", false),
+                        ("travel_zone", "string", false),
+                    ],
+                ),
+                verb("reminder_escalation_list", false, &[]),
+                destructive(
+                    "reminder_escalation_apply",
+                    &[
+                        ("event_id", "string", true),
+                        ("minutes_before", "integer", false),
+                        ("action", "string", false),
+                    ],
+                ),
+                // Leap-34 load/focus/RSVP/alternatives/series.
+                verb("meeting_load", false, &[("days", "integer", false)]),
+                verb(
+                    "focus_blocks",
+                    false,
+                    &[
+                        ("days", "integer", false),
+                        ("min_minutes", "integer", false),
+                    ],
+                ),
+                destructive(
+                    "focus_block_apply",
+                    &[
+                        ("calendar_id", "string", true),
+                        ("start_unix", "integer", true),
+                        ("minutes", "integer", false),
+                    ],
+                ),
+                verb("rsvp_tracker", false, &[("days", "integer", false)]),
+                verb(
+                    "conflict_alternatives",
+                    false,
+                    &[
+                        ("desired_unix", "integer", true),
+                        ("duration_minutes", "integer", false),
+                    ],
+                ),
+                verb("series_health", false, &[]),
+                // Leap-26 tasks / journal / presence mutations.
+                verb("list_tasks", false, &[("at_unix", "integer", false)]),
+                verb(
+                    "add_task",
+                    true,
+                    &[
+                        ("calendar_id", "string", true),
+                        ("summary", "string", true),
+                        ("description", "string", false),
+                        ("due_unix", "integer", false),
+                        ("priority", "integer", false),
+                    ],
+                ),
+                verb(
+                    "complete_task",
+                    true,
+                    &[
+                        ("uid", "string", true),
+                        ("completed", "boolean", false),
+                        ("at_unix", "integer", false),
+                    ],
+                ),
+                destructive("delete_task", &[("uid", "string", true)]),
+                verb(
+                    "add_journal_entry",
+                    true,
+                    &[
+                        ("calendar_id", "string", true),
+                        ("summary", "string", true),
+                        ("body", "string", false),
+                        ("starts_unix", "integer", false),
+                    ],
+                ),
+                verb(
+                    "publish_journal_entry",
+                    true,
+                    &[("uid", "string", true), ("at_unix", "integer", false)],
+                ),
+                destructive("delete_journal_entry", &[("uid", "string", true)]),
+                verb(
+                    "presence_set_location",
+                    true,
+                    &[
+                        ("date_unix", "integer", false),
+                        ("location", "string", true),
+                        ("custom_name", "string", false),
+                    ],
+                ),
+                verb(
+                    "presence_add_ooo",
+                    true,
+                    &[
+                        ("start_unix", "integer", true),
+                        ("end_unix", "integer", true),
+                        ("message", "string", false),
+                        ("delegate", "string", false),
+                        ("policy", "string", false),
+                    ],
+                ),
+                destructive("presence_remove_ooo", &[("index", "integer", true)]),
+                verb(
+                    "presence_add_focus",
+                    true,
+                    &[
+                        ("weekdays", "array", false),
+                        ("start_minute", "integer", false),
+                        ("end_minute", "integer", false),
+                        ("label", "string", false),
+                    ],
+                ),
+                destructive("presence_remove_focus", &[("index", "integer", true)]),
                 verb(
                     "upcoming_reminders",
                     false,
@@ -6752,10 +10125,7 @@ impl SemanticApp for CalendarApp {
                         .api
                         .plan_series_split(&event_id, split_at, &new_id, &edit, now)
                         .map_err(classify)?;
-                    let mut fields = match plan_json(&plan) {
-                        Json::Obj(fields) => fields,
-                        _ => Default::default(),
-                    };
+                    let mut fields = plan_json(&plan).into_obj().unwrap_or_default();
                     fields.insert(
                         "note".to_string(),
                         Json::s(
@@ -6768,16 +10138,153 @@ impl SemanticApp for CalendarApp {
                         .api
                         .split_series(&event_id, split_at, &new_id, edit, confirmed, now)
                         .map_err(classify)?;
-                    let mut fields = match plan_json(&split.plan) {
-                        Json::Obj(fields) => fields,
-                        _ => Default::default(),
-                    };
+                    let mut fields = plan_json(&split.plan).into_obj().unwrap_or_default();
                     fields.insert("new_series_uid".to_string(), Json::s(&split.new_series_uid));
                     ok_mutated(
                         Json::Obj(fields),
                         "undo by deleting the new series and restoring the original rule",
                     )
                 }
+            }
+            "list_shares" => {
+                let shares = self.api.list_shares(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(shares.len() as f64)),
+                    ("grants", Json::Arr(shares.iter().map(share_json).collect())),
+                    (
+                        "note",
+                        Json::s("local grants only; no server ACL is changed by grant/revoke"),
+                    ),
+                ]))
+            }
+            "grant_share" => {
+                let calendar_id = arg_str(args, "calendar_id")?.to_string();
+                let grantee = arg_str(args, "grantee")?.to_string();
+                let permission =
+                    crabby_calendar::SharePermission::parse(arg_str(args, "permission")?)
+                        .ok_or_else(|| BusError::Failed {
+                            reason: "permission must be freebusy, viewer, or editor".into(),
+                        })?;
+                let previous = self
+                    .api
+                    .grant_share(
+                        &calendar_id,
+                        &grantee,
+                        permission,
+                        opt_i64(args, "expires_at_unix")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                let current = self
+                    .api
+                    .shares
+                    .grants()
+                    .iter()
+                    .find(|g| {
+                        g.calendar_id == calendar_id
+                            && g.grantee.eq_ignore_ascii_case(grantee.trim())
+                    })
+                    .cloned();
+                ok_undoable(
+                    Json::obj(vec![
+                        (
+                            "grant",
+                            current.as_ref().map(share_json).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "previous",
+                            previous.as_ref().map(share_json).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "note",
+                            Json::s("local grant recorded; no server permission changed"),
+                        ),
+                    ]),
+                    format!("Restore previous share for {grantee}"),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_share")),
+                        ("calendar_id", Json::s(calendar_id)),
+                        ("grantee", Json::s(grantee)),
+                        (
+                            "permission",
+                            previous
+                                .as_ref()
+                                .map(|g| Json::s(g.permission.name()))
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "expires_at_unix",
+                            previous
+                                .as_ref()
+                                .and_then(|g| g.expires_at_unix)
+                                .map(|e| Json::Num(e as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "granted_at_unix",
+                            previous
+                                .as_ref()
+                                .map(|g| Json::Num(g.granted_at_unix as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                    ]),
+                )
+            }
+            "revoke_share" => {
+                let calendar_id = arg_str(args, "calendar_id")?.to_string();
+                let grantee = arg_str(args, "grantee")?.to_string();
+                let revoked = self
+                    .api
+                    .revoke_share(&calendar_id, &grantee, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![
+                        ("revoked", share_json(&revoked)),
+                        (
+                            "note",
+                            Json::s("local grant revoked; no server permission changed"),
+                        ),
+                    ]),
+                    format!("Restore share for {grantee}"),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_share")),
+                        ("calendar_id", Json::s(calendar_id)),
+                        ("grantee", Json::s(grantee)),
+                        ("permission", Json::s(revoked.permission.name())),
+                        (
+                            "expires_at_unix",
+                            revoked
+                                .expires_at_unix
+                                .map(|e| Json::Num(e as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                        ("granted_at_unix", Json::Num(revoked.granted_at_unix as f64)),
+                    ]),
+                )
+            }
+            "export_freebusy" => {
+                let start =
+                    crabby_calendar::DateTime::from_epoch_seconds_utc(arg_i64(args, "start_unix")?);
+                let end =
+                    crabby_calendar::DateTime::from_epoch_seconds_utc(arg_i64(args, "end_unix")?);
+                let document = self
+                    .api
+                    .export_freebusy(
+                        arg_str(args, "owner")?,
+                        start,
+                        end,
+                        crabby_calendar::DateTime::from_epoch_seconds_utc(now),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("ics", Json::s(&document)),
+                    (
+                        "note",
+                        Json::s("VFREEBUSY busy spans only; no event titles"),
+                    ),
+                ]))
             }
             "presence_day_brief" => {
                 let date = crabby_calendar::DateTime::from_epoch_seconds_utc(
@@ -6822,6 +10329,1337 @@ impl SemanticApp for CalendarApp {
                     ),
                     ("focus_minutes", Json::Num(brief.focus_minutes as f64)),
                     ("summary", Json::s(&brief.summary)),
+                ]))
+            }
+
+            "presence_publish_preview" => {
+                let policy = presence_publish_policy(args)?;
+                let date = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    opt_i64(args, "date_unix")?.unwrap_or(now),
+                )
+                .date;
+                let plan = self
+                    .api
+                    .presence_publish_preview(&policy, date, "", now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("audience", Json::s(&plan.audience)),
+                    ("publishable", Json::Bool(plan.publishable())),
+                    ("summary", Json::s(plan.summary())),
+                    ("preview_lines", strs_json(&plan.preview_lines)),
+                    ("refusals", strs_json(&plan.refusals)),
+                    ("warnings", strs_json(&plan.warnings)),
+                    (
+                        "note",
+                        Json::s(
+                            "preview only; nothing is sent or exported, and custom location names never leave",
+                        ),
+                    ),
+                ]))
+            }
+            "presence_publish_export" => {
+                let policy = presence_publish_policy(args)?;
+                let date = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    opt_i64(args, "date_unix")?.unwrap_or(now),
+                )
+                .date;
+                let payload = self
+                    .api
+                    .presence_publish_export(&policy, date, "", confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("ics", Json::s(&payload)),
+                        (
+                            "note",
+                            Json::s(
+                                "gated presence payload; share the file yourself - nothing was sent",
+                            ),
+                        ),
+                    ]),
+                    "presence payload exported (nothing sent)",
+                )
+            }
+            "schedule_discovery_parse" => {
+                let discovery = self
+                    .api
+                    .schedule_discovery_parse(
+                        arg_str(args, "xml")?,
+                        arg_str(args, "base_url")?,
+                        opt_str(args, "dav_options")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&discovery.summary())),
+                    (
+                        "supports_scheduling",
+                        Json::Bool(discovery.supports_scheduling()),
+                    ),
+                    (
+                        "inbox_url",
+                        discovery
+                            .inbox_url
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "outbox_url",
+                        discovery
+                            .outbox_url
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "default_calendar_url",
+                        discovery
+                            .default_calendar_url
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("user_addresses", strs_json(&discovery.user_addresses)),
+                    ("auto_schedule", Json::Bool(discovery.auto_schedule)),
+                    ("warnings", strs_json(&discovery.warnings)),
+                ]))
+            }
+            "schedule_response_parse" => {
+                let response = self
+                    .api
+                    .schedule_response_parse(arg_str(args, "xml")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&response.summary())),
+                    ("all_succeeded", Json::Bool(response.all_succeeded())),
+                    (
+                        "recipients",
+                        Json::Arr(
+                            response
+                                .recipients
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("recipient", Json::s(&r.recipient)),
+                                        ("request_status", Json::s(&r.request_status)),
+                                        ("success", Json::Bool(r.success)),
+                                        ("busy_periods", Json::Num(r.busy_periods.len() as f64)),
+                                        ("detail", Json::s(&r.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("warnings", strs_json(&response.warnings)),
+                ]))
+            }
+            "freebusy_query_plan" => {
+                let attendees = str_arr(args, "attendees")?;
+                let ics = self
+                    .api
+                    .freebusy_query_plan(
+                        arg_str(args, "organizer")?,
+                        &attendees,
+                        crabby_calendar::DateTime::from_epoch_seconds_utc(arg_i64(
+                            args,
+                            "start_unix",
+                        )?),
+                        crabby_calendar::DateTime::from_epoch_seconds_utc(arg_i64(
+                            args, "end_unix",
+                        )?),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("ics", Json::s(&ics)),
+                    (
+                        "note",
+                        Json::s("plan only; nothing sent and no server contacted"),
+                    ),
+                ]))
+            }
+            "webcal_subscriptions" => {
+                let subs = self.api.webcal_subscriptions(now).map_err(classify)?;
+                ok_read(Json::obj(vec![(
+                    "subscriptions",
+                    Json::Arr(
+                        subs.iter()
+                            .map(|sub| {
+                                Json::obj(vec![
+                                    ("calendar_id", Json::s(&sub.calendar_id)),
+                                    ("name", Json::s(&sub.name)),
+                                    ("url", Json::s(&sub.url)),
+                                    ("refresh_secs", Json::Num(sub.refresh_secs as f64)),
+                                    (
+                                        "last_sync_unix",
+                                        sub.last_sync_unix
+                                            .map(|v| Json::Num(v as f64))
+                                            .unwrap_or(Json::Null),
+                                    ),
+                                    ("due", Json::Bool(sub.due(now))),
+                                    ("event_count", Json::Num(sub.event_count as f64)),
+                                    ("last_error", Json::s(&sub.last_error)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "add_webcal_subscription" => {
+                let sub = self
+                    .api
+                    .add_webcal_subscription(
+                        opt_str(args, "name")?.unwrap_or_default(),
+                        arg_str(args, "url")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("calendar_id", Json::s(&sub.calendar_id)),
+                        ("url", Json::s(&sub.url)),
+                        (
+                            "note",
+                            Json::s(
+                                "subscription recorded; feed fetch runs in the GUI refresh path",
+                            ),
+                        ),
+                    ]),
+                    "webcal subscription added (fetch pending)",
+                )
+            }
+            "remove_webcal_subscription" => {
+                self.api
+                    .remove_webcal_subscription(arg_str(args, "calendar_id")?, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![(
+                        "note",
+                        Json::s("subscription, its calendar and events removed"),
+                    )]),
+                    "webcal subscription removed",
+                )
+            }
+            "timezone_convert" => {
+                let (converted, label) = self
+                    .api
+                    .timezone_convert(
+                        arg_str(args, "zone_id")?,
+                        arg_i64(args, "unix")?,
+                        arg_str(args, "direction")?,
+                        opt_str(args, "gap_policy")?.unwrap_or_default(),
+                        opt_str(args, "overlap_policy")?.unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    (
+                        "converted_unix",
+                        Json::Num(converted.epoch_seconds_as_utc() as f64),
+                    ),
+                    ("converted_iso", Json::s(&converted.iso())),
+                    ("label", Json::s(&label)),
+                    (
+                        "note",
+                        Json::s("embedded civil rules; no tz-authority fetch"),
+                    ),
+                ]))
+            }
+            "vtimezone_generate" => {
+                let text = self
+                    .api
+                    .vtimezone_generate(arg_str(args, "zone_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("vtimezone", Json::s(&text)),
+                    ("note", Json::s("current civil rules projected from 1970")),
+                ]))
+            }
+            "conflict_assess" => {
+                let attendees = if args.get("attendees").is_some() {
+                    str_arr(args, "attendees")?
+                } else {
+                    Vec::new()
+                };
+                let assessment = self
+                    .api
+                    .conflict_assess(
+                        opt_str(args, "calendar_id")?.unwrap_or_default(),
+                        opt_str(args, "title")?.unwrap_or_default(),
+                        arg_i64(args, "start_unix")?,
+                        arg_i64(args, "end_unix")?,
+                        opt_bool(args, "all_day", false)?,
+                        opt_bool(args, "busy", true)?,
+                        &attendees,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("banner", Json::s(&assessment.banner())),
+                    ("has_conflicts", Json::Bool(assessment.has_conflicts())),
+                    (
+                        "conflicts",
+                        Json::Arr(
+                            assessment
+                                .conflicts
+                                .iter()
+                                .map(|hit| {
+                                    Json::obj(vec![
+                                        ("title", Json::s(&hit.title)),
+                                        (
+                                            "start_unix",
+                                            Json::Num(hit.start.epoch_seconds_as_utc() as f64),
+                                        ),
+                                        (
+                                            "end_unix",
+                                            Json::Num(hit.end.epoch_seconds_as_utc() as f64),
+                                        ),
+                                        ("overlap_minutes", Json::Num(hit.overlap_minutes as f64)),
+                                        ("all_day", Json::Bool(hit.all_day)),
+                                        ("tentative", Json::Bool(hit.tentative)),
+                                        ("shared_attendees", strs_json(&hit.shared_attendees)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "suggestions",
+                        Json::Arr(
+                            assessment
+                                .suggestions
+                                .iter()
+                                .map(|slot| {
+                                    Json::obj(vec![
+                                        (
+                                            "start_unix",
+                                            Json::Num(slot.start.epoch_seconds_as_utc() as f64),
+                                        ),
+                                        (
+                                            "end_unix",
+                                            Json::Num(slot.end.epoch_seconds_as_utc() as f64),
+                                        ),
+                                        (
+                                            "displacement_minutes",
+                                            Json::Num(slot.displacement_minutes as f64),
+                                        ),
+                                        ("same_day", Json::Bool(slot.same_day)),
+                                        ("rationale", Json::s(&slot.rationale)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s(&assessment.note)),
+                ]))
+            }
+            "import_classify" => {
+                let preview = self
+                    .api
+                    .import_classify(arg_str(args, "ics_text")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&preview.summary())),
+                    ("new_count", Json::Num(preview.new_count as f64)),
+                    ("duplicate_count", Json::Num(preview.duplicate_count as f64)),
+                    ("updated_count", Json::Num(preview.updated_count as f64)),
+                    (
+                        "conflicting_count",
+                        Json::Num(preview.conflicting_count as f64),
+                    ),
+                    ("truncated", Json::Bool(preview.truncated)),
+                    (
+                        "items",
+                        Json::Arr(
+                            preview
+                                .items
+                                .iter()
+                                .map(|item| {
+                                    Json::obj(vec![
+                                        ("uid", Json::s(&item.uid)),
+                                        ("title", Json::s(&item.title)),
+                                        ("class", Json::s(item.class.as_str())),
+                                        ("choice", Json::s(item.choice.as_str())),
+                                        ("detail", Json::s(&item.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("classify only; applying stays in the GUI import preview"),
+                    ),
+                ]))
+            }
+
+            "poll_list" => {
+                let polls = self.api.poll_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(polls.len() as f64)),
+                    (
+                        "polls",
+                        Json::Arr(
+                            polls
+                                .iter()
+                                .map(|pl| {
+                                    Json::obj(vec![
+                                        ("id", Json::s(&pl.id)),
+                                        ("summary", Json::s(&pl.summary())),
+                                        ("status", Json::s(pl.status.as_str())),
+                                        ("slots", Json::Num(pl.slots.len() as f64)),
+                                        ("invitees", Json::Num(pl.invitees.len() as f64)),
+                                        ("votes", Json::Num(pl.votes.len() as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("local polls only; nothing sent")),
+                ]))
+            }
+            "poll_assess" => {
+                let (poll, tally, slots, reminders) = self
+                    .api
+                    .poll_assess(
+                        arg_str(args, "id")?,
+                        opt_str(args, "zone_id")?.unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&poll.summary())),
+                    ("status", Json::s(poll.status.as_str())),
+                    (
+                        "best_slot_id",
+                        poll.best_slot()
+                            .map(|s| Json::s(&s.id))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("slots_display", strs_json(&slots)),
+                    ("reminder_plan", strs_json(&reminders)),
+                    (
+                        "tally",
+                        Json::Arr(
+                            tally
+                                .iter()
+                                .map(|t| {
+                                    Json::obj(vec![
+                                        ("slot_id", Json::s(&t.slot_id)),
+                                        ("rank", Json::Num(t.rank as f64)),
+                                        ("score", Json::Num(t.score as f64)),
+                                        ("yes", Json::Num(t.yes as f64)),
+                                        ("if_needed", Json::Num(t.if_needed as f64)),
+                                        ("no", Json::Num(t.no as f64)),
+                                        ("missing", Json::Num(t.missing as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("assess/plan only; nothing sent")),
+                ]))
+            }
+            "poll_finalize" => {
+                let ev = self
+                    .api
+                    .poll_finalize(
+                        arg_str(args, "id")?,
+                        arg_str(args, "slot_id")?,
+                        opt_str(args, "calendar_id")?.unwrap_or_default(),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(Json::obj(vec![
+                    ("event_id", Json::s(&ev.id)),
+                    ("title", Json::s(&ev.title)),
+                    ("start_unix", Json::Num(ev.start.epoch_seconds_as_utc() as f64)),
+                    ("end_unix", Json::Num(ev.end.epoch_seconds_as_utc() as f64)),
+                    ("note", Json::s("poll finalized into a real event; invitations not sent automatically")),
+                ]), "delete the created event and reopen the poll manually to undo")
+            }
+            "template_list" => {
+                let templates = self.api.template_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(templates.len() as f64)),
+                    (
+                        "templates",
+                        Json::Arr(
+                            templates
+                                .iter()
+                                .map(|tp| {
+                                    Json::obj(vec![
+                                        ("id", Json::s(&tp.id)),
+                                        ("summary", Json::s(&tp.summary())),
+                                        ("duration_minutes", Json::Num(tp.duration_minutes as f64)),
+                                        (
+                                            "recurrence_freq",
+                                            tp.recurrence_freq
+                                                .as_deref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]))
+            }
+            "template_apply_plan" => {
+                let ev = self
+                    .api
+                    .template_apply_plan(arg_str(args, "id")?, arg_i64(args, "start_unix")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("title", Json::s(&ev.title)),
+                    ("location", Json::s(&ev.location)),
+                    (
+                        "start_unix",
+                        Json::Num(ev.start.epoch_seconds_as_utc() as f64),
+                    ),
+                    ("end_unix", Json::Num(ev.end.epoch_seconds_as_utc() as f64)),
+                    ("attendees", strs_json(&ev.attendees)),
+                    ("categories", strs_json(&ev.categories)),
+                    ("recurring", Json::Bool(ev.recurrence.is_some())),
+                    ("note", Json::s("apply-plan only; nothing created")),
+                ]))
+            }
+            "occurrence_scope_plan" => {
+                let plan = self
+                    .api
+                    .occurrence_scope_plan(
+                        arg_str(args, "series_id")?,
+                        arg_i64(args, "occurrence_unix")?,
+                        arg_str(args, "scope")?,
+                        opt_bool(args, "delete", false)?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("scope", Json::s(plan.scope.as_str())),
+                    ("lines", strs_json(&plan.lines)),
+                    ("requires_confirm", Json::Bool(plan.requires_confirm)),
+                    ("note", Json::s("plan only; apply is always-confirm in the GUI and is not exposed as an agent verb")),
+                ]))
+            }
+            "category_list" => {
+                let book = self.api.category_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&book.summary())),
+                    (
+                        "categories",
+                        Json::Arr(
+                            book.categories
+                                .iter()
+                                .map(|c| {
+                                    Json::obj(vec![
+                                        ("id", Json::s(&c.id)),
+                                        ("name", Json::s(&c.name)),
+                                        ("color_hex", Json::s(&c.color_hex)),
+                                        ("summary", Json::s(&c.summary())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "sets",
+                        Json::Arr(
+                            book.sets
+                                .iter()
+                                .map(|s| {
+                                    Json::obj(vec![
+                                        ("id", Json::s(&s.id)),
+                                        ("name", Json::s(&s.name)),
+                                        ("calendar_ids", strs_json(&s.calendar_ids)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "active_set_id",
+                        book.active_set_id
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("colorblind_palette", Json::Bool(book.colorblind_palette)),
+                    ("filter", strs_json(&book.filter)),
+                ]))
+            }
+            "working_hours_assess" => {
+                let outside = self
+                    .api
+                    .working_hours_assess(
+                        opt_i64(args, "from_unix")?.unwrap_or(now),
+                        opt_i64(args, "to_unix")?.unwrap_or(now + 7 * 86_400),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("outside_count", Json::Num(outside.len() as f64)),
+                    ("outside", strs_json(&outside)),
+                    (
+                        "note",
+                        Json::s("assess only; calendars without working hours are exempt"),
+                    ),
+                ]))
+            }
+            "ooo_plan" => {
+                let plan = self
+                    .api
+                    .ooo_plan(
+                        opt_i64(args, "index")?.unwrap_or(0).max(0) as usize,
+                        opt_str(args, "template")?.unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    (
+                        "decline_new_meetings",
+                        Json::Bool(plan.decline_new_meetings),
+                    ),
+                    ("message", Json::s(&plan.message)),
+                    ("conflicting_events", strs_json(&plan.conflicting_events)),
+                    ("note", Json::s(&plan.note)),
+                ]))
+            }
+            "travel_assess" => {
+                let assessment = self
+                    .api
+                    .travel_assess(
+                        opt_i64(args, "before_minutes")?.unwrap_or(30),
+                        opt_i64(args, "after_minutes")?.unwrap_or(30),
+                        opt_i64(args, "from_unix")?.unwrap_or(now),
+                        opt_i64(args, "to_unix")?.unwrap_or(now + 7 * 86_400),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&assessment.summary())),
+                    (
+                        "conflicts",
+                        Json::Arr(
+                            assessment
+                                .conflicts
+                                .iter()
+                                .map(|c| {
+                                    Json::obj(vec![
+                                        ("first_title", Json::s(&c.first_title)),
+                                        ("second_title", Json::s(&c.second_title)),
+                                        ("detail", Json::s(&c.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "departure_reminders",
+                        strs_json(&assessment.departure_reminders),
+                    ),
+                ]))
+            }
+            "agenda_assess" => {
+                let agenda = self
+                    .api
+                    .agenda_assess(
+                        opt_i64(args, "from_unix")?.unwrap_or(now),
+                        opt_i64(args, "days")?.unwrap_or(7),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&agenda.summary())),
+                    ("total_items", Json::Num(agenda.total_items as f64)),
+                    (
+                        "days",
+                        Json::Arr(
+                            agenda
+                                .days
+                                .iter()
+                                .map(|d| {
+                                    Json::obj(vec![
+                                        ("date", Json::s(&d.date.iso())),
+                                        (
+                                            "items",
+                                            Json::Arr(
+                                                d.items
+                                                    .iter()
+                                                    .map(|i| {
+                                                        Json::obj(vec![
+                                                            ("title", Json::s(&i.title)),
+                                                            ("time_label", Json::s(&i.time_label)),
+                                                            ("location", Json::s(&i.location)),
+                                                            (
+                                                                "location_kind",
+                                                                Json::s(i.location_kind.as_str()),
+                                                            ),
+                                                            (
+                                                                "categories",
+                                                                strs_json(&i.categories),
+                                                            ),
+                                                            ("color_hex", Json::s(&i.color_hex)),
+                                                            ("all_day", Json::Bool(i.all_day)),
+                                                        ])
+                                                    })
+                                                    .collect(),
+                                            ),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]))
+            }
+            "agenda_export_plan" => {
+                let (kind, bytes, body) = self
+                    .api
+                    .agenda_export_plan(
+                        opt_i64(args, "from_unix")?.unwrap_or(now),
+                        opt_i64(args, "days")?.unwrap_or(7),
+                        opt_str(args, "format")?.unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("format", Json::s(&kind)),
+                    ("bytes", Json::Num(bytes as f64)),
+                    ("body", Json::s(&body)),
+                    ("note", Json::s("export plan; HTML is escaped, real printing uses the OS print path (owed)")),
+                ]))
+            }
+            "birthday_plan" => {
+                // Contacts arrive as "name|kind|month|day|year"
+                // strings (year may be empty).
+                let raw = str_arr(args, "contacts")?;
+                let mut contacts = Vec::new();
+                for row in &raw {
+                    let parts: Vec<&str> = row.split('|').collect();
+                    if parts.len() < 4 {
+                        continue;
+                    }
+                    let Some(kind) = crabby_calendar::ContactDateKind::parse(parts[1]) else {
+                        continue;
+                    };
+                    contacts.push(crabby_calendar::ContactDate {
+                        name: parts[0].to_string(),
+                        kind,
+                        month: parts[2].parse().unwrap_or(0),
+                        day: parts[3].parse().unwrap_or(0),
+                        year: parts.get(4).and_then(|y| y.parse().ok()),
+                    });
+                }
+                let calendar_id = opt_str(args, "calendar_id")?.unwrap_or_default();
+                let calendar_id = if calendar_id.is_empty() {
+                    self.api
+                        .store
+                        .calendars
+                        .first()
+                        .map(|c| c.id.clone())
+                        .unwrap_or_default()
+                } else {
+                    calendar_id.to_string()
+                };
+                let plan = self
+                    .api
+                    .birthday_plan(
+                        &contacts,
+                        &calendar_id,
+                        opt_i64(args, "from_unix")?.unwrap_or(now),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("created", strs_json(&plan.created)),
+                    ("skipped_duplicates", strs_json(&plan.skipped_duplicates)),
+                    ("errors", strs_json(&plan.errors)),
+                    (
+                        "note",
+                        Json::s("plan only; nothing created, generation is a GUI confirm action"),
+                    ),
+                ]))
+            }
+            "resource_list" => {
+                let resources = self.api.resource_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(resources.len() as f64)),
+                    (
+                        "resources",
+                        Json::Arr(
+                            resources
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("id", Json::s(&r.id)),
+                                        ("name", Json::s(&r.name)),
+                                        ("kind", Json::s(r.kind.as_str())),
+                                        ("capacity", Json::Num(r.capacity as f64)),
+                                        ("location", Json::s(&r.location)),
+                                        ("features", strs_json(&r.features)),
+                                        ("summary", Json::s(&r.summary())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("local directory; no resource server")),
+                ]))
+            }
+            "resource_assess" => {
+                let conflicts = self
+                    .api
+                    .resource_assess(
+                        arg_str(args, "resource_id")?,
+                        opt_i64(args, "from_unix")?.unwrap_or(now),
+                        opt_i64(args, "to_unix")?.unwrap_or(now + 86_400),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("conflict_count", Json::Num(conflicts.len() as f64)),
+                    (
+                        "conflicts",
+                        Json::Arr(
+                            conflicts
+                                .iter()
+                                .map(|c| {
+                                    Json::obj(vec![
+                                        ("resource_name", Json::s(&c.resource_name)),
+                                        ("existing_title", Json::s(&c.existing_title)),
+                                        ("summary", Json::s(&c.summary())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("assess only")),
+                ]))
+            }
+            "resource_book_plan" => {
+                let plan = self
+                    .api
+                    .resource_book_plan(
+                        arg_str(args, "resource_id")?,
+                        arg_str(args, "event_id")?,
+                        arg_i64(args, "from_unix")?,
+                        arg_i64(args, "to_unix")?,
+                        opt_i64(args, "attendees")?.unwrap_or(0).max(0) as u32,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("conflict_count", Json::Num(plan.conflicts.len() as f64)),
+                    ("capacity_ok", Json::Bool(plan.capacity_ok)),
+                    ("request_text", Json::s(&plan.request_text)),
+                    ("note", Json::s(plan.execution_label)),
+                ]))
+            }
+            "resource_book_apply" => {
+                let id = self
+                    .api
+                    .resource_book_apply(
+                        arg_str(args, "resource_id")?,
+                        arg_str(args, "event_id")?,
+                        arg_i64(args, "from_unix")?,
+                        arg_i64(args, "to_unix")?,
+                        opt_bool(args, "force", false)?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("booking_id", Json::s(&id)),
+                        ("note", Json::s("booked locally; no request sent")),
+                    ]),
+                    "cancel the booking to undo",
+                )
+            }
+            "sharing_assess" => {
+                let invitees = self
+                    .api
+                    .sharing_assess(opt_str(args, "calendar_id")?.unwrap_or_default(), now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(invitees.len() as f64)),
+                    (
+                        "invitees",
+                        Json::Arr(
+                            invitees
+                                .iter()
+                                .map(|i| {
+                                    Json::obj(vec![
+                                        ("calendar_id", Json::s(&i.calendar_id)),
+                                        ("address", Json::s(&i.address)),
+                                        ("role", Json::s(i.role.name())),
+                                        ("status", Json::s(i.status.as_str())),
+                                        ("act_on_behalf", Json::Bool(i.act_on_behalf)),
+                                        (
+                                            "preview",
+                                            Json::s(
+                                                &crabby_calendar::permission_preview(i.role)
+                                                    .summary(),
+                                            ),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("assess only; local model, no server sync")),
+                ]))
+            }
+            "sharing_plan" => {
+                let plan = self
+                    .api
+                    .sharing_plan(
+                        arg_str(args, "calendar_id")?,
+                        arg_str(args, "address")?,
+                        opt_str(args, "share_role")?.unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("action", Json::s(plan.action)),
+                    ("preview", Json::s(&plan.preview.summary())),
+                    ("note", Json::s(plan.execution_label)),
+                ]))
+            }
+            "sharing_apply" => {
+                let out = self
+                    .api
+                    .sharing_apply(
+                        arg_str(args, "calendar_id")?,
+                        arg_str(args, "address")?,
+                        opt_str(args, "share_role")?.unwrap_or_default(),
+                        opt_bool(args, "act_on_behalf", false)?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("result", Json::s(&out)),
+                        (
+                            "note",
+                            Json::s("local record only; no invite sent, no server ACL changed"),
+                        ),
+                    ]),
+                    "revoke or re-grant to undo",
+                )
+            }
+            "year_heatmap_assess" => {
+                let heat = self
+                    .api
+                    .year_heatmap_assess(
+                        opt_i64(args, "year")?.unwrap_or(0) as i32,
+                        opt_str(args, "category")?.unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&heat.summary())),
+                    ("year", Json::Num(heat.year as f64)),
+                    ("total_events", Json::Num(heat.total_events as f64)),
+                    ("active_days", Json::Num(heat.active_days as f64)),
+                    ("longest_streak", Json::Num(heat.longest_streak as f64)),
+                    ("current_streak", Json::Num(heat.current_streak as f64)),
+                    (
+                        "busiest",
+                        heat.busiest
+                            .map(|(d, n)| {
+                                Json::obj(vec![
+                                    ("date", Json::s(&d.iso())),
+                                    ("count", Json::Num(n as f64)),
+                                ])
+                            })
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "note",
+                        Json::s("assess only; counts honour the category filter"),
+                    ),
+                ]))
+            }
+            "booking_picker_plan" => {
+                let plan = self
+                    .api
+                    .booking_picker_plan(
+                        arg_str(args, "event_id")?,
+                        arg_str(args, "resource_id")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("conflicts", Json::Num(plan.conflicts.len() as f64)),
+                    ("request_text", Json::s(&plan.request_text)),
+                    ("note", Json::s("plan only; nothing booked or sent")),
+                ]))
+            }
+            "invitee_create" => {
+                let out = self
+                    .api
+                    .invitee_create(
+                        opt_str(args, "calendar_id")?.unwrap_or_default(),
+                        arg_str(args, "address")?,
+                        opt_str(args, "share_role")?.unwrap_or("viewer"),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("result", Json::s(&out)),
+                        (
+                            "note",
+                            Json::s("local record only; no invite sent, owner excluded"),
+                        ),
+                    ]),
+                    "revoke the invitee to undo",
+                )
+            }
+            "event_attachment_list" => {
+                let rows = self
+                    .api
+                    .event_attachment_list(arg_str(args, "event_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(rows.len() as f64)),
+                    (
+                        "attachments",
+                        Json::Arr(
+                            rows.iter()
+                                .map(|a| {
+                                    Json::obj(vec![
+                                        ("name", Json::s(&a.name)),
+                                        ("summary", Json::s(&a.summary())),
+                                        ("ics_attach", Json::s(&a.to_ics_attach())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("read only; scan state unknown until a scanner reports"),
+                    ),
+                ]))
+            }
+            "event_attachment_add" => {
+                let out = self
+                    .api
+                    .event_attachment_add(
+                        arg_str(args, "event_id")?,
+                        arg_str(args, "name")?,
+                        arg_str(args, "reference")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("result", Json::s(&out)),
+                        ("note", Json::s("reference only; no file read or written")),
+                    ]),
+                    "remove the attachment to undo",
+                )
+            }
+            "event_search_filter" => {
+                let rows = self
+                    .api
+                    .event_search_filter(
+                        opt_str(args, "text")?.unwrap_or_default(),
+                        opt_str(args, "attendee")?.unwrap_or_default(),
+                        opt_str(args, "location")?.unwrap_or_default(),
+                        opt_str(args, "category")?.unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(rows.len() as f64)),
+                    ("hits", strs_json(&rows)),
+                    ("note", Json::s("read-only advanced search")),
+                ]))
+            }
+            "planner_move_plan" => {
+                let plan = self
+                    .api
+                    .planner_move_plan(
+                        arg_str(args, "event_id")?,
+                        opt_i64(args, "minutes")?.unwrap_or(15),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("conflicts", strs_json(&plan.conflicts)),
+                    ("note", Json::s("plan only; nothing moved")),
+                ]))
+            }
+            "planner_move_apply" => {
+                let out = self
+                    .api
+                    .planner_move_apply(
+                        arg_str(args, "event_id")?,
+                        opt_i64(args, "minutes")?.unwrap_or(15),
+                        opt_bool(args, "force", false)?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("result", Json::s(&out)),
+                        ("note", Json::s("conflicts refuse unless forced")),
+                    ]),
+                    "move it back to undo",
+                )
+            }
+            "travel_dual_zone" => {
+                let out = self
+                    .api
+                    .travel_dual_zone(
+                        arg_str(args, "event_id")?,
+                        opt_str(args, "home_zone")?.unwrap_or_default(),
+                        opt_str(args, "travel_zone")?.unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&out.summary())),
+                    ("home", Json::s(&out.home_label)),
+                    ("travel", Json::s(&out.travel_label)),
+                    ("note", Json::s(out.note)),
+                ]))
+            }
+            "reminder_escalation_list" => {
+                let rows = self.api.reminder_escalation_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(rows.len() as f64)),
+                    (
+                        "rows",
+                        Json::Arr(
+                            rows.iter()
+                                .take(50)
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("event_id", Json::s(&r.event_id)),
+                                        ("summary", Json::s(&r.summary())),
+                                        ("state", Json::s(r.state.as_str())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("read-only escalation list")),
+                ]))
+            }
+            "reminder_escalation_apply" => {
+                let out = self
+                    .api
+                    .reminder_escalation_apply(
+                        arg_str(args, "event_id")?,
+                        opt_i64(args, "minutes_before")?.unwrap_or(15),
+                        opt_str(args, "action")?.unwrap_or("snooze"),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("result", Json::s(&out)),
+                        (
+                            "note",
+                            Json::s("snooze raises escalation level; dismiss stays listed"),
+                        ),
+                    ]),
+                    "snooze or dismiss again to change state",
+                )
+            }
+            "meeting_load" => {
+                let load = self
+                    .api
+                    .meeting_load(opt_i64(args, "days")?.unwrap_or(7), now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&load.summary())),
+                    ("total_meetings", Json::Num(load.total_meetings as f64)),
+                    ("total_minutes", Json::Num(load.total_minutes as f64)),
+                    ("back_to_back", Json::Num(load.back_to_back as f64)),
+                    ("work_share", Json::Num(load.work_share)),
+                    (
+                        "days",
+                        Json::Arr(
+                            load.days
+                                .iter()
+                                .map(|d| {
+                                    Json::obj(vec![
+                                        ("date", Json::s(&d.date)),
+                                        ("meetings", Json::Num(d.meetings as f64)),
+                                        ("meeting_minutes", Json::Num(d.meeting_minutes as f64)),
+                                        (
+                                            "longest_gap_minutes",
+                                            Json::Num(d.longest_gap_minutes as f64),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("visible calendars, wall-clock; all-day/free excluded"),
+                    ),
+                ]))
+            }
+            "focus_blocks" => {
+                let blocks = self
+                    .api
+                    .focus_blocks(
+                        opt_i64(args, "days")?.unwrap_or(7),
+                        opt_i64(args, "min_minutes")?.unwrap_or(120),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(blocks.len() as f64)),
+                    (
+                        "blocks",
+                        Json::Arr(
+                            blocks
+                                .iter()
+                                .take(50)
+                                .map(|b| {
+                                    Json::obj(vec![
+                                        ("start", Json::s(&b.start.iso())),
+                                        (
+                                            "start_unix",
+                                            Json::Num(b.start.epoch_seconds_as_utc() as f64),
+                                        ),
+                                        ("minutes", Json::Num(b.minutes as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("read only; nothing booked")),
+                ]))
+            }
+            "focus_block_apply" => {
+                let id = self
+                    .api
+                    .focus_block_apply(
+                        arg_str(args, "calendar_id")?,
+                        arg_i64(args, "start_unix")?,
+                        opt_i64(args, "minutes")?.unwrap_or(120),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("event_id", Json::s(&id)),
+                        ("note", Json::s("slot re-checked free before booking")),
+                    ]),
+                    "delete the focus event to undo",
+                )
+            }
+            "rsvp_tracker" => {
+                let rows = self
+                    .api
+                    .rsvp_tracker(opt_i64(args, "days")?.unwrap_or(14), now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(rows.len() as f64)),
+                    (
+                        "rows",
+                        Json::Arr(
+                            rows.iter()
+                                .take(50)
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("event_id", Json::s(&r.event_id)),
+                                        ("title", Json::s(&r.title)),
+                                        ("start", Json::s(&r.start)),
+                                        ("accepted", Json::Num(r.accepted as f64)),
+                                        ("pending", strs_json(&r.pending)),
+                                        ("stale", Json::Bool(r.stale)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("stored PARTSTAT only; no reminder sent")),
+                ]))
+            }
+            "conflict_alternatives" => {
+                let slots = self
+                    .api
+                    .conflict_alternatives(
+                        arg_i64(args, "desired_unix")?,
+                        opt_i64(args, "duration_minutes")?.unwrap_or(60),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(slots.len() as f64)),
+                    (
+                        "slots",
+                        Json::Arr(
+                            slots
+                                .iter()
+                                .map(|a| {
+                                    Json::obj(vec![
+                                        ("start", Json::s(&a.start.iso())),
+                                        ("shift_minutes", Json::Num(a.shift_minutes as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("suggestions only; nothing moved or booked")),
+                ]))
+            }
+            "series_health" => {
+                let health = self.api.series_health(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&health.summary())),
+                    ("series", Json::Num(health.series as f64)),
+                    (
+                        "orphan_overrides",
+                        Json::Num(health.orphan_overrides as f64),
+                    ),
+                    ("ending_soon", Json::Num(health.ending_soon as f64)),
+                    (
+                        "rows",
+                        Json::Arr(
+                            health
+                                .rows
+                                .iter()
+                                .take(50)
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("title", Json::s(&r.title)),
+                                        ("verdict", Json::s(r.verdict)),
+                                        ("detail", Json::s(&r.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("structural facts from stored data")),
                 ]))
             }
             "presence_focus_audit" => {
@@ -6896,6 +11734,379 @@ impl SemanticApp for CalendarApp {
                         None => Json::Null,
                     },
                 )]))
+            }
+            // Leap-26 tasks / journal / presence mutations.
+            "list_tasks" => {
+                let at = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    opt_i64(args, "at_unix")?.unwrap_or(now),
+                );
+                let tasks = self.api.list_tasks(at, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(tasks.len() as f64)),
+                    ("tasks", Json::Arr(tasks.iter().map(task_json).collect())),
+                    (
+                        "descriptions_included",
+                        Json::Bool(self.api.permissions.can_read_details),
+                    ),
+                ]))
+            }
+            "add_task" => {
+                let calendar_id = arg_str(args, "calendar_id")?.to_string();
+                let due = opt_i64(args, "due_unix")?
+                    .map(crabby_calendar::DateTime::from_epoch_seconds_utc);
+                let priority = opt_i64(args, "priority")?.unwrap_or(0);
+                if !(0..=9).contains(&priority) {
+                    return Err(BusError::InvalidInput {
+                        reason: "priority must be 0..=9".into(),
+                    });
+                }
+                let task = self
+                    .api
+                    .add_task(
+                        &calendar_id,
+                        arg_str(args, "summary")?,
+                        opt_str(args, "description")?.unwrap_or(""),
+                        due,
+                        priority as u8,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("task", task_json(&task))]),
+                    "Delete the added task".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_task")),
+                        ("uid", Json::s(&task.uid)),
+                    ]),
+                )
+            }
+            "complete_task" => {
+                let uid = arg_str(args, "uid")?.to_string();
+                let completed = opt_bool(args, "completed", true)?;
+                let at = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    opt_i64(args, "at_unix")?.unwrap_or(now),
+                );
+                let previous = self
+                    .api
+                    .complete_task(&uid, completed, at, confirmed, now)
+                    .map_err(classify)?;
+                let current = self.api.tasks.iter().find(|t| t.uid == uid).cloned();
+                ok_undoable(
+                    Json::obj(vec![
+                        (
+                            "task",
+                            current.as_ref().map(task_json).unwrap_or(Json::Null),
+                        ),
+                        ("previous", task_json(&previous)),
+                    ]),
+                    "Restore the previous task state".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_task")),
+                        (
+                            "ics",
+                            Json::s(crabby_calendar::write_tasks_ics(std::slice::from_ref(
+                                &previous,
+                            ))),
+                        ),
+                    ]),
+                )
+            }
+            "delete_task" => {
+                let uid = arg_str(args, "uid")?.to_string();
+                let deleted = self
+                    .api
+                    .delete_task(&uid, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("deleted", task_json(&deleted))]),
+                    "Restore the deleted task".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_task")),
+                        (
+                            "ics",
+                            Json::s(crabby_calendar::write_tasks_ics(std::slice::from_ref(
+                                &deleted,
+                            ))),
+                        ),
+                    ]),
+                )
+            }
+            "add_journal_entry" => {
+                let calendar_id = arg_str(args, "calendar_id")?.to_string();
+                let starts = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    opt_i64(args, "starts_unix")?.unwrap_or(now),
+                );
+                let entry = self
+                    .api
+                    .add_journal_entry(
+                        &calendar_id,
+                        arg_str(args, "summary")?,
+                        opt_str(args, "body")?.unwrap_or(""),
+                        starts,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("entry", journal_json(&entry))]),
+                    "Delete the added journal entry".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_journal_entry")),
+                        ("uid", Json::s(&entry.uid)),
+                    ]),
+                )
+            }
+            "publish_journal_entry" => {
+                let uid = arg_str(args, "uid")?.to_string();
+                let at = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    opt_i64(args, "at_unix")?.unwrap_or(now),
+                );
+                let previous = self
+                    .api
+                    .publish_journal_entry(&uid, at, confirmed, now)
+                    .map_err(classify)?;
+                let current = self.api.journal.iter().find(|e| e.uid == uid).cloned();
+                ok_undoable(
+                    Json::obj(vec![
+                        (
+                            "entry",
+                            current.as_ref().map(journal_json).unwrap_or(Json::Null),
+                        ),
+                        ("previous", journal_json(&previous)),
+                    ]),
+                    "Restore the previous journal entry".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_journal_entry")),
+                        (
+                            "ics",
+                            Json::s(crabby_calendar::write_journal_ics(
+                                std::slice::from_ref(&previous),
+                                at,
+                            )),
+                        ),
+                    ]),
+                )
+            }
+            "delete_journal_entry" => {
+                let uid = arg_str(args, "uid")?.to_string();
+                let deleted = self
+                    .api
+                    .delete_journal_entry(&uid, confirmed, now)
+                    .map_err(classify)?;
+                let at = crabby_calendar::DateTime::from_epoch_seconds_utc(now);
+                ok_undoable(
+                    Json::obj(vec![("deleted", journal_json(&deleted))]),
+                    "Restore the deleted journal entry".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_journal_entry")),
+                        (
+                            "ics",
+                            Json::s(crabby_calendar::write_journal_ics(
+                                std::slice::from_ref(&deleted),
+                                at,
+                            )),
+                        ),
+                    ]),
+                )
+            }
+            "presence_set_location" => {
+                let date = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    opt_i64(args, "date_unix")?.unwrap_or(now),
+                )
+                .date;
+                let location = location_from_args(args)?;
+                let previous = self
+                    .api
+                    .presence_set_location(date, location.clone(), confirmed, now)
+                    .map_err(classify)?;
+                let (prev_code, prev_custom) = location_payload(&previous);
+                ok_undoable(
+                    Json::obj(vec![
+                        ("date", Json::s(date.iso())),
+                        ("location", Json::s(location.label())),
+                        ("previous", Json::s(previous.label())),
+                        (
+                            "note",
+                            Json::s("local presence only; nothing published anywhere"),
+                        ),
+                    ]),
+                    "Restore the previous working location".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_location")),
+                        (
+                            "date_unix",
+                            Json::Num(
+                                crabby_calendar::DateTime::midnight(date).epoch_seconds_as_utc()
+                                    as f64,
+                            ),
+                        ),
+                        ("location", Json::s(prev_code)),
+                        ("custom_name", Json::s(prev_custom)),
+                    ]),
+                )
+            }
+            "presence_add_ooo" => {
+                let block = crabby_calendar::OutOfOffice {
+                    start: crabby_calendar::DateTime::from_epoch_seconds_utc(arg_i64(
+                        args,
+                        "start_unix",
+                    )?),
+                    end: crabby_calendar::DateTime::from_epoch_seconds_utc(arg_i64(
+                        args, "end_unix",
+                    )?),
+                    message: opt_str(args, "message")?.unwrap_or("").to_string(),
+                    delegate: opt_str(args, "delegate")?
+                        .filter(|d| !d.trim().is_empty())
+                        .map(str::to_string),
+                    policy: match opt_str(args, "policy")?.unwrap_or("decline-new") {
+                        "decline-new" => crabby_calendar::OooDeclinePolicy::DeclineNew,
+                        "decline-all" => crabby_calendar::OooDeclinePolicy::DeclineAll,
+                        "notify-only" => crabby_calendar::OooDeclinePolicy::NotifyOnly,
+                        other => {
+                            return Err(BusError::InvalidInput {
+                                reason: format!(
+                                    "policy must be decline-new, decline-all, or notify-only (got {other:?})"
+                                ),
+                            });
+                        }
+                    },
+                };
+                let conflicts = self
+                    .api
+                    .presence_add_ooo(block.clone(), confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![
+                        ("block", ooo_json(&block)),
+                        ("conflicts", strs_json(&conflicts)),
+                        (
+                            "note",
+                            Json::s(
+                                "planning only; nothing was declined and no auto-reply was sent",
+                            ),
+                        ),
+                    ]),
+                    "Remove the added out-of-office block".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("remove_ooo_matching")),
+                        (
+                            "start_unix",
+                            Json::Num(block.start.epoch_seconds_as_utc() as f64),
+                        ),
+                        (
+                            "end_unix",
+                            Json::Num(block.end.epoch_seconds_as_utc() as f64),
+                        ),
+                        ("message", Json::s(&block.message)),
+                    ]),
+                )
+            }
+            "presence_remove_ooo" => {
+                let index = arg_i64(args, "index")?;
+                if index < 0 {
+                    return Err(BusError::InvalidInput {
+                        reason: "index must not be negative".into(),
+                    });
+                }
+                let removed = self
+                    .api
+                    .presence_remove_ooo(index as usize, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("removed", ooo_json(&removed))]),
+                    "Restore the removed out-of-office block".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_ooo")),
+                        (
+                            "start_unix",
+                            Json::Num(removed.start.epoch_seconds_as_utc() as f64),
+                        ),
+                        (
+                            "end_unix",
+                            Json::Num(removed.end.epoch_seconds_as_utc() as f64),
+                        ),
+                        ("message", Json::s(&removed.message)),
+                        (
+                            "delegate",
+                            removed.delegate.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "policy",
+                            Json::s(match removed.policy {
+                                crabby_calendar::OooDeclinePolicy::DeclineNew => "decline-new",
+                                crabby_calendar::OooDeclinePolicy::DeclineAll => "decline-all",
+                                crabby_calendar::OooDeclinePolicy::NotifyOnly => "notify-only",
+                            }),
+                        ),
+                    ]),
+                )
+            }
+            "presence_add_focus" => {
+                let mut weekdays = [false; 7];
+                match opt_u64_arr(args, "weekdays")? {
+                    Some(days) => {
+                        for day in days {
+                            if day < 7 {
+                                weekdays[day] = true;
+                            }
+                        }
+                    }
+                    None => weekdays = [true, true, true, true, true, false, false],
+                }
+                let window = crabby_calendar::FocusWindow {
+                    weekdays,
+                    start_minute: opt_i64(args, "start_minute")?.unwrap_or(540).max(0) as u32,
+                    end_minute: opt_i64(args, "end_minute")?.unwrap_or(660).max(0) as u32,
+                    label: opt_str(args, "label")?.unwrap_or("Focus").to_string(),
+                };
+                self.api
+                    .presence_add_focus(window.clone(), confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("window", focus_json(&window))]),
+                    "Remove the added focus window".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("remove_focus_matching")),
+                        ("label", Json::s(&window.label)),
+                        ("start_minute", Json::Num(f64::from(window.start_minute))),
+                        ("end_minute", Json::Num(f64::from(window.end_minute))),
+                    ]),
+                )
+            }
+            "presence_remove_focus" => {
+                let index = arg_i64(args, "index")?;
+                if index < 0 {
+                    return Err(BusError::InvalidInput {
+                        reason: "index must not be negative".into(),
+                    });
+                }
+                let removed = self
+                    .api
+                    .presence_remove_focus(index as usize, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("removed", focus_json(&removed))]),
+                    "Restore the removed focus window".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_focus")),
+                        (
+                            "weekdays",
+                            Json::Arr(
+                                removed
+                                    .weekdays
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, on)| **on)
+                                    .map(|(i, _)| Json::Num(i as f64))
+                                    .collect(),
+                            ),
+                        ),
+                        ("start_minute", Json::Num(f64::from(removed.start_minute))),
+                        ("end_minute", Json::Num(f64::from(removed.end_minute))),
+                        ("label", Json::s(&removed.label)),
+                    ]),
+                )
             }
             "upcoming_reminders" => {
                 let from = match opt_i64(args, "from_unix")? {
@@ -7347,6 +12558,274 @@ impl SemanticApp for CalendarApp {
                 }
                 Ok(Json::obj(vec![("restored", Json::s(id))]))
             }
+            Some("restore_share") => {
+                let calendar_id = token
+                    .payload
+                    .get("calendar_id")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let grantee = token
+                    .payload
+                    .get("grantee")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                match token.payload.get("permission").and_then(Json::as_str) {
+                    Some(permission) => {
+                        let expires = token
+                            .payload
+                            .get("expires_at_unix")
+                            .and_then(Json::as_f64)
+                            .map(|e| e as i64);
+                        let granted = token
+                            .payload
+                            .get("granted_at_unix")
+                            .and_then(Json::as_f64)
+                            .map(|e| e as i64)
+                            .unwrap_or(now);
+                        let parsed = crabby_calendar::SharePermission::parse(permission)
+                            .ok_or_else(|| BusError::Failed {
+                                reason: format!("bad share permission {permission:?}"),
+                            })?;
+                        self.api
+                            .shares
+                            .grant(&calendar_id, &grantee, parsed, granted, expires);
+                        Ok(Json::obj(vec![
+                            ("restored", Json::s(grantee)),
+                            ("permission", Json::s(permission)),
+                        ]))
+                    }
+                    None => {
+                        let _ = self.api.shares.revoke(&calendar_id, &grantee);
+                        Ok(Json::obj(vec![("revoked", Json::s(grantee))]))
+                    }
+                }
+            }
+            Some("delete_task") => {
+                let uid = token
+                    .payload
+                    .get("uid")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let deleted = self.api.delete_task(&uid, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("deleted", task_json(&deleted))]))
+            }
+            Some("restore_task") => {
+                let ics = token
+                    .payload
+                    .get("ics")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let tasks = crabby_calendar::parse_tasks(&ics, "");
+                let Some(task) = tasks.into_iter().next() else {
+                    return Err(BusError::Failed {
+                        reason: "task snapshot is unreadable".into(),
+                    });
+                };
+                let uid = task.uid.clone();
+                if let Some(existing) = self.api.tasks.iter_mut().find(|t| t.uid == uid) {
+                    *existing = task;
+                } else {
+                    self.api.tasks.push(task);
+                }
+                Ok(Json::obj(vec![("restored", Json::s(uid))]))
+            }
+            Some("delete_journal_entry") => {
+                let uid = token
+                    .payload
+                    .get("uid")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let deleted = self
+                    .api
+                    .delete_journal_entry(&uid, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("deleted", journal_json(&deleted))]))
+            }
+            Some("restore_journal_entry") => {
+                let ics = token
+                    .payload
+                    .get("ics")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let entries = crabby_calendar::parse_journal(&ics, "");
+                let Some(entry) = entries.into_iter().next() else {
+                    return Err(BusError::Failed {
+                        reason: "journal snapshot is unreadable".into(),
+                    });
+                };
+                let uid = entry.uid.clone();
+                if let Some(existing) = self.api.journal.iter_mut().find(|e| e.uid == uid) {
+                    *existing = entry;
+                } else {
+                    self.api.journal.push(entry);
+                }
+                Ok(Json::obj(vec![("restored", Json::s(uid))]))
+            }
+            Some("restore_location") => {
+                let date = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    token
+                        .payload
+                        .get("date_unix")
+                        .and_then(Json::as_i64)
+                        .unwrap_or(now),
+                )
+                .date;
+                let location = location_from_args(&token.payload)?;
+                self.api
+                    .presence_set_location(date, location.clone(), true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("date", Json::s(date.iso())),
+                    ("location", Json::s(location.label())),
+                ]))
+            }
+            Some("remove_ooo_matching") => {
+                let start = token
+                    .payload
+                    .get("start_unix")
+                    .and_then(Json::as_i64)
+                    .unwrap_or(0);
+                let end = token
+                    .payload
+                    .get("end_unix")
+                    .and_then(Json::as_i64)
+                    .unwrap_or(0);
+                let message = token
+                    .payload
+                    .get("message")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let index = self
+                    .api
+                    .presence
+                    .out_of_office
+                    .iter()
+                    .position(|b| {
+                        b.start.epoch_seconds_as_utc() == start
+                            && b.end.epoch_seconds_as_utc() == end
+                            && b.message == message
+                    })
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "out-of-office block is already gone".into(),
+                    })?;
+                let removed = self
+                    .api
+                    .presence_remove_ooo(index, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("removed", ooo_json(&removed))]))
+            }
+            Some("restore_ooo") => {
+                let block = crabby_calendar::OutOfOffice {
+                    start: crabby_calendar::DateTime::from_epoch_seconds_utc(
+                        token
+                            .payload
+                            .get("start_unix")
+                            .and_then(Json::as_i64)
+                            .unwrap_or(now),
+                    ),
+                    end: crabby_calendar::DateTime::from_epoch_seconds_utc(
+                        token
+                            .payload
+                            .get("end_unix")
+                            .and_then(Json::as_i64)
+                            .unwrap_or(now),
+                    ),
+                    message: token
+                        .payload
+                        .get("message")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    delegate: token
+                        .payload
+                        .get("delegate")
+                        .and_then(Json::as_str)
+                        .map(str::to_string),
+                    policy: match token.payload.get("policy").and_then(Json::as_str) {
+                        Some("decline-all") => crabby_calendar::OooDeclinePolicy::DeclineAll,
+                        Some("notify-only") => crabby_calendar::OooDeclinePolicy::NotifyOnly,
+                        _ => crabby_calendar::OooDeclinePolicy::DeclineNew,
+                    },
+                };
+                self.api
+                    .presence_add_ooo(block.clone(), true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("restored", ooo_json(&block))]))
+            }
+            Some("remove_focus_matching") => {
+                let label = token
+                    .payload
+                    .get("label")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let start = token
+                    .payload
+                    .get("start_minute")
+                    .and_then(Json::as_i64)
+                    .unwrap_or(0) as u32;
+                let end = token
+                    .payload
+                    .get("end_minute")
+                    .and_then(Json::as_i64)
+                    .unwrap_or(0) as u32;
+                let index = self
+                    .api
+                    .presence
+                    .focus
+                    .iter()
+                    .rposition(|w| {
+                        w.label == label && w.start_minute == start && w.end_minute == end
+                    })
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "focus window is already gone".into(),
+                    })?;
+                let removed = self
+                    .api
+                    .presence_remove_focus(index, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("removed", focus_json(&removed))]))
+            }
+            Some("restore_focus") => {
+                let mut weekdays = [false; 7];
+                if let Some(days) = opt_u64_arr(&token.payload, "weekdays")? {
+                    for day in days {
+                        if day < 7 {
+                            weekdays[day] = true;
+                        }
+                    }
+                }
+                let window = crabby_calendar::FocusWindow {
+                    weekdays,
+                    start_minute: token
+                        .payload
+                        .get("start_minute")
+                        .and_then(Json::as_i64)
+                        .unwrap_or(540)
+                        .max(0) as u32,
+                    end_minute: token
+                        .payload
+                        .get("end_minute")
+                        .and_then(Json::as_i64)
+                        .unwrap_or(660)
+                        .max(0) as u32,
+                    label: token
+                        .payload
+                        .get("label")
+                        .and_then(Json::as_str)
+                        .unwrap_or("Focus")
+                        .to_string(),
+                };
+                self.api
+                    .presence_add_focus(window.clone(), true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("restored", focus_json(&window))]))
+            }
             Some("release_hold") => {
                 let id = opt_str(&token.payload, "id")?.unwrap_or("").to_string();
                 let hold = self
@@ -7636,6 +13115,15 @@ impl SemanticApp for NotesApp {
                         ("include_trashed", "boolean", false),
                     ],
                 ),
+                // Leap-34 health/taxonomy/hubs/rollup.
+                verb("note_health", false, &[]),
+                verb("tag_taxonomy", false, &[]),
+                destructive(
+                    "tag_merge_apply",
+                    &[("from_tag", "string", true), ("to_tag", "string", true)],
+                ),
+                verb("hub_notes", false, &[("limit", "integer", false)]),
+                verb("checklist_rollup", false, &[]),
             ],
             vec![],
         )
@@ -8472,6 +13960,117 @@ impl SemanticApp for NotesApp {
                 action,
                 "trash only; permanent deletion is user-only",
             )),
+            "note_health" => {
+                let health = self.api.note_health(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&health.summary())),
+                    ("score", Json::Num(health.score() as f64)),
+                    ("live_notes", Json::Num(health.live_notes as f64)),
+                    ("orphan_notes", Json::Num(health.orphan_notes as f64)),
+                    (
+                        "broken_link_targets",
+                        Json::Num(health.broken_link_targets as f64),
+                    ),
+                    (
+                        "rows",
+                        Json::Arr(
+                            health
+                                .rows
+                                .iter()
+                                .take(50)
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("note_id", Json::Num(r.note_id as f64)),
+                                        ("title", Json::s(&r.title)),
+                                        ("verdict", Json::s(r.verdict)),
+                                        ("detail", Json::s(&r.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("trashed notes excluded; nothing deleted")),
+                ]))
+            }
+            "tag_taxonomy" => {
+                let rows = self.api.tag_taxonomy(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(rows.len() as f64)),
+                    (
+                        "suggestions",
+                        Json::Arr(
+                            rows.iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("from_tag", Json::s(&r.from_tag)),
+                                        ("to_tag", Json::s(&r.to_tag)),
+                                        ("summary", Json::s(&r.summary())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("suggestions only; nothing retagged")),
+                ]))
+            }
+            "tag_merge_apply" => {
+                let changed = self
+                    .api
+                    .tag_merge_apply(
+                        arg_str(args, "from_tag")?,
+                        arg_str(args, "to_tag")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("changed", Json::Num(changed as f64)),
+                        ("note", Json::s("live notes only; trashed untouched")),
+                    ]),
+                    "retag back to undo",
+                )
+            }
+            "hub_notes" => {
+                let rows = self
+                    .api
+                    .hub_notes(
+                        opt_i64(args, "limit")?.unwrap_or(20).clamp(1, 500) as usize,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    (
+                        "hubs",
+                        Json::Arr(
+                            rows.iter()
+                                .map(|h| {
+                                    Json::obj(vec![
+                                        ("note_id", Json::Num(h.note_id as f64)),
+                                        ("title", Json::s(&h.title)),
+                                        ("inbound", Json::Num(h.inbound as f64)),
+                                        ("outbound", Json::Num(h.outbound as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("read only")),
+                ]))
+            }
+            "checklist_rollup" => {
+                let rollup = self.api.checklist_rollup(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&rollup.summary())),
+                    ("items_total", Json::Num(rollup.items_total as f64)),
+                    ("items_done", Json::Num(rollup.items_done as f64)),
+                    (
+                        "reminders_overdue",
+                        Json::Num(rollup.reminders_overdue as f64),
+                    ),
+                    ("note", Json::s("read only")),
+                ]))
+            }
             "export_notes" => {
                 let (notebooks, notes, truncated) = self
                     .api
@@ -9868,6 +15467,7 @@ impl SemanticApp for ArchiveApp {
                 verb("list", false, &[("query", "string", false)]),
                 verb("probe", false, &[]),
                 verb("health", false, &[]),
+                verb("package_info", false, &[]),
                 verb("test_integrity", false, &[]),
                 verb("read_entry", false, &[("index", "integer", true)]),
                 verb(
@@ -10024,6 +15624,13 @@ impl SemanticApp for ArchiveApp {
                         Json::Arr(health.windows_hostile.iter().map(Json::s).collect()),
                     ),
                 ]))
+            }
+            "package_info" => {
+                let lines = self.api.package_info().map_err(classify)?;
+                ok_read(Json::obj(vec![(
+                    "lines",
+                    Json::Arr(lines.iter().map(Json::s).collect()),
+                )]))
             }
             "test_integrity" => {
                 let report = self.api.test_integrity().map_err(classify)?;
@@ -10580,6 +16187,271 @@ impl SemanticApp for BackupApp {
                 ),
                 verb("health", false, &[("job_id", "string", true)]),
                 verb("health_all", false, &[]),
+                // Leap-28: aggregate timeline report (GUI dialog
+                // parity), daemon status, orchestration wave
+                // plan (runs nothing), repair plan/execute
+                // (plan stored by facade; execute confirmation-
+                // gated and plan-bound in plan() below).
+                verb(
+                    "timeline_report",
+                    false,
+                    &[
+                        ("job_id", "string", true),
+                        ("file", "string", false),
+                        ("limit", "integer", false),
+                    ],
+                ),
+                // Leap-31: signing/service facade verbs wired.
+                // Public keys only; no seed ever crosses the bus.
+                verb(
+                    "verify_signatures",
+                    false,
+                    &[("job_id", "string", true), ("trusted_keys", "array", false)],
+                ),
+                verb(
+                    "service_plan",
+                    false,
+                    &[
+                        ("kind", "string", true),
+                        ("exe", "string", true),
+                        ("jobs_file", "string", true),
+                        ("interval_secs", "integer", false),
+                    ],
+                ),
+                verb("local_next_runs", false, &[("zone", "string", true)]),
+                // Leap-32: local due assessment (sensitive
+                // read) + the orchestrated tick itself, the
+                // last facade verb without a bus row.
+                verb(
+                    "local_due",
+                    false,
+                    &[("zone", "string", true), ("grace_secs", "integer", false)],
+                ),
+                // Leap-33 verification schedule + integrity
+                // history (assessment only; recording runs a
+                // real verification and appends evidence).
+                verb(
+                    "verification_schedule",
+                    false,
+                    &[("job_id", "string", true)],
+                ),
+                destructive(
+                    "set_verification_schedule",
+                    &[("job_id", "string", true), ("schedule", "string", true)],
+                ),
+                destructive(
+                    "record_verification",
+                    &[
+                        ("job_id", "string", true),
+                        ("snapshot_id", "string", false),
+                        ("tier", "string", false),
+                    ],
+                ),
+                // Leap-34 recovery-kit plan (fingerprint +
+                // escrow only; no secret material, no
+                // escrow service contacted).
+                verb(
+                    "recovery_kit_plan",
+                    false,
+                    &[
+                        ("job_id", "string", true),
+                        ("fingerprint", "string", true),
+                        ("escrow", "string", false),
+                    ],
+                ),
+                destructive(
+                    "recovery_kit_record",
+                    &[
+                        ("job_id", "string", true),
+                        ("fingerprint", "string", true),
+                        ("escrow", "string", false),
+                    ],
+                ),
+                // Leap-35 bandwidth + schedule window
+                // (assessment only; daemon enforcement
+                // still owed).
+                verb(
+                    "transfer_window_assess",
+                    false,
+                    &[
+                        ("job_id", "string", true),
+                        ("spec", "string", false),
+                        ("minute", "integer", false),
+                        ("metered", "boolean", false),
+                        ("battery", "boolean", false),
+                        ("bytes", "integer", false),
+                    ],
+                ),
+                destructive(
+                    "set_transfer_window",
+                    &[("job_id", "string", true), ("spec", "string", true)],
+                ),
+                // Leap-36 stated-zone daemon tick + target
+                // health (tick runs due jobs; target check
+                // is a local metadata probe only).
+                verb(
+                    "zone_tick_plan",
+                    false,
+                    &[("zone", "string", true), ("skip_missed", "boolean", false)],
+                ),
+                destructive(
+                    "zone_tick_run",
+                    &[("zone", "string", true), ("skip_missed", "boolean", false)],
+                ),
+                verb("target_health_list", false, &[("job_id", "string", true)]),
+                destructive("target_health_check", &[("job_id", "string", true)]),
+                // Leap-37 job cloning/templates (recorded
+                // template only; instantiating creates no job).
+                verb("job_templates_list", false, &[("job_id", "string", true)]),
+                destructive(
+                    "job_template_clone",
+                    &[("job_id", "string", true), ("name", "string", true)],
+                ),
+                // Leap-38 backup set export/import (portable
+                // JSON, secrets excluded; importing creates
+                // no job and runs no backup).
+                verb(
+                    "backup_set_export",
+                    false,
+                    &[("job_id", "string", true), ("name", "string", false)],
+                ),
+                destructive(
+                    "backup_set_import",
+                    &[
+                        ("job_id", "string", true),
+                        ("json", "string", true),
+                        ("strategy", "string", true),
+                    ],
+                ),
+                // Leap-39 alternate-location restore plan
+                // + job dependency order (plans only;
+                // nothing restored, scheduled or run).
+                verb(
+                    "restore_remap_plan",
+                    false,
+                    &[("job_id", "string", true), ("name", "string", false)],
+                ),
+                destructive(
+                    "restore_remap_record",
+                    &[
+                        ("job_id", "string", true),
+                        ("name", "string", true),
+                        ("snapshot", "string", true),
+                        ("rules", "string", true),
+                        ("files", "string", true),
+                    ],
+                ),
+                verb("job_deps_order", false, &[("job_id", "string", true)]),
+                destructive(
+                    "job_deps_record",
+                    &[("job_id", "string", true), ("node", "string", true)],
+                ),
+                // Leap-40 job hooks + media rotation
+                // (plans only; nothing executed, mounted
+                // or probed).
+                verb(
+                    "job_hooks_plan",
+                    false,
+                    &[("job_id", "string", true), ("phase", "string", false)],
+                ),
+                destructive(
+                    "job_hooks_record",
+                    &[("job_id", "string", true), ("hook", "string", true)],
+                ),
+                verb(
+                    "media_rotation_plan",
+                    false,
+                    &[("job_id", "string", true), ("today_day", "integer", false)],
+                ),
+                destructive(
+                    "media_rotation_record",
+                    &[("job_id", "string", true), ("media", "string", true)],
+                ),
+                // Leap-41 encryption audit (recorded facts
+                // only; no key material, nothing
+                // re-encrypted).
+                verb(
+                    "encryption_audit_plan",
+                    false,
+                    &[("job_id", "string", true), ("today_day", "integer", false)],
+                ),
+                destructive(
+                    "encryption_audit_record",
+                    &[("job_id", "string", true), ("entry", "string", true)],
+                ),
+                // Leap-42 restore tags + job priority
+                // (recorded models only).
+                verb(
+                    "restore_tags_plan",
+                    false,
+                    &[("job_id", "string", true), ("today_day", "integer", false)],
+                ),
+                destructive(
+                    "restore_tags_record",
+                    &[("job_id", "string", true), ("entry", "string", true)],
+                ),
+                verb(
+                    "job_priority_plan",
+                    false,
+                    &[("job_id", "string", true), ("today_day", "integer", false)],
+                ),
+                destructive(
+                    "job_priority_record",
+                    &[("job_id", "string", true), ("entry", "string", true)],
+                ),
+                // Leap-44 job health (recorded facts
+                // only).
+                verb(
+                    "job_health_plan",
+                    false,
+                    &[("job_id", "string", true), ("today_day", "integer", false)],
+                ),
+                destructive(
+                    "job_health_record",
+                    &[("job_id", "string", true), ("entry", "string", true)],
+                ),
+                // Leap-45 restore-point comparison
+                // (recorded facts only).
+                verb("restore_compare_plan", false, &[("job_id", "string", true)]),
+                destructive(
+                    "restore_compare_record",
+                    &[("job_id", "string", true), ("entry", "string", true)],
+                ),
+                // Leap-46 notification rules (recorded
+                // rules only; nothing is sent).
+                verb(
+                    "notification_rules_plan",
+                    false,
+                    &[("job_id", "string", true)],
+                ),
+                destructive(
+                    "notification_rules_record",
+                    &[("job_id", "string", true), ("entry", "string", true)],
+                ),
+                verb("catalog_search_plan", false, &[("job_id", "string", true)]),
+                verb(
+                    "catalog_search_all",
+                    false,
+                    &[("pattern", "string", true), ("limit", "integer", false)],
+                ),
+                destructive(
+                    "catalog_search_record",
+                    &[("job_id", "string", true), ("entry", "string", true)],
+                ),
+                verb(
+                    "orchestration_simulate",
+                    false,
+                    &[
+                        ("fail_job_id", "string", true),
+                        ("max_parallel", "integer", false),
+                        ("run_dependents", "boolean", false),
+                    ],
+                ),
+                // Leap-29: shared-store migration/GC bus wiring.
+                // Plans are stateful (facade stores the exact
+                // fingerprint); executes are destructive and
+                // confirmation-gated, with approver plan text
+                // naming jobs/store/fingerprint (and retire).
                 verb(
                     "compare",
                     false,
@@ -10757,6 +16629,57 @@ impl SemanticApp for BackupApp {
                 destructive("execute_restore", &[]),
                 destructive("execute_restore_overwrite", &[]),
                 destructive("apply_retention", &[("job_id", "string", true)]),
+                // Leap-26 bus wiring: daemon/orchestration/
+                // shared-store/repair facade verbs. Plans are
+                // read-only; the tick is the one executor and
+                // stays confirmation-gated in the facade.
+                verb("daemon_status", false, &[]),
+                verb(
+                    "orchestration_plan",
+                    false,
+                    &[
+                        ("max_parallel", "integer", false),
+                        ("cpu_budget", "integer", false),
+                        ("io_budget", "integer", false),
+                        ("byte_budget", "integer", false),
+                        ("window_secs", "integer", false),
+                        ("aging_secs_per_point", "integer", false),
+                        ("failure_policy", "string", false),
+                    ],
+                ),
+                destructive(
+                    "run_orchestrated_tick",
+                    &[
+                        ("max_parallel", "integer", false),
+                        ("cpu_budget", "integer", false),
+                        ("io_budget", "integer", false),
+                        ("byte_budget", "integer", false),
+                        ("window_secs", "integer", false),
+                        ("aging_secs_per_point", "integer", false),
+                        ("failure_policy", "string", false),
+                        ("run_dependents", "boolean", false),
+                        ("expected_fingerprint", "string", false),
+                    ],
+                ),
+                // Plan verbs store the pending plan the
+                // matching execute_* verb runs once, so they
+                // are stateful (excluded from readonly), like
+                // plan_restore/plan_bundle_import.
+                stateful(
+                    "plan_repair",
+                    &[("job_id", "string", true), ("snapshot_id", "string", true)],
+                ),
+                destructive("execute_repair", &[]),
+                stateful(
+                    "plan_shared_store",
+                    &[("job_ids", "array", true), ("shared_store", "string", true)],
+                ),
+                destructive("execute_shared_store", &[("retire", "boolean", false)]),
+                stateful(
+                    "plan_shared_gc",
+                    &[("job_ids", "array", true), ("shared_store", "string", true)],
+                ),
+                destructive("execute_shared_gc", &[]),
                 // Job management verbs: catalogued by the
                 // facade, gated there by can_manage_jobs
                 // (false on this bus until a host opts in).
@@ -10803,7 +16726,7 @@ impl SemanticApp for BackupApp {
             ],
         )
     }
-    fn plan(&mut self, action: &str, _args: &Json) -> Result<String, BusError> {
+    fn plan(&mut self, action: &str, args: &Json) -> Result<String, BusError> {
         // `execute_restore*` takes no arguments: the plan text
         // is the only thing binding approval to the pending
         // restore, so it names the exact snapshot, target,
@@ -10837,6 +16760,159 @@ impl SemanticApp for BackupApp {
                 ),
                 None => "Bundle import: no pending plan (execute will refuse)".to_string(),
             },
+            // Approver-binding for the tick: name the exact
+            // wave plan (fingerprint, jobs, blockers) the
+            // confirmation covers; the host re-plans at
+            // execute time, so changed jobs/policy mismatch.
+            "run_orchestrated_tick" => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                match orchestration_policy_arg(args, now)
+                    .and_then(|policy| self.api.orchestration_plan(&policy, now).map_err(classify))
+                {
+                    Ok(plan) => format!(
+                        "Run orchestrated backup tick: {} job(s) in {} wave(s), {} deferred, {} blocker(s), fingerprint {}",
+                        plan.planned_count(),
+                        plan.waves.len(),
+                        plan.deferred.len(),
+                        plan.blockers.len(),
+                        plan.fingerprint()
+                    ),
+                    Err(e) => format!("Run orchestrated backup tick (will refuse: {e:?})"),
+                }
+            }
+            // Execute verbs take no plan arguments: name the
+            // exact pending plan approval covers.
+            "execute_repair" => match self.api.pending_repair_summary() {
+                Some(p) => format!(
+                    "Repair snapshot {} of job {}: {}",
+                    p.snapshot_id, p.job_id, p.summary
+                ),
+                None => "Repair: no pending plan (execute will refuse)".to_string(),
+            },
+            "execute_shared_store" => match self.api.pending_shared_store_summary() {
+                Some(p) => format!(
+                    "Migrate jobs [{}] to shared store {} (plan fingerprint {}; retire per-job copies: {})",
+                    p.job_ids.join(", "),
+                    p.shared_store.display(),
+                    p.fingerprint,
+                    opt_bool(args, "retire", false)?
+                ),
+                None => "Shared-store migration: no pending plan (execute will refuse)".into(),
+            },
+            "execute_shared_gc" => match self.api.pending_shared_gc_summary() {
+                Some(p) => format!(
+                    "Shared-store GC for jobs [{}] in {} (plan fingerprint {})",
+                    p.job_ids.join(", "),
+                    p.shared_store.display(),
+                    p.fingerprint
+                ),
+                None => "Shared-store GC: no pending plan (execute will refuse)".into(),
+            },
+            "set_verification_schedule" => format!(
+                "Set verification schedule of backup job {} to {:?} (persisted in the job directory; assessment only, nothing verifies itself in the background)",
+                arg_str(args, "job_id").unwrap_or("?"),
+                arg_str(args, "schedule").unwrap_or("?")
+            ),
+            "record_verification" => format!(
+                "Run {} verification of snapshot {} of backup job {} and append the result to its integrity history (full-hash re-hashes every file; manifest tier only proves the manifest parses; history is unsigned local evidence)",
+                opt_str(args, "tier")?.unwrap_or("full-hash"),
+                opt_str(args, "snapshot_id")?.filter(|s| !s.is_empty()).unwrap_or("latest"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "recovery_kit_record" => format!(
+                "Record recovery-kit plan for backup job {} with escrow {:?} in its job directory (key fingerprint + escrow only; passphrase and key material are never stored, printed or transmitted; no escrow service contacted)",
+                arg_str(args, "job_id").unwrap_or("?"),
+                opt_str(args, "escrow")?.unwrap_or("print")
+            ),
+            "set_transfer_window" => format!(
+                "Record bandwidth + schedule-window policy for backup job {} from spec {:?} (throttle, allowed hours, metered/battery policy; assessment only, the daemon does not enforce it during a run yet)",
+                arg_str(args, "job_id").unwrap_or("?"),
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "zone_tick_run" => format!(
+                "Run one stated-zone daemon tick in zone {:?} (schedules read as local wall-clock, DST honoured; due jobs back up under the per-job lock with failure backoff; retention never runs implicitly)",
+                arg_str(args, "zone").unwrap_or("?")
+            ),
+            "target_health_check" => format!(
+                "Probe the destination target of backup job {} (local metadata only; the target is not written or contacted over a network) and record reachability in its job directory",
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "job_template_clone" => format!(
+                "Clone backup job {} into a recorded template named {:?} in its job directory (exact sources/destination/schedule/retention recorded; no job is created, no jobs file is written and no backup runs)",
+                arg_str(args, "job_id").unwrap_or("?"),
+                arg_str(args, "name").unwrap_or("?")
+            ),
+            "backup_set_import" => format!(
+                "Import a portable backup set into backup job {}'s directory book under conflict strategy {:?} (strict validation; secret or unknown fields refuse the whole import; the set is recorded only, no job is created, no jobs file is written and no backup runs)",
+                arg_str(args, "job_id").unwrap_or("?"),
+                arg_str(args, "strategy").unwrap_or("?")
+            ),
+            "restore_remap_record" => format!(
+                "Record alternate-location restore plan {:?} from snapshot {:?} in backup job {}'s directory (rules and recorded files as supplied; plan only, nothing is restored, copied or overwritten and the alternate location is not probed)",
+                arg_str(args, "name").unwrap_or("?"),
+                arg_str(args, "snapshot").unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "job_deps_record" => format!(
+                "Record job node {:?} in backup job {}'s dependency graph (cycles and duplicates refuse; plan only, nothing is scheduled or run)",
+                arg_str(args, "node").unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "job_hooks_record" => format!(
+                "Record job hook {:?} in backup job {}'s directory (shell metacharacters and secret material refuse; plan only, nothing is executed and the daemon does not run hooks yet)",
+                arg_str(args, "hook")
+                    .unwrap_or("?")
+                    .split('|')
+                    .next()
+                    .unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "media_rotation_record" => format!(
+                "Record media item {:?} in backup job {}'s rotation pool (duplicates refuse; recorded facts only, nothing is mounted, written or ejected)",
+                arg_str(args, "media")
+                    .unwrap_or("?")
+                    .split('|')
+                    .next()
+                    .unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "encryption_audit_record" => format!(
+                "Record encryption posture for job {:?} in backup job {}'s directory (secret material and inconsistent facts refuse; recorded facts only, no key material accepted and nothing is re-encrypted)",
+                arg_str(args, "entry")
+                    .unwrap_or("?")
+                    .split('|')
+                    .next()
+                    .unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "restore_tags_record" => format!(
+                "Record restore point/step {:?} in backup job {}'s directory (duplicates and illegal repeats refuse; recorded points only, nothing pinned or deleted on any backend)",
+                arg_str(args, "entry").unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "job_priority_record" => format!(
+                "Record priority job/transition {:?} in backup job {}'s directory (illegal transitions refuse; queue model only, nothing started or reordered)",
+                arg_str(args, "entry").unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "job_health_record" => format!(
+                "Record job health entry/outcome {:?} in backup job {}'s directory (duplicates and predated outcomes refuse; recorded facts only, nothing run or repaired)",
+                arg_str(args, "entry").unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "restore_compare_record" => format!(
+                "Record restore point/step {:?} in backup job {}'s directory (duplicates refuse; recorded facts only, no snapshot read, restored or deleted)",
+                arg_str(args, "entry").unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "notification_rules_record" => format!(
+                "Record notification rule/step {:?} in backup job {}'s directory (duplicates and critical-disable refuse; recorded rules only, nothing is sent)",
+                arg_str(args, "entry").unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
             other => format!("backup.{other}"),
         })
     }
@@ -12093,6 +18169,685 @@ impl SemanticApp for BackupApp {
                     ("note", Json::s("plan only; nothing copied or deleted")),
                 ]))
             }
+            "timeline_report" => {
+                let view = self
+                    .api
+                    .timeline_report(
+                        arg_str(args, "job_id")?,
+                        opt_str(args, "file")?,
+                        opt_u64(args, "limit")?.unwrap_or(20) as usize,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&view.job_id)),
+                    ("snapshots", Json::Num(view.snapshots as f64)),
+                    ("lines", strs_json(&view.lines)),
+                    ("lines_total", Json::Num(view.lines_total as f64)),
+                    (
+                        "note",
+                        Json::s("read-only aggregate timeline report; nothing restored"),
+                    ),
+                ]))
+            }
+            "local_due" => {
+                let zone = arg_str(args, "zone")?;
+                let grace = opt_u64(args, "grace_secs")?.unwrap_or(3600);
+                let rows = self.api.local_due(zone, grace, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("zone", Json::s(zone)),
+                    ("grace_secs", Json::Num(grace as f64)),
+                    (
+                        "jobs",
+                        Json::Arr(
+                            rows.iter()
+                                .map(|a| {
+                                    Json::obj(vec![
+                                        ("job_id", Json::s(&a.job_id)),
+                                        ("state", Json::s(format!("{:?}", a.state))),
+                                        ("label", Json::s(a.label())),
+                                        (
+                                            "missed_occurrences",
+                                            Json::Num(a.missed_occurrences as f64),
+                                        ),
+                                        (
+                                            "missed_count_capped",
+                                            Json::Bool(a.missed_count_capped),
+                                        ),
+                                        (
+                                            "latest_missed_unix",
+                                            a.latest_missed_unix
+                                                .map(|n| Json::Num(n as f64))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        (
+                                            "next_run_unix",
+                                            a.next_run_unix
+                                                .map(|n| Json::Num(n as f64))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        ("overdue_secs", Json::Num(a.overdue_secs as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("stated-zone local due assessment from real history; runs nothing, daemon tick stays UTC"),
+                    ),
+                ]))
+            }
+            "verification_schedule" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let lines = self
+                    .api
+                    .verification_schedule(&job_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("assessment only; no background daemon verifies anything"),
+                    ),
+                ]))
+            }
+            "set_verification_schedule" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let schedule = arg_str(args, "schedule")?.to_string();
+                let summary = self
+                    .api
+                    .set_verification_schedule(&job_id, &schedule, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("schedule", Json::s(&schedule)),
+                        ("summary", Json::s(&summary)),
+                    ]),
+                    "set the schedule again to change it; history is kept",
+                )
+            }
+            "record_verification" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let snapshot_id = opt_str(args, "snapshot_id")?.unwrap_or("").to_string();
+                let tier = opt_str(args, "tier")?.unwrap_or("").to_string();
+                let summary = self
+                    .api
+                    .record_verification(&job_id, &snapshot_id, &tier, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("summary", Json::s(&summary)),
+                    ]),
+                    "the appended integrity record is evidence and is not removed by undo",
+                )
+            }
+            "recovery_kit_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let fingerprint = arg_str(args, "fingerprint")?.to_string();
+                let escrow = opt_str(args, "escrow")?.unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .recovery_kit_plan(&job_id, &fingerprint, &escrow, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("printable summary only; no secret material, no escrow service contacted"),
+                    ),
+                ]))
+            }
+            "recovery_kit_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let fingerprint = arg_str(args, "fingerprint")?.to_string();
+                let escrow = opt_str(args, "escrow")?.unwrap_or("").to_string();
+                let summary = self
+                    .api
+                    .recovery_kit_record(&job_id, &fingerprint, &escrow, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("summary", Json::s(&summary)),
+                    ]),
+                    "record again to replace the plan; no secret material was stored",
+                )
+            }
+            "transfer_window_assess" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let spec = opt_str(args, "spec")?.unwrap_or("").to_string();
+                let minute = opt_u64(args, "minute")?.unwrap_or(720) as u32;
+                let metered = opt_bool(args, "metered", false)?;
+                let battery = opt_bool(args, "battery", false)?;
+                let bytes = opt_u64(args, "bytes")?.unwrap_or(0);
+                let lines = self
+                    .api
+                    .transfer_window_assess(&job_id, &spec, minute, metered, battery, bytes, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("assessment only; daemon enforcement still owed"),
+                    ),
+                ]))
+            }
+            "set_transfer_window" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let spec = arg_str(args, "spec")?.to_string();
+                let summary = self
+                    .api
+                    .set_transfer_window(&job_id, &spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("summary", Json::s(&summary)),
+                    ]),
+                    "record again to replace the policy; daemon enforcement is still owed",
+                )
+            }
+            "zone_tick_plan" => {
+                let zone = arg_str(args, "zone")?.to_string();
+                let skip_missed = opt_bool(args, "skip_missed", false)?;
+                let lines = self
+                    .api
+                    .zone_tick_plan(&zone, skip_missed, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("zone", Json::s(&zone)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("plan only; nothing ran")),
+                ]))
+            }
+            "zone_tick_run" => {
+                let zone = arg_str(args, "zone")?.to_string();
+                let skip_missed = opt_bool(args, "skip_missed", false)?;
+                let lines = self
+                    .api
+                    .zone_tick_run(&zone, skip_missed, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("zone", Json::s(&zone)), ("lines", strs_json(&lines))]),
+                    "snapshots taken by due jobs stay; retention was not run",
+                )
+            }
+            "target_health_list" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let lines = self
+                    .api
+                    .target_health_list(&job_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("local records only; nothing contacted")),
+                ]))
+            }
+            "target_health_check" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let lines = self
+                    .api
+                    .target_health_check(&job_id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "record again to refresh reachability; target was not written",
+                )
+            }
+            "job_templates_list" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let lines = self
+                    .api
+                    .job_templates_list(&job_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("templates only; nothing created")),
+                ]))
+            }
+            "job_template_clone" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let name = arg_str(args, "name")?.to_string();
+                let lines = self
+                    .api
+                    .job_template_clone(&job_id, &name, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("name", Json::s(&name)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "template recorded only; no job created and no backup ran",
+                )
+            }
+            "backup_set_export" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let name = opt_str(args, "name")?.unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .backup_set_export(&job_id, &name, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("portable definitions only; secrets excluded, nothing created"),
+                    ),
+                ]))
+            }
+            "backup_set_import" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let json = arg_str(args, "json")?.to_string();
+                let strategy = arg_str(args, "strategy")?.to_string();
+                let lines = self
+                    .api
+                    .backup_set_import(&job_id, &json, &strategy, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("strategy", Json::s(&strategy)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "set recorded only; no job created and no backup ran",
+                )
+            }
+            "restore_remap_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let name = opt_str(args, "name")?.unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .restore_remap_plan(&job_id, &name, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("plan only; nothing restored, copied or overwritten"),
+                    ),
+                ]))
+            }
+            "restore_remap_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let name = arg_str(args, "name")?.to_string();
+                let snapshot = arg_str(args, "snapshot")?.to_string();
+                let rules = arg_str(args, "rules")?.to_string();
+                let files = arg_str(args, "files")?.to_string();
+                let lines = self
+                    .api
+                    .restore_remap_record(&job_id, &name, &snapshot, &rules, &files, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("name", Json::s(&name)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "plan recorded only; nothing restored",
+                )
+            }
+            "job_deps_order" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let lines = self.api.job_deps_order(&job_id, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("plan only; nothing scheduled or run")),
+                ]))
+            }
+            "job_deps_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let node = arg_str(args, "node")?.to_string();
+                let lines = self
+                    .api
+                    .job_deps_record(&job_id, &node, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "graph recorded only; nothing scheduled or run",
+                )
+            }
+            "job_hooks_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let phase = opt_str(args, "phase")?.unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .job_hooks_plan(&job_id, &phase, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("plan only; nothing executed")),
+                ]))
+            }
+            "job_hooks_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let hook = arg_str(args, "hook")?.to_string();
+                let lines = self
+                    .api
+                    .job_hooks_record(&job_id, &hook, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "plan recorded only; nothing executed",
+                )
+            }
+            "media_rotation_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let today_day = opt_u64(args, "today_day")?.unwrap_or(0);
+                let lines = self
+                    .api
+                    .media_rotation_plan(&job_id, today_day, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("plan only; no drive probed")),
+                ]))
+            }
+            "media_rotation_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let media = arg_str(args, "media")?.to_string();
+                let lines = self
+                    .api
+                    .media_rotation_record(&job_id, &media, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "facts recorded only; no drive probed",
+                )
+            }
+            "encryption_audit_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let today_day = opt_u64(args, "today_day")?.unwrap_or(0);
+                let lines = self
+                    .api
+                    .encryption_audit_plan(&job_id, today_day, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("recorded facts only; nothing re-encrypted")),
+                ]))
+            }
+            "encryption_audit_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let entry = arg_str(args, "entry")?.to_string();
+                let lines = self
+                    .api
+                    .encryption_audit_record(&job_id, &entry, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "facts recorded only; nothing re-encrypted",
+                )
+            }
+            "restore_tags_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let today_day = opt_u64(args, "today_day")?.unwrap_or(0);
+                let lines = self
+                    .api
+                    .restore_tags_plan(&job_id, today_day, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("recorded points only; nothing pinned or deleted"),
+                    ),
+                ]))
+            }
+            "restore_tags_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let entry = arg_str(args, "entry")?.to_string();
+                let lines = self
+                    .api
+                    .restore_tags_record(&job_id, &entry, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "recorded points only; nothing pinned or deleted",
+                )
+            }
+            "job_priority_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let today_day = opt_u64(args, "today_day")?.unwrap_or(0);
+                let lines = self
+                    .api
+                    .job_priority_plan(&job_id, today_day, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("queue model only; no scheduler touched")),
+                ]))
+            }
+            "job_priority_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let entry = arg_str(args, "entry")?.to_string();
+                let lines = self
+                    .api
+                    .job_priority_record(&job_id, &entry, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "queue model only; nothing started or reordered",
+                )
+            }
+            "job_health_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let today_day = opt_u64(args, "today_day")?.unwrap_or(0);
+                let lines = self
+                    .api
+                    .job_health_plan(&job_id, today_day, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("recorded facts only; nothing run or repaired"),
+                    ),
+                ]))
+            }
+            "job_health_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let entry = arg_str(args, "entry")?.to_string();
+                let lines = self
+                    .api
+                    .job_health_record(&job_id, &entry, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "recorded facts only; nothing run or repaired",
+                )
+            }
+            "restore_compare_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let lines = self
+                    .api
+                    .restore_compare_plan(&job_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("recorded facts only; no snapshot read, restored or deleted"),
+                    ),
+                ]))
+            }
+            "restore_compare_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let entry = arg_str(args, "entry")?.to_string();
+                let lines = self
+                    .api
+                    .restore_compare_record(&job_id, &entry, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "recorded facts only; no snapshot read, restored or deleted",
+                )
+            }
+            "notification_rules_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let lines = self
+                    .api
+                    .notification_rules_plan(&job_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("recorded rules only; nothing is sent")),
+                ]))
+            }
+            "notification_rules_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let entry = arg_str(args, "entry")?.to_string();
+                let lines = self
+                    .api
+                    .notification_rules_record(&job_id, &entry, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "recorded rules only; nothing is sent",
+                )
+            }
+            "catalog_search_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let lines = self
+                    .api
+                    .catalog_search_plan(&job_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s(
+                            "recorded queries; counts refresh from snapshot manifests via catalog_search_record refresh; nothing restored",
+                        ),
+                    ),
+                ]))
+            }
+            "catalog_search_all" => {
+                let pattern = arg_str(args, "pattern")?.to_string();
+                let limit = opt_u64(args, "limit")?.unwrap_or(100) as usize;
+                let lines = self
+                    .api
+                    .catalog_search_all(&pattern, limit, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("pattern", Json::s(&pattern)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("manifests only across all jobs; nothing restored"),
+                    ),
+                ]))
+            }
+            "catalog_search_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let entry = arg_str(args, "entry")?.to_string();
+                let refreshed = entry == "refresh";
+                let lines = self
+                    .api
+                    .catalog_search_record(&job_id, &entry, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    if refreshed {
+                        "counts refreshed from snapshot manifests; nothing restored"
+                    } else {
+                        "recorded only; nothing searched or restored"
+                    },
+                )
+            }
+            "orchestration_simulate" => {
+                let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
+                policy.now_unix = now.max(0) as u64;
+                if let Some(n) = opt_u64(args, "max_parallel")? {
+                    policy.max_parallel = (n as usize).clamp(1, 64);
+                }
+                if args
+                    .get("run_dependents")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false)
+                {
+                    policy.failure_policy =
+                        crabby_backup::orchestration::FailurePolicy::RunDependents;
+                }
+                let fail_job_id = arg_str(args, "fail_job_id")?;
+                let sim = self
+                    .api
+                    .orchestration_simulate(fail_job_id, &policy, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("fail_job_id", Json::s(fail_job_id)),
+                    ("succeeded", strs_json(&sim.succeeded)),
+                    (
+                        "skipped",
+                        Json::Arr(
+                            sim.skipped
+                                .iter()
+                                .map(|s| {
+                                    Json::obj(vec![
+                                        ("job_id", Json::s(&s.job_id)),
+                                        ("reason", Json::s(&s.reason)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("rerun", strs_json(&sim.rerun)),
+                    ("note", Json::s("simulation only; nothing ran")),
+                ]))
+            }
             "inspect_bundle" => {
                 let bundle = PathBuf::from(arg_str(args, "bundle")?);
                 let info = self.api.inspect_bundle(&bundle, now).map_err(classify)?;
@@ -12211,6 +18966,21 @@ impl SemanticApp for BackupApp {
                         ),
                         ("copied_files", Json::Num(report.copied_files as f64)),
                         ("copied_bytes", Json::Num(report.copied_bytes as f64)),
+                        ("new_chunks", Json::Num(report.new_chunks as f64)),
+                        ("reused_chunks", Json::Num(report.reused_chunks as f64)),
+                        ("new_chunk_bytes", Json::Num(report.new_chunk_bytes as f64)),
+                        (
+                            "stored_chunk_bytes",
+                            Json::Num(report.stored_chunk_bytes as f64),
+                        ),
+                        (
+                            "compression_saved_bytes",
+                            Json::Num(report.compression_saved_bytes as f64),
+                        ),
+                        (
+                            "reused_chunk_bytes",
+                            Json::Num(report.reused_chunk_bytes as f64),
+                        ),
                         (
                             "fully_deduped_files",
                             Json::Num(report.fully_deduped_files as f64),
@@ -12335,6 +19105,376 @@ impl SemanticApp for BackupApp {
                     "pruned snapshots are deleted and cannot be restored",
                 )
             }
+            "daemon_status" => {
+                let items: Vec<Json> = self
+                    .api
+                    .daemon_status(now)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|j| {
+                        Json::obj(vec![
+                            ("job_id", Json::s(&j.job_id)),
+                            ("enabled", Json::Bool(j.enabled)),
+                            ("schedule_label", Json::s(&j.schedule_label)),
+                            ("due_state", Json::s(&j.due_state)),
+                            ("due_label", Json::s(&j.due_label)),
+                            ("missed_occurrences", Json::Num(j.missed_occurrences as f64)),
+                            ("next_run_unix", opt_num(j.next_run_unix)),
+                            ("last_success_unix", opt_num(j.last_success_unix)),
+                            (
+                                "consecutive_failures",
+                                Json::Num(j.consecutive_failures as f64),
+                            ),
+                            ("last_failure_unix", opt_num(j.last_failure_unix)),
+                            ("next_retry_unix", opt_num(j.next_retry_unix)),
+                            ("backed_off", Json::Bool(j.backed_off)),
+                            (
+                                "state_error",
+                                j.state_error.as_deref().map(Json::s).unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("jobs", Json::Arr(items))]))
+            }
+            "orchestration_plan" => {
+                let policy = orchestration_policy_arg(args, now)?;
+                let plan = self
+                    .api
+                    .orchestration_plan(&policy, now)
+                    .map_err(classify)?;
+                ok_read(orchestration_plan_json(&plan))
+            }
+            "run_orchestrated_tick" => {
+                let policy = orchestration_policy_arg(args, now)?;
+                // Leap-32 fingerprint binding: the plan the
+                // approver saw must still be the plan that runs.
+                if let Some(expected) = opt_str(args, "expected_fingerprint")? {
+                    let plan = self
+                        .api
+                        .orchestration_plan(&policy, now)
+                        .map_err(classify)?;
+                    if plan.fingerprint() != expected {
+                        return Err(BusError::Failed {
+                            reason: format!(
+                                "orchestration plan changed since approval (fingerprint {} != expected {expected}); nothing ran",
+                                plan.fingerprint()
+                            ),
+                        });
+                    }
+                }
+                let report = self
+                    .api
+                    .run_orchestrated_tick(&policy, confirmed, now)
+                    .map_err(classify)?;
+                let reports: Vec<Json> = report
+                    .reports
+                    .iter()
+                    .map(|r| {
+                        Json::obj(vec![
+                            ("job_id", Json::s(&r.job_id)),
+                            ("label", Json::s(r.label())),
+                        ])
+                    })
+                    .collect();
+                ok_mutated(
+                    Json::obj(vec![
+                        ("plan", orchestration_plan_json(&report.plan)),
+                        ("reports", Json::Arr(reports)),
+                        ("ran", Json::Num(report.ran() as f64)),
+                        ("failed", Json::Num(report.failed() as f64)),
+                    ]),
+                    "snapshots written by ran jobs stay; no bus undo",
+                )
+            }
+            "plan_repair" => {
+                let plan = self
+                    .api
+                    .plan_repair(arg_str(args, "job_id")?, arg_str(args, "snapshot_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&plan.job_id)),
+                    ("snapshot_id", Json::s(&plan.snapshot_id)),
+                    ("summary", Json::s(&plan.summary)),
+                    ("fully_repairable", Json::Bool(plan.fully_repairable)),
+                    ("repairable", strs_json(&plan.repairable)),
+                    ("repairable_total", Json::Num(plan.repairable_total as f64)),
+                    ("unrecoverable", strs_json(&plan.unrecoverable)),
+                    (
+                        "unrecoverable_total",
+                        Json::Num(plan.unrecoverable_total as f64),
+                    ),
+                    ("extra_total", Json::Num(plan.extra_total as f64)),
+                    (
+                        "empty_dirs_to_recreate_total",
+                        Json::Num(plan.empty_dirs_to_recreate_total as f64),
+                    ),
+                    (
+                        "symlinks_to_recreate_total",
+                        Json::Num(plan.symlinks_to_recreate_total as f64),
+                    ),
+                    ("note", Json::s("plan only; nothing repaired or deleted")),
+                ]))
+            }
+            "plan_shared_store" => {
+                let job_ids = str_arr(args, "job_ids")?;
+                let store = PathBuf::from(arg_str(args, "shared_store")?);
+                let plan = self
+                    .api
+                    .plan_shared_store(&job_ids, &store, now)
+                    .map_err(classify)?;
+                let jobs: Vec<Json> = plan
+                    .jobs
+                    .iter()
+                    .map(|j| {
+                        Json::obj(vec![
+                            ("job_id", Json::s(&j.job_id)),
+                            ("snapshots", Json::Num(j.snapshots as f64)),
+                            ("unique_chunks", Json::Num(j.unique_chunks as f64)),
+                            ("stored_bytes", Json::Num(j.stored_bytes as f64)),
+                            ("shared_chunks", Json::Num(j.shared_chunks as f64)),
+                            ("shared_bytes", Json::Num(j.shared_bytes as f64)),
+                            ("exclusive_bytes", Json::Num(j.exclusive_bytes as f64)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(plan.summary())),
+                    ("verdict", Json::s(format!("{:?}", plan.verdict))),
+                    ("jobs", Json::Arr(jobs)),
+                    ("stored_bytes", Json::Num(plan.stored_bytes as f64)),
+                    (
+                        "shared_store_bytes",
+                        Json::Num(plan.shared_store_bytes as f64),
+                    ),
+                    (
+                        "shared_store_chunks",
+                        Json::Num(plan.shared_store_chunks as f64),
+                    ),
+                    ("saving_bytes", Json::Num(plan.saving_bytes as f64)),
+                    (
+                        "saving_basis_points",
+                        Json::Num(plan.saving_basis_points as f64),
+                    ),
+                    ("cross_job_chunks", Json::Num(plan.cross_job_chunks as f64)),
+                    ("cross_job_bytes", Json::Num(plan.cross_job_bytes as f64)),
+                    ("legacy_files", Json::Num(plan.legacy_files as f64)),
+                    ("legacy_bytes", Json::Num(plan.legacy_bytes as f64)),
+                    ("steps", Json::Num(plan.steps.len() as f64)),
+                    ("blockers", strs_json(&plan.blockers)),
+                    ("fingerprint", Json::s(&plan.fingerprint)),
+                    ("note", Json::s("plan only; nothing migrated or deleted")),
+                ]))
+            }
+            "plan_shared_gc" => {
+                let job_ids = str_arr(args, "job_ids")?;
+                let store = PathBuf::from(arg_str(args, "shared_store")?);
+                let plan = self
+                    .api
+                    .plan_shared_gc(&job_ids, &store, now)
+                    .map_err(classify)?;
+                let unreferenced: Vec<Json> = plan
+                    .unreferenced
+                    .iter()
+                    .take(200)
+                    .map(|c| {
+                        Json::obj(vec![
+                            ("sha256", Json::s(&c.sha256_hex)),
+                            ("len", Json::Num(c.len as f64)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(plan.summary())),
+                    ("job_ids", strs_json(&plan.job_ids)),
+                    (
+                        "snapshots_scanned",
+                        Json::Num(plan.snapshots_scanned as f64),
+                    ),
+                    (
+                        "referenced_chunks",
+                        Json::Num(plan.referenced_chunks as f64),
+                    ),
+                    ("referenced_bytes", Json::Num(plan.referenced_bytes as f64)),
+                    ("missing_referenced", strs_json(&plan.missing_referenced)),
+                    ("corrupt_referenced", strs_json(&plan.corrupt_referenced)),
+                    ("unreferenced", Json::Arr(unreferenced)),
+                    (
+                        "unreferenced_total",
+                        Json::Num(plan.unreferenced.len() as f64),
+                    ),
+                    (
+                        "reclaimable_bytes",
+                        Json::Num(plan.reclaimable_bytes as f64),
+                    ),
+                    ("invalid_entries", strs_json(&plan.invalid_entries)),
+                    ("fingerprint", Json::s(&plan.fingerprint)),
+                    ("note", Json::s("plan only; nothing deleted")),
+                ]))
+            }
+            "execute_repair" => {
+                let report = self.api.execute_repair(confirmed, now).map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        ("snapshot_id", Json::s(&report.snapshot_id)),
+                        ("fully_repaired", Json::Bool(report.is_fully_repaired())),
+                        ("files_repaired", Json::Num(report.files_repaired as f64)),
+                        ("chunks_restored", Json::Num(report.chunks_restored as f64)),
+                        (
+                            "empty_dirs_recreated",
+                            Json::Num(report.empty_dirs_recreated as f64),
+                        ),
+                        (
+                            "symlinks_recreated",
+                            Json::Num(report.symlinks_recreated as f64),
+                        ),
+                        ("skipped_stale", Json::Num(report.skipped_stale as f64)),
+                        (
+                            "still_unrecoverable",
+                            strs_json(&report.still_unrecoverable),
+                        ),
+                        ("post_ok", Json::Num(report.post_ok as f64)),
+                        ("post_checked", Json::Num(report.post_checked as f64)),
+                        ("post_missing", strs_json(&report.post_missing)),
+                        ("post_corrupt", strs_json(&report.post_corrupt)),
+                    ]),
+                    "repaired bytes match manifest hashes; no bus undo",
+                )
+            }
+            "execute_shared_store" => {
+                let report = self
+                    .api
+                    .execute_shared_store(confirmed, opt_bool(args, "retire", false)?, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        ("fingerprint", Json::s(&report.fingerprint)),
+                        (
+                            "shared_store",
+                            Json::s(report.shared_store.to_string_lossy()),
+                        ),
+                        ("union_chunks", Json::Num(report.union_chunks as f64)),
+                        ("union_bytes", Json::Num(report.union_bytes as f64)),
+                        ("copied_chunks", Json::Num(report.copied_chunks as f64)),
+                        ("copied_bytes", Json::Num(report.copied_bytes as f64)),
+                        (
+                            "already_present_chunks",
+                            Json::Num(report.already_present_chunks as f64),
+                        ),
+                        ("saving_bytes", Json::Num(report.saving_bytes as f64)),
+                        ("jobs", Json::Num(report.jobs.len() as f64)),
+                    ]),
+                    "migration repoints jobs; no bus undo",
+                )
+            }
+            "execute_shared_gc" => {
+                let report = self
+                    .api
+                    .execute_shared_gc(confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        ("fingerprint", Json::s(&report.fingerprint)),
+                        ("deleted_chunks", Json::Num(report.deleted_chunks as f64)),
+                        ("reclaimed_bytes", Json::Num(report.reclaimed_bytes as f64)),
+                        ("kept_chunks", Json::Num(report.kept_chunks as f64)),
+                        (
+                            "missing_referenced",
+                            Json::Num(report.missing_referenced as f64),
+                        ),
+                        (
+                            "corrupt_referenced",
+                            Json::Num(report.corrupt_referenced as f64),
+                        ),
+                    ]),
+                    "deleted unreferenced chunks cannot be restored",
+                )
+            }
+            "service_plan" => {
+                let plan = self
+                    .api
+                    .service_plan(
+                        arg_str(args, "kind")?,
+                        &PathBuf::from(arg_str(args, "exe")?),
+                        &PathBuf::from(arg_str(args, "jobs_file")?),
+                        opt_u64(args, "interval_secs")?.unwrap_or(3600),
+                        now,
+                    )
+                    .map_err(classify)?;
+                let files: Vec<Json> = plan
+                    .files
+                    .iter()
+                    .map(|f| {
+                        Json::obj(vec![
+                            ("path", Json::s(f.path.to_string_lossy())),
+                            ("contents", Json::s(&f.contents)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("kind", Json::s(plan.kind.label())),
+                    ("files", Json::Arr(files)),
+                    ("install_steps", strs_json(&plan.install_steps)),
+                    ("uninstall_steps", strs_json(&plan.uninstall_steps)),
+                    ("notes", strs_json(&plan.notes)),
+                    (
+                        "note",
+                        Json::s("plan only; nothing written, installed or run"),
+                    ),
+                ]))
+            }
+            "local_next_runs" => {
+                let rows = self
+                    .api
+                    .local_next_runs(arg_str(args, "zone")?, now)
+                    .map_err(classify)?;
+                let items: Vec<Json> = rows
+                    .iter()
+                    .map(|(job_id, label, next)| {
+                        Json::obj(vec![
+                            ("job_id", Json::s(job_id)),
+                            ("label", Json::s(label)),
+                            ("next_run_unix", opt_num(*next)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("jobs", Json::Arr(items))]))
+            }
+            "verify_signatures" => {
+                let trusted = if args.get("trusted_keys").is_some() {
+                    str_arr(args, "trusted_keys")?
+                } else {
+                    Vec::new()
+                };
+                let report = self
+                    .api
+                    .verify_signatures(arg_str(args, "job_id")?, &trusted, now)
+                    .map_err(classify)?;
+                let rows: Vec<Json> = report
+                    .rows
+                    .iter()
+                    .take(200)
+                    .map(|(id, verdict)| {
+                        Json::obj(vec![
+                            ("snapshot_id", Json::s(id)),
+                            ("verdict", Json::s(format!("{verdict:?}"))),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(report.summary())),
+                    ("rows", Json::Arr(rows)),
+                    ("rows_total", Json::Num(report.rows.len() as f64)),
+                    ("trusted", Json::Num(report.trusted as f64)),
+                    ("untrusted", Json::Num(report.untrusted as f64)),
+                    ("unsigned", Json::Num(report.unsigned as f64)),
+                    ("invalid", Json::Num(report.invalid as f64)),
+                    ("chain_breaks", strs_json(&report.chain_breaks)),
+                ]))
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("backup.{other}"),
             }),
@@ -12375,7 +19515,286 @@ impl SemanticApp for BackupApp {
     }
 }
 
+fn opt_num(value: Option<u64>) -> Json {
+    value.map(|n| Json::Num(n as f64)).unwrap_or(Json::Null)
+}
+
+/// Caller policy for orchestration plan/tick; omitted fields
+/// keep the facade defaults, numeric fields are clamped to
+/// sane bounds instead of wrapping, and an unknown failure
+/// policy refuses instead of defaulting.
+fn orchestration_policy_arg(
+    args: &Json,
+    now: i64,
+) -> Result<crabby_backup::OrchestrationPolicy, BusError> {
+    let mut policy = crabby_backup::OrchestrationPolicy {
+        now_unix: now.max(0) as u64,
+        ..crabby_backup::OrchestrationPolicy::default()
+    };
+    if let Some(n) = opt_u64(args, "max_parallel")? {
+        policy.max_parallel = usize::try_from(n.clamp(1, 64)).unwrap_or(64);
+    }
+    if let Some(n) = opt_u64(args, "cpu_budget")? {
+        policy.cpu_budget = u32::try_from(n.clamp(1, 1024)).unwrap_or(1024);
+    }
+    if let Some(n) = opt_u64(args, "io_budget")? {
+        policy.io_budget = u32::try_from(n.clamp(1, 1024)).unwrap_or(1024);
+    }
+    policy.byte_budget = opt_u64(args, "byte_budget")?;
+    policy.window_secs = opt_u64(args, "window_secs")?;
+    if let Some(n) = opt_u64(args, "aging_secs_per_point")? {
+        policy.aging_secs_per_point = n;
+    }
+    match opt_str(args, "failure_policy")? {
+        None | Some("skip_dependents") => {
+            policy.failure_policy = crabby_backup::FailurePolicy::SkipDependents
+        }
+        Some("run_dependents") => {
+            policy.failure_policy = crabby_backup::FailurePolicy::RunDependents
+        }
+        Some(other) => {
+            return Err(BusError::InvalidInput {
+                reason: format!(
+                    "failure_policy must be skip_dependents|run_dependents, got {other:?}"
+                ),
+            })
+        }
+    }
+    // Leap-32 tick spelling: run_dependents=true is the
+    // run-dependents failure policy (union with failure_policy).
+    if opt_bool(args, "run_dependents", false)? {
+        policy.failure_policy = crabby_backup::FailurePolicy::RunDependents;
+    }
+    Ok(policy)
+}
+
+fn orchestration_plan_json(plan: &crabby_backup::OrchestrationPlan) -> Json {
+    let waves: Vec<Json> = plan
+        .waves
+        .iter()
+        .map(|w| {
+            let jobs: Vec<Json> = w
+                .jobs
+                .iter()
+                .map(|j| {
+                    Json::obj(vec![
+                        ("job_id", Json::s(&j.job_id)),
+                        ("effective_priority", Json::Num(j.effective_priority as f64)),
+                        ("aging_bonus", Json::Num(j.aging_bonus as f64)),
+                        ("est_bytes", Json::Num(j.est_bytes as f64)),
+                        ("est_secs", Json::Num(j.est_secs as f64)),
+                        ("cpu_units", Json::Num(j.cpu_units as f64)),
+                        ("io_units", Json::Num(j.io_units as f64)),
+                        ("reason", Json::s(&j.reason)),
+                    ])
+                })
+                .collect();
+            Json::obj(vec![
+                ("index", Json::Num(w.index as f64)),
+                ("jobs", Json::Arr(jobs)),
+                ("cpu_units", Json::Num(w.cpu_units as f64)),
+                ("io_units", Json::Num(w.io_units as f64)),
+                ("est_bytes", Json::Num(w.est_bytes as f64)),
+                ("est_secs", Json::Num(w.est_secs as f64)),
+            ])
+        })
+        .collect();
+    let deferred: Vec<Json> = plan
+        .deferred
+        .iter()
+        .map(|d| {
+            Json::obj(vec![
+                ("job_id", Json::s(&d.job_id)),
+                ("reason", Json::s(&d.reason)),
+            ])
+        })
+        .collect();
+    Json::obj(vec![
+        ("waves", Json::Arr(waves)),
+        ("deferred", Json::Arr(deferred)),
+        ("blockers", strs_json(&plan.blockers)),
+        ("planned_count", Json::Num(plan.planned_count() as f64)),
+        ("can_run", Json::Bool(plan.can_run())),
+        ("total_est_bytes", Json::Num(plan.total_est_bytes as f64)),
+        ("makespan_secs", Json::Num(plan.makespan_secs as f64)),
+        ("critical_path", strs_json(&plan.critical_path)),
+        (
+            "critical_path_secs",
+            Json::Num(plan.critical_path_secs as f64),
+        ),
+        ("fingerprint", Json::s(plan.fingerprint())),
+    ])
+}
+
 // ------------------------------------------------------------------ store
+
+/// Ranged relations (`[{app_id, dependency, kind, range}]`);
+/// malformed rows refuse instead of defaulting, mirroring
+/// `relations_arg`. Range text itself is validated by the
+/// planner, which names a bad range as a blocker/skip.
+fn ranged_arg(args: &Json) -> Result<Vec<crabby_store::RangedRelation>, BusError> {
+    let bad = |reason: String| BusError::InvalidInput { reason };
+    match args.get("ranged") {
+        None => Ok(Vec::new()),
+        Some(Json::Arr(rows)) => rows
+            .iter()
+            .map(|row| {
+                let field = |key: &str| -> Result<String, BusError> {
+                    row.get(key)
+                        .and_then(Json::as_str)
+                        .map(str::to_string)
+                        .ok_or_else(|| bad(format!("each ranged relation needs a string {key}")))
+                };
+                let kind_text = field("kind")?;
+                let kind = crabby_store::RelationKind::from_token(&kind_text).ok_or_else(|| {
+                    bad(format!(
+                        "ranged kind must be required|recommended|optional, got {kind_text:?}"
+                    ))
+                })?;
+                Ok(crabby_store::RangedRelation {
+                    app_id: field("app_id")?,
+                    dependency: field("dependency")?,
+                    kind,
+                    range: field("range")?,
+                })
+            })
+            .collect(),
+        Some(_) => Err(bad("ranged must be an array of relation objects".into())),
+    }
+}
+
+fn optional_policy_arg(args: &Json) -> Result<crabby_store::OptionalPolicy, BusError> {
+    let mut policy = crabby_store::OptionalPolicy::new();
+    if args.get("opt_in").is_some() {
+        policy.opt_in = str_arr(args, "opt_in")?.into_iter().collect();
+    }
+    policy.max_download_bytes = opt_u64(args, "max_download_bytes")?;
+    policy.include_recommended = opt_bool(args, "include_recommended", true)?;
+    Ok(policy)
+}
+
+fn uninstall_policy_arg(args: &Json) -> Result<crabby_store::UninstallPolicy, BusError> {
+    Ok(crabby_store::UninstallPolicy {
+        cascade_dependents: opt_bool(args, "cascade_dependents", false)?,
+        remove_orphans: opt_bool(args, "remove_orphans", false)?,
+    })
+}
+
+/// In-memory batch artifacts: `{app_id: artifact_hex}`.
+fn artifact_bytes_arg(args: &Json) -> Result<Vec<(String, Vec<u8>)>, BusError> {
+    match args.get("artifacts") {
+        Some(Json::Obj(pairs)) => pairs
+            .iter()
+            .map(|(app_id, hex)| {
+                let hex = hex.as_str().ok_or_else(|| BusError::InvalidInput {
+                    reason: "artifacts values must be hex strings".into(),
+                })?;
+                Ok((app_id.clone(), hex_decode(hex)?))
+            })
+            .collect(),
+        _ => Err(BusError::InvalidInput {
+            reason: "missing object argument \"artifacts\"".into(),
+        }),
+    }
+}
+
+/// On-disk batch artifacts: `{app_id: path}` (host-supplied
+/// files; the facade verifies bytes against the manifest).
+fn artifact_paths_arg(args: &Json) -> Result<Vec<(String, PathBuf)>, BusError> {
+    match args.get("artifacts") {
+        Some(Json::Obj(pairs)) => pairs
+            .iter()
+            .map(|(app_id, path)| {
+                let path = path.as_str().ok_or_else(|| BusError::InvalidInput {
+                    reason: "artifacts values must be path strings".into(),
+                })?;
+                Ok((app_id.clone(), PathBuf::from(path)))
+            })
+            .collect(),
+        _ => Err(BusError::InvalidInput {
+            reason: "missing object argument \"artifacts\"".into(),
+        }),
+    }
+}
+
+fn uninstall_plan_json(plan: &crabby_store::UninstallPlan) -> Json {
+    let ordered: Vec<Json> = plan
+        .ordered
+        .iter()
+        .map(|a| {
+            Json::obj(vec![
+                ("app_id", Json::s(&a.app_id)),
+                ("version", Json::s(a.version.to_string())),
+                ("reason", Json::s(format!("{:?}", a.reason))),
+            ])
+        })
+        .collect();
+    Json::obj(vec![
+        ("can_proceed", Json::Bool(plan.can_proceed())),
+        ("summary", Json::s(plan.summary())),
+        ("ordered", Json::Arr(ordered)),
+        ("blockers", strs_json(&plan.blockers)),
+        ("warnings", strs_json(&plan.warnings)),
+        ("kept_orphans", strs_json(&plan.kept_orphans)),
+    ])
+}
+
+fn install_batch_report_json(report: &crabby_store::InstallBatchReport) -> Json {
+    let installed: Vec<Json> = report
+        .installed
+        .iter()
+        .map(|a| {
+            Json::obj(vec![
+                ("app_id", Json::s(&a.app_id)),
+                ("version", Json::s(a.version.to_string())),
+                ("action", Json::s(a.action.label())),
+            ])
+        })
+        .collect();
+    let skipped: Vec<Json> = report
+        .skipped
+        .iter()
+        .map(|a| {
+            Json::obj(vec![
+                ("app_id", Json::s(&a.app_id)),
+                ("kind", Json::s(a.kind.label())),
+                ("reason", Json::s(&a.reason)),
+            ])
+        })
+        .collect();
+    Json::obj(vec![
+        ("summary", Json::s(report.summary())),
+        ("installed", Json::Arr(installed)),
+        ("already_satisfied", strs_json(&report.already_satisfied)),
+        ("skipped", Json::Arr(skipped)),
+        ("rolled_back", strs_json(&report.rolled_back)),
+        ("recovered", Json::Bool(report.recovered)),
+    ])
+}
+
+fn uninstall_exec_report_json(report: &crabby_store::UninstallExecReport) -> Json {
+    let removed: Vec<Json> = report
+        .removed
+        .iter()
+        .map(|a| {
+            Json::obj(vec![
+                ("app_id", Json::s(&a.app_id)),
+                ("version", Json::s(a.version.to_string())),
+                ("artifact_removed", Json::Bool(a.artifact_removed)),
+                ("record_removed", Json::Bool(a.record_removed)),
+            ])
+        })
+        .collect();
+    Json::obj(vec![
+        ("summary", Json::s(report.summary())),
+        ("removed", Json::Arr(removed)),
+        ("warnings", strs_json(&report.warnings)),
+        ("kept_orphans", strs_json(&report.kept_orphans)),
+        ("kept_superseded", Json::Num(report.kept_superseded as f64)),
+        ("kept_staged", Json::Num(report.kept_staged as f64)),
+        ("recovered", Json::Bool(report.recovered)),
+    ])
+}
 
 fn relations_arg(args: &Json) -> Result<Vec<crabby_store::AppRelations>, BusError> {
     let mut relations: Vec<crabby_store::AppRelations> = Vec::new();
@@ -12690,6 +20109,18 @@ impl SemanticApp for StoreApp {
                     ],
                 ),
                 verb(
+                    "updates_report",
+                    false,
+                    &[
+                        ("channel", "string", false),
+                        ("rollout_percent", "integer", false),
+                        ("hold_until_unix", "integer", false),
+                        ("device_id", "string", false),
+                        ("pinned", "object", false),
+                        ("skipped", "object", false),
+                    ],
+                ),
+                verb(
                     "channel_switch_impact",
                     false,
                     &[("to_channel", "string", true)],
@@ -12707,12 +20138,251 @@ impl SemanticApp for StoreApp {
                         ("data_risk_acknowledged", "boolean", false),
                     ],
                 ),
+                // Leap-31: library integrity audit + safe
+                // reclaim (batch surfaces untouched).
+                verb("library_audit", false, &[]),
+                destructive(
+                    "reclaim_library",
+                    &[("expected_reclaimable_bytes", "integer", false)],
+                ),
+                // Leap-32 wishlist / collections (local only).
+                verb("wishlist_list", false, &[]),
+                destructive(
+                    "wishlist_toggle",
+                    &[("app_id", "string", true), ("collection", "string", false)],
+                ),
+                // Leap-33 local reviews/moderation + download
+                // queue state (nothing published; queue moves
+                // no bytes).
+                verb("reviews_list", false, &[("app_id", "string", false)]),
+                destructive(
+                    "review_submit",
+                    &[
+                        ("app_id", "string", true),
+                        ("author", "string", true),
+                        ("stars", "integer", true),
+                        ("title", "string", true),
+                        ("body", "string", true),
+                    ],
+                ),
+                destructive(
+                    "review_moderate",
+                    &[("review_id", "string", true), ("state", "string", true)],
+                ),
+                verb("download_queue_list", false, &[]),
+                destructive("download_queue_apply", &[("action", "string", true)]),
+                // Leap-34 storage usage / clear-cache plan
+                // (plan only, deletes nothing), live
+                // measure + safe cache/logs executor, + gift code
+                // format validation / redeem plan (no
+                // backend; codes never stored or logged).
+                verb("storage_usage_list", false, &[("app_id", "string", false)]),
+                destructive("storage_clear_cache_plan", &[("app_id", "string", false)]),
+                destructive("storage_measure", &[("app_id", "string", true)]),
+                destructive("storage_clear_cache", &[("app_id", "string", false)]),
+                verb("gift_code_validate", false, &[("code", "string", true)]),
+                destructive(
+                    "gift_redeem_plan",
+                    &[("code", "string", true), ("denomination", "string", true)],
+                ),
+                // Leap-35 sharing + bundles (local records
+                // / quotes only; no family backend, no
+                // checkout or payment).
+                verb("sharing_list", false, &[]),
+                destructive(
+                    "sharing_plan",
+                    &[("app_id", "string", true), ("member", "string", true)],
+                ),
+                verb(
+                    "bundle_quote",
+                    false,
+                    &[("bundle_id", "string", true), ("owned", "string", false)],
+                ),
+                destructive(
+                    "bundle_plan",
+                    &[("bundle_id", "string", true), ("owned", "string", false)],
+                ),
+                // Leap-36 price history + sale alerts
+                // (local records; no feed/notification).
+                verb("price_history_list", false, &[]),
+                destructive(
+                    "price_alert_plan",
+                    &[
+                        ("app_id", "string", true),
+                        ("currency", "string", true),
+                        ("target_cents", "integer", true),
+                    ],
+                ),
+                // Leap-37 app detail media + declarations
+                // (local records; nothing verified/granted).
+                verb("app_detail_list", false, &[]),
+                destructive(
+                    "app_detail_declare",
+                    &[
+                        ("app_id", "string", true),
+                        ("category", "string", true),
+                        ("use", "string", true),
+                        ("purpose", "string", false),
+                    ],
+                ),
+                // Leap-38 install size + device compatibility
+                // (recorded facts only; nothing downloaded,
+                // installed or probed).
+                verb("app_compat_check", false, &[("app_id", "string", false)]),
+                destructive(
+                    "app_compat_record",
+                    &[
+                        ("device_spec", "string", false),
+                        ("requirements_spec", "string", false),
+                    ],
+                ),
+                // Leap-39 editorial collections + parental
+                // gate (local records only; no server, no
+                // age verification, no PIN).
+                verb(
+                    "editorial_list",
+                    false,
+                    &[("collection_id", "string", false)],
+                ),
+                destructive("editorial_record", &[("spec", "string", true)]),
+                verb(
+                    "parental_check",
+                    false,
+                    &[("profile", "string", false), ("app_id", "string", false)],
+                ),
+                destructive(
+                    "parental_approve",
+                    &[
+                        ("profile", "string", true),
+                        ("app_id", "string", true),
+                        ("decision", "string", true),
+                    ],
+                ),
+                // Leap-40 pre-orders + add-ons (local
+                // records only; nothing charged, bought
+                // or installed).
+                verb(
+                    "preorder_list",
+                    false,
+                    &[("app_id", "string", false), ("today", "string", false)],
+                ),
+                destructive("preorder_record", &[("spec", "string", true)]),
+                verb("addons_list", false, &[("app_id", "string", false)]),
+                destructive("addons_record", &[("spec", "string", true)]),
+                // Leap-41 update-notes diff + sandbox
+                // grants (local records/decisions only).
+                verb("update_notes_diff_list", false, &[]),
+                destructive("update_notes_diff_record", &[("spec", "string", true)]),
+                verb(
+                    "sandbox_grants_list",
+                    false,
+                    &[("today_day", "integer", false)],
+                ),
+                destructive("sandbox_grants_record", &[("spec", "string", true)]),
+                // Leap-42 developer responses + search
+                // facets (local records/models only).
+                verb("dev_responses_list", false, &[]),
+                destructive("dev_responses_record", &[("spec", "string", true)]),
+                verb("search_facets_list", false, &[("filter", "string", false)]),
+                destructive("search_facets_record", &[("spec", "string", true)]),
+                // Leap-43 bundle depth + region pricing
+                // (local records/models only).
+                verb("bundle_depth_list", false, &[]),
+                destructive("bundle_depth_record", &[("spec", "string", true)]),
+                verb("region_pricing_list", false, &[]),
+                destructive("region_pricing_record", &[("spec", "string", true)]),
+                // Leap-44 subscriptions (local records
+                // only).
+                verb("subscriptions_list", false, &[]),
+                destructive("subscriptions_record", &[("spec", "string", true)]),
+                // Leap-45 update scheduling + family
+                // approvals (local records only).
+                verb("update_scheduling_list", false, &[]),
+                destructive("update_scheduling_record", &[("spec", "string", true)]),
+                verb("family_approvals_list", false, &[]),
+                destructive("family_approvals_record", &[("spec", "string", true)]),
+                // Leap-46 download history + developer
+                // verification (local records only).
+                verb("download_history_list", false, &[]),
+                destructive("download_history_record", &[("spec", "string", true)]),
+                verb("ratings_histogram_list", false, &[]),
+                destructive("ratings_histogram_record", &[("spec", "string", true)]),
+                verb("developer_verification_list", false, &[]),
+                destructive("developer_verification_record", &[("spec", "string", true)]),
+                // Store batch verbs are registered once, in the
+                // Leap-26 block below (main deduped Leap-26/32
+                // to one dialog/bus; the duplicate Leap-32
+                // batch registration was dropped in this merge).
                 destructive("load_manifest", &[("path", "string", true)]),
                 destructive(
                     "install",
                     &[("app_id", "string", true), ("artifact_hex", "string", true)],
                 ),
                 destructive("uninstall", &[("app_id", "string", true)]),
+                // Leap-26 bus wiring: remote status, batch
+                // install/uninstall (in-memory + journaled
+                // on-disk) and journal recovery. Executors are
+                // destructive/confirmation-gated; on-disk ones
+                // refuse without a host store home, installs
+                // refuse without pinned key + verified manifest.
+                verb("remote_status", false, &[]),
+                verb(
+                    "uninstall_plan",
+                    false,
+                    &[
+                        ("requested", "array", true),
+                        ("relations", "array", false),
+                        ("ranged", "array", false),
+                        ("cascade_dependents", "boolean", false),
+                        ("remove_orphans", "boolean", false),
+                    ],
+                ),
+                destructive(
+                    "install_batch",
+                    &[
+                        ("requested", "array", true),
+                        ("relations", "array", false),
+                        ("ranged", "array", false),
+                        ("opt_in", "array", false),
+                        ("max_download_bytes", "integer", false),
+                        ("include_recommended", "boolean", false),
+                        ("artifacts", "object", true),
+                    ],
+                ),
+                destructive(
+                    "uninstall_batch",
+                    &[
+                        ("requested", "array", true),
+                        ("relations", "array", false),
+                        ("ranged", "array", false),
+                        ("cascade_dependents", "boolean", false),
+                        ("remove_orphans", "boolean", false),
+                    ],
+                ),
+                destructive(
+                    "install_batch_on_disk",
+                    &[
+                        ("requested", "array", true),
+                        ("relations", "array", false),
+                        ("ranged", "array", false),
+                        ("opt_in", "array", false),
+                        ("max_download_bytes", "integer", false),
+                        ("include_recommended", "boolean", false),
+                        ("artifacts", "object", true),
+                    ],
+                ),
+                destructive("recover_install_batch_on_disk", &[]),
+                destructive(
+                    "uninstall_batch_on_disk",
+                    &[
+                        ("requested", "array", true),
+                        ("relations", "array", false),
+                        ("ranged", "array", false),
+                        ("cascade_dependents", "boolean", false),
+                        ("remove_orphans", "boolean", false),
+                    ],
+                ),
+                destructive("recover_uninstalls_on_disk", &[]),
             ],
             vec![],
         )
@@ -12762,6 +20432,199 @@ impl SemanticApp for StoreApp {
                     ),
                 }
             }
+            // Batch executors name the exact requested set
+            // (and artifact sources for on-disk install) the
+            // confirmation covers; recovery names its journal
+            // scope. The facade re-validates everything at
+            // execute time.
+            "install_batch" | "uninstall_batch" | "uninstall_batch_on_disk" => {
+                let requested = str_arr(args, "requested").unwrap_or_default();
+                format!("store.{action} [{}]", requested.join(", "))
+            }
+            "install_batch_on_disk" => {
+                let requested = str_arr(args, "requested").unwrap_or_default();
+                let artifacts = artifact_paths_arg(args)
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|(id, path)| format!("{id}={}", path.display()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_else(|_| "invalid artifacts".to_string());
+                format!(
+                    "store.install_batch_on_disk [{}] from artifacts [{artifacts}]",
+                    requested.join(", ")
+                )
+            }
+            "recover_install_batch_on_disk" => {
+                "Recover interrupted on-disk install batch from its journal (store home)"
+                    .to_string()
+            }
+            "recover_uninstalls_on_disk" => {
+                "Finish interrupted on-disk uninstall batch from its journal (store home)"
+                    .to_string()
+            }
+            "reclaim_library" => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                match self.api.library_audit(now) {
+                    Ok(view) => format!(
+                        "Reclaim {} byte(s) from {} superseded/orphan/redundant artifact(s) ({}); current installs, unknown files and symlinks are kept; execute re-audits and refuses if reclaimable bytes changed{}",
+                        view.reclaimable_bytes,
+                        view.reclaimable_count,
+                        view.summary,
+                        match opt_u64(args, "expected_reclaimable_bytes")? {
+                            Some(n) => format!("; bound to expected {n} byte(s)"),
+                            None => String::new(),
+                        }
+                    ),
+                    Err(e) => format!("Reclaim library space (will refuse: {e})"),
+                }
+            }
+            "wishlist_toggle" => {
+                let app_id = arg_str(args, "app_id").unwrap_or("?");
+                let collection = opt_str(args, "collection")?.unwrap_or("Later");
+                format!(
+                    "Wish/unwish {app_id} in collection {collection:?} in the local store wishlist (persisted in the store home; downloads, installs and transmits nothing)"
+                )
+            }
+            "review_submit" => format!(
+                "Submit a {}-star local review of {} by {:?} titled {:?} (lands pending in the store home; published, transmitted and synced nowhere)",
+                opt_u64(args, "stars")?.map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
+                arg_str(args, "app_id").unwrap_or("?"),
+                arg_str(args, "author").unwrap_or("?"),
+                arg_str(args, "title").unwrap_or("?")
+            ),
+            "review_moderate" => format!(
+                "Moderate local review {} to state {:?} (legal transitions only; local store home only, nothing published)",
+                arg_str(args, "review_id").unwrap_or("?"),
+                arg_str(args, "state").unwrap_or("?")
+            ),
+            "download_queue_apply" => format!(
+                "Apply download-queue action {:?} to the persisted queue state (state only: downloads, installs and executes nothing; bytes move via the verified-manifest path)",
+                arg_str(args, "action").unwrap_or("?")
+            ),
+            "storage_clear_cache_plan" => format!(
+                "Plan clearing cache/logs for {} in the local store home (exact targets and bytes named in the plan; app data, documents and downloads never planned; plan only, deletes nothing)",
+                opt_str(args, "app_id")?.filter(|s| !s.is_empty()).unwrap_or("all recorded apps")
+            ),
+            "storage_measure" => format!(
+                "Live-measure storage roots for {} in the local store home and record present categories (bounded walk, symlinks never followed; nothing deleted)",
+                arg_str(args, "app_id").unwrap_or("?")
+            ),
+            "storage_clear_cache" => format!(
+                "Clear cache/logs contents only for {} in the local store home (preflighted; symlinks/escapes refuse with nothing deleted; app data, documents, downloads and binaries never touched; cleared bytes are not recoverable)",
+                opt_str(args, "app_id")?.filter(|s| !s.is_empty()).unwrap_or("all apps with storage roots")
+            ),
+            "gift_redeem_plan" => format!(
+                "Record a gift redeem plan for a {:?} card in the local store home (masked code only; the code is never stored or logged; nothing is redeemed or credited without a store backend)",
+                arg_str(args, "denomination").unwrap_or("?")
+            ),
+            "sharing_plan" => format!(
+                "Record a family share plan giving {:?} access to {} in the local store home (local record only; no family backend exists, nobody is invited, granted access or notified)",
+                arg_str(args, "member").unwrap_or("?"),
+                arg_str(args, "app_id").unwrap_or("?")
+            ),
+            "bundle_plan" => format!(
+                "Record a complete-my-bundle plan for bundle {} in the local store home (exact missing apps and price named in the plan; no checkout or payment exists, nothing is bought)",
+                arg_str(args, "bundle_id").unwrap_or("?")
+            ),
+            "price_alert_plan" => format!(
+                "Record a sale-alert plan for {} at or below {} {} cents in the local store home (local record only; no price feed or notification backend exists, nobody is notified and nothing is bought)",
+                arg_str(args, "app_id").unwrap_or("?"),
+                arg_str(args, "currency").unwrap_or("?"),
+                opt_u64(args, "target_cents")?.unwrap_or(0)
+            ),
+            "app_detail_declare" => format!(
+                "Record a privacy declaration for {} category {:?} ({}) in the local store home (declaration only; no store server or permission backend exists, nothing is verified, published or granted)",
+                arg_str(args, "app_id").unwrap_or("?"),
+                arg_str(args, "category").unwrap_or("?"),
+                arg_str(args, "use").unwrap_or("?")
+            ),
+            "app_compat_record" => format!(
+                "Record {} in the local store home for compatibility checks (recorded facts only; no device is probed and nothing is downloaded or installed)",
+                if opt_str(args, "device_spec")?.is_some_and(|s| !s.trim().is_empty()) {
+                    "a device profile"
+                } else {
+                    "per-app requirements"
+                }
+            ),
+            "editorial_record" => format!(
+                "Record editorial collection {:?} in the local store home (local record only; no store server publishes it and no app is featured to anyone else)",
+                arg_str(args, "spec")
+                    .unwrap_or("?")
+                    .split('|')
+                    .next()
+                    .unwrap_or("?")
+            ),
+            "parental_approve" => format!(
+                "Decide the pending parental approval for profile {:?} / app {} as {:?} in the local store home (local gate only; re-deciding refuses, nothing is installed or bought)",
+                arg_str(args, "profile").unwrap_or("?"),
+                arg_str(args, "app_id").unwrap_or("?"),
+                arg_str(args, "decision").unwrap_or("?")
+            ),
+            "preorder_record" => format!(
+                "Record pre-order offer for app {:?} in the local store home (local record only; duplicates and deposit-over-price refuse, nothing is charged or downloaded)",
+                arg_str(args, "spec")
+                    .unwrap_or("?")
+                    .split('|')
+                    .next()
+                    .unwrap_or("?")
+            ),
+            "addons_record" => format!(
+                "Record add-on {:?} in the local store home (local record only; duplicates refuse, nothing is bought, granted or installed)",
+                arg_str(args, "spec")
+                    .unwrap_or("?")
+                    .split('|')
+                    .next()
+                    .unwrap_or("?")
+            ),
+            "update_notes_diff_record" => format!(
+                "Record release note {:?} on the new-version side of the recorded update-notes diff in the local store home (local record only; duplicates refuse, nothing is downloaded or installed)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "sandbox_grants_record" => format!(
+                "Record sandbox grant/transition {:?} in the local store home (illegal transitions refuse; local decision only, no live host grant is issued or revoked)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "dev_responses_record" => format!(
+                "Record developer response/step {:?} in the local store home (illegal transitions refuse; local record only, nothing is published)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "search_facets_record" => format!(
+                "Record catalog facet entry {:?} in the local store home (duplicates refuse; recorded model only, no server is searched)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "bundle_depth_record" => format!(
+                "Record bundle/step {:?} in the local store home (illegal transitions and over-cap refunds refuse; local model only, no checkout, refund or gift is executed)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "region_pricing_record" => format!(
+                "Record region price/step {:?} in the local store home (duplicates refuse; recorded model only, conversions are estimates and nothing is charged)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "subscriptions_record" => format!(
+                "Record subscription/step {:?} in the local store home (duplicates and illegal transitions refuse; recorded model only, nothing is charged, renewed or cancelled)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "update_scheduling_record" => format!(
+                "Record update schedule/step {:?} in the local store home (duplicates and past reschedules refuse; recorded model only, nothing is downloaded or installed)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "family_approvals_record" => format!(
+                "Record family approval request/step {:?} in the local store home (wrong-role and illegal transitions refuse; recorded model only, no PIN or payment, nothing is charged)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "download_history_record" => format!(
+                "Record download/step {:?} in the local store home (duplicates and illegal transitions refuse; recorded model only, nothing is downloaded or deleted)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "developer_verification_record" => format!(
+                "Record verification check/step {:?} in the local store home (duplicates and illegal transitions refuse; recorded model only, nothing is submitted)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
             other => format!("store.{other}"),
         })
     }
@@ -13729,6 +21592,59 @@ impl SemanticApp for StoreApp {
                     ),
                 ]))
             }
+            "updates_report" => {
+                let mut policy = crabby_store::UpdatePolicy::default();
+                if let Some(channel) = opt_str(args, "channel")? {
+                    policy.channel = crabby_store::Channel::parse(channel);
+                }
+                if let Some(pct) = opt_u64(args, "rollout_percent")? {
+                    policy.rollout_percent = u8::try_from(pct.min(100)).unwrap_or(100);
+                }
+                policy.hold_until_unix = opt_i64(args, "hold_until_unix")?;
+                if let Some(device_id) = opt_str(args, "device_id")? {
+                    policy.device_id = device_id.to_string();
+                }
+                policy.pinned = version_map_arg(args, "pinned")?;
+                policy.skipped = version_map_arg(args, "skipped")?;
+                let report = self.api.updates_report(&policy, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(report.summary())),
+                    ("security_count", Json::Num(report.security_count as f64)),
+                    ("offer_count", Json::Num(report.offer_count as f64)),
+                    ("held_count", Json::Num(report.held_count as f64)),
+                    (
+                        "total_download_bytes",
+                        Json::Num(report.total_download_bytes as f64),
+                    ),
+                    (
+                        "total_delta_saving_bytes",
+                        Json::Num(report.total_delta_saving_bytes as f64),
+                    ),
+                    (
+                        "rows",
+                        Json::Arr(
+                            report
+                                .rows
+                                .iter()
+                                .take(200)
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("app_id", Json::s(&r.app_id)),
+                                        ("installed", Json::s(r.installed.to_string())),
+                                        ("available", Json::s(r.available.to_string())),
+                                        ("decision", Json::s(r.decision.label())),
+                                        ("download_bytes", Json::Num(r.download_bytes as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("plan only; nothing downloaded or installed"),
+                    ),
+                ]))
+            }
             "channel_switch_impact" => {
                 let report = self
                     .api
@@ -13825,6 +21741,743 @@ impl SemanticApp for StoreApp {
                     ),
                 ]))
             }
+            "library_audit" => {
+                let view = self.api.library_audit(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&view.summary)),
+                    ("findings_total", Json::Num(view.findings_total as f64)),
+                    ("findings", strs_json(&view.findings)),
+                    ("total_bytes", Json::Num(view.total_bytes as f64)),
+                    ("current_ok", Json::Num(view.current_ok as f64)),
+                    (
+                        "reclaimable_count",
+                        Json::Num(view.reclaimable_count as f64),
+                    ),
+                    (
+                        "reclaimable_bytes",
+                        Json::Num(view.reclaimable_bytes as f64),
+                    ),
+                    ("attention_count", Json::Num(view.attention_count as f64)),
+                    ("manifest_checked", Json::Bool(view.manifest_checked)),
+                    (
+                        "note",
+                        Json::s(if view.manifest_checked {
+                            "checked against the signature-verified manifest; deletes nothing"
+                        } else {
+                            "no verified manifest loaded: self-consistent (marker) checks only, not genuineness; deletes nothing"
+                        }),
+                    ),
+                ]))
+            }
+            "wishlist_list" => {
+                let groups = self.api.wishlist_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    (
+                        "collections",
+                        Json::Arr(
+                            groups
+                                .iter()
+                                .map(|(name, apps)| {
+                                    Json::obj(vec![
+                                        ("collection", Json::s(name)),
+                                        ("apps", strs_json(apps)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("local only; no account, sharing, download or install"),
+                    ),
+                ]))
+            }
+            "wishlist_toggle" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let collection = opt_str(args, "collection")?.unwrap_or("Later").to_string();
+                let (wished, summary) = self
+                    .api
+                    .wishlist_toggle(&app_id, &collection, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("collection", Json::s(&collection)),
+                        ("wished", Json::Bool(wished)),
+                        ("summary", Json::s(&summary)),
+                    ]),
+                    "toggle again to undo; nothing downloaded or installed",
+                )
+            }
+            "reviews_list" => {
+                let app_id = opt_str(args, "app_id")?.unwrap_or("").to_string();
+                let lines = self.api.reviews_list(&app_id, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("app_id", Json::s(&app_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local only; no server, account, publication or sync"),
+                    ),
+                ]))
+            }
+            "review_submit" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let author = arg_str(args, "author")?.to_string();
+                let stars_raw = opt_u64(args, "stars")?.ok_or_else(|| BusError::InvalidInput {
+                    reason: "missing integer argument \"stars\"".into(),
+                })?;
+                let stars = u8::try_from(stars_raw).map_err(|_| BusError::InvalidInput {
+                    reason: "stars must be 1-5".into(),
+                })?;
+                let title = arg_str(args, "title")?.to_string();
+                let body = arg_str(args, "body")?.to_string();
+                let summary = self
+                    .api
+                    .review_submit(&app_id, &author, stars, &title, &body, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("summary", Json::s(&summary)),
+                    ]),
+                    "moderate the review to rejected to withdraw it; nothing was published",
+                )
+            }
+            "review_moderate" => {
+                let review_id = arg_str(args, "review_id")?.to_string();
+                let state = arg_str(args, "state")?.to_string();
+                let summary = self
+                    .api
+                    .review_moderate(&review_id, &state, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("review_id", Json::s(&review_id)),
+                        ("summary", Json::s(&summary)),
+                    ]),
+                    "moderate again through a legal transition to change it",
+                )
+            }
+            "download_queue_list" => {
+                let lines = self.api.download_queue_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s(
+                            "queue state only; bytes move via the verified-manifest download path",
+                        ),
+                    ),
+                ]))
+            }
+            "download_queue_apply" => {
+                let action = arg_str(args, "action")?.to_string();
+                let summary = self
+                    .api
+                    .download_queue_apply(&action, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("action", Json::s(&action)),
+                        ("summary", Json::s(&summary)),
+                    ]),
+                    "apply the inverse queue action to undo; nothing was downloaded or installed",
+                )
+            }
+            "storage_usage_list" => {
+                let app_id = opt_str(args, "app_id")?.unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .storage_usage_list(&app_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("app_id", Json::s(&app_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("recorded local snapshot; viewing deletes nothing"),
+                    ),
+                ]))
+            }
+            "storage_clear_cache_plan" => {
+                let app_id = opt_str(args, "app_id")?.unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .storage_clear_cache_plan(&app_id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "plan only; nothing was deleted (execution is store.storage_clear_cache)",
+                )
+            }
+            "storage_measure" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let lines = self
+                    .api
+                    .storage_measure(&app_id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "snapshot only; re-measure after changes, nothing was deleted",
+                )
+            }
+            "storage_clear_cache" => {
+                let app_id = opt_str(args, "app_id")?.unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .storage_clear_cache(&app_id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "cache/logs only; cleared bytes are not recoverable, app data untouched",
+                )
+            }
+            "gift_code_validate" => {
+                let code = arg_str(args, "code")?.to_string();
+                let summary = self.api.gift_code_validate(&code, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&summary)),
+                    (
+                        "note",
+                        Json::s("format + checksum only; code not stored or logged"),
+                    ),
+                ]))
+            }
+            "gift_redeem_plan" => {
+                let code = arg_str(args, "code")?.to_string();
+                let denomination = arg_str(args, "denomination")?.to_string();
+                let summary = self
+                    .api
+                    .gift_redeem_plan(&code, &denomination, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("summary", Json::s(&summary))]),
+                    "cancel the plan to withdraw; nothing was redeemed or credited",
+                )
+            }
+            "sharing_list" => {
+                let lines = self.api.sharing_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("local records only; no family backend")),
+                ]))
+            }
+            "sharing_plan" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let member = arg_str(args, "member")?.to_string();
+                let lines = self
+                    .api
+                    .sharing_plan(&app_id, &member, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "record revoked/owned to withdraw; nobody was granted real access",
+                )
+            }
+            "bundle_quote" => {
+                let bundle_id = arg_str(args, "bundle_id")?.to_string();
+                let owned = opt_str(args, "owned")?.unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .bundle_quote(&bundle_id, &owned, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("bundle_id", Json::s(&bundle_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("quote only; no checkout or payment")),
+                ]))
+            }
+            "bundle_plan" => {
+                let bundle_id = arg_str(args, "bundle_id")?.to_string();
+                let owned = opt_str(args, "owned")?.unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .bundle_plan(&bundle_id, &owned, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("bundle_id", Json::s(&bundle_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "plan only; nothing was bought and no payment backend exists",
+                )
+            }
+            "price_history_list" => {
+                let lines = self.api.price_history_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local records only; no price feed or notification backend"),
+                    ),
+                ]))
+            }
+            "price_alert_plan" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let currency = arg_str(args, "currency")?.to_string();
+                let target_cents =
+                    opt_u64(args, "target_cents")?.ok_or_else(|| BusError::InvalidInput {
+                        reason: "missing integer argument \"target_cents\"".into(),
+                    })?;
+                let lines = self
+                    .api
+                    .price_alert_plan(&app_id, &currency, target_cents, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "record a paused/expired alert to withdraw; nobody was notified",
+                )
+            }
+            "app_detail_list" => {
+                let lines = self.api.app_detail_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s(
+                            "recorded declarations only; nothing verified, published or granted",
+                        ),
+                    ),
+                ]))
+            }
+            "app_detail_declare" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let category = arg_str(args, "category")?.to_string();
+                let use_token = arg_str(args, "use")?.to_string();
+                let purpose = opt_str(args, "purpose")?.unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .app_detail_declare(&app_id, &category, &use_token, &purpose, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "declaration only; nothing verified, published or granted",
+                )
+            }
+            "app_compat_check" => {
+                let app_id = opt_str(args, "app_id")?.unwrap_or("").to_string();
+                let lines = self.api.app_compat_check(&app_id, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("app_id", Json::s(&app_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("recorded facts only; nothing downloaded, installed or probed"),
+                    ),
+                ]))
+            }
+            "app_compat_record" => {
+                let device_spec = opt_str(args, "device_spec")?.unwrap_or("").to_string();
+                let requirements_spec = opt_str(args, "requirements_spec")?
+                    .unwrap_or("")
+                    .to_string();
+                let lines = self
+                    .api
+                    .app_compat_record(&device_spec, &requirements_spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "recorded facts only; nothing downloaded, installed or probed",
+                )
+            }
+            "editorial_list" => {
+                let collection_id = opt_str(args, "collection_id")?.unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .editorial_list(&collection_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("collection_id", Json::s(&collection_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local records only; nothing published to a server"),
+                    ),
+                ]))
+            }
+            "editorial_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .editorial_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local record only; nothing published to a server",
+                )
+            }
+            "parental_check" => {
+                let profile = opt_str(args, "profile")?.unwrap_or("").to_string();
+                let app_id = opt_str(args, "app_id")?.unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .parental_check(&profile, &app_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("profile", Json::s(&profile)),
+                    ("app_id", Json::s(&app_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("recorded facts only; nothing installed or bought"),
+                    ),
+                ]))
+            }
+            "parental_approve" => {
+                let profile = arg_str(args, "profile")?.to_string();
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let decision = arg_str(args, "decision")?.to_string();
+                let lines = self
+                    .api
+                    .parental_approve(&profile, &app_id, &decision, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("profile", Json::s(&profile)),
+                        ("app_id", Json::s(&app_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "local gate only; nothing installed or bought",
+                )
+            }
+            "preorder_list" => {
+                let app_id = opt_str(args, "app_id")?.unwrap_or("").to_string();
+                let today = opt_str(args, "today")?.unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .preorder_list(&app_id, &today, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("app_id", Json::s(&app_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local records only; nothing charged or downloaded"),
+                    ),
+                ]))
+            }
+            "preorder_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .preorder_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local record only; nothing charged",
+                )
+            }
+            "addons_list" => {
+                let app_id = opt_str(args, "app_id")?.unwrap_or("").to_string();
+                let lines = self.api.addons_list(&app_id, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("app_id", Json::s(&app_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local records only; nothing bought or installed"),
+                    ),
+                ]))
+            }
+            "addons_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .addons_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local record only; nothing bought or installed",
+                )
+            }
+            "update_notes_diff_list" => {
+                let lines = self.api.update_notes_diff_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("local records only; nothing installed")),
+                ]))
+            }
+            "update_notes_diff_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .update_notes_diff_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local record only; nothing installed",
+                )
+            }
+            "sandbox_grants_list" => {
+                let today_day = opt_u64(args, "today_day")?.unwrap_or(0);
+                let lines = self
+                    .api
+                    .sandbox_grants_list(today_day, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("local decisions only; no live host grant")),
+                ]))
+            }
+            "sandbox_grants_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .sandbox_grants_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local decision only; no live host grant",
+                )
+            }
+            "dev_responses_list" => {
+                let lines = self.api.dev_responses_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("local records only; nothing published")),
+                ]))
+            }
+            "dev_responses_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .dev_responses_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local record only; nothing published",
+                )
+            }
+            "search_facets_list" => {
+                let filter = arg_str(args, "filter").unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .search_facets_list(&filter, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("recorded catalog model only; no server searched"),
+                    ),
+                ]))
+            }
+            "search_facets_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .search_facets_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local record only; no server searched",
+                )
+            }
+            "bundle_depth_list" => {
+                let lines = self.api.bundle_depth_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local model only; no checkout, refund or gift executed"),
+                    ),
+                ]))
+            }
+            "bundle_depth_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .bundle_depth_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local model only; no checkout, refund or gift executed",
+                )
+            }
+            "region_pricing_list" => {
+                let lines = self.api.region_pricing_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local model only; conversions are estimates, nothing charged"),
+                    ),
+                ]))
+            }
+            "region_pricing_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .region_pricing_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local model only; conversions are estimates, nothing charged",
+                )
+            }
+            "subscriptions_list" => {
+                let lines = self.api.subscriptions_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local model only; nothing charged, renewed or cancelled"),
+                    ),
+                ]))
+            }
+            "subscriptions_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .subscriptions_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local model only; nothing charged, renewed or cancelled",
+                )
+            }
+            "update_scheduling_list" => {
+                let lines = self.api.update_scheduling_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local model only; nothing downloaded or installed"),
+                    ),
+                ]))
+            }
+            "update_scheduling_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .update_scheduling_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local model only; nothing downloaded or installed",
+                )
+            }
+            "family_approvals_list" => {
+                let lines = self.api.family_approvals_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local model only; no PIN or payment, nothing charged"),
+                    ),
+                ]))
+            }
+            "family_approvals_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .family_approvals_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local model only; no PIN or payment, nothing charged",
+                )
+            }
+            "download_history_list" => {
+                let lines = self.api.download_history_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local model only; nothing downloaded or deleted"),
+                    ),
+                ]))
+            }
+            "download_history_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .download_history_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local model only; nothing downloaded or deleted",
+                )
+            }
+            "ratings_histogram_list" => {
+                let lines = self.api.ratings_histogram_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("local model only; no rating fetched")),
+                ]))
+            }
+            "ratings_histogram_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .ratings_histogram_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local model only; no rating fetched",
+                )
+            }
+            "developer_verification_list" => {
+                let lines = self
+                    .api
+                    .developer_verification_list(now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local model only; nothing submitted or verified by a server"),
+                    ),
+                ]))
+            }
+            "developer_verification_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .developer_verification_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local model only; nothing submitted or verified by a server",
+                )
+            }
+            "reclaim_library" => {
+                let report = self
+                    .api
+                    .reclaim_library(confirmed, opt_u64(args, "expected_reclaimable_bytes")?, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        ("removed", strs_json(&report.removed)),
+                        (
+                            "reclaimed_bytes",
+                            Json::Num(report.reclaimed_bytes as f64),
+                        ),
+                        ("failures", strs_json(&report.failures)),
+                    ]),
+                    "current installs and unknown files kept; reinstall from a verified manifest to undo",
+                )
+            }
             "load_manifest" => {
                 let path = PathBuf::from(arg_str(args, "path")?);
                 let entries = self
@@ -13869,6 +22522,154 @@ impl SemanticApp for StoreApp {
                 ok_mutated(
                     Json::obj(vec![("state", Json::s(state.chip_label()))]),
                     "reinstall from a verified manifest to undo",
+                )
+            }
+            "remote_status" => {
+                let status = self.api.remote_status(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("configured", Json::Bool(status.configured)),
+                    (
+                        "source_label",
+                        status
+                            .source_label
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "manifest_url",
+                        status
+                            .manifest_url
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("mirror_urls", strs_json(&status.mirror_urls)),
+                    (
+                        "pinned_key_configured",
+                        Json::Bool(status.pinned_key_configured),
+                    ),
+                    ("blockers", strs_json(&status.blockers)),
+                    ("note", Json::s("configuration only; no network fetch")),
+                ]))
+            }
+            "uninstall_plan" => {
+                let requested = str_arr(args, "requested")?;
+                let relations = relations_arg(args)?;
+                let ranged = ranged_arg(args)?;
+                let policy = uninstall_policy_arg(args)?;
+                let plan = self
+                    .api
+                    .uninstall_plan(&requested, &relations, &ranged, &policy, now)
+                    .map_err(classify)?;
+                ok_read(uninstall_plan_json(&plan))
+            }
+            "install_batch" => {
+                let requested = str_arr(args, "requested")?;
+                let relations = relations_arg(args)?;
+                let ranged = ranged_arg(args)?;
+                let policy = optional_policy_arg(args)?;
+                let artifacts = artifact_bytes_arg(args)?;
+                let report = self
+                    .api
+                    .install_batch(
+                        &requested, &relations, &ranged, &policy, &artifacts, confirmed, now,
+                    )
+                    .map_err(classify)?;
+                let installed: Vec<Json> = report
+                    .installed
+                    .iter()
+                    .map(|(id, version)| {
+                        Json::obj(vec![("app_id", Json::s(id)), ("version", Json::s(version))])
+                    })
+                    .collect();
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        ("installed", Json::Arr(installed)),
+                        ("already_satisfied", strs_json(&report.already_satisfied)),
+                        ("total_bytes", Json::Num(report.total_bytes as f64)),
+                        ("skipped", Json::Num(report.plan.skipped.len() as f64)),
+                    ]),
+                    "uninstall the batch to undo; no bus undo token",
+                )
+            }
+            "uninstall_batch" => {
+                let requested = str_arr(args, "requested")?;
+                let relations = relations_arg(args)?;
+                let ranged = ranged_arg(args)?;
+                let policy = uninstall_policy_arg(args)?;
+                let report = self
+                    .api
+                    .uninstall_batch(&requested, &relations, &ranged, &policy, confirmed, now)
+                    .map_err(classify)?;
+                let removed: Vec<Json> = report
+                    .removed
+                    .iter()
+                    .map(|(id, version)| {
+                        Json::obj(vec![("app_id", Json::s(id)), ("version", Json::s(version))])
+                    })
+                    .collect();
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        ("removed", Json::Arr(removed)),
+                        ("plan", uninstall_plan_json(&report.plan)),
+                    ]),
+                    "reinstall from a verified manifest to undo",
+                )
+            }
+            "install_batch_on_disk" => {
+                let requested = str_arr(args, "requested")?;
+                let relations = relations_arg(args)?;
+                let ranged = ranged_arg(args)?;
+                let policy = optional_policy_arg(args)?;
+                let artifacts = artifact_paths_arg(args)?;
+                let report = self
+                    .api
+                    .install_batch_on_disk(
+                        &requested, &relations, &ranged, &policy, &artifacts, confirmed, now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    install_batch_report_json(&report),
+                    "uninstall the batch to undo; no bus undo token",
+                )
+            }
+            "recover_install_batch_on_disk" => {
+                let report = self
+                    .api
+                    .recover_install_batch_on_disk(confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    install_batch_report_json(&report),
+                    "journal recovery is not undoable through the bus",
+                )
+            }
+            "uninstall_batch_on_disk" => {
+                let requested = str_arr(args, "requested")?;
+                let relations = relations_arg(args)?;
+                let ranged = ranged_arg(args)?;
+                let policy = uninstall_policy_arg(args)?;
+                let report = self
+                    .api
+                    .uninstall_batch_on_disk(
+                        &requested, &relations, &ranged, &policy, confirmed, now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    uninstall_exec_report_json(&report),
+                    "reinstall from a verified manifest to undo",
+                )
+            }
+            "recover_uninstalls_on_disk" => {
+                let report = self
+                    .api
+                    .recover_uninstalls_on_disk(confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    uninstall_exec_report_json(&report),
+                    "journal recovery is not undoable through the bus",
                 )
             }
             other => Err(BusError::UnknownAction {
@@ -14208,6 +23009,144 @@ mod pdf_leap3_bus_tests {
 }
 
 #[cfg(test)]
+mod bos_leap26_bus_tests {
+    use super::*;
+
+    #[test]
+    fn backup_leap26_verbs_described_and_dispatched() {
+        let mut app = BackupApp::new(Vec::new(), false, false);
+        let descriptors = app.descriptors();
+        let ids: Vec<&str> = descriptors.iter().map(|d| d.id.as_str()).collect();
+        for verb in [
+            "daemon_status",
+            "orchestration_plan",
+            "run_orchestrated_tick",
+            "plan_repair",
+            "execute_repair",
+            "plan_shared_store",
+            "execute_shared_store",
+            "plan_shared_gc",
+            "execute_shared_gc",
+            "service_plan",
+            "local_next_runs",
+            "verify_signatures",
+        ] {
+            assert!(ids.contains(&format!("backup.{verb}").as_str()), "{verb}");
+        }
+        // Executors confirmation-gated; plans stateful/sensitive.
+        let find = |name: &str| {
+            descriptors
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        assert!(find("run_orchestrated_tick").requires_confirmation);
+        assert!(find("execute_shared_gc").requires_confirmation);
+        assert!(find("plan_repair").mutates && find("plan_repair").sensitive);
+        assert!(!find("daemon_status").mutates && find("daemon_status").sensitive);
+        let now = 1_800_000_000;
+        let empty = Json::obj(vec![]);
+        let out = app.call("daemon_status", &empty, false, now).unwrap();
+        assert_eq!(
+            out.result
+                .get("jobs")
+                .and_then(Json::as_arr)
+                .map(|a| a.len()),
+            Some(0)
+        );
+        let out = app.call("orchestration_plan", &empty, false, now).unwrap();
+        assert_eq!(
+            out.result.get("planned_count").and_then(Json::as_u64),
+            Some(0)
+        );
+        // Bad failure policy refuses, never defaults.
+        let bad = Json::obj(vec![("failure_policy", Json::s("whatever"))]);
+        assert!(app.call("orchestration_plan", &bad, false, now).is_err());
+        // No pending plans: executors refuse honestly.
+        assert!(app.call("execute_repair", &empty, true, now).is_err());
+        assert!(app.call("execute_shared_gc", &empty, true, now).is_err());
+        let plan = app.plan("execute_repair", &empty).unwrap();
+        assert!(plan.contains("no pending plan"), "{plan}");
+        // Service plan is plan-only text.
+        let args = Json::obj(vec![
+            ("kind", Json::s("systemd")),
+            ("exe", Json::s("/usr/bin/crabby-backup")),
+            ("jobs_file", Json::s("/tmp/jobs.txt")),
+        ]);
+        let out = app.call("service_plan", &args, false, now).unwrap();
+        assert!(out
+            .result
+            .to_string_compact()
+            .contains("nothing written, installed or run"));
+    }
+
+    #[test]
+    fn store_leap26_verbs_described_and_refuse_without_host_opt_ins() {
+        let mut app = StoreApp::new(None, "stable");
+        let descriptors = app.descriptors();
+        let ids: Vec<&str> = descriptors.iter().map(|d| d.id.as_str()).collect();
+        for verb in [
+            "remote_status",
+            "uninstall_plan",
+            "install_batch",
+            "uninstall_batch",
+            "install_batch_on_disk",
+            "recover_install_batch_on_disk",
+            "uninstall_batch_on_disk",
+            "recover_uninstalls_on_disk",
+        ] {
+            assert!(ids.contains(&format!("store.{verb}").as_str()), "{verb}");
+        }
+        let find = |name: &str| descriptors.iter().find(|d| d.name == name).unwrap();
+        assert!(find("install_batch_on_disk").requires_confirmation);
+        assert!(find("remote_status").sensitive && !find("remote_status").mutates);
+        let now = 1_800_000_000;
+        let empty = Json::obj(vec![]);
+        let out = app.call("remote_status", &empty, false, now).unwrap();
+        assert_eq!(
+            out.result.get("configured").and_then(Json::as_bool),
+            Some(false)
+        );
+        // No store home: on-disk executors/recovery refuse.
+        assert!(app
+            .call("recover_install_batch_on_disk", &empty, true, now)
+            .is_err());
+        assert!(app
+            .call("recover_uninstalls_on_disk", &empty, true, now)
+            .is_err());
+        let batch = Json::obj(vec![
+            (
+                "requested",
+                Json::Arr(vec![Json::s("com.crabbyfiles.files")]),
+            ),
+            ("artifacts", Json::obj(vec![])),
+        ]);
+        assert!(app
+            .call("install_batch_on_disk", &batch, true, now)
+            .is_err());
+        // No pinned key/manifest: in-memory batch refuses too.
+        assert!(app.call("install_batch", &batch, true, now).is_err());
+        // Malformed ranged relation refuses instead of defaulting.
+        let bad = Json::obj(vec![
+            ("requested", Json::Arr(vec![Json::s("a")])),
+            (
+                "ranged",
+                Json::Arr(vec![Json::obj(vec![
+                    ("app_id", Json::s("a")),
+                    ("dependency", Json::s("b")),
+                    ("kind", Json::s("sometimes")),
+                    ("range", Json::s(">=1.0.0")),
+                ])]),
+            ),
+        ]);
+        assert!(app.call("uninstall_plan", &bad, false, now).is_err());
+        // Approver plan names the requested set.
+        let plan = app.plan("uninstall_batch_on_disk", &batch).unwrap();
+        assert!(plan.contains("com.crabbyfiles.files"), "{plan}");
+    }
+}
+
+#[cfg(test)]
 mod wrong_type_arg_tests {
     use super::*;
 
@@ -14251,5 +23190,121 @@ mod wrong_type_arg_tests {
             .err()
             .unwrap();
         assert_eq!(err.code(), "invalid_input");
+    }
+}
+
+#[cfg(test)]
+mod backup_leap29_shared_bus_tests {
+    use super::*;
+
+    #[test]
+    fn shared_store_verbs_described_planned_and_executed() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-agent-backup-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared_text = "shared quarterly report body. ".repeat(3000);
+        let mut jobs = Vec::new();
+        for name in ["Alpha", "Beta"] {
+            let source = dir.join(format!("src-{name}"));
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(source.join("report.txt"), &shared_text).unwrap();
+            let job =
+                crabby_backup::BackupJob::new(name, vec![source], dir.join(format!("dest-{name}")));
+            crabby_backup::run_backup(&job, 1_767_744_000).unwrap();
+            jobs.push(job);
+        }
+        let job_ids: Vec<String> = jobs.iter().map(|j| j.id.clone()).collect();
+        let shared_store = dir.join("shared-chunks");
+        let mut app = BackupApp::new(jobs, true, true);
+        let descriptors = app.descriptors();
+        for verb in [
+            "plan_shared_store",
+            "execute_shared_store",
+            "plan_shared_gc",
+            "execute_shared_gc",
+        ] {
+            let d = descriptors
+                .iter()
+                .find(|d| d.id == format!("backup.{verb}"))
+                .unwrap_or_else(|| panic!("descriptor backup.{verb}"));
+            if verb.starts_with("plan_") {
+                assert!(d.sensitive, "backup.{verb} carries paths/hashes");
+            } else {
+                assert!(d.mutates && d.requires_confirmation, "backup.{verb}");
+            }
+        }
+        let now = 1_767_744_100i64;
+        let plan_args = Json::obj(vec![
+            (
+                "job_ids",
+                Json::Arr(job_ids.iter().map(|id| Json::s(id)).collect()),
+            ),
+            ("shared_store", Json::s(shared_store.to_string_lossy())),
+        ]);
+        let plan = app
+            .call("plan_shared_store", &plan_args, false, now)
+            .unwrap();
+        let fingerprint = plan
+            .result
+            .get("fingerprint")
+            .and_then(Json::as_str)
+            .unwrap()
+            .to_string();
+        assert!(!fingerprint.is_empty());
+        assert!(!shared_store.exists(), "plan writes nothing");
+        // Approver text binds jobs, store, fingerprint, retire.
+        let text = app
+            .plan(
+                "execute_shared_store",
+                &Json::obj(vec![("retire", Json::Bool(true))]),
+            )
+            .unwrap();
+        assert!(text.contains(&fingerprint), "{text}");
+        assert!(text.contains("retire per-job copies: true"), "{text}");
+        // Unconfirmed execute refuses and keeps the pending plan.
+        assert!(app
+            .call(
+                "execute_shared_store",
+                &Json::obj(vec![("retire", Json::Bool(true))]),
+                false,
+                now,
+            )
+            .is_err());
+        let done = app
+            .call(
+                "execute_shared_store",
+                &Json::obj(vec![("retire", Json::Bool(true))]),
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            done.result.get("fingerprint").and_then(Json::as_str),
+            Some(fingerprint.as_str())
+        );
+        for name in ["Alpha", "Beta"] {
+            let marker = dir
+                .join(format!("dest-{name}"))
+                .join(name.to_ascii_lowercase())
+                .join("shared-store.txt");
+            assert!(marker.is_file(), "{}", marker.display());
+        }
+        // GC over the migrated store: nothing unreferenced.
+        let gc_plan = app.call("plan_shared_gc", &plan_args, false, now).unwrap();
+        assert_eq!(
+            gc_plan
+                .result
+                .get("unreferenced_total")
+                .and_then(Json::as_u64),
+            Some(0)
+        );
+        let gc = app
+            .call("execute_shared_gc", &Json::obj(vec![]), true, now)
+            .unwrap();
+        assert_eq!(
+            gc.result.get("deleted_chunks").and_then(Json::as_u64),
+            Some(0)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4264,4 +4264,486 @@ mod tests {
             }
         }
     }
+
+    // ---- #768 numeric correctness corpus. Every reference
+    // value below was computed outside this crate with Python
+    // mpmath at mp.dps = 50 on the *exact binary64 value* of
+    // the input literal (`mpf(float("1.5707963"))` is exact),
+    // then rounded to the nearest f64. Each row names the call
+    // that produced it, so a reviewer can re-run it. Tolerances
+    // are relative unless an absolute floor is given (needed
+    // where the true value is near a zero of the function).
+
+    /// `|got - want| <= max(rel * |want|, abs)`, and finite.
+    fn ref_close(case: &str, got: f64, want: f64, rel: f64, abs: f64, source: &str) {
+        let err = (got - want).abs();
+        assert!(
+            got.is_finite() && err <= (rel * want.abs()).max(abs),
+            "{case}: got {got:e}, reference {want:e} [{source}], \
+             error {err:e} exceeds rel {rel:e} / abs {abs:e}"
+        );
+    }
+
+    /// (expression, reference, rel tol, abs floor, source).
+    type RefCase = (&'static str, f64, f64, f64, &'static str);
+
+    fn check_corpus(mode: AngleMode, cases: &[RefCase]) {
+        for &(expr, want, rel, abs, source) in cases {
+            let got = evaluate(expr, mode).unwrap_or_else(|e| panic!("{expr}: {e}"));
+            ref_close(expr, got, want, rel, abs, source);
+        }
+    }
+
+    #[test]
+    fn reference_corpus_trig_near_singularities_rad() {
+        // libm-quality kernels on exact inputs: 1e-14 relative
+        // (a few ulps). Near the poles the f64 input itself is
+        // the reference input, so the steep condition number
+        // (~6e7 at 1.5707963) does not enter the comparison.
+        let cases: &[RefCase] = &[
+            (
+                "tan(1.5707963)",
+                37320539.634354815,
+                1e-14,
+                0.0,
+                "mp.tan(mpf(1.5707963))",
+            ),
+            (
+                "tan(-1.5707963)",
+                -37320539.634354815,
+                1e-14,
+                0.0,
+                "mp.tan(mpf(-1.5707963))",
+            ),
+            // pi/2 in f64 is below the true pole, so tan is a
+            // huge finite value, not a domain error (the pole
+            // is not representable in radians).
+            (
+                "tan(pi/2)",
+                1.633123935319537e16,
+                1e-14,
+                0.0,
+                "mp.tan(mpf(math.pi)/2)",
+            ),
+            (
+                "sec(1.5707963)",
+                37320539.63435483,
+                1e-14,
+                0.0,
+                "mp.sec(mpf(1.5707963))",
+            ),
+            (
+                "cot(1e-8)",
+                99999999.99999999,
+                1e-14,
+                0.0,
+                "mp.cot(mpf(1e-8))",
+            ),
+            (
+                "csc(3.14159265)",
+                278567591.97176385,
+                1e-14,
+                0.0,
+                "mp.csc(mpf(3.14159265))",
+            ),
+            (
+                "sin(pi)",
+                1.2246467991473532e-16,
+                1e-14,
+                0.0,
+                "mp.sin(mpf(math.pi))",
+            ),
+            (
+                "cos(pi/2)",
+                6.123233995736766e-17,
+                1e-14,
+                0.0,
+                "mp.cos(mpf(math.pi)/2)",
+            ),
+            ("tan(1e-300)", 1e-300, 1e-14, 0.0, "mp.tan(mpf(1e-300))"),
+            (
+                "asin(0.9999999999)",
+                1.5707821846586878,
+                1e-14,
+                0.0,
+                "mp.asin(mpf(0.9999999999))",
+            ),
+            (
+                "acos(-0.9999999999)",
+                3.1415785114535844,
+                1e-14,
+                0.0,
+                "mp.acos(mpf(-0.9999999999))",
+            ),
+            (
+                "atan(1e10)",
+                1.5707963266948965,
+                1e-14,
+                0.0,
+                "mp.atan(mpf(1e10))",
+            ),
+            (
+                "atanh(0.9999999999)",
+                11.859499013855018,
+                1e-14,
+                0.0,
+                "mp.atanh(mpf(0.9999999999))",
+            ),
+            (
+                "acosh(1.0000000001)",
+                1.4142136208675862e-5,
+                1e-14,
+                0.0,
+                "mp.acosh(mpf(1.0000000001))",
+            ),
+        ];
+        check_corpus(AngleMode::Rad, cases);
+    }
+
+    #[test]
+    fn reference_corpus_trig_near_singularities_deg() {
+        // Degree mode rounds x*pi/180 once in f64 (relative
+        // 1.1e-16), amplified by the condition number
+        // |x f'(x)/f(x)| (~9e5 for tan at 89.9999 deg, ~1.8e6
+        // for sin at 179.9999 deg). 1e-9 covers that with margin;
+        // the reference uses the exact degree value.
+        let cases: &[RefCase] = &[
+            (
+                "tan(89.9999)",
+                572957.7951112213,
+                1e-9,
+                0.0,
+                "mp.tan(mpf(89.9999)*mp.pi/180)",
+            ),
+            (
+                "tan(-89.99)",
+                -5729.577893127659,
+                1e-9,
+                0.0,
+                "mp.tan(mpf(-89.99)*mp.pi/180)",
+            ),
+            (
+                "cot(0.0001)",
+                572957.7951302414,
+                1e-9,
+                0.0,
+                "mp.cot(mpf(0.0001)*mp.pi/180)",
+            ),
+            (
+                "sin(179.9999)",
+                1.7453292520513824e-6,
+                1e-9,
+                0.0,
+                "mp.sin(mpf(179.9999)*mp.pi/180)",
+            ),
+        ];
+        check_corpus(AngleMode::Deg, cases);
+    }
+
+    #[test]
+    fn reference_corpus_erf_erfc() {
+        // Series / continued-fraction kernels claim full f64
+        // accuracy; 1e-14 relative is ~45 ulps of slack.
+        let cases: &[RefCase] = &[
+            (
+                "erf(1e-10)",
+                1.1283791670955126e-10,
+                1e-14,
+                0.0,
+                "mp.erf(mpf(1e-10))",
+            ),
+            (
+                "erf(0.5)",
+                0.5204998778130465,
+                1e-14,
+                0.0,
+                "mp.erf(mpf(0.5))",
+            ),
+            (
+                "erf(-0.3)",
+                -0.3286267594591274,
+                1e-14,
+                0.0,
+                "mp.erf(mpf(-0.3))",
+            ),
+            // 1.5 is the series / continued-fraction seam.
+            (
+                "erf(1.5)",
+                0.9661051464753108,
+                1e-14,
+                0.0,
+                "mp.erf(mpf(1.5))",
+            ),
+            (
+                "erf(1.5000001)",
+                0.9661051583683379,
+                1e-14,
+                0.0,
+                "mp.erf(mpf(1.5000001))",
+            ),
+            (
+                "erf(2.5)",
+                0.999593047982555,
+                1e-14,
+                0.0,
+                "mp.erf(mpf(2.5))",
+            ),
+            ("erf(4)", 0.9999999845827421, 1e-14, 0.0, "mp.erf(mpf(4))"),
+            (
+                "erfc(0.1)",
+                0.887537083981715,
+                1e-14,
+                0.0,
+                "mp.erfc(mpf(0.1))",
+            ),
+            (
+                "erfc(1.5)",
+                0.033894853524689274,
+                1e-14,
+                0.0,
+                "mp.erfc(mpf(1.5))",
+            ),
+            (
+                "erfc(-2)",
+                1.9953222650189528,
+                1e-14,
+                0.0,
+                "mp.erfc(mpf(-2))",
+            ),
+            (
+                "erfc(10)",
+                2.088487583762545e-45,
+                1e-13,
+                0.0,
+                "mp.erfc(mpf(10))",
+            ),
+            (
+                "erfc(26)",
+                5.663192408856143e-296,
+                1e-13,
+                0.0,
+                "mp.erfc(mpf(26))",
+            ),
+        ];
+        check_corpus(AngleMode::Rad, cases);
+    }
+
+    #[test]
+    fn reference_corpus_lgamma_gamma() {
+        // Lanczos (g = 7, 9 terms) is ~1e-15 relative in Gamma,
+        // i.e. ~1e-15 *absolute* in lgamma: near lgamma's zeros
+        // at 1 and 2 only an absolute floor is meaningful.
+        let cases: &[RefCase] = &[
+            (
+                "lgamma(1e-5)",
+                11.512919692895826,
+                1e-14,
+                0.0,
+                "mp.loggamma(mpf(1e-5))",
+            ),
+            (
+                "lgamma(0.5)",
+                0.5723649429247001,
+                1e-14,
+                0.0,
+                "mp.loggamma(mpf(0.5))",
+            ),
+            (
+                "lgamma(1.5)",
+                -0.12078223763524522,
+                1e-13,
+                0.0,
+                "mp.loggamma(mpf(1.5))",
+            ),
+            (
+                "lgamma(3.7)",
+                1.428072326665388,
+                1e-14,
+                0.0,
+                "mp.loggamma(mpf(3.7))",
+            ),
+            (
+                "lgamma(100)",
+                359.1342053695754,
+                1e-14,
+                0.0,
+                "mp.loggamma(mpf(100))",
+            ),
+            (
+                "lgamma(1e10)",
+                220258509288.81058,
+                1e-14,
+                0.0,
+                "mp.loggamma(mpf(1e10))",
+            ),
+            (
+                "lgamma(1e300)",
+                6.897755278982137e302,
+                1e-14,
+                0.0,
+                "mp.loggamma(mpf(1e300))",
+            ),
+            (
+                "lgamma(2.5e305)",
+                1.7555118602376452e308,
+                1e-14,
+                0.0,
+                "mp.loggamma(mpf(2.5e305))",
+            ),
+            (
+                "lgamma(1.0000001)",
+                -5.772155829918507e-8,
+                0.0,
+                1e-14,
+                "mp.loggamma(mpf(1.0000001))",
+            ),
+            (
+                "lgamma(1.9999999)",
+                -4.2278430309861296e-8,
+                0.0,
+                1e-14,
+                "mp.loggamma(mpf(1.9999999))",
+            ),
+            (
+                "gamma(0.5)",
+                1.772453850905516,
+                1e-14,
+                0.0,
+                "mp.gamma(mpf(0.5))",
+            ),
+            (
+                "gamma(-1.5)",
+                2.363271801207355,
+                1e-14,
+                0.0,
+                "mp.gamma(mpf(-1.5))",
+            ),
+            // gamma is exp(lgamma): the ~1e-16 relative error of
+            // lgamma(170.5) ~ 706 becomes ~1e-13 relative after
+            // exp (observed 2.2e-13). Inherent to the log-space
+            // route, invisible in the 12-digit display; pinned
+            // at 1e-12 rather than hidden.
+            (
+                "gamma(170.5)",
+                5.56209241456e305,
+                1e-12,
+                0.0,
+                "mp.gamma(mpf(170.5))",
+            ),
+        ];
+        check_corpus(AngleMode::Rad, cases);
+    }
+
+    #[test]
+    fn reference_corpus_statistics() {
+        // Population statistics over exact f64 inputs; the
+        // reference is mpmath fsum/sqrt at 50 digits on those
+        // exact values. 4e-16 relative is two ulps.
+        let cases: &[RefCase] = &[
+            ("mean(0.1,0.2,0.3)", 0.2, 4e-16, 0.0, "mp.fsum(xs)/3"),
+            ("variance(1,2,3,4)", 1.25, 4e-16, 0.0, "mp.fsum((x-m)**2)/4"),
+            // Large common offset: a naive sum-of-squares
+            // formula cancels catastrophically here.
+            (
+                "stdev(1000000001,1000000002,1000000003)",
+                0.816496580927726,
+                4e-16,
+                0.0,
+                "mp.sqrt(mp.fsum((x-m)**2)/3)",
+            ),
+            (
+                "stdev(0.1,0.2,0.3,0.4)",
+                0.11180339887498948,
+                4e-16,
+                0.0,
+                "mp.sqrt(mp.fsum((x-m)**2)/4)",
+            ),
+            (
+                "variance(0.1,0.2,0.3,0.4)",
+                0.0125,
+                4e-16,
+                0.0,
+                "mp.fsum((x-m)**2)/4",
+            ),
+            (
+                "variance(1000000000000001,1000000000000003)",
+                1.0,
+                4e-16,
+                0.0,
+                "mp.fsum((x-m)**2)/2",
+            ),
+            (
+                "median(0.1,0.2,0.3,0.4)",
+                0.25,
+                4e-16,
+                0.0,
+                "(mpf(0.2)+mpf(0.3))/2",
+            ),
+            ("geomean(1,10,100)", 10.0, 4e-16, 0.0, "mp.cbrt(1*10*100)"),
+            (
+                "geomean(0.5,0.3)",
+                0.3872983346207417,
+                4e-16,
+                0.0,
+                "mp.sqrt(mpf(0.5)*mpf(0.3))",
+            ),
+            (
+                "harmmean(1,2,4)",
+                1.7142857142857142,
+                4e-16,
+                0.0,
+                "3/(1/mpf(1)+1/mpf(2)+1/mpf(4))",
+            ),
+            (
+                "rms(3,4)",
+                3.5355339059327378,
+                4e-16,
+                0.0,
+                "mp.sqrt((9+16)/mpf(2))",
+            ),
+            (
+                "rms(1e-200,2e-200)",
+                1.5811388300841897e-200,
+                4e-16,
+                0.0,
+                "mp.sqrt((a**2+b**2)/2)",
+            ),
+        ];
+        check_corpus(AngleMode::Rad, cases);
+    }
+
+    #[test]
+    fn reference_corpus_domain_errors_are_errors_not_nan() {
+        // Out-of-domain real inputs must surface as a named
+        // CalcError::Domain, never as a NaN result.
+        for (mode, expr) in [
+            (AngleMode::Rad, "ln(-1)"),
+            (AngleMode::Rad, "ln(0)"),
+            (AngleMode::Rad, "log(-5)"),
+            (AngleMode::Rad, "log2(0)"),
+            (AngleMode::Rad, "log10(-1e-300)"),
+            (AngleMode::Rad, "log1p(-1)"),
+            (AngleMode::Rad, "sqrt(-4)"),
+            (AngleMode::Rad, "asin(2)"),
+            (AngleMode::Rad, "asin(1.0000000000000002)"),
+            (AngleMode::Rad, "acos(-1.5)"),
+            (AngleMode::Rad, "acosh(0.5)"),
+            (AngleMode::Rad, "atanh(1)"),
+            (AngleMode::Rad, "asec(0.5)"),
+            (AngleMode::Rad, "acsc(-0.5)"),
+            (AngleMode::Rad, "lgamma(-1)"),
+            (AngleMode::Rad, "lgamma(0)"),
+            (AngleMode::Rad, "geomean(-1,4)"),
+            (AngleMode::Deg, "tan(90)"),
+            (AngleMode::Deg, "tan(-270)"),
+            (AngleMode::Deg, "sec(450)"),
+            (AngleMode::Deg, "cot(180)"),
+            (AngleMode::Deg, "csc(0)"),
+        ] {
+            match evaluate(expr, mode) {
+                Err(CalcError::Domain(_)) => {}
+                other => panic!("{expr} ({mode:?}): expected a domain error, got {other:?}"),
+            }
+        }
+    }
 }

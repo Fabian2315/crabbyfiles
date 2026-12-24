@@ -30,7 +30,7 @@
 //! eigendecomposition, which squares the condition number and
 //! is therefore a small-matrix tool, not a large-scale SVD.
 
-use crate::numeric::{Matrix, Rational};
+use crate::numeric::{Matrix, Rational, ScaledFloat};
 
 /// Largest degree of an exact rational polynomial.
 pub const MAX_RATPOLY_DEGREE: usize = 64;
@@ -1928,11 +1928,13 @@ pub fn beta_binomial_posterior(
     let b = beta + (trials - successes) as f64;
     // Scaled forms: a + b overflowed at alpha = beta =
     // 1e308 (mean read 0) and a * b / (a+b)^2 overflowed
-    // at 1e200 (variance NaN, whole posterior refused).
-    // mean = 1/(1 + b/a); variance = mean(1-mean)/(a+b+1)
-    // with a + b formed in units of max(a, b).
-    let mean = 1.0 / (1.0 + b / a);
+    // at 1e200 (variance NaN, whole posterior refused);
+    // b / a overflowed at subnormal a (mean read 0 instead
+    // of the minimum subnormal). Form the mean in units
+    // of max(a, b): mean = (a/m) / (a/m + b/m); variance
+    // = mean(1-mean)/(a+b+1) likewise.
     let m = a.max(b);
+    let mean = (a / m) / (a / m + b / m);
     let variance = mean * (1.0 - mean) / m / (a / m + b / m + 1.0 / m);
     let tail = (1.0 - mass) / 2.0;
     let quantile = |q: f64| -> Option<f64> {
@@ -2918,20 +2920,24 @@ impl Kalman1d {
         {
             return None;
         }
-        // Scale the variances by their max: predicted_var
-        // overflowed at 1e308 + 1e308 although gain,
-        // estimate and posterior variance are representable.
-        // Posterior factor m/(p+m) formed directly (no
-        // 1 - gain cancellation at gain near 1).
-        let scale = self
-            .variance
-            .max(self.process_var)
-            .max(self.measurement_var);
-        let p_scaled = self.variance / scale + self.process_var / scale;
-        let m_scaled = self.measurement_var / scale;
-        let gain = p_scaled / (p_scaled + m_scaled);
+        // ScaledFloat variances: predicted_var overflowed at
+        // 1e308 + 1e308 although gain, estimate and posterior
+        // variance are representable, and max-normalization
+        // underflowed the smaller variance to 0 at disparate
+        // scales (variance 1e308, measurement 1e-308 read
+        // posterior 0 instead of ~1e-308). Posterior formed
+        // as p*m/(p+m) directly (no 1 - gain cancellation at
+        // gain near 1).
+        let p = ScaledFloat::from_f64(self.variance).add(ScaledFloat::from_f64(self.process_var));
+        let m = ScaledFloat::from_f64(self.measurement_var);
+        let total = p.add(m);
+        let Some(gain) = p.div(total).to_f64() else {
+            return None;
+        };
         let estimate = self.estimate + gain * (measurement - self.estimate);
-        let variance = (m_scaled / (p_scaled + m_scaled)) * p_scaled * scale;
+        let Some(variance) = p.mul(m).div(total).to_f64() else {
+            return None;
+        };
         if !finite(estimate) || !finite(variance) || variance < 0.0 {
             return None;
         }

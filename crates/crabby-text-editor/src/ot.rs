@@ -21,6 +21,11 @@
 //! are errors, never panics.
 
 pub const MAX_COMPONENTS: usize = 10_000;
+/// Cap on author length in chars. `build` refuses past
+/// it instead of silently truncating (proof22: distinct
+/// authors sharing a 128-char prefix collided), and
+/// `validate` refuses a forged over-cap author.
+pub const MAX_AUTHOR_CHARS: usize = 128;
 pub const MAX_INSERT_CHARS: usize = 1_000_000;
 pub const MAX_DOC_CHARS: usize = 2_000_000;
 
@@ -100,7 +105,23 @@ impl OpBuilder {
         if c.is_empty() || self.error.is_some() {
             return;
         }
-        if self.components.len() > MAX_COMPONENTS {
+        // Refuse at the cap, not past it: `> MAX` here let
+        // the builder emit MAX+1 components, an operation
+        // `build` returned Ok but `validate`/`apply` then
+        // rejected (false-ready). Merging into the last
+        // component needs no new slot, so allow that.
+        let merges = matches!(
+            (self.components.last(), &c),
+            (Some(Component::Retain(_)), Component::Retain(_))
+                | (Some(Component::Delete(_)), Component::Delete(_))
+                | (Some(Component::Insert(_)), Component::Insert(_))
+        ) || (matches!(c, Component::Insert(_))
+            && matches!(self.components.last(), Some(Component::Delete(_)))
+            && matches!(
+                self.components.get(self.components.len().wrapping_sub(2)),
+                Some(Component::Insert(_))
+            ));
+        if self.components.len() >= MAX_COMPONENTS && !merges {
             self.fail("too many components");
             return;
         }
@@ -116,12 +137,23 @@ impl OpBuilder {
             }
             // Canonical order: insert before delete at same position.
             (Some(Component::Delete(_)), Component::Insert(_)) => {
+                // Insert/delete/insert (proof22): merge into
+                // the insert before the delete instead of
+                // emitting a second insert component, so a
+                // canonical two-component op does not hit
+                // the component cap.
+                if let Component::Insert(text) = &c {
+                    let n = self.components.len();
+                    if n >= 2 {
+                        if let Component::Insert(prev) = &mut self.components[n - 2] {
+                            prev.push_str(text);
+                            return;
+                        }
+                    }
+                }
                 let del = self.components.pop();
                 self.components.push(c);
                 if let Some(d) = del {
-                    // Re-merge with a following delete if present later;
-                    // simply append — a later delete merges via last_mut
-                    // only if this stays last, which it does.
                     self.components.push(d);
                 }
             }
@@ -130,7 +162,9 @@ impl OpBuilder {
     }
     pub fn retain(&mut self, n: usize) -> &mut Self {
         match (self.base_len.checked_add(n), self.target_len.checked_add(n)) {
-            (Some(b), Some(t)) if b <= MAX_DOC_CHARS => {
+            // Target cap too: checking only base let insert(1M)
+            // + retain(2M) build a 3M-char target past the cap.
+            (Some(b), Some(t)) if b <= MAX_DOC_CHARS && t <= MAX_DOC_CHARS => {
                 self.base_len = b;
                 self.target_len = t;
                 self.push(Component::Retain(n));
@@ -140,11 +174,21 @@ impl OpBuilder {
         self
     }
     pub fn insert(&mut self, text: &str) -> &mut Self {
-        let n = text.chars().count();
-        if n > MAX_INSERT_CHARS {
+        if text.chars().count() > MAX_INSERT_CHARS {
             self.fail("insert too large");
             return self;
         }
+        self.insert_internal(text)
+    }
+
+    /// Insert without the per-insert cap, for transform /
+    /// compose / invert re-emitting an already-validated
+    /// component: adjacent inserts merge past
+    /// [`MAX_INSERT_CHARS`], and refusing the merged whole
+    /// made valid operations non-closed under those ops.
+    /// The aggregate target cap still applies.
+    fn insert_internal(&mut self, text: &str) -> &mut Self {
+        let n = text.chars().count();
         match self.target_len.checked_add(n) {
             Some(t) if t <= MAX_DOC_CHARS => {
                 self.target_len = t;
@@ -168,11 +212,14 @@ impl OpBuilder {
         if let Some(e) = self.error {
             return Err(e);
         }
+        if author.chars().count() > MAX_AUTHOR_CHARS {
+            return Err("author too long".to_string());
+        }
         Ok(Operation {
             components: self.components,
             base_len: self.base_len,
             target_len: self.target_len,
-            author: author.chars().take(128).collect(),
+            author: author.to_string(),
             seq,
         })
     }
@@ -242,6 +289,9 @@ impl Operation {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.author.chars().count() > MAX_AUTHOR_CHARS {
+            return Err("author too long".to_string());
+        }
         if self.components.len() > MAX_COMPONENTS {
             return Err("too many components".to_string());
         }
@@ -268,6 +318,9 @@ impl Operation {
                     prev_delete = true;
                 }
             }
+        }
+        if base > MAX_DOC_CHARS || target > MAX_DOC_CHARS {
+            return Err("operation exceeds document cap".to_string());
         }
         if base != self.base_len || target != self.target_len {
             return Err(format!(
@@ -311,9 +364,10 @@ impl Operation {
         for c in &self.components {
             match c {
                 Component::Retain(n) => {
-                    for ch in chars.iter().skip(pos).take(*n) {
-                        out.push(*ch);
-                    }
+                    // Slice, never skip(pos): skip re-walks
+                    // from 0 per component, quadratic in
+                    // components x document length.
+                    out.extend(chars[pos..pos + n].iter());
                     pos += n;
                 }
                 Component::Insert(t) => out.push_str(t),
@@ -339,8 +393,8 @@ impl Operation {
                     b.delete(t.chars().count());
                 }
                 Component::Delete(n) => {
-                    let restored: String = chars.iter().skip(pos).take(*n).collect();
-                    b.insert(&restored);
+                    let restored: String = chars[pos..pos + n].iter().collect();
+                    b.insert_internal(&restored);
                     pos += n;
                 }
             }
@@ -373,7 +427,7 @@ impl Operation {
                 }
                 (_, Some(Component::Insert(t))) => {
                     let t = t.clone();
-                    out.insert(&t);
+                    out.insert_internal(&t);
                     b.advance(t.chars().count());
                 }
                 (None, _) | (_, None) => {
@@ -388,9 +442,9 @@ impl Operation {
                         (Component::Retain(_), Component::Delete(_)) => {
                             out.delete(n);
                         }
-                        (Component::Insert(t), Component::Retain(_)) => {
-                            let part: String = t.chars().skip(a.offset).take(n).collect();
-                            out.insert(&part);
+                        (Component::Insert(_), Component::Retain(_)) => {
+                            let part = a.peek_text(n);
+                            out.insert_internal(&part);
                         }
                         (Component::Insert(_), Component::Delete(_)) => {
                             // Inserted then deleted: cancels out.
@@ -407,18 +461,33 @@ impl Operation {
 }
 
 /// Cursor over components with an intra-component char offset.
+///
+/// The current component's char length is cached on entry
+/// and the insert byte offset advances monotonically:
+/// recounting an insert's chars (`char_len`) and
+/// `chars().skip(offset)` on every step made
+/// compose/transform quadratic when one large insert met
+/// many small components on the other side. (Caching every
+/// component's length up front allocated a Vec per cursor
+/// per transform — proof24 rebase measured that heavily.)
 struct Cursor<'a> {
     comps: &'a [Component],
+    /// Char length of `comps[idx]` (0 past the end).
+    cur_len: usize,
     idx: usize,
     offset: usize,
+    /// Byte offset of `offset` inside an Insert component.
+    byte_offset: usize,
 }
 
 impl<'a> Cursor<'a> {
     fn new(comps: &'a [Component]) -> Cursor<'a> {
         Cursor {
+            cur_len: comps.first().map(|c| c.char_len()).unwrap_or(0),
             comps,
             idx: 0,
             offset: 0,
+            byte_offset: 0,
         }
     }
     fn peek(&self) -> Option<&'a Component> {
@@ -426,9 +495,7 @@ impl<'a> Cursor<'a> {
     }
     /// Remaining chars in the current component.
     fn take_len(&self) -> usize {
-        self.peek()
-            .map(|c| c.char_len().saturating_sub(self.offset))
-            .unwrap_or(0)
+        self.cur_len.saturating_sub(self.offset)
     }
     fn advance(&mut self, mut n: usize) {
         while n > 0 {
@@ -436,19 +503,41 @@ impl<'a> Cursor<'a> {
             if remaining == 0 {
                 break;
             }
-            if n < remaining {
-                self.offset += n;
-                n = 0;
-            } else {
-                n -= remaining;
+            let step = n.min(remaining);
+            if let Some(Component::Insert(t)) = self.peek() {
+                // Walk only the chars being consumed; each
+                // insert char is visited once per cursor.
+                for ch in t[self.byte_offset..].chars().take(step) {
+                    self.byte_offset += ch.len_utf8();
+                }
+            }
+            self.offset += step;
+            n -= step;
+            if self.offset >= self.cur_len {
                 self.idx += 1;
                 self.offset = 0;
+                self.byte_offset = 0;
+                self.cur_len = self.comps.get(self.idx).map(|c| c.char_len()).unwrap_or(0);
             }
         }
     }
     fn remaining_text(&self) -> String {
         match self.peek() {
-            Some(Component::Insert(t)) => t.chars().skip(self.offset).collect(),
+            Some(Component::Insert(t)) => t[self.byte_offset..].to_string(),
+            _ => String::new(),
+        }
+    }
+    /// The next `n` chars of the current Insert component
+    /// without consuming them.
+    fn peek_text(&self, n: usize) -> String {
+        match self.peek() {
+            Some(Component::Insert(t)) => {
+                let rest = &t[self.byte_offset..];
+                match rest.char_indices().nth(n) {
+                    Some((end, _)) => rest[..end].to_string(),
+                    None => rest.to_string(),
+                }
+            }
             _ => String::new(),
         }
     }
@@ -466,6 +555,32 @@ pub fn transform(
 ) -> Result<(Operation, Operation), String> {
     a.validate()?;
     b.validate()?;
+    transform_validated(a, b, a_priority)
+}
+
+/// [`transform`] for already-validated ops. `rebase` uses
+/// it so the evolving `current` op (valid by construction)
+/// is not revalidated — a full component walk — per step.
+fn transform_validated(
+    a: &Operation,
+    b: &Operation,
+    a_priority: bool,
+) -> Result<(Operation, Operation), String> {
+    // Identity fast path: transforming against an identity
+    // otherwise clones/recounts the whole insert text, so
+    // rebasing over many identity ops was ops x insert-size.
+    if b.is_identity() && a.base_len == b.base_len {
+        return Ok((
+            a.clone(),
+            Operation::identity(a.target_len, &b.author, b.seq)?,
+        ));
+    }
+    if a.is_identity() && a.base_len == b.base_len {
+        return Ok((
+            Operation::identity(b.target_len, &a.author, a.seq)?,
+            b.clone(),
+        ));
+    }
     if a.base_len != b.base_len {
         return Err(format!(
             "transform: base lengths differ ({} vs {})",
@@ -486,14 +601,14 @@ pub fn transform(
             {
                 let text = ca.remaining_text();
                 let n = text.chars().count();
-                a_out.insert(&text);
+                a_out.insert_internal(&text);
                 b_out.retain(n);
                 ca.advance(n);
             }
             (_, Some(Component::Insert(_))) => {
                 let text = cb.remaining_text();
                 let n = text.chars().count();
-                b_out.insert(&text);
+                b_out.insert_internal(&text);
                 a_out.retain(n);
                 cb.advance(n);
             }
@@ -537,9 +652,66 @@ pub fn rebase(op: &Operation, over: &[Operation], op_priority: bool) -> Result<O
     if over.len() > MAX_COMPONENTS {
         return Err("too many operations to rebase over".to_string());
     }
+    // Aggregate work budget: each transform copies the insert
+    // text, so op count alone did not bound rebase cost.
+    const MAX_REBASE_WORK_CHARS: usize = 64_000_000;
+    let insert_chars = |op: &Operation| -> usize {
+        op.components
+            .iter()
+            .map(|c| match c {
+                Component::Insert(t) => t.chars().count(),
+                _ => 0,
+            })
+            .sum()
+    };
+    op.validate()?;
+    let mut work = 0usize;
     let mut current = op.clone();
+    // `current`'s insert chars are invariant under transform
+    // (a' keeps exactly a's inserts), so count once instead
+    // of rescanning its components per step.
+    let current_insert_chars = insert_chars(&current);
     for other in over {
-        let (rebased, _) = transform(&current, other, op_priority)?;
+        // Identity ops are O(1) here (proof15): routing them
+        // through transform cloned/recounted the whole
+        // insert text per op, so 10k identities over a
+        // 1M-char insert copied ~10 GB. Validate the
+        // identity (retain-only, cheap) and its base length
+        // — a mismatched identity still errors — then skip.
+        if other.is_identity() {
+            other.validate()?;
+            if other.base_len != current.base_len {
+                return Err(format!(
+                    "transform: base lengths differ ({} vs {})",
+                    current.base_len, other.base_len
+                ));
+            }
+            continue;
+        }
+        // Charge even when `current` is identity: transform
+        // still clones `other`'s insert text. Component work
+        // too (proof24): validate/cursor/transform-loop/
+        // builder each walk both component lists per step,
+        // so a 10k-component op rebased over thousands of
+        // ops did ~10^8 component visits while charging
+        // only its handful of insert chars. Weight is in
+        // char-equivalents: a component visit (enum match,
+        // cursor advance, builder push/merge, allocation
+        // amortised) costs far more than copying one char
+        // — measured ~2.5ms CPU per 10k-component step
+        // unoptimised, so weight 4 still let ~1600 steps
+        // (~4s CPU) through the 64M budget.
+        const COMPONENT_WORK_WEIGHT: usize = 32;
+        work = work.saturating_add(
+            current_insert_chars
+                + insert_chars(other)
+                + (current.components.len() + other.components.len()) * COMPONENT_WORK_WEIGHT,
+        );
+        if work > MAX_REBASE_WORK_CHARS {
+            return Err("rebase work budget exceeded".to_string());
+        }
+        other.validate()?;
+        let (rebased, _) = transform_validated(&current, other, op_priority)?;
         current = rebased;
     }
     Ok(current)
@@ -831,5 +1003,55 @@ mod tests {
             let b = op(&doc, pb, db, "BBB", "b");
             converge(&doc, &a, &b);
         }
+    }
+    #[test]
+    fn proof7_ot_large_merged_insert_roundtrips() {
+        // Adjacent inserts merge past the per-insert cap, but
+        // transform/compose/invert re-inserted the merged
+        // component through the capped path and refused a
+        // valid operation.
+        let mut b = OpBuilder::new();
+        b.insert(&"a".repeat(600_000));
+        b.insert(&"b".repeat(600_000));
+        let op = b.build("x", 1).unwrap();
+        let identity = Operation::identity(0, "y", 1).unwrap();
+        let (a2, _) = transform(&op, &identity, true).unwrap();
+        assert_eq!(a2.target_len, 1_200_000);
+        let composed = identity.compose(&op).unwrap();
+        assert_eq!(composed.target_len, 1_200_000);
+        // Invert of a >cap delete.
+        let mut b = OpBuilder::new();
+        b.delete(1_500_000);
+        let del = b.build("x", 1).unwrap();
+        let doc = "z".repeat(1_500_000);
+        let inv = del.invert(&doc).unwrap();
+        assert_eq!(inv.target_len, 1_500_000);
+    }
+
+    #[test]
+    fn proof10_retain_target_cap_and_rebase_identity_fast_path() {
+        // retain checked only base_len against MAX_DOC_CHARS:
+        // insert 1M then retain 2M built Ok with target 3M,
+        // validate() passed, apply emitted a 3M-char document.
+        let mut b = OpBuilder::new();
+        b.insert(&"x".repeat(MAX_INSERT_CHARS));
+        b.retain(MAX_DOC_CHARS);
+        assert!(b.build("a", 1).is_err());
+        // Rebase over identity ops cloned/recounted the whole
+        // insert per op: 10k identities x 1M chars for a no-op.
+        let mut b = OpBuilder::new();
+        b.insert(&"y".repeat(MAX_INSERT_CHARS));
+        let op = b.build("a", 1).unwrap();
+        let over: Vec<Operation> = (0..10_000)
+            .map(|i| Operation::identity(0, "b", i).unwrap())
+            .collect();
+        let start = std::time::Instant::now();
+        let rebased = rebase(&op, &over, true).unwrap();
+        assert_eq!(rebased.target_len(), MAX_INSERT_CHARS);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "took {:?}",
+            start.elapsed()
+        );
     }
 }

@@ -73,7 +73,9 @@ impl Dialog {
         const MAX_BUTTONS: usize = 8;
         let bound = |s: String, max: usize| -> String {
             s.chars()
-                .filter(|c| !c.is_control() || *c == '\n')
+                .filter(|c| {
+                    (!c.is_control() || *c == '\n') && !crate::accessibility::is_format_char(*c)
+                })
                 .take(max)
                 .collect()
         };
@@ -146,12 +148,40 @@ impl Dialog {
         }
     }
     /// One-line screen-reader summary: "Title. Message. Buttons: A, B."
+    /// Pub fields can be mutated past `new` normalisation; a
+    /// buttonless dialog must never become undismissable.
+    fn repair(&mut self) {
+        if self.buttons.is_empty() {
+            self.buttons
+                .push(DialogButton::new("ok", "OK").default().cancel());
+            self.focused = 0;
+        }
+        if self.focused >= self.buttons.len() {
+            self.focused = 0;
+        }
+    }
+
     pub fn accessible_summary(&self) -> String {
-        let labels: Vec<&str> = self.buttons.iter().map(|b| b.label.as_str()).collect();
+        let clean = |s: &str, max: usize| -> String {
+            s.chars()
+                .filter(|c| {
+                    (!c.is_control() || *c == '\n') && !crate::accessibility::is_format_char(*c)
+                })
+                .take(max)
+                .collect()
+        };
+        let title = clean(&self.title, 256);
+        let message = clean(&self.message, 4096);
+        let labels: Vec<String> = self
+            .buttons
+            .iter()
+            .take(8)
+            .map(|b| clean(&b.label, 128))
+            .collect();
         format!(
             "{}. {}. Buttons: {}.",
-            self.title.trim_end_matches('.'),
-            self.message.trim_end_matches('.'),
+            title.trim_end_matches('.'),
+            message.trim_end_matches('.'),
             labels.join(", ")
         )
     }
@@ -160,6 +190,7 @@ impl Dialog {
     }
 
     pub fn handle_key(&mut self, key: DialogKey) -> DialogOutcome {
+        self.repair();
         match key {
             DialogKey::Enter => self
                 .focused_button()
@@ -191,6 +222,7 @@ impl Dialog {
     }
 
     pub fn click_button(&mut self, index: usize) -> DialogOutcome {
+        self.repair();
         match self.buttons.get(index) {
             Some(b) => {
                 self.focused = index;
@@ -225,6 +257,7 @@ impl DialogStack {
     /// Dismiss the top dialog as if its cancel button (or the
     /// first button) was chosen. Returns (dialog, button).
     pub fn dismiss_top(&mut self) -> Option<(&'static str, &'static str)> {
+        self.stack.last_mut()?.repair();
         let top = self.stack.last()?;
         let btn = top
             .cancel_button()
@@ -400,5 +433,37 @@ mod tests {
         s.clear();
         assert!(!s.is_modal());
         assert_eq!(s.dismiss_top(), None);
+    }
+    #[test]
+    fn proof62_dialog_format_chars_stripped() {
+        let d = Dialog::new(
+            "x",
+            "Safe\u{202e}title",
+            "msg\u{200b}!",
+            vec![DialogButton::new("ok", "O\u{2066}K").default()],
+        );
+        assert_eq!(d.title, "Safetitle");
+        assert_eq!(d.message, "msg!");
+        assert_eq!(d.buttons[0].label, "OK");
+        assert!(!d.accessible_summary().contains('\u{202e}'));
+    }
+    #[test]
+    fn proof85_pub_mutation_cannot_brick_dialog() {
+        let mut d = Dialog::new(
+            "x",
+            "T\u{202e}itle",
+            "msg",
+            vec![DialogButton::new("ok", "OK")],
+        );
+        d.buttons.clear();
+        d.title = format!("bad\u{202e}{}", "x".repeat(5000));
+        assert_eq!(d.handle_key(DialogKey::Enter), DialogOutcome::Chosen("ok"));
+        let s = d.accessible_summary();
+        assert!(!s.contains('\u{202e}') && s.len() <= 6000);
+        let mut stack = DialogStack::new();
+        let mut d2 = Dialog::new("y", "T", "m", vec![DialogButton::new("ok", "OK")]);
+        d2.buttons.clear();
+        stack.push(d2);
+        assert_eq!(stack.dismiss_top(), Some(("y", "ok")));
     }
 }

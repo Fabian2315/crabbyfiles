@@ -64,11 +64,82 @@ pub struct ResolvedProfile {
 }
 
 impl ResolvedProfile {
+    /// Display form for status/a11y surfaces. Fields are
+    /// public, so a forged profile must not echo raw
+    /// controls/spoof-format or unbounded text, and argv
+    /// boundaries are quoted so the display cannot
+    /// misrepresent what will spawn (proof14 late audit).
     pub fn display(&self) -> String {
-        if self.args.is_empty() {
-            self.program.clone()
+        fn component(raw: &str) -> String {
+            // Controls/spoof format become a visible marker,
+            // not a silent join of the fragments (proof 20),
+            // and shell metacharacters force quoting so the
+            // display cannot read as a different command.
+            let cleaned: String = raw
+                .chars()
+                .take(4096)
+                .map(|c| {
+                    if c.is_control() || crate::proof3::is_spoof_format(c) {
+                        '\u{fffd}'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            if cleaned.is_empty()
+                || cleaned.chars().any(|c| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '"' | '\\'
+                                | '\''
+                                | '$'
+                                | '`'
+                                | ';'
+                                | '|'
+                                | '&'
+                                | '<'
+                                | '>'
+                                | '('
+                                | ')'
+                                | '{'
+                                | '}'
+                                | '*'
+                                | '?'
+                                | '~'
+                                | '#'
+                                | '!'
+                                | '\u{fffd}'
+                        )
+                })
+            {
+                let mut out = String::from("\"");
+                for c in cleaned.chars() {
+                    if c == '"' || c == '\\' {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                }
+                out.push('"');
+                out
+            } else {
+                cleaned
+            }
+        }
+        let mut parts = vec![component(&self.program)];
+        parts.extend(self.args.iter().take(16).map(|a| component(a)));
+        if self.args.len() > 16 {
+            // Omitted args are named, not silently dropped
+            // (proof 20).
+            parts.push(format!("… (+{} args)", self.args.len() - 16));
+        }
+        let joined = parts.join(" ");
+        if joined.chars().count() > 200 {
+            let mut out: String = joined.chars().take(199).collect();
+            out.push('…');
+            out
         } else {
-            format!("{} {}", self.program, self.args.join(" "))
+            joined
         }
     }
 }
@@ -162,11 +233,36 @@ pub fn resolve_current(kind: ProfileKind) -> Option<ResolvedProfile> {
 /// Windows `CreateProcessW` command line: quote program/args that
 /// contain spaces, NUL-terminated. Pure; tested on every OS.
 pub fn command_line_wide(program: &str, args: &[String]) -> Vec<u16> {
+    // Refuse, never repair (proof 20): an embedded NUL was
+    // stripped, silently rewriting argv, and the line grew
+    // past the CreateProcessW limit. A NUL-only line is
+    // rejected by the spawn instead of running a different
+    // command. Caps are checked before quoting allocates.
+    const MAX_COMMAND_LINE_UNITS: usize = 32_767;
+    // Worst-case quoted length, not raw length + 3
+    // (proof24): quoting doubles every quote/backslash,
+    // so a quote-heavy arg passed the old estimate and
+    // produced a line past the limit. Each UTF-16 unit
+    // expands to at most 2, plus quotes/space.
+    let worst = |s: &str| s.encode_utf16().count().saturating_mul(2).saturating_add(3);
+    if program.contains('\0')
+        || args.iter().any(|a| a.contains('\0'))
+        || args.len() > 1024
+        || worst(program).saturating_add(args.iter().map(|a| worst(a)).sum::<usize>())
+            > MAX_COMMAND_LINE_UNITS.saturating_mul(2)
+    {
+        return vec![0];
+    }
     // MSVC/CreateProcessW quoting: quote when empty or containing
     // whitespace/quote; backslashes before a quote (or at the end
     // of a quoted token) are doubled, quotes are backslash-escaped.
     fn quoted(s: &str) -> String {
-        if !s.is_empty() && !s.contains([' ', '\t', '"']) {
+        // CommandLineToArgvW splits on any whitespace, not
+        // just space/tab: an unquoted newline in an argument
+        // was argument injection on the ConPTY spawn path.
+        // Embedded NUL refuses the whole line above
+        // (proof 20; it was stripped in proof round 7).
+        if !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c == '"') {
             return s.to_string();
         }
         let mut out = String::from("\"");
@@ -194,6 +290,11 @@ pub fn command_line_wide(program: &str, args: &[String]) -> Vec<u16> {
     for arg in args {
         line.push(' ');
         line.push_str(&quoted(arg));
+    }
+    // Exact quoted length decides (proof24): the estimate
+    // above only bounds allocation before quoting.
+    if line.encode_utf16().count() > MAX_COMMAND_LINE_UNITS {
+        return vec![0];
     }
     line.encode_utf16().chain([0]).collect()
 }

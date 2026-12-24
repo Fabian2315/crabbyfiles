@@ -61,6 +61,10 @@ pub fn escape_text(value: &str) -> String {
             ',' => out.push_str("\\,"),
             '\n' => out.push_str("\\n"),
             '\r' => {}
+            // Tab is valid TEXT whitespace and unescape
+            // keeps it; stripping it here merged the words
+            // either side on round-trip (proof24).
+            '\t' => out.push('\t'),
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -138,7 +142,19 @@ pub fn unfold_lines(text: &str) -> Result<Vec<String>, String> {
 
 /// One parsed property: uppercased name, parameters
 /// (name=value pairs, values unquoted), raw value.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for CardProperty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CardProperty")
+            .field("name_bytes", &self.name.len())
+            .field("params", &self.params.len())
+            .field("value_bytes", &self.value.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct CardProperty {
     pub name: String,
     pub params: Vec<(String, String)>,
@@ -283,7 +299,24 @@ pub fn detect_card(text: &str) -> CardKind {
 }
 
 /// A parsed vCard (typed subset).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for VCard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VCard")
+            .field("version", &self.version)
+            .field("full_name_bytes", &self.full_name.len())
+            .field("emails", &self.emails.len())
+            .field("phones", &self.phones.len())
+            .field("urls", &self.urls.len())
+            .field("note_bytes", &self.note.len())
+            .field("other_properties", &self.other_properties)
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct VCard {
     pub version: String,
     pub full_name: String,
@@ -307,6 +340,8 @@ impl VCard {
             "{}: {} email(s), {} phone(s), {} url(s){}",
             if self.full_name.is_empty() {
                 "(unnamed)"
+            } else if looks_sensitive(&self.full_name) {
+                "(sensitive name withheld)"
             } else {
                 &self.full_name
             },
@@ -326,9 +361,257 @@ fn looks_like_email(value: &str) -> bool {
     let Some((local, domain)) = value.split_once('@') else {
         return false;
     };
+    // Exactly one `@`, no empty/dot-edged local part, and
+    // a domain of non-empty labels ending in an alphabetic
+    // TLD (proof21: `ada@@example.com`, `ada@example..com`
+    // and `ada@example` are not addresses a card may carry).
     !local.is_empty()
-        && domain.contains('.')
+        && local.len() <= 64
+        && value.len() <= 254
+        && !domain.contains('@')
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        // No empty dot-atom segment (`ada..x@…`, proof22).
+        && !local.contains("..")
+        // Local part is dot-atom atext only (proof23):
+        // `ada()@...`, `ada<>@...`, `ada:;@...` are not
+        // addresses a card may carry.
+        && local.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'/'
+                        | b'='
+                        | b'?'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'{'
+                        | b'|'
+                        | b'}'
+                        | b'~'
+                        | b'.'
+                )
+        })
         && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+        && {
+            let labels: Vec<&str> = domain.split('.').collect();
+            labels.len() >= 2
+                && labels.iter().all(|label| {
+                    // DNS label cap (proof23).
+                    label.len() <= 63
+                        && !label.is_empty()
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+                && labels.last().is_some_and(|tld| {
+                    tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                })
+        }
+}
+
+/// A phone value a card may carry: an optional `tel:`
+/// prefix, an optional leading `+`, then digits with
+/// space/`-`/`.`/parenthesis separators, 5-15 digits in
+/// total. Letters (`call me maybe`) are not a number.
+fn looks_like_phone(value: &str) -> bool {
+    let value = value.trim();
+    // `tel:` is case-insensitive (proof22: `TEL:+44…` is
+    // the same number, not a malformed one).
+    let value = if value.len() >= 4 && value[..4].eq_ignore_ascii_case("tel:") {
+        &value[4..]
+    } else {
+        value
+    };
+    // No space after `tel:`/`+`, no `+0` country code,
+    // no doubled spaces or space before a separator
+    // (proof23).
+    if value.starts_with(char::is_whitespace)
+        || value.contains("  ")
+        || value.contains(" -")
+        || value.contains(" .")
+        || value.starts_with("+ ")
+        || value.starts_with("+0")
+    {
+        return false;
+    }
+    let digits = value.bytes().filter(|b| b.is_ascii_digit()).count();
+    if !(5..=15).contains(&digits)
+        || !value.chars().enumerate().all(|(idx, c)| {
+            c.is_ascii_digit() || matches!(c, ' ' | '-' | '.' | '(' | ')') || (c == '+' && idx == 0)
+        })
+    {
+        return false;
+    }
+    // Balanced, non-nested parentheses and no leading /
+    // trailing / doubled separators (proof22): `(12345`,
+    // `12345)`, `.....12345` and `((12345))` are not
+    // numbers a card may carry.
+    let bytes = value.as_bytes();
+    if bytes
+        .first()
+        .is_some_and(|b| matches!(b, b'-' | b'.' | b')'))
+        || bytes
+            .last()
+            .is_some_and(|b| !b.is_ascii_digit() && *b != b')')
+        || value.contains("..")
+        || value.contains("--")
+    {
+        return false;
+    }
+    let mut depth = 0i32;
+    for (idx, c) in value.chars().enumerate() {
+        match c {
+            '(' => {
+                depth += 1;
+                if depth > 1
+                    || !value[idx + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|n| n.is_ascii_digit())
+                {
+                    return false;
+                }
+            }
+            ')' => {
+                depth -= 1;
+                if depth < 0
+                    || !value[..idx]
+                        .chars()
+                        .last()
+                        .is_some_and(|n| n.is_ascii_digit())
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+/// The authority of a web URL must name a real host:
+/// non-empty dot labels (or a bracketed IP literal) and,
+/// when present, a port in 1..=65535. `https://`,
+/// `https://.example.com` and `https://example.com:99999`
+/// are not links a card may carry (proof21).
+fn web_url_host_ok(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if url.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '\\' | '<' | '>' | '"' | '^' | '`' | '{' | '|' | '}')
+    }) {
+        return false;
+    }
+    // Percent escapes must be well-formed anywhere in
+    // the URL (proof23: `/%zz`, `/%2`).
+    {
+        let bytes = url.as_bytes();
+        for (idx, b) in bytes.iter().enumerate() {
+            if *b == b'%'
+                && !bytes
+                    .get(idx + 1..idx + 3)
+                    .is_some_and(|hex| hex.iter().all(|h| h.is_ascii_hexdigit()))
+            {
+                return false;
+            }
+        }
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // Empty userinfo (`https://@example.com`) names no
+    // user and is not a host a card may carry (proof23).
+    if authority.starts_with('@') {
+        return false;
+    }
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(bracketed) = hostport.strip_prefix('[') {
+        let Some((host, tail)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+            // Each IPv6 group is at most 4 hex digits
+            // (proof23: `[12345::]`).
+            || host
+                .split(':')
+                .any(|group| group.len() > 4 && !group.contains('.'))
+        {
+            return false;
+        }
+        return match tail.strip_prefix(':') {
+            Some(port) => port.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p)),
+            None => tail.is_empty(),
+        };
+    }
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (hostport, None),
+    };
+    if let Some(port) = port {
+        if !port.bytes().all(|b| b.is_ascii_digit())
+            || !port.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p))
+        {
+            return false;
+        }
+    }
+    // An IPv4-looking host (four numeric labels) must be
+    // a real IPv4 address (proof22): `256.1.1.1` and
+    // leading-zero octets (`01.2.3.4`, octal-ambiguous)
+    // are not hosts.
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() == 4
+        && labels
+            .iter()
+            .all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit()))
+        && !labels.iter().all(|label| {
+            (label.len() == 1 || !label.starts_with('0'))
+                && label.parse::<u32>().is_ok_and(|n| n <= 255)
+        })
+    {
+        return false;
+    }
+    // All-numeric final label is not a TLD (proof23:
+    // `example.123`); a single label (`localhost`)
+    // still counts.
+    let host_labels: Vec<&str> = host.split('.').collect();
+    if host_labels.len() >= 2
+        // A valid IPv4 host (checked above) is exempt.
+        && !(host_labels.len() == 4
+            && host_labels
+                .iter()
+                .all(|label| label.bytes().all(|b| b.is_ascii_digit())))
+        && host_labels
+            .last()
+            .is_some_and(|tld| !tld.is_empty() && tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    !host.is_empty()
+        && host.split('.').all(|label| {
+            label.len() <= 63
+                && !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 /// Parse a vCard. Requires BEGIN:VCARD / END:VCARD and a
@@ -340,15 +623,29 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
     let mut seen_begin = false;
     let mut seen_end = false;
     let mut properties = 0usize;
+    let mut seen_singletons: Vec<&str> = Vec::new();
+    let mut contact_overflow_warned = false;
     for line in &lines {
         let upper = line.trim().to_ascii_uppercase();
         if upper == "BEGIN:VCARD" {
+            if seen_end {
+                // A second card in one payload must not
+                // vanish silently; only the first is kept.
+                card.warnings
+                    .push("additional vCard in payload ignored".into());
+            }
             seen_begin = true;
             continue;
         }
         if upper == "END:VCARD" {
+            if seen_end {
+                continue;
+            }
             seen_end = true;
-            break;
+            continue;
+        }
+        if seen_end {
+            continue;
         }
         if !seen_begin {
             continue;
@@ -358,23 +655,49 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             return Err("card exceeds the property limit".into());
         }
         let prop = parse_property(line)?;
+        // Singleton properties (VERSION/N only, RFC 6350):
+        // a duplicate must not silently overwrite the
+        // first value. FN/ORG/TITLE/NOTE may repeat; the
+        // match below keeps every value.
+        if matches!(prop.name.as_str(), "VERSION" | "N") {
+            if seen_singletons.contains(&prop.name.as_str()) {
+                card.warnings
+                    .push(format!("duplicate {} property", prop.name));
+                continue;
+            }
+            seen_singletons.push(match prop.name.as_str() {
+                "VERSION" => "VERSION",
+                _ => "N",
+            });
+        }
+        // Repeatable single-string fields: append rather
+        // than drop/overwrite, bounded by the field cap.
+        fn keep_repeat(field: &mut String, value: String, sep: &str) {
+            if field.is_empty() {
+                *field = value;
+            } else if field.len() + sep.len() + value.len() <= MAX_CARD_FIELD_BYTES {
+                field.push_str(sep);
+                field.push_str(&value);
+            }
+        }
         match prop.name.as_str() {
             "VERSION" => card.version = prop.value.trim().to_string(),
-            "FN" => card.full_name = prop.text(),
+            "FN" => keep_repeat(&mut card.full_name, prop.text(), ", "),
             "N" => {
                 let parts = prop.structured();
                 card.family_name = parts.first().cloned().unwrap_or_default();
                 card.given_name = parts.get(1).cloned().unwrap_or_default();
             }
             "ORG" => {
-                card.org = prop
+                let org = prop
                     .structured()
                     .into_iter()
                     .filter(|p| !p.is_empty())
                     .collect::<Vec<_>>()
                     .join(", ");
+                keep_repeat(&mut card.org, org, "; ");
             }
-            "TITLE" => card.title = prop.text(),
+            "TITLE" => keep_repeat(&mut card.title, prop.text(), ", "),
             "EMAIL" => {
                 let email = prop.text().trim().to_string();
                 if !looks_like_email(&email) {
@@ -382,6 +705,10 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
                 }
                 if card.emails.len() < MAX_CARD_CONTACT_POINTS {
                     card.emails.push(email);
+                } else if !contact_overflow_warned {
+                    contact_overflow_warned = true;
+                    card.warnings
+                        .push("contact points past the cap dropped".into());
                 }
             }
             "TEL" => {
@@ -393,14 +720,26 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
                     .to_string();
                 if card.phones.len() < MAX_CARD_CONTACT_POINTS {
                     card.phones.push(phone);
+                } else if !contact_overflow_warned {
+                    contact_overflow_warned = true;
+                    card.warnings
+                        .push("contact points past the cap dropped".into());
                 }
             }
             "URL" => {
+                let url = prop.value.trim().to_string();
+                if !crate::markdown::is_safe_destination(&url) {
+                    card.warnings.push("URL with unsafe shape".into());
+                }
                 if card.urls.len() < MAX_CARD_CONTACT_POINTS {
-                    card.urls.push(prop.value.trim().to_string());
+                    card.urls.push(url);
+                } else if !contact_overflow_warned {
+                    contact_overflow_warned = true;
+                    card.warnings
+                        .push("contact points past the cap dropped".into());
                 }
             }
-            "NOTE" => card.note = prop.text(),
+            "NOTE" => keep_repeat(&mut card.note, prop.text(), "\n"),
             _ => card.other_properties += 1,
         }
     }
@@ -409,6 +748,16 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
     }
     if card.version.is_empty() {
         return Err("vCard has no VERSION".into());
+    }
+    if card.version == "2.1" {
+        // 2.1 encoding rules differ and render refuses
+        // the version; parsing it without a word was a
+        // false-ready round-trip (proof24).
+        card.warnings
+            .push("vCard version 2.1 not modelled (render refuses it)".into());
+    } else if !matches!(card.version.as_str(), "3.0" | "4.0") {
+        card.warnings
+            .push(format!("unknown vCard version {:?}", card.version));
     }
     if card.full_name.is_empty() {
         if !card.given_name.is_empty() || !card.family_name.is_empty() {
@@ -425,6 +774,12 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
 /// Render a vCard (version 4.0 shape), folding long
 /// lines. Refuses sensitive-looking field content.
 pub fn render_vcard(card: &VCard) -> Result<String, String> {
+    // An unrecognised version must not silently render
+    // as 4.0 (proof22); 3.0/4.0 and unset render in the
+    // modelled subset.
+    if !matches!(card.version.trim(), "" | "3.0" | "4.0") {
+        return Err("card version not recognised".into());
+    }
     for field in [
         &card.full_name,
         &card.org,
@@ -436,11 +791,34 @@ pub fn render_vcard(card: &VCard) -> Result<String, String> {
         if field.len() > MAX_CARD_FIELD_BYTES || looks_sensitive(field) {
             return Err("card field refused (size or sensitivity)".into());
         }
+        // escape_text strips control characters, so a
+        // field carrying one would render as different
+        // text than it holds; refuse instead of silently
+        // rewriting it (proof24). Newline/CR/tab are
+        // escapable TEXT and stay allowed.
+        if field
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            return Err("card field refused (control character)".into());
+        }
+    }
+    // FN is mandatory in vCard 4.0 (proof21): derive it
+    // from the structured name when only that is present,
+    // and refuse a card with no name at all instead of
+    // emitting an invalid card.
+    let full_name = if card.full_name.trim().is_empty() {
+        format!("{} {}", card.given_name.trim(), card.family_name.trim())
+            .trim()
+            .to_string()
+    } else {
+        card.full_name.clone()
+    };
+    if full_name.trim().is_empty() {
+        return Err("card has no FN name".into());
     }
     let mut lines = vec!["BEGIN:VCARD".to_string(), "VERSION:4.0".to_string()];
-    if !card.full_name.is_empty() {
-        lines.push(format!("FN:{}", escape_text(&card.full_name)));
-    }
+    lines.push(format!("FN:{}", escape_text(&full_name)));
     if !card.family_name.is_empty() || !card.given_name.is_empty() {
         lines.push(format!(
             "N:{};{};;;",
@@ -448,29 +826,70 @@ pub fn render_vcard(card: &VCard) -> Result<String, String> {
             escape_text(&card.given_name)
         ));
     }
-    if !card.org.is_empty() {
-        lines.push(format!("ORG:{}", escape_text(&card.org)));
+    // Whitespace-only fields are omitted, not rendered
+    // as blank properties (proof23).
+    if !card.org.trim().is_empty() {
+        lines.push(format!("ORG:{}", escape_text(card.org.trim())));
     }
-    if !card.title.is_empty() {
-        lines.push(format!("TITLE:{}", escape_text(&card.title)));
+    if !card.title.trim().is_empty() {
+        lines.push(format!("TITLE:{}", escape_text(card.title.trim())));
     }
-    for email in card.emails.iter().take(MAX_CARD_CONTACT_POINTS) {
-        if looks_sensitive(email) {
-            return Err("card field refused (sensitivity)".into());
+    // Contact points get the same size/sensitivity checks
+    // as the named fields, before any escaping allocates;
+    // over-cap lists refuse instead of silently dropping.
+    for contacts in [&card.emails, &card.phones, &card.urls] {
+        if contacts.len() > MAX_CARD_CONTACT_POINTS {
+            return Err("card has too many contact points".into());
         }
-        lines.push(format!("EMAIL:{}", escape_text(email)));
+        for contact in contacts {
+            if contact.len() > MAX_CARD_FIELD_BYTES || looks_sensitive(contact) {
+                return Err("card field refused (size or sensitivity)".into());
+            }
+        }
     }
-    for phone in card.phones.iter().take(MAX_CARD_CONTACT_POINTS) {
+    for email in &card.emails {
+        // Parse only warns on a bad address; render is
+        // the refusal point (proof21), so a parsed bad
+        // email cannot round-trip back out as a card.
+        if !looks_like_email(email.trim()) {
+            return Err("card email refused (bad shape)".into());
+        }
+        lines.push(format!("EMAIL:{}", escape_text(email.trim())));
+    }
+    for phone in &card.phones {
+        if !looks_like_phone(phone) {
+            return Err("card phone refused (bad shape)".into());
+        }
+        // Strip a `tel:` prefix (any case): it is the
+        // scheme, not part of the number, and must not
+        // render as `TEL:tel:+44...` (proof23).
+        let phone = phone.trim();
+        let phone = if phone.len() >= 4 && phone[..4].eq_ignore_ascii_case("tel:") {
+            &phone[4..]
+        } else {
+            phone
+        };
         lines.push(format!("TEL:{}", escape_text(phone)));
     }
-    for url in card.urls.iter().take(MAX_CARD_CONTACT_POINTS) {
+    for url in &card.urls {
         if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err("card URL refused (whitespace/control)".into());
         }
+        // Only web URLs render (proof20): a parsed or
+        // hand-built `javascript:`/`data:`/`file:` URL
+        // must not round-trip into a card a downstream
+        // importer might activate.
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+            return Err("card URL refused (non-web scheme)".into());
+        }
+        if !web_url_host_ok(url) {
+            return Err("card URL refused (bad host)".into());
+        }
         lines.push(format!("URL:{url}"));
     }
-    if !card.note.is_empty() {
-        lines.push(format!("NOTE:{}", escape_text(&card.note)));
+    if !card.note.trim().is_empty() {
+        lines.push(format!("NOTE:{}", escape_text(card.note.trim())));
     }
     lines.push("END:VCARD".into());
     let out = lines
@@ -567,7 +986,9 @@ pub fn parse_card_datetime(value: &str) -> Result<CardDateTime, String> {
     let minute = digits(&body[11..13])? as u32;
     let second = digits(&body[13..15])? as u32;
     validate_date(year, month, day)?;
-    if hour > 23 || minute > 59 || second > 60 {
+    // A leap second (60) is refused, not clamped to 59:
+    // silently moving the instant is false-ready.
+    if hour > 23 || minute > 59 || second > 59 {
         return Err("time of day out of range".into());
     }
     Ok(CardDateTime {
@@ -576,7 +997,7 @@ pub fn parse_card_datetime(value: &str) -> Result<CardDateTime, String> {
         day,
         hour,
         minute,
-        second: second.min(59),
+        second,
         utc,
         date_only: false,
     })
@@ -593,6 +1014,21 @@ fn validate_date(year: i64, month: u32, day: u32) -> Result<(), String> {
 }
 
 impl CardDateTime {
+    /// Fields are pub, so a hand-built value can be
+    /// invalid; render/duration paths validate first.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_date(self.year, self.month, self.day)?;
+        if self.hour > 23 || self.minute > 59 || self.second > 59 {
+            return Err("time of day out of range".into());
+        }
+        // A date-only value carrying a time or UTC flag
+        // would silently drop both on render (proof23).
+        if self.date_only && (self.utc || self.hour != 0 || self.minute != 0 || self.second != 0) {
+            return Err("date-only value carries a time or UTC flag".into());
+        }
+        Ok(())
+    }
+
     pub fn render(&self) -> String {
         if self.date_only {
             format!("{:04}{:02}{:02}", self.year, self.month, self.day)
@@ -612,17 +1048,19 @@ impl CardDateTime {
     /// Days since a civil epoch (Howard Hinnant's
     /// algorithm), checked arithmetic throughout.
     fn days(&self) -> i64 {
-        let y = if self.month <= 2 {
-            self.year - 1
+        // i128 throughout: pub fields can hold i64::MAX
+        // years / u32::MAX months, which overflowed i64.
+        let y: i128 = if self.month <= 2 {
+            self.year as i128 - 1
         } else {
-            self.year
+            self.year as i128
         };
         let era = if y >= 0 { y } else { y - 399 } / 400;
         let yoe = y - era * 400;
-        let mp = ((self.month + 9) % 12) as i64;
-        let doy = (153 * mp + 2) / 5 + self.day as i64 - 1;
+        let mp = ((self.month as i128 + 9) % 12) as i128;
+        let doy = (153 * mp + 2) / 5 + self.day as i128 - 1;
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
+        (era * 146_097 + doe - 719_468).clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
     /// Signed seconds from `self` to `other` (wall-clock;
     /// meaningful when both share utc/date-only shape).
@@ -645,6 +1083,26 @@ pub struct Recurrence {
     pub by_day: Vec<String>,
 }
 
+/// `MO`, `1MO`, `-1FR`, `20SU`: optional ordinal
+/// (-53..=-1 or 1..=53) plus a weekday code.
+fn valid_byday_item(item: &str) -> bool {
+    if item.len() < 2 {
+        return false;
+    }
+    // Hostile multibyte items (`€a`) must not panic on
+    // the split: a non-boundary is simply malformed.
+    let Some((ordinal, weekday)) = item.split_at_checked(item.len() - 2) else {
+        return false;
+    };
+    if !matches!(weekday, "MO" | "TU" | "WE" | "TH" | "FR" | "SA" | "SU") {
+        return false;
+    }
+    ordinal.is_empty()
+        || ordinal
+            .parse::<i32>()
+            .is_ok_and(|n| (-53..=-1).contains(&n) || (1..=53).contains(&n))
+}
+
 /// Parse/validate an RRULE value. Unknown parts are
 /// counted in `by_day`-style tolerance: recognised keys
 /// only, anything else is an error so a mangled rule is
@@ -655,11 +1113,17 @@ pub fn parse_rrule(value: &str) -> Result<Recurrence, String> {
     let mut count = None;
     let mut until = None;
     let mut by_day = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
     for part in value.split(';') {
         let Some((key, val)) = part.split_once('=') else {
             return Err("RRULE part without '='".into());
         };
-        match key.trim().to_ascii_uppercase().as_str() {
+        let key_upper = key.trim().to_ascii_uppercase();
+        if seen_keys.contains(&key_upper) {
+            return Err("RRULE part repeated".into());
+        }
+        seen_keys.push(key_upper.clone());
+        match key_upper.as_str() {
             "FREQ" => {
                 let f = val.trim().to_ascii_uppercase();
                 if !matches!(
@@ -691,14 +1155,20 @@ pub fn parse_rrule(value: &str) -> Result<Recurrence, String> {
                 parse_card_datetime(val.trim())?;
                 until = Some(val.trim().to_string());
             }
-            "BYDAY" | "BYMONTHDAY" | "BYMONTH" => {
+            // BYMONTHDAY/BYMONTH are not modelled; folding
+            // them into by_day and re-emitting as BYDAY
+            // changed the rule's meaning, so refuse.
+            "BYDAY" => {
                 for item in val.split(',') {
                     if by_day.len() >= 64 {
                         return Err("RRULE list too long".into());
                     }
                     let item = item.trim().to_ascii_uppercase();
-                    if item.is_empty() || item.len() > 4 {
-                        return Err("RRULE list item malformed".into());
+                    if !valid_byday_item(&item) {
+                        return Err("RRULE BYDAY item malformed".into());
+                    }
+                    if by_day.contains(&item) {
+                        return Err("RRULE BYDAY item repeated".into());
                     }
                     by_day.push(item);
                 }
@@ -712,6 +1182,11 @@ pub fn parse_rrule(value: &str) -> Result<Recurrence, String> {
     if count.is_some() && until.is_some() {
         return Err("RRULE must not carry both COUNT and UNTIL".into());
     }
+    // Ordinal BYDAY (`1MO`, `-1FR`) is only meaningful
+    // for MONTHLY/YEARLY rules (proof23, RFC 5545).
+    if !matches!(freq.as_str(), "MONTHLY" | "YEARLY") && by_day.iter().any(|item| item.len() > 2) {
+        return Err("RRULE ordinal BYDAY needs MONTHLY or YEARLY".into());
+    }
     Ok(Recurrence {
         freq,
         interval,
@@ -722,7 +1197,23 @@ pub fn parse_rrule(value: &str) -> Result<Recurrence, String> {
 }
 
 /// A parsed VEVENT (typed subset).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for CalendarEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalendarEvent")
+            .field("uid_bytes", &self.uid.len())
+            .field("summary_bytes", &self.summary.len())
+            .field("location_bytes", &self.location.len())
+            .field("description_bytes", &self.description.len())
+            .field("status", &self.status)
+            .field("other_properties", &self.other_properties)
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CalendarEvent {
     pub uid: String,
     pub summary: String,
@@ -741,7 +1232,15 @@ impl CalendarEvent {
     /// share a shape; `None` otherwise.
     pub fn duration_secs(&self) -> Option<i64> {
         match (self.start, self.end) {
-            (Some(start), Some(end)) if start.utc == end.utc => Some(start.seconds_until(&end)),
+            (Some(start), Some(end))
+                if start.date_only == end.date_only
+                    && start.utc == end.utc
+                    && start.validate().is_ok()
+                    && end.validate().is_ok()
+                    && end >= start =>
+            {
+                Some(start.seconds_until(&end))
+            }
             _ => None,
         }
     }
@@ -754,6 +1253,8 @@ impl CalendarEvent {
             "{} at {}{}",
             if self.summary.is_empty() {
                 "(untitled)"
+            } else if looks_sensitive(&self.summary) {
+                "(sensitive summary withheld)"
             } else {
                 &self.summary
             },
@@ -774,24 +1275,69 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
     let mut in_calendar = false;
     let mut in_event = false;
     let mut seen_event = false;
+    let mut closed_event = false;
+    let mut closed_calendar = false;
     let mut properties = 0usize;
+    let mut seen_dtstamp = false;
+    let mut seen_duration = false;
+    // Nested components (VALARM) inside the VEVENT:
+    // their properties are not event properties and
+    // must not claim singletons (DESCRIPTION above all).
+    let mut nested_depth = 0usize;
+    let mut calendar_version: Option<String> = None;
+    let mut seen_singletons: Vec<&'static str> = Vec::new();
     for line in &lines {
         let upper = line.trim().to_ascii_uppercase();
+        if nested_depth > 0 {
+            if upper.starts_with("BEGIN:") {
+                nested_depth += 1;
+            } else if upper.starts_with("END:") {
+                nested_depth -= 1;
+            }
+            continue;
+        }
+        if in_event && upper.starts_with("BEGIN:") && upper != "BEGIN:VEVENT" {
+            nested_depth = 1;
+            event.other_properties += 1;
+            continue;
+        }
         match upper.as_str() {
             "BEGIN:VCALENDAR" => {
                 in_calendar = true;
                 continue;
             }
-            "END:VCALENDAR" => break,
+            "END:VCALENDAR" => {
+                closed_calendar = true;
+                break;
+            }
             "BEGIN:VEVENT" => {
-                in_event = true;
-                seen_event = true;
+                if in_calendar && closed_event {
+                    // Only the first VEVENT is modelled; a
+                    // second must not vanish silently.
+                    event
+                        .warnings
+                        .push("additional VEVENT in payload ignored".into());
+                } else if in_calendar && !closed_event {
+                    in_event = true;
+                    seen_event = true;
+                }
                 continue;
             }
-            "END:VEVENT" => break,
+            "END:VEVENT" => {
+                if in_event {
+                    closed_event = true;
+                }
+                in_event = false;
+                continue;
+            }
             _ => {}
         }
         if !in_event {
+            if in_calendar && !closed_calendar {
+                if let Some(version) = upper.strip_prefix("VERSION:") {
+                    calendar_version = Some(version.trim().to_string());
+                }
+            }
             continue;
         }
         properties += 1;
@@ -799,31 +1345,136 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
             return Err("event exceeds the property limit".into());
         }
         let prop = parse_property(line)?;
+        // Singleton properties: a duplicate must not
+        // silently overwrite the first value.
+        let singleton: Option<&'static str> = match prop.name.as_str() {
+            "UID" => Some("UID"),
+            "SUMMARY" => Some("SUMMARY"),
+            "LOCATION" => Some("LOCATION"),
+            "DESCRIPTION" => Some("DESCRIPTION"),
+            "STATUS" => Some("STATUS"),
+            "DTSTART" => Some("DTSTART"),
+            "DTEND" => Some("DTEND"),
+            "DTSTAMP" => Some("DTSTAMP"),
+            "RRULE" => Some("RRULE"),
+            _ => None,
+        };
+        if let Some(name) = singleton {
+            if seen_singletons.contains(&name) {
+                event.warnings.push(format!("duplicate {name} property"));
+                continue;
+            }
+            seen_singletons.push(name);
+        }
         match prop.name.as_str() {
+            "DTSTAMP" => {
+                // Required by RFC 5545; validate the shape
+                // but keep no value.
+                parse_card_datetime(&prop.value)?;
+                seen_dtstamp = true;
+            }
             "UID" => event.uid = prop.text(),
             "SUMMARY" => event.summary = prop.text(),
             "LOCATION" => event.location = prop.text(),
             "DESCRIPTION" => event.description = prop.text(),
-            "STATUS" => event.status = prop.value.trim().to_ascii_uppercase(),
-            "DTSTART" => event.start = Some(parse_card_datetime(&prop.value)?),
-            "DTEND" => event.end = Some(parse_card_datetime(&prop.value)?),
+            "STATUS" => {
+                event.status = prop.value.trim().to_ascii_uppercase();
+                if !matches!(
+                    event.status.as_str(),
+                    "CONFIRMED" | "TENTATIVE" | "CANCELLED"
+                ) {
+                    event.warnings.push("unknown event STATUS".into());
+                }
+            }
+            "DTSTART" | "DTEND" => {
+                // A TZID parameter names a timezone the
+                // model does not carry; keeping the wall
+                // time as floating and rendering it back
+                // silently moves the event, so warn
+                // (proof24).
+                if prop.param("TZID").is_some() {
+                    event.warnings.push(format!(
+                        "{} TZID parameter not modelled (time kept as floating)",
+                        prop.name
+                    ));
+                }
+                let parsed = parse_card_datetime(&prop.value)?;
+                if prop.name == "DTSTART" {
+                    event.start = Some(parsed);
+                } else {
+                    event.end = Some(parsed);
+                }
+            }
+            "DURATION" => {
+                // Not modelled: it must not vanish into
+                // other_properties without a word, or a
+                // rendered copy loses the event length
+                // (proof24).
+                seen_duration = true;
+                event.warnings.push("DURATION property not modelled".into());
+                event.other_properties += 1;
+            }
             "RRULE" => event.recurrence = Some(parse_rrule(&prop.value)?),
             _ => event.other_properties += 1,
         }
     }
-    if !in_calendar || !seen_event {
-        return Err("not an iCalendar payload with a VEVENT".into());
+    if !in_calendar || !seen_event || !closed_event || !closed_calendar {
+        return Err("not a complete iCalendar payload with a VEVENT".into());
     }
     if event.start.is_none() {
         event.warnings.push("event has no DTSTART".into());
     }
     if let (Some(start), Some(end)) = (event.start, event.end) {
-        if end < start {
-            event.warnings.push("DTEND is before DTSTART".into());
+        if start.date_only != end.date_only || start.utc != end.utc {
+            // Mixed VALUE shapes (proof22): a date-only or
+            // floating DTEND against a UTC date-time
+            // DTSTART has no defined duration.
+            return Err("DTEND shape does not match DTSTART".into());
         }
+        if end < start {
+            // Refused, not warned-and-kept: a negative
+            // duration event is malformed, and every
+            // downstream consumer would have to guess.
+            return Err("DTEND is before DTSTART".into());
+        }
+        if start.date_only && end == start {
+            // All-day DTEND is exclusive (proof23): equal
+            // to DTSTART is a zero-length event.
+            return Err("all-day DTEND must be after DTSTART".into());
+        }
+    }
+    if let (Some(start), Some(until)) = (
+        event.start,
+        event
+            .recurrence
+            .as_ref()
+            .and_then(|r| r.until.as_deref())
+            .and_then(|u| parse_card_datetime(u).ok()),
+    ) {
+        if until.date_only != start.date_only || until.utc != start.utc || until < start {
+            // UNTIL must match DTSTART's shape and not
+            // precede it (proof22, RFC 5545).
+            return Err("RRULE UNTIL does not match DTSTART".into());
+        }
+    }
+    if seen_duration && event.end.is_some() {
+        // RFC 5545 allows DTEND or DURATION, not both.
+        event
+            .warnings
+            .push("DTEND and DURATION both present".into());
     }
     if event.uid.is_empty() {
         event.warnings.push("event has no UID".into());
+    }
+    if !seen_dtstamp {
+        event.warnings.push("event has no DTSTAMP".into());
+    }
+    match calendar_version.as_deref() {
+        None => event.warnings.push("calendar has no VERSION".into()),
+        Some("2.0") => {}
+        Some(other) => event
+            .warnings
+            .push(format!("unknown iCalendar version {other:?}")),
     }
     Ok(event)
 }
@@ -839,49 +1490,104 @@ pub fn render_icalendar(event: &CalendarEvent) -> Result<String, String> {
         if field.len() > MAX_CARD_FIELD_BYTES || looks_sensitive(field) {
             return Err("event field refused (size or sensitivity)".into());
         }
+        // As in render_vcard: refuse control characters
+        // rather than letting escape_text strip them and
+        // render different text than the event holds
+        // (proof24).
+        if field
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            return Err("event field refused (control character)".into());
+        }
     }
+    // UID and DTSTART are mandatory in a rendered VEVENT
+    // (proof22, RFC 5545); parse still warns and keeps,
+    // render is the refusal point, as with vCard FN.
+    if event.uid.trim().is_empty() {
+        return Err("event has no UID".into());
+    }
+    let Some(start) = event.start else {
+        return Err("event has no DTSTART".into());
+    };
     let mut lines = vec![
         "BEGIN:VCALENDAR".to_string(),
         "VERSION:2.0".into(),
         "PRODID:-//CrabbyFiles//Clipboard//EN".into(),
         "BEGIN:VEVENT".into(),
     ];
-    if !event.uid.is_empty() {
-        lines.push(format!("UID:{}", escape_text(&event.uid)));
-    }
-    if let Some(start) = event.start {
-        lines.push(format!("DTSTART:{}", start.render()));
-    }
+    lines.push(format!("UID:{}", escape_text(event.uid.trim())));
+    start.validate()?;
+    lines.push(format!("DTSTART:{}", start.render()));
     if let Some(end) = event.end {
+        end.validate()?;
+        if start.date_only != end.date_only || start.utc != end.utc {
+            return Err("DTEND shape does not match DTSTART".into());
+        }
+        // Parse refuses DTEND before DTSTART; render must
+        // not emit what parse would reject (proof21).
+        if end < start {
+            return Err("DTEND is before DTSTART".into());
+        }
+        if start.date_only && end == start {
+            return Err("all-day DTEND must be after DTSTART".into());
+        }
         lines.push(format!("DTEND:{}", end.render()));
     }
-    if !event.summary.is_empty() {
-        lines.push(format!("SUMMARY:{}", escape_text(&event.summary)));
+    // Whitespace-only fields are omitted (proof23).
+    if !event.summary.trim().is_empty() {
+        lines.push(format!("SUMMARY:{}", escape_text(event.summary.trim())));
     }
-    if !event.location.is_empty() {
-        lines.push(format!("LOCATION:{}", escape_text(&event.location)));
+    if !event.location.trim().is_empty() {
+        lines.push(format!("LOCATION:{}", escape_text(event.location.trim())));
     }
-    if !event.description.is_empty() {
-        lines.push(format!("DESCRIPTION:{}", escape_text(&event.description)));
+    if !event.description.trim().is_empty() {
+        lines.push(format!(
+            "DESCRIPTION:{}",
+            escape_text(event.description.trim())
+        ));
     }
-    if !event.status.is_empty() {
-        let status = event.status.to_ascii_uppercase();
+    if !event.status.trim().is_empty() {
+        let status = event.status.trim().to_ascii_uppercase();
         if !matches!(status.as_str(), "CONFIRMED" | "TENTATIVE" | "CANCELLED") {
             return Err("event status not recognised".into());
         }
         lines.push(format!("STATUS:{status}"));
     }
     if let Some(rrule) = &event.recurrence {
-        let mut value = format!("FREQ={};INTERVAL={}", rrule.freq, rrule.interval.max(1));
+        if rrule.interval == 0 {
+            return Err("RRULE INTERVAL must be at least 1".into());
+        }
+        // Normalise case as parse_rrule does, so a
+        // hand-built lowercase rule renders canonically.
+        let mut value = format!(
+            "FREQ={};INTERVAL={}",
+            rrule.freq.trim().to_ascii_uppercase(),
+            rrule.interval
+        );
         if let Some(count) = rrule.count {
             value.push_str(&format!(";COUNT={count}"));
         }
         if let Some(until) = &rrule.until {
-            parse_card_datetime(until)?;
-            value.push_str(&format!(";UNTIL={until}"));
+            let until_dt = parse_card_datetime(until)?;
+            if until_dt.date_only != start.date_only
+                || until_dt.utc != start.utc
+                || until_dt < start
+            {
+                return Err("RRULE UNTIL does not match DTSTART".into());
+            }
+            value.push_str(&format!(";UNTIL={}", until.trim()));
         }
         if !rrule.by_day.is_empty() {
-            value.push_str(&format!(";BYDAY={}", rrule.by_day.join(",")));
+            // Trim items as parse_rrule does: a hand-built
+            // ` MO ` rendered verbatim as the invalid
+            // `BYDAY= MO ` (proof24).
+            let by_day: Vec<String> = rrule
+                .by_day
+                .iter()
+                .map(|d| d.trim().to_ascii_uppercase())
+                .collect();
+            value.push_str(&format!(";BYDAY={}", by_day.join(",")));
         }
         // Re-validate the assembled rule before emitting.
         parse_rrule(&value)?;
@@ -1002,7 +1708,7 @@ mod tests {
         assert_eq!(card.warnings.len(), 2); // bad email + no FN
     }
 
-    const ICS: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:event-1@example.com\r\nDTSTART:20261220T150000Z\r\nDTEND:20261220T163000Z\r\nSUMMARY:Team sync\\, weekly\r\nLOCATION:Room 3\r\nSTATUS:CONFIRMED\r\nRRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=10;BYDAY=MO,WE\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    const ICS: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:event-1@example.com\r\nDTSTAMP:20261201T120000Z\r\nDTSTART:20261220T150000Z\r\nDTEND:20261220T163000Z\r\nSUMMARY:Team sync\\, weekly\r\nLOCATION:Room 3\r\nSTATUS:CONFIRMED\r\nRRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=10;BYDAY=MO,WE\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 
     #[test]
     fn icalendar_parses_event_and_duration() {

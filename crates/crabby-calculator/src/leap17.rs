@@ -870,17 +870,30 @@ fn valid_policy(mdp: &Mdp, policy: &[usize]) -> bool {
     policy.len() == mdp.num_states && policy.iter().all(|&a| a < mdp.num_actions)
 }
 
-/// Renormalised transition probability. Rows are accepted
-/// within 1e-9 of stochastic; using them raw let the
-/// effective discount factor exceed 1 (discount 1 - 1e-12
-/// with rows summing to 1 + 8e-10), flipping the sign of
-/// every value. Renormalising makes the operator a true
-/// contraction again.
-fn transition_prob(mdp: &Mdp, state: usize, action: usize, next: usize) -> f64 {
-    let row = &mdp.transitions[state][action];
-    let sum: f64 = row.iter().map(|p| p.max(0.0)).sum();
-    if sum > 0.0 {
-        row[next].max(0.0) / sum
+/// Row sum for renormalised transition probabilities.
+/// Rows are accepted within 1e-9 of stochastic; using them
+/// raw let the effective discount factor exceed 1
+/// (discount 1 - 1e-12 with rows summing to 1 + 8e-10),
+/// flipping the sign of every value. Renormalising makes
+/// the operator a true contraction again.
+///
+/// The sum is hoisted out of the per-entry probability:
+/// recomputing it per entry made every solver quadratic
+/// in the state count at the admitted cap shape (S = 256,
+/// A = 15: ~252M row-sum operations for one `mdp_q_values`
+/// whose work cap charges ~1M entries). Callers compute it
+/// once per (state, action) row they walk and pass it to
+/// [`transition_prob`]; the summation order is unchanged,
+/// so the renormalised probabilities are bit-identical.
+fn transition_row_sum(row: &[f64]) -> f64 {
+    row.iter().map(|p| p.max(0.0)).sum()
+}
+
+/// Renormalised probability of `row[next]`, given the row
+/// sum from [`transition_row_sum`].
+fn transition_prob(row: &[f64], row_sum: f64, next: usize) -> f64 {
+    if row_sum > 0.0 {
+        row[next].max(0.0) / row_sum
     } else {
         0.0
     }
@@ -895,12 +908,190 @@ fn transition_prob(mdp: &Mdp, state: usize, action: usize, next: usize) -> f64 {
 /// proof24. Precision covers the exponent spread of
 /// rewards/values plus guard bits.
 fn q_values_exact(mdp: &Mdp, values: &[f64]) -> Option<Vec<Vec<crate::leap14::BigFloat>>> {
-    let prec = 2048usize;
-    let values_bf: Vec<crate::leap14::BigFloat> = values
-        .iter()
-        .map(|v| crate::leap14::BigFloat::from_f64(*v, prec))
-        .collect::<Option<Vec<_>>>()?;
-    q_values_exact_bf(mdp, &values_bf)
+    use crate::leap14::BigFloat;
+    // Double-double (~106-bit) fast path: BigFloat per
+    // transition entry made one cap-shape (S = 256,
+    // A = 15) `mdp_q_values` take ~182s in debug against
+    // main's 2s row-sum-hoist bound, while plain f64 is
+    // what proof24 showed cancelling/tying. DD resolves
+    // cancellation and action gaps down to ~1e-30 of the
+    // term scale; any entry whose |Q| or gap to the best
+    // action is within 1e-24 of its term scale (deep
+    // cancellation / near-tie), or whose scale is extreme
+    // enough for DD overflow/underflow, is recomputed
+    // below in full BigFloat, so the exact semantics
+    // above are preserved where DD cannot certify them.
+    type Dd = (f64, f64);
+    fn dd_norm(hi: f64, lo: f64) -> Dd {
+        let s = hi + lo;
+        (s, lo - (s - hi))
+    }
+    fn dd_add_f64((hi, lo): Dd, x: f64) -> Dd {
+        let s = hi + x;
+        let bb = s - hi;
+        let err = (hi - (s - bb)) + (x - bb);
+        dd_norm(s, lo + err)
+    }
+    fn dd_add_dd(a: Dd, b: Dd) -> Dd {
+        let (hi, lo) = dd_add_f64(a, b.0);
+        dd_add_f64((hi, lo), b.1)
+    }
+    fn dd_mul_f64((hi, lo): Dd, x: f64) -> Dd {
+        let p = hi * x;
+        let err = hi.mul_add(x, -p) + lo * x;
+        dd_norm(p, err)
+    }
+    fn dd_div_dd(num: Dd, den: Dd) -> Dd {
+        let q1 = num.0 / den.0;
+        let prod = dd_mul_f64(den, q1);
+        let rem = dd_add_dd(num, (-prod.0, -prod.1));
+        dd_norm(q1, rem.0 / den.0)
+    }
+    // Term-scale bound per entry: |r| + gamma * max|V|
+    // (expectation of |V| under a renormalised row cannot
+    // exceed max|V|); an overestimate only widens the
+    // exact-fallback gate, never narrows it.
+    let max_abs_value = values.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    let mut dd_out: Vec<Vec<Dd>> = Vec::with_capacity(mdp.num_states);
+    let mut risky: Vec<Vec<bool>> = Vec::with_capacity(mdp.num_states);
+    for s in 0..mdp.num_states {
+        let mut dd_row = Vec::with_capacity(mdp.num_actions);
+        let mut scale_row = Vec::with_capacity(mdp.num_actions);
+        let mut risky_row = Vec::with_capacity(mdp.num_actions);
+        for a in 0..mdp.num_actions {
+            let row = &mdp.transitions[s][a];
+            // Sloppy DD accumulation: hi parts via two-sum,
+            // error terms collected in lo without per-entry
+            // renormalisation (lo rounding is ~eps^2 of the
+            // term scale); normalised once per row below.
+            let (mut rs_hi, mut rs_lo) = (0.0f64, 0.0f64);
+            let (mut dot_hi, mut dot_lo) = (0.0f64, 0.0f64);
+            for next in 0..mdp.num_states {
+                let p = row[next].max(0.0);
+                let s = rs_hi + p;
+                let bb = s - rs_hi;
+                rs_lo += (rs_hi - (s - bb)) + (p - bb);
+                rs_hi = s;
+                if p > 0.0 && values[next] != 0.0 {
+                    let prod = p * values[next];
+                    let prod_err = p.mul_add(values[next], -prod);
+                    let s = dot_hi + prod;
+                    let bb = s - dot_hi;
+                    dot_lo += (dot_hi - (s - bb)) + (prod - bb) + prod_err;
+                    dot_hi = s;
+                }
+            }
+            let row_sum = dd_norm(rs_hi, rs_lo);
+            let dot = dd_norm(dot_hi, dot_lo);
+            let reward = mdp.rewards[s][a];
+            let scale = reward.abs() + mdp.discount * max_abs_value;
+            let q = if row_sum.0 > 0.0 {
+                dd_add_f64(dd_mul_f64(dd_div_dd(dot, row_sum), mdp.discount), reward)
+            } else {
+                (f64::NAN, 0.0)
+            };
+            let is_risky = !(row_sum.0 > 0.0)
+                || !q.0.is_finite()
+                || !scale.is_finite()
+                || scale > 1e280
+                || (scale > 0.0 && scale < 1e-280)
+                || (scale > 0.0 && q.0.abs() <= scale * 1e-24);
+            dd_row.push(q);
+            scale_row.push(scale);
+            risky_row.push(is_risky);
+        }
+        // Near-tie for the greedy choice: recompute every
+        // action within DD-certification distance of the
+        // best in BigFloat so policy ties stay exact.
+        if mdp.num_actions > 1 {
+            let mut sorted: Vec<f64> = dd_row.iter().map(|q| q.0).collect();
+            sorted.sort_by(|x, y| y.partial_cmp(x).unwrap_or(std::cmp::Ordering::Equal));
+            let max_scale = scale_row.iter().copied().fold(0.0f64, f64::max);
+            if max_scale > 0.0 && sorted[0] - sorted[1] <= max_scale * 1e-24 {
+                for a in 0..mdp.num_actions {
+                    if sorted[0] - dd_row[a].0 <= max_scale * 1e-24 {
+                        risky_row[a] = true;
+                    }
+                }
+            }
+        }
+        dd_out.push(dd_row);
+        risky.push(risky_row);
+    }
+    let mut out: Vec<Vec<BigFloat>> = Vec::with_capacity(mdp.num_states);
+    let mut exact_ctx: Option<(Vec<BigFloat>, usize, BigFloat)> = None;
+    for s in 0..mdp.num_states {
+        let mut row_out = Vec::with_capacity(mdp.num_actions);
+        for a in 0..mdp.num_actions {
+            if risky[s][a] {
+                if exact_ctx.is_none() {
+                    use crate::numeric::ScaledFloat;
+                    let values_bf: Vec<BigFloat> = values
+                        .iter()
+                        .map(|v| BigFloat::from_f64(*v, 2048))
+                        .collect::<Option<Vec<_>>>()?;
+                    let mut exps: Vec<i64> = Vec::new();
+                    for rrow in &mdp.rewards {
+                        for &r in rrow {
+                            if r != 0.0 {
+                                exps.push(ScaledFloat::from_f64(r).exponent());
+                            }
+                        }
+                    }
+                    for v in &values_bf {
+                        if !v.is_zero() {
+                            exps.push(v.frexp_pair().1 as i64);
+                        }
+                    }
+                    let spread = if exps.is_empty() {
+                        0
+                    } else {
+                        exps.iter().max().unwrap() - exps.iter().min().unwrap()
+                    };
+                    let prec = (spread + 320).clamp(320, 2048) as usize;
+                    let gamma = BigFloat::from_f64(mdp.discount, prec)?;
+                    exact_ctx = Some((values_bf, prec, gamma));
+                }
+                let (values_bf, prec, gamma) = exact_ctx.as_ref().unwrap();
+                row_out.push(q_entry_exact_bf(mdp, s, a, values_bf, *prec, gamma)?);
+            } else {
+                let (hi, lo) = dd_out[s][a];
+                row_out.push(BigFloat::from_f64(hi, 384)?.add(&BigFloat::from_f64(lo, 384)?)?);
+            }
+        }
+        out.push(row_out);
+    }
+    Some(out)
+}
+
+/// One exact BigFloat Q entry; shared by the full
+/// BigFloat path and the DD fast path's risky entries.
+fn q_entry_exact_bf(
+    mdp: &Mdp,
+    s: usize,
+    a: usize,
+    values: &[crate::leap14::BigFloat],
+    prec: usize,
+    gamma: &crate::leap14::BigFloat,
+) -> Option<crate::leap14::BigFloat> {
+    use crate::leap14::BigFloat;
+    let bf = |v: f64| BigFloat::from_f64(v, prec);
+    let row = &mdp.transitions[s][a];
+    let mut row_sum = BigFloat::zero(prec)?;
+    let mut dot = BigFloat::zero(prec)?;
+    for next in 0..mdp.num_states {
+        row_sum = row_sum.add(&bf(row[next].max(0.0))?)?;
+        if row[next] > 0.0 && !values[next].is_zero() {
+            // Values may carry more precision than
+            // this call's prec (finite-horizon stage
+            // carry); operations take the larger.
+            dot = dot.add(&bf(row[next])?.mul(&values[next])?)?;
+        }
+    }
+    if row_sum.is_zero() {
+        return None;
+    }
+    bf(mdp.rewards[s][a])?.add(&gamma.mul(&dot.div(&row_sum)?)?)
 }
 
 fn q_values_exact_bf(
@@ -928,28 +1119,12 @@ fn q_values_exact_bf(
         exps.iter().max().unwrap() - exps.iter().min().unwrap()
     };
     let prec = (spread + 320).clamp(320, 2048) as usize;
-    let bf = |v: f64| BigFloat::from_f64(v, prec);
-    let gamma = bf(mdp.discount)?;
+    let gamma = BigFloat::from_f64(mdp.discount, prec)?;
     let mut out = Vec::with_capacity(mdp.num_states);
     for s in 0..mdp.num_states {
         let mut row_out = Vec::with_capacity(mdp.num_actions);
         for a in 0..mdp.num_actions {
-            let row = &mdp.transitions[s][a];
-            let mut row_sum = BigFloat::zero(prec)?;
-            let mut dot = BigFloat::zero(prec)?;
-            for next in 0..mdp.num_states {
-                row_sum = row_sum.add(&bf(row[next].max(0.0))?)?;
-                if row[next] > 0.0 && !values[next].is_zero() {
-                    // Values may carry more precision than
-                    // this call's prec (finite-horizon stage
-                    // carry); operations take the larger.
-                    dot = dot.add(&bf(row[next])?.mul(&values[next])?)?;
-                }
-            }
-            if row_sum.is_zero() {
-                return None;
-            }
-            row_out.push(bf(mdp.rewards[s][a])?.add(&gamma.mul(&dot.div(&row_sum)?)?)?);
+            row_out.push(q_entry_exact_bf(mdp, s, a, values, prec, &gamma)?);
         }
         out.push(row_out);
     }
@@ -1308,8 +1483,10 @@ fn mdp_solve(
     let n = mdp.num_states;
     let mut a = identity(n);
     for s in 0..n {
+        let row = &mdp.transitions[s][policy[s]];
+        let row_sum = transition_row_sum(row);
         for next in 0..n {
-            let v = mdp.discount * transition_prob(mdp, s, policy[s], next);
+            let v = mdp.discount * transition_prob(row, row_sum, next);
             if transpose {
                 a[next][s] -= v;
             } else {
@@ -1716,10 +1893,12 @@ pub fn mdp_simulate(
             discounted_return.add(&discount_pow.mul(&BigFloat::from_f64(reward, prec)?)?)?;
         discount_pow = discount_pow.mul(&gamma)?;
         let u = rng.next_f64();
+        let row = &mdp.transitions[state][action];
+        let row_sum = transition_row_sum(row);
         let mut cumulative = 0.0;
         let mut next = mdp.num_states - 1;
         for candidate in 0..mdp.num_states {
-            cumulative += transition_prob(mdp, state, action, candidate);
+            cumulative += transition_prob(row, row_sum, candidate);
             if u < cumulative {
                 next = candidate;
                 break;

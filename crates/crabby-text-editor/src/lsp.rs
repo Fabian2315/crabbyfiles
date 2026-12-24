@@ -126,7 +126,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use crate::Language;
@@ -139,7 +139,6 @@ const MAX_JSON_DEPTH: usize = 128;
 // ------------------------------------------------------------------ JSON
 
 /// Minimal JSON value: enough for JSON-RPC, bounded on parse.
-#[derive(Clone, Debug, PartialEq)]
 pub enum Json {
     Null,
     Bool(bool),
@@ -147,6 +146,122 @@ pub enum Json {
     Str(String),
     Array(Vec<Json>),
     Object(Vec<(String, Json)>),
+}
+
+// Iterative Clone/PartialEq/Drop and depth-guarded Debug:
+// the enum is public, so a host-built deep value must not
+// overflow the stack when cloned, compared, formatted, or
+// dropped (server-parsed values are depth-capped).
+impl Clone for Json {
+    fn clone(&self) -> Json {
+        let mut stack: Vec<(&Json, bool)> = vec![(self, false)];
+        let mut done: Vec<Json> = Vec::new();
+        while let Some((value, visited)) = stack.pop() {
+            match value {
+                Json::Null => done.push(Json::Null),
+                Json::Bool(b) => done.push(Json::Bool(*b)),
+                Json::Num(n) => done.push(Json::Num(*n)),
+                Json::Str(s) => done.push(Json::Str(s.clone())),
+                Json::Array(items) => {
+                    if visited {
+                        let children = done.split_off(done.len() - items.len());
+                        done.push(Json::Array(children));
+                    } else {
+                        stack.push((value, true));
+                        for item in items.iter().rev() {
+                            stack.push((item, false));
+                        }
+                    }
+                }
+                Json::Object(entries) => {
+                    if visited {
+                        let values = done.split_off(done.len() - entries.len());
+                        let cloned = entries.iter().map(|(k, _)| k.clone()).zip(values).collect();
+                        done.push(Json::Object(cloned));
+                    } else {
+                        stack.push((value, true));
+                        for (_, item) in entries.iter().rev() {
+                            stack.push((item, false));
+                        }
+                    }
+                }
+            }
+        }
+        done.pop().unwrap_or(Json::Null)
+    }
+}
+impl PartialEq for Json {
+    fn eq(&self, other: &Json) -> bool {
+        let mut stack: Vec<(&Json, &Json)> = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (Json::Null, Json::Null) => {}
+                (Json::Bool(x), Json::Bool(y)) if x == y => {}
+                (Json::Num(x), Json::Num(y)) if x == y => {}
+                (Json::Str(x), Json::Str(y)) if x == y => {}
+                (Json::Array(xs), Json::Array(ys)) if xs.len() == ys.len() => {
+                    stack.extend(xs.iter().zip(ys.iter()));
+                }
+                (Json::Object(xs), Json::Object(ys)) if xs.len() == ys.len() => {
+                    for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()) {
+                        if kx != ky {
+                            return false;
+                        }
+                        stack.push((vx, vy));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+impl std::fmt::Debug for Json {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        thread_local! {
+            static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
+        }
+        let depth = DEPTH.with(|d| {
+            let depth = d.get();
+            d.set(depth + 1);
+            depth
+        });
+        let _guard = Guard;
+        if depth >= 64 {
+            return f.write_str("\u{2026}");
+        }
+        match self {
+            Json::Null => f.write_str("Null"),
+            Json::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
+            Json::Num(n) => f.debug_tuple("Num").field(n).finish(),
+            Json::Str(s) => f.debug_tuple("Str").field(s).finish(),
+            Json::Array(items) => f.debug_tuple("Array").field(items).finish(),
+            Json::Object(entries) => f.debug_tuple("Object").field(entries).finish(),
+        }
+    }
+}
+impl Drop for Json {
+    fn drop(&mut self) {
+        let mut stack: Vec<Json> = Vec::new();
+        match self {
+            Json::Array(items) => stack.append(items),
+            Json::Object(entries) => stack.extend(entries.drain(..).map(|(_, v)| v)),
+            _ => {}
+        }
+        while let Some(mut value) = stack.pop() {
+            match &mut value {
+                Json::Array(items) => stack.append(items),
+                Json::Object(entries) => stack.extend(entries.drain(..).map(|(_, v)| v)),
+                _ => {}
+            }
+        }
+    }
 }
 
 impl Json {
@@ -171,8 +286,21 @@ impl Json {
         }
     }
     pub fn as_i64(&self) -> Option<i64> {
+        // Strict: fractional or out-of-range numbers are not
+        // integers; truncating them (id 1.5 -> 1, severity
+        // 2.9 -> 2) would act on a value the server never sent.
         match self {
-            Json::Num(n) if n.is_finite() => Some(*n as i64),
+            Json::Num(n)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && *n >= i64::MIN as f64
+                    // Exclusive upper bound is exactly 2^63:
+                    // admitting it would saturate to i64::MAX, a
+                    // value the server never sent.
+                    && *n < -(i64::MIN as f64) =>
+            {
+                Some(*n as i64)
+            }
             _ => None,
         }
     }
@@ -204,39 +332,60 @@ impl Json {
     }
 
     fn write(&self, out: &mut String) {
-        match self {
-            Json::Null => out.push_str("null"),
-            Json::Bool(true) => out.push_str("true"),
-            Json::Bool(false) => out.push_str("false"),
-            Json::Num(n) => {
-                if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
-                    out.push_str(&format!("{}", *n as i64));
-                } else {
-                    out.push_str(&format!("{n}"));
-                }
-            }
-            Json::Str(s) => write_json_string(s, out),
-            Json::Array(items) => {
-                out.push('[');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    item.write(out);
-                }
-                out.push(']');
-            }
-            Json::Object(fields) => {
-                out.push('{');
-                for (i, (k, v)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
+        // Iterative: forged deep values must not overflow.
+        enum Work<'a> {
+            Value(&'a Json),
+            Close(char),
+            Comma,
+            Key(&'a str),
+        }
+        let mut stack: Vec<Work> = vec![Work::Value(self)];
+        while let Some(work) = stack.pop() {
+            match work {
+                Work::Comma => out.push(','),
+                Work::Close(ch) => out.push(ch),
+                Work::Key(k) => {
                     write_json_string(k, out);
                     out.push(':');
-                    v.write(out);
                 }
-                out.push('}');
+                Work::Value(value) => match value {
+                    Json::Null => out.push_str("null"),
+                    Json::Bool(true) => out.push_str("true"),
+                    Json::Bool(false) => out.push_str("false"),
+                    Json::Num(n) => {
+                        if !n.is_finite() {
+                            // Never emit `inf`/`NaN`: that is not
+                            // JSON and would corrupt the frame.
+                            out.push_str("null");
+                        } else if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
+                            out.push_str(&format!("{}", *n as i64));
+                        } else {
+                            out.push_str(&format!("{n}"));
+                        }
+                    }
+                    Json::Str(s) => write_json_string(s, out),
+                    Json::Array(items) => {
+                        out.push('[');
+                        stack.push(Work::Close(']'));
+                        for (i, item) in items.iter().enumerate().rev() {
+                            stack.push(Work::Value(item));
+                            if i > 0 {
+                                stack.push(Work::Comma);
+                            }
+                        }
+                    }
+                    Json::Object(fields) => {
+                        out.push('{');
+                        stack.push(Work::Close('}'));
+                        for (i, (k, v)) in fields.iter().enumerate().rev() {
+                            stack.push(Work::Value(v));
+                            stack.push(Work::Key(k));
+                            if i > 0 {
+                                stack.push(Work::Comma);
+                            }
+                        }
+                    }
+                },
             }
         }
     }
@@ -285,8 +434,8 @@ fn parse_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Json, Stri
             }
             loop {
                 skip_ws(bytes, pos);
-                let key = match parse_value(bytes, pos, depth + 1)? {
-                    Json::Str(s) => s,
+                let key = match &mut parse_value(bytes, pos, depth + 1)? {
+                    Json::Str(s) => std::mem::take(s),
                     _ => return Err("object key is not a string".into()),
                 };
                 skip_ws(bytes, pos);
@@ -347,20 +496,51 @@ fn parse_literal(bytes: &[u8], pos: &mut usize, lit: &str, value: Json) -> Resul
 }
 
 fn parse_number(bytes: &[u8], pos: &mut usize) -> Result<Json, String> {
+    // Strict JSON number grammar: `-?(0|[1-9][0-9]*)(\.[0-9]+)?
+    // ([eE][+-]?[0-9]+)?`. The lax scan this replaces accepted
+    // `01`, `1.`, `-.5` and overflowed `1e999` to infinity,
+    // which then poisoned positions and re-serialization.
     let start = *pos;
+    let digit = |bytes: &[u8], pos: &usize| matches!(bytes.get(*pos), Some(b'0'..=b'9'));
     if bytes.get(*pos) == Some(&b'-') {
         *pos += 1;
     }
-    while matches!(
-        bytes.get(*pos),
-        Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
-    ) {
+    match bytes.get(*pos) {
+        Some(b'0') => *pos += 1,
+        Some(b'1'..=b'9') => {
+            while digit(bytes, pos) {
+                *pos += 1;
+            }
+        }
+        _ => return Err("bad number".into()),
+    }
+    if bytes.get(*pos) == Some(&b'.') {
         *pos += 1;
+        if !digit(bytes, pos) {
+            return Err("bad number: fraction needs digits".into());
+        }
+        while digit(bytes, pos) {
+            *pos += 1;
+        }
+    }
+    if matches!(bytes.get(*pos), Some(b'e' | b'E')) {
+        *pos += 1;
+        if matches!(bytes.get(*pos), Some(b'+' | b'-')) {
+            *pos += 1;
+        }
+        if !digit(bytes, pos) {
+            return Err("bad number: exponent needs digits".into());
+        }
+        while digit(bytes, pos) {
+            *pos += 1;
+        }
     }
     let text = std::str::from_utf8(&bytes[start..*pos]).map_err(|_| "bad number")?;
-    text.parse::<f64>()
-        .map(Json::Num)
-        .map_err(|_| format!("bad number {text:?}"))
+    let value: f64 = text.parse().map_err(|_| format!("bad number {text:?}"))?;
+    if !value.is_finite() {
+        return Err(format!("number {text:?} is out of range"));
+    }
+    Ok(Json::Num(value))
 }
 
 fn parse_hex4(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
@@ -402,22 +582,26 @@ fn parse_json_string(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
                     b'u' => {
                         let unit = parse_hex4(bytes, pos)?;
                         if (0xD800..0xDC00).contains(&unit) {
-                            // High surrogate: expect a low one.
-                            if bytes[*pos..].starts_with(b"\\u") {
-                                *pos += 2;
-                                let low = parse_hex4(bytes, pos)?;
-                                if (0xDC00..0xE000).contains(&low) {
-                                    let cp = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
-                                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                                } else {
-                                    out.push('\u{FFFD}');
-                                    out.push(char::from_u32(low).unwrap_or('\u{FFFD}'));
-                                }
-                            } else {
-                                out.push('\u{FFFD}');
+                            // High surrogate: a low one must
+                            // follow immediately. An unpaired
+                            // surrogate is malformed JSON for
+                            // our purposes (proof24): degrading
+                            // it to U+FFFD inserted a character
+                            // the server never validly sent.
+                            if !bytes[*pos..].starts_with(b"\\u") {
+                                return Err("unpaired high surrogate in string".into());
                             }
+                            *pos += 2;
+                            let low = parse_hex4(bytes, pos)?;
+                            if !(0xDC00..0xE000).contains(&low) {
+                                return Err("unpaired high surrogate in string".into());
+                            }
+                            let cp = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+                            out.push(char::from_u32(cp).ok_or("bad surrogate pair")?);
+                        } else if (0xDC00..0xE000).contains(&unit) {
+                            return Err("unpaired low surrogate in string".into());
                         } else {
-                            out.push(char::from_u32(unit).unwrap_or('\u{FFFD}'));
+                            out.push(char::from_u32(unit).ok_or("bad \\u escape")?);
                         }
                     }
                     _ => return Err("invalid string escape".into()),
@@ -467,59 +651,163 @@ pub fn encode_frame(message: &Json) -> Vec<u8> {
 #[derive(Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    /// Resume offset for the header-terminator search in
+    /// the current partial frame (proof22: rescanning the
+    /// partial header from byte 0 on every chunk made a
+    /// trickled header quadratic).
+    scan: usize,
+    /// Parsed `(body_start, content_length)` for the
+    /// current frame once its header is complete, so a
+    /// trickled body does not re-parse the header either.
+    header: Option<(usize, usize)>,
 }
 
 impl FrameDecoder {
     pub fn new() -> FrameDecoder {
-        FrameDecoder { buf: Vec::new() }
+        FrameDecoder::default()
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<Json>, String> {
         self.buf.extend_from_slice(chunk);
         let mut messages = Vec::new();
-        loop {
-            let Some(header_end) = find_header_end(&self.buf) else {
-                if self.buf.len() > 64 * 1024 {
-                    return Err("LSP header exceeds 64 KiB without terminator".into());
-                }
+        // Consume through a cursor and drain once at the end:
+        // draining per frame memmoves the remaining tail every
+        // time, which is quadratic on a chunk of many small
+        // frames. On error the stream is desynchronised, so
+        // the buffer is dropped rather than re-reported.
+        let mut offset = 0usize;
+        let mut outcome: Result<(), String> = Ok(());
+        'frames: loop {
+            let available_len = self.buf.len() - offset;
+            if available_len == 0 {
+                self.scan = 0;
+                self.header = None;
                 break;
-            };
-            let header = std::str::from_utf8(&self.buf[..header_end])
-                .map_err(|_| "LSP header is not UTF-8")?
-                .to_string();
-            let mut content_length: Option<usize> = None;
-            for line in header.split("\r\n") {
-                let Some((name, value)) = line.split_once(':') else {
-                    continue;
-                };
-                if name.trim().eq_ignore_ascii_case("content-length") {
-                    content_length = Some(
-                        value
-                            .trim()
-                            .parse::<usize>()
-                            .map_err(|_| "bad Content-Length header")?,
-                    );
+            }
+            let (body_start, len) = match (offset, self.header) {
+                (0, Some(cached)) => cached,
+                _ => {
+                    // Only the first 64 KiB can be a header; do
+                    // not rescan a whole buffered body per chunk,
+                    // and resume where the last search stopped
+                    // (minus the 3 bytes a terminator could
+                    // span).
+                    let search_start = if offset == 0 {
+                        self.scan.min(available_len)
+                    } else {
+                        0
+                    };
+                    let search_end = available_len.min(64 * 1024 + 4);
+                    let found = if search_start < search_end {
+                        find_header_end(&self.buf[offset + search_start..offset + search_end])
+                            .map(|i| search_start + i)
+                    } else {
+                        None
+                    };
+                    let Some(header_end) = found else {
+                        if available_len > 64 * 1024 {
+                            outcome = Err("LSP header exceeds 64 KiB without terminator".into());
+                        } else {
+                            self.scan = available_len.saturating_sub(3);
+                            self.header = None;
+                        }
+                        break 'frames;
+                    };
+                    let header = match std::str::from_utf8(&self.buf[offset..offset + header_end]) {
+                        Ok(header) => header.to_string(),
+                        Err(_) => {
+                            outcome = Err("LSP header is not UTF-8".into());
+                            break 'frames;
+                        }
+                    };
+                    let mut content_length: Option<usize> = None;
+                    let mut malformed: Option<String> = None;
+                    for line in header.split("\r\n") {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let Some((name, value)) = line.split_once(':') else {
+                            malformed = Some("malformed LSP header line".into());
+                            break;
+                        };
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            if content_length.is_some() {
+                                malformed = Some("duplicate Content-Length header".into());
+                                break;
+                            }
+                            let value = value.trim();
+                            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                                malformed = Some("bad Content-Length header".into());
+                                break;
+                            }
+                            match value.parse::<usize>() {
+                                Ok(parsed) => content_length = Some(parsed),
+                                Err(_) => {
+                                    malformed = Some("bad Content-Length header".into());
+                                    break;
+                                }
+                            }
+                        }
+                        // Content-Type and anything else: ignored per spec.
+                    }
+                    if let Some(e) = malformed {
+                        outcome = Err(e);
+                        break 'frames;
+                    }
+                    let Some(len) = content_length else {
+                        outcome = Err("missing Content-Length header".into());
+                        break 'frames;
+                    };
+                    if len > MAX_MESSAGE_BYTES {
+                        outcome = Err(format!("LSP message of {len} bytes exceeds cap"));
+                        break 'frames;
+                    }
+                    (header_end + 4, len)
                 }
-                // Content-Type and anything else: ignored per spec.
+            };
+            if available_len < body_start + len {
+                // Wait for the rest of the body; cache the
+                // parsed header for the next chunk. The
+                // values are frame-relative, so they stay
+                // correct after the drain below.
+                self.header = Some((body_start, len));
+                self.scan = 0;
+                break;
             }
-            let len = content_length.ok_or("missing Content-Length header")?;
-            if len > MAX_MESSAGE_BYTES {
-                return Err(format!("LSP message of {len} bytes exceeds cap"));
+            let body = match std::str::from_utf8(
+                &self.buf[offset + body_start..offset + body_start + len],
+            ) {
+                Ok(body) => body.to_string(),
+                Err(_) => {
+                    outcome = Err("LSP message body is not UTF-8".into());
+                    break;
+                }
+            };
+            match Json::parse(&body) {
+                Ok(message) => messages.push(message),
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
             }
-            let body_start = header_end + 4;
-            if self.buf.len() < body_start + len {
-                break; // wait for the rest of the body
-            }
-            let body = std::str::from_utf8(&self.buf[body_start..body_start + len])
-                .map_err(|_| "LSP message body is not UTF-8")?
-                .to_string();
-            self.buf.drain(..body_start + len);
-            messages.push(Json::parse(&body)?);
+            offset += body_start + len;
+            self.header = None;
+            self.scan = 0;
         }
-        Ok(messages)
+        match outcome {
+            Ok(()) => {
+                self.buf.drain(..offset);
+                Ok(messages)
+            }
+            Err(e) => {
+                self.buf.clear();
+                self.scan = 0;
+                self.header = None;
+                Err(e)
+            }
+        }
     }
 }
-
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
@@ -621,20 +909,71 @@ pub struct Diagnostic {
     pub message: String,
 }
 
+/// Characters that must never reach the UI from a server:
+/// controls, bidi overrides/isolates and marks, zero-width
+/// and word-joiner/format characters, and the BOM. A hostile
+/// or compromised server must not be able to spoof labels,
+/// reorder displayed text, or hide characters in it.
+fn is_display_hostile(c: char) -> bool {
+    // The crate-wide canonical set (proof9): the local copy
+    // missed soft hyphen, deprecated formats, tag chars,
+    // Egyptian format controls, specials and noncharacters.
+    crate::unicode_audit::is_display_hostile(c)
+}
+
+/// Single-line server display text, capped in chars.
+fn sanitize_display(text: &str, cap: usize) -> String {
+    text.chars()
+        .map(|c| if is_display_hostile(c) { ' ' } else { c })
+        .take(cap)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Multi-line server display text (hover, diagnostic
+/// messages): newlines/tabs survive, hostile format
+/// characters do not; capped in chars.
+fn sanitize_multiline(text: &str, cap: usize) -> String {
+    text.chars()
+        .map(|c| {
+            if c == '\n' || c == '\t' {
+                c
+            } else if is_display_hostile(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(cap)
+        .collect()
+}
+
 impl Diagnostic {
     fn from_json(value: &Json) -> Option<Diagnostic> {
         let range = Range::from_json(value.get("range")?)?;
-        let message = value.get("message")?.as_str()?.to_string();
+        if range.end < range.start {
+            return None;
+        }
+        // Capped/sanitised: diagnostics are painted and the
+        // overlapping ones are sent back as code-action
+        // context, so an unbounded message is both a display
+        // and an amplification problem.
+        let message = sanitize_multiline(value.get("message")?.as_str()?, 4096);
         let severity = value
             .get("severity")
             .and_then(Json::as_i64)
             .map(Severity::from_i64)
             .unwrap_or(Severity::Error);
         let code = match value.get("code") {
-            Some(Json::Str(s)) => Some(s.clone()),
-            Some(Json::Num(n)) => Some(format!("{}", *n as i64)),
+            Some(Json::Str(s)) => Some(sanitize_display(s, 256)),
+            Some(Json::Num(_)) => value
+                .get("code")
+                .and_then(Json::as_i64)
+                .map(|n| n.to_string()),
             _ => None,
-        };
+        }
+        .filter(|c| !c.is_empty());
         Some(Diagnostic {
             range,
             severity,
@@ -642,7 +981,8 @@ impl Diagnostic {
             source: value
                 .get("source")
                 .and_then(Json::as_str)
-                .map(str::to_string),
+                .map(|s| sanitize_display(s, 256))
+                .filter(|s| !s.is_empty()),
             message,
         })
     }
@@ -661,20 +1001,36 @@ pub fn parse_hover(result: &Json) -> Option<Hover> {
         return None;
     }
     let contents = result.get("contents")?;
+    // Capped in total: a hover is a tooltip, not a document;
+    // joining an unbounded array of unbounded strings cloned
+    // the whole response a second time.
+    const MAX_HOVER_CHARS: usize = 65_536;
     let text = match contents {
-        Json::Str(s) => s.clone(),
-        Json::Array(items) => items
-            .iter()
-            .filter_map(|item| match item {
-                Json::Str(s) => Some(s.clone()),
-                other => other
-                    .get("value")
-                    .and_then(Json::as_str)
-                    .map(str::to_string),
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n"),
-        other => other.get("value")?.as_str()?.to_string(),
+        Json::Str(s) => sanitize_multiline(s, MAX_HOVER_CHARS),
+        Json::Array(items) => {
+            let mut out = String::new();
+            let mut out_chars = 0usize;
+            for item in items {
+                let part = match item {
+                    Json::Str(s) => Some(s.as_str()),
+                    other => other.get("value").and_then(Json::as_str),
+                };
+                let Some(part) = part else { continue };
+                if !out.is_empty() {
+                    out.push_str("\n\n");
+                    out_chars += 2;
+                }
+                let remaining = MAX_HOVER_CHARS.saturating_sub(out_chars);
+                if remaining == 0 {
+                    break;
+                }
+                let cleaned = sanitize_multiline(part, remaining);
+                out_chars += cleaned.chars().count();
+                out.push_str(&cleaned);
+            }
+            out
+        }
+        other => sanitize_multiline(other.get("value")?.as_str()?, MAX_HOVER_CHARS),
     };
     if text.trim().is_empty() {
         return None;
@@ -694,10 +1050,30 @@ pub struct CompletionItem {
     /// is plain text.
     pub insert_text: String,
     pub kind: Option<i64>,
+    /// Range `insert_text` replaces, from `textEdit`: the
+    /// plain `range`, or an InsertReplaceEdit's `replace`
+    /// range. `None` when the item carried no `textEdit`
+    /// (accept then replaces the current word). Carried
+    /// rather than discarded (proof24): items differing
+    /// only by range are different edits.
+    pub edit_range: Option<Range>,
+    /// An InsertReplaceEdit's `insert` range, when present
+    /// (`edit_range` then holds its `replace` range).
+    pub insert_range: Option<Range>,
 }
+
+/// Most completion items kept from one response.
+pub const MAX_COMPLETION_ITEMS: usize = 4096;
+
+/// Most diagnostics retained across all URIs combined.
+pub const MAX_TOTAL_DIAGNOSTICS: usize = 16_384;
 
 /// Parse a `textDocument/completion` result: bare array or
 /// CompletionList. Returns items plus the `isIncomplete` flag.
+/// Capped: labels/details are display text (sanitised and
+/// length-capped), and an item whose insert text is absurdly
+/// large is skipped whole rather than truncated into
+/// different code.
 pub fn parse_completion(result: &Json) -> (Vec<CompletionItem>, bool) {
     let (items, incomplete) = match result {
         Json::Array(items) => (items.as_slice(), false),
@@ -707,28 +1083,118 @@ pub fn parse_completion(result: &Json) -> (Vec<CompletionItem>, bool) {
         ),
         _ => return (Vec::new(), false),
     };
-    let parsed = items
-        .iter()
-        .filter_map(|item| {
-            let label = item.get("label")?.as_str()?.to_string();
-            let insert_text = item
-                .get("textEdit")
-                .and_then(|edit| edit.get("newText"))
+    let mut parsed = Vec::new();
+    for item in items {
+        if parsed.len() >= MAX_COMPLETION_ITEMS {
+            break;
+        }
+        let Some(raw_label) = item.get("label").and_then(Json::as_str) else {
+            continue;
+        };
+        let label = sanitize_display(raw_label, 512);
+        if label.is_empty() {
+            continue;
+        }
+        // Unhonourable items are skipped whole (proof15):
+        // snippet format (2, or anything malformed — plain
+        // text is 1/absent) would insert literal `$1`
+        // placeholders, and additionalTextEdits would be
+        // silently dropped (the import never lands). The
+        // client does not advertise either capability.
+        if let Some(format) = item.get("insertTextFormat") {
+            if format.as_i64() != Some(1) {
+                continue;
+            }
+        }
+        if let Some(edits) = item.get("additionalTextEdits") {
+            match edits.as_array() {
+                Some(edits) if edits.is_empty() => {}
+                _ => continue,
+            }
+        }
+        // Likewise (proof24): a `command` would never run
+        // (the auto-import half of accepting the item), and
+        // insertTextMode 2 (adjustIndentation) is not
+        // honoured — mode 1/absent (asIs) only. Empty/absent
+        // command carries nothing to drop.
+        if let Some(command) = item.get("command") {
+            let empty = match command {
+                Json::Null => true,
+                Json::Str(s) => s.is_empty(),
+                Json::Array(items) => items.is_empty(),
+                Json::Object(fields) => fields.is_empty(),
+                _ => false,
+            };
+            if !empty {
+                continue;
+            }
+        }
+        if let Some(mode) = item.get("insertTextMode") {
+            if mode.as_i64() != Some(1) {
+                continue;
+            }
+        }
+        // textEdit is validated whole and its range(s)
+        // carried: a malformed edit (non-object, missing
+        // newText, missing/reversed range) presented as a
+        // plain insert would replace the wrong span.
+        let mut edit_range: Option<Range> = None;
+        let mut insert_range: Option<Range> = None;
+        let mut text_edit_text: Option<&str> = None;
+        if let Some(edit) = item.get("textEdit") {
+            if !matches!(edit, Json::Object(_)) {
+                continue;
+            }
+            let Some(new_text) = edit.get("newText").and_then(Json::as_str) else {
+                continue;
+            };
+            text_edit_text = Some(new_text);
+            let valid_range = |value: Option<&Json>| -> Option<Range> {
+                let range = Range::from_json(value?)?;
+                (range.end >= range.start).then_some(range)
+            };
+            match (edit.get("range"), edit.get("insert"), edit.get("replace")) {
+                (Some(range), None, None) => {
+                    let Some(range) = valid_range(Some(range)) else {
+                        continue;
+                    };
+                    edit_range = Some(range);
+                }
+                (None, Some(insert), Some(replace)) => {
+                    let (Some(insert), Some(replace)) =
+                        (valid_range(Some(insert)), valid_range(Some(replace)))
+                    else {
+                        continue;
+                    };
+                    insert_range = Some(insert);
+                    edit_range = Some(replace);
+                }
+                _ => continue,
+            }
+        }
+        // Fallback is the sanitised label: inserting the raw
+        // label put exactly the bidi/format characters the
+        // display hid into the document.
+        let insert_text: &str = text_edit_text
+            .or_else(|| item.get("insertText").and_then(Json::as_str))
+            .unwrap_or(&label);
+        if insert_text.len() > 65_536 {
+            continue;
+        }
+        let insert_text = insert_text.to_string();
+        parsed.push(CompletionItem {
+            label,
+            detail: item
+                .get("detail")
                 .and_then(Json::as_str)
-                .or_else(|| item.get("insertText").and_then(Json::as_str))
-                .unwrap_or(&label)
-                .to_string();
-            Some(CompletionItem {
-                label,
-                detail: item
-                    .get("detail")
-                    .and_then(Json::as_str)
-                    .map(str::to_string),
-                insert_text,
-                kind: item.get("kind").and_then(Json::as_i64),
-            })
-        })
-        .collect();
+                .map(|d| sanitize_display(d, 1024))
+                .filter(|d| !d.is_empty()),
+            insert_text,
+            kind: item.get("kind").and_then(Json::as_i64),
+            edit_range,
+            insert_range,
+        });
+    }
     (parsed, incomplete)
 }
 
@@ -742,27 +1208,38 @@ pub struct Location {
 /// a LocationLink, or an array mixing both.
 pub fn parse_locations(result: &Json) -> Vec<Location> {
     fn one(value: &Json) -> Option<Location> {
-        if let (Some(uri), Some(range)) = (
+        let (uri, range) = if let (Some(uri), Some(range)) = (
             value.get("uri").and_then(Json::as_str),
             value.get("range").and_then(Range::from_json),
         ) {
-            return Some(Location {
-                uri: uri.to_string(),
-                range,
-            });
+            (uri, range)
+        } else {
+            let uri = value.get("targetUri")?.as_str()?;
+            let range = value
+                .get("targetSelectionRange")
+                .and_then(Range::from_json)
+                .or_else(|| value.get("targetRange").and_then(Range::from_json))?;
+            (uri, range)
+        };
+        // Reversed ranges and absurd URIs are malformed, not
+        // locations to jump to.
+        if uri.is_empty() || uri.len() > 8192 || range.end < range.start {
+            return None;
         }
-        let uri = value.get("targetUri")?.as_str()?;
-        let range = value
-            .get("targetSelectionRange")
-            .and_then(Range::from_json)
-            .or_else(|| value.get("targetRange").and_then(Range::from_json))?;
         Some(Location {
             uri: uri.to_string(),
             range,
         })
     }
+    // Capped at parse time so a huge result is not cloned and
+    // sorted whole before the caller's truncation; callers
+    // that report truncation look at the raw array length.
     match result {
-        Json::Array(items) => items.iter().filter_map(one).collect(),
+        Json::Array(items) => items
+            .iter()
+            .filter_map(one)
+            .take(MAX_REFERENCE_LOCATIONS)
+            .collect(),
         Json::Null => Vec::new(),
         other => one(other).into_iter().collect(),
     }
@@ -799,6 +1276,11 @@ pub struct TextEdit {
 /// Most edits accepted from one formatting response; a server
 /// returning more than this is treated as broken, not obeyed.
 pub const MAX_TEXT_EDITS: usize = 100_000;
+/// Most replacement text (bytes) accepted in one edit set.
+/// The edit count alone allowed 100k multi-megabyte
+/// replacements to be cloned and then built into a result
+/// string without bound.
+pub const MAX_TEXT_EDIT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Parse a formatting result: `null` (no changes) or `TextEdit[]`.
 /// Unlike the read-only result parsers above this is strict — one
@@ -822,27 +1304,38 @@ pub fn parse_text_edits(result: &Json) -> Result<Vec<TextEdit>, String> {
 
 /// Strict `TextEdit[]` items (shared by formatting and rename).
 fn parse_text_edit_items(items: &[Json]) -> Result<Vec<TextEdit>, String> {
-    items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let range = item
-                .get("range")
-                .and_then(Range::from_json)
-                .ok_or_else(|| format!("text edit {i} has no valid range"))?;
-            if range.end < range.start {
-                return Err(format!("text edit {i} ends before it starts"));
-            }
-            let new_text = item
-                .get("newText")
-                .and_then(Json::as_str)
-                .ok_or_else(|| format!("text edit {i} has no newText"))?;
-            Ok(TextEdit {
-                range,
-                new_text: new_text.to_string(),
-            })
-        })
-        .collect()
+    if items.len() > MAX_TEXT_EDITS {
+        return Err(format!(
+            "{} text edits, over the {MAX_TEXT_EDITS} cap",
+            items.len()
+        ));
+    }
+    let mut total_bytes = 0usize;
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let range = item
+            .get("range")
+            .and_then(Range::from_json)
+            .ok_or_else(|| format!("text edit {i} has no valid range"))?;
+        if range.end < range.start {
+            return Err(format!("text edit {i} ends before it starts"));
+        }
+        let new_text = item
+            .get("newText")
+            .and_then(Json::as_str)
+            .ok_or_else(|| format!("text edit {i} has no newText"))?;
+        total_bytes = total_bytes
+            .checked_add(new_text.len())
+            .filter(|total| *total <= MAX_TEXT_EDIT_BYTES)
+            .ok_or_else(|| {
+                format!("text edits exceed the {MAX_TEXT_EDIT_BYTES} byte replacement cap")
+            })?;
+        out.push(TextEdit {
+            range,
+            new_text: new_text.to_string(),
+        });
+    }
+    Ok(out)
 }
 
 /// A parsed rename `WorkspaceEdit`: text edits grouped by
@@ -851,10 +1344,12 @@ fn parse_text_edit_items(items: &[Json]) -> Result<Vec<TextEdit>, String> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkspaceEdit {
     pub changes: Vec<(String, Vec<TextEdit>)>,
-    /// Document version each `documentChanges` entry was computed
-    /// against, per URI (sorted like `changes`). `None` is the
-    /// spec's "version unknown" (null or absent); URIs that only
-    /// appear in the unversioned `changes` map have no entry.
+    /// Document version the edits for each URI were computed
+    /// against, per URI (sorted like `changes`). `None` means
+    /// unknown: null/absent version, unversioned `changes`
+    /// edits, or a mix — unknown always wins over a known
+    /// version, so a version is only reported when *every*
+    /// edit for the URI was computed against it.
     pub versions: Vec<(String, Option<i64>)>,
 }
 
@@ -862,12 +1357,19 @@ impl WorkspaceEdit {
     pub fn edit_count(&self) -> usize {
         self.changes.iter().map(|(_, edits)| edits.len()).sum()
     }
+    /// Total replacement bytes across all files.
+    pub fn edit_bytes(&self) -> usize {
+        self.changes
+            .iter()
+            .flat_map(|(_, edits)| edits.iter())
+            .map(|e| e.new_text.len())
+            .sum()
+    }
     pub fn is_empty(&self) -> bool {
         self.edit_count() == 0
     }
-    /// Version recorded for `uri`: outer `None` = the server gave
-    /// no version information for it at all, inner `None` = it
-    /// explicitly said the version is unknown.
+    /// Version recorded for `uri`: outer `None` = no edits for
+    /// it, inner `None` = version unknown (see `versions`).
     pub fn version_for(&self, uri: &str) -> Option<Option<i64>> {
         self.versions
             .iter()
@@ -904,15 +1406,29 @@ pub fn parse_workspace_edit_named(result: &Json, what: &str) -> Result<Workspace
     }
     let mut by_uri: Vec<(String, Vec<TextEdit>)> = Vec::new();
     let mut versions: Vec<(String, Option<i64>)> = Vec::new();
+    // URIs with edits from the unversioned `changes` map:
+    // their version is unknown no matter what a
+    // documentChanges entry claims.
+    let mut unversioned: Vec<String> = Vec::new();
     let mut total = 0usize;
+    let mut total_bytes = 0usize;
     let mut add = |by_uri: &mut Vec<(String, Vec<TextEdit>)>,
                    uri: &str,
                    edits: Vec<TextEdit>|
      -> Result<(), String> {
+        if uri.len() > 8192 {
+            return Err(format!("{what} has an over-long URI"));
+        }
         total += edits.len();
         if total > MAX_TEXT_EDITS {
             return Err(format!(
                 "{what} returned over the {MAX_TEXT_EDITS} edit cap"
+            ));
+        }
+        total_bytes += edits.iter().map(|e| e.new_text.len()).sum::<usize>();
+        if total_bytes > MAX_TEXT_EDIT_BYTES {
+            return Err(format!(
+                "{what} exceeds the {MAX_TEXT_EDIT_BYTES} byte replacement cap"
             ));
         }
         match by_uri.iter_mut().find(|(u, _)| u == uri) {
@@ -939,7 +1455,11 @@ pub fn parse_workspace_edit_named(result: &Json, what: &str) -> Result<Workspace
             let items = edits
                 .as_array()
                 .ok_or_else(|| format!("{what} edits for {uri} are not an array"))?;
-            add(&mut by_uri, uri, parse_text_edit_items(items)?)?;
+            let parsed = parse_text_edit_items(items)?;
+            if !parsed.is_empty() && !unversioned.iter().any(|u| u == uri) {
+                unversioned.push(uri.to_string());
+            }
+            add(&mut by_uri, uri, parsed)?;
         }
     }
     if let Some(document_changes) = result.get("documentChanges") {
@@ -947,10 +1467,22 @@ pub fn parse_workspace_edit_named(result: &Json, what: &str) -> Result<Workspace
             .as_array()
             .ok_or_else(|| format!("{what} documentChanges is not an array"))?;
         for item in items {
-            if let Some(kind) = item.get("kind").and_then(Json::as_str) {
-                return Err(format!(
-                    "{what} wants a file {kind} operation, which is not supported; nothing applied"
-                ));
+            // A `kind` field marks a resource operation; a
+            // non-string kind is a disguised/malformed one and
+            // is refused too, not treated as a text edit.
+            match item.get("kind") {
+                None | Some(Json::Null) => {}
+                Some(Json::Str(kind)) => {
+                    return Err(format!(
+                        "{what} wants a file {} operation, which is not supported; nothing applied",
+                        sanitize_display(kind, 64)
+                    ));
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "{what} has a malformed resource-operation kind; nothing applied"
+                    ));
+                }
             }
             let uri = item
                 .get("textDocument")
@@ -975,28 +1507,43 @@ pub fn parse_workspace_edit_named(result: &Json, what: &str) -> Result<Workspace
                     ))
                 }
             };
-            match versions.iter_mut().find(|(u, _)| u == uri) {
-                Some((_, existing)) => match (*existing, version) {
-                    (Some(a), Some(b)) if a != b => {
-                        return Err(format!(
-                            "{what} edits {uri} at two document versions ({a} and {b}); refused"
-                        ))
-                    }
-                    (None, Some(_)) => *existing = version,
-                    _ => {}
-                },
-                None => versions.push((uri.to_string(), version)),
-            }
             let edits = item
                 .get("edits")
                 .and_then(Json::as_array)
                 .ok_or_else(|| format!("{what} edits for {uri} are not an array"))?;
-            add(&mut by_uri, uri, parse_text_edit_items(edits)?)?;
+            let parsed = parse_text_edit_items(edits)?;
+            // An entry with no edits must not supply (or
+            // downgrade) a version for other edits. Unknown
+            // wins over known; two different known versions
+            // still refuse as mixed snapshots.
+            if !parsed.is_empty() {
+                match versions.iter_mut().find(|(u, _)| u == uri) {
+                    Some((_, existing)) => match (*existing, version) {
+                        (Some(a), Some(b)) if a != b => {
+                            return Err(format!(
+                                "{what} edits {uri} at two document versions ({a} and {b}); refused"
+                            ))
+                        }
+                        (Some(_), None) => *existing = None,
+                        _ => {}
+                    },
+                    None => versions.push((uri.to_string(), version)),
+                }
+            }
+            add(&mut by_uri, uri, parsed)?;
         }
     }
     by_uri.retain(|(_, edits)| !edits.is_empty());
     by_uri.sort_by(|a, b| a.0.cmp(&b.0));
     versions.retain(|(uri, _)| by_uri.iter().any(|(u, _)| u == uri));
+    for uri in &unversioned {
+        if by_uri.iter().any(|(u, _)| u == uri) {
+            match versions.iter_mut().find(|(u, _)| u == uri) {
+                Some((_, existing)) => *existing = None,
+                None => versions.push((uri.clone(), None)),
+            }
+        }
+    }
     versions.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(WorkspaceEdit {
         changes: by_uri,
@@ -1042,7 +1589,16 @@ pub fn parse_prepare_rename(result: &Json) -> Result<Option<PrepareRename>, Stri
         }
         let placeholder = match result.get("placeholder") {
             None | Some(Json::Null) => None,
-            Some(Json::Str(text)) => Some(text.clone()),
+            // Displayed in the rename prompt: single-line,
+            // sanitised, capped.
+            Some(Json::Str(text)) => {
+                let cleaned = sanitize_display(text, 256);
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                }
+            }
             Some(_) => return Err("prepareRename placeholder is not a string".into()),
         };
         return Ok(Some(PrepareRename {
@@ -1100,39 +1656,77 @@ pub const MAX_CODE_ACTIONS: usize = 512;
 /// capped, so a hostile server cannot paint over the UI or
 /// flood it. The text is never executed.
 fn sanitize_server_text(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control()
-                || ('\u{202a}'..='\u{202e}').contains(&c)
-                || c == '\u{2066}'
-                || c == '\u{2067}'
-                || c == '\u{2068}'
-                || c == '\u{2069}'
-            {
-                ' '
-            } else {
-                c
-            }
-        })
-        .take(256)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    sanitize_display(text, 256)
 }
+
+/// Approximate serialized size of a JSON value, stopping
+/// early past `cap` (iterative, so deep values cannot blow
+/// the stack here; parse already caps depth).
+fn json_size_capped(value: &Json, cap: usize) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        total += match value {
+            Json::Null | Json::Bool(_) | Json::Num(_) => 8,
+            Json::Str(s) => s.len() + 2,
+            Json::Array(items) => {
+                stack.extend(items.iter());
+                2
+            }
+            Json::Object(fields) => {
+                for (k, v) in fields {
+                    total += k.len() + 3;
+                    stack.push(v);
+                }
+                2
+            }
+        };
+        if total > cap {
+            return total;
+        }
+    }
+    total
+}
+
+/// Most arguments kept on one server command, and most
+/// serialized argument bytes: arguments are cloned at parse
+/// and echoed back on execute, so they are budgeted.
+pub const MAX_COMMAND_ARGUMENTS: usize = 1024;
+pub const MAX_COMMAND_ARGUMENT_BYTES: usize = 1024 * 1024;
 
 fn parse_lsp_command(value: &Json) -> Option<LspCommand> {
     let command = value.get("command")?.as_str()?;
-    if command.is_empty() || command.len() > 512 {
+    // Command ids are identifiers: no whitespace/controls.
+    if command.is_empty()
+        || command.len() > 512
+        || command.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return None;
     }
+    let arguments = match value.get("arguments") {
+        None | Some(Json::Null) => Vec::new(),
+        Some(Json::Array(items)) => {
+            if items.len() > MAX_COMMAND_ARGUMENTS {
+                return None;
+            }
+            let bytes: usize = items
+                .iter()
+                .map(|item| json_size_capped(item, MAX_COMMAND_ARGUMENT_BYTES))
+                .sum();
+            if bytes > MAX_COMMAND_ARGUMENT_BYTES {
+                return None;
+            }
+            items.clone()
+        }
+        // Present but not an array is malformed, not "no
+        // arguments": executing without them would run a
+        // different command than the server described.
+        Some(_) => return None,
+    };
     Some(LspCommand {
         title: sanitize_server_text(value.get("title").and_then(Json::as_str).unwrap_or("")),
         command: command.to_string(),
-        arguments: value
-            .get("arguments")
-            .and_then(Json::as_array)
-            .map(<[Json]>::to_vec)
-            .unwrap_or_default(),
+        arguments,
     })
 }
 
@@ -1151,17 +1745,42 @@ pub fn parse_code_actions(result: &Json) -> Result<CodeActions, String> {
         truncated: items.len() > MAX_CODE_ACTIONS,
         ..CodeActions::default()
     };
+    // Aggregate budget across the retained list: the per-action
+    // caps alone allowed 512 actions each carrying a maximal
+    // edit set to be cloned and held.
+    let mut total_edits = 0usize;
+    let mut total_edit_bytes = 0usize;
     for item in items.iter().take(MAX_CODE_ACTIONS) {
-        // Bare Command: `command` is a string. CodeAction
-        // literal: `command` is an object or absent.
-        if matches!(item.get("command"), Some(Json::Str(_))) {
+        // Bare Command: `command` is a string and there is no
+        // edit. An item with both an edit and a string command
+        // is a malformed CodeAction literal (its command must
+        // be an object), not a bare command whose edit can be
+        // silently ignored.
+        if matches!(item.get("command"), Some(Json::Str(_)))
+            && matches!(item.get("edit"), None | Some(Json::Null))
+        {
+            // A `disabled` field on the bare-Command shape
+            // still disables it (proof23 batch 2: only the
+            // literal branch examined it, so a
+            // server-disabled action became runnable).
+            let disabled_reason = match item.get("disabled") {
+                None | Some(Json::Null) => None,
+                Some(disabled) => Some(
+                    disabled
+                        .get("reason")
+                        .and_then(Json::as_str)
+                        .map(sanitize_server_text)
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or_else(|| "disabled by the language server".to_string()),
+                ),
+            };
             match parse_lsp_command(item) {
                 Some(command) if !command.title.is_empty() => out.actions.push(CodeAction {
                     title: command.title.clone(),
                     kind: None,
                     edit: None,
                     command: Some(command),
-                    disabled_reason: None,
+                    disabled_reason,
                     is_preferred: false,
                 }),
                 _ => out.skipped += 1,
@@ -1180,26 +1799,62 @@ pub fn parse_code_actions(result: &Json) -> Result<CodeActions, String> {
         let edit = match item.get("edit") {
             None | Some(Json::Null) => None,
             Some(edit) => match parse_workspace_edit_named(edit, "code action") {
-                Ok(edit) => Some(edit),
+                Ok(edit) => {
+                    let (edits, bytes) = (edit.edit_count(), edit.edit_bytes());
+                    if total_edits + edits > MAX_TEXT_EDITS
+                        || total_edit_bytes + bytes > MAX_TEXT_EDIT_BYTES
+                    {
+                        out.skipped += 1;
+                        continue;
+                    }
+                    total_edits += edits;
+                    total_edit_bytes += bytes;
+                    Some(edit)
+                }
                 Err(_) => {
                     out.skipped += 1;
                     continue;
                 }
             },
         };
+        // A present-but-malformed command skips the whole
+        // action: applying only its edit would be a partial
+        // execution (spec order is edit, then command).
+        let command = match item.get("command") {
+            None | Some(Json::Null) => None,
+            Some(value) => match parse_lsp_command(value) {
+                Some(command) => Some(command),
+                None => {
+                    out.skipped += 1;
+                    continue;
+                }
+            },
+        };
+        // Any non-null `disabled` means disabled, even when
+        // the reason is missing/malformed/empty: a reason we
+        // cannot read must not make the action runnable.
+        let disabled_reason = match item.get("disabled") {
+            None | Some(Json::Null) => None,
+            Some(disabled) => {
+                let reason = disabled
+                    .get("reason")
+                    .and_then(Json::as_str)
+                    .map(sanitize_server_text)
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or_else(|| "disabled by the language server".to_string());
+                Some(reason)
+            }
+        };
         out.actions.push(CodeAction {
             title,
             kind: item
                 .get("kind")
                 .and_then(Json::as_str)
-                .map(|k| sanitize_server_text(k)),
+                .map(sanitize_server_text)
+                .filter(|k| !k.is_empty()),
             edit,
-            command: item.get("command").and_then(parse_lsp_command),
-            disabled_reason: item
-                .get("disabled")
-                .and_then(|d| d.get("reason"))
-                .and_then(Json::as_str)
-                .map(sanitize_server_text),
+            command,
+            disabled_reason,
             is_preferred: matches!(item.get("isPreferred"), Some(Json::Bool(true))),
         });
     }
@@ -1220,9 +1875,12 @@ pub fn parse_semantic_tokens(
     legend_types: &[String],
     legend_modifiers: &[String],
 ) -> Result<Vec<crate::semantic_tokens::SemanticToken>, String> {
-    use crate::semantic_tokens::{modifier_bit, type_index, SemanticToken, MAX_TOKENS};
+    use crate::semantic_tokens::{modifier_bit, type_index, SemanticToken, MAX_LEGEND, MAX_TOKENS};
     if result.is_null() {
         return Ok(Vec::new());
+    }
+    if legend_types.len() > MAX_LEGEND || legend_modifiers.len() > MAX_LEGEND {
+        return Err("semantic token legend exceeds the cap".into());
     }
     let data = result
         .get("data")
@@ -1247,8 +1905,13 @@ pub fn parse_semantic_tokens(
             _ => Err("semantic token field is not an unsigned integer".into()),
         }
     };
-    let mut out = Vec::new();
+    let mut out: Vec<SemanticToken> = Vec::new();
     let (mut line, mut col) = (0u32, 0u32);
+    // End of the previous wire token (including dropped
+    // non-standard ones): tokens must not overlap, and
+    // col+len must not overflow (a saturating end column
+    // hid exactly that overlap from painters).
+    let mut prev_end: Option<(u32, u32)> = None;
     for chunk in data.chunks_exact(5) {
         let (dl, dc, len, ty, mods) = (
             field(&chunk[0])?,
@@ -1264,6 +1927,17 @@ pub fn parse_semantic_tokens(
         } else {
             dc
         };
+        let end = col
+            .checked_add(len)
+            .ok_or("semantic token end column overflow")?;
+        if let Some((prev_line, prev_end_col)) = prev_end {
+            if line == prev_line && col < prev_end_col {
+                return Err("semantic tokens overlap".into());
+            }
+        }
+        if len > 0 {
+            prev_end = Some((line, end));
+        }
         if len == 0 {
             continue;
         }
@@ -1305,7 +1979,11 @@ fn semantic_legend(options: &Json) -> Option<(Vec<String>, Vec<String>)> {
         }
         items
             .iter()
-            .map(|item| item.as_str().map(str::to_string))
+            .map(|item| {
+                item.as_str()
+                    .filter(|name| !name.is_empty() && name.len() <= 64)
+                    .map(str::to_string)
+            })
             .collect()
     };
     Some((names("tokenTypes")?, names("tokenModifiers")?))
@@ -1330,76 +2008,114 @@ impl Diagnostic {
     }
 }
 
-/// Strict LSP position -> byte offset for edit application.
-/// Unlike [`position_to_offset`] (navigation: clamp and snap),
-/// an out-of-document line/column or a column inside a surrogate
-/// pair is an error: the edit set was computed against some other
-/// text and must not be applied to this one. The position just
-/// past a trailing newline (start of the empty final line) and
-/// the end of the last line are valid, per spec.
-fn strict_position_to_offset(text: &str, position: Position) -> Result<usize, String> {
-    let mut line_start = 0usize;
-    for _ in 0..position.line {
-        match text[line_start..].find('\n') {
-            Some(nl) => line_start += nl + 1,
-            None => {
-                return Err(format!(
-                    "edit line {} is past the end of the document",
-                    position.line + 1
-                ))
-            }
-        }
-    }
-    let line_end = text[line_start..]
-        .find('\n')
-        .map(|nl| line_start + nl)
-        .unwrap_or(text.len());
-    let mut units = 0u32;
-    for (i, ch) in text[line_start..line_end].char_indices() {
-        if units == position.character {
-            return Ok(line_start + i);
-        }
-        let width = ch.len_utf16() as u32;
-        if units + width > position.character {
-            return Err(format!(
-                "edit column {} on line {} lands inside a surrogate pair",
-                position.character + 1,
-                position.line + 1
-            ));
-        }
-        units += width;
-    }
-    if units == position.character {
-        return Ok(line_end);
-    }
-    Err(format!(
-        "edit column {} on line {} is past the end of the line",
-        position.character + 1,
-        position.line + 1
-    ))
-}
-
-/// Apply a formatter's edits to `text` atomically: validate the
-/// whole set first (strict positions, no overlaps — adjacent
-/// edits and same-offset inserts are allowed and keep server
-/// order), then build the result. On any error the caller keeps
-/// the original text untouched. `newText` line endings normalise
-/// to LF, matching the document model (the file's detected
-/// ending is restored on save).
 /// Validate `edits` against `text` and resolve them to sorted
 /// byte ranges: (start, end, server index, normalised
 /// replacement). Shared by [`apply_text_edits`] and
 /// [`map_offset_through_edits`] so both see the same edit set.
+///
+/// Strict position rules: unlike [`position_to_offset`]
+/// (navigation: clamp and snap), an out-of-document
+/// line/column or a column inside a surrogate pair is an
+/// error — the edit set was computed against some other
+/// text and must not be applied to this one. Endpoints are
+/// resolved in one sorted pass per line: resolving each
+/// endpoint by rescanning its line from the start was
+/// quadratic for many edits on one long line.
 fn resolve_text_edits(
     text: &str,
     edits: &[TextEdit],
 ) -> Result<Vec<(usize, usize, usize, String)>, String> {
+    if edits.len() > MAX_TEXT_EDITS {
+        return Err(format!(
+            "{} text edits, over the {MAX_TEXT_EDITS} cap",
+            edits.len()
+        ));
+    }
+    let mut total_bytes = 0usize;
+    for edit in edits {
+        total_bytes = total_bytes
+            .checked_add(edit.new_text.len())
+            .filter(|total| *total <= MAX_TEXT_EDIT_BYTES)
+            .ok_or_else(|| {
+                format!("text edits exceed the {MAX_TEXT_EDIT_BYTES} byte replacement cap")
+            })?;
+    }
+    let mut line_starts = vec![0usize];
+    line_starts.extend(
+        text.bytes()
+            .enumerate()
+            .filter(|(_, b)| *b == b'\n')
+            .map(|(i, _)| i + 1),
+    );
+    // (line, character, edit index, is_end)
+    let mut endpoints: Vec<(u32, u32, usize, bool)> = Vec::with_capacity(edits.len() * 2);
+    for (i, edit) in edits.iter().enumerate() {
+        endpoints.push((edit.range.start.line, edit.range.start.character, i, false));
+        endpoints.push((edit.range.end.line, edit.range.end.character, i, true));
+    }
+    endpoints.sort_by_key(|&(line, character, i, is_end)| (line, character, i, is_end));
+    let mut offsets: Vec<(usize, usize)> = vec![(0, 0); edits.len()];
+    let mut idx = 0usize;
+    while idx < endpoints.len() {
+        let line = endpoints[idx].0;
+        let group_start = idx;
+        while idx < endpoints.len() && endpoints[idx].0 == line {
+            idx += 1;
+        }
+        let group = &endpoints[group_start..idx];
+        let Some(&line_start) = line_starts.get(line as usize) else {
+            return Err(format!(
+                "text edit {}: edit line {} is past the end of the document",
+                group[0].2,
+                u64::from(line) + 1
+            ));
+        };
+        let line_end = line_starts
+            .get(line as usize + 1)
+            .map(|next| next - 1)
+            .unwrap_or(text.len());
+        let mut next = 0usize;
+        let mut units = 0u32;
+        let assign =
+            |offsets: &mut Vec<(usize, usize)>, ep: (u32, u32, usize, bool), off: usize| {
+                if ep.3 {
+                    offsets[ep.2].1 = off;
+                } else {
+                    offsets[ep.2].0 = off;
+                }
+            };
+        for (i, ch) in text[line_start..line_end].char_indices() {
+            while next < group.len() && group[next].1 == units {
+                assign(&mut offsets, group[next], line_start + i);
+                next += 1;
+            }
+            let width = ch.len_utf16() as u32;
+            if next < group.len() && group[next].1 < units + width {
+                return Err(format!(
+                    "text edit {}: edit column {} on line {} lands inside a surrogate pair",
+                    group[next].2,
+                    u64::from(group[next].1) + 1,
+                    u64::from(line) + 1
+                ));
+            }
+            units += width;
+        }
+        while next < group.len() && group[next].1 == units {
+            assign(&mut offsets, group[next], line_end);
+            next += 1;
+        }
+        if next < group.len() {
+            return Err(format!(
+                "text edit {}: edit column {} on line {} is past the end of the line",
+                group[next].2,
+                u64::from(group[next].1) + 1,
+                u64::from(line) + 1
+            ));
+        }
+    }
     let mut resolved: Vec<(usize, usize, usize, String)> = Vec::with_capacity(edits.len());
     for (i, edit) in edits.iter().enumerate() {
-        let start = strict_position_to_offset(text, edit.range.start)
-            .map_err(|e| format!("text edit {i}: {e}"))?;
-        let end = strict_position_to_offset(text, edit.range.end)
-            .map_err(|e| format!("text edit {i}: {e}"))?;
+        let (start, end) = offsets[i];
         if end < start {
             return Err(format!("text edit {i} ends before it starts"));
         }
@@ -1420,7 +2136,8 @@ fn resolve_text_edits(
 
 pub fn apply_text_edits(text: &str, edits: &[TextEdit]) -> Result<String, String> {
     let resolved = resolve_text_edits(text, edits)?;
-    let mut out = String::with_capacity(text.len());
+    let replacement_bytes: usize = resolved.iter().map(|(_, _, _, r)| r.len()).sum();
+    let mut out = String::with_capacity(text.len().saturating_add(replacement_bytes));
     let mut cursor = 0usize;
     for (start, end, _, replacement) in &resolved {
         out.push_str(&text[cursor..*start]);
@@ -1693,6 +2410,10 @@ pub fn language_id(language: Language) -> &'static str {
 /// `file://` URI for a path (relative paths resolve against the
 /// current directory). Non-ASCII and reserved bytes are
 /// percent-encoded; Windows drive paths become `file:///C:/...`.
+/// On Unix a backslash is a filename character and a colon is
+/// ordinary, so both percent-encode instead of being rewritten
+/// into a different path; non-UTF-8 names encode byte-wise
+/// rather than lossy-replacing (proof14).
 pub fn uri_for_path(path: &Path) -> String {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -1701,16 +2422,34 @@ pub fn uri_for_path(path: &Path) -> String {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
     };
-    let raw = absolute.to_string_lossy().replace('\\', "/");
+    #[cfg(unix)]
+    let raw: Vec<u8> = {
+        use std::os::unix::ffi::OsStrExt;
+        absolute.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let raw: Vec<u8> = absolute.to_string_lossy().replace('\\', "/").into_bytes();
     let mut uri = String::from("file://");
-    if !raw.starts_with('/') {
+    if !raw.starts_with(b"/") {
         uri.push('/');
     }
-    for byte in raw.bytes() {
+    for (i, &byte) in raw.iter().enumerate() {
+        // A drive colon (C:) stays literal so the URI is the
+        // canonical file:///C:/... form; any other colon
+        // encodes, so a Unix /c:/tmp cannot be mistaken for
+        // a drive path on the way back.
+        let drive_colon = byte == b':'
+            && i == 2
+            && raw[0] == b'/'
+            && raw[1].is_ascii_alphabetic()
+            && cfg!(not(unix));
+        let drive_colon = drive_colon
+            || (byte == b':' && i == 1 && raw[0].is_ascii_alphabetic() && cfg!(not(unix)));
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'.' | b'_' | b'~' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' => {
                 uri.push(byte as char)
             }
+            b':' if drive_colon => uri.push(':'),
             _ => uri.push_str(&format!("%{byte:02X}")),
         }
     }
@@ -1720,13 +2459,29 @@ pub fn uri_for_path(path: &Path) -> String {
 /// Inverse of [`uri_for_path`]; `None` for non-file URIs.
 pub fn path_for_uri(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    // Authority must be empty or exactly "localhost":
+    // "file://evil/path" and "file://localhostevil/path"
+    // otherwise strip to a relative path inside the cwd.
+    let rest = if rest.starts_with("localhost/") {
+        &rest["localhost".len()..]
+    } else if rest.starts_with('/') {
+        rest
+    } else {
+        return None;
+    };
+    // A literal /C:/ prefix is a Windows drive URI; an
+    // encoded /c%3A/ is a Unix path whose first component
+    // contains a colon. Decide on the encoded form, before
+    // decoding erases the distinction (proof14).
+    let drive_uri =
+        rest.len() > 2 && rest.as_bytes()[1].is_ascii_alphabetic() && rest.as_bytes()[2] == b':';
     let mut bytes = Vec::with_capacity(rest.len());
     let raw = rest.as_bytes();
     let mut i = 0;
     while i < raw.len() {
-        if raw[i] == b'%' && i + 2 < raw.len() {
-            let hex = std::str::from_utf8(&raw[i + 1..i + 3]).ok()?;
+        if raw[i] == b'%' {
+            // A bare/truncated % is malformed, not literal.
+            let hex = std::str::from_utf8(raw.get(i + 1..i + 3)?).ok()?;
             bytes.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {
@@ -1734,16 +2489,18 @@ pub fn path_for_uri(uri: &str) -> Option<PathBuf> {
             i += 1;
         }
     }
-    let mut path = String::from_utf8(bytes).ok()?;
-    // file:///C:/... -> C:/... on Windows-style URIs.
-    if path.len() > 2
-        && path.as_bytes()[0] == b'/'
-        && path.as_bytes()[2] == b':'
-        && path.as_bytes()[1].is_ascii_alphabetic()
-    {
-        path.remove(0);
+    if drive_uri && bytes.first() == Some(&b'/') {
+        bytes.remove(0);
     }
-    Some(PathBuf::from(path))
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PathBuf::from(String::from_utf8(bytes).ok()?))
+    }
 }
 
 // ----------------------------------------------------------------- client
@@ -1788,6 +2545,9 @@ pub struct LspClient {
     /// Legend from a dynamic `textDocument/semanticTokens/full`
     /// registration's options; cleared on unregister.
     dynamic_semantic_legend: Option<(Vec<String>, Vec<String>)>,
+    /// Commands from a dynamic `workspace/executeCommand`
+    /// registration's options, when it declared a list.
+    dynamic_execute_commands: Option<HashSet<String>>,
     initialized: bool,
     dead: Option<String>,
     child: Option<Child>,
@@ -1816,6 +2576,7 @@ impl LspClient {
             sync_kind: SyncKind::Full,
             dynamic_sync_kind: None,
             dynamic_semantic_legend: None,
+            dynamic_execute_commands: None,
             initialized: false,
             dead: None,
             child: None,
@@ -1834,7 +2595,10 @@ impl LspClient {
             .spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
         let mut stdout = child.stdout.take().expect("piped stdout");
-        let (tx, rx) = channel::<Result<Json, String>>();
+        // Bounded: a flooding server blocks its reader thread
+        // (backpressure) instead of queueing messages without
+        // bound while the UI is not polling.
+        let (tx, rx) = sync_channel::<Result<Json, String>>(64);
         std::thread::spawn(move || {
             let mut decoder = FrameDecoder::new();
             let mut buf = [0u8; 8192];
@@ -1925,7 +2689,10 @@ impl LspClient {
 
     fn request(&mut self, method: &str, params: Json) -> Result<i64, String> {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or("language server request id exhausted")?;
         self.pending.insert(id, method.to_string());
         let sent = self.send(&Json::obj(vec![
             ("jsonrpc", Json::Str("2.0".into())),
@@ -1953,7 +2720,10 @@ impl LspClient {
                 }
             }
         }
-        loop {
+        // Bounded batch: a flooding server must not keep the
+        // UI thread in poll() forever or grow `events`
+        // without bound; the rest is handled next poll.
+        for _ in 0..1024 {
             match self.rx.try_recv() {
                 Ok(Ok(message)) => {
                     if let Some(event) = self.handle(message) {
@@ -1974,51 +2744,77 @@ impl LspClient {
     }
 
     fn handle(&mut self, message: Json) -> Option<LspEvent> {
-        let id = message.get("id").and_then(Json::as_i64);
+        let numeric_id = message.get("id").and_then(Json::as_i64);
+        // String ids are spec-legal for server-to-client
+        // requests (proof22): classifying them as
+        // notifications left the request unanswered and
+        // hung the server. Our own requests use numeric
+        // ids, so responses stay numeric-only.
+        let request_id = match message.get("id") {
+            Some(id @ Json::Str(_)) => Some(id.clone()),
+            Some(_) => numeric_id.map(|id| Json::Num(id as f64)),
+            None => None,
+        };
         let method = message
             .get("method")
             .and_then(Json::as_str)
             .map(str::to_string);
-        match (id, method) {
-            // Response to one of our requests.
-            (Some(id), None) => {
-                self.pending.remove(&id);
-                let result = if let Some(error) = message.get("error") {
-                    let text = error
-                        .get("message")
-                        .and_then(Json::as_str)
-                        .unwrap_or("unknown server error");
-                    let code = error.get("code").and_then(Json::as_i64).unwrap_or(0);
-                    Err(format!("server error {code}: {text}"))
-                } else {
-                    Ok(message.get("result").cloned().unwrap_or(Json::Null))
+        match (numeric_id, request_id, method) {
+            // Response to one of our requests. Unsolicited or
+            // duplicate responses are dropped, not stored
+            // forever keyed by an id the server invented.
+            (Some(id), _, None) => {
+                if self.pending.remove(&id).is_none() {
+                    return None;
+                }
+                let result = match message.get("error") {
+                    None | Some(Json::Null) => match message.get("result") {
+                        Some(result) => Ok(result.clone()),
+                        // Neither result nor error (proof22):
+                        // malformed replies resolved as
+                        // Ok(Null) and reported success.
+                        None => {
+                            Err("language server response has neither result nor error".to_string())
+                        }
+                    },
+                    Some(error) => {
+                        let text = error
+                            .get("message")
+                            .and_then(Json::as_str)
+                            .map(|t| sanitize_display(t, 1024))
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| "unknown server error".to_string());
+                        let code = error.get("code").and_then(Json::as_i64).unwrap_or(0);
+                        Err(format!("server error {code}: {text}"))
+                    }
                 };
                 self.responses.insert(id, result);
                 None
             }
-            // Server-to-client request: must be answered.
-            (Some(id), Some(method)) => {
+            // Server-to-client request: must be answered,
+            // echoing its id (string or numeric) verbatim.
+            (_, Some(id), Some(method)) => {
                 let params = message.get("params").cloned().unwrap_or(Json::Null);
                 self.answer_server_request(id, &method, &params);
                 None
             }
             // Notification.
-            (None, Some(method)) => {
+            (_, None, Some(method)) => {
                 let params = message.get("params").cloned().unwrap_or(Json::Null);
                 self.handle_notification(&method, &params)
             }
-            (None, None) => None,
+            _ => None,
         }
     }
 
-    fn answer_server_request(&mut self, id: i64, method: &str, params: &Json) {
-        let reply = |client: &mut LspClient, body: Json| {
+    fn answer_server_request(&mut self, id: Json, method: &str, params: &Json) {
+        let reply = |client: &mut LspClient, mut body: Json| {
             let mut fields = vec![
                 ("jsonrpc".to_string(), Json::Str("2.0".into())),
-                ("id".to_string(), Json::Num(id as f64)),
+                ("id".to_string(), id.clone()),
             ];
-            if let Json::Object(extra) = body {
-                fields.extend(extra);
+            if let Json::Object(extra) = &mut body {
+                fields.append(extra);
             }
             let _ = client.send(&Json::Object(fields));
         };
@@ -2026,15 +2822,30 @@ impl LspClient {
             "workspace/configuration" => {
                 // We keep no server settings; one null per item,
                 // exactly as the spec prescribes for that case.
+                // The item count is capped so the reply cannot
+                // be amplified without bound.
                 let count = params
                     .get("items")
                     .and_then(Json::as_array)
                     .map(<[Json]>::len)
                     .unwrap_or(0);
-                reply(
-                    self,
-                    Json::obj(vec![("result", Json::Array(vec![Json::Null; count]))]),
-                );
+                if count > 1024 {
+                    reply(
+                        self,
+                        Json::obj(vec![(
+                            "error",
+                            Json::obj(vec![
+                                ("code", Json::Num(-32602.0)),
+                                ("message", Json::Str("too many configuration items".into())),
+                            ]),
+                        )]),
+                    );
+                } else {
+                    reply(
+                        self,
+                        Json::obj(vec![("result", Json::Array(vec![Json::Null; count]))]),
+                    );
+                }
             }
             "window/workDoneProgress/create" => {
                 reply(self, Json::obj(vec![("result", Json::Null)]));
@@ -2054,10 +2865,36 @@ impl LspClient {
                     "unregistrations"
                 };
                 if let Some(items) = params.get(key).and_then(Json::as_array) {
-                    for item in items {
+                    for item in items.iter().take(1024) {
                         if let Some(name) = item.get("method").and_then(Json::as_str) {
+                            if name.len() > 256 {
+                                continue;
+                            }
                             if key == "registrations" {
+                                if self.registered.len() >= 256 && !self.registered.contains(name) {
+                                    continue;
+                                }
                                 self.registered.insert(name.to_string());
+                                if name == "workspace/executeCommand" {
+                                    // Registration without a
+                                    // commands list declares an
+                                    // empty set, not allow-all.
+                                    self.dynamic_execute_commands = Some(
+                                        item.get("registerOptions")
+                                            .and_then(|o| o.get("commands"))
+                                            .and_then(Json::as_array)
+                                            .map(|commands| {
+                                                commands
+                                                    .iter()
+                                                    .filter_map(Json::as_str)
+                                                    .filter(|c| c.len() <= 512)
+                                                    .take(1024)
+                                                    .map(str::to_string)
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default(),
+                                    );
+                                }
                                 if name == "textDocument/didChange" {
                                     if let Some(kind) = item
                                         .get("registerOptions")
@@ -2082,6 +2919,9 @@ impl LspClient {
                                 }
                                 if name == "textDocument/semanticTokens/full" {
                                     self.dynamic_semantic_legend = None;
+                                }
+                                if name == "workspace/executeCommand" {
+                                    self.dynamic_execute_commands = None;
                                 }
                             }
                         }
@@ -2130,17 +2970,64 @@ impl LspClient {
     fn handle_notification(&mut self, method: &str, params: &Json) -> Option<LspEvent> {
         match method {
             "textDocument/publishDiagnostics" => {
-                let uri = params.get("uri")?.as_str()?.to_string();
-                let diags = params
-                    .get("diagnostics")
-                    .and_then(Json::as_array)
-                    .map(|items| items.iter().filter_map(Diagnostic::from_json).collect())
-                    .unwrap_or_default();
+                let uri = params.get("uri")?.as_str()?;
+                if uri.is_empty() || uri.len() > 8192 {
+                    return None;
+                }
+                if !self.diagnostics.contains_key(uri) && self.diagnostics.len() >= 512 {
+                    return None;
+                }
+                // Malformed publish (proof22): a missing or
+                // non-array diagnostics field cleared stored
+                // diagnostics, a false all-clear. Only an
+                // explicit array (possibly empty) replaces.
+                let Some(items) = params.get("diagnostics").and_then(Json::as_array) else {
+                    return None;
+                };
+                let items: Vec<Json> = items.to_vec();
+                let uri = uri.to_string();
+                // Aggregate budgets across all URIs: per-URI
+                // caps alone (512 URIs x 4096 diagnostics x
+                // ~4k-char messages) retained gigabytes.
+                const MAX_DIAGNOSTIC_BYTES: usize = 8 * 1024 * 1024;
+                let diag_bytes = |d: &Diagnostic| {
+                    d.message.len()
+                        + d.code.as_ref().map_or(0, String::len)
+                        + d.source.as_ref().map_or(0, String::len)
+                };
+                let (mut total_count, mut total_bytes) = (0usize, 0usize);
+                for (other_uri, diags) in &self.diagnostics {
+                    if other_uri != &uri {
+                        total_count += diags.len();
+                        total_bytes += diags.iter().map(diag_bytes).sum::<usize>();
+                    }
+                }
+                let mut diags: Vec<Diagnostic> = Vec::new();
+                {
+                    for diag in items.iter().filter_map(Diagnostic::from_json) {
+                        if diags.len() >= 4096
+                            || total_count + diags.len() >= MAX_TOTAL_DIAGNOSTICS
+                            || total_bytes + diag_bytes(&diag) > MAX_DIAGNOSTIC_BYTES
+                        {
+                            break;
+                        }
+                        total_bytes += diag_bytes(&diag);
+                        diags.push(diag);
+                    }
+                }
+                // All-malformed array (proof23): replacing
+                // with the empty parse result is the same
+                // false all-clear as a missing array. Only
+                // an explicit empty array (or one with at
+                // least one well-formed entry) replaces.
+                if !items.is_empty() && diags.is_empty() {
+                    return None;
+                }
                 self.diagnostics.insert(uri.clone(), diags);
                 Some(LspEvent::Diagnostics { uri })
             }
             "window/logMessage" | "window/showMessage" => {
-                let text = params.get("message")?.as_str()?.to_string();
+                let text = sanitize_multiline(params.get("message")?.as_str()?, 4096);
                 let severity = params
                     .get("type")
                     .and_then(Json::as_i64)
@@ -2155,7 +3042,11 @@ impl LspClient {
     }
 
     fn wait_response(&mut self, id: i64, timeout: Duration) -> Result<Json, String> {
-        let deadline = Instant::now() + timeout;
+        // checked: a huge caller timeout must not panic on
+        // Instant overflow.
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
         loop {
             if let Some(result) = self.responses.remove(&id) {
                 return result;
@@ -2200,6 +3091,9 @@ impl LspClient {
     /// `initialize` handshake + `initialized` notification.
     /// Advertises only capabilities this client really implements.
     pub fn initialize(&mut self, root_uri: Option<&str>, timeout: Duration) -> Result<(), String> {
+        if self.initialized {
+            return Err("language server already initialized".into());
+        }
         let text_document = Json::obj(vec![
             (
                 "synchronization",
@@ -2384,14 +3278,42 @@ impl LspClient {
             ),
         ]);
         let result = self.call("initialize", params, timeout)?;
-        self.capabilities = result.get("capabilities").cloned().unwrap_or(Json::Null);
+        // A non-object result (or one without a capabilities
+        // object) is a broken server, not a successful
+        // initialize with null capabilities.
+        let Some(capabilities) = result.get("capabilities") else {
+            return Err("initialize result has no capabilities object".into());
+        };
+        if !matches!(capabilities, Json::Object(_)) {
+            return Err("initialize capabilities is not an object".into());
+        }
+        // We offer only utf-16. A server selecting another
+        // encoding would interpret every position differently
+        // from how we compute it; refuse rather than silently
+        // landing edits at wrong offsets on non-ASCII lines.
+        if let Some(encoding) = capabilities.get("positionEncoding") {
+            if encoding.as_str() != Some("utf-16") {
+                return Err(format!(
+                    "language server selected unsupported positionEncoding {}; only utf-16 was offered",
+                    sanitize_display(&format!("{encoding:?}"), 64)
+                ));
+            }
+        }
+        self.capabilities = capabilities.clone();
         self.sync_kind = SyncKind::from_capabilities(&self.capabilities);
         if let Some(info) = result.get("serverInfo") {
-            self.server_name = info.get("name").and_then(Json::as_str).map(str::to_string);
-            self.server_version = info
-                .get("version")
-                .and_then(Json::as_str)
-                .map(str::to_string);
+            // Server-controlled strings: cap and strip control
+            // characters before they reach UI/logs.
+            let clean = |v: Option<&Json>| {
+                v.and_then(Json::as_str).map(|s| {
+                    s.chars()
+                        .filter(|c| !crate::unicode_audit::is_display_hostile(*c))
+                        .take(256)
+                        .collect::<String>()
+                })
+            };
+            self.server_name = clean(info.get("name"));
+            self.server_version = clean(info.get("version"));
         }
         self.notify("initialized", Json::obj(vec![]))?;
         self.initialized = true;
@@ -2418,6 +3340,7 @@ impl LspClient {
     }
 
     pub fn did_open(&mut self, uri: &str, language: Language, text: &str) -> Result<(), String> {
+        self.require_initialized()?;
         if self.open.contains_key(uri) {
             return self.did_change(uri, text).map(|_| ());
         }
@@ -2454,8 +3377,11 @@ impl LspClient {
     /// nothing) when the text is unchanged, the document was
     /// never opened, or the server declared sync none.
     pub fn did_change(&mut self, uri: &str, text: &str) -> Result<bool, String> {
+        if self.open.contains_key(uri) {
+            self.require_initialized()?;
+        }
         let sync_kind = self.sync_kind();
-        let Some(doc) = self.open.get_mut(uri) else {
+        let Some(doc) = self.open.get(uri) else {
             return Ok(false);
         };
         if doc.text == text {
@@ -2477,26 +3403,31 @@ impl LspClient {
                 None => ContentChange::full(text),
             }),
         };
-        doc.version += 1;
-        let version = doc.version;
-        doc.text = text.to_string();
-        let Some(change) = change else {
-            return Ok(false);
-        };
-        self.notify(
-            "textDocument/didChange",
-            Json::obj(vec![
-                (
-                    "textDocument",
-                    Json::obj(vec![
-                        ("uri", Json::Str(uri.into())),
-                        ("version", Json::Num(version as f64)),
-                    ]),
-                ),
-                ("contentChanges", Json::Array(vec![change.to_json()])),
-            ]),
-        )?;
-        Ok(true)
+        let version = doc.version + 1;
+        // Notify before mutating local state: mutating first
+        // meant a failed write left local text/version ahead
+        // of the server, and a retry reported "unchanged"
+        // and never sent the change (silent desync).
+        if let Some(change) = change {
+            self.notify(
+                "textDocument/didChange",
+                Json::obj(vec![
+                    (
+                        "textDocument",
+                        Json::obj(vec![
+                            ("uri", Json::Str(uri.into())),
+                            ("version", Json::Num(version as f64)),
+                        ]),
+                    ),
+                    ("contentChanges", Json::Array(vec![change.to_json()])),
+                ]),
+            )?;
+        }
+        if let Some(doc) = self.open.get_mut(uri) {
+            doc.version = version;
+            doc.text = text.to_string();
+        }
+        Ok(sync_kind != SyncKind::None)
     }
 
     /// Version last sent to the server for an open document, if
@@ -2510,6 +3441,7 @@ impl LspClient {
         if !self.open.contains_key(uri) {
             return Ok(());
         }
+        self.require_initialized()?;
         let mut fields = vec![(
             "textDocument",
             Json::obj(vec![("uri", Json::Str(uri.into()))]),
@@ -2521,17 +3453,23 @@ impl LspClient {
     }
 
     pub fn did_close(&mut self, uri: &str) -> Result<(), String> {
-        if self.open.remove(uri).is_none() {
+        if !self.open.contains_key(uri) {
             return Ok(());
         }
-        self.diagnostics.remove(uri);
+        self.require_initialized()?;
+        // Notify before dropping local state, so a failed
+        // write can be retried instead of becoming a
+        // false-success no-op.
         self.notify(
             "textDocument/didClose",
             Json::obj(vec![(
                 "textDocument",
                 Json::obj(vec![("uri", Json::Str(uri.into()))]),
             )]),
-        )
+        )?;
+        self.open.remove(uri);
+        self.diagnostics.remove(uri);
+        Ok(())
     }
 
     pub fn is_open(&self, uri: &str) -> bool {
@@ -2554,6 +3492,7 @@ impl LspClient {
         position: Position,
         timeout: Duration,
     ) -> Result<Option<Hover>, String> {
+        self.require_offered("hoverProvider", "textDocument/hover")?;
         let result = self.call(
             "textDocument/hover",
             Self::position_params(uri, position),
@@ -2568,6 +3507,7 @@ impl LspClient {
         position: Position,
         timeout: Duration,
     ) -> Result<(Vec<CompletionItem>, bool), String> {
+        self.require_offered("completionProvider", "textDocument/completion")?;
         let result = self.call(
             "textDocument/completion",
             Self::position_params(uri, position),
@@ -2582,6 +3522,7 @@ impl LspClient {
         position: Position,
         timeout: Duration,
     ) -> Result<Vec<Location>, String> {
+        self.require_offered("definitionProvider", "textDocument/definition")?;
         let result = self.call(
             "textDocument/definition",
             Self::position_params(uri, position),
@@ -2604,7 +3545,58 @@ impl LspClient {
         }
     }
 
+    /// Gate for request methods: initialized, alive, and the
+    /// capability actually offered (static or dynamic). The
+    /// supports_* predicates alone relied on caller convention;
+    /// a server that never offered a method must not be asked,
+    /// and nothing goes out before initialize / after shutdown.
+    fn require_offered(&self, capability_key: &str, method: &str) -> Result<(), String> {
+        if !self.initialized {
+            return Err("language server not initialized".into());
+        }
+        if let Some(reason) = &self.dead {
+            return Err(format!("language server unavailable: {reason}"));
+        }
+        if !self.server_offers(capability_key, method) {
+            return Err(format!(
+                "language server does not offer {method}; not requested"
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_initialized(&self) -> Result<(), String> {
+        if !self.initialized {
+            return Err("language server not initialized".into());
+        }
+        if let Some(reason) = &self.dead {
+            return Err(format!("language server unavailable: {reason}"));
+        }
+        Ok(())
+    }
+
+    pub fn supports_hover(&self) -> bool {
+        self.initialized
+            && self.dead.is_none()
+            && self.server_offers("hoverProvider", "textDocument/hover")
+    }
+
+    pub fn supports_completion(&self) -> bool {
+        self.initialized
+            && self.dead.is_none()
+            && self.server_offers("completionProvider", "textDocument/completion")
+    }
+
+    pub fn supports_definition(&self) -> bool {
+        self.initialized
+            && self.dead.is_none()
+            && self.server_offers("definitionProvider", "textDocument/definition")
+    }
+
     pub fn supports_references(&self) -> bool {
+        if !self.initialized || self.dead.is_some() {
+            return false;
+        }
         self.server_offers("referencesProvider", "textDocument/references")
     }
 
@@ -2622,6 +3614,7 @@ impl LspClient {
         include_declaration: bool,
         timeout: Duration,
     ) -> Result<(Vec<Location>, bool), String> {
+        self.require_offered("referencesProvider", "textDocument/references")?;
         let mut params = Self::position_params(uri, position);
         if let Json::Object(fields) = &mut params {
             fields.push((
@@ -2633,14 +3626,18 @@ impl LspClient {
             ));
         }
         let result = self.call("textDocument/references", params, timeout)?;
+        let raw_count = result.as_array().map(<[Json]>::len).unwrap_or(0);
         let mut locations = parse_locations(&result);
         normalize_locations(&mut locations);
-        let truncated = locations.len() > MAX_REFERENCE_LOCATIONS;
+        let truncated = raw_count > MAX_REFERENCE_LOCATIONS;
         locations.truncate(MAX_REFERENCE_LOCATIONS);
         Ok((locations, truncated))
     }
 
     pub fn supports_rename(&self) -> bool {
+        if !self.initialized || self.dead.is_some() {
+            return false;
+        }
         self.server_offers("renameProvider", "textDocument/rename")
     }
 
@@ -2649,6 +3646,9 @@ impl LspClient {
     /// (or it dynamically registered prepareRename) — servers
     /// without it must not be asked.
     pub fn supports_prepare_rename(&self) -> bool {
+        if !self.initialized || self.dead.is_some() {
+            return false;
+        }
         if self.registered.contains("textDocument/prepareRename") {
             return true;
         }
@@ -2668,6 +3668,11 @@ impl LspClient {
         position: Position,
         timeout: Duration,
     ) -> Result<Option<PrepareRename>, String> {
+        if !self.supports_prepare_rename() {
+            return Err(
+                "language server does not offer textDocument/prepareRename; not requested".into(),
+            );
+        }
         let result = self.call(
             "textDocument/prepareRename",
             Self::position_params(uri, position),
@@ -2687,6 +3692,7 @@ impl LspClient {
         new_name: &str,
         timeout: Duration,
     ) -> Result<WorkspaceEdit, String> {
+        self.require_offered("renameProvider", "textDocument/rename")?;
         let mut params = Self::position_params(uri, position);
         if let Json::Object(fields) = &mut params {
             fields.push(("newName".into(), Json::Str(new_name.into())));
@@ -2696,10 +3702,16 @@ impl LspClient {
     }
 
     pub fn supports_formatting(&self) -> bool {
+        if !self.initialized || self.dead.is_some() {
+            return false;
+        }
         self.server_offers("documentFormattingProvider", "textDocument/formatting")
     }
 
     pub fn supports_range_formatting(&self) -> bool {
+        if !self.initialized || self.dead.is_some() {
+            return false;
+        }
         self.server_offers(
             "documentRangeFormattingProvider",
             "textDocument/rangeFormatting",
@@ -2714,6 +3726,7 @@ impl LspClient {
         options: FormattingOptions,
         timeout: Duration,
     ) -> Result<Vec<TextEdit>, String> {
+        self.require_offered("documentFormattingProvider", "textDocument/formatting")?;
         let params = Json::obj(vec![
             (
                 "textDocument",
@@ -2734,6 +3747,10 @@ impl LspClient {
         options: FormattingOptions,
         timeout: Duration,
     ) -> Result<Vec<TextEdit>, String> {
+        self.require_offered(
+            "documentRangeFormattingProvider",
+            "textDocument/rangeFormatting",
+        )?;
         let params = Json::obj(vec![
             (
                 "textDocument",
@@ -2746,6 +3763,9 @@ impl LspClient {
         parse_text_edits(&result)
     }
     pub fn supports_code_actions(&self) -> bool {
+        if !self.initialized || self.dead.is_some() {
+            return false;
+        }
         self.server_offers("codeActionProvider", "textDocument/codeAction")
     }
 
@@ -2760,6 +3780,7 @@ impl LspClient {
         diagnostics: &[Diagnostic],
         timeout: Duration,
     ) -> Result<CodeActions, String> {
+        self.require_offered("codeActionProvider", "textDocument/codeAction")?;
         let context_diags: Vec<Json> = diagnostics
             .iter()
             .filter(|d| d.range.start <= range.end && range.start <= d.range.end)
@@ -2804,6 +3825,9 @@ impl LspClient {
     }
 
     pub fn supports_execute_command(&self) -> bool {
+        if !self.initialized || self.dead.is_some() {
+            return false;
+        }
         self.server_offers("executeCommandProvider", "workspace/executeCommand")
     }
 
@@ -2817,6 +3841,42 @@ impl LspClient {
         command: &LspCommand,
         timeout: Duration,
     ) -> Result<(), String> {
+        self.require_initialized()?;
+        // Only commands the server declared (static provider
+        // options or a dynamic registration) may run. No
+        // declaration at all — absent provider, provider
+        // without a commands list, malformed commands — is
+        // not allow-all: absence was treated as permission
+        // and any command could be executed.
+        let declared: Option<HashSet<String>> =
+            if let Some(commands) = &self.dynamic_execute_commands {
+                Some(commands.clone())
+            } else if let Some(commands) = self
+                .capabilities
+                .get("executeCommandProvider")
+                .and_then(|provider| provider.get("commands"))
+                .and_then(Json::as_array)
+            {
+                Some(
+                    commands
+                        .iter()
+                        .filter_map(Json::as_str)
+                        .take(1024)
+                        .map(str::to_string)
+                        .collect(),
+                )
+            } else {
+                None
+            };
+        match declared {
+            Some(declared) if declared.contains(&command.command) => {}
+            _ => {
+                return Err(format!(
+                    "language server did not declare command {:?}; not executed",
+                    sanitize_display(&command.command, 128)
+                ));
+            }
+        }
         let params = Json::obj(vec![
             ("command", Json::Str(command.command.clone())),
             ("arguments", Json::Array(command.arguments.clone())),
@@ -2835,14 +3895,19 @@ impl LspClient {
             }
         }
         let provider = self.capabilities.get("semanticTokensProvider")?;
-        let full = provider.get("full")?;
-        if matches!(full, Json::Bool(false)) {
-            return None;
+        // `full` is `true` or an options object (`{delta}`):
+        // false/null/a string/0 do not offer full tokens.
+        match provider.get("full")? {
+            Json::Bool(true) | Json::Object(_) => {}
+            _ => return None,
         }
         semantic_legend(provider)
     }
 
     pub fn supports_semantic_tokens(&self) -> bool {
+        if !self.initialized || self.dead.is_some() {
+            return false;
+        }
         self.semantic_tokens_legend().is_some()
     }
 
@@ -2854,6 +3919,7 @@ impl LspClient {
         uri: &str,
         timeout: Duration,
     ) -> Result<Vec<crate::semantic_tokens::SemanticToken>, String> {
+        self.require_initialized()?;
         let (types, modifiers) = self
             .semantic_tokens_legend()
             .ok_or("language server does not offer semantic tokens")?;
@@ -2869,6 +3935,7 @@ impl LspClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::channel;
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -2882,11 +3949,9 @@ mod tests {
             Json::parse(r#""\ud83e\udd80""#).unwrap(),
             Json::Str("🦀".into())
         );
-        // Lone surrogate degrades to replacement char, not a panic.
-        assert_eq!(
-            Json::parse(r#""\ud83e x""#).unwrap(),
-            Json::Str("\u{FFFD} x".into())
-        );
+        // Lone surrogate is rejected (proof24), not degraded
+        // to a replacement char the server never sent.
+        assert!(Json::parse(r#""\ud83e x""#).is_err());
         for bad in ["{", "[1,]", "\"unterminated", "tru", "{\"a\":}", "01x", ""] {
             assert!(Json::parse(bad).is_err(), "should reject {bad:?}");
         }
@@ -3160,7 +4225,7 @@ mod tests {
         assert!(parse_hover(&Json::Null).is_none());
 
         let list = Json::parse(
-            r#"{"isIncomplete":true,"items":[{"label":"open","detail":"fn","textEdit":{"newText":"open()"}},{"label":"close","insertText":"close()"},{"label":"plain"}]}"#,
+            r#"{"isIncomplete":true,"items":[{"label":"open","detail":"fn","textEdit":{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":2}},"newText":"open()"}},{"label":"close","insertText":"close()"},{"label":"plain"}]}"#,
         )
         .unwrap();
         let (items, incomplete) = parse_completion(&list);
@@ -3573,6 +4638,10 @@ mod tests {
         let (mut client, written, tx) = test_client();
         let _seen = fake_server(written, tx, |method| {
             match method {
+            "initialize" => Json::parse(
+                r#"{"capabilities":{"hoverProvider":true,"completionProvider":{},"definitionProvider":true}}"#,
+            )
+            .unwrap(),
             "textDocument/hover" => {
                 Json::parse(r#"{"contents":{"kind":"plaintext","value":"fn open()"}}"#).unwrap()
             }
@@ -3586,6 +4655,7 @@ mod tests {
             _ => Json::Null,
         }
         });
+        client.initialize(None, Duration::from_secs(5)).unwrap();
         let pos = Position {
             line: 0,
             character: 3,
@@ -3606,6 +4676,8 @@ mod tests {
 
         // A server that never answers times out and gets cancelled.
         let (mut silent, written, _tx) = test_client();
+        silent.initialized = true;
+        silent.capabilities = Json::parse(r#"{"hoverProvider":true}"#).unwrap();
         let err = silent
             .hover("file:///a.rs", pos, Duration::from_millis(60))
             .unwrap_err();
@@ -3817,6 +4889,7 @@ mod tests {
         // No static provider: dynamic registration offers it,
         // unregister withdraws it again.
         let (mut dyn_client, _written, dyn_tx) = test_client();
+        dyn_client.initialized = true;
         assert!(!dyn_client.supports_formatting());
         dyn_tx
             .send(Ok(Json::parse(
@@ -3949,6 +5022,7 @@ mod tests {
         // No static provider: dynamic registration offers it,
         // unregister withdraws it again.
         let (mut dyn_client, _written, dyn_tx) = test_client();
+        dyn_client.initialized = true;
         assert!(!dyn_client.supports_references());
         dyn_tx
             .send(Ok(Json::parse(
@@ -4168,6 +5242,7 @@ mod tests {
 
         // Dynamic registration offers rename, unregister withdraws.
         let (mut dyn_client, _w, dyn_tx) = test_client();
+        dyn_client.initialized = true;
         assert!(!dyn_client.supports_rename());
         dyn_tx
             .send(Ok(Json::parse(
@@ -4417,5 +5492,864 @@ mod tests {
         let tokens = client.semantic_tokens(uri, Duration::from_secs(5)).unwrap();
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].type_name(), "keyword");
+    }
+    #[test]
+    fn proof8_execute_command_requires_declared_commands() {
+        // A server that never declared executeCommandProvider
+        // (or declared it without a commands list) could still
+        // get any command executed: absence of a declaration
+        // was treated as allow-all.
+        for caps in [
+            r#"{}"#,
+            r#"{"executeCommandProvider":{}}"#,
+            r#"{"executeCommandProvider":true}"#,
+            r#"{"executeCommandProvider":{"commands":"fix.all"}}"#,
+        ] {
+            let (mut client, written, tx) = test_client();
+            let caps = caps.to_string();
+            let caps_reply = caps.clone();
+            let seen = fake_server(written.clone(), tx, move |method| match method {
+                "initialize" => {
+                    Json::parse(&format!(r#"{{"capabilities":{caps_reply}}}"#)).unwrap()
+                }
+                _ => Json::Null,
+            });
+            client.initialize(None, Duration::from_secs(5)).unwrap();
+            let command = LspCommand {
+                title: "Fix".into(),
+                command: "fix.all".into(),
+                arguments: Vec::new(),
+            };
+            assert!(
+                client
+                    .execute_command(&command, Duration::from_secs(5))
+                    .is_err(),
+                "caps {caps} must not execute"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(
+                !seen.lock().unwrap().iter().any(|m| {
+                    m.get("method").and_then(Json::as_str) == Some("workspace/executeCommand")
+                }),
+                "caps {caps}: command was sent to the server"
+            );
+        }
+        // Dynamic registration without a commands list is not
+        // a declaration either.
+        let (mut client, written, tx) = test_client();
+        let seen = fake_server(written.clone(), tx.clone(), |method| match method {
+            "initialize" => Json::parse(r#"{"capabilities":{}}"#).unwrap(),
+            _ => Json::Null,
+        });
+        client.initialize(None, Duration::from_secs(5)).unwrap();
+        tx.send(Ok(Json::parse(
+            r#"{"jsonrpc":"2.0","id":99,"method":"client/registerCapability",
+                "params":{"registrations":[{"id":"1",
+                  "method":"workspace/executeCommand",
+                  "registerOptions":{}}]}}"#,
+        )
+        .unwrap()))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        client.poll();
+        let command = LspCommand {
+            title: "Fix".into(),
+            command: "fix.all".into(),
+            arguments: Vec::new(),
+        };
+        assert!(client
+            .execute_command(&command, Duration::from_secs(5))
+            .is_err());
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!seen.lock().unwrap().iter().any(|m| {
+            m.get("method").and_then(Json::as_str) == Some("workspace/executeCommand")
+        }));
+    }
+
+    #[test]
+    fn proof8_workspace_edit_version_mixing_and_did_change_retry() {
+        // Unversioned `changes` merged with a versioned
+        // documentChanges entry reported the version as if it
+        // covered every edit.
+        let edit = Json::parse(
+            r#"{"changes":{"file:///a.rs":[{"range":{"start":{"line":0,"character":0},
+              "end":{"line":0,"character":1}},"newText":"x"}]},
+              "documentChanges":[{"textDocument":{"uri":"file:///a.rs","version":999},
+              "edits":[]}]}"#,
+        )
+        .unwrap();
+        let edit = parse_workspace_edit(&edit).unwrap();
+        assert_eq!(edit.version_for("file:///a.rs"), Some(None));
+        // Versioned + unversioned documentChanges for one URI:
+        // unknown wins, never upgrades to the known version.
+        let edit = Json::parse(
+            r#"{"documentChanges":[
+              {"textDocument":{"uri":"file:///a.rs","version":null},
+               "edits":[{"range":{"start":{"line":0,"character":0},
+                 "end":{"line":0,"character":1}},"newText":"x"}]},
+              {"textDocument":{"uri":"file:///a.rs","version":999},
+               "edits":[{"range":{"start":{"line":0,"character":0},
+                 "end":{"line":0,"character":1}},"newText":"y"}]}]}"#,
+        )
+        .unwrap();
+        let edit = parse_workspace_edit(&edit).unwrap();
+        assert_eq!(edit.version_for("file:///a.rs"), Some(None));
+        // did_change mutated local text/version before notify:
+        // a failed write then a retry reported "unchanged" and
+        // the change was never sent. did_close likewise.
+        struct ToggleWriter(std::sync::Arc<std::sync::Mutex<bool>>);
+        impl Write for ToggleWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if *self.0.lock().unwrap() {
+                    Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "down"))
+                } else {
+                    Ok(buf.len())
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let failing = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let (_tx, rx) = channel();
+        let mut client = LspClient::from_transport(Box::new(ToggleWriter(failing.clone())), rx);
+        client.initialized = true;
+        let uri = "file:///a.rs";
+        client.did_open(uri, Language::Rust, "one").unwrap();
+        *failing.lock().unwrap() = true;
+        assert!(client.did_change(uri, "two").is_err());
+        assert_eq!(client.document_version(uri), Some(1));
+        *failing.lock().unwrap() = false;
+        assert_eq!(client.did_change(uri, "two"), Ok(true));
+        assert_eq!(client.document_version(uri), Some(2));
+        *failing.lock().unwrap() = true;
+        assert!(client.did_close(uri).is_err());
+        assert!(client.is_open(uri));
+        *failing.lock().unwrap() = false;
+        client.did_close(uri).unwrap();
+        assert!(!client.is_open(uri));
+    }
+    #[test]
+    fn proof10_diagnostics_aggregate_cap() {
+        // Caps were per-URI count x URI count x message size
+        // with no aggregate: 512 URIs x 4096 diagnostics of
+        // ~4k chars retained gigabytes from one server.
+        let (mut client, _written, _tx) = test_client();
+        let diag = Json::parse(
+            r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"severity":1,"message":"m"}"#,
+        )
+        .unwrap();
+        for u in 0..64 {
+            let params = Json::obj(vec![
+                ("uri", Json::Str(format!("file:///f{u}.rs"))),
+                ("diagnostics", Json::Array(vec![diag.clone(); 4096])),
+            ]);
+            client.handle_notification("textDocument/publishDiagnostics", &params);
+        }
+        let total: usize = client.diagnostics.values().map(Vec::len).sum();
+        assert!(
+            total <= MAX_TOTAL_DIAGNOSTICS,
+            "retained {total} diagnostics"
+        );
+    }
+
+    #[test]
+    fn proof10_position_encoding_and_capability_gates() {
+        // A server selecting an encoding we never offered
+        // (utf-8) was accepted, after which every position was
+        // computed in UTF-16 against a UTF-8 server.
+        let (mut client, written, tx) = test_client();
+        let _seen = fake_server(written.clone(), tx, |method| match method {
+            "initialize" => {
+                Json::parse(r#"{"capabilities":{"positionEncoding":"utf-8","hoverProvider":true}}"#)
+                    .unwrap()
+            }
+            _ => Json::Null,
+        });
+        assert!(
+            client.initialize(None, Duration::from_secs(5)).is_err(),
+            "utf-8 positionEncoding accepted"
+        );
+        assert!(!client.is_initialized());
+
+        // Requests for capabilities the server never offered
+        // (and any request before initialize) must not be sent.
+        let (mut client2, written2, tx2) = test_client();
+        let pos = Position {
+            line: 0,
+            character: 0,
+        };
+        assert!(client2
+            .hover("file:///a.rs", pos, Duration::from_millis(50))
+            .is_err());
+        assert!(written2.lock().unwrap().is_empty());
+        let _seen2 = fake_server(written2.clone(), tx2, |method| match method {
+            "initialize" => Json::parse(r#"{"capabilities":{"hoverProvider":true}}"#).unwrap(),
+            _ => Json::Null,
+        });
+        client2.initialize(None, Duration::from_secs(5)).unwrap();
+        let before = written2.lock().unwrap().len();
+        assert!(client2
+            .rename("file:///a.rs", pos, "x", Duration::from_millis(50))
+            .is_err());
+        assert!(client2
+            .formatting(
+                "file:///a.rs",
+                FormattingOptions {
+                    tab_size: 4,
+                    insert_spaces: true,
+                },
+                Duration::from_millis(50)
+            )
+            .is_err());
+        assert_eq!(
+            written2.lock().unwrap().len(),
+            before,
+            "unoffered request was sent"
+        );
+        // Second initialize is a protocol error, not a
+        // capability overwrite.
+        assert!(client2.initialize(None, Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn proof10_completion_insert_fallback_matches_display() {
+        // The label was sanitised for display but the insert
+        // fallback used the raw label, so a bidi/format-spoofed
+        // label inserted exactly the characters the UI hid.
+        let result = Json::parse(r#"[{"label":"safe\u202eevil\ue0041"}]"#).unwrap();
+        let (items, _) = parse_completion(&result);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].insert_text, items[0].label);
+        assert!(!items[0]
+            .insert_text
+            .chars()
+            .any(crate::unicode_audit::is_display_hostile));
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    fn parse(s: &str) -> Json {
+        Json::parse(s).unwrap()
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            // xorshift64*: deterministic seeded corpus.
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    #[test]
+    fn proof_disabled_action_without_reason_stays_disabled() {
+        // A server-disabled action must never become runnable
+        // just because its reason is missing/malformed/empty.
+        for disabled in [
+            r#"{}"#,
+            r#"{"reason":123}"#,
+            r#"{"reason":""}"#,
+            r#"{"reason":"\u0001\u202e"}"#,
+            r#""yes""#,
+            "true",
+            "[]",
+        ] {
+            let result = parse(&format!(
+                r#"[{{"title":"Fix","disabled":{disabled},"edit":{{"changes":{{}}}}}}]"#
+            ));
+            let actions = parse_code_actions(&result).unwrap();
+            assert_eq!(actions.actions.len(), 1, "{disabled}");
+            let reason = actions.actions[0]
+                .disabled_reason
+                .as_deref()
+                .unwrap_or_else(|| panic!("disabled={disabled} became runnable"));
+            assert!(!reason.trim().is_empty(), "{disabled}");
+        }
+        // Explicit null / absent is not disabled.
+        for extra in [r#","disabled":null"#, ""] {
+            let result = parse(&format!(r#"[{{"title":"Fix"{extra}}}]"#));
+            let actions = parse_code_actions(&result).unwrap();
+            assert_eq!(actions.actions[0].disabled_reason, None);
+        }
+    }
+
+    #[test]
+    fn proof_malformed_command_is_not_silently_dropped() {
+        // Edit+command is one action: dropping a malformed
+        // command and applying only the edit is a partial
+        // execution the server never asked for.
+        let many_args = vec!["0"; 2000].join(",");
+        for command in [
+            r#"{"title":"x","command":""}"#.to_string(),
+            r#"{"title":"x"}"#.to_string(),
+            r#"{"title":"x","command":"run\nrm"}"#.to_string(),
+            r#"{"title":"x","command":"run","arguments":{"a":1}}"#.to_string(),
+            format!(r#"{{"title":"x","command":"run","arguments":[{many_args}]}}"#),
+            r#""run""#.to_string(),
+            "42".to_string(),
+        ] {
+            let result = parse(&format!(
+                r#"[{{"title":"Fix","edit":{{"changes":{{}}}},"command":{command}}}]"#
+            ));
+            let actions = parse_code_actions(&result).unwrap();
+            assert!(actions.actions.is_empty(), "command {command} kept");
+            assert_eq!(actions.skipped, 1);
+        }
+        // A well-formed command still parses, arguments intact.
+        let result = parse(
+            r#"[{"title":"Fix","command":{"title":"x","command":"run","arguments":[1,"é"]}}]"#,
+        );
+        let actions = parse_code_actions(&result).unwrap();
+        assert_eq!(actions.actions[0].command.as_ref().unwrap().command, "run");
+    }
+
+    #[test]
+    fn proof_code_action_aggregate_edit_budget() {
+        // Each action is under the per-edit cap, but retaining
+        // all of them multiplies allocation without bound.
+        let big = "x".repeat(9 * 1024 * 1024);
+        let action = |big: &str| {
+            Json::obj(vec![
+                ("title", Json::Str("Fix".into())),
+                (
+                    "edit",
+                    Json::obj(vec![(
+                        "changes",
+                        Json::Object(vec![(
+                            "file:///a.rs".into(),
+                            Json::Array(vec![Json::obj(vec![
+                                (
+                                    "range",
+                                    Json::obj(vec![
+                                        (
+                                            "start",
+                                            Json::obj(vec![
+                                                ("line", Json::Num(0.0)),
+                                                ("character", Json::Num(0.0)),
+                                            ]),
+                                        ),
+                                        (
+                                            "end",
+                                            Json::obj(vec![
+                                                ("line", Json::Num(0.0)),
+                                                ("character", Json::Num(0.0)),
+                                            ]),
+                                        ),
+                                    ]),
+                                ),
+                                ("newText", Json::Str(big.to_string())),
+                            ])]),
+                        )]),
+                    )]),
+                ),
+            ])
+        };
+        let result = Json::Array(vec![action(&big), action(&big), action(&big)]);
+        let actions = parse_code_actions(&result).unwrap();
+        assert_eq!(actions.actions.len(), 1);
+        assert_eq!(actions.skipped, 2);
+    }
+
+    #[test]
+    fn proof_semantic_tokens_reject_overlap_and_overflow() {
+        let types = vec!["keyword".to_string()];
+        let mods: Vec<String> = Vec::new();
+        let data = |vals: &[u32]| {
+            Json::obj(vec![(
+                "data",
+                Json::Array(vals.iter().map(|v| Json::Num(*v as f64)).collect()),
+            )])
+        };
+        // Second token starts inside the first.
+        assert!(
+            parse_semantic_tokens(&data(&[0, 0, 5, 0, 0, 0, 3, 1, 0, 0]), &types, &mods).is_err()
+        );
+        // col + len overflows u32 (end_col saturating hid it).
+        assert!(parse_semantic_tokens(&data(&[0, u32::MAX - 1, 10, 0, 0]), &types, &mods).is_err());
+        // Adjacent tokens are fine.
+        let ok =
+            parse_semantic_tokens(&data(&[0, 0, 5, 0, 0, 0, 5, 1, 0, 0]), &types, &mods).unwrap();
+        assert_eq!(ok.len(), 2);
+        // Oversize legend is refused, not scanned per token.
+        let big_legend: Vec<String> = (0..65).map(|i| format!("t{i}")).collect();
+        assert!(parse_semantic_tokens(&data(&[0, 0, 1, 0, 0]), &big_legend, &mods).is_err());
+        assert!(parse_semantic_tokens(&data(&[0, 0, 1, 0, 0]), &types, &big_legend).is_err());
+    }
+
+    #[test]
+    fn proof_apply_edits_caps_and_many_lines() {
+        // Replacement total is capped even when the caller
+        // bypasses the JSON parsers.
+        let edit = TextEdit {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: 0,
+                },
+            },
+            new_text: "x".repeat(17 * 1024 * 1024),
+        };
+        assert!(apply_text_edits("a", &[edit]).is_err());
+        let many: Vec<TextEdit> = (0..100_001)
+            .map(|_| TextEdit {
+                range: Range {
+                    start: Position {
+                        line: 0,
+                        character: 0,
+                    },
+                    end: Position {
+                        line: 0,
+                        character: 0,
+                    },
+                },
+                new_text: String::new(),
+            })
+            .collect();
+        assert!(apply_text_edits("a", &many).is_err());
+        // Many edits across many lines resolve correctly
+        // (line-indexed, not a rescan per edit).
+        let text: String = (0..2000).map(|i| format!("line{i} é🦀\n")).collect();
+        let edits: Vec<TextEdit> = (0..2000)
+            .map(|i| TextEdit {
+                range: Range {
+                    start: Position {
+                        line: i,
+                        character: 0,
+                    },
+                    end: Position {
+                        line: i,
+                        character: 4,
+                    },
+                },
+                new_text: "LINE".into(),
+            })
+            .collect();
+        let out = apply_text_edits(&text, &edits).unwrap();
+        assert!(out.starts_with("LINE0 é🦀\nLINE1 é🦀\n"));
+        assert!(out.ends_with("LINE1999 é🦀\n"));
+        assert_eq!(out.matches("LINE").count(), 2000);
+    }
+
+    #[test]
+    fn proof_framing_rejects_ambiguous_headers() {
+        // Duplicate/conflicting Content-Length is a smuggling
+        // shape; garbage header lines are not ignored.
+        for raw in [
+            &b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}"[..],
+            b"Content-Length: 2\r\nContent-Length: 99\r\n\r\n{}",
+            b"garbage-line\r\nContent-Length: 2\r\n\r\n{}",
+            b"Content-Length: +2\r\n\r\n{}",
+            b"Content-Length: 2x\r\n\r\n{}",
+            b"Content-Length:\r\n\r\n{}",
+        ] {
+            let mut decoder = FrameDecoder::new();
+            assert!(
+                decoder.push(raw).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        // Many small frames in one chunk all decode (and the
+        // decoder does not memmove the tail per frame).
+        let msg = Json::obj(vec![("id", Json::Num(1.0))]);
+        let frame = encode_frame(&msg);
+        let mut chunk = Vec::new();
+        for _ in 0..2000 {
+            chunk.extend_from_slice(&frame);
+        }
+        let mut decoder = FrameDecoder::new();
+        assert_eq!(decoder.push(&chunk).unwrap().len(), 2000);
+    }
+
+    #[test]
+    fn proof_json_number_grammar_and_nonfinite() {
+        for bad in [
+            "01", "-01", "1.", "-.5", ".5", "+1", "1e", "1e+", "1e999", "-1e999", "00", "-", "1.e3",
+        ] {
+            assert!(Json::parse(bad).is_err(), "{bad} accepted");
+            assert!(
+                Json::parse(&format!("[{bad}]")).is_err(),
+                "[{bad}] accepted"
+            );
+        }
+        for good in [
+            "0",
+            "-0",
+            "1e308",
+            "1.5e-3",
+            "-12.25E+2",
+            "9007199254740991",
+        ] {
+            assert!(Json::parse(good).is_ok(), "{good} rejected");
+        }
+        // Serializing a non-finite number must stay valid JSON
+        // (arguments are echoed back to the server verbatim).
+        assert_eq!(Json::Num(f64::INFINITY).to_string_compact(), "null");
+        assert_eq!(Json::Num(f64::NAN).to_string_compact(), "null");
+        // as_i64 does not truncate fractions or overflow.
+        assert_eq!(Json::Num(1.5).as_i64(), None);
+        assert_eq!(Json::Num(9.3e18).as_i64(), None);
+        assert_eq!(Json::Num(-3.0).as_i64(), Some(-3));
+        // Exactly 2^63 is out of range (it would saturate to
+        // i64::MAX); the largest f64 below it still converts.
+        assert_eq!(Json::Num(-(i64::MIN as f64)).as_i64(), None);
+        assert_eq!(
+            Json::Num(-(i64::MIN as f64) - 1024.0).as_i64(),
+            Some(i64::MAX - 1023)
+        );
+        assert_eq!(Json::Num(i64::MIN as f64).as_i64(), Some(i64::MIN));
+    }
+
+    #[test]
+    fn proof_server_text_sanitisation_covers_bidi_and_zero_width() {
+        let title = "Fix\u{202e}evil\u{200b}\u{2060}\u{feff}\u{061c}\u{200e}\u{2066}x";
+        let result = Json::Array(vec![Json::obj(vec![("title", Json::Str(title.into()))])]);
+        let actions = parse_code_actions(&result).unwrap();
+        let shown = &actions.actions[0].title;
+        for c in [
+            '\u{202e}', '\u{200b}', '\u{2060}', '\u{feff}', '\u{061c}', '\u{200e}', '\u{2066}',
+        ] {
+            assert!(!shown.contains(c), "{c:?} survived in {shown:?}");
+        }
+    }
+
+    #[test]
+    fn proof_completion_location_hover_caps() {
+        let items: Vec<Json> = (0..5000)
+            .map(|i| {
+                Json::obj(vec![
+                    ("label", Json::Str(format!("item{i}"))),
+                    ("insertText", Json::Str("x".into())),
+                ])
+            })
+            .collect();
+        let (parsed, _) = parse_completion(&Json::Array(items));
+        assert!(parsed.len() <= 4096, "{}", parsed.len());
+        // Oversize insert text skips the item rather than
+        // truncating into different code; labels are capped.
+        let result = Json::Array(vec![
+            Json::obj(vec![
+                ("label", Json::Str("big".into())),
+                ("insertText", Json::Str("x".repeat(100_000))),
+            ]),
+            Json::obj(vec![("label", Json::Str("y".repeat(5000)))]),
+        ]);
+        let (parsed, _) = parse_completion(&result);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].label.chars().count() <= 512);
+
+        let locations: Vec<Json> = (0..20_000)
+            .map(|i| {
+                parse(&format!(
+                    r#"{{"uri":"file:///a.rs","range":{{"start":{{"line":{i},"character":0}},"end":{{"line":{i},"character":1}}}}}}"#
+                ))
+            })
+            .collect();
+        assert!(parse_locations(&Json::Array(locations)).len() <= MAX_REFERENCE_LOCATIONS);
+        // Reversed ranges and absurd URIs are dropped.
+        let bad = parse(
+            r#"[{"uri":"file:///a.rs","range":{"start":{"line":2,"character":0},"end":{"line":1,"character":0}}}]"#,
+        );
+        assert!(parse_locations(&bad).is_empty());
+
+        let hover = Json::obj(vec![(
+            "contents",
+            Json::Str(format!("a\u{1b}[31m\u{202e}b\n{}", "x".repeat(200_000))),
+        )]);
+        let hover = parse_hover(&hover).unwrap();
+        assert!(hover.text.len() <= 70_000, "{}", hover.text.len());
+        assert!(!hover.text.contains('\u{1b}'));
+        assert!(!hover.text.contains('\u{202e}'));
+        assert!(hover.text.contains('\n'));
+
+        let prep = parse_prepare_rename(&Json::obj(vec![
+            (
+                "range",
+                parse(r#"{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}"#),
+            ),
+            ("placeholder", Json::Str("z\n".repeat(5000))),
+        ]))
+        .unwrap()
+        .unwrap();
+        let placeholder = prep.placeholder.unwrap();
+        assert!(placeholder.chars().count() <= 256);
+        assert!(!placeholder.contains('\n'));
+    }
+
+    #[test]
+    fn proof_diagnostic_fields_capped() {
+        let diag = Diagnostic::from_json(&Json::obj(vec![
+            (
+                "range",
+                parse(r#"{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}"#),
+            ),
+            (
+                "message",
+                Json::Str(format!("\u{202e}{}", "m".repeat(100_000))),
+            ),
+            ("code", Json::Str("c".repeat(5000))),
+            ("source", Json::Str("s".repeat(5000))),
+        ]))
+        .unwrap();
+        assert!(diag.message.chars().count() <= 4096);
+        assert!(!diag.message.contains('\u{202e}'));
+        assert!(diag.code.unwrap().chars().count() <= 256);
+        assert!(diag.source.unwrap().chars().count() <= 256);
+    }
+
+    #[test]
+    fn proof_unsolicited_responses_and_poll_flood() {
+        let (_tx, rx) = channel();
+        let mut client = LspClient::from_transport(Box::new(Vec::new()), rx);
+        // Unsolicited / duplicate / fractional-id responses are
+        // not stored forever.
+        for raw in [
+            r#"{"jsonrpc":"2.0","id":999,"result":{"x":1}}"#,
+            r#"{"jsonrpc":"2.0","id":1.5,"result":1}"#,
+            r#"{"jsonrpc":"2.0","id":7,"error":null,"result":2}"#,
+        ] {
+            client.handle(parse(raw));
+        }
+        assert!(client.responses.is_empty(), "{:?}", client.responses);
+        // A flood of notifications yields bounded poll batches.
+        let (tx, rx) = channel();
+        let mut client = LspClient::from_transport(Box::new(Vec::new()), rx);
+        for i in 0..5000 {
+            tx.send(Ok(parse(&format!(
+                r#"{{"jsonrpc":"2.0","method":"window/logMessage","params":{{"type":3,"message":"m{i}"}}}}"#
+            ))))
+            .unwrap();
+        }
+        let first = client.poll();
+        assert!(first.len() <= 1024, "{}", first.len());
+        assert!(!client.poll().is_empty());
+    }
+
+    #[test]
+    fn proof_configuration_items_capped() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Shared(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let (_tx, rx) = channel();
+        let mut client = LspClient::from_transport(Box::new(Shared(sink.clone())), rx);
+        let items = Json::Array(vec![Json::Null; 5000]);
+        client.answer_server_request(
+            Json::Num(3.0),
+            "workspace/configuration",
+            &Json::obj(vec![("items", items)]),
+        );
+        let sent = sink.lock().unwrap().clone();
+        assert!(sent.len() < 1000, "reply was {} bytes", sent.len());
+        assert!(String::from_utf8_lossy(&sent).contains("error"));
+    }
+
+    #[test]
+    fn proof_seeded_json_mutations_never_panic_and_round_trip() {
+        let seeds = [
+            r#"{"jsonrpc":"2.0","id":1,"result":[{"title":"Fix é🦀","edit":{"changes":{"file:///a.rs":[{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}},"newText":"x\ny"}]}}}]}"#,
+            r#"{"data":[0,0,5,15,0,1,2,3,8,1]}"#,
+            r#"[1,-2.5e2,true,null,"x\né😀",{"a":[[]]}]"#,
+        ];
+        let mut rng = Rng(0xC0FF_EE12_3456_789A);
+        for seed in seeds {
+            for _ in 0..600 {
+                let mut bytes = seed.as_bytes().to_vec();
+                for _ in 0..1 + rng.below(6) {
+                    let at = rng.below(bytes.len());
+                    match rng.below(3) {
+                        0 => bytes[at] = b"{}[]\",:0123456789.eE+-truefalsn\\ \t"[rng.below(32)],
+                        1 => bytes.insert(at, b'9'),
+                        _ => {
+                            bytes.remove(at);
+                        }
+                    }
+                }
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
+                if let Ok(value) = Json::parse(text) {
+                    // Whatever parsed must serialize to valid
+                    // JSON that parses again to an equal value.
+                    let again = Json::parse(&value.to_string_compact()).unwrap();
+                    assert_eq!(again, value);
+                    // Parsers over arbitrary shapes never panic.
+                    let _ = parse_code_actions(&value);
+                    let _ = parse_completion(&value);
+                    let _ = parse_locations(&value);
+                    let _ = parse_hover(&value);
+                    let _ = parse_workspace_edit(&value);
+                    let _ = parse_semantic_tokens(
+                        &value,
+                        &["keyword".to_string()],
+                        &["declaration".to_string()],
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn proof_seeded_semantic_wire_invariants() {
+        let types: Vec<String> = ["keyword", "variable", "customThing", "string"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mods: Vec<String> = ["declaration", "bogus", "readonly"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut rng = Rng(0x5EED_0001);
+        for _ in 0..300 {
+            let n = rng.below(40);
+            let mut vals = Vec::new();
+            for _ in 0..n * 5 {
+                vals.push(match rng.below(8) {
+                    0 => u32::MAX,
+                    1 => 0,
+                    _ => rng.below(20) as u32,
+                });
+            }
+            let result = Json::obj(vec![(
+                "data",
+                Json::Array(vals.iter().map(|v| Json::Num(*v as f64)).collect()),
+            )]);
+            if let Ok(tokens) = parse_semantic_tokens(&result, &types, &mods) {
+                for pair in tokens.windows(2) {
+                    assert!(
+                        pair[1].line > pair[0].line || pair[1].col >= pair[0].col + pair[0].len,
+                        "overlap {pair:?}"
+                    );
+                }
+                for t in &tokens {
+                    assert!(t.len > 0);
+                    assert!(t.col.checked_add(t.len).is_some());
+                    assert_ne!(t.type_name(), "unknown");
+                }
+            }
+        }
+    }
+    #[test]
+    fn proof7b_uri_authority_and_edit_extremes() {
+        assert_eq!(path_for_uri("file://evil/path"), None);
+        assert_eq!(path_for_uri("file://localhostevil/path"), None);
+        assert_eq!(
+            path_for_uri("file://localhost/home/u").unwrap(),
+            PathBuf::from("/home/u")
+        );
+        assert_eq!(
+            path_for_uri("file:///home/u").unwrap(),
+            PathBuf::from("/home/u")
+        );
+        let bad = TextEdit {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: u32::MAX,
+                },
+                end: Position {
+                    line: 0,
+                    character: u32::MAX,
+                },
+            },
+            new_text: "x".into(),
+        };
+        assert!(apply_text_edits("abc", &[bad]).is_err());
+        // Many inserts on one long line resolve in one pass.
+        let text = "a".repeat(50_000);
+        let edits: Vec<TextEdit> = (0..50_000u32)
+            .map(|c| TextEdit {
+                range: Range {
+                    start: Position {
+                        line: 0,
+                        character: c,
+                    },
+                    end: Position {
+                        line: 0,
+                        character: c,
+                    },
+                },
+                new_text: "b".into(),
+            })
+            .collect();
+        let out = apply_text_edits(&text, &edits).unwrap();
+        assert_eq!(out.len(), 100_000);
+        assert!(out.starts_with("babab"));
+    }
+
+    #[test]
+    fn proof7b_deep_json_traits() {
+        let mut v = Json::Null;
+        for _ in 0..100_000 {
+            v = Json::Array(vec![v]);
+        }
+        let cloned = v.clone();
+        assert!(cloned == v);
+        assert!(format!("{v:?}").contains('\u{2026}'));
+        assert!(v.to_string_compact().starts_with("[[["));
+        drop(cloned);
+        drop(v);
+    }
+    #[test]
+    fn proof9_display_sanitizer_canonical_format_set() {
+        let title = "Fix\u{e0041}\u{206a}\u{13430}\u{00ad}\u{180e}\u{fff9}\u{fdd0}\u{2065}x";
+        let shown = sanitize_display(title, 100);
+        assert!(
+            shown.starts_with("Fix") && shown.ends_with('x'),
+            "{shown:?}"
+        );
+        assert!(
+            !shown.chars().any(crate::unicode_audit::is_display_hostile),
+            "{shown:?}"
+        );
+        assert_eq!(sanitize_multiline("a\u{e0080}b\nc", 100), "a b\nc");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn proof14_file_uri_roundtrips_unix_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        for path in [
+            PathBuf::from("/tmp/a\\b"),
+            PathBuf::from("/c:/tmp"),
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/bad\xff.txt")),
+        ] {
+            let uri = uri_for_path(&path);
+            assert_eq!(path_for_uri(&uri), Some(path), "uri {uri}");
+        }
+        // A literal Windows drive URI still strips the slash.
+        assert_eq!(
+            path_for_uri("file:///C:/Users/u/a%20b.rs"),
+            Some(PathBuf::from("C:/Users/u/a b.rs"))
+        );
     }
 }

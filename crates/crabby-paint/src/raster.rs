@@ -57,16 +57,12 @@ pub const MAX_RASTER_RADIUS: f32 = 8_192.0;
 /// Most vertices one polygon / polyline input may carry.
 pub const MAX_RASTER_VERTICES: usize = 65_536;
 
-fn clamp_coord(v: i32) -> i32 {
-    v.clamp(-MAX_RASTER_COORD, MAX_RASTER_COORD)
+fn coord_ok(v: i32) -> bool {
+    (-MAX_RASTER_COORD..=MAX_RASTER_COORD).contains(&v)
 }
 
-fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback
-    }
+fn fcoord_ok(v: f32) -> bool {
+    v.is_finite() && v.abs() <= MAX_RASTER_COORD as f32
 }
 
 /// One coverage sample: pixel `(x, y)` covered `coverage`
@@ -79,12 +75,11 @@ pub type CoveragePoint = (i32, i32, f32);
 /// coordinate clamp and output cap); consecutive points are
 /// 8-connected.
 pub fn bresenham_line(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
-    let (x0, y0, x1, y1) = (
-        clamp_coord(x0),
-        clamp_coord(y0),
-        clamp_coord(x1),
-        clamp_coord(y1),
-    );
+    // Out-of-cap endpoints are refused, not clamped into
+    // a truncated segment reported as the line (proof18).
+    if ![x0, y0, x1, y1].iter().all(|&v| coord_ok(v)) {
+        return Vec::new();
+    }
     let dx = (x1 - x0).abs();
     let dy = -(y1 - y0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
@@ -117,12 +112,11 @@ pub fn bresenham_line(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
 /// Uses an Amanatides–Woo voxel traversal in `f64`, so it is
 /// exact for clamped coordinates.
 pub fn supercover_line(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
-    let (x0, y0, x1, y1) = (
-        clamp_coord(x0),
-        clamp_coord(y0),
-        clamp_coord(x1),
-        clamp_coord(y1),
-    );
+    // Out-of-cap endpoints are refused, not clamped into
+    // a truncated segment reported as the line (proof18).
+    if ![x0, y0, x1, y1].iter().all(|&v| coord_ok(v)) {
+        return Vec::new();
+    }
     let mut out = vec![(x0, y0)];
     if x0 == x1 && y0 == y1 {
         return out;
@@ -191,17 +185,17 @@ fn plot_wu(out: &mut Vec<CoveragePoint>, x: i32, y: i32, coverage: f32) {
 /// them with [`draw_coverage`] gives a smooth 1px line at
 /// any angle. Endpoints are float pixel-centre coordinates;
 /// non-finite endpoints yield an empty vec.
+/// True fractional part in `0..1` (Rust `fract()` keeps the
+/// sign, which broke Wu coverage below zero).
+fn frac(v: f32) -> f32 {
+    v - v.floor()
+}
+
 pub fn wu_line(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<CoveragePoint> {
-    if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+    if ![x0, y0, x1, y1].iter().all(|&v| fcoord_ok(v)) {
         return Vec::new();
     }
-    let lim = MAX_RASTER_COORD as f32;
-    let (mut x0, mut y0, mut x1, mut y1) = (
-        x0.clamp(-lim, lim),
-        y0.clamp(-lim, lim),
-        x1.clamp(-lim, lim),
-        y1.clamp(-lim, lim),
-    );
+    let (mut x0, mut y0, mut x1, mut y1) = (x0, y0, x1, y1);
     let steep = (y1 - y0).abs() > (x1 - x0).abs();
     if steep {
         std::mem::swap(&mut x0, &mut y0);
@@ -228,28 +222,28 @@ pub fn wu_line(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<CoveragePoint> {
     // First endpoint.
     let x_end = x0.round();
     let y_end = y0 + gradient * (x_end - x0);
-    let x_gap = 1.0 - (x0 + 0.5).fract().abs();
+    let x_gap = 1.0 - frac(x0 + 0.5);
     let x_pxl1 = x_end as i32;
     let y_pxl1 = y_end.floor() as i32;
-    emit(&mut out, x_pxl1, y_pxl1, (1.0 - y_end.fract()) * x_gap);
-    emit(&mut out, x_pxl1, y_pxl1 + 1, y_end.fract() * x_gap);
+    emit(&mut out, x_pxl1, y_pxl1, (1.0 - frac(y_end)) * x_gap);
+    emit(&mut out, x_pxl1, y_pxl1 + 1, frac(y_end) * x_gap);
     let mut inter_y = y_end + gradient;
     // Second endpoint coordinates (plotted after the loop).
     let x_end2 = x1.round();
     let y_end2 = y1 + gradient * (x_end2 - x1);
-    let x_gap2 = (x1 + 0.5).fract().abs();
+    let x_gap2 = frac(x1 + 0.5);
     let x_pxl2 = x_end2 as i32;
     let y_pxl2 = y_end2.floor() as i32;
     let mut x = x_pxl1 + 1;
     while x < x_pxl2 && out.len() < MAX_RASTER_POINTS {
         let y = inter_y.floor() as i32;
-        emit(&mut out, x, y, 1.0 - inter_y.fract());
-        emit(&mut out, x, y + 1, inter_y.fract());
+        emit(&mut out, x, y, 1.0 - frac(inter_y));
+        emit(&mut out, x, y + 1, frac(inter_y));
         inter_y += gradient;
         x += 1;
     }
-    emit(&mut out, x_pxl2, y_pxl2, (1.0 - y_end2.fract()) * x_gap2);
-    emit(&mut out, x_pxl2, y_pxl2 + 1, y_end2.fract() * x_gap2);
+    emit(&mut out, x_pxl2, y_pxl2, (1.0 - frac(y_end2)) * x_gap2);
+    emit(&mut out, x_pxl2, y_pxl2 + 1, frac(y_end2) * x_gap2);
     out
 }
 
@@ -258,8 +252,10 @@ pub fn wu_line(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<CoveragePoint> {
 /// de-duplicated and returned sorted by `(y, x)` so callers
 /// get a stable order. Radius 0 is the centre point.
 pub fn midpoint_circle(cx: i32, cy: i32, radius: i32) -> Vec<(i32, i32)> {
-    let (cx, cy) = (clamp_coord(cx), clamp_coord(cy));
-    let r = radius.clamp(0, MAX_RASTER_RADIUS as i32);
+    if !coord_ok(cx) || !coord_ok(cy) || !(0..=MAX_RASTER_RADIUS as i32).contains(&radius) {
+        return Vec::new();
+    }
+    let r = radius;
     let mut set = BTreeSet::new();
     let (mut x, mut y) = (r, 0i32);
     let mut err = 1 - r;
@@ -298,9 +294,15 @@ pub fn midpoint_circle(cx: i32, cy: i32, radius: i32) -> Vec<(i32, i32)> {
 /// A zero radius degenerates to the corresponding diameter
 /// segment; both zero is the centre point.
 pub fn midpoint_ellipse(cx: i32, cy: i32, rx: i32, ry: i32) -> Vec<(i32, i32)> {
-    let (cx, cy) = (clamp_coord(cx), clamp_coord(cy));
-    let rx = rx.clamp(0, MAX_RASTER_RADIUS as i32) as i64;
-    let ry = ry.clamp(0, MAX_RASTER_RADIUS as i32) as i64;
+    if !coord_ok(cx)
+        || !coord_ok(cy)
+        || !(0..=MAX_RASTER_RADIUS as i32).contains(&rx)
+        || !(0..=MAX_RASTER_RADIUS as i32).contains(&ry)
+    {
+        return Vec::new();
+    }
+    let rx = rx as i64;
+    let ry = ry as i64;
     let mut set = BTreeSet::new();
     if rx == 0 || ry == 0 {
         let (hx, hy) = (rx as i32, ry as i32);
@@ -378,19 +380,34 @@ pub fn midpoint_ellipse(cx: i32, cy: i32, rx: i32, ry: i32) -> Vec<(i32, i32)> {
 /// points are returned (not rounded) so callers can feed
 /// them to [`wu_line`] segment by segment.
 pub fn arc_points(cx: f32, cy: f32, radius: f32, start_deg: f32, end_deg: f32) -> Vec<(f32, f32)> {
-    if ![cx, cy, start_deg, end_deg].iter().all(|v| v.is_finite()) {
+    if !fcoord_ok(cx)
+        || !fcoord_ok(cy)
+        || !start_deg.is_finite()
+        || !end_deg.is_finite()
+        || !(0.0..=MAX_RASTER_RADIUS).contains(&radius)
+    {
         return Vec::new();
     }
-    let r = sane(radius, 0.0, MAX_RASTER_RADIUS, 0.0);
-    let lim = MAX_RASTER_COORD as f32;
-    let (cx, cy) = (cx.clamp(-lim, lim), cy.clamp(-lim, lim));
-    let sweep = (end_deg - start_deg).clamp(-360.0, 360.0);
+    let r = radius;
+    // Sweep past one turn is refused, not clamped; angles
+    // are normalised in f64 so huge finite degrees do not
+    // overflow to NaN points (proof18).
+    let sweep64 = end_deg as f64 - start_deg as f64;
+    if !sweep64.is_finite() || sweep64.abs() > 360.0 {
+        return Vec::new();
+    }
+    let sweep = sweep64 as f32;
+    let start_deg = (start_deg as f64).rem_euclid(360.0) as f32;
     if r <= 0.0 {
         return vec![(cx, cy)];
     }
     // Step whose sagitta r(1-cos(step/2)) <= 0.25.
     let cos_half = (1.0 - 0.25 / r).clamp(-1.0, 1.0);
     let step_deg = (2.0 * cos_half.acos()).to_degrees().max(0.05);
+    if sweep == 0.0 {
+        let ang = start_deg.to_radians();
+        return vec![(cx + r * ang.cos(), cy + r * ang.sin())];
+    }
     let steps = ((sweep.abs() / step_deg).ceil() as usize).clamp(1, MAX_RASTER_POINTS - 1);
     (0..=steps)
         .map(|i| {
@@ -450,17 +467,12 @@ pub fn thick_line(
     width: f32,
     cap: LineCap,
 ) -> Vec<CoveragePoint> {
-    if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+    if ![x0, y0, x1, y1].iter().all(|&v| fcoord_ok(v))
+        || !(0.25..=2.0 * MAX_RASTER_RADIUS).contains(&width)
+    {
         return Vec::new();
     }
-    let lim = MAX_RASTER_COORD as f32;
-    let (x0, y0, x1, y1) = (
-        x0.clamp(-lim, lim),
-        y0.clamp(-lim, lim),
-        x1.clamp(-lim, lim),
-        y1.clamp(-lim, lim),
-    );
-    let half = sane(width, 0.25, 2.0 * MAX_RASTER_RADIUS, 1.0) / 2.0;
+    let half = width / 2.0;
     let (dx, dy) = (x1 - x0, y1 - y0);
     let len = (dx * dx + dy * dy).sqrt();
     // Cap handling via the parameter range accepted along
@@ -487,14 +499,16 @@ pub fn thick_line(
     let len2 = sdx * sdx + sdy * sdy;
     let mut out = Vec::new();
     let mut scanned = 0usize;
-    'rows: for y in min_y..=max_y {
+    for y in min_y..=max_y {
         for x in min_x..=max_x {
             // Scan cap: a long thin diagonal has a huge
             // bounding box with few covered pixels; bound
             // the walk itself, not just the output.
             scanned += 1;
             if scanned > 16_777_216 {
-                break 'rows;
+                // Partial coverage is not the line: refuse
+                // whole instead of truncating (proof18).
+                return Vec::new();
             }
             let (px, py) = (x as f32, y as f32);
             let t = if len2 <= f32::EPSILON {
@@ -518,10 +532,10 @@ pub fn thick_line(
             };
             let coverage = (reach - dist).clamp(0.0, 1.0);
             if coverage > 0.001 {
-                out.push((x, y, coverage));
                 if out.len() >= MAX_RASTER_POINTS {
-                    break 'rows;
+                    return Vec::new();
                 }
+                out.push((x, y, coverage));
             }
         }
     }
@@ -541,25 +555,21 @@ pub fn dashed_polyline(
     gap: f32,
     phase: f32,
 ) -> (Vec<((f32, f32), (f32, f32))>, f32) {
-    let dash = sane(dash, 0.1, MAX_RASTER_RADIUS, 6.0);
-    let gap = sane(gap, 0.0, MAX_RASTER_RADIUS, 4.0);
+    // Invalid pattern/vertices refuse whole (proof18):
+    // filtering a non-finite vertex joined its neighbours
+    // into a different polyline, and sanitised dash/gap/
+    // phase invented a pattern.
+    if !(0.1..=MAX_RASTER_RADIUS).contains(&dash)
+        || !(0.0..=MAX_RASTER_RADIUS).contains(&gap)
+        || !phase.is_finite()
+        || points.len() > MAX_RASTER_VERTICES
+        || points.iter().any(|p| !fcoord_ok(p.0) || !fcoord_ok(p.1))
+    {
+        return (Vec::new(), 0.0);
+    }
     let period = dash + gap;
-    let mut pos = if phase.is_finite() {
-        phase.rem_euclid(period)
-    } else {
-        0.0
-    };
-    let pts: Vec<(f32, f32)> = points
-        .iter()
-        .take(MAX_RASTER_VERTICES)
-        .filter(|p| p.0.is_finite() && p.1.is_finite())
-        .map(|p| {
-            (
-                p.0.clamp(-MAX_RASTER_COORD as f32, MAX_RASTER_COORD as f32),
-                p.1.clamp(-MAX_RASTER_COORD as f32, MAX_RASTER_COORD as f32),
-            )
-        })
-        .collect();
+    let mut pos = phase.rem_euclid(period);
+    let pts: Vec<(f32, f32)> = points.to_vec();
     let mut out = Vec::new();
     for seg in pts.windows(2) {
         let (a, b) = (seg[0], seg[1]);
@@ -569,7 +579,10 @@ pub fn dashed_polyline(
             continue;
         }
         let mut walked = 0.0f32;
-        while walked < len && out.len() < MAX_RASTER_POINTS {
+        while walked < len {
+            if out.len() >= MAX_RASTER_POINTS {
+                return (Vec::new(), 0.0);
+            }
             let on = pos < dash;
             let remaining_in_state = if on { dash - pos } else { period - pos };
             let step = remaining_in_state.min(len - walked);
@@ -652,17 +665,14 @@ impl Span {
 /// `(y, x0)` and non-overlapping. Fewer than 3 finite
 /// vertices yields no spans.
 pub fn polygon_spans(points: &[(f32, f32)], rule: RasterFillRule) -> Vec<Span> {
-    let pts: Vec<(f32, f32)> = points
-        .iter()
-        .take(MAX_RASTER_VERTICES)
-        .filter(|p| p.0.is_finite() && p.1.is_finite())
-        .map(|p| {
-            (
-                p.0.clamp(-MAX_RASTER_COORD as f32, MAX_RASTER_COORD as f32),
-                p.1.clamp(-MAX_RASTER_COORD as f32, MAX_RASTER_COORD as f32),
-            )
-        })
-        .collect();
+    // Invalid/over-cap vertices refuse whole (proof18):
+    // filtering/clamping changed the polygon topology.
+    if points.len() > MAX_RASTER_VERTICES
+        || points.iter().any(|p| !fcoord_ok(p.0) || !fcoord_ok(p.1))
+    {
+        return Vec::new();
+    }
+    let pts: Vec<(f32, f32)> = points.to_vec();
     if pts.len() < 3 {
         return Vec::new();
     }
@@ -673,12 +683,18 @@ pub fn polygon_spans(points: &[(f32, f32)], rule: RasterFillRule) -> Vec<Span> {
     let mut spans = Vec::new();
     let n = pts.len();
     // Work cap: rows x vertices bounded (a 65k-vertex
-    // polygon spanning 65k rows is 4B edge tests); rows
-    // past the budget are dropped, top rows kept.
-    let row_budget = (67_108_864usize / n.max(1)).max(1) as i32;
-    let y_end = y_end.min(y_start.saturating_add(row_budget - 1));
+    // polygon spanning 65k rows is 4B edge tests). Past
+    // the budget the fill is refused whole instead of
+    // returning the top rows as the polygon (proof18).
+    let rows = (y_end as i64 - y_start as i64 + 1).max(0) as usize;
+    if rows.checked_mul(n).is_none_or(|w| w > 67_108_864) {
+        return Vec::new();
+    }
     let mut y = y_start;
-    while y <= y_end && spans.len() < MAX_RASTER_POINTS {
+    while y <= y_end {
+        if spans.len() >= MAX_RASTER_POINTS {
+            return Vec::new();
+        }
         let scan = y as f32;
         // (crossing x, winding direction) per edge crossing.
         let mut crossings: Vec<(f32, i32)> = Vec::new();
@@ -744,18 +760,24 @@ fn push_span(spans: &mut Vec<Span>, y: i32, xa: f32, xb: f32) {
 /// to half the smaller side). Non-positive sizes yield no
 /// spans.
 pub fn rounded_rect_spans(x: i32, y: i32, w: i32, h: i32, radius: i32) -> Vec<Span> {
-    let (x, y) = (clamp_coord(x), clamp_coord(y));
-    let w = w.clamp(0, 2 * MAX_RASTER_COORD);
-    let h = h.clamp(0, 2 * MAX_RASTER_COORD);
+    if !coord_ok(x)
+        || !coord_ok(y)
+        || !(0..=2 * MAX_RASTER_COORD).contains(&w)
+        || !(0..=2 * MAX_RASTER_COORD).contains(&h)
+        || radius < 0
+        || radius > (w.min(h)) / 2
+    {
+        return Vec::new();
+    }
     if w == 0 || h == 0 {
         return Vec::new();
     }
-    let r = radius.clamp(0, (w.min(h)) / 2);
+    let r = radius;
     let mut spans = Vec::new();
+    if h as usize > MAX_RASTER_POINTS {
+        return Vec::new();
+    }
     for row in 0..h {
-        if spans.len() >= MAX_RASTER_POINTS {
-            break;
-        }
         // Distance into the corner band, if any.
         let dy = if row < r {
             r - row
@@ -790,20 +812,28 @@ pub fn rounded_rect_spans(x: i32, y: i32, w: i32, h: i32, radius: i32) -> Vec<Sp
 /// actually changed. Duplicate points composite in order
 /// (so a caller wanting max-coverage should de-duplicate).
 pub fn draw_coverage(canvas: &mut Canvas, points: &[CoveragePoint], color: u32) -> usize {
-    if !is_consistent_canvas(canvas) {
+    if !is_consistent_canvas(canvas)
+        || points.len() > MAX_RASTER_POINTS
+        || points
+            .iter()
+            .any(|&(_, _, coverage)| !(0.0..=1.0).contains(&coverage))
+    {
+        // Over-cap input or forged coverage refuses whole
+        // and unmutated (proof18); out-of-bounds points are
+        // still clipped per-point below.
         return 0;
     }
     let base_alpha = (color >> 24) & 0xff;
     let rgb = color & 0x00ff_ffff;
     let mut changed = 0usize;
-    for &(x, y, coverage) in points.iter().take(MAX_RASTER_POINTS) {
+    for &(x, y, coverage) in points {
         if x < 0 || y < 0 || x >= canvas.width as i32 || y >= canvas.height as i32 {
             continue;
         }
-        if !coverage.is_finite() || coverage <= 0.0 {
+        if coverage <= 0.0 {
             continue;
         }
-        let alpha = (base_alpha as f32 * coverage.min(1.0)).round() as u32;
+        let alpha = (base_alpha as f32 * coverage).round() as u32;
         if alpha == 0 {
             continue;
         }
@@ -845,11 +875,30 @@ pub fn draw_ellipse(canvas: &mut Canvas, cx: i32, cy: i32, rx: i32, ry: i32, col
 /// Fill scanline spans with `color` (alpha-blended).
 /// Returns pixels changed.
 pub fn fill_spans(canvas: &mut Canvas, spans: &[Span], color: u32) -> usize {
-    if !is_consistent_canvas(canvas) {
+    if !is_consistent_canvas(canvas) || spans.len() > MAX_RASTER_POINTS {
         return 0;
     }
+    // Charge total clipped span width (proof round 8):
+    // span count was capped, widths were not, so 262k
+    // full-width spans blended ~2.1B pixels. Refuse
+    // whole and unmutated over budget.
+    const MAX_FILL_SPAN_WORK: u64 = 536_870_912;
+    let mut work = 0u64;
+    for span in spans {
+        if span.y < 0 || span.y >= canvas.height as i32 {
+            continue;
+        }
+        let x0 = span.x0.max(0);
+        let x1 = span.x1.min(canvas.width as i32 - 1);
+        if x1 >= x0 {
+            work = work.saturating_add((x1 as i64 - x0 as i64 + 1) as u64);
+            if work > MAX_FILL_SPAN_WORK {
+                return 0;
+            }
+        }
+    }
     let mut changed = 0usize;
-    for span in spans.iter().take(MAX_RASTER_POINTS) {
+    for span in spans {
         if span.y < 0 || span.y >= canvas.height as i32 {
             continue;
         }
@@ -885,9 +934,21 @@ pub fn fill_polygon(
 /// Total covered pixel count of a span list (checked sum,
 /// saturating).
 pub fn spans_area(spans: &[Span]) -> i64 {
+    // Over-cap input is not a prefix area (proof18), and
+    // forged spans (inverted, or coordinates past the
+    // producer bound) have no honest area (proof22).
+    if spans.len() > MAX_RASTER_POINTS
+        || spans.iter().any(|s| {
+            s.x1 < s.x0
+                || s.y.abs() > MAX_RASTER_COORD
+                || s.x0.abs() > MAX_RASTER_COORD
+                || s.x1.abs() > MAX_RASTER_COORD
+        })
+    {
+        return i64::MAX;
+    }
     spans
         .iter()
-        .take(MAX_RASTER_POINTS)
         .fold(0i64, |acc, s| acc.saturating_add(s.len()))
 }
 

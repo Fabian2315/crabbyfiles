@@ -505,43 +505,124 @@ impl Keymap {
     /// (format 1). Best-effort: understands `xkb_keycodes` `<NAME> = code;`
     /// and `xkb_symbols` `key <NAME> { [ sym, sym ] };` entries.
     pub fn parse(text: &str) -> Keymap {
+        // Exact-enough grammar (proof149): ASCII space/tab
+        // indentation only, canonical keycodes, first
+        // definition wins (an appended duplicate must not
+        // remap a key), empty levels stay NoSymbol at their
+        // own level instead of shifting later symbols down,
+        // and a format-spoofed symbol name poisons its whole
+        // definition rather than being repaired.
+        fn name_ok(name: &str) -> bool {
+            !name.is_empty()
+                && name.len() <= 16
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }
         let mut codes: HashMap<String, u32> = HashMap::new();
         let mut symbols: HashMap<u32, Vec<String>> = HashMap::new();
-        for raw_line in text.lines() {
-            let line = raw_line.trim();
+        for raw_line in text.split('\n') {
+            let line = raw_line.trim_matches([' ', '\t']);
             // Keycode definitions: <AE01> = 10;
-            if line.starts_with('<') {
-                if let Some((name, rest)) = line.split_once('>') {
-                    let rest = rest.trim();
+            if let Some(rest) = line.strip_prefix('<') {
+                if let Some((name, rest)) = rest.split_once('>') {
+                    let rest = rest.trim_start_matches([' ', '\t']);
                     if let Some(num) = rest.strip_prefix('=') {
-                        let num = num.trim().trim_end_matches(';').trim();
-                        if let Ok(code) = num.parse::<u32>() {
-                            codes.insert(name[1..].to_string(), code);
-                            continue;
-                        }
-                    }
-                }
-            }
-            // Symbol definitions may span the `key <NAME> { ... }` form on
-            // one line in compositor-generated keymaps.
-            if let Some(rest) = line.strip_prefix("key ") {
-                if let Some((name, body)) = rest.split_once('>') {
-                    let name = name.trim().trim_start_matches('<');
-                    if let Some(open) = body.find('[') {
-                        if let Some(close) = body[open..].find(']') {
-                            let inner = &body[open + 1..open + close];
-                            let syms: Vec<String> = inner
-                                .split(',')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            if let Some(&code) = codes.get(name) {
-                                if !syms.is_empty() {
-                                    symbols.insert(code, syms);
+                        let num = num.trim_start_matches([' ', '\t']);
+                        if let Some(num) = num.strip_suffix(';') {
+                            let canonical = !num.is_empty()
+                                && num.bytes().all(|b| b.is_ascii_digit())
+                                && !(num.len() > 1 && num.starts_with('0'));
+                            if name_ok(name) && canonical {
+                                if let Ok(code) = num.parse::<u32>() {
+                                    if (8..=1023).contains(&code)
+                                        && !codes.contains_key(name)
+                                        && !codes.values().any(|&c| c == code)
+                                    {
+                                        codes.insert(name.to_string(), code);
+                                    }
                                 }
                             }
                         }
                     }
+                }
+                continue;
+            }
+            // Symbol definitions: key <NAME> { [ sym, sym ] };
+            // (a `symbols[Group1]=` prefix inside the braces is
+            // tolerated by taking the last bracket pair).
+            let Some(rest) = line
+                .strip_prefix("key ")
+                .or_else(|| line.strip_prefix("key\t"))
+            else {
+                continue;
+            };
+            let rest = rest.trim_start_matches([' ', '\t']);
+            let Some(rest) = rest.strip_prefix('<') else {
+                continue;
+            };
+            let Some((name, body)) = rest.split_once('>') else {
+                continue;
+            };
+            if !name_ok(name) {
+                continue;
+            }
+            let body = body.trim_start_matches([' ', '\t']);
+            let Some(body) = body.strip_prefix('{') else {
+                continue;
+            };
+            let Some(open) = body.rfind('[') else {
+                continue;
+            };
+            let Some(close) = body[open..].find(']') else {
+                continue;
+            };
+            let inner = &body[open + 1..open + close];
+            let tail = body[open + close + 1..].trim_start_matches([' ', '\t']);
+            let Some(tail) = tail.strip_prefix('}') else {
+                continue;
+            };
+            if tail.trim_start_matches([' ', '\t']) != ";" {
+                continue;
+            }
+            // The only prefix before the symbol list is empty or
+            // `symbols[GroupN]=`; arbitrary junk (or an earlier
+            // bracket pair the rfind would skip) is not repaired
+            // into a mapping.
+            let prefix = body[..open].trim_matches([' ', '\t']);
+            let prefix_ok = prefix.is_empty()
+                || prefix
+                    .strip_prefix("symbols[Group")
+                    .and_then(|rest| {
+                        let (digit, rest) = rest.split_at_checked(1)?;
+                        (matches!(digit, "1" | "2" | "3" | "4")
+                            && rest.strip_prefix(']').is_some_and(|rest| {
+                                rest.trim_matches([' ', '\t'])
+                                    .strip_prefix('=')
+                                    .is_some_and(|rest| rest.trim_matches([' ', '\t']).is_empty())
+                            }))
+                        .then_some(())
+                    })
+                    .is_some();
+            if !prefix_ok {
+                continue;
+            }
+            let mut syms: Vec<String> = Vec::new();
+            let mut valid = true;
+            for part in inner.split(',') {
+                let sym = part.trim_matches([' ', '\t']);
+                if sym.is_empty() {
+                    syms.push("NoSymbol".to_string());
+                } else if sym.len() <= 32
+                    && sym.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    syms.push(sym.to_string());
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && syms.iter().any(|s| s != "NoSymbol") {
+                if let Some(&code) = codes.get(name) {
+                    symbols.entry(code).or_insert(syms);
                 }
             }
         }
@@ -1917,7 +1998,9 @@ impl WaylandWindow {
                     HandshakeEvent::Global(g) => {
                         if globals.len() >= 1024
                             || g.interface.len() > 128
-                            || g.interface.chars().any(|c| c.is_control())
+                            || g.interface
+                                .chars()
+                                .any(|c| c.is_control() || dnd::is_format_char(c))
                         {
                             return Err(PlatformError::NoDisplay(
                                 "compositor advertised implausible globals".into(),
@@ -1929,7 +2012,7 @@ impl WaylandWindow {
                     HandshakeEvent::DisplayError { message, .. } => {
                         let message: String = message
                             .chars()
-                            .filter(|c| !c.is_control())
+                            .filter(|c| !c.is_control() && !dnd::is_format_char(*c))
                             .take(256)
                             .collect();
                         return Err(PlatformError::NoDisplay(format!(
@@ -3192,7 +3275,9 @@ impl WaylandWindow {
                 if let Some(offer) = self.offers.get_mut(&id) {
                     if offer.mimes.len() < 64
                         && mime.len() <= dnd::MAX_MIME_BYTES
-                        && !mime.chars().any(|c| c.is_control())
+                        && !mime
+                            .chars()
+                            .any(|c| c.is_control() || dnd::is_format_char(c))
                     {
                         offer.mimes.push(mime);
                     }
@@ -5774,18 +5859,24 @@ mod tests {
         // from next_event. Stash a DropFiles if it arrives meanwhile
         // (the fake sends the drop right after the primary selection).
         let stashed_drop: Arc<Mutex<Option<(Vec<PathBuf>, i32, i32)>>> = Arc::new(Mutex::new(None));
+        // Deadline-based, not iteration-counted: 100 pumps of
+        // 20 ms is exactly the client's 2 s pending-drop-finish
+        // fallback, so an iteration budget raced that timer
+        // (and a starved mock-compositor thread under CI load
+        // could burn the budget before reading the finish).
         let wait_until = |win: &mut WaylandWindow, what: &str, check: &dyn Fn(&DdState) -> bool| {
-            for _ in 0..100 {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
                 if check(&state.lock().unwrap()) {
                     return;
                 }
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 if let Some(Event::DropFiles { paths, x, y, .. }) =
                     win.next_event(Duration::from_millis(20))
                 {
                     *stashed_drop.lock().unwrap() = Some((paths, x, y));
                 }
             }
-            panic!("timed out waiting for {what}");
         };
 
         // Receive selection + primary from compositor offers.
@@ -5828,6 +5919,10 @@ mod tests {
         let (paths, x, y) = dropped.expect("drop delivered");
         assert_eq!(paths, vec![PathBuf::from("/tmp/dropped file.txt")]);
         assert_eq!((x, y), (30, 40));
+        // Finish is held until the app confirms its drop plan;
+        // confirm like a real app instead of relying on the
+        // client's 2 s unconfirmed-drop fallback timer.
+        win.confirm_external_drop(true);
         wait_until(&mut win, "offer accept+finish", &|st| {
             st.accepted_mime.as_deref() == Some("text/uri-list") && st.finished_offers == 1
         });
@@ -5859,5 +5954,66 @@ mod tests {
 
         drop(win);
         server_thread.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod proof149_tests {
+    use super::*;
+    #[test]
+    fn proof149_keymap_levels_and_duplicates_exact() {
+        // Pin: canonical compositor keymap still translates.
+        let km = Keymap::parse(
+            "xkb_keycodes {\n <AC01> = 38;\n};\nxkb_symbols {\n key <AC01> { [ q, Q ] };\n};",
+        );
+        assert_eq!(translate_key(&km, 30, false, false), Key::Char('q'));
+        assert_eq!(translate_key(&km, 30, true, false), Key::Char('Q'));
+        // An empty first level is NoSymbol at level 0, not a
+        // shift that promotes Q to the unshifted level.
+        let km = Keymap::parse("<AC01> = 38;\nkey <AC01> { [ , Q ] };");
+        assert_ne!(translate_key(&km, 30, false, false), Key::Char('Q'));
+        assert_eq!(translate_key(&km, 30, true, false), Key::Char('Q'));
+        // Appended duplicates must not override the first
+        // keycode or symbol definition.
+        let km = Keymap::parse(
+            "<AC01> = 38;\n<AC01> = 39;\nkey <AC01> { [ q, Q ] };\nkey <AC01> { [ x, X ] };",
+        );
+        assert_eq!(translate_key(&km, 30, false, false), Key::Char('q'));
+        assert_ne!(translate_key(&km, 31, false, false), Key::Char('q'));
+        // Non-canonical codes / trailing junk / format-spoofed
+        // symbol names mint no mapping.
+        for text in [
+            "<AC01> = 038;\nkey <AC01> { [ q, Q ] };",
+            "<AC01> = 38;;\nkey <AC01> { [ q, Q ] };",
+            "<AC01> = 0;\nkey <AC01> { [ q, Q ] };",
+            "<AC01> = 38;\nkey <AC01> { [ q, Q ] }",
+            "<AC01> = 38;\nkey <AC01> { [ q, Q ] }; junk",
+            "<AC01> = 38;\nkey <AC01> { [ q\u{034f}, Q ] };",
+            "<AC 01> = 38;\nkey <AC 01> { [ q, Q ] };",
+        ] {
+            let km = Keymap::parse(text);
+            assert_ne!(
+                translate_key(&km, 30, false, false),
+                Key::Char('q'),
+                "{text:?} must mint no q mapping"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof165_tests {
+    use super::*;
+    #[test]
+    fn proof165_keymap_symbol_prefix_junk_not_repaired() {
+        let good = "<AC01> = 38;\nkey <AC01> { symbols[Group1]= [ q, Q ] };";
+        assert_eq!(Keymap::parse(good).symbol(30, 0), Some("q"));
+        for bad in [
+            "<AC01> = 38;\nkey <AC01> { evil [ q, Q ] };",
+            "<AC01> = 38;\nkey <AC01> { [ x ] [ q, Q ] };",
+            "<AC01> = 38;\nkey <AC01> { symbols[Group1]= [ q ], [ x ] };",
+        ] {
+            assert_eq!(Keymap::parse(bad).symbol(30, 0), None, "{bad}");
+        }
     }
 }

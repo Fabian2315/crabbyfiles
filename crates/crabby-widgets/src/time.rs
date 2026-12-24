@@ -84,7 +84,7 @@ pub fn weekday_from_days(days: i64) -> u32 {
 
 /// Civil time at a fixed offset (minutes east of UTC).
 pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
-    let offset_min = offset_min.clamp(-14 * 60, 14 * 60);
+    let offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     let local = unix_secs.saturating_add(offset_min as i64 * 60);
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
@@ -102,7 +102,7 @@ pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
 
 /// Inverse of [`civil_from_unix`].
 pub fn unix_from_civil(c: &Civil, offset_min: i32) -> i64 {
-    let offset_min = offset_min.clamp(-14 * 60, 14 * 60);
+    let offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     days_from_civil(c.year, c.month, c.day)
         .saturating_mul(86_400)
         .saturating_add(c.hour.min(23) as i64 * 3600)
@@ -197,7 +197,7 @@ pub fn format_offset(offset_min: i32) -> String {
     if offset_min == 0 {
         return "UTC".into();
     }
-    let offset_min = offset_min.clamp(-14 * 60, 14 * 60);
+    let offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     if offset_min == 0 {
         return "UTC".into();
     }
@@ -208,20 +208,55 @@ pub fn format_offset(offset_min: i32) -> String {
 
 /// Parse `+HHMM` / `-HHMM` (the `date +%z` shape) to offset minutes.
 pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
-    let s = s.trim();
+    // `date +%z` output ends with one newline (proof16:
+    // refusing it made SystemDate discovery unreachable).
+    // Exactly one trailing newline is stripped; other
+    // padding stays refused.
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    // Sign is mandatory (`date +%z` always emits one): an
+    // unsigned value must not be guessed positive, and
+    // negative zero is not an offset spelling.
+    if s == "-0000" {
+        return None;
+    }
     let (sign, rest) = match s.strip_prefix('-') {
         Some(r) => (-1, r),
-        None => (1, s.strip_prefix('+').unwrap_or(s)),
+        None => (1, s.strip_prefix('+')?),
     };
+    if sign < 0 && rest == "0000" {
+        return None;
+    }
     if rest.len() != 4 || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let hh: i32 = rest[..2].parse().ok()?;
     let mm: i32 = rest[2..].parse().ok()?;
-    if hh > 14 || mm > 59 || (hh == 14 && mm > 0) || (sign < 0 && hh > 12) {
+    // Real offsets run -12:00..=+14:00 as a total: -12:01
+    // is not a zone however the hours/minutes split.
+    let total = sign * (hh * 60 + mm);
+    if mm > 59 || !(-12 * 60..=14 * 60).contains(&total) {
         return None;
     }
-    Some(sign * (hh * 60 + mm))
+    Some(total)
+}
+
+/// Parse `CRABBY_TZ_OFFSET_SECS`: canonical signed decimal
+/// (no `+`, leading zeros, `-0` or surrounding space), whole
+/// minutes, real range -12:00..=+14:00.
+pub fn parse_env_offset_secs(v: &str) -> Option<i32> {
+    let mag = v.strip_prefix('-').unwrap_or(v);
+    if mag.is_empty()
+        || !mag.bytes().all(|b| b.is_ascii_digit())
+        || (mag.len() > 1 && mag.starts_with('0'))
+        || v == "-0"
+    {
+        return None;
+    }
+    let secs: i64 = v.parse().ok()?;
+    if secs % 60 != 0 || !(-12 * 3600..=14 * 3600).contains(&secs) {
+        return None;
+    }
+    Some((secs / 60) as i32)
 }
 
 /// Human duration: `3 d 4 h`, `2 h 5 min`, `45 min`, `30 s`.
@@ -271,10 +306,8 @@ impl OffsetSource {
 /// chain; the returned source lets the UI label it honestly.
 pub fn discover_offset_min() -> (i32, OffsetSource) {
     if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
-        if let Ok(secs) = v.trim().parse::<i64>() {
-            if (-14 * 3600..=14 * 3600).contains(&secs) {
-                return ((secs / 60) as i32, OffsetSource::Env);
-            }
+        if let Some(min) = parse_env_offset_secs(&v) {
+            return (min, OffsetSource::Env);
         }
     }
     #[cfg(unix)]
@@ -379,10 +412,122 @@ mod tests {
         assert!(format_date_short(&bad).contains("Jan"));
         assert_eq!(format_month_year(2026, 0), "January 2026");
         assert_eq!(format_month_year(2026, 99), "December 2026");
-        assert_eq!(format_offset(i32::MIN), "UTC-14:00");
+        assert_eq!(format_offset(i32::MIN), "UTC-12:00");
         assert_eq!(format_offset(i32::MAX), "UTC+14:00");
         assert_eq!(parse_offset_hhmm("+1430"), None);
         assert_eq!(parse_offset_hhmm("-1300"), None);
         assert_eq!(parse_offset_hhmm("+1400"), Some(840));
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+    #[test]
+    fn proof10_offset_requires_sign() {
+        assert_eq!(parse_offset_hhmm("+0530"), Some(330));
+        assert_eq!(parse_offset_hhmm("-0500"), Some(-300));
+        assert_eq!(
+            parse_offset_hhmm("0530"),
+            None,
+            "unsigned offset guessed positive"
+        );
+        assert_eq!(parse_offset_hhmm(" +0530 "), None);
+        assert_eq!(parse_offset_hhmm("-0000"), None);
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_offset_hhmm_accepts_date_newline_only() {
+        // `date +%z` output ends with a newline; refusing it
+        // made SystemDate discovery unreachable and silently
+        // fell back to UTC.
+        assert_eq!(parse_offset_hhmm("+0530\n"), Some(330));
+        assert_eq!(parse_offset_hhmm("-0500\n"), Some(-300));
+        assert_eq!(parse_offset_hhmm("+0530\n\n"), None);
+        assert_eq!(parse_offset_hhmm("+0530 "), None);
+    }
+}
+
+#[cfg(test)]
+mod env_offset_tests {
+    use super::*;
+
+    #[test]
+    fn env_offset_secs_canonical_whole_minutes_only() {
+        assert_eq!(parse_env_offset_secs("19800"), Some(330));
+        assert_eq!(parse_env_offset_secs("-18000"), Some(-300));
+        assert_eq!(parse_env_offset_secs("0"), Some(0));
+        for bad in ["3599", "+3600", "03600", " 3600", "-0", "999999"] {
+            assert_eq!(parse_env_offset_secs(bad), None, "{bad:?} accepted");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_env_offset_negative_beyond_twelve_hours_refused() {
+        assert_eq!(parse_env_offset_secs("-50400"), None);
+        assert_eq!(parse_env_offset_secs("-43200"), Some(-720));
+        assert_eq!(parse_env_offset_secs("50400"), Some(840));
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_offset_below_minus_twelve_hours_refused() {
+        assert_eq!(parse_offset_hhmm("-1200"), Some(-720));
+        assert_eq!(parse_offset_hhmm("-1201"), None);
+        assert_eq!(parse_offset_hhmm("-1230"), None);
+        assert_eq!(parse_offset_hhmm("+1400"), Some(840));
+    }
+}
+
+#[cfg(test)]
+mod proof39_tests {
+    use super::*;
+    #[test]
+    fn proof39_offset_sign_required() {
+        assert_eq!(parse_offset_hhmm("0530"), None);
+        assert_eq!(parse_offset_hhmm("-0000"), None);
+        assert_eq!(parse_offset_hhmm("+0530"), Some(330));
+        assert_eq!(parse_offset_hhmm("-0500"), Some(-300));
+    }
+    #[test]
+    fn proof93_offset_and_env_canonical() {
+        assert_eq!(parse_offset_hhmm("-1201"), None);
+        assert_eq!(parse_offset_hhmm("-1259"), None);
+        assert_eq!(parse_offset_hhmm("\u{a0}-0500\u{a0}"), None);
+        assert_eq!(parse_env_offset_secs("3600"), Some(60));
+        for bad in ["+3600", "03600", "-0", " 3600", "3599", "-46800", ""] {
+            assert_eq!(parse_env_offset_secs(bad), None, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof176_tests {
+    use super::*;
+    #[test]
+    fn proof176_offset_clamp_asymmetric() {
+        // Real offsets are -12:00..=+14:00 (parse_offset_hhmm /
+        // parse_env_offset_secs already refuse -13:00); the
+        // clamp/display helpers must not invent UTC-13/-14.
+        for off in [-721, -780, -840, i32::MIN] {
+            assert_eq!(format_offset(off), "UTC-12:00", "{off}");
+            assert_eq!(civil_from_unix(0, off), civil_from_unix(0, -720));
+            let c = civil_from_unix(0, -720);
+            assert_eq!(unix_from_civil(&c, off), unix_from_civil(&c, -720));
+        }
+        assert_eq!(format_offset(840), "UTC+14:00");
+        assert_eq!(format_offset(-720), "UTC-12:00");
     }
 }

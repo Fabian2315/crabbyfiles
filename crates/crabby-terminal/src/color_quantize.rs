@@ -316,11 +316,19 @@ pub fn plan_pair(fg: Rgb, bg: Rgb, depth: ColorDepth, min_ratio: f32) -> PairPla
     let qfg = quantize(fg, depth);
     let qbg = quantize(bg, depth);
     let shown = qfg.shown.contrast(qbg.shown);
+    // The demand as asked, before clamping: below_minimum
+    // is judged against it, so an impossible (>21) or
+    // non-finite demand is never reported met against the
+    // clamped substitute (proof24, mirroring
+    // color_scheme's demand_sane).
+    let demanded = min_ratio;
+    let demand_sane = demanded.is_finite() && demanded <= 21.0;
     let min_ratio = if min_ratio.is_finite() {
         min_ratio.clamp(1.0, 21.0)
     } else {
         4.5
     };
+    let below = |shown: f32| !demand_sane || shown < demanded.max(1.0);
     if shown >= min_ratio || depth == ColorDepth::Truecolor {
         return PairPlan {
             fg: qfg,
@@ -328,10 +336,68 @@ pub fn plan_pair(fg: Rgb, bg: Rgb, depth: ColorDepth, min_ratio: f32) -> PairPla
             requested_contrast,
             shown_contrast: shown,
             repaired: false,
-            below_minimum: shown < min_ratio,
+            below_minimum: below(shown),
         };
     }
     // Candidates ordered by distance from requested fg.
+    // Mono's palette is black/white, not palette entries 0/1
+    // (black/red): repair must not invent red (proof 12).
+    if depth == ColorDepth::Mono {
+        for candidate in [Rgb::BLACK, Rgb::WHITE] {
+            if candidate.contrast(qbg.shown) >= min_ratio {
+                return PairPlan {
+                    fg: Quantized {
+                        depth,
+                        index: None,
+                        shown: candidate,
+                        distance: color_distance(fg, candidate),
+                        exact: candidate == fg,
+                    },
+                    bg: qbg,
+                    requested_contrast,
+                    shown_contrast: candidate.contrast(qbg.shown),
+                    repaired: candidate != qfg.shown,
+                    below_minimum: below(candidate.contrast(qbg.shown)),
+                };
+            }
+        }
+        // Try moving bg to the opposite mono pole.
+        for bg_candidate in [Rgb::BLACK, Rgb::WHITE] {
+            for fg_candidate in [Rgb::BLACK, Rgb::WHITE] {
+                let ratio = fg_candidate.contrast(bg_candidate);
+                if ratio >= min_ratio {
+                    return PairPlan {
+                        fg: Quantized {
+                            depth,
+                            index: None,
+                            shown: fg_candidate,
+                            distance: color_distance(fg, fg_candidate),
+                            exact: fg_candidate == fg,
+                        },
+                        bg: Quantized {
+                            depth,
+                            index: None,
+                            shown: bg_candidate,
+                            distance: color_distance(bg, bg_candidate),
+                            exact: bg_candidate == bg,
+                        },
+                        requested_contrast,
+                        shown_contrast: ratio,
+                        repaired: true,
+                        below_minimum: below(ratio),
+                    };
+                }
+            }
+        }
+        return PairPlan {
+            fg: qfg,
+            bg: qbg,
+            requested_contrast,
+            shown_contrast: shown,
+            repaired: false,
+            below_minimum: true,
+        };
+    }
     let limit = depth.palette_size();
     if limit == 0 {
         return PairPlan {
@@ -365,7 +431,7 @@ pub fn plan_pair(fg: Rgb, bg: Rgb, depth: ColorDepth, min_ratio: f32) -> PairPla
                 requested_contrast,
                 shown_contrast: candidate.contrast(qbg.shown),
                 repaired: true,
-                below_minimum: false,
+                below_minimum: below(candidate.contrast(qbg.shown)),
             };
         }
     }
@@ -496,10 +562,15 @@ pub fn quantize_dithered(color: Rgb, depth: ColorDepth, x: usize, y: usize) -> Q
     }
     let off = bayer_offset(x, y);
     let shift = |v: u8| -> u8 { (v as i32 + off).clamp(0, 255) as u8 };
-    quantize(
+    let mut q = quantize(
         Rgb::new(shift(color.r), shift(color.g), shift(color.b)),
         depth,
-    )
+    );
+    // exact/distance describe the requested colour, not the
+    // dither-shifted one (proof14 late audit).
+    q.distance = color_distance(color, q.shown);
+    q.exact = q.shown == color;
+    q
 }
 
 /// Mean/max distance over a batch, for a quality report.

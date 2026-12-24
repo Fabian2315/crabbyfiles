@@ -724,12 +724,29 @@ impl Default for TroubleshootSettings {
     }
 }
 
+/// Whether `outcome` is reachable in `flow` (proof14: a
+/// fixed slow-pc record in 1 step was accepted history for a
+/// flow with no Fixed terminal).
+fn outcome_reachable(flow: &Flow, outcome: Outcome) -> bool {
+    flow.steps.iter().any(|s| {
+        s.outcome == Some(outcome)
+            || (outcome == Outcome::NeedsAdmin
+                && matches!(
+                    s.kind,
+                    StepKind::Fix {
+                        requires_admin: true
+                    }
+                ))
+            || (outcome == Outcome::Inconclusive && s.branches.iter().any(|b| b.is_none()))
+    })
+}
+
 impl TroubleshootSettings {
     pub fn record(&mut self, record: SessionRecord) {
         // Bounds are enforced on the way in, not just on
         // parse: unknown flow, out-of-range day, or a step
         // count no flow could produce is dropped.
-        if flow(&record.flow_id).is_none()
+        if flow(&record.flow_id).is_none_or(|f| !outcome_reachable(f, record.outcome))
             || !(0..=MAX_HISTORY_DAY).contains(&record.day)
             || record.steps_taken == 0
             || record.steps_taken > MAX_STEPS_PER_FLOW
@@ -775,6 +792,7 @@ impl TroubleshootSettings {
         }
         let mut s = TroubleshootSettings::default();
         let mut skipped = 0usize;
+        let mut seen_share = false;
         let mut history: Vec<(usize, SessionRecord)> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
@@ -786,6 +804,14 @@ impl TroubleshootSettings {
                 continue;
             };
             if key == "troubleshoot.share_results" {
+                // Duplicate scalar: first wins, later copies
+                // counted (proof22) — a duplicated line must
+                // not flip a privacy opt-in cleanly.
+                if seen_share {
+                    skipped += 1;
+                    continue;
+                }
+                seen_share = true;
                 match value.trim() {
                     "true" => s.share_results = true,
                     "false" => s.share_results = false,
@@ -803,7 +829,8 @@ impl TroubleshootSettings {
                     }
                     let day: i64 = parts[1].parse().ok()?;
                     let steps: usize = parts[3].parse().ok()?;
-                    if flow(parts[0]).is_none()
+                    let outcome = Outcome::from_slug(parts[2])?;
+                    if flow(parts[0]).is_none_or(|f| !outcome_reachable(f, outcome))
                         || day < 0
                         || day > today.saturating_add(1)
                         || day > MAX_HISTORY_DAY
@@ -815,7 +842,7 @@ impl TroubleshootSettings {
                     Some(SessionRecord {
                         flow_id: parts[0].to_string(),
                         day,
-                        outcome: Outcome::from_slug(parts[2])?,
+                        outcome,
                         steps_taken: steps,
                     })
                 })();
@@ -1014,5 +1041,48 @@ mod integrity_tests {
             steps_taken: MAX_STEPS_PER_FLOW + 1,
         });
         assert!(s.history.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_impossible_history_outcome_counted_corrupt() {
+        let (s, skipped) = TroubleshootSettings::from_text_counted_at(
+            "troubleshoot.history0=slow-pc:20000:fixed:1\n",
+            20_000,
+        )
+        .unwrap();
+        assert!(
+            s.history.is_empty() && skipped >= 1,
+            "{s:?} skipped={skipped}"
+        );
+        let mut s2 = TroubleshootSettings::default();
+        s2.record(SessionRecord {
+            flow_id: "slow-pc".into(),
+            day: 20_000,
+            outcome: Outcome::Fixed,
+            steps_taken: 1,
+        });
+        assert!(
+            s2.history.is_empty(),
+            "record() accepted impossible outcome"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_duplicate_share_results_first_wins_counted() {
+        let (s, skipped) = TroubleshootSettings::from_text_counted_at(
+            "troubleshoot.share_results=true\ntroubleshoot.share_results=false\n",
+            20_000,
+        )
+        .unwrap();
+        assert!(s.share_results);
+        assert_eq!(skipped, 1);
     }
 }

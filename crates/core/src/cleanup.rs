@@ -57,8 +57,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::dup_detect::escape_display_text;
 use crate::entry::{format_size, now_unix};
 use crate::trash::Trash;
+use crate::trash_service::TrashRouter;
 
 /// Default cap on entries examined by one scan.
 pub const DEFAULT_MAX_ENTRIES: usize = 200_000;
@@ -326,15 +328,16 @@ impl CleanupReport {
     }
     /// Total reclaimable across all categories (listed or not).
     pub fn reclaimable_bytes(&self) -> u64 {
-        self.totals.iter().map(|t| t.reclaimable_bytes).sum()
+        self.totals
+            .iter()
+            .fold(0u64, |acc, t| acc.saturating_add(t.reclaimable_bytes))
     }
     /// Reclaimable from preselected categories only.
     pub fn preselected_bytes(&self) -> u64 {
         self.totals
             .iter()
             .filter(|t| t.category.preselected())
-            .map(|t| t.reclaimable_bytes)
-            .sum()
+            .fold(0u64, |acc, t| acc.saturating_add(t.reclaimable_bytes))
     }
     pub fn total_for(&self, category: CleanupCategory) -> CategoryTotal {
         self.totals
@@ -372,35 +375,39 @@ impl CleanupReport {
     /// the fingerprint. Unlisted candidates beyond the
     /// per-category cap are covered through the totals.
     pub fn fingerprint(&self) -> String {
-        let mut material = format!(
-            "{}\t{}\t{}\t{}\n",
-            self.root.display(),
-            self.scanned_at_unix,
-            self.visited,
-            self.excluded_entries
-        );
+        // Length-prefixed fields throughout: a candidate path
+        // containing tabs/newlines must not be able to forge the
+        // material of a different candidate set (chief1541).
+        let mut material: Vec<u8> = Vec::new();
+        let mut field = |bytes: &[u8]| {
+            material.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            material.extend_from_slice(bytes);
+        };
+        field(self.root.to_string_lossy().as_bytes());
+        field(self.scanned_at_unix.to_le_bytes().as_slice());
+        field(self.visited.to_le_bytes().as_slice());
+        field(self.excluded_entries.to_le_bytes().as_slice());
+        field(self.totals.len().to_le_bytes().as_slice());
         for total in &self.totals {
-            material.push_str(&format!(
-                "total\t{}\t{}\t{}\t{}\n",
-                total.category.tag(),
-                total.items,
-                total.logical_bytes,
-                total.reclaimable_bytes
-            ));
+            field(total.category.tag().as_bytes());
+            field(total.items.to_le_bytes().as_slice());
+            field(total.logical_bytes.to_le_bytes().as_slice());
+            field(total.reclaimable_bytes.to_le_bytes().as_slice());
+            field(total.listed.to_le_bytes().as_slice());
         }
         let mut listed: Vec<&CleanupCandidate> = self.candidates.iter().collect();
         listed.sort_by(|a, b| a.path.cmp(&b.path));
+        field(listed.len().to_le_bytes().as_slice());
         for cand in listed {
-            material.push_str(&format!(
-                "item\t{}\t{}\t{}\t{}\t{}\n",
-                cand.path.display(),
-                cand.category.tag(),
-                cand.size,
-                cand.modified_unix,
-                cand.reclaimable_bytes
-            ));
+            field(cand.path.to_string_lossy().as_bytes());
+            field(cand.category.tag().as_bytes());
+            field(cand.size.to_le_bytes().as_slice());
+            field(cand.modified_unix.to_le_bytes().as_slice());
+            field(cand.reclaimable_bytes.to_le_bytes().as_slice());
+            field(&[cand.is_dir as u8, cand.is_symlink as u8]);
+            field(cand.link_count.to_le_bytes().as_slice());
         }
-        crate::sha256::sha256_hex(material.as_bytes())
+        crate::sha256::sha256_hex(&material)
     }
     /// Plan over every preselected candidate.
     pub fn preselected_plan(&self) -> CleanupPlan {
@@ -427,7 +434,9 @@ pub struct CleanupPlan {
 
 impl CleanupPlan {
     pub fn reclaimable_bytes(&self) -> u64 {
-        self.items.iter().map(|i| i.reclaimable_bytes).sum()
+        self.items
+            .iter()
+            .fold(0u64, |acc, i| acc.saturating_add(i.reclaimable_bytes))
     }
 }
 
@@ -437,6 +446,11 @@ impl CleanupPlan {
 pub enum CleanupOutcome {
     Trashed {
         path: PathBuf,
+        /// Where the item landed (`<trash-root>/files/<name>`).
+        /// With per-volume routing different items in one batch
+        /// land in different roots; naming the destination is
+        /// what makes the batch auditable and journalable.
+        trashed_to: PathBuf,
         reclaimable_bytes: u64,
     },
     /// Fingerprint no longer matches (size/mtime/kind changed).
@@ -492,15 +506,14 @@ impl CleanupExecution {
             .count()
     }
     pub fn reclaimed_bytes(&self) -> u64 {
-        self.outcomes
-            .iter()
-            .map(|o| match o {
+        self.outcomes.iter().fold(0u64, |acc, o| {
+            acc.saturating_add(match o {
                 CleanupOutcome::Trashed {
                     reclaimable_bytes, ..
                 } => *reclaimable_bytes,
                 _ => 0,
             })
-            .sum()
+        })
     }
     pub fn skipped(&self) -> usize {
         self.outcomes.len() - self.trashed()
@@ -516,15 +529,50 @@ impl CleanupExecution {
     }
 }
 
+/// Lowercased, lexically normalized components (`.` dropped,
+/// `..` resolved against earlier components where possible):
+/// `/tmp/../usr` is the system tree however it is spelled,
+/// and `/usr/../tmp` is not. `..` at an absolute root stays
+/// at the root; a relative leading `..` is kept (its target
+/// depends on the caller's cwd, so it matches nothing).
+fn normalized_components(path: &Path) -> Vec<String> {
+    let mut comps: Vec<String> = Vec::new();
+    for c in path.components() {
+        use std::path::Component;
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => match comps.last() {
+                Some(last) if last != "/" && last != ".." && !last.ends_with(':') => {
+                    comps.pop();
+                }
+                Some(_) => {}
+                None => comps.push("..".to_string()),
+            },
+            _ => {
+                let text = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+                // RootDir spells itself "\\" on Windows; the
+                // system-tree table anchors at "/".
+                comps.push(if text == "\\" { "/".to_string() } else { text });
+            }
+        }
+    }
+    comps
+}
+
 /// True for locations cleanup must never scan or trash into:
 /// filesystem roots, home itself, and system trees. Comparison
 /// is component-wise and case-insensitive on Windows-style
 /// paths, so `/usr2` is fine and `/USR` is not.
 pub fn is_protected_path(path: &Path) -> bool {
-    let comps: Vec<String> = path
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-        .collect();
+    let comps = normalized_components(path);
+    // A Windows drive path carries Prefix + RootDir
+    // (`c:`, `/`, `windows`, ...); drop the RootDir so the
+    // drive-anchored system-tree match below sees the tree
+    // name directly after the drive.
+    let mut comps = comps;
+    if comps.len() >= 2 && comps[0].ends_with(':') && comps[1] == "/" {
+        comps.remove(1);
+    }
     // Root ("/", "C:\") or a bare drive.
     if comps.len() <= 1 {
         return true;
@@ -558,7 +606,7 @@ pub fn is_protected_path(path: &Path) -> bool {
         // drive component ("c:") followed by the tree name.
         let anchored: Vec<&str> = if sys[0] == "/" {
             sys.to_vec()
-        } else if comps[0].ends_with(':') {
+        } else if comps[0].ends_with(':') || (cfg!(windows) && comps[0] == "/") {
             let mut v = vec![comps[0].as_str()];
             v.extend_from_slice(sys);
             // leak-free comparison below handles this by length
@@ -587,12 +635,23 @@ pub fn is_protected_path(path: &Path) -> bool {
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| -> Vec<String> {
-        p.components()
-            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-            .collect()
+    normalized_components(a) == normalized_components(b)
+}
+
+/// True when `path`'s parent directory resolves (through any
+/// symlinks) to the scanned root or a folder inside it
+/// (chief1541). Lexical `starts_with` alone lets
+/// `root/../victim` and `root/link-to-outside/victim` escape;
+/// the item itself may be a broken symlink, so containment is
+/// judged on its parent, which must exist to trash anything.
+fn parent_contained_in(root: &Path, path: &Path) -> bool {
+    let (Ok(canon_root), Some(parent)) = (fs::canonicalize(root), path.parent()) else {
+        return false;
     };
-    norm(a) == norm(b)
+    match fs::canonicalize(parent) {
+        Ok(canon_parent) => canon_parent.starts_with(&canon_root),
+        Err(_) => false,
+    }
 }
 
 fn is_hidden_name(name: &str) -> bool {
@@ -773,7 +832,11 @@ pub fn scan_cleanup_filtered(
     if !root_meta.is_dir() {
         return Err(CleanupError::NotDirectory(root.to_path_buf()));
     }
-    if is_protected_path(root) {
+    // Judge the resolved root too (chief1541): a symlinked or
+    // `..`-spelled root into a system tree / home is still that
+    // tree, and the walk below would follow it.
+    let resolved_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if is_protected_path(root) || is_protected_path(&resolved_root) {
         return Err(CleanupError::ProtectedRoot(root.to_path_buf()));
     }
     let now = options.now();
@@ -1054,11 +1117,26 @@ fn record_error(report: &mut CleanupReport, path: &Path, tag: &'static str, reas
     }
 }
 
-/// Execute a plan: trash each item whose fingerprint still
-/// matches. Items are processed deepest-first so an empty
-/// folder ticked alongside its (also ticked) contents goes
-/// after them. Never permanently deletes.
+/// Execute a plan into one explicit trash root. Kept for
+/// callers that pin a root (tests, hosts); the app uses
+/// [`execute_cleanup_per_volume`] so items on other volumes
+/// land in that volume's trash, not the home trash.
 pub fn execute_cleanup(plan: &CleanupPlan, trash: &Trash) -> CleanupExecution {
+    execute_cleanup_routed(plan, &mut TrashRouter::fixed(trash.clone()))
+}
+
+/// Execute a plan routing each item to its own volume's trash
+/// (home trash on the home volume). This is the app path.
+pub fn execute_cleanup_per_volume(plan: &CleanupPlan) -> CleanupExecution {
+    execute_cleanup_routed(plan, &mut TrashRouter::per_volume())
+}
+
+/// Execute a plan: trash each item whose fingerprint still
+/// matches, into the root `router` resolves for that item.
+/// Items are processed deepest-first so an empty folder ticked
+/// alongside its (also ticked) contents goes after them.
+/// Never permanently deletes.
+pub fn execute_cleanup_routed(plan: &CleanupPlan, router: &mut TrashRouter) -> CleanupExecution {
     let mut items: Vec<&CleanupCandidate> = plan.items.iter().collect();
     items.sort_by(|a, b| {
         b.path
@@ -1069,7 +1147,7 @@ pub fn execute_cleanup(plan: &CleanupPlan, trash: &Trash) -> CleanupExecution {
     });
     let mut outcomes = Vec::with_capacity(items.len());
     for item in items {
-        outcomes.push(execute_one(plan, item, trash));
+        outcomes.push(execute_one(plan, item, router));
     }
     // Present outcomes in plan order, not execution order.
     let order: HashMap<&Path, usize> = plan
@@ -1082,7 +1160,11 @@ pub fn execute_cleanup(plan: &CleanupPlan, trash: &Trash) -> CleanupExecution {
     CleanupExecution { outcomes }
 }
 
-fn execute_one(plan: &CleanupPlan, item: &CleanupCandidate, trash: &Trash) -> CleanupOutcome {
+fn execute_one(
+    plan: &CleanupPlan,
+    item: &CleanupCandidate,
+    router: &mut TrashRouter,
+) -> CleanupOutcome {
     let path = item.path.clone();
     if is_protected_path(&path) {
         return CleanupOutcome::Refused {
@@ -1090,7 +1172,7 @@ fn execute_one(plan: &CleanupPlan, item: &CleanupCandidate, trash: &Trash) -> Cl
             reason: "protected location".into(),
         };
     }
-    if !path.starts_with(&plan.root) || path == plan.root {
+    if path == plan.root || !parent_contained_in(&plan.root, &path) {
         return CleanupOutcome::Refused {
             path,
             reason: "outside the scanned folder".into(),
@@ -1122,9 +1204,10 @@ fn execute_one(plan: &CleanupPlan, item: &CleanupCandidate, trash: &Trash) -> Cl
     if !fingerprint_matches {
         return CleanupOutcome::Changed { path };
     }
-    match trash.trash(&path) {
-        Ok(_) => CleanupOutcome::Trashed {
+    match router.route(&path).trash(&path) {
+        Ok(trashed) => CleanupOutcome::Trashed {
             path,
+            trashed_to: trashed.trashed_path,
             reclaimable_bytes: item.reclaimable_bytes,
         },
         Err(e) => CleanupOutcome::Failed {
@@ -1138,7 +1221,7 @@ fn execute_one(plan: &CleanupPlan, item: &CleanupCandidate, trash: &Trash) -> Cl
 pub fn format_cleanup_report(report: &CleanupReport) -> String {
     let mut out = format!(
         "Cleanup scan of {}: {} visited, {} reclaimable{}\n",
-        report.root.display(),
+        escape_display_text(&report.root.to_string_lossy()),
         report.visited,
         format_size(report.reclaimable_bytes()),
         if report.is_complete() {
@@ -1495,5 +1578,335 @@ mod tests {
             .iter()
             .all(|c| c.category != CleanupCategory::EmptyFolders));
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod chief1725_tests {
+    use super::*;
+    #[test]
+    fn chief1725_report_sanitizes_format_spoof_root() {
+        let report = CleanupReport {
+            root: PathBuf::from("/tmp/evil\u{13430}\u{202e}root"),
+            scanned_at_unix: 0,
+            visited: 0,
+            files: 0,
+            dirs: 0,
+            symlinks: 0,
+            candidates: vec![],
+            totals: vec![],
+            skipped_hidden: 0,
+            excluded_entries: 0,
+            depth_limited_dirs: 0,
+            errors: vec![],
+            error_count: 0,
+            truncated: false,
+            cancelled: false,
+        };
+        let text = format_cleanup_report(&report);
+        assert!(
+            !text.contains('\u{13430}') && !text.contains('\u{202e}'),
+            "{text}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief1541_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn root(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-cleanup-1541-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn candidate(path: PathBuf, size: u64, mtime: i64) -> CleanupCandidate {
+        CleanupCandidate {
+            path,
+            category: CleanupCategory::Temporary,
+            size,
+            reclaimable_bytes: size,
+            modified_unix: mtime,
+            is_dir: false,
+            is_symlink: false,
+            link_count: 1,
+            preselected: true,
+        }
+    }
+
+    fn write_at(path: &Path, bytes: &[u8], mtime: i64) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+        let when = SystemTime::UNIX_EPOCH + Duration::from_secs(mtime as u64);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(when))
+            .unwrap();
+    }
+
+    #[test]
+    fn chief1541_protected_path_normalizes_dotdot() {
+        assert!(is_protected_path(Path::new("/tmp/../usr")));
+        assert!(is_protected_path(Path::new("/tmp/../usr/local")));
+        assert!(is_protected_path(Path::new("/x/../../etc/passwd")));
+        // Normalizing must also clear false positives.
+        assert!(!is_protected_path(Path::new("/usr/../tmp/work")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief1541_scan_refuses_symlinked_root_into_protected_tree() {
+        let base = root("scanlink");
+        let link = base.join("innocent");
+        std::os::unix::fs::symlink("/etc", &link).unwrap();
+        let options = CleanupOptions {
+            max_entries: 5,
+            ..CleanupOptions::default()
+        };
+        let err = scan_cleanup(&link, &options).unwrap_err();
+        assert!(
+            matches!(err, CleanupError::ProtectedRoot(_)),
+            "symlinked root into /etc must be refused, got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chief1541_execute_refuses_dotdot_escape() {
+        let base = root("dotdot");
+        let scanned = base.join("scanned");
+        fs::create_dir_all(&scanned).unwrap();
+        let victim = base.join("victim.tmp");
+        write_at(&victim, b"12345", 1_700_000_000);
+        let plan = CleanupPlan {
+            root: scanned.clone(),
+            created_at_unix: 0,
+            items: vec![candidate(scanned.join("../victim.tmp"), 5, 1_700_000_000)],
+        };
+        let trash = Trash::at(&base.join("trash"));
+        let exec = execute_cleanup(&plan, &trash);
+        assert_eq!(exec.trashed(), 0, "{:?}", exec.outcomes);
+        assert!(
+            matches!(exec.outcomes[0], CleanupOutcome::Refused { .. }),
+            "{:?}",
+            exec.outcomes
+        );
+        assert!(victim.exists(), "outside file must survive");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief1541_execute_refuses_symlinked_parent_escape() {
+        let base = root("linkparent");
+        let scanned = base.join("scanned");
+        let outside = base.join("outside");
+        fs::create_dir_all(&scanned).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("victim.tmp");
+        write_at(&victim, b"12345", 1_700_000_000);
+        std::os::unix::fs::symlink(&outside, scanned.join("link")).unwrap();
+        let plan = CleanupPlan {
+            root: scanned.clone(),
+            created_at_unix: 0,
+            items: vec![candidate(scanned.join("link/victim.tmp"), 5, 1_700_000_000)],
+        };
+        let trash = Trash::at(&base.join("trash"));
+        let exec = execute_cleanup(&plan, &trash);
+        assert_eq!(exec.trashed(), 0, "{:?}", exec.outcomes);
+        assert!(
+            matches!(exec.outcomes[0], CleanupOutcome::Refused { .. }),
+            "{:?}",
+            exec.outcomes
+        );
+        assert!(victim.exists(), "outside file must survive");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chief1541_fingerprint_cannot_be_forged_with_newlines_in_path() {
+        let report = |candidates: Vec<CleanupCandidate>| CleanupReport {
+            root: PathBuf::from("/r"),
+            scanned_at_unix: 7,
+            visited: 3,
+            files: 0,
+            dirs: 0,
+            symlinks: 0,
+            candidates,
+            totals: Vec::new(),
+            skipped_hidden: 0,
+            excluded_entries: 0,
+            depth_limited_dirs: 0,
+            errors: Vec::new(),
+            error_count: 0,
+            truncated: false,
+            cancelled: false,
+        };
+        let mut a = candidate(PathBuf::from("/r/a"), 1, 2);
+        a.reclaimable_bytes = 3;
+        let mut b = candidate(PathBuf::from("/r/b"), 4, 5);
+        b.category = CleanupCategory::Logs;
+        b.reclaimable_bytes = 6;
+        let two = report(vec![a, b]);
+        // One candidate whose path embeds the first item line and
+        // the start of the second: raw tab/newline joining makes
+        // its fingerprint material identical to `two`.
+        let mut forged = candidate(PathBuf::from("/r/a\ttemporary\t1\t2\t3\nitem\t/r/b"), 4, 5);
+        forged.category = CleanupCategory::Logs;
+        forged.reclaimable_bytes = 6;
+        let one = report(vec![forged]);
+        assert_ne!(two.fingerprint(), one.fingerprint());
+    }
+}
+
+/// Chief 1641 lane 1: cleanup accounting sums saturate instead
+/// of wrapping/panicking on hostile or crafted totals, matching
+/// the saturating accounting in dup_detect/duplicates.
+#[cfg(test)]
+mod chief1641_tests {
+    use super::*;
+
+    fn candidate(path: &str, reclaimable: u64) -> CleanupCandidate {
+        CleanupCandidate {
+            path: PathBuf::from(path),
+            category: CleanupCategory::Temporary,
+            size: reclaimable,
+            reclaimable_bytes: reclaimable,
+            modified_unix: 1,
+            is_dir: false,
+            is_symlink: false,
+            link_count: 1,
+            preselected: true,
+        }
+    }
+
+    #[test]
+    fn chief1341_cleanup_routed_per_volume() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-cleanup-chief1341-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // Two subtrees stand in for two volumes under one plan.
+        let a = root.join("volA/junk.tmp");
+        let b = root.join("volB/junk.tmp");
+        for (path, body) in [(&a, b"aaaa".as_slice()), (&b, b"bbbbbb".as_slice())] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+            let when =
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        let item = |path: PathBuf, size: u64| CleanupCandidate {
+            path,
+            category: CleanupCategory::Temporary,
+            size,
+            reclaimable_bytes: size,
+            modified_unix: 1_000_000,
+            is_dir: false,
+            is_symlink: false,
+            link_count: 1,
+            preselected: true,
+        };
+        let plan = CleanupPlan {
+            root: root.clone(),
+            created_at_unix: 1,
+            items: vec![item(a.clone(), 4), item(b.clone(), 6)],
+        };
+        let trash_a = root.join("trashA");
+        let trash_b = root.join("trashB");
+        let vol_b = root.join("volB");
+        let (ta, tb) = (trash_a.clone(), trash_b.clone());
+        let mut router = TrashRouter::with_resolver(move |path| {
+            if path.starts_with(&vol_b) {
+                Trash::at(tb.clone())
+            } else {
+                Trash::at(ta.clone())
+            }
+        });
+        let exec = execute_cleanup_routed(&plan, &mut router);
+        assert_eq!(exec.trashed(), 2, "{:?}", exec.outcomes);
+        assert!(!a.exists() && !b.exists());
+        // Each item landed in its own volume's trash, named in
+        // the outcome, with a .trashinfo the browser can list.
+        let landed: Vec<&PathBuf> = exec
+            .outcomes
+            .iter()
+            .map(|o| match o {
+                CleanupOutcome::Trashed { trashed_to, .. } => trashed_to,
+                other => panic!("expected trashed, got {other:?}"),
+            })
+            .collect();
+        assert!(landed[0].starts_with(trash_a.join("files")), "{landed:?}");
+        assert!(landed[1].starts_with(trash_b.join("files")), "{landed:?}");
+        assert_eq!(Trash::at(&trash_a).list().unwrap().len(), 1);
+        assert_eq!(Trash::at(&trash_b).list().unwrap().len(), 1);
+        assert_eq!(router.roots_used().len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chief1641_reclaimable_sums_saturate() {
+        let plan = CleanupPlan {
+            root: PathBuf::from("/tmp/root"),
+            created_at_unix: 1,
+            items: vec![
+                candidate("/tmp/root/a.tmp", u64::MAX),
+                candidate("/tmp/root/b.tmp", u64::MAX),
+            ],
+        };
+        assert_eq!(plan.reclaimable_bytes(), u64::MAX);
+        let execution = CleanupExecution {
+            outcomes: vec![
+                CleanupOutcome::Trashed {
+                    path: PathBuf::from("/tmp/root/a.tmp"),
+                    trashed_to: PathBuf::from("/tmp/trash/files/a.tmp"),
+                    reclaimable_bytes: u64::MAX,
+                },
+                CleanupOutcome::Trashed {
+                    path: PathBuf::from("/tmp/root/b.tmp"),
+                    trashed_to: PathBuf::from("/tmp/trash/files/b.tmp"),
+                    reclaimable_bytes: u64::MAX,
+                },
+            ],
+        };
+        assert_eq!(execution.reclaimed_bytes(), u64::MAX);
+        let report = CleanupReport {
+            root: PathBuf::from("/tmp/root"),
+            scanned_at_unix: 1,
+            visited: 2,
+            files: 2,
+            dirs: 0,
+            symlinks: 0,
+            candidates: Vec::new(),
+            totals: CleanupCategory::ALL
+                .into_iter()
+                .map(|category| CategoryTotal {
+                    category,
+                    items: 1,
+                    logical_bytes: u64::MAX,
+                    reclaimable_bytes: u64::MAX,
+                    listed: 0,
+                })
+                .collect(),
+            skipped_hidden: 0,
+            excluded_entries: 0,
+            depth_limited_dirs: 0,
+            errors: Vec::new(),
+            error_count: 0,
+            truncated: false,
+            cancelled: false,
+        };
+        assert_eq!(report.reclaimable_bytes(), u64::MAX);
+        assert_eq!(report.preselected_bytes(), u64::MAX);
     }
 }

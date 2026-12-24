@@ -660,3 +660,75 @@ fn proof16_poly_real_roots_cauchy_overflow() {
     rel_close(roots[0], -1e80, 1e-5, "poly root neg");
     rel_close(roots[1], 1e80, 1e-5, "poly root pos");
 }
+
+// ---------------------------------------------------------------------
+// Cross-review fixes (Glint, PR #954): gamma_pdf / Kalman / CAGR
+// extreme-scale regressions introduced by the proof16 forms.
+// ---------------------------------------------------------------------
+
+#[test]
+fn proof16_gamma_pdf_large_shape_at_mean() {
+    use crate::applied::gamma_pdf;
+    // ln z formed as a difference of logs (~116 each) left a
+    // spurious z-1 ~1e-14; shape * bracket then read ~-1e22
+    // and the density at the mean returned 0. True density
+    // ~1/(sqrt(2 pi shape) scale) = 1.33e-26.
+    rel_close(
+        gamma_pdf(3e50, 1e50, 3.0).unwrap(),
+        1.329_807_6e-26,
+        1e-6,
+        "gamma pdf large shape at mean",
+    );
+    // Guard: one sd-ish off the mean at shape 1e12
+    // (z-1 = 1e-6, shape*d^2/2 = 0.5).
+    rel_close(
+        gamma_pdf(1e12 * (1.0 + 1e-6), 1e12, 1.0).unwrap(),
+        2.419_707_4e-7,
+        1e-6,
+        "gamma pdf large shape off mean",
+    );
+}
+
+#[test]
+fn proof16_kalman_disparate_variances() {
+    use crate::leap9::Kalman1d;
+    // Max-normalization underflowed the smaller variance to
+    // 0: posterior variance read 0 although it is ~1e-308.
+    let mut k = Kalman1d::new(0.0, 1e308, 0.0, 1e-308).unwrap();
+    let gain = k.update(1.0).unwrap();
+    rel_close(gain, 1.0, 1e-15, "kalman disparate gain");
+    rel_close(k.variance, 1e-308, 1e-12, "kalman disparate variance");
+    // Swapped: prior variance tiny, measurement huge.
+    let mut k = Kalman1d::new(0.0, 1e-308, 0.0, 1e308).unwrap();
+    let gain = k.update(1.0).unwrap();
+    close(gain, 0.0, 1e-300, "kalman disparate gain swapped");
+    rel_close(
+        k.variance,
+        1e-308,
+        1e-12,
+        "kalman disparate variance swapped",
+    );
+}
+
+#[test]
+fn proof16_cagr_extreme_scale_near_unity() {
+    use crate::applied::cagr;
+    // ln(end)-ln(begin) at ln ~347: ulp 5.7e-14 swamped the
+    // 2^-40 log-ratio (percent-level error). Near-unity
+    // ratios need ln_1p((end-begin)/begin). Powers of two
+    // keep the represented ratio exact.
+    let begin = 2f64.powi(500);
+    let end = begin + 2f64.powi(460);
+    rel_close(
+        cagr(begin, end, 1.0).unwrap(),
+        2f64.powi(-40),
+        1e-12,
+        "cagr extreme near unity",
+    );
+    rel_close(
+        cagr(end, begin, 1.0).unwrap(),
+        -2f64.powi(-40),
+        1e-9,
+        "cagr extreme near unity down",
+    );
+}

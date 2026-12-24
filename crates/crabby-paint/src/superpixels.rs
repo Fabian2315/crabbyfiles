@@ -31,12 +31,12 @@
 //!
 //! Hostile-input rules: inconsistent canvases refused,
 //! pixel counts capped at [`MAX_SUPERPIXEL_PIXELS`], region
-//! and seed counts clamped, iterations capped, no panics.
+//! and seed counts/iterations refused past caps, no panics.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, MAX_CANVAS_DIM};
 use crate::imaging::is_consistent_canvas;
 
 /// Most pixels one superpixel/watershed pass processes.
@@ -49,10 +49,14 @@ pub const MAX_SLIC_ITERATIONS: usize = 50;
 pub const MAX_WATERSHED_SEEDS: usize = 65_536;
 
 fn rgb(px: u32) -> [f32; 3] {
+    // Premultiplied: stored RGB under alpha 0 is invisible and
+    // must not steer clustering, watershed gradients, region
+    // growing, or mean colours.
+    let a = ((px >> 24) & 0xff) as f32 / 255.0;
     [
-        ((px >> 16) & 0xff) as f32,
-        ((px >> 8) & 0xff) as f32,
-        (px & 0xff) as f32,
+        ((px >> 16) & 0xff) as f32 * a,
+        ((px >> 8) & 0xff) as f32 * a,
+        (px & 0xff) as f32 * a,
     ]
 }
 
@@ -93,17 +97,50 @@ impl SuperpixelMap {
     fn consistent(&self) -> bool {
         self.width >= 1
             && self.height >= 1
+            && self.width <= MAX_CANVAS_DIM
+            && self.height <= MAX_CANVAS_DIM
             && self.labels.len() as u64 == self.width as u64 * self.height as u64
             && self.labels.len() <= MAX_SUPERPIXEL_PIXELS
     }
+
+    /// Label histogram, or `None` when a label points
+    /// past the centre list. Forged labels were rendered
+    /// black inside a `Some` and clamped into the last
+    /// region on merge (proof round 11); adjacency /
+    /// boundaries keep the loose `consistent` check so
+    /// watershed label maps still work there.
+    fn label_histogram(&self) -> Option<Vec<usize>> {
+        let mut hist = vec![0usize; self.centers.len()];
+        for &label in &self.labels {
+            *hist.get_mut(label as usize)? += 1;
+        }
+        Some(hist)
+    }
+
+    /// Centres agree with the label map: every label in
+    /// range, each centre's `count` equal to its label
+    /// histogram (a forged count saturated merged
+    /// colours), positions finite.
+    fn centers_consistent(&self) -> bool {
+        self.consistent()
+            && !self.centers.is_empty()
+            && self
+                .centers
+                .iter()
+                .all(|c| c.x.is_finite() && c.y.is_finite())
+            && self
+                .label_histogram()
+                .is_some_and(|hist| hist.iter().zip(&self.centers).all(|(n, c)| *n == c.count))
+    }
 }
 
-/// SLIC superpixels: approximately `k` regions (clamped to
-/// `1..=`[`MAX_SUPERPIXELS`] and to the pixel count),
-/// `compactness` (clamped `0.1..=100`, typical 5–20; higher
+/// SLIC superpixels: approximately `k` regions
+/// (`1..=`[`MAX_SUPERPIXELS`], capped by the pixel count),
+/// `compactness` in `0.1..=100` (typical 5–20; higher
 /// = more regular shapes, lower = tighter colour adherence),
-/// `iterations` clamped to `1..=`[`MAX_SLIC_ITERATIONS`]
-/// (10 is plenty). Centres start on a regular grid nudged
+/// `iterations` in `1..=`[`MAX_SLIC_ITERATIONS`]
+/// (10 is plenty); outside is refused (proof20).
+/// Centres start on a regular grid nudged
 /// to the lowest-gradient pixel in their 3×3 neighbourhood,
 /// per the original paper. Empty regions are dropped and
 /// labels compacted, so the returned count may be under `k`
@@ -115,18 +152,16 @@ pub fn slic(
     compactness: f32,
     iterations: usize,
 ) -> Option<SuperpixelMap> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas)
+        || !(1..=MAX_SUPERPIXELS).contains(&k)
+        || !(0.1..=100.0).contains(&compactness)
+        || !(1..=MAX_SLIC_ITERATIONS).contains(&iterations)
+    {
         return None;
     }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
     let n = w * h;
-    let k = k.clamp(1, MAX_SUPERPIXELS).min(n);
-    let compactness = if compactness.is_finite() {
-        compactness.clamp(0.1, 100.0)
-    } else {
-        10.0
-    };
-    let iterations = iterations.clamp(1, MAX_SLIC_ITERATIONS);
+    let k = k.min(n);
     // Work cap: pixels x iterations bounded (the search
     // windows revisit each pixel a few times per round).
     let iterations = iterations.min((67_108_864usize / n.max(1)).max(1));
@@ -274,16 +309,14 @@ pub fn slic(
 /// Mosaic render: every pixel replaced by its region's mean
 /// colour. `None` on an inconsistent map.
 pub fn superpixel_mean_canvas(map: &SuperpixelMap) -> Option<Canvas> {
-    if !map.consistent() {
+    if !map.consistent() || map.label_histogram().is_none() {
         return None;
     }
     let mut out = Canvas::new(map.width, map.height, 0xff00_0000);
     for (i, &label) in map.labels.iter().enumerate() {
-        out.pixels[i] = map
-            .centers
-            .get(label as usize)
-            .map(|c| c.color)
-            .unwrap_or(0xff00_0000);
+        let color = map.centers[label as usize].color;
+        // Alpha-0 centre RGB is invisible, never a colour.
+        out.pixels[i] = if color >> 24 == 0 { 0 } else { color };
     }
     Some(out)
 }
@@ -365,20 +398,21 @@ pub fn region_adjacency(map: &SuperpixelMap) -> Vec<Adjacency> {
 }
 
 /// Merge adjacent regions whose mean colours are within
-/// `threshold` (RGB Euclidean distance, sanitised
-/// `0..=442`): union-find over the adjacency graph, then
-/// relabel compactly and recompute centres as count-weighted
+/// `threshold` (RGB Euclidean distance, `0..=442`):
+/// union-find over the adjacency graph, then relabel
+/// compactly and recompute centres as count-weighted
 /// means. Returns the merged map; region count only ever
-/// shrinks. An inconsistent map is returned unchanged.
+/// shrinks. An inconsistent map or out-of-range threshold
+/// yields the empty refusal map (proof20).
 pub fn merge_similar(map: &SuperpixelMap, threshold: f32) -> SuperpixelMap {
-    if !map.consistent() || map.centers.is_empty() {
-        return map.clone();
+    if !map.centers_consistent() || !(0.0..=442.0).contains(&threshold) {
+        return SuperpixelMap {
+            width: 0,
+            height: 0,
+            labels: Vec::new(),
+            centers: Vec::new(),
+        };
     }
-    let threshold = if threshold.is_finite() {
-        threshold.clamp(0.0, 442.0)
-    } else {
-        0.0
-    };
     let n = map.centers.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -463,14 +497,21 @@ pub fn merge_similar(map: &SuperpixelMap, threshold: f32) -> SuperpixelMap {
 /// flood), 4-connected. Every pixel takes the label of the
 /// seed whose flood reaches it first, so boundaries settle
 /// on gradient ridges. Returns row-major labels, or `None`
-/// on an inconsistent canvas, no in-bounds seeds, or seeds
-/// past [`MAX_WATERSHED_SEEDS`] after filtering (extra seeds
-/// are ignored, not an error — see code: input is truncated).
+/// on an inconsistent canvas, no seeds, seeds past
+/// [`MAX_WATERSHED_SEEDS`], an out-of-bounds seed, or a
+/// duplicate seed coordinate (proof24: none of these are
+/// truncated/dropped into a complete-looking flood).
 pub fn watershed(canvas: &Canvas, seeds: &[(u32, u32, u32)]) -> Option<Vec<u32>> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || seeds.len() > MAX_WATERSHED_SEEDS {
         return None;
     }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
+    if seeds
+        .iter()
+        .any(|&(x, y, _)| x as usize >= w || y as usize >= h)
+    {
+        return None;
+    }
     // Gradient magnitude (Sobel on luma), scaled to u32 keys.
     let field: Vec<f32> = canvas.pixels.iter().map(|&px| luma(px)).collect();
     let gradient = |x: usize, y: usize| -> u32 {
@@ -485,18 +526,19 @@ pub fn watershed(canvas: &Canvas, seeds: &[(u32, u32, u32)]) -> Option<Vec<u32>>
         ((gx * gx + gy * gy).sqrt() * 16.0) as u32
     };
     let mut labels = vec![u32::MAX; w * h];
+    // Visited is tracked separately: u32::MAX is a legitimate
+    // caller label, not only the unfilled sentinel.
+    let mut visited = vec![false; w * h];
     // (gradient, insertion order, index, label) min-heap via Reverse.
     let mut heap: BinaryHeap<Reverse<(u32, u64, usize, u32)>> = BinaryHeap::new();
     let mut order = 0u64;
     let mut seeded = 0usize;
-    for &(x, y, label) in seeds.iter().take(MAX_WATERSHED_SEEDS) {
-        if x as usize >= w || y as usize >= h {
-            continue;
-        }
+    for &(x, y, label) in seeds {
         let idx = y as usize * w + x as usize;
-        if labels[idx] != u32::MAX {
-            continue;
+        if visited[idx] {
+            return None;
         }
+        visited[idx] = true;
         labels[idx] = label;
         heap.push(Reverse((
             gradient(x as usize, y as usize),
@@ -525,7 +567,8 @@ pub fn watershed(canvas: &Canvas, seeds: &[(u32, u32, u32)]) -> Option<Vec<u32>>
                 continue;
             }
             let nidx = ny * w + nx;
-            if labels[nidx] == u32::MAX {
+            if !visited[nidx] {
+                visited[nidx] = true;
                 labels[nidx] = label;
                 heap.push(Reverse((gradient(nx, ny), order, nidx, label)));
                 order += 1;
@@ -549,12 +592,13 @@ pub struct GrownRegion {
 
 /// Adaptive region growing from `(seed_x, seed_y)`: a
 /// neighbour joins when its RGB distance to the region's
-/// *running mean* is within `tolerance` (sanitised
+/// *running mean* is within `tolerance` (
 /// `0..=442`), so the region can follow a gradual ramp the
 /// fixed-seed wand would stop on — and, honestly, can also
 /// leak across a soft edge for the same reason; tolerance
 /// is the control. 4- or 8-connectivity. `None` on an
-/// inconsistent canvas or out-of-bounds seed.
+/// inconsistent canvas, out-of-bounds seed, or tolerance
+/// outside `0..=442` (proof20).
 pub fn region_grow(
     canvas: &Canvas,
     seed_x: u32,
@@ -565,11 +609,9 @@ pub fn region_grow(
     if !canvas_ok(canvas) || seed_x >= canvas.width || seed_y >= canvas.height {
         return None;
     }
-    let tolerance = if tolerance.is_finite() {
-        tolerance.clamp(0.0, 442.0)
-    } else {
-        0.0
-    };
+    if !(0.0..=442.0).contains(&tolerance) {
+        return None;
+    }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
     let mut mask = vec![false; w * h];
     let seed_idx = seed_y as usize * w + seed_x as usize;
@@ -680,7 +722,8 @@ mod tests {
         let map = slic(&flat, 9, 10.0, 5).unwrap();
         assert!(map.region_count() >= 1);
         let tiny = Canvas::new(1, 1, 0xffff_ffff);
-        let map = slic(&tiny, 100, f32::NAN, 0).unwrap();
+        assert!(slic(&tiny, 100, f32::NAN, 0).is_none());
+        let map = slic(&tiny, 100, 10.0, 5).unwrap();
         assert_eq!(map.region_count(), 1);
         let bad = Canvas {
             width: 5,
