@@ -1324,9 +1324,10 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// count when they state, and ColorMap three SHORT
 /// planes of 2^BitsPerSample entries when both state
 /// (every stated sample depth agreeing); WhitePoint
-/// lies inside (or on) the PrimaryChromaticities
-/// triangle when both state, ColorMap states a
-/// palette image, the YCbCr tags a YCbCr
+/// and PrimaryChromaticities state chromaticities
+/// with positive y, the white lying inside (or on)
+/// the primaries triangle when both state, ColorMap
+/// states a palette image, the YCbCr tags a YCbCr
 /// image (YCbCrCoefficients positive luma weights
 /// summing to exactly one), and ReferenceBlackWhite
 /// an RGB or YCbCr image, when
@@ -1832,7 +1833,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x013E | 0x013F => {
                     // WhitePoint / PrimaryChromaticities:
                     // CIE xy pairs (x + y at most one,
-                    // not the origin). The three primary
+                    // y positive: a stated white/primary
+                    // light carries luminance). The
+                    // three primary
                     // pairs span the gamut triangle, so
                     // they neither coincide nor lie on
                     // one line (nonzero signed area).
@@ -1848,7 +1851,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         && n == if tag == 0x013E { 2 } else { 6 }
                         && r.chunks_exact(2).all(|pair| {
                             let (x, y) = (pair[0], pair[1]);
-                            (x.0 != 0 || y.0 != 0)
+                            y.0 != 0
                                 && u128::from(x.0) * u128::from(y.1)
                                     + u128::from(y.0) * u128::from(x.1)
                                     <= u128::from(x.1) * u128::from(y.1)
@@ -4181,8 +4184,9 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// ISO 639-1/3166-1 codes in canonical case) with
 /// records inside the
 /// element, one non-negative XYZ triple for the
-/// primaries/white/black/luminance tags (white Y
-/// positive), exact `curv`/`para` TRCs (para types
+/// primaries/white/black/luminance tags (white and
+/// matrix-primary Y positive), exact `curv`/`para`
+/// TRCs (para types
 /// 1..=4 with positive exponent/scale, and for the
 /// piecewise types a positive slope and a breakpoint
 /// in (0, 1]), the Apple `vcgt` formula/table forms, a 3x3 `sf32`
@@ -4596,15 +4600,18 @@ fn icc_tag_element_exact(
             _ => false,
         },
         b"wtpt" | b"bkpt" | b"rXYZ" | b"gXYZ" | b"bXYZ" | b"lumi" => {
-            // One XYZ triple; the white point Y and the
-            // luminance Y are positive, and lumi states
-            // Y only (X and Z zero).
+            // One XYZ triple; the white point Y, each
+            // matrix primary Y, and the luminance Y are
+            // positive (a stated primary light carries
+            // luminance; the black point may state
+            // zero), and lumi states Y only (X and Z
+            // zero).
             kind == b"XYZ "
                 && element.len() == 20
                 && [8, 12, 16]
                     .iter()
                     .all(|at| i32::from_be_bytes(element[*at..*at + 4].try_into().unwrap()) >= 0)
-                && (sig != b"wtpt" || u32_at(12) != 0)
+                && (!matches!(sig, b"wtpt" | b"rXYZ" | b"gXYZ" | b"bXYZ") || u32_at(12) != 0)
                 && (sig != b"lumi" || (u32_at(8) == 0 && u32_at(12) != 0 && u32_at(16) == 0))
         }
         b"tech" | b"ciis" => {
@@ -31720,6 +31727,202 @@ mod proof223b_tests {
         assert!(
             bad.is_empty(),
             "PNG eXIf WhitePoint-in-primaries cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof267_heif_icc_matrix_primary_y_positive() {
+        // Each matrix primary (rXYZ/gXYZ/bXYZ) is the
+        // XYZ of that primary at full drive: a stated
+        // primary light, so its Y (luminance) is
+        // positive, as the white point's already is
+        // (the black point may state zero, proof266).
+        // A primary with Y zero contributes no
+        // luminance at any drive and states no primary
+        // a decoder can mix to the white. The column
+        // sum against wtpt stays unpinned: a non-D50
+        // wtpt with chad over the D50-adapted matrix
+        // is pinned valid (proof238), so no naive sum
+        // relation is confirmable here. resp/devs/bfd
+        // internals likewise stay unpinned (proof264).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let swapped = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        add(
+            &p236_profile(
+                b"mntr",
+                b"RGB ",
+                &p236_joined(&[p236_base(), p236_matrix()]),
+            ),
+            true,
+            "pin: matrix primaries as stated",
+        );
+        for (sig, element, label) in [
+            (
+                b"rXYZ" as &'static [u8; 4],
+                p234_xyz(0x6FA2, 1, 0x0390),
+                "pin: rXYZ Y one unit",
+            ),
+            (b"gXYZ", p234_xyz(0x6299, 1, 0x18DA), "pin: gXYZ Y one unit"),
+            (b"bXYZ", p234_xyz(0x24A0, 1, 0xB6CF), "pin: bXYZ Y one unit"),
+        ] {
+            add(&swapped(sig, element), true, label);
+        }
+        for (sig, element, label) in [
+            (
+                b"rXYZ" as &'static [u8; 4],
+                p234_xyz(0x6FA2, 0, 0x0390),
+                "rXYZ Y zero",
+            ),
+            (b"gXYZ", p234_xyz(0x6299, 0, 0x18DA), "gXYZ Y zero"),
+            (b"bXYZ", p234_xyz(0x24A0, 0, 0xB6CF), "bXYZ Y zero"),
+            (b"rXYZ", p234_xyz(0, 0, 0), "rXYZ all zero"),
+            (b"gXYZ", p234_xyz(0, 0, 0), "gXYZ all zero"),
+            (b"bXYZ", p234_xyz(0, 0, 0), "bXYZ all zero"),
+        ] {
+            add(&swapped(sig, element), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC matrix-primary Y cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof267_png_exif_chromaticity_y_positive() {
+        // WhitePoint and each PrimaryChromaticities
+        // pair state a CIE xy chromaticity of a stated
+        // light (the white, the three primaries): the
+        // y coordinate is Y/(X+Y+Z), so y zero states
+        // zero luminance -- no white or primary a
+        // decoder can mix (proof265/266). Only y is
+        // pinned positive; an x of zero stays
+        // unpinned, as no in-repo form states it.
+        // Predictor 2 over complex floating point
+        // likewise stays unpinned (proof264).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        // Coordinates in thousandths, as in proof266.
+        let case = |white: Option<(u32, u32)>, primaries: Option<[(u32, u32); 3]>| {
+            let count = u16::from(white.is_some()) + u16::from(primaries.is_some());
+            let values_at = 8 + 2 + 12 * u32::from(count) + 4;
+            let mut exif = b"II*\0".to_vec();
+            exif.extend_from_slice(&8u32.to_le_bytes());
+            exif.extend_from_slice(&count.to_le_bytes());
+            let mut at = values_at;
+            if white.is_some() {
+                exif.extend_from_slice(&0x013Eu16.to_le_bytes());
+                exif.extend_from_slice(&5u16.to_le_bytes());
+                exif.extend_from_slice(&2u32.to_le_bytes());
+                exif.extend_from_slice(&at.to_le_bytes());
+                at += 16;
+            }
+            if primaries.is_some() {
+                exif.extend_from_slice(&0x013Fu16.to_le_bytes());
+                exif.extend_from_slice(&5u16.to_le_bytes());
+                exif.extend_from_slice(&6u32.to_le_bytes());
+                exif.extend_from_slice(&at.to_le_bytes());
+            }
+            exif.extend_from_slice(&0u32.to_le_bytes());
+            let rat = |exif: &mut Vec<u8>, v: u32| {
+                exif.extend_from_slice(&v.to_le_bytes());
+                exif.extend_from_slice(&1000u32.to_le_bytes());
+            };
+            if let Some((x, y)) = white {
+                rat(&mut exif, x);
+                rat(&mut exif, y);
+            }
+            if let Some(pairs) = primaries {
+                for (x, y) in pairs {
+                    rat(&mut exif, x);
+                    rat(&mut exif, y);
+                }
+            }
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let srgb = [(640, 330), (300, 600), (150, 60)];
+        for (white, primaries, label) in [
+            (Some((313, 329)), None, "pin: WhitePoint D65"),
+            (Some((313, 1)), None, "pin: WhitePoint y one thousandth"),
+            (None, Some(srgb), "pin: PrimaryChromaticities sRGB"),
+            (
+                None,
+                Some([(640, 330), (300, 600), (150, 1)]),
+                "pin: blue primary y one thousandth",
+            ),
+        ] {
+            add(&case(white, primaries), true, label);
+        }
+        for (white, primaries, label) in [
+            (Some((313, 0)), None, "WhitePoint y zero"),
+            (Some((640, 0)), None, "WhitePoint y zero at red x"),
+            (
+                None,
+                Some([(640, 0), (300, 600), (150, 60)]),
+                "red primary y zero",
+            ),
+            (
+                None,
+                Some([(640, 330), (300, 0), (150, 60)]),
+                "green primary y zero",
+            ),
+            (
+                None,
+                Some([(640, 330), (300, 600), (150, 0)]),
+                "blue primary y zero",
+            ),
+        ] {
+            add(&case(white, primaries), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf chromaticity-y cases wrong: {bad:?}"
         );
     }
 }
