@@ -492,7 +492,11 @@ pub fn ntp_reference_id_label16(packet: &NtpPacket16) -> String {
                 .collect::<String>()
                 .trim_end_matches(['\0', ' '])
                 .to_string();
-            if text.is_empty() {
+            // Never echo control/format bytes from the wire
+            // into a log/UI label (proof 23): the trimmed id
+            // must be non-empty printable ASCII without
+            // spaces, as the kiss-code path already required.
+            if text.is_empty() || !text.bytes().all(|b| b.is_ascii_graphic()) {
                 "primary reference (unnamed)".to_string()
             } else {
                 format!("reference clock {text}")
@@ -611,9 +615,20 @@ pub fn ntp_decode16(bytes: &[u8]) -> Option<NtpPacket16> {
 }
 
 /// Encode a packet. `None` when the result would exceed
-/// the packet cap or the MAC trailer is not 20/24 bytes.
+/// the packet cap, the MAC trailer is not 20/24 bytes, or
+/// the packet is structurally impossible (proof 23):
+/// version outside 1..=4 (a future version is refused,
+/// never emitted), stratum above 16, precision exponent
+/// outside -32..=0, or a negative root delay — the same
+/// fields `ntp_validate16` flags. Poll is not refused
+/// here: decoded packets round-trip (proof 6).
 pub fn ntp_encode16(packet: &NtpPacket16) -> Option<Vec<u8>> {
-    if packet.extensions.len() > MAX_NTP_EXTENSIONS16 || packet.version > 7 {
+    if packet.extensions.len() > MAX_NTP_EXTENSIONS16
+        || !(1..=4).contains(&packet.version)
+        || packet.stratum > 16
+        || !(-32..=0).contains(&packet.precision)
+        || packet.root_delay_raw < 0
+    {
         return None;
     }
     if let Some(mac) = &packet.mac {
@@ -726,6 +741,12 @@ pub enum NtpIssue16 {
     HugeRootDispersion,
     /// Poll exponent outside 4..=17.
     PollOutOfRange,
+    /// Precision exponent outside -32..=0.
+    PrecisionOutOfRange,
+    /// More extension fields than the encoder accepts.
+    TooManyExtensions,
+    /// MAC trailer not 20/24 bytes.
+    BadMacLength,
 }
 
 impl NtpIssue16 {
@@ -741,6 +762,9 @@ impl NtpIssue16 {
             Self::NegativeRootDelay => "negative root delay",
             Self::HugeRootDispersion => "root dispersion over 16 seconds",
             Self::PollOutOfRange => "poll exponent outside 4..=17",
+            Self::PrecisionOutOfRange => "precision exponent outside -32..=0",
+            Self::TooManyExtensions => "more extension fields than the cap",
+            Self::BadMacLength => "MAC trailer is not 20 or 24 bytes",
         }
     }
 }
@@ -795,6 +819,22 @@ pub fn ntp_validate16(packet: &NtpPacket16) -> Vec<NtpIssue16> {
     }
     if !(4..=17).contains(&packet.poll) {
         issues.push(NtpIssue16::PollOutOfRange);
+    }
+    // Precision/extensions/MAC were never inspected, so a
+    // forged packet read as structurally plausible while
+    // the encoder refused it (proof 23).
+    if !(-32..=0).contains(&packet.precision) {
+        issues.push(NtpIssue16::PrecisionOutOfRange);
+    }
+    if packet.extensions.len() > MAX_NTP_EXTENSIONS16 {
+        issues.push(NtpIssue16::TooManyExtensions);
+    }
+    if packet
+        .mac
+        .as_ref()
+        .is_some_and(|mac| mac.len() != 20 && mac.len() != 24)
+    {
+        issues.push(NtpIssue16::BadMacLength);
     }
     issues
 }
@@ -1218,15 +1258,26 @@ pub struct NmeaRmc16 {
 }
 
 impl NmeaRmc16 {
-    /// Speed over ground in km/h.
+    /// Speed over ground in km/h; `None` for a forged
+    /// speed outside the parser range (proof 23).
     pub fn speed_kmh16(&self) -> Option<f64> {
-        self.speed_knots.map(|kn| kn * 1.852)
+        self.speed_knots
+            .filter(|kn| finite_in16(*kn, 0.0, 10_000.0))
+            .map(|kn| kn * 1.852)
     }
     /// Full Unix instant from date + time, when both are
     /// present. This is the receiver's UTC, leap seconds
-    /// already applied by the receiver.
+    /// already applied by the receiver. A forged date/time
+    /// refuses instead of laundering through the epoch.
     pub fn unix16(&self) -> Option<i64> {
         let date = self.date?;
+        if !date.is_valid()
+            || self.time_secs >= 86_400
+            || !finite_in16(self.time_frac, 0.0, 1.0)
+            || self.time_frac >= 1.0
+        {
+            return None;
+        }
         date.to_days()
             .checked_mul(86_400)?
             .checked_add(i64::from(self.time_secs))
@@ -1290,6 +1341,15 @@ pub struct NmeaZda16 {
 
 impl NmeaZda16 {
     pub fn unix16(&self) -> Option<i64> {
+        // Forged date/time/zone refuses (proof 23), at the
+        // parser's ranges.
+        if !self.date.is_valid()
+            || self.time_secs >= 86_400
+            || !(-13..=14).contains(&self.zone_hours)
+            || !(0..=59).contains(&self.zone_minutes)
+        {
+            return None;
+        }
         self.date
             .to_days()
             .checked_mul(86_400)?
@@ -3225,6 +3285,12 @@ impl Backoff16 {
     /// jitter from `rng`. `prev_ms` is the previous delay
     /// (only decorrelated jitter reads it).
     pub fn delay_ms16(&self, attempt: u32, prev_ms: i64, rng: &mut BackoffRng16) -> i64 {
+        // Decorrelated jitter recomputed from raw base/cap
+        // without the validity gate ceiling_ms16 applies,
+        // yielding negative/over-cap delays (proof 23).
+        if !self.valid16() {
+            return 0;
+        }
         let temp = self.ceiling_ms16(attempt);
         match self.jitter {
             Jitter16::None => temp,

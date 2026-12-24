@@ -1748,9 +1748,16 @@ pub fn fit_quadratic_ephemeris18(timed: &[TimedTransit18]) -> Option<QuadraticFi
 /// Instantaneous period at an epoch under a quadratic
 /// ephemeris: `P + 2 Q E`.
 pub fn quadratic_period_at18(fit: &QuadraticFit18, epoch: i64) -> Option<f64> {
+    // Every field must satisfy the producer's invariants
+    // before extrapolating (proof 23): a forged negative
+    // period / NaN t0 / negative chi2 previously read as
+    // a plausible period at some epochs.
     if epoch.unsigned_abs() > 1_000_000_000
-        || !fit.period_secs.is_finite()
+        || !fit.t0_unix.is_finite()
+        || fit.t0_unix.abs() > 1.0e12
+        || !positive18(fit.period_secs, 1e12)
         || !fit.quad_secs.is_finite()
+        || !finite_in18(fit.chi2, 0.0, f64::MAX)
     {
         return None;
     }
@@ -1863,7 +1870,10 @@ pub fn transit_snr18(depth_ppm: f64, sigma_ppm: f64, in_transit_points: u64) -> 
     {
         return None;
     }
-    Some(depth_ppm / (sigma_ppm / (in_transit_points as f64).sqrt()))
+    // Subnormal sigma underflows sigma/sqrt(n) to 0 and
+    // the quotient to inf; refuse non-finite (proof 23).
+    let snr = depth_ppm / (sigma_ppm / (in_transit_points as f64).sqrt());
+    snr.is_finite().then_some(snr)
 }
 
 /// Number of transits that must be stacked to reach a

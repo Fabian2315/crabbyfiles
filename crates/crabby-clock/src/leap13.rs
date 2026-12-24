@@ -3014,6 +3014,13 @@ pub fn rata_die(date: CivilDate) -> i64 {
     date.to_days() - days_from_civil(1, 1, 1) + 1
 }
 
+/// [`rata_die`] refusing a forged date instead of merging
+/// it into the epoch's day count (proof 23, mirroring
+/// `CivilDate::to_days_checked`).
+pub fn rata_die_checked(date: CivilDate) -> Option<i64> {
+    date.is_valid().then(|| rata_die(date))
+}
+
 pub fn date_from_rata_die(rd: i64) -> Option<CivilDate> {
     if rd.unsigned_abs() > 3_650_000 {
         return None;
@@ -3025,6 +3032,11 @@ pub fn date_from_rata_die(rd: i64) -> Option<CivilDate> {
 /// reform; that day is Lilian 1).
 pub fn lilian_date(date: CivilDate) -> i64 {
     date.to_days() - days_from_civil(1582, 10, 15) + 1
+}
+
+/// [`lilian_date`] refusing a forged date (proof 23).
+pub fn lilian_date_checked(date: CivilDate) -> Option<i64> {
+    date.is_valid().then(|| lilian_date(date))
 }
 
 pub fn date_from_lilian(lilian: i64) -> Option<CivilDate> {
