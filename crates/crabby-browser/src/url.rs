@@ -236,8 +236,9 @@ pub fn percent_encode(s: &str) -> String {
 }
 
 /// Loopback in every spelling a user can type: `localhost`
-/// and subdomains, the whole 127.0.0.0/8 block, `0.0.0.0`, and
-/// IPv6 `::1` expanded or compressed. Used for the http (not
+/// and subdomains, the whole 127.0.0.0/8 block, `0.0.0.0`,
+/// IPv6 `::1` expanded or compressed, and the IPv4-mapped
+/// forms (`::ffff:127.0.0.1`, `::ffff:7f00:1`). Used for the http (not
 /// https) bare-host default and the HTTPS-only exemption, so
 /// it must not miss a loopback spelling (that would upgrade a
 /// local dev server to https and break it) nor claim a public
@@ -252,7 +253,18 @@ pub fn is_local_host(host: &str) -> bool {
         return true;
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return ip.is_loopback() || ip.is_unspecified();
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+            // std does not call ::ffff:127.0.0.1 loopback,
+            // but it connects to loopback all the same.
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+            }
+        };
     }
     // inet_aton spellings (127.1, 2130706433, 0x7f000001) are
     // resolved by some resolvers; treat loopback forms as local.
@@ -357,6 +369,27 @@ fn host_is_valid(host: &str) -> bool {
             && !label.ends_with('-')
             && label.chars().all(|c| c.is_alphanumeric() || c == '-')
     })
+}
+
+/// Canonical stored form of an IP-literal host, so every
+/// spelling of one address is one origin: inet_aton forms
+/// (`127.1`, `0x7f000001`, `0177.0.0.1`) become dotted
+/// decimal and IPv6 forms (`0:0:0:0:0:0:0:1`,
+/// `::ffff:7f00:1`) become the std compressed form
+/// (`::1`, `::ffff:127.0.0.1`). Non-IP hosts pass through
+/// unchanged; out-of-range numeric hosts also pass through
+/// so `host_is_valid` refuses them rather than wrapping.
+fn canonicalize_ip_host(host: &str) -> String {
+    if host.contains(':') {
+        if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+            return v6.to_string();
+        }
+        return host.to_string();
+    }
+    match parse_aton_ipv4(host) {
+        Some(v4) => v4.to_string(),
+        None => host.to_string(),
+    }
 }
 
 /// Recognize dotted decimal IPv4 intent before validating octet values.
@@ -576,7 +609,10 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
         let (host, path) = if drive {
             (String::new(), format!("/{authority}{path}"))
         } else {
-            (authority.to_ascii_lowercase(), path.to_string())
+            (
+                canonicalize_ip_host(&authority.to_ascii_lowercase()),
+                path.to_string(),
+            )
         };
         if !host.is_empty() && host != "localhost" && !host_is_valid(&host) {
             return None;
@@ -615,7 +651,7 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
         };
         (h.to_string(), port)
     };
-    let host = host.trim_end_matches('.').to_lowercase();
+    let host = canonicalize_ip_host(host.trim_end_matches('.').to_lowercase().as_str());
     if host.is_empty() && scheme != "file" {
         return None;
     }
@@ -923,8 +959,8 @@ mod tests {
                     (
                         "127.1:8000",
                         "Web",
-                        Some("http://127.1:8000/"),
-                        "The existing loopback shorthand also gets HTTP.",
+                        Some("http://127.0.0.1:8000/"),
+                        "The loopback shorthand gets HTTP and canonicalizes.",
                     ),
                     (
                         "192.168.1.1:8000",
@@ -1664,7 +1700,7 @@ mod tests {
             assert!(parse_absolute(bad).is_none(), "{bad}");
         }
         // Loopback spellings are local (http, no https upgrade).
-        assert_eq!(web("127.1:8080/").display(), "http://127.1:8080/");
+        assert_eq!(web("127.1:8080/").display(), "http://127.0.0.1:8080/");
         assert!(is_local_host("foo.localhost"));
         assert!(is_local_host("127.5.0.9"));
         assert!(!is_local_host("example.com"));
@@ -1776,6 +1812,90 @@ mod tests {
                 ),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn ip_literal_hosts_canonicalize_and_mapped_loopback_is_local() {
+        // inet_aton spellings of one address are one origin:
+        // the stored host/display must be dotted decimal, not
+        // whichever spelling was typed.
+        for raw in [
+            "http://127.1/app",
+            "http://0x7f000001/app",
+            "http://0x7f.1/app",
+            "http://0177.0.0.1/app",
+            "http://2130706433/app",
+            "http://127.0.0.1/app",
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, "127.0.0.1", "{raw}");
+            assert_eq!(u.display(), "http://127.0.0.1/app", "{raw}");
+            assert!(u.is_local(), "{raw}");
+        }
+        assert_eq!(
+            parse_absolute("http://127.1:8080/").unwrap(),
+            parse_absolute("http://127.0.0.1:8080/").unwrap()
+        );
+        assert_eq!(web("127.1:8080/").display(), "http://127.0.0.1:8080/");
+        // Public aton forms canonicalize too, without
+        // becoming local.
+        let public = parse_absolute("http://0x08080808/").unwrap();
+        assert_eq!(public.host, "8.8.8.8");
+        assert!(!public.is_local());
+        assert_eq!(
+            parse_absolute("http://192.168.257/").unwrap().host,
+            "192.168.1.1"
+        );
+        assert_eq!(parse_absolute("http://123/").unwrap().host, "0.0.0.123");
+        // Expanded / zero-padded IPv6 compresses to one form.
+        let v6 = parse_absolute("http://[0:0:0:0:0:0:0:1]:8080/app").unwrap();
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.display(), "http://[::1]:8080/app");
+        assert!(v6.is_local());
+        let v6_public =
+            parse_absolute("https://[2001:0DB8:0000:0000:0000:0000:0000:0001]/").unwrap();
+        assert_eq!(v6_public.host, "2001:db8::1");
+        assert!(!v6_public.is_local());
+        // IPv4-mapped loopback is loopback in every spelling,
+        // and all spellings store as the same host.
+        for raw in [
+            "http://[::ffff:127.0.0.1]/app",
+            "http://[::ffff:7f00:1]/app",
+            "http://[0:0:0:0:0:ffff:7f00:0001]/app",
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, "::ffff:127.0.0.1", "{raw}");
+            assert_eq!(u.display(), "http://[::ffff:127.0.0.1]/app", "{raw}");
+            assert!(u.is_local(), "{raw}");
+        }
+        assert!(is_local_host("::ffff:127.0.0.1"));
+        assert!(is_local_host("[::ffff:7f00:1]"));
+        assert!(is_local_host("::ffff:0.0.0.0"));
+        assert_eq!(
+            web("[::ffff:127.0.0.1]:3000/x").display(),
+            "http://[::ffff:127.0.0.1]:3000/x"
+        );
+        assert!(web("[::ffff:127.0.0.1]:3000/x").is_local());
+        // Mapped public addresses stay public.
+        let mapped_public = parse_absolute("http://[::ffff:8.8.8.8]/").unwrap();
+        assert_eq!(mapped_public.host, "::ffff:8.8.8.8");
+        assert!(!mapped_public.is_local());
+        assert!(!is_local_host("::ffff:8.8.8.8"));
+        // file:// IP hosts canonicalize the same way.
+        assert_eq!(
+            parse_absolute("file://127.1/share").unwrap().host,
+            "127.0.0.1"
+        );
+        // Out-of-range numeric hosts are still refused, not
+        // wrapped into a different address.
+        for bad in [
+            "http://999.1.1.1/",
+            "http://0x100000000/",
+            "http://127.16777216/",
+            "http://[::ffff:999.1.1.1]/",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
         }
     }
 }
