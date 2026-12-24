@@ -1285,6 +1285,16 @@ impl GmmModel {
 }
 
 fn validate_dataset(data: &[Vec<f64>]) -> Option<(usize, usize)> {
+    validate_dataset_capped(data, true)
+}
+
+/// Dataset shape/finiteness; `cap_entries` applies the
+/// 1e100 magnitude cap. K-means and GMM fitting lift the
+/// cap (they centre/scale first): the cap made k-means'
+/// own magnitude scaling unreachable for large data and
+/// refused representable fits at a huge common offset,
+/// although GMM prediction was already uncapped.
+fn validate_dataset_capped(data: &[Vec<f64>], cap_entries: bool) -> Option<(usize, usize)> {
     if data.is_empty() || data.len() > MAX_GMM_POINTS {
         return None;
     }
@@ -1293,7 +1303,13 @@ fn validate_dataset(data: &[Vec<f64>]) -> Option<(usize, usize)> {
         return None;
     }
     for row in data {
-        if row.len() != dim || !finite_vec(row) {
+        if row.len() != dim
+            || !(if cap_entries {
+                finite_vec(row)
+            } else {
+                finite_vec_unbounded(row)
+            })
+        {
             return None;
         }
     }
@@ -1374,7 +1390,7 @@ pub fn kmeans(
     max_iterations: usize,
     seed: u64,
 ) -> Option<KMeansResult> {
-    let (n, dim) = validate_dataset(data)?;
+    let (n, dim) = validate_dataset_capped(data, false)?;
     if clusters == 0
         || clusters > MAX_GMM_COMPONENTS
         || clusters > n
@@ -1402,6 +1418,7 @@ pub fn kmeans(
     } else {
         1.0
     };
+    let data_original = data;
     let scaled_data: Vec<Vec<f64>>;
     let data: &[Vec<f64>] = if scale == 1.0 {
         data
@@ -1490,18 +1507,56 @@ pub fn kmeans(
         }
     }
     if scale != 1.0 {
-        for centroid in centroids.iter_mut() {
-            for v in centroid.iter_mut() {
-                *v *= scale;
-                if !v.is_finite() {
+        // Recompute centroids and inertia in original units
+        // from the labels: scaling by max_abs flushes small
+        // coordinates (a y-spread of 1 beside x = +-1e200),
+        // so the scaled-back centroid read y = 0 and the
+        // inertia 0 instead of 0.5 and 1. Divide-first
+        // means and scaled squared differences keep every
+        // representable value; a truly overflowing inertia
+        // still refuses.
+        use crate::numeric::ScaledFloat;
+        let original = data_original;
+        for c in 0..clusters {
+            if cluster_sizes[c] == 0 {
+                for v in centroids[c].iter_mut() {
+                    *v *= scale;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                }
+                continue;
+            }
+            for j in 0..dim {
+                let mut sum = 0.0;
+                let mut compensation = 0.0;
+                for i in 0..n {
+                    if labels[i] == c {
+                        let term = original[i][j] / cluster_sizes[c] as f64;
+                        let next = sum + term;
+                        if sum.abs() >= term.abs() {
+                            compensation += (sum - next) + term;
+                        } else {
+                            compensation += (term - next) + sum;
+                        }
+                        sum = next;
+                    }
+                }
+                centroids[c][j] = sum + compensation;
+                if !centroids[c][j].is_finite() {
                     return None;
                 }
             }
         }
-        inertia = crate::numeric::ScaledFloat::from_f64(inertia)
-            .mul(crate::numeric::ScaledFloat::from_f64(scale))
-            .mul(crate::numeric::ScaledFloat::from_f64(scale))
-            .to_f64()?;
+        let mut total = ScaledFloat::zero();
+        for i in 0..n {
+            for j in 0..dim {
+                let d = ScaledFloat::from_f64(original[i][j])
+                    .sub(ScaledFloat::from_f64(centroids[labels[i]][j]));
+                total = total.add(d.mul(d));
+            }
+        }
+        inertia = total.to_f64()?;
     }
     Some(KMeansResult {
         centroids,
@@ -1671,6 +1726,127 @@ fn shape_covariance(full: &[Vec<f64>], kind: GmmCovariance, reg: f64) -> Option<
 /// `tolerance`. EM finds a local optimum; try several
 /// seeds and compare `log_likelihood` / `bic`.
 pub fn gaussian_mixture_em(
+    data: &[Vec<f64>],
+    components: usize,
+    kind: GmmCovariance,
+    max_iterations: usize,
+    tolerance: f64,
+    reg_covar: f64,
+    seed: u64,
+) -> Option<GmmResult> {
+    let (n, dim) = validate_dataset_capped(data, false)?;
+    if !reg_covar.is_finite() || reg_covar <= 0.0 {
+        return None;
+    }
+    let max_abs = data.iter().flatten().fold(0.0f64, |s, v| s.max(v.abs()));
+    if max_abs <= MAX_ENTRY && reg_covar <= MAX_ENTRY {
+        return gaussian_mixture_em_core(
+            data,
+            components,
+            kind,
+            max_iterations,
+            tolerance,
+            reg_covar,
+            seed,
+        );
+    }
+    // Huge common offset / spread / regularisation: centre
+    // on the first point and scale deviations into a
+    // unit-ish range, fit there, and map the model back
+    // (means centre + scale * mean, covariances scale^2 *
+    // cov, log-likelihood shifted by -n * dim * ln scale).
+    // The 1e100 entry cap refused these representable fits
+    // although prediction already accepted them. The scale
+    // is at least sqrt(reg_covar) so the scaled
+    // regularisation reg/scale^2 stays <= 1; if it
+    // underflows f64 (regularisation negligible against a
+    // spread past ~1e162 * sqrt(reg)) the fit refuses
+    // rather than reporting a floored covariance.
+    use crate::numeric::ScaledFloat;
+    let center = data[0].clone();
+    let mut scale = ScaledFloat::from_f64(reg_covar).sqrt();
+    for row in data {
+        for j in 0..dim {
+            let dev = ScaledFloat::from_f64(row[j])
+                .sub(ScaledFloat::from_f64(center[j]))
+                .abs();
+            if dev.cmp_abs(scale) == std::cmp::Ordering::Greater {
+                scale = dev;
+            }
+        }
+    }
+    let reg_scaled = ScaledFloat::from_f64(reg_covar)
+        .div(scale.mul(scale))
+        .to_f64()?;
+    if !(reg_scaled > 0.0) {
+        return None;
+    }
+    let transformed: Vec<Vec<f64>> = data
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(j, v)| {
+                    ScaledFloat::from_f64(*v)
+                        .sub(ScaledFloat::from_f64(center[j]))
+                        .div(scale)
+                        .to_f64()
+                })
+                .collect::<Option<Vec<f64>>>()
+        })
+        .collect::<Option<Vec<Vec<f64>>>>()?;
+    let mut result = gaussian_mixture_em_core(
+        &transformed,
+        components,
+        kind,
+        max_iterations,
+        tolerance,
+        reg_scaled,
+        seed,
+    )?;
+    for mean in result.model.means.iter_mut() {
+        for j in 0..dim {
+            mean[j] = ScaledFloat::from_f64(center[j])
+                .add(scale.mul_f64(mean[j]))
+                .to_f64()?;
+        }
+    }
+    let scale2 = scale.mul(scale);
+    for cov in result.model.covariances.iter_mut() {
+        for row in cov.iter_mut() {
+            for v in row.iter_mut() {
+                *v = scale2.mul_f64(*v).to_f64()?;
+            }
+        }
+    }
+    let shift = n as f64 * dim as f64 * scale.ln_abs();
+    result.log_likelihood -= shift;
+    for ll in result.log_likelihood_history.iter_mut() {
+        *ll -= shift;
+    }
+    let cov_params = match kind {
+        GmmCovariance::Full => components * dim * (dim + 1) / 2,
+        GmmCovariance::Diagonal => components * dim,
+        GmmCovariance::Spherical => components,
+    };
+    let params = (components - 1 + components * dim + cov_params) as f64;
+    result.bic = params * (n as f64).ln() - 2.0 * result.log_likelihood;
+    result.aic = 2.0 * params - 2.0 * result.log_likelihood;
+    if !result.log_likelihood.is_finite()
+        || !result.bic.is_finite()
+        || !result.aic.is_finite()
+        || result
+            .log_likelihood_history
+            .iter()
+            .any(|ll| !ll.is_finite())
+    {
+        return None;
+    }
+    result.model.validate()?;
+    Some(result)
+}
+
+fn gaussian_mixture_em_core(
     data: &[Vec<f64>],
     components: usize,
     kind: GmmCovariance,

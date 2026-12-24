@@ -134,7 +134,7 @@ pub fn trigamma(x: f64) -> Option<f64> {
 /// is ~1.8e-154, both finite answers the direct route
 /// refused. Large-parameter regimes use the Stirling /
 /// gamma-ratio expansions instead.
-fn ln_beta(a: f64, b: f64) -> Option<f64> {
+pub(crate) fn ln_beta(a: f64, b: f64) -> Option<f64> {
     if !(a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite()) {
         return None;
     }
@@ -274,6 +274,44 @@ pub fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> Option<f64> {
             0.5
         });
     }
+    if a.min(b) >= 1e8 {
+        // Both shapes huge: near the mean the continued
+        // fraction needs O(sqrt(a)) terms (a = b = 1e12
+        // needs ~1e6, past its cap) and refused a
+        // representable CDF. Edgeworth expansion around the
+        // normal (the beta analogue of the gamma kernel's
+        // Wilson-Hilferty switch): standardised cumulants
+        // gamma1 (skewness) and gamma2 (excess kurtosis) in
+        // ratio form so a + b / a * b never materialise.
+        use crate::numeric::ScaledFloat;
+        let m = a.max(b);
+        let (as_, bs) = (a / m, b / m);
+        let ss = as_ + bs;
+        let (mean, q) = (as_ / ss, bs / ss);
+        let var = ScaledFloat::from_f64(mean * q)
+            .div(ScaledFloat::from_f64(a).add(ScaledFloat::from_f64(b)));
+        let sd = var.sqrt().to_f64()?;
+        if !(sd > 0.0) {
+            return None;
+        }
+        let z = (x - mean) / sd;
+        if z > 10.0 {
+            return Some(1.0);
+        }
+        if z < -10.0 {
+            return Some(0.0);
+        }
+        let inv = 1.0 / a + 1.0 / b;
+        let gamma1 = 2.0 * (bs - as_) / ss * inv.sqrt();
+        let gamma2 = 6.0 * (mean / b + q / a - 3.0 / (m * ss));
+        let phi = (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt();
+        let he2 = z * z - 1.0;
+        let he3 = z * z * z - 3.0 * z;
+        let he5 = z.powi(5) - 10.0 * z * z * z + 15.0 * z;
+        let value = normal_cdf(z)
+            - phi * (gamma1 / 6.0 * he2 + gamma2 / 24.0 * he3 + gamma1 * gamma1 / 72.0 * he5);
+        return fin(value.clamp(0.0, 1.0));
+    }
     // Log-space front factor: exp(ln_front) underflows to 0
     // for tiny shapes (ibeta(0.5, 5e-324, 5e-324) is 0.5, but
     // the front factor is ~2.5e-324 and the continued
@@ -314,6 +352,24 @@ pub fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> Option<f64> {
     fin(value.clamp(0.0, 1.0))
 }
 
+/// Wilson-Hilferty standardisation
+/// `3 sqrt(a) ((x/a)^(1/3) - 1 + 1/(9a))`. Near x = a the
+/// cube-root difference cancelled against the rounding of
+/// x/a (at a = 1e16 the z error was ~1e-8, at a = 1e308
+/// the CDF became a step at the wrong side of the mean);
+/// there `(x-a)/a` is formed first (exact by Sterbenz when
+/// x and a are close) and the cube root goes through
+/// expm1(log1p(d)/3).
+fn wilson_hilferty_z(a: f64, x: f64) -> f64 {
+    let ratio = x / a;
+    let cube_root_minus_one = if (0.5..=2.0).contains(&ratio) {
+        ((x - a) / a).ln_1p().mul_add(1.0 / 3.0, 0.0).exp_m1()
+    } else {
+        ratio.cbrt() - 1.0
+    };
+    3.0 * a.sqrt() * (cube_root_minus_one + 1.0 / (9.0 * a))
+}
+
 /// Regularized lower incomplete gamma P(a, x) in [0, 1] — the
 /// gamma / chi-square / Poisson CDF kernel.
 pub fn regularized_gamma_p(a: f64, x: f64) -> Option<f64> {
@@ -330,7 +386,7 @@ pub fn regularized_gamma_p(a: f64, x: f64) -> Option<f64> {
         // (gammainc(1e308, 1e308) is ~0.5, not a refusal);
         // WH is accurate to ~1e-7 in the CDF at a = 1e7 and
         // improves as a grows.
-        let z = 3.0 * a.sqrt() * ((x / a).cbrt() - 1.0 + 1.0 / (9.0 * a));
+        let z = wilson_hilferty_z(a, x);
         return fin(normal_cdf(z).clamp(0.0, 1.0));
     }
     if x < a + 1.0 {
@@ -400,7 +456,7 @@ pub fn regularized_gamma_q(a: f64, x: f64) -> Option<f64> {
         // 1 - P cancellation): without it the continued
         // fraction's front factor cancelled terms ~1e17
         // and Q(1e16, 1e16) read ~0 instead of ~0.5.
-        let z = 3.0 * a.sqrt() * ((x / a).cbrt() - 1.0 + 1.0 / (9.0 * a));
+        let z = wilson_hilferty_z(a, x);
         return fin(normal_cdf(-z).clamp(0.0, 1.0));
     }
     if x < a + 1.0 {
@@ -757,8 +813,28 @@ pub fn beta_pdf(x: f64, a: f64, b: f64) -> Option<f64> {
         let (as_, bs) = (a / m, b / m);
         let ss = as_ + bs;
         let (p, q) = (as_ / ss, bs / ss);
-        let dx = x - p;
-        let kl = p * bracket(dx / p) + q * bracket(-dx / q);
+        // dx = x - p through the numerator
+        // N = x(a+b) - a = x*b - (1-x)*a, scaled by m:
+        // p itself rounds to the f64 grid (spacing 1.1e-16
+        // near 1), and with disparate shapes the sd is that
+        // small, so dx = x - p carried an error of half an
+        // sd and the density was off by a large factor
+        // (x*ss - as is no better: ss = as + bs rounds the
+        // small shape away). The bracket arguments dx/p
+        // and -dx/q are N/a and -N/b, formed in scaled
+        // arithmetic from the two products.
+        use crate::numeric::ScaledFloat;
+        let num = ScaledFloat::from_f64(x)
+            .mul_f64(bs)
+            .sub(ScaledFloat::from_f64(1.0 - x).mul_f64(as_));
+        let arg = |den: f64| {
+            num.div_f64(den).to_f64().unwrap_or(if num.is_negative() {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            })
+        };
+        let kl = p * bracket(arg(as_)) + q * bracket(-arg(bs));
         // (a+b) * kl, multiplied in an order that cannot
         // overflow through a + b when kl is tiny.
         let shape_term = (m * kl) * ss;
@@ -927,28 +1003,49 @@ pub fn chi_square_pdf(x: f64, df: f64) -> Option<f64> {
 
 /// Chi-square quantile by bisection on the CDF (monotone), for
 /// p in (0, 1). Bracket doubles from the mean until it covers p.
+/// Uses the gamma kernel directly: the analysis CDF's df cap
+/// was inherited through `unwrap_or(0.0)`, so every df past
+/// 1e6 refused although the quantile is ~df.
 pub fn chi_square_quantile(p: f64, df: f64) -> Option<f64> {
     if !(positive(df) && p > 0.0 && p < 1.0) {
         return None;
     }
-    let cdf = |x: f64| crate::analysis::chi_square_cdf(x, df).unwrap_or(0.0);
+    if df / 2.0 == 0.0 {
+        // Subnormal df: the quantile underflows f64 for every
+        // representable p < 1 (log quantile ~ ln p / (df/2)).
+        return Some(0.0);
+    }
+    let cdf = |x: f64| regularized_gamma_p(df / 2.0, x / 2.0);
     let mut lo = 0.0;
     let mut hi = df.max(1.0);
-    while cdf(hi) < p {
-        hi *= 2.0;
-        if hi > 1e15 {
-            return None;
+    while cdf(hi)? < p {
+        lo = hi;
+        if hi > f64::MAX / 2.0 {
+            hi = f64::MAX;
+            if cdf(hi)? < p {
+                return None;
+            }
+            break;
         }
+        hi *= 2.0;
     }
-    for _ in 0..200 {
-        let mid = 0.5 * (lo + hi);
-        if cdf(mid) < p {
+    // Bisect to midpoint stagnation, not a fixed count: 200
+    // steps from a width-2 bracket resolve only ~6e-61
+    // absolute, so tiny-p quantiles (2e-300 at df = 2,
+    // p = 1e-300) read ~1e-61. Stagnation is at most ~1100
+    // steps (subnormal resolution from a huge bracket).
+    for _ in 0..1200 {
+        let mid = lo + 0.5 * (hi - lo);
+        if mid == lo || mid == hi {
+            break;
+        }
+        if cdf(mid)? < p {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    fin(0.5 * (lo + hi))
+    fin(lo + 0.5 * (hi - lo))
 }
 
 /// Student-t pdf with df degrees of freedom.

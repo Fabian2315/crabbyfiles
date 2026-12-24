@@ -1138,9 +1138,12 @@ impl FuncKind {
 /// tree can be far deeper than `MAX_EXPR_DEPTH` (the variants
 /// are public), and derived clone/drop recursed until the
 /// process aborted -- including inside `simplify`'s own
-/// depth guard. Derived `Debug`/`PartialEq` remain recursive
-/// and are only safe within the depth cap.
-#[derive(Debug, PartialEq)]
+/// depth guard. `Debug` and `PartialEq` are likewise manual
+/// and iterative (proof18): derived versions aborted when a
+/// deep tree was formatted or compared, e.g. inside an
+/// `assert_eq!` failure message. `Debug` matches the derived
+/// compact form; the alternate `{:#?}` form prints the same
+/// compact text rather than pretty-printing.
 pub enum Expr {
     Const(Rational),
     Pi,
@@ -1259,6 +1262,93 @@ impl Drop for Expr {
             // `boxed` now holds only Var placeholders and
             // drops shallowly.
         }
+    }
+}
+
+impl std::fmt::Debug for Expr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Iterative pre-order walk with an explicit action
+        // stack, emitting the derived compact form.
+        enum Act<'a> {
+            Node(&'a Expr),
+            Text(&'static str),
+        }
+        let mut stack: Vec<Act<'_>> = vec![Act::Node(self)];
+        while let Some(act) = stack.pop() {
+            match act {
+                Act::Text(t) => f.write_str(t)?,
+                Act::Node(e) => match e {
+                    Expr::Const(c) => write!(f, "Const({c:?})")?,
+                    Expr::Pi => f.write_str("Pi")?,
+                    Expr::E => f.write_str("E")?,
+                    Expr::Var => f.write_str("Var")?,
+                    Expr::Neg(a) => {
+                        stack.push(Act::Text(")"));
+                        stack.push(Act::Node(a));
+                        stack.push(Act::Text("Neg("));
+                    }
+                    Expr::Func(kind, a) => {
+                        stack.push(Act::Text(")"));
+                        stack.push(Act::Node(a));
+                        // Derived form: Func(Sin, Var).
+                        write!(f, "Func({kind:?}, ")?;
+                    }
+                    Expr::Add(a, b)
+                    | Expr::Sub(a, b)
+                    | Expr::Mul(a, b)
+                    | Expr::Div(a, b)
+                    | Expr::Pow(a, b) => {
+                        let name = match e {
+                            Expr::Add(..) => "Add(",
+                            Expr::Sub(..) => "Sub(",
+                            Expr::Mul(..) => "Mul(",
+                            Expr::Div(..) => "Div(",
+                            _ => "Pow(",
+                        };
+                        stack.push(Act::Text(")"));
+                        stack.push(Act::Node(b));
+                        stack.push(Act::Text(", "));
+                        stack.push(Act::Node(a));
+                        stack.push(Act::Text(name));
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PartialEq for Expr {
+    fn eq(&self, other: &Self) -> bool {
+        // Iterative pairwise walk.
+        let mut stack: Vec<(&Expr, &Expr)> = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (Expr::Const(x), Expr::Const(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (Expr::Pi, Expr::Pi) | (Expr::E, Expr::E) | (Expr::Var, Expr::Var) => {}
+                (Expr::Neg(x), Expr::Neg(y)) => stack.push((x, y)),
+                (Expr::Func(kx, x), Expr::Func(ky, y)) => {
+                    if kx != ky {
+                        return false;
+                    }
+                    stack.push((x, y));
+                }
+                (Expr::Add(x1, x2), Expr::Add(y1, y2))
+                | (Expr::Sub(x1, x2), Expr::Sub(y1, y2))
+                | (Expr::Mul(x1, x2), Expr::Mul(y1, y2))
+                | (Expr::Div(x1, x2), Expr::Div(y1, y2))
+                | (Expr::Pow(x1, x2), Expr::Pow(y1, y2)) => {
+                    stack.push((x1, y1));
+                    stack.push((x2, y2));
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 }
 
