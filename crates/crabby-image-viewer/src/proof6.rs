@@ -217,7 +217,10 @@ mod tests {
         // VP8X is 10 bytes, ANIM 6: oversized forms smuggled
         // their tails through the strip.
         let mut chunks = vp8x(0);
-        chunks.extend(webp_chunk(b"VP8 ", &[1, 2, 3, 4]));
+        chunks.extend(webp_chunk(
+            b"VP8 ",
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
+        ));
         let mut bad = chunks.clone();
         bad.splice(18..18, *b"GPS=secret");
         // Fix the VP8X length to cover the smuggled tail.
@@ -227,14 +230,20 @@ mod tests {
 
         let mut chunks = vp8x(0b0000_0010);
         chunks.extend(webp_chunk(b"ANIM", &[0, 0, 0, 0, 0, 0, b'G', b'P', b'S']));
-        chunks.extend(webp_chunk(b"VP8 ", &[1, 2, 3, 4]));
+        chunks.extend(webp_chunk(
+            b"VP8 ",
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
+        ));
         assert!(crate::metadata::strip_metadata(&webp(chunks), false).is_err());
 
         // ANMF carries nested subchunks after its 16-byte frame
         // header; an EXIF subchunk inside was never inspected.
         let mut anmf = vec![0u8; 16];
         anmf.extend(webp_chunk(b"EXIF", b"GPS=secret"));
-        anmf.extend(webp_chunk(b"VP8 ", &[1, 2, 3, 4]));
+        anmf.extend(webp_chunk(
+            b"VP8 ",
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
+        ));
         let mut chunks = vp8x(0b0000_0010);
         chunks.extend(webp_chunk(b"ANIM", &[0; 6]));
         chunks.extend(webp_chunk(b"ANMF", &anmf));
@@ -254,14 +263,20 @@ mod tests {
         // only ORed in the XMP flag, so the "tagged copy"
         // hid the EXIF from every flag-checking reader.
         let mut chunks = vp8x(0);
-        chunks.extend(webp_chunk(b"VP8 ", &[1, 2, 3, 4]));
+        chunks.extend(webp_chunk(
+            b"VP8 ",
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
+        ));
         chunks.extend(webp_chunk(b"EXIF", b"II*\0\x08\0\0\0\0\0\0\0\0\0"));
         let (out, _) = crate::metadata::embed_xmp(&webp(chunks), &meta).unwrap();
         assert_eq!(out[20] & 0b0000_1100, 0b0000_1100, "EXIF+XMP flags");
         // Converse: flags claiming ICC/animation with no such
         // chunk must not survive the embed either.
         let mut chunks = vp8x(0b0010_1010);
-        chunks.extend(webp_chunk(b"VP8 ", &[1, 2, 3, 4]));
+        chunks.extend(webp_chunk(
+            b"VP8 ",
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
+        ));
         let (out, _) = crate::metadata::embed_xmp(&webp(chunks), &meta).unwrap();
         assert_eq!(out[20], 0b0000_0100, "only the XMP flag is true");
     }
@@ -381,8 +396,13 @@ mod tests {
         let mut out = vec![0xFF, 0xD8];
         out.extend(jpeg_segment(0xE2, &payload));
         out.extend_from_slice(&[
-            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
-            0x11, 0xFF, 0xD9,
+            0xFF, 0xDB, 0, 67, 0, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 0xFF, 0xC4, 0, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0xFF, 0xC4, 0, 20, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF,
+            0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0x11,
+            0xFF, 0xD9,
         ]);
         out
     }

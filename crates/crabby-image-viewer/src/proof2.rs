@@ -552,7 +552,7 @@ mod tests {
         let mut chunks = webp_chunk(b"VP8X", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         chunks.extend(webp_chunk(
             b"VP8 ",
-            &[0x10, 2, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0],
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
         ));
         chunks.extend(webp_chunk(b"SECR", b"location"));
         let webp = webp_wrap(chunks);

@@ -1066,8 +1066,13 @@ mod tests {
         payload.extend_from_slice(&tiff);
         jpeg.extend(jpeg_seg7(0xE1, &payload));
         jpeg.extend_from_slice(&[
-            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
-            0x11, 0xFF, 0xD9,
+            0xFF, 0xDB, 0, 67, 0, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 0xFF, 0xC4, 0, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0xFF, 0xC4, 0, 20, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF,
+            0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0x11,
+            0xFF, 0xD9,
         ]);
         let dir = temp_dir("altitude");
         let photo = dir.join("alt.jpg");
@@ -1194,7 +1199,10 @@ mod tests {
         // WebP ANMF subchunk XMP.
         let mut anmf = vec![0u8; 16];
         anmf.extend(webp_chunk7(b"XMP ", b"old-secret"));
-        anmf.extend(webp_chunk7(b"VP8 ", &[1, 2, 3, 4]));
+        anmf.extend(webp_chunk7(
+            b"VP8 ",
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
+        ));
         let mut chunks = vp8x7(0b0000_0010);
         chunks.extend(webp_chunk7(b"ANIM", &[0; 6]));
         chunks.extend(webp_chunk7(b"ANMF", &anmf));
@@ -1447,7 +1455,10 @@ mod tests {
             anmf.extend(webp_chunk7(&kind, &[]));
         }
         anmf.extend(webp_chunk7(&[b'A', b'\n', b'B', b'C'], &[]));
-        anmf.extend(webp_chunk7(b"VP8 ", &[1, 2, 3, 4]));
+        anmf.extend(webp_chunk7(
+            b"VP8 ",
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
+        ));
         let mut chunks = vp8x7(0b0000_0010);
         chunks.extend(webp_chunk7(b"ANIM", &[0; 6]));
         chunks.extend(webp_chunk7(b"ANMF", &anmf));
@@ -1515,7 +1526,10 @@ mod tests {
         );
         // WebP RIFF size past EOF; ANMF with no frame image.
         let mut chunks = vp8x7(0);
-        chunks.extend(webp_chunk7(b"VP8 ", &[1, 2, 3, 4]));
+        chunks.extend(webp_chunk7(
+            b"VP8 ",
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
+        ));
         let mut webp = webp7(chunks);
         let size = u32::from_le_bytes(webp[4..8].try_into().unwrap()) + 1000;
         webp[4..8].copy_from_slice(&size.to_le_bytes());
