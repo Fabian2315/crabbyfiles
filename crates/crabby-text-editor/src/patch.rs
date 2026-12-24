@@ -36,6 +36,9 @@ pub const MAX_HUNK_LINES: usize = 200_000;
 pub const MAX_PATCH_LINE_BYTES: usize = 1024 * 1024;
 /// Hard cap on the offset search, whatever the caller asks.
 pub const MAX_SEARCH_OFFSET: usize = 100_000;
+/// Largest hunk start line accepted (a document with more
+/// lines than this is outside the patch model entirely).
+pub const MAX_HUNK_START: usize = 100_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatchLineKind {
@@ -186,15 +189,56 @@ pub fn is_safe_relative_path(path: &str) -> bool {
     if path.is_empty() || path.len() > 4096 {
         return false;
     }
-    if path.starts_with('/') || path.contains('\\') || path.chars().any(|c| c.is_control()) {
+    // Format chars in a component spoof the joined name
+    // (report<RTLO>cod.exe) exactly as in a basename.
+    if path.starts_with('/')
+        || path.contains('\\')
+        || path.chars().any(crate::unicode_audit::is_display_hostile)
+    {
         return false;
     }
     let bytes = path.as_bytes();
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         return false;
     }
-    path.split('/')
-        .all(|part| !part.is_empty() && part != "." && part != "..")
+    path.split('/').all(|part| {
+        if part.is_empty() || part == "." || part == ".." {
+            return false;
+        }
+        // Windows-hostile components a join must never carry:
+        // drive/ADS colons, trailing dot/space (stripped by
+        // Win32, so "file." and "file" collide), and reserved
+        // device names.
+        if part.contains(':') || part.ends_with('.') || part.ends_with(' ') {
+            return false;
+        }
+        let stem = part.split('.').next().unwrap_or(part);
+        !matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
+    })
 }
 
 fn unquote_path(raw: &str) -> String {
@@ -202,23 +246,49 @@ fn unquote_path(raw: &str) -> String {
     // A tab separates the path from a timestamp in ---/+++.
     let raw = raw.split('\t').next().unwrap_or(raw).trim_end();
     if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        // Git C-style quoting: non-ASCII path bytes arrive as
+        // octal escapes (\303\251 = UTF-8 for é). Decode to
+        // bytes first, then UTF-8; decoding char-wise (the
+        // old code) turned those into literal "303251" and
+        // silently named the wrong file.
         let inner = &raw[1..raw.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some(other) => out.push(other),
-                    None => out.push('\\'),
+        let bytes = inner.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(inner.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                let e = bytes[i + 1];
+                if (b'0'..=b'7').contains(&e) {
+                    let mut value = u32::from(e - b'0');
+                    let mut taken = 1usize;
+                    while taken < 3
+                        && i + 1 + taken < bytes.len()
+                        && (b'0'..=b'7').contains(&bytes[i + 1 + taken])
+                    {
+                        value = value * 8 + u32::from(bytes[i + 1 + taken] - b'0');
+                        taken += 1;
+                    }
+                    out.push(value.min(0xFF) as u8);
+                    i += 1 + taken;
+                    continue;
                 }
+                out.push(match e {
+                    b'n' => b'\n',
+                    b't' => b'\t',
+                    b'r' => b'\r',
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b'f' => 0x0C,
+                    b'v' => 0x0B,
+                    other => other,
+                });
+                i += 2;
             } else {
-                out.push(c);
+                out.push(bytes[i]);
+                i += 1;
             }
         }
-        out
+        String::from_utf8_lossy(&out).into_owned()
     } else {
         raw.to_string()
     }
@@ -353,6 +423,11 @@ pub fn parse_patch(text: &str) -> Result<Patch, String> {
             if old_count.saturating_add(new_count) > MAX_HUNK_LINES {
                 return Err(format!("patch line {lineno}: hunk exceeds the line cap"));
             }
+            // Absurd starts (usize::MAX-class) wrapped through
+            // `as isize` in apply and matched at offset 0.
+            if old_start > MAX_HUNK_START || new_start > MAX_HUNK_START {
+                return Err(format!("patch line {lineno}: hunk start out of range"));
+            }
             if current.is_none() {
                 current = Some(FilePatch {
                     old_path: None,
@@ -457,10 +532,13 @@ pub fn parse_patch(text: &str) -> Result<Patch, String> {
             // mean the header counts lied; refuse rather than
             // silently dropping them as preamble.
             if let Some(body) = lines.get(i) {
+                // A context line here is just as stray: the
+                // header counts said the hunk was complete.
                 let stray = (body.starts_with('+') && !body.starts_with("+++ "))
                     || (body.starts_with('-')
                         && !body.starts_with("--- ")
-                        && !body.starts_with("-- "));
+                        && !body.starts_with("-- "))
+                    || (body.starts_with(' ') && body.trim().len() > 0);
                 if stray {
                     return Err(format!(
                         "patch line {}: body line after a complete hunk (header counts too small)",
@@ -478,13 +556,45 @@ pub fn parse_patch(text: &str) -> Result<Patch, String> {
             });
             continue;
         }
+        // Rename headers carry the paths when there are no
+        // hunks (rename-only file): dropping them lost the
+        // file from the patch entirely (proof13).
+        if let Some(rest) = line
+            .strip_prefix("rename from ")
+            .map(|r| (r, true))
+            .or_else(|| line.strip_prefix("rename to ").map(|r| (r, false)))
+        {
+            if current.is_none() {
+                if patch.files.len() >= MAX_PATCH_FILES {
+                    return Err("patch has too many files".into());
+                }
+                current = Some(FilePatch {
+                    old_path: None,
+                    new_path: None,
+                    hunks: Vec::new(),
+                });
+                current_has_new_header = false;
+            }
+            let file = current.as_mut().expect("current just set");
+            if rest.1 {
+                file.old_path = Some(rest.0.trim().to_string());
+            } else {
+                file.new_path = Some(rest.0.trim().to_string());
+            }
+            i += 1;
+            continue;
+        }
         // Git extended headers and preamble: recognised names
         // update nothing we need (---/+++ carry the paths);
         // anything else outside a hunk is skipped preamble.
         i += 1;
     }
     finish_file(&mut patch, &mut current);
-    if patch.files.is_empty() || patch.files.iter().all(|f| f.hunks.is_empty()) {
+    let has_rename = patch
+        .files
+        .iter()
+        .any(|f| f.old_path.is_some() && f.new_path.is_some() && f.old_path != f.new_path);
+    if patch.files.is_empty() || (patch.files.iter().all(|f| f.hunks.is_empty()) && !has_rename) {
         return Err("no file patches found".into());
     }
     Ok(patch)
@@ -533,9 +643,21 @@ fn split_doc(text: &str) -> (Vec<String>, bool) {
     } else {
         text
     };
-    let lines = body
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+    // Strip CR only as part of a CRLF terminator: the final
+    // unterminated segment's trailing CR is content, and
+    // stripping it silently deleted it on rejoin (proof15).
+    let segments: Vec<&str> = body.split('\n').collect();
+    let last = segments.len() - 1;
+    let lines = segments
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| {
+            if trailing || i < last {
+                l.strip_suffix('\r').unwrap_or(l).to_string()
+            } else {
+                l.to_string()
+            }
+        })
         .collect();
     (lines, trailing)
 }
@@ -556,6 +678,39 @@ pub fn apply_patch(
     file: &FilePatch,
     options: ApplyOptions,
 ) -> Result<ApplyOutcome, String> {
+    // FilePatch fields are public: a forged patch must meet
+    // the same invariants parse_patch guarantees, or counts
+    // (delta arithmetic) and lines (the actual edit) can
+    // disagree and silently corrupt later hunks.
+    if file.hunks.len() > MAX_HUNKS_PER_FILE {
+        return Err("file patch has too many hunks".into());
+    }
+    for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+        let old_lines = hunk
+            .lines
+            .iter()
+            .filter(|l| l.kind != PatchLineKind::Insert)
+            .count();
+        let new_lines = hunk
+            .lines
+            .iter()
+            .filter(|l| l.kind != PatchLineKind::Delete)
+            .count();
+        if old_lines != hunk.old_count
+            || new_lines != hunk.new_count
+            || hunk.lines.len() > MAX_HUNK_LINES
+            || hunk.old_start > MAX_HUNK_START
+            || hunk.new_start > MAX_HUNK_START
+            || (hunk.old_count > 0 && hunk.old_start == 0)
+            || (hunk.new_count > 0 && hunk.new_start == 0)
+            // An empty hunk applies nothing; counting it as
+            // applied was a false success.
+            || (hunk.old_count == 0 && hunk.new_count == 0)
+            || hunk.lines.iter().any(|l| l.text.contains('\n'))
+        {
+            return Err(format!("hunk {} is malformed", hunk_idx + 1));
+        }
+    }
     let (mut lines, mut trailing) = split_doc(text);
     let max_offset = options.max_offset.min(MAX_SEARCH_OFFSET);
     let mut outcome = ApplyOutcome {
@@ -576,6 +731,30 @@ pub fn apply_patch(
     let mut prev_end = 0usize;
 
     for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+        // Header honesty: new_start is determined by old_start
+        // plus the cumulative delta of earlier hunks (with the
+        // zero-count conventions: a pure insertion's new_start
+        // is the first inserted line, a pure deletion's is the
+        // line before the gap). It was never validated, so a
+        // header claiming the result lands at line 999 applied
+        // cleanly at line 1.
+        let expected_new_start = hunk.old_start as isize
+            + delta
+            + if hunk.old_count == 0 && hunk.new_count > 0 {
+                1
+            } else if hunk.new_count == 0 && hunk.old_count > 0 {
+                -1
+            } else {
+                0
+            };
+        if hunk.new_start as isize != expected_new_start {
+            return Err(format!(
+                "hunk {} header new_start {} inconsistent with old_start {} and prior delta {delta}",
+                hunk_idx + 1,
+                hunk.new_start,
+                hunk.old_start
+            ));
+        }
         let old_side: Vec<&PatchLine> = hunk
             .lines
             .iter()
@@ -596,7 +775,8 @@ pub fn apply_patch(
             .take_while(|l| l.kind == PatchLineKind::Context)
             .count()
             .min(old_side.len().saturating_sub(leading_ctx));
-        let expected = (hunk.expected_old_index() as isize + delta + last_offset).max(0) as usize;
+        let expected_signed = hunk.expected_old_index() as isize + delta + last_offset;
+        let expected = expected_signed.max(0) as usize;
 
         let mut applied: Option<(usize, usize, usize, usize)> = None; // (pos, trim_l, trim_r, fuzz)
         'fuzz: for fuzz in 0..=options.fuzz.min(8) {
@@ -612,14 +792,28 @@ pub fn apply_patch(
             // cannot turn the offset search quadratic-hostile:
             // the expected position is always tried first.
             let work_budget = 20_000_000usize / pattern.len().max(1);
-            let steps = max_offset.min(work_budget.max(1));
-            let mut candidates: Vec<isize> = vec![expected as isize];
-            for step in 1..=steps as isize {
-                candidates.push(expected as isize + step);
-                candidates.push(expected as isize - step);
-            }
+            // An empty pattern (pure-insertion hunk, or fuzz
+            // trimmed every context line) matches *every*
+            // position, so drift search is meaningless: the
+            // header position (plus prior hunks' delta/drift)
+            // must be exact and in range. Searching let
+            // `@@ -100,0 +101 @@` insert at EOF of a 3-line
+            // file and report success.
+            let steps = if pattern.is_empty() {
+                0
+            } else {
+                max_offset.min(work_budget.max(1))
+            };
+            // Lazy candidate order (expected, +1, -1, ...):
+            // materialising 200k candidates per fuzz level
+            // before trying the expected position was pure
+            // waste on the common exact-match path.
+            let candidates = std::iter::once(expected as isize).chain(
+                (1..=steps as isize)
+                    .flat_map(|step| [expected as isize + step, expected as isize - step]),
+            );
             for cand in candidates {
-                if cand < 0 {
+                if cand < 0 || (pattern.is_empty() && expected_signed < 0) {
                     continue;
                 }
                 let pos = cand as usize + trim_l;
@@ -644,10 +838,32 @@ pub fn apply_patch(
             ));
         };
         let pattern_len = old_side.len() - trim_l - trim_r;
-        let replacement: Vec<String> = new_side[trim_l..new_side.len() - trim_r]
-            .iter()
-            .map(|l| l.text.clone())
-            .collect();
+        // Replacement walks the hunk lines, skipping only the
+        // trimmed context lines. Indexing new_side by the
+        // old_side trim counts dropped inserts sitting
+        // outside the context span and duplicated context.
+        let replacement: Vec<String> = {
+            let total_ctx = hunk
+                .lines
+                .iter()
+                .filter(|l| l.kind == PatchLineKind::Context)
+                .count();
+            let mut ctx_seen = 0usize;
+            let mut out = Vec::new();
+            for line in &hunk.lines {
+                match line.kind {
+                    PatchLineKind::Delete => {}
+                    PatchLineKind::Insert => out.push(line.text.clone()),
+                    PatchLineKind::Context => {
+                        ctx_seen += 1;
+                        if ctx_seen > trim_l && ctx_seen <= total_ctx - trim_r {
+                            out.push(line.text.clone());
+                        }
+                    }
+                }
+            }
+            out
+        };
         let reaches_eof = pos + pattern_len == lines.len();
         // "\ No newline" honesty on both sides.
         if let Some(last_old) = old_side.last() {
@@ -663,6 +879,17 @@ pub fn apply_patch(
         if old_side[..old_side.len().saturating_sub(1)]
             .iter()
             .any(|l| l.no_newline_after)
+            || new_side[..new_side.len().saturating_sub(1)]
+                .iter()
+                .any(|l| l.no_newline_after)
+            // A context line carrying the marker must be the
+            // hunk's last line overall: inserts after a
+            // no-newline line are not a real patch shape.
+            || hunk
+                .lines
+                .iter()
+                .take(hunk.lines.len().saturating_sub(1))
+                .any(|l| l.kind == PatchLineKind::Context && l.no_newline_after)
         {
             return Err(format!(
                 "hunk {} has a \\ No newline marker mid-file",
@@ -1005,5 +1232,76 @@ Subject: [PATCH] fix thing
             .unwrap();
         assert!(!doc2.dirty);
         assert!(!doc2.undo());
+    }
+    #[test]
+    fn proof7_patch_fuzz_edge_inserts_not_dropped() {
+        // Fuzz trim counts were computed on old_side (context
+        // only) but applied by index to new_side (with
+        // inserts): edge inserts were dropped and context
+        // duplicated, reported as success.
+        let text = "--- a/f\n+++ b/f\n@@ -1,3 +1,4 @@\n+NEW\n A\n-OLD\n+NEW2\n B\n";
+        let patch = parse_patch(text).unwrap();
+        let fuzzy = ApplyOptions {
+            max_offset: 0,
+            fuzz: 1,
+        };
+        let out = apply_patch("Z\nOLD\nB\n", &patch.files[0], fuzzy).unwrap();
+        assert_eq!(out.text, "Z\nNEW\nNEW2\nB\n");
+    }
+    #[test]
+    fn proof8_pure_insertion_hunk_position_is_exact() {
+        // Empty old side matched every position: a hunk headed
+        // at line 100 of a 3-line file inserted at EOF and
+        // reported success with offset -97.
+        let p = parse_patch("--- a/f\n+++ b/f\n@@ -100,0 +101 @@\n+inserted\n").unwrap();
+        assert!(apply_patch("one\ntwo\nthree\n", &p.files[0], ApplyOptions::default()).is_err());
+        // Empty hunk is not an applied hunk.
+        let p = parse_patch("--- a/f\n+++ b/f\n@@ -1,0 +1,0 @@\n").unwrap();
+        assert!(apply_patch("one\n", &p.files[0], ApplyOptions::default()).is_err());
+        // A pure insertion at a real position still applies,
+        // including at EOF and at the start.
+        let p = parse_patch("--- a/f\n+++ b/f\n@@ -2,0 +3 @@\n+inserted\n").unwrap();
+        let out = apply_patch("one\ntwo\nthree\n", &p.files[0], ApplyOptions::default()).unwrap();
+        assert_eq!(out.text, "one\ntwo\ninserted\nthree\n");
+        let p = parse_patch("--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+first\n").unwrap();
+        let out = apply_patch("one\n", &p.files[0], ApplyOptions::default()).unwrap();
+        assert_eq!(out.text, "first\none\n");
+    }
+    #[test]
+    fn proof9_safe_path_rejects_format_spoofing() {
+        for path in [
+            "src/report\u{202e}cod.exe",
+            "src/a\u{e0041}.txt",
+            "src/a\u{13430}.txt",
+            "src/a\u{2061}.txt",
+            "src/a\u{1fffe}.txt",
+        ] {
+            assert!(!is_safe_relative_path(path), "{path:?} accepted");
+        }
+        assert!(is_safe_relative_path("src/résumé.txt"));
+    }
+
+    #[test]
+    fn proof10_new_start_validated_and_stray_context_refused() {
+        // new_start was never validated: a header claiming the
+        // result lands at line 999 applied cleanly at line 1.
+        let p = parse_patch("--- a/f\n+++ b/f\n@@ -1,1 +999,1 @@\n-old\n+new\n").unwrap();
+        assert!(apply_patch("old\n", &p.files[0], ApplyOptions::default()).is_err());
+        // A stray context line after a complete hunk was
+        // silently dropped as preamble (stray +/- already err).
+        assert!(parse_patch("--- a/f\n+++ b/f\n@@ -1,1 +1,1 @@\n-old\n+new\n stray\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_rename_only_file_not_dropped() {
+        let text = "diff --git a/old b/new\nsimilarity index 100%\nrename from old\nrename to new\ndiff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n";
+        let patch = parse_patch(text).unwrap();
+        assert_eq!(patch.files.len(), 2, "{patch:?}");
+        assert_eq!(patch.files[0].old_path.as_deref(), Some("old"));
+        assert_eq!(patch.files[0].new_path.as_deref(), Some("new"));
     }
 }

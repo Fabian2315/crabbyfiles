@@ -40,6 +40,10 @@ use crate::document::Selection;
 
 /// Most points one symmetric/smudge stroke will process.
 pub const MAX_STUDIO_POINTS: usize = 100_000;
+/// Most stamps one smudge stroke lays.
+pub const MAX_SMUDGE_STAMPS: usize = 262_144;
+/// Stamp-area budget for one smudge stroke.
+pub const MAX_SMUDGE_WORK: u64 = 268_435_456;
 /// Most guide lines scanned per axis in [`snap_point`].
 pub const MAX_GUIDES: usize = 4_096;
 /// Radial symmetry sector bounds.
@@ -232,6 +236,30 @@ pub fn stroke_symmetric(
     }
     let radius = radius.clamp(0.5, MAX_STUDIO_RADIUS);
     let pts = &points[..points.len().min(MAX_STUDIO_POINTS)];
+    // Work budget (proof round 7): segments x symmetry
+    // copies x steps x stamp area was uncharged (smudge
+    // already budgets this product). Refuse the whole
+    // stroke past the cap rather than drawing a prefix.
+    {
+        let copies = symmetry_points_raw(mode, axis_x, axis_y, 0.0, 0.0).len() as u64;
+        let stamp_area = ((2.0 * radius + 1.0) * (2.0 * radius + 1.0)) as u64;
+        let mut work: u64 = 0;
+        for pair in pts.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if !finite2(a.0, a.1) || !finite2(b.0, b.1) {
+                continue;
+            }
+            let len = (b.0 - a.0).hypot(b.1 - a.1) as u64;
+            let steps = (len / radius.max(1.0) as u64).max(1);
+            work = work.saturating_add(steps.saturating_mul(copies).saturating_mul(stamp_area));
+            if work > MAX_SMUDGE_WORK {
+                return 0;
+            }
+        }
+        if pts.len() == 1 && copies.saturating_mul(stamp_area) > MAX_SMUDGE_WORK {
+            return 0;
+        }
+    }
     if pts.len() == 1 {
         return stamp_symmetric(
             canvas, mode, axis_x, axis_y, pts[0].0, pts[0].1, radius, color, hardness,
@@ -577,6 +605,31 @@ pub fn clone_stamp(
 /// reservoir. Returns stamps laid. Point lists are capped;
 /// non-finite points break the stroke (the next finite point
 /// re-picks-up colour instead of dragging across the gap).
+/// Premultiplied colour lerp: straight interpolation
+/// lets a transparent pixel's stored RGB tint the mix.
+fn lerp_premultiplied(a: u32, b: u32, t: f32) -> u32 {
+    let premult = |c: u32| {
+        let alpha = (c >> 24) as f32 / 255.0;
+        [
+            (c >> 24) as f32,
+            ((c >> 16) & 0xff) as f32 * alpha,
+            ((c >> 8) & 0xff) as f32 * alpha,
+            (c & 0xff) as f32 * alpha,
+        ]
+    };
+    let (pa, pb) = (premult(a), premult(b));
+    let mut out = [0f32; 4];
+    for i in 0..4 {
+        out[i] = pa[i] + (pb[i] - pa[i]) * t;
+    }
+    if out[0] < 0.5 {
+        return 0;
+    }
+    let alpha = out[0] / 255.0;
+    let chan = |v: f32| ((v / alpha).round().clamp(0.0, 255.0)) as u32;
+    ((out[0].round() as u32) << 24) | (chan(out[1]) << 16) | (chan(out[2]) << 8) | chan(out[3])
+}
+
 pub fn smudge_stroke(
     canvas: &mut Canvas,
     points: &[(f32, f32)],
@@ -584,18 +637,48 @@ pub fn smudge_stroke(
     strength: f32,
     hardness: f32,
 ) -> usize {
-    if !consistent(canvas) || !radius.is_finite() {
+    if !consistent(canvas) || !radius.is_finite() || points.len() > MAX_STUDIO_POINTS {
         return 0;
     }
+    // Run on a probe: a stroke that exceeds a cap
+    // refuses whole and unmutated instead of painting
+    // a prefix and reporting its stamp count (proof 11).
+    let mut probe = canvas.clone();
+    let (stamps, completed) = smudge_stroke_inner(&mut probe, points, radius, strength, hardness);
+    if completed {
+        *canvas = probe;
+        stamps
+    } else {
+        0
+    }
+}
+
+fn smudge_stroke_inner(
+    canvas: &mut Canvas,
+    points: &[(f32, f32)],
+    radius: f32,
+    strength: f32,
+    hardness: f32,
+) -> (usize, bool) {
     let radius = radius.clamp(0.5, MAX_STUDIO_RADIUS);
     let strength = clamp_or(strength, 0.0, 1.0, 0.5);
     if strength <= 0.0 {
-        return 0;
+        return (0, true);
     }
-    let pts = &points[..points.len().min(MAX_STUDIO_POINTS)];
+    let pts = points;
     let mut carry: Option<u32> = None;
     let mut prev: Option<(f32, f32)> = None;
     let mut stamps = 0usize;
+    // Total budget: points x steps-per-segment x stamp area
+    // is a product; each factor alone was capped, the
+    // product was not.
+    let stamp_cost = ((2.0 * radius + 1.0) * (2.0 * radius + 1.0)) as u64;
+    let mut work = 0u64;
+    // Interpolation steps are charged even when fully
+    // off-canvas: an alternating far-off-canvas zigzag
+    // ran millions of uncharged steps (proof round 11).
+    const MAX_SMUDGE_STEPS: u64 = 4_194_304;
+    let mut steps_total = 0u64;
     for &(x, y) in pts {
         if !finite2(x, y) {
             carry = None;
@@ -610,24 +693,41 @@ pub fn smudge_stroke(
                 .clamp(1.0, 4096.0) as u32,
             None => 1,
         };
+        steps_total += steps as u64;
+        if steps_total > MAX_SMUDGE_STEPS {
+            return (0, false);
+        }
         for i in 1..=steps {
             let t = i as f32 / steps as f32;
             let (sx, sy) = match prev {
                 Some((px, py)) => (px + (x - px) * t, py + (y - py) * t),
                 None => (x, y),
             };
-            let under = canvas.get(sx.floor() as i32, sy.floor() as i32);
+            // Canonicalise alpha-0: invisible stored RGB
+            // must not be picked up into the carry.
+            let under = canvas.get(sx.floor() as i32, sy.floor() as i32).map(|c| {
+                if c >> 24 == 0 {
+                    0
+                } else {
+                    c
+                }
+            });
             match (carry, under) {
                 (None, Some(c)) => carry = Some(c),
                 (Some(carried), Some(c)) => {
                     // Lay the carried colour down, then mix
                     // what is now underneath back into it.
+                    if stamps >= MAX_SMUDGE_STAMPS || work + stamp_cost > MAX_SMUDGE_WORK {
+                        return (0, false);
+                    }
+                    work += stamp_cost;
                     canvas.stamp(sx, sy, radius, scale_alpha(carried, strength), hardness);
                     stamps += 1;
                     let now = canvas
                         .get(sx.floor() as i32, sy.floor() as i32)
+                        .map(|c| if c >> 24 == 0 { 0 } else { c })
                         .unwrap_or(c);
-                    carry = Some(crate::canvas::lerp_color(carried, now, 0.5));
+                    carry = Some(lerp_premultiplied(carried, now, 0.5));
                 }
                 (Some(_), None) => {}
                 (None, None) => {}
@@ -635,7 +735,7 @@ pub fn smudge_stroke(
         }
         prev = Some((x, y));
     }
-    stamps
+    (stamps, true)
 }
 
 // ----------------------------------------------------------------
@@ -653,9 +753,15 @@ pub enum TrimMode {
 }
 
 fn is_empty_pixel(px: u32, mode: TrimMode) -> bool {
+    // Alpha-0 stored RGB is invisible on both sides:
+    // transparent-red margins are empty when the empty
+    // colour is transparent (proof round 11).
+    let canon = |c: u32| if c >> 24 == 0 { 0 } else { c };
+    let px = canon(px);
     match mode {
         TrimMode::Transparent => (px >> 24) & 0xff == 0,
         TrimMode::Color { color, tolerance } => [24u32, 16, 8, 0].iter().all(|shift| {
+            let color = canon(color);
             let a = ((px >> shift) & 0xff) as i32;
             let b = ((color >> shift) & 0xff) as i32;
             (a - b).abs() <= tolerance as i32

@@ -65,7 +65,7 @@ pub fn plan_virtio_serial(req: &VirtioSerialRequest) -> Result<VirtioSerialPlan,
     };
     let s = s.as_str();
 
-    if !path.is_absolute() {
+    if !path.has_root() {
         errors.push(format!("guest-agent socket path {s} must be absolute"));
     }
     // The path rides in a QEMU option fragment and in a printed
@@ -76,6 +76,7 @@ pub fn plan_virtio_serial(req: &VirtioSerialRequest) -> Result<VirtioSerialPlan,
     if s.contains(',')
         || s.chars().any(|c| {
             c.is_control()
+                || crate::textfmt::is_format_char(c)
                 || c.is_whitespace()
                 || matches!(
                     c,
@@ -283,6 +284,25 @@ mod proof9_tests {
                 plan_virtio_serial(&req).is_err(),
                 "non-UTF8 must not lossy-mangle"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_socket_path_format_chars_refused() {
+        for bad in [
+            "/tmp/evil\u{202e}.sock",
+            "/tmp/evil\u{2060}.sock",
+            "/tmp/evil\u{00ad}.sock",
+        ] {
+            let req = VirtioSerialRequest {
+                socket_path: PathBuf::from(bad),
+                ..VirtioSerialRequest::default()
+            };
+            assert!(plan_virtio_serial(&req).is_err(), "{bad:?} accepted");
         }
     }
 }

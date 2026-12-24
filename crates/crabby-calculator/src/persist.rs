@@ -17,7 +17,9 @@
 //! ui-lang en|es|fr|de                   (optional, additive)
 //! ui-unit <cat> <from> <to> <value>     (optional, additive)
 //! ui-prog <hex|dec|oct|bin> <8|16|32|64> <u64>  (optional)
-//! ui-stats <percent-encoded dataset>    (optional, additive)
+//! ui-stats <percent-encoded dataset>    (optional, additive;
+//!                                        bare `ui-stats` is a
+//!                                        cleared, empty dataset)
 //! ui-date <y-m-d> <y-m-d> <add-days>    (optional, additive)
 //! ui-loan <principal> <rate%> <years>   (optional, additive)
 //! ```
@@ -51,8 +53,11 @@
 //!   capped to the newest entries, graph expressions are
 //!   truncated to the loader cap, the graph selection is
 //!   clamped to an existing slot, the graph range is clamped
-//!   to the loader's range, and an empty graph writes no
-//!   graph records at all.
+//!   to the loader's range, an empty graph writes no
+//!   graph records at all, and `ui-*` fields outside the
+//!   loader's accepted ranges (tab/theme/lang/unit indices/
+//!   prog/overlong stats/invalid calendar dates or
+//!   add-days/loan bounds) are skipped rather than written.
 //! - Compatibility is kept where it is unambiguous: a UTF-8
 //!   BOM, CRLF line endings, blank lines, records in any
 //!   order, and pre-graph stores all load. A future header
@@ -90,6 +95,69 @@ pub const MAX_GRAPH_EXPRESSION: usize = 120;
 /// into them (the Graphing tab's zoom does the same).
 pub const MIN_GRAPH_RANGE: f64 = 1.0;
 pub const MAX_GRAPH_RANGE: f64 = 1000.0;
+
+/// Length `sanitize` would produce without its internal
+/// truncation cap: every character maps to one ASCII byte
+/// except the named constants/root, which expand. Used to
+/// detect expansion past a record cap that truncation at
+/// exactly the cap would otherwise hide.
+fn sanitized_expanded_len(text: &str) -> usize {
+    text.chars()
+        .map(|c| match c {
+            'π' => 2,
+            'τ' | 'φ' => 3,
+            '√' => 4,
+            // Superscript run expands to `^` plus digits.
+            '⁰' | '¹' | '²' | '³' | '⁴'..='⁹' | '⁻' => 2,
+            _ => 1,
+        })
+        .sum()
+}
+
+/// A ui-unit record is only meaningful if the category
+/// exists and both unit indices are inside it; `63 63 63`
+/// is a forged record, not a selection.
+fn valid_ui_unit(cat: usize, from: usize, to: usize) -> bool {
+    crate::convert::CATEGORIES
+        .get(cat)
+        .is_some_and(|c| from < c.units.len() && to < c.units.len())
+}
+
+/// A ui-prog value must fit its word size.
+fn valid_ui_prog(bits: u32, value: u64) -> bool {
+    matches!(bits, 8 | 16 | 32 | 64) && (bits == 64 || value < (1u64 << bits))
+}
+
+/// Canonical integer spelling, exactly what the serializer's
+/// `{}` formatting writes: no plus sign, no leading zeros
+/// (`0` itself is fine). Rust's `parse` also accepts `+5`
+/// and `05`; a store carrying those was not written by the
+/// serializer and is refused like any other corruption,
+/// matching the canonical percent-encoding rule. Float
+/// records are not held to this: `memory 42` and
+/// `ui-loan 100 5 10` are legitimate spellings.
+fn canonical_unsigned_spelling(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|b| b.is_ascii_digit())
+        && (text.len() == 1 || !text.starts_with('0'))
+}
+
+fn parse_canonical_unsigned<T: std::str::FromStr>(text: &str) -> Option<T> {
+    canonical_unsigned_spelling(text)
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+/// Signed variant for add-days: `-3` and `0` are canonical,
+/// `+3`, `05` and `-0` are not spellings the serializer
+/// ever writes.
+fn parse_canonical_signed<T: std::str::FromStr>(text: &str) -> Option<T> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if !canonical_unsigned_spelling(digits) || digits == "0" && text.starts_with('-') {
+        return None;
+    }
+    text.parse().ok()
+}
 
 fn angle_key(mode: AngleMode) -> &'static str {
     match mode {
@@ -130,20 +198,59 @@ fn encode_text(text: &str) -> String {
 }
 
 fn decode_text(text: &str) -> Option<String> {
+    // Canonical form only, exactly what `encode_text` writes:
+    // raw bytes from `[A-Za-z0-9._+-]`, everything else as
+    // uppercase `%XX`. Spellings the serializer never produces
+    // (`%41` for `A`, lowercase `%2f`, raw non-ASCII) are a
+    // forged/corrupt record, not something to repair.
+    let raw_ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-');
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = text.get(i + 1..i + 3)?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
+            // Strictly two uppercase hex digits:
+            // `from_str_radix` alone would also accept a
+            // leading `+` (e.g. `%+1`) and lowercase.
+            if !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+            {
+                return None;
+            }
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            if raw_ok(byte) {
+                return None;
+            }
+            out.push(byte);
             i += 3;
-        } else {
+        } else if raw_ok(bytes[i]) {
             out.push(bytes[i]);
             i += 1;
+        } else {
+            return None;
         }
     }
     String::from_utf8(out).ok()
+}
+
+/// A GUI date the loader accepts: Gregorian CE, real calendar
+/// day (leap years included). Shared by serializer (skip
+/// anything else, never write an unloadable store) and loader
+/// (refuse corrupt dates wholesale, e.g. Feb 31).
+fn valid_ui_date((y, m, d): (i32, u32, u32)) -> bool {
+    if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || d == 0 {
+        return false;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    d <= days
 }
 
 /// Per-OS default store location, suite pattern: absolute
@@ -226,38 +333,79 @@ pub fn serialize_full(
     // them. Sanitizing here (not just on load) means a
     // programmatically-built history entry containing a
     // newline cannot inject extra records into the store.
-    let mut entries: Vec<(f64, String)> = calc
-        .history
-        .iter()
-        .filter(|entry| entry.result.is_finite())
-        .map(|entry| (entry.result, crate::calc::sanitize(&entry.expression)))
-        .filter(|(_, expr)| !expr.is_empty() && expr.len() <= MAX_HISTORY_EXPRESSION)
-        .collect();
-    if entries.len() > HISTORY_CAP {
-        entries.drain(..entries.len() - HISTORY_CAP);
+    // Skip overlong expressions before sanitizing:
+    // sanitize truncates at the cap, so filtering after it
+    // never skipped anything — a 600-char expression was
+    // written truncated (ending mid-operator) paired with
+    // its result, contradicting the documented skip.
+    // Walk newest-first and stop at HISTORY_CAP valid
+    // entries so a forged huge history does not allocate
+    // a sanitized string per entry to write 200 lines.
+    let mut entries: Vec<(f64, String)> = Vec::new();
+    for entry in calc.history.iter().rev() {
+        if entries.len() >= HISTORY_CAP {
+            break;
+        }
+        if !entry.result.is_finite()
+            || sanitized_expanded_len(&entry.expression) > MAX_HISTORY_EXPRESSION
+        {
+            continue;
+        }
+        let expr = crate::calc::sanitize(&entry.expression);
+        // '#' is sanitize's refusal marker for an unknown
+        // glyph: not an expression the loader accepts.
+        if expr.is_empty() || expr.len() > MAX_HISTORY_EXPRESSION || expr.contains('#') {
+            continue;
+        }
+        entries.push((entry.result, expr));
     }
+    entries.reverse();
     for (result, expression) in entries {
         out.push_str(&format!("history {result:?} {expression}\n"));
     }
     if let Some(graph) = graph {
-        let functions: Vec<&GraphFunction> =
-            graph.functions.iter().take(MAX_GRAPH_FUNCTIONS).collect();
+        // Skip overlong functions whole, like history: a
+        // truncated graph function is a different function.
+        let functions: Vec<(usize, &GraphFunction, String)> = graph
+            .functions
+            .iter()
+            // Bounded scan: later valid functions fill the
+            // cap when earlier ones are skipped whole.
+            .take(MAX_GRAPH_FUNCTIONS * 16)
+            .enumerate()
+            .filter_map(|(i, f)| {
+                if sanitized_expanded_len(&f.expr) > MAX_GRAPH_EXPRESSION {
+                    return None;
+                }
+                let expr = crate::calc::sanitize(&f.expr);
+                (expr.len() <= MAX_GRAPH_EXPRESSION && !expr.contains('#')).then_some((i, f, expr))
+            })
+            .take(MAX_GRAPH_FUNCTIONS)
+            .collect();
         // An empty graph writes no graph records: a bare
         // graph-selected/graph-range is (rightly) refused by
         // the loader as orphaned.
         if !functions.is_empty() {
-            for f in &functions {
-                let expr: String = crate::calc::sanitize(&f.expr)
-                    .chars()
-                    .take(MAX_GRAPH_EXPRESSION)
-                    .collect();
+            for (_, f, expr) in &functions {
                 out.push_str(&format!(
                     "graph {} {}\n",
                     if f.visible { 1 } else { 0 },
                     expr
                 ));
             }
-            let selected = graph.selected.min(functions.len() - 1);
+            // Remap the selection onto the kept functions:
+            // its own position if kept, else the next kept
+            // function (or the last).
+            let selected = functions
+                .iter()
+                .position(|(i, _, _)| *i == graph.selected)
+                .unwrap_or_else(|| {
+                    functions
+                        .iter()
+                        .filter(|(i, _, _)| *i < graph.selected)
+                        .count()
+                        .min(functions.len() - 1)
+                });
             out.push_str(&format!("graph-selected {selected}\n"));
             if graph.range.is_finite() {
                 let range = graph.range.clamp(MIN_GRAPH_RANGE, MAX_GRAPH_RANGE);
@@ -284,7 +432,7 @@ pub fn serialize_full(
             out.push_str(&format!("ui-lang {lang}\n"));
         }
         if let Some((cat, from, to, value)) = &ui.unit {
-            if value.len() <= 32 && !value.is_empty() {
+            if valid_ui_unit(*cat, *from, *to) && value.len() <= 32 && !value.is_empty() {
                 out.push_str(&format!(
                     "ui-unit {cat} {from} {to} {}\n",
                     encode_text(value)
@@ -293,23 +441,44 @@ pub fn serialize_full(
         }
         if let Some((base, bits, value)) = &ui.prog {
             if matches!(base.as_str(), "hex" | "dec" | "oct" | "bin")
-                && matches!(bits, 8 | 16 | 32 | 64)
+                && valid_ui_prog(*bits, *value)
             {
                 out.push_str(&format!("ui-prog {base} {bits} {value}\n"));
             }
         }
         if let Some(stats) = &ui.stats {
             if stats.len() <= 400 {
-                out.push_str(&format!("ui-stats {}\n", encode_text(stats)));
+                // A cleared dataset is real state, distinct
+                // from an absent record (GUI default): it
+                // writes as a bare `ui-stats` line, which the
+                // loader reads back as `Some("")`. Skipping
+                // it resurrected the default dataset on
+                // restart.
+                if stats.is_empty() {
+                    out.push_str("ui-stats\n");
+                } else {
+                    out.push_str(&format!("ui-stats {}\n", encode_text(stats)));
+                }
             }
         }
         if let Some(((ay, am, ad), (by, bm, bd), add)) = &ui.date {
-            out.push_str(&format!(
-                "ui-date {ay}-{am:02}-{ad:02} {by}-{bm:02}-{bd:02} {add}\n"
-            ));
+            if valid_ui_date((*ay, *am, *ad))
+                && valid_ui_date((*by, *bm, *bd))
+                // unsigned_abs: i64::MIN.abs() panics/wraps.
+                && add.unsigned_abs() <= 3_650_000
+            {
+                out.push_str(&format!(
+                    "ui-date {ay}-{am:02}-{ad:02} {by}-{bm:02}-{bd:02} {add}\n"
+                ));
+            }
         }
         if let Some((principal, rate, years)) = &ui.loan {
-            if principal.is_finite() && rate.is_finite() {
+            if principal.is_finite()
+                && *principal >= 0.0
+                && rate.is_finite()
+                && (0.0..=1000.0).contains(rate)
+                && *years <= 200
+            {
                 out.push_str(&format!("ui-loan {principal:?} {rate:?} {years}\n"));
             }
         }
@@ -363,9 +532,11 @@ pub fn deserialize_full_into(
     match lines.next() {
         Some(h) if h.trim() == HEADER => {}
         Some(h) if h.trim().starts_with("crabby-calculator ") => {
+            // Echo only a bounded prefix: the first line can
+            // be up to the whole 256 KiB store cap.
+            let shown: String = h.trim().chars().take(64).collect();
             return Err(format!(
-                "unsupported crabby-calculator store version {:?} (expected {HEADER:?})",
-                h.trim()
+                "unsupported crabby-calculator store version {shown:?} (expected {HEADER:?})"
             ));
         }
         _ => return Err("not a crabby-calculator store file (bad header)".into()),
@@ -422,11 +593,22 @@ pub fn deserialize_full_into(
                 if expression.is_empty() || expression.len() > MAX_HISTORY_EXPRESSION {
                     return Err(bad("history expression"));
                 }
+                let expanded_len = sanitized_expanded_len(expression);
                 let expression = crate::calc::sanitize(expression);
-                if expression.is_empty() {
+                if expression.is_empty()
+                    || expression.len() > MAX_HISTORY_EXPRESSION
+                    || expanded_len > MAX_HISTORY_EXPRESSION
+                    || expression.contains('#')
+                {
                     // Nothing the engine understands survived
-                    // sanitizing; keeping it would write back
-                    // as an unloadable empty-expression record.
+                    // sanitizing, or sanitize expansion
+                    // (tau -> "tau") pushed it past the cap
+                    // the raw byte length was checked against
+                    // (sanitize truncates at the same cap, so
+                    // the expanded length must be checked
+                    // separately); keeping it would write back
+                    // as an unloadable or silently truncated
+                    // record.
                     return Err(bad("history expression"));
                 }
                 history.push(HistoryEntry { expression, result });
@@ -448,8 +630,16 @@ pub fn deserialize_full_into(
                 {
                     return Err(bad("graph function"));
                 }
+                // Sanitize can expand (tau -> "tau") past the
+                // cap the raw length was checked against;
+                // re-serializing would silently truncate the
+                // function, so refuse instead.
+                let expression = crate::calc::sanitize(expression);
+                if expression.len() > MAX_GRAPH_EXPRESSION || expression.contains('#') {
+                    return Err(bad("graph function"));
+                }
                 functions.push(GraphFunction {
-                    expr: crate::calc::sanitize(expression),
+                    expr: expression,
                     visible,
                 });
             }
@@ -460,7 +650,7 @@ pub fn deserialize_full_into(
                 graph_selected = Some(
                     parts
                         .next()
-                        .and_then(|v| v.parse().ok())
+                        .and_then(parse_canonical_unsigned)
                         .ok_or_else(|| bad("graph selection"))?,
                 );
                 if parts.next().is_some() {
@@ -488,7 +678,7 @@ pub fn deserialize_full_into(
                 }
                 let tab: usize = parts
                     .next()
-                    .and_then(|v| v.parse().ok())
+                    .and_then(parse_canonical_unsigned)
                     .filter(|t| *t < 6)
                     .ok_or_else(|| bad("ui-tab"))?;
                 if parts.next().is_some() {
@@ -526,9 +716,9 @@ pub fn deserialize_full_into(
                 if fields.len() != 4 {
                     return Err(bad("ui-unit"));
                 }
-                let num = |i: usize| fields[i].parse::<usize>().ok();
+                let num = |i: usize| parse_canonical_unsigned::<usize>(fields[i]);
                 let (cat, from, to) = match (num(0), num(1), num(2)) {
-                    (Some(a), Some(b), Some(c)) if a < 64 && b < 64 && c < 64 => (a, b, c),
+                    (Some(a), Some(b), Some(c)) if valid_ui_unit(a, b, c) => (a, b, c),
                     _ => return Err(bad("ui-unit")),
                 };
                 let value = decode_text(fields[3])
@@ -545,12 +735,13 @@ pub fn deserialize_full_into(
                 let mut it = tail.split(' ');
                 let bits: u32 = it
                     .next()
-                    .and_then(|v| v.parse().ok())
+                    .and_then(parse_canonical_unsigned)
                     .filter(|b| matches!(b, 8 | 16 | 32 | 64))
                     .ok_or_else(|| bad("ui-prog word size"))?;
                 let value: u64 = it
                     .next()
-                    .and_then(|v| v.parse().ok())
+                    .and_then(parse_canonical_unsigned)
+                    .filter(|v| valid_ui_prog(bits, *v))
                     .ok_or_else(|| bad("ui-prog value"))?;
                 if !matches!(base, "hex" | "dec" | "oct" | "bin") || it.next().is_some() {
                     return Err(bad("ui-prog"));
@@ -561,7 +752,13 @@ pub fn deserialize_full_into(
                 if parsed_ui.stats.is_some() {
                     return Err(bad("duplicate ui-stats record"));
                 }
-                let encoded = parts.next().ok_or_else(|| bad("ui-stats"))?;
+                // Bare `ui-stats` is the cleared dataset the
+                // serializer writes for `Some("")`; an absent
+                // record stays `None` (GUI default).
+                let Some(encoded) = parts.next() else {
+                    parsed_ui.stats = Some(String::new());
+                    continue;
+                };
                 if parts.next().is_some() {
                     return Err(bad("ui-stats record (trailing data)"));
                 }
@@ -581,8 +778,9 @@ pub fn deserialize_full_into(
                 let b = it.next().ok_or_else(|| bad("ui-date"))?;
                 let add: i64 = it
                     .next()
-                    .and_then(|v| v.parse().ok())
-                    .filter(|d: &i64| d.abs() <= 3_650_000)
+                    .and_then(parse_canonical_signed)
+                    // unsigned_abs: i64::MIN.abs() panics/wraps.
+                    .filter(|d: &i64| d.unsigned_abs() <= 3_650_000)
                     .ok_or_else(|| bad("ui-date add-days"))?;
                 if it.next().is_some() {
                     return Err(bad("ui-date record (trailing data)"));
@@ -592,14 +790,21 @@ pub fn deserialize_full_into(
                     // Negative years would split into an empty
                     // first field and fail here, as intended:
                     // the GUI only holds Gregorian CE dates.
-                    let y: i32 = p.next()?.parse().ok()?;
-                    let m: u32 = p.next()?.parse().ok()?;
-                    let d: u32 = p.next()?.parse().ok()?;
-                    if p.next().is_some()
-                        || !(1..=9999).contains(&y)
-                        || !(1..=12).contains(&m)
-                        || !(1..=31).contains(&d)
-                    {
+                    // Spellings are the serializer's exactly:
+                    // a canonical year (`2026`, `999`) and
+                    // zero-padded two-digit month/day, so
+                    // `2026-1-5` and `+2026-01-05` refuse.
+                    let y: i32 = parse_canonical_unsigned(p.next()?)?;
+                    let month = p.next()?;
+                    let day = p.next()?;
+                    let two_digits = |v: &str| {
+                        (v.len() == 2 && v.bytes().all(|b| b.is_ascii_digit()))
+                            .then(|| v.parse::<u32>().ok())
+                            .flatten()
+                    };
+                    let m: u32 = two_digits(month)?;
+                    let d: u32 = two_digits(day)?;
+                    if p.next().is_some() || !valid_ui_date((y, m, d)) {
                         return None;
                     }
                     Some((y, m, d))
@@ -628,7 +833,7 @@ pub fn deserialize_full_into(
                     .ok_or_else(|| bad("ui-loan rate"))?;
                 let years: u32 = it
                     .next()
-                    .and_then(|v| v.parse().ok())
+                    .and_then(parse_canonical_unsigned)
                     .filter(|y| *y <= 200)
                     .ok_or_else(|| bad("ui-loan years"))?;
                 if it.next().is_some() {
@@ -949,7 +1154,9 @@ mod tests {
         assert_eq!(back_calc.history[HISTORY_CAP - 1].result, 209.0);
         assert_eq!(back.functions.len(), MAX_GRAPH_FUNCTIONS);
         assert_eq!(back.selected, MAX_GRAPH_FUNCTIONS - 1);
-        assert_eq!(back.functions[0].expr.len(), MAX_GRAPH_EXPRESSION);
+        // Overlong first function skipped whole, not
+        // truncated; later valid functions fill the cap.
+        assert_eq!(back.functions[0].expr, "x+1");
         assert_eq!(back.range, MIN_GRAPH_RANGE);
         // Range above the cap clamps down; non-finite omits.
         for (range, expected) in [(5000.0, Some(MAX_GRAPH_RANGE)), (f64::NAN, None)] {

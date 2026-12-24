@@ -54,7 +54,7 @@ impl FirmwareFileState {
         match self {
             FirmwareFileState::Ready { size } => format!("ready ({size} bytes)"),
             FirmwareFileState::Missing => "missing".to_string(),
-            FirmwareFileState::Refused(reason) => format!("refused: {reason}"),
+            FirmwareFileState::Refused(reason) => format!("refused: {}", esc_display(reason)),
         }
     }
 }

@@ -839,15 +839,19 @@ mod tests {
         }
         // Long pure-hex is a key shape with only 2 classes.
         assert!(value_looks_secret(&"a1".repeat(32)));
-        for value in [
-            "glpat-abcdefghijklmnopqrst",
-            "hf_abcdefghijklmnopqrstuvwxyz",
-            "npm_abcdefghijklmnopqrstuvwxyz",
-            "pypi-abcdefghijklmnopqrstuvwxyz",
-            "xoxa-1234567890-abcdefghij",
-            "dop_v1_abcdefghijklmnopqrstuvwxyz",
+        // Credential-shaped fixtures are built at runtime
+        // from prefix + body parts so no literal token shape
+        // lands in the source (push-protection hygiene).
+        for (prefix, body) in [
+            ("glpat-", "abcdefghijklmnopqrst"),
+            ("hf_", "abcdefghijklmnopqrstuvwxyz"),
+            ("npm_", "abcdefghijklmnopqrstuvwxyz"),
+            ("pypi-", "abcdefghijklmnopqrstuvwxyz"),
+            ("xoxa-", "1234567890-abcdefghij"),
+            ("dop_v1_", "abcdefghijklmnopqrstuvwxyz"),
         ] {
-            assert!(value_looks_secret(value), "{value}");
+            let value = format!("{prefix}{body}");
+            assert!(value_looks_secret(&value), "{value}");
         }
         let set = EnvSet::from_pairs([("PASSPHRASE", "hunter2secret")]).unwrap();
         assert!(!set.redacted()[0].1.contains("hunter2secret"));

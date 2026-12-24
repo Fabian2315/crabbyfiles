@@ -295,7 +295,9 @@ fn is_psd(m: &[Vec<f64>]) -> bool {
             scale = scale.max(x.abs());
         }
     }
-    let tol = 1e-10 * scale.max(1.0);
+    // Relative to the matrix scale only: an absolute floor
+    // waved through a -1e-11 variance as PSD.
+    let tol = 1e-10 * scale;
     let mut a: Vec<Vec<f64>> = m.to_vec();
     for i in 0..n {
         let pivot = a[i][i];
@@ -303,9 +305,15 @@ fn is_psd(m: &[Vec<f64>]) -> bool {
             return false;
         }
         if pivot <= tol {
-            // Zero pivot: whole remaining column must vanish.
+            // Zero pivot: whole remaining column must vanish
+            // relative to the diagonal it pairs with
+            // (|a[r][i]| <= sqrt(a[i][i] a[r][r]) for PSD).
+            // An absolute 10*tol allowance waved through an
+            // asymmetric indefinite covariance whose
+            // symmetrisation has a negative eigenvalue.
             for r in i..n {
-                if a[r][i].abs() > 10.0 * tol {
+                let bound = pivot.max(0.0).sqrt() * a[r][r].max(0.0).sqrt();
+                if a[r][i].abs() > bound * (1.0 + 1e-6) + tol * 1e-3 {
                     return false;
                 }
             }
@@ -774,14 +782,46 @@ fn valid_policy(mdp: &Mdp, policy: &[usize]) -> bool {
     policy.len() == mdp.num_states && policy.iter().all(|&a| a < mdp.num_actions)
 }
 
+/// Row sum for renormalised transition probabilities.
+/// Rows are accepted within 1e-9 of stochastic; using them
+/// raw let the effective discount factor exceed 1
+/// (discount 1 - 1e-12 with rows summing to 1 + 8e-10),
+/// flipping the sign of every value. Renormalising makes
+/// the operator a true contraction again.
+///
+/// The sum is hoisted out of the per-entry probability:
+/// recomputing it per entry made every solver quadratic
+/// in the state count at the admitted cap shape (S = 256,
+/// A = 15: ~252M row-sum operations for one `mdp_q_values`
+/// whose work cap charges ~1M entries). Callers compute it
+/// once per (state, action) row they walk and pass it to
+/// [`transition_prob`]; the summation order is unchanged,
+/// so the renormalised probabilities are bit-identical.
+fn transition_row_sum(row: &[f64]) -> f64 {
+    row.iter().map(|p| p.max(0.0)).sum()
+}
+
+/// Renormalised probability of `row[next]`, given the row
+/// sum from [`transition_row_sum`].
+fn transition_prob(row: &[f64], row_sum: f64, next: usize) -> f64 {
+    if row_sum > 0.0 {
+        row[next].max(0.0) / row_sum
+    } else {
+        0.0
+    }
+}
+
 fn q_values_unchecked(mdp: &Mdp, values: &[f64]) -> Option<Vec<Vec<f64>>> {
     let mut out = vec![vec![0.0; mdp.num_actions]; mdp.num_states];
     for s in 0..mdp.num_states {
         for a in 0..mdp.num_actions {
+            let row = &mdp.transitions[s][a];
+            let row_sum = transition_row_sum(row);
             let mut expect = 0.0;
-            for (next, &p) in mdp.transitions[s][a].iter().enumerate() {
+            for next in 0..mdp.num_states {
+                let p = transition_prob(row, row_sum, next);
                 if p != 0.0 {
-                    expect += p.max(0.0) * values[next];
+                    expect += p * values[next];
                     if !expect.is_finite() {
                         return None;
                     }
@@ -849,8 +889,10 @@ pub fn mdp_policy_evaluation(mdp: &Mdp, policy: &[usize]) -> Option<Vec<f64>> {
     let mut rhs = vec![0.0; n];
     for s in 0..n {
         rhs[s] = mdp.rewards[s][policy[s]];
+        let row = &mdp.transitions[s][policy[s]];
+        let row_sum = transition_row_sum(row);
         for next in 0..n {
-            a[s][next] -= mdp.discount * mdp.transitions[s][policy[s]][next].max(0.0);
+            a[s][next] -= mdp.discount * transition_prob(row, row_sum, next);
         }
     }
     vec_solve(&a, &rhs)
@@ -948,7 +990,12 @@ pub fn mdp_policy_iteration(mdp: &Mdp, max_iterations: usize) -> Option<MdpSolut
             let best = q[s].iter().fold(f64::NEG_INFINITY, |a, &x| a.max(x));
             // Switch only on a strict improvement over the
             // incumbent's value; ties keep the incumbent.
-            if best > values[s] + 1e-12 * (1.0 + values[s].abs()) {
+            // The threshold is relative to the Q-value
+            // scale: an absolute 1e-12 floor kept the worse
+            // action (and claimed convergence) when every
+            // reward was ~1e-13.
+            let q_scale = q[s].iter().fold(values[s].abs(), |a, &x| a.max(x.abs()));
+            if best > values[s] + 1e-12 * q_scale {
                 policy[s] = greedy_from_q(&q[s..=s])[0];
                 changed = true;
             }
@@ -1043,11 +1090,16 @@ pub fn mdp_discounted_occupancy(
     let n = mdp.num_states;
     let mut a = identity(n);
     for s in 0..n {
+        let row = &mdp.transitions[s][policy[s]];
+        let row_sum = transition_row_sum(row);
         for next in 0..n {
-            a[next][s] -= mdp.discount * mdp.transitions[s][policy[s]][next].max(0.0);
+            a[next][s] -= mdp.discount * transition_prob(row, row_sum, next);
         }
     }
-    let rhs: Vec<f64> = initial_distribution.iter().map(|p| p.max(0.0)).collect();
+    let rhs: Vec<f64> = initial_distribution
+        .iter()
+        .map(|p| p.max(0.0) / sum)
+        .collect();
     let d = vec_solve(&a, &rhs)?;
     if d.iter().any(|&x| x < -1e-9) {
         return None;
@@ -1102,10 +1154,11 @@ pub fn mdp_simulate(
         discount_pow *= mdp.discount;
         let u = rng.next_f64();
         let row = &mdp.transitions[state][action];
+        let row_sum = transition_row_sum(row);
         let mut cumulative = 0.0;
         let mut next = mdp.num_states - 1;
-        for (candidate, &p) in row.iter().enumerate() {
-            cumulative += p.max(0.0);
+        for candidate in 0..mdp.num_states {
+            cumulative += transition_prob(row, row_sum, candidate);
             if u < cumulative {
                 next = candidate;
                 break;
@@ -1291,6 +1344,28 @@ pub fn kmeans(
     if work > MAX_GMM_WORK {
         return None;
     }
+    // Scale extreme-magnitude data into a unit-ish range:
+    // squared distances underflowed to 0 at 1e-200 scale
+    // (every point tied into one cluster, leaving an empty
+    // cluster in a reported k-clustering) and overflowed
+    // at 1e200 scale. Labels are scale-invariant;
+    // centroids/inertia are scaled back at the end.
+    let max_abs = data.iter().flatten().fold(0.0f64, |s, v| s.max(v.abs()));
+    let scale = if max_abs > 0.0 && !(1e-100..=1e100).contains(&max_abs) {
+        max_abs
+    } else {
+        1.0
+    };
+    let scaled_data: Vec<Vec<f64>>;
+    let data: &[Vec<f64>] = if scale == 1.0 {
+        data
+    } else {
+        scaled_data = data
+            .iter()
+            .map(|row| row.iter().map(|v| v / scale).collect())
+            .collect();
+        &scaled_data
+    };
     let mut centroids = kmeans_plus_plus(data, clusters, seed)?;
     let mut labels = vec![usize::MAX; n];
     let mut iterations = 0;
@@ -1368,6 +1443,20 @@ pub fn kmeans(
             return None;
         }
     }
+    if scale != 1.0 {
+        for centroid in centroids.iter_mut() {
+            for v in centroid.iter_mut() {
+                *v *= scale;
+                if !v.is_finite() {
+                    return None;
+                }
+            }
+        }
+        inertia = crate::numeric::ScaledFloat::from_f64(inertia)
+            .mul(crate::numeric::ScaledFloat::from_f64(scale))
+            .mul(crate::numeric::ScaledFloat::from_f64(scale))
+            .to_f64()?;
+    }
     Some(KMeansResult {
         centroids,
         labels,
@@ -1432,8 +1521,19 @@ pub fn gmm_predict_proba(model: &GmmModel, point: &[f64]) -> Option<Vec<f64>> {
         return None;
     }
     let logs = weighted_log_pdfs(model, point)?;
-    let total = log_sum_exp(&logs)?;
-    let out: Vec<f64> = logs.iter().map(|x| (x - total).exp()).collect();
+    // Max-shifted normalisation: log_sum_exp rounded back
+    // to the max at -5e307 scale, reporting every
+    // probability as exp(0) = 1.
+    let m = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !m.is_finite() {
+        return None;
+    }
+    let s: f64 = logs.iter().map(|x| (x - m).exp()).sum();
+    if !(s > 0.0) || !s.is_finite() {
+        return None;
+    }
+    let log_s = s.ln();
+    let out: Vec<f64> = logs.iter().map(|x| ((x - m) - log_s).exp()).collect();
     out.iter().all(|x| x.is_finite()).then_some(out)
 }
 
@@ -2033,15 +2133,24 @@ impl Counter<'_> {
             // Every completion of the free variables is a
             // model: add 2^free, saturating at the cap.
             let free = assignment.iter().filter(|v| v.is_none()).count();
-            let add = if free >= 64 { u64::MAX } else { 1u64 << free };
             let room = self.cap.saturating_sub(self.count);
-            if add >= room {
+            if free >= 64 {
+                // True addend 2^free exceeds u64::MAX >= room:
+                // saturating it at u64::MAX made it equal the
+                // room exactly and reported a false exact
+                // count.
                 self.count = self.cap;
-                if add > room {
-                    self.stopped = true;
-                }
+                self.stopped = true;
             } else {
-                self.count += add;
+                let add = 1u64 << free;
+                if add >= room {
+                    self.count = self.cap;
+                    if add > room {
+                        self.stopped = true;
+                    }
+                } else {
+                    self.count += add;
+                }
             }
             return;
         }
@@ -2390,13 +2499,22 @@ pub fn cnf_from_dimacs(text: &str) -> Option<Cnf> {
     let mut current: Vec<i32> = Vec::new();
     let mut ended = false;
     for line in text.lines() {
-        let line = line.trim();
-        if ended || line.is_empty() {
+        // ASCII whitespace only: Unicode spaces (NBSP,
+        // ideographic space, ...) are not DIMACS separators
+        // and must not be trimmed/split away as if they were.
+        let line = line.trim_ascii();
+        if line.is_empty() {
             continue;
         }
-        if line.starts_with('c') && (line.len() == 1 || line[1..].starts_with(char::is_whitespace))
+        if line.starts_with('c')
+            && (line.len() == 1 || line[1..].starts_with(|c: char| c.is_ascii_whitespace()))
         {
             continue;
+        }
+        // Strict: anything but blanks/comments after the `%`
+        // end marker is garbage, not silently skipped.
+        if ended {
+            return None;
         }
         if line == "%" {
             ended = true;
@@ -2406,8 +2524,14 @@ pub fn cnf_from_dimacs(text: &str) -> Option<Cnf> {
             if header.is_some() || !clauses.is_empty() || !current.is_empty() {
                 return None;
             }
-            let parts: Vec<&str> = line.split_whitespace().collect();
+            let parts: Vec<&str> = line.split_ascii_whitespace().collect();
             if parts.len() != 4 || parts[0] != "p" || parts[1] != "cnf" {
+                return None;
+            }
+            // Digits only: usize parsing accepts a leading '+'.
+            if !parts[2].bytes().all(|b| b.is_ascii_digit())
+                || !parts[3].bytes().all(|b| b.is_ascii_digit())
+            {
                 return None;
             }
             let vars: usize = parts[2].parse().ok()?;
@@ -2419,10 +2543,21 @@ pub fn cnf_from_dimacs(text: &str) -> Option<Cnf> {
             continue;
         }
         let (vars, _) = header?;
-        for token in line.split_whitespace() {
+        let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
+        for (idx, token) in tokens.iter().enumerate() {
+            let token = *token;
             if token == "%" {
+                if idx + 1 != tokens.len() {
+                    return None; // trailing garbage after %
+                }
                 ended = true;
                 break;
+            }
+            if token.starts_with('+') || token == "-0" {
+                // "-0" is not a clause terminator in canonical
+                // DIMACS; it parsed as 0 and silently ended
+                // the clause.
+                return None;
             }
             // Parse as i64 so -2147483648 is a range refusal,
             // not a parse wrap.
@@ -2485,8 +2620,17 @@ pub struct PersistenceBar {
 
 impl PersistenceBar {
     /// `death − birth`, or `None` for an essential bar.
+    /// Public fields, so a forged bar (death before birth,
+    /// non-finite endpoints) is refused here too, matching
+    /// every other entry point's bar validation.
     pub fn persistence(&self) -> Option<f64> {
-        self.death.map(|d| d - self.birth)
+        let death = self.death?;
+        if !self.birth.is_finite() || self.birth < 0.0 || !death.is_finite() || death <= self.birth
+        {
+            return None;
+        }
+        let length = death - self.birth;
+        length.is_finite().then_some(length)
     }
 }
 
@@ -2831,14 +2975,27 @@ pub fn persistence_entropy(bars: &[PersistenceBar], dimension: usize) -> Option<
         .filter(|b| b.dimension == dimension)
         .filter_map(|b| b.persistence())
         .collect();
-    let total: f64 = lengths.iter().sum();
-    if lengths.is_empty() || !(total > 0.0) || !total.is_finite() {
+    if lengths.is_empty() {
+        return None;
+    }
+    // Scale by the longest bar: the raw total overflowed to
+    // inf for two 1e308 bars, refusing an entropy of ln 2.
+    // Shares are scale-invariant.
+    let max_length = lengths.iter().copied().fold(0.0f64, f64::max);
+    if !(max_length > 0.0) || !max_length.is_finite() {
+        return None;
+    }
+    let scaled: Vec<f64> = lengths.iter().map(|l| l / max_length).collect();
+    let total: f64 = scaled.iter().sum();
+    if !(total > 0.0) || !total.is_finite() {
         return None;
     }
     let mut entropy = 0.0;
-    for length in lengths {
+    for length in scaled {
         let p = length / total;
-        entropy -= p * p.ln();
+        if p > 0.0 {
+            entropy -= p * p.ln();
+        }
     }
     entropy.is_finite().then_some(entropy)
 }

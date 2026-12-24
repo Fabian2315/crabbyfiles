@@ -27,7 +27,7 @@ use crabby_notifications::model::{
     future_label, relative_label, seed_demo, Center, Delivery, FocusMode, NewNotification,
     Notification, Source, Urgency,
 };
-use crabby_notifications::{all_bridges, encode_png_argb, Locale};
+use crabby_notifications::{all_bridges, encode_png_argb, LocalClock, Locale};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -71,11 +71,18 @@ struct App {
     /// by the periodic fingerprint).
     store_stat: Option<(Option<std::time::SystemTime>, u64, bool)>,
     last_store_check: Instant,
-    /// Local UTC offset (minutes) for quiet hours/schedules.
-    offset_min: i32,
+    /// Local clock for quiet hours/schedules: a DST-aware
+    /// timezone when zone data is available, else the legacy
+    /// fixed offset. Re-evaluated every tick, so a DST
+    /// transition applies without a restart.
+    clock: LocalClock,
     /// Shared-store reload failed; retry next tick and never
     /// persist over a store we could not read.
     store_reload_failed: bool,
+    /// Sound engine honouring recorded decisions for posts
+    /// made in this window. Disabled in demo/render and by
+    /// `--no-sound` / `CRABBY_NOTIFICATIONS_SOUND=off`.
+    sound: crabby_notifications::SoundEngine,
 }
 
 fn store_stat_of(path: &std::path::Path) -> Option<(Option<std::time::SystemTime>, u64, bool)> {
@@ -90,7 +97,8 @@ impl App {
         demo: bool,
         store_path: Option<PathBuf>,
         focus: Option<FocusMode>,
-        offset_min: i32,
+        clock: LocalClock,
+        no_sound: bool,
     ) -> Self {
         let mut center = Center::default();
         let mut status: String;
@@ -123,13 +131,13 @@ impl App {
             status =
                 "Session only. Start with --store PATH to persist, --demo for sample data.".into();
         }
-        center.set_clock_from_unix(
+        center.set_clock(
             if demo {
                 DEMO_NOW_UNIX
             } else {
                 crabby_notifications::now_unix()
             },
-            offset_min,
+            &clock,
         );
         if let Some(mode) = focus {
             center.focus = mode;
@@ -180,8 +188,9 @@ impl App {
             store_stat,
             // First tick checks the fingerprint immediately.
             last_store_check: Instant::now() - Duration::from_secs(60),
-            offset_min,
+            clock,
             store_reload_failed: false,
+            sound: crabby_notifications::SoundEngine::new(no_sound || demo),
         }
     }
 
@@ -282,10 +291,9 @@ impl App {
             }
         }
         let now = self.now();
-        // Weekday + minute-of-day for quiet hours/schedules at
-        // the discovered/explicit local offset (fixed offset,
-        // no DST database).
-        self.center.set_clock_from_unix(now, self.offset_min);
+        // Weekday + minute-of-day for quiet hours/schedules
+        // from the local clock (DST-aware zone when available).
+        self.center.set_clock(now, &self.clock);
         let expired = self.center.expire_due(now);
         let woken = self.center.wake_due(now);
         if expired > 0 || !woken.is_empty() {
@@ -294,7 +302,32 @@ impl App {
                 self.status = "A snoozed notification is back.".into();
             }
         }
-        if expired > 0 || !woken.is_empty() || was_reload_failed {
+        // Digest timer: a due summary delivers once focus is
+        // off (deliver_due_digest defers under focus/DND and
+        // never drains into a blocked digest app). A banner
+        // outcome becomes the toast; a silent one still lands
+        // in the inbox and is named in the status line.
+        let digest_before = self.center.digest.len();
+        let digest_outcome = self.center.deliver_due_digest(now, false);
+        let digest_delivered = digest_outcome.delivered().is_some();
+        if let Some((summary, outcome)) = digest_outcome.delivered() {
+            if outcome.delivery.is_banner() {
+                self.toast = outcome.id;
+            }
+            self.status = format!(
+                "Digest: {} notification{} while you were away ({}).",
+                summary.total,
+                if summary.total == 1 { "" } else { "s" },
+                outcome.delivery.label()
+            );
+            self.prune_selection();
+        }
+        if expired > 0
+            || !woken.is_empty()
+            || was_reload_failed
+            || digest_delivered
+            || self.center.digest.len() != digest_before
+        {
             self.persist();
         }
         let _ = self.start;
@@ -350,10 +383,15 @@ impl App {
             Ok(outcome) => {
                 self.selected = outcome.id.or(self.selected);
                 self.scroll = 0.0;
+                let sound = self.sound.play_decision(
+                    &outcome.sound,
+                    urgency,
+                    crabby_notifications::sound::now_ms(),
+                );
                 match &outcome.delivery {
                     Delivery::Banner => {
                         self.toast = outcome.id;
-                        self.status = format!("{app_name}: {title}");
+                        self.status = format!("{app_name}: {title} ({})", sound.label());
                     }
                     Delivery::Silent(why) => {
                         self.toast = None;
@@ -531,7 +569,10 @@ impl App {
             }
             "app-toggle" => {
                 // a = app_id (no colons), b = field
-                if !matches!(b, "allowed" | "banners" | "allow_in_focus" | "keep_history") {
+                if !matches!(
+                    b,
+                    "allowed" | "banners" | "allow_in_focus" | "keep_history" | "digest" | "sound"
+                ) {
                     self.status = format!("Unknown permission field {b}.");
                     return;
                 }
@@ -546,6 +587,25 @@ impl App {
                     .permission(a)
                     .map(|p| p.app_name.clone())
                     .unwrap_or_else(|| a.to_string());
+                if b == "digest" {
+                    let on = !self.center.permission(a).map(|p| p.digest).unwrap_or(true);
+                    match self.center.set_app_digest(a, &app_name, on) {
+                        Ok(dropped) => {
+                            self.status = format!(
+                                "{app_name}: Digest {}{}.",
+                                if on { "on" } else { "off" },
+                                if dropped > 0 {
+                                    format!(" ({dropped} queued dropped)")
+                                } else {
+                                    String::new()
+                                }
+                            );
+                        }
+                        Err(e) => self.status = e,
+                    }
+                    self.persist();
+                    return;
+                }
                 let perm = self.center.permission_mut(a, &app_name);
                 let (label, value) = match b {
                     "allowed" => {
@@ -560,12 +620,27 @@ impl App {
                         perm.allow_in_focus = !perm.allow_in_focus;
                         ("Banners in Focus", perm.allow_in_focus)
                     }
+                    "sound" => {
+                        perm.sound = !perm.sound;
+                        ("Sound", perm.sound)
+                    }
                     _ => {
                         perm.keep_history = !perm.keep_history;
                         ("Keep history", perm.keep_history)
                     }
                 };
                 self.status = format!("{app_name}: {label} {}.", if value { "on" } else { "off" });
+                self.persist();
+            }
+            "digest-flush" => {
+                let outcome = self.center.deliver_due_digest(now, true);
+                if let Some((_, post)) = outcome.delivered() {
+                    if post.delivery.is_banner() {
+                        self.toast = post.id;
+                    }
+                    self.selected = post.id.or(self.selected);
+                }
+                self.status = outcome.label();
                 self.persist();
             }
             "dialog-dismiss" => {
@@ -947,31 +1022,72 @@ fn draw_inbox(
         12.5,
     );
     app.hits.push(clear, "clear-all");
-    // Delivery explainer fills the column and states the rules.
+    // Digest card: queued silenced items, policy state and
+    // a manual flush. Automatic delivery runs on the tick
+    // once focus is off; this button forces it now.
     let dy = ay + 96.0;
     if dy + 150.0 <= y + h {
         let dcard = Rect::new(x, dy, side_w, 150.0);
         chrome::card(p, dcard, pal, glass);
-        chrome::heading(text, p, "Delivery", x + 16.0, dy + 30.0, pal);
-        let lines = [
-            ("Banner", "shown now as a toast"),
-            ("Silent", "waits in this inbox"),
-            ("Suppressed", "blocked app, kept in History"),
-        ];
-        for (i, (label, note)) in lines.iter().enumerate() {
-            let ry = dy + 56.0 + i as f32 * 22.0;
-            text.draw_bold(p, label, x + 16.0, ry, 12.5, pal.ink);
-            text.draw(p, note, x + 108.0, ry, 12.5, pal.muted);
+        chrome::heading(text, p, app.locale.t("digest"), x + 16.0, dy + 30.0, pal);
+        let status = app.center.digest_status(now);
+        let queued_line = if !status.enabled {
+            "Digest is off; silenced items wait in the inbox.".to_string()
+        } else if status.queued == 0 {
+            "Nothing silenced is waiting for a summary.".to_string()
+        } else if status.deferred_by_focus {
+            format!(
+                "{} silenced waiting; summary delivers when focus ends.",
+                status.queued
+            )
+        } else if status.due {
+            format!("{} silenced waiting; summary is due.", status.queued)
+        } else {
+            format!("{} silenced waiting for the next summary.", status.queued)
+        };
+        for (i, line) in text
+            .wrap(&queued_line, 12.5, side_w - 32.0, 2)
+            .iter()
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                x + 16.0,
+                dy + 56.0 + i as f32 * 17.0,
+                12.5,
+                pal.muted,
+            );
         }
+        let policy_line = format!(
+            "Every {} min, or at {} queued. Opt-out in Apps.",
+            status.interval_secs / 60,
+            status.flush_threshold
+        );
         text.draw(
             p,
-            "Critical always banners, even in",
+            &text.fit(&policy_line, 11.5, side_w - 32.0),
             x + 16.0,
-            dy + 124.0,
-            12.0,
+            dy + 94.0,
+            11.5,
             pal.faint,
         );
-        text.draw(p, "Do Not Disturb.", x + 16.0, dy + 140.0, 12.0, pal.faint);
+        let flush = Rect::new(x + 16.0, dy + 104.0, side_w - 32.0, 34.0);
+        chrome::button(
+            text,
+            p,
+            flush,
+            app.locale.t("show_digest_now"),
+            if status.queued > 0 {
+                Btn::Accent
+            } else {
+                Btn::Normal
+            },
+            pal,
+            flush.contains(app.hover),
+            12.5,
+        );
+        app.hits.push(flush, "digest-flush");
     }
 
     // ---- right column: grouped list ----
@@ -1439,15 +1555,30 @@ fn draw_apps(
     glass: bool,
 ) {
     chrome::heading(text, p, "Per-app permissions", x, y + 16.0, pal);
-    let note = "Unknown apps are allowed on first post (OS convention) and appear here. \
-                Blocked apps are suppressed and recorded in History.";
+    // Demo/render never plays, but its Apps note shows the
+    // product copy, not the demo kill switch.
+    let note = if app.demo || app.sound.enabled() {
+        "Unknown apps are allowed on first post and appear here. Blocked apps \
+         are recorded in History. Sound on plays a chime (or the sender's theme \
+         sound); sound off banners silently."
+    } else {
+        "Unknown apps are allowed on first post and appear here. Blocked apps \
+         are recorded in History. Sound is disabled (--no-sound or environment)."
+    };
     text.draw(p, &text.fit(note, 12.5, w), x, y + 38.0, 12.5, pal.muted);
     let list_y = y + 54.0;
     let list_h = h - 54.0;
-    // Column headers for the four toggles.
-    let cols = ["Allowed", "Banners", "In Focus", "History"];
-    let col_w = 132.0;
-    let cols_x = x + w - col_w * 4.0 - 8.0;
+    // Column headers for the six toggles.
+    let cols = [
+        app.locale.t("allowed"),
+        app.locale.t("banners"),
+        app.locale.t("in_focus"),
+        app.locale.t("keep_history"),
+        app.locale.t("digest"),
+        app.locale.t("sound"),
+    ];
+    let col_w = 96.0;
+    let cols_x = x + w - col_w * 6.0 - 8.0;
     for (i, label) in cols.iter().enumerate() {
         text.draw_right(
             p,
@@ -1487,6 +1618,8 @@ fn draw_apps(
                 ("banners", perm.banners),
                 ("allow_in_focus", perm.allow_in_focus),
                 ("keep_history", perm.keep_history),
+                ("digest", perm.digest),
+                ("sound", perm.sound),
             ];
             for (i, (field, on)) in values.iter().enumerate() {
                 let tx = cols_x + i as f32 * col_w;
@@ -1717,7 +1850,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 return;
             };
             let dw = 580.0f32.min(w - 48.0);
-            let dh = 392.0;
+            let dh = 416.0;
             let x = (w - dw) / 2.0;
             let y = (h - dh) / 2.0;
             let r = Rect::new(x, y, dw, dh);
@@ -1758,6 +1891,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                         _ => "never (critical or persistent)".into(),
                     },
                 ),
+                ("Sound", n.sound.label()),
                 (
                     "State",
                     if n.is_snoozed(now) {
@@ -1991,7 +2125,8 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
             // Calendar row keeps its seeded allow-in-Focus.
             app.activate("app-toggle:crabby-store:allowed");
             app.activate("app-toggle:crabby-backup:banners");
-            app.status = "Per-app permissions: Store blocked, Backup banners off.".into();
+            app.activate("app-toggle:crabby-backup:sound");
+            app.status = "Per-app permissions: Store blocked, Backup banners and sound off.".into();
         }
         Some("dnd") => {
             app.tab = 0;
@@ -2023,8 +2158,24 @@ struct Args {
     locale: Option<Locale>,
     post: Option<PostArgs>,
     summary: bool,
+    digest: Option<String>,
+    digest_interval: Option<i64>,
+    digest_threshold: Option<usize>,
+    digest_max_age: Option<i64>,
+    digest_opt: Option<(String, bool)>,
+    sound_opt: Option<(String, bool)>,
+    no_sound: bool,
+    sound_volume: Option<u8>,
+    sound_device: Option<String>,
+    sound_test: Option<Urgency>,
+    sound_test_name: Option<String>,
+    digest_daemon: bool,
+    digest_once: bool,
+    digest_poll_secs: Option<u64>,
+    digest_dry_run: bool,
     dump_a11y: bool,
     offset_min: Option<i32>,
+    tz_name: Option<String>,
 }
 
 #[derive(Default)]
@@ -2052,8 +2203,24 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         locale: None,
         post: None,
         summary: false,
+        digest: None,
+        digest_interval: None,
+        digest_threshold: None,
+        digest_max_age: None,
+        digest_opt: None,
+        sound_opt: None,
+        no_sound: false,
+        sound_volume: None,
+        sound_device: None,
+        sound_test: None,
+        sound_test_name: None,
+        digest_daemon: false,
+        digest_once: false,
+        digest_poll_secs: None,
+        digest_dry_run: false,
         dump_a11y: false,
         offset_min: None,
+        tz_name: None,
     };
     // Bounded argv: count and per-argument length caps, and
     // error messages never echo a hostile value wholesale.
@@ -2159,6 +2326,154 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 dup(a.post.is_some(), "--post")?;
                 a.post = Some(PostArgs::default());
             }
+            "--digest" => {
+                dup(a.digest.is_some(), "--digest")?;
+                let v = value(&mut it, "--digest", false)?.to_ascii_lowercase();
+                match v.as_str() {
+                    "status" | "flush" | "on" | "off" => a.digest = Some(v),
+                    _ => {
+                        return Err(format!(
+                            "unknown digest action {} (status|flush|on|off)",
+                            echo(&v)
+                        ))
+                    }
+                }
+            }
+            "--digest-interval" => {
+                dup(a.digest_interval.is_some(), "--digest-interval")?;
+                let v = value(&mut it, "--digest-interval", false)?;
+                let n: i64 = v
+                    .parse()
+                    .map_err(|_| format!("--digest-interval needs seconds, got {}", echo(&v)))?;
+                if !(60..=7 * 24 * 3600).contains(&n) {
+                    return Err(format!(
+                        "--digest-interval out of range 60..=604800, got {n}"
+                    ));
+                }
+                a.digest_interval = Some(n);
+            }
+            "--digest-threshold" => {
+                dup(a.digest_threshold.is_some(), "--digest-threshold")?;
+                let v = value(&mut it, "--digest-threshold", false)?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("--digest-threshold needs a count, got {}", echo(&v)))?;
+                if !(1..=500).contains(&n) {
+                    return Err(format!("--digest-threshold out of range 1..=500, got {n}"));
+                }
+                a.digest_threshold = Some(n);
+            }
+            "--digest-max-age" => {
+                dup(a.digest_max_age.is_some(), "--digest-max-age")?;
+                let v = value(&mut it, "--digest-max-age", false)?;
+                let n: i64 = v
+                    .parse()
+                    .map_err(|_| format!("--digest-max-age needs seconds, got {}", echo(&v)))?;
+                if !(3600..=30 * 24 * 3600).contains(&n) {
+                    return Err(format!(
+                        "--digest-max-age out of range 3600..=2592000, got {n}"
+                    ));
+                }
+                a.digest_max_age = Some(n);
+            }
+            "--digest-opt-out" | "--digest-opt-in" => {
+                dup(a.digest_opt.is_some(), "--digest-opt-out/--digest-opt-in")?;
+                let v = value(&mut it, key.as_str(), false)?;
+                a.digest_opt = Some((v, key == "--digest-opt-in"));
+            }
+            "--sound-off" | "--sound-on" => {
+                dup(a.sound_opt.is_some(), "--sound-off/--sound-on")?;
+                let v = value(&mut it, &key, false)?;
+                a.sound_opt = Some((v, key == "--sound-on"));
+            }
+            "--no-sound" => {
+                flag(&inline, "--no-sound")?;
+                dup(a.no_sound, "--no-sound")?;
+                a.no_sound = true;
+            }
+            "--sound-volume" => {
+                dup(a.sound_volume.is_some(), "--sound-volume")?;
+                let v = value(&mut it, "--sound-volume", false)?;
+                let n: u8 = v
+                    .parse()
+                    .map_err(|_| format!("--sound-volume needs 0..=100, got {}", echo(&v)))?;
+                if n > 100 {
+                    return Err(format!("--sound-volume needs 0..=100, got {n}"));
+                }
+                a.sound_volume = Some(n);
+            }
+            "--sound-device" => {
+                dup(a.sound_device.is_some(), "--sound-device")?;
+                let v = value(&mut it, "--sound-device", false)?;
+                if !crabby_notifications::valid_output_device(&v) {
+                    return Err(format!(
+                        "--sound-device needs an output device name like \
+                         alsa_output.pci-0000_00_1f.3.analog-stereo or hw:0,0, got {}",
+                        echo(&v)
+                    ));
+                }
+                a.sound_device = Some(v);
+            }
+            "--sound-test" => {
+                dup(a.sound_test.is_some(), "--sound-test")?;
+                let v = value(&mut it, "--sound-test", false)?;
+                a.sound_test = Some(match v.to_ascii_lowercase().as_str() {
+                    "low" => Urgency::Low,
+                    "normal" => Urgency::Normal,
+                    "critical" => Urgency::Critical,
+                    _ => {
+                        return Err(format!(
+                            "--sound-test needs low|normal|critical, got {}",
+                            echo(&v)
+                        ))
+                    }
+                });
+            }
+            "--sound-name" => {
+                dup(a.sound_test_name.is_some(), "--sound-name")?;
+                let v = value(&mut it, "--sound-name", false)?;
+                if !crabby_notifications::valid_sound_name(&v) {
+                    return Err(format!(
+                        "--sound-name needs a theme sound name like bell or \
+                         message-new-instant, got {}",
+                        echo(&v)
+                    ));
+                }
+                a.sound_test_name = Some(v);
+            }
+            "--digest-daemon" => {
+                flag(&inline, "--digest-daemon")?;
+                dup(a.digest_daemon, "--digest-daemon")?;
+                a.digest_daemon = true;
+            }
+            "--digest-once" => {
+                flag(&inline, "--digest-once")?;
+                dup(a.digest_once, "--digest-once")?;
+                a.digest_once = true;
+            }
+            "--digest-dry-run" => {
+                flag(&inline, "--digest-dry-run")?;
+                dup(a.digest_dry_run, "--digest-dry-run")?;
+                a.digest_dry_run = true;
+            }
+            "--digest-poll-secs" => {
+                dup(a.digest_poll_secs.is_some(), "--digest-poll-secs")?;
+                let v = value(&mut it, "--digest-poll-secs", false)?;
+                let n: u64 = v
+                    .parse()
+                    .map_err(|_| format!("--digest-poll-secs needs seconds, got {}", echo(&v)))?;
+                if !(crabby_notifications::MIN_DIGEST_POLL_SECS
+                    ..=crabby_notifications::MAX_DIGEST_POLL_SECS)
+                    .contains(&n)
+                {
+                    return Err(format!(
+                        "--digest-poll-secs out of range {}..={}, got {n}",
+                        crabby_notifications::MIN_DIGEST_POLL_SECS,
+                        crabby_notifications::MAX_DIGEST_POLL_SECS
+                    ));
+                }
+                a.digest_poll_secs = Some(n);
+            }
             "--theme" => {
                 dup(a.theme.is_some(), "--theme")?;
                 let v = value(&mut it, "--theme", false)?;
@@ -2221,6 +2536,17 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 }
                 a.offset_min = Some(n);
             }
+            "--tz" => {
+                dup(a.tz_name.is_some(), "--tz")?;
+                let v = value(&mut it, "--tz", false)?;
+                if !crabby_notifications::valid_zone_name(&v) {
+                    return Err(format!(
+                        "--tz needs a zone name like America/New_York, got {}",
+                        echo(&v)
+                    ));
+                }
+                a.tz_name = Some(v);
+            }
             "--app-id" => {
                 let v = post_field!("--app-id");
                 a.post.get_or_insert_with(PostArgs::default).app_id = v;
@@ -2257,7 +2583,124 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     if a.help && count > 1 {
         return Err("--help cannot be combined with other arguments".into());
     }
+    let digest_policy_flags =
+        a.digest_interval.is_some() || a.digest_threshold.is_some() || a.digest_max_age.is_some();
+    let digest_mode = a.digest.is_some() || digest_policy_flags || a.digest_opt.is_some();
+    if digest_mode
+        && (a.post.is_some()
+            || a.summary
+            || a.serve_dbus
+            || a.demo
+            || a.render.is_some()
+            || a.dump_a11y)
+    {
+        return Err(
+            "--digest modes cannot be combined with --post/--summary/--serve-dbus/--demo/--render/--dump-a11y"
+                .into(),
+        );
+    }
+    if digest_policy_flags && matches!(a.digest.as_deref(), Some("status" | "flush")) {
+        return Err(
+            "--digest-interval/--digest-threshold/--digest-max-age need --digest on|off or no --digest action"
+                .into(),
+        );
+    }
+    if (a.digest_daemon || a.digest_once)
+        && (digest_mode
+            || a.post.is_some()
+            || a.summary
+            || a.serve_dbus
+            || a.demo
+            || a.render.is_some()
+            || a.dump_a11y)
+    {
+        return Err(
+            "--digest-daemon/--digest-once cannot be combined with --digest/--post/--summary/--serve-dbus/--demo/--render/--dump-a11y"
+                .into(),
+        );
+    }
+    if a.digest_daemon && a.digest_once {
+        return Err("--digest-daemon and --digest-once cannot be combined".into());
+    }
+    if a.digest_dry_run && !a.digest_once {
+        return Err("--digest-dry-run needs --digest-once".into());
+    }
+    if a.digest_poll_secs.is_some() && !a.digest_daemon {
+        return Err("--digest-poll-secs needs --digest-daemon".into());
+    }
+    if a.digest_opt.is_some() && (a.digest.is_some() || digest_policy_flags) {
+        return Err(
+            "--digest-opt-out/--digest-opt-in cannot be combined with other --digest flags".into(),
+        );
+    }
+    if a.sound_opt.is_some()
+        && (digest_mode
+            || a.digest_daemon
+            || a.digest_once
+            || a.post.is_some()
+            || a.summary
+            || a.serve_dbus
+            || a.demo
+            || a.render.is_some()
+            || a.dump_a11y
+            || a.sound_test.is_some())
+    {
+        return Err(
+            "--sound-off/--sound-on cannot be combined with --digest/--post/--summary/--serve-dbus/--demo/--render/--dump-a11y/--sound-test"
+                .into(),
+        );
+    }
+    if a.sound_test_name.is_some() && a.sound_test.is_none() {
+        return Err("--sound-name needs --sound-test".into());
+    }
+    if a.sound_test.is_some()
+        && (digest_mode
+            || a.digest_daemon
+            || a.digest_once
+            || a.post.is_some()
+            || a.summary
+            || a.serve_dbus
+            || a.demo
+            || a.render.is_some()
+            || a.dump_a11y)
+    {
+        return Err(
+            "--sound-test cannot be combined with --digest/--post/--summary/--serve-dbus/--demo/--render/--dump-a11y"
+                .into(),
+        );
+    }
+    if (a.sound_volume.is_some() || a.sound_device.is_some())
+        && (a.no_sound
+            || digest_mode
+            || a.digest_daemon
+            || a.digest_once
+            || a.summary
+            || a.sound_opt.is_some()
+            || a.demo
+            || a.render.is_some()
+            || a.dump_a11y)
+    {
+        return Err(
+            "--sound-volume/--sound-device cannot be combined with --no-sound/--digest/--summary/--sound-off/--sound-on/--demo/--render/--dump-a11y"
+                .into(),
+        );
+    }
     Ok(a)
+}
+
+/// Effective volume/device settings: environment base
+/// (`CRABBY_NOTIFICATIONS_SOUND_VOLUME` / `_DEVICE`),
+/// overridden field-by-field by `--sound-volume` /
+/// `--sound-device`.
+fn sound_settings(args: &Args) -> crabby_notifications::SoundSettings {
+    let mut settings = crabby_notifications::SoundSettings::from_env();
+    if let Some(volume) = args.sound_volume {
+        settings.volume_percent = volume;
+    }
+    if let Some(device) = &args.sound_device {
+        settings.output_device = Some(device.clone());
+    }
+    settings
 }
 
 fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
@@ -2357,12 +2800,68 @@ Usage: crabby-notifications [--theme light|dark|glass] [--demo]
                    Post into the shared store (default path or
                    --store) and exit; prints id + delivery.
   --summary        Print store counts (no bodies) and exit
+  --digest status  Print digest queue/policy counts (no titles)
+  --digest flush   Deliver the queued digest summary into the
+                   store now and exit (prints counts + delivery)
+  --digest on|off  Enable/disable the digest in the store;
+                   combine with --digest-interval <secs>
+                   (60..=604800), --digest-threshold <n>
+                   (1..=500), --digest-max-age <secs>
+                   (3600..=2592000), or give those alone to
+                   retune the current policy
+  --digest-opt-out <app-id>
+                   Keep an app's silenced items out of the
+                   digest (drops its queued entries)
+  --digest-opt-in <app-id>
+                   Include an app in the digest again
+  --sound-off <app-id>
+                   Record sound off for an app (future posts
+                   banner silently, critical included)
+  --sound-on <app-id>
+                   Allow sound for an app again (future posts
+                   play a chime or the sender's theme sound)
+  --no-sound       Never play notification sound in this
+                   process (GUI, --serve-dbus, --post);
+                   env CRABBY_NOTIFICATIONS_SOUND=off too
+  --sound-volume <0..=100>
+                   Notification sound volume percent
+                   (GUI, --serve-dbus, --post, --sound-test;
+                   env CRABBY_NOTIFICATIONS_SOUND_VOLUME;
+                   0 is silence). Default 100
+  --sound-device <name>
+                   Output device for notification sound,
+                   e.g. alsa_output...analog-stereo or
+                   hw:0,0 (env
+                   CRABBY_NOTIFICATIONS_SOUND_DEVICE).
+                   Default: player default output;
+                   unsupported on macOS/Windows players
+  --sound-test <low|normal|critical>
+                   Play the notification chime once and exit
+                   (audition; combine with --sound-name NAME
+                   to try a freedesktop theme sound instead,
+                   falling back to the chime if unresolvable)
+  --digest-once    One headless digest tick (expire/wake, then
+                   deliver if due; never force-flushes) and
+                   exit; for cron/systemd timers. A missing
+                   store creates nothing. Combine with
+                   --digest-dry-run to report without writing
+  --digest-daemon  Headless digest daemon: tick on the poll
+                   interval (default 60s, --digest-poll-secs
+                   5..=3600), waking early for a due digest,
+                   so summaries deliver while the GUI is
+                   closed. Single-instance per store; Ctrl-C
+                   stops. Counts-only logging
   --dump-a11y      Print semantic accessibility tree and exit
   --locale <name>  Chrome locale en|fr|de|es (content untranslated)
-  --offset-min <n> Local UTC offset in minutes for quiet
-                   hours/focus schedules (default: env
-                   CRABBY_TZ_OFFSET_SECS, else system date,
-                   else UTC; fixed offset, no DST database)
+  --tz <name>      Timezone for quiet hours/focus schedules,
+                   e.g. America/New_York (host zoneinfo;
+                   DST-aware). Default: env TZ, else
+                   /etc/localtime, else a fixed offset.
+  --offset-min <n> Fixed local UTC offset in minutes for
+                   quiet hours/focus schedules (mutually
+                   exclusive with --tz; env
+                   CRABBY_TZ_OFFSET_SECS also pins a fixed
+                   offset, else system date, else UTC)
   --help           This text
 
 GUI, --serve-dbus and --post share one store file (writers
@@ -2375,7 +2874,12 @@ stubs with tested payload conversion; see the Platform tab.
 
 /// `--serve-dbus`: headless freedesktop notification server.
 #[cfg(unix)]
-fn run_serve_dbus(store: Option<PathBuf>, offset_min: i32) -> i32 {
+fn run_serve_dbus(
+    store: Option<PathBuf>,
+    clock: LocalClock,
+    no_sound: bool,
+    settings: crabby_notifications::SoundSettings,
+) -> i32 {
     use crabby_notifications::dbus_server::transport;
     let mut conn = match transport::connect_and_own() {
         Ok(conn) => conn,
@@ -2442,8 +2946,10 @@ fn run_serve_dbus(store: Option<PathBuf>, offset_min: i32) -> i32 {
             return 1;
         }
     };
-    center.set_clock_from_unix(crabby_notifications::now_unix(), offset_min);
-    let mut server = crabby_notifications::NotificationServer::new(center);
+    center.set_clock(crabby_notifications::now_unix(), &clock);
+    let mut server = crabby_notifications::NotificationServer::new(center).with_sound(
+        crabby_notifications::SoundEngine::new_with_settings(no_sound, settings),
+    );
     loop {
         // Reload-before-serve: pick up external writes (new
         // posts, permission/focus changes, dismissals) before
@@ -2511,7 +3017,7 @@ fn run_serve_dbus(store: Option<PathBuf>, offset_min: i32) -> i32 {
             }
         }
         let now = crabby_notifications::now_unix();
-        server.center.set_clock_from_unix(now, offset_min);
+        server.center.set_clock(now, &clock);
         match transport::serve_once(
             &mut server,
             &mut conn,
@@ -2545,7 +3051,13 @@ fn run_serve_dbus(store: Option<PathBuf>, offset_min: i32) -> i32 {
 }
 
 #[cfg(not(unix))]
-fn run_serve_dbus(store: Option<PathBuf>, offset_min: i32) -> i32 {
+fn run_serve_dbus(
+    store: Option<PathBuf>,
+    clock: LocalClock,
+    no_sound: bool,
+    settings: crabby_notifications::SoundSettings,
+) -> i32 {
+    let _ = (clock, no_sound, settings);
     eprintln!("crabby-notifications: --serve-dbus is Linux/Unix only");
     1
 }
@@ -2570,11 +3082,23 @@ fn main() {
         print!("{HELP}");
         return;
     }
-    let offset_min = args
-        .offset_min
-        .unwrap_or_else(crabby_notifications::discover_offset_min);
+    let clock = match crabby_notifications::discover_local_clock(
+        args.offset_min,
+        args.tz_name.as_deref(),
+    ) {
+        Ok(clock) => clock,
+        Err(e) => {
+            eprintln!("crabby-notifications: {e}");
+            std::process::exit(2);
+        }
+    };
     if args.serve_dbus {
-        std::process::exit(run_serve_dbus(args.store.clone(), offset_min));
+        std::process::exit(run_serve_dbus(
+            args.store.clone(),
+            clock,
+            args.no_sound,
+            sound_settings(&args),
+        ));
     }
     // Explicit --store/env wins; otherwise the absolute-XDG
     // default, or None (session-only GUI; --post/--summary
@@ -2599,6 +3123,23 @@ fn main() {
             }
         }
     };
+    if let Some(urgency) = args.sound_test {
+        let mut engine = crabby_notifications::SoundEngine::new_with_settings(
+            args.no_sound,
+            sound_settings(&args),
+        );
+        let outcome = engine.play_test(
+            args.sound_test_name.as_deref(),
+            urgency,
+            crabby_notifications::sound::now_ms(),
+            true,
+        );
+        println!("{}", outcome.label());
+        if matches!(outcome, crabby_notifications::SoundOutcome::Played { .. }) {
+            return;
+        }
+        std::process::exit(1);
+    }
     if let Some(post) = &args.post {
         if post.app_id.is_empty() || post.title.is_empty() {
             eprintln!("crabby-notifications: --post needs --app-id and --title");
@@ -2619,20 +3160,39 @@ fn main() {
         if let Some(c) = &post.category {
             new = new.category(c);
         }
-        match crabby_notifications::post_to_store_with_offset(
+        match crabby_notifications::post_to_store_with_clock(
             &require_store(&shared_store),
             new,
             crabby_notifications::now_unix(),
-            offset_min,
+            &clock,
         ) {
             Ok(out) => {
+                // A one-shot poster plays its own sound
+                // decision before exiting (blocking, bounded);
+                // silent decisions and --no-sound stay silent.
+                let mut engine = crabby_notifications::SoundEngine::new_with_settings(
+                    args.no_sound,
+                    sound_settings(&args),
+                );
+                let sound = match &out.sound {
+                    crabby_notifications::SoundDecision::Play(name) => engine.play_test(
+                        name.as_deref(),
+                        post.urgency.unwrap_or(Urgency::Normal),
+                        crabby_notifications::sound::now_ms(),
+                        true,
+                    ),
+                    crabby_notifications::SoundDecision::Silent(why) => {
+                        crabby_notifications::SoundOutcome::Silent(why.clone())
+                    }
+                };
                 println!(
-                    "id={} delivery={} replaced={}",
+                    "id={} delivery={} replaced={} sound={}",
                     out.id
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "none".into()),
                     out.delivery.label(),
-                    out.replaced
+                    out.replaced,
+                    sound.label()
                 );
                 return;
             }
@@ -2643,10 +3203,10 @@ fn main() {
         }
     }
     if args.summary {
-        match crabby_notifications::store_summary_line_with_offset(
+        match crabby_notifications::store_summary_line_with_clock(
             &require_store(&shared_store),
             crabby_notifications::now_unix(),
-            offset_min,
+            &clock,
         ) {
             Ok(line) => {
                 println!("{line}");
@@ -2657,6 +3217,142 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+    if let Some((app_id, enabled)) = &args.sound_opt {
+        let store = require_store(&shared_store);
+        match crabby_notifications::set_app_sound_in_store(
+            &store,
+            app_id,
+            *enabled,
+            crabby_notifications::now_unix(),
+            &clock,
+        ) {
+            Ok(()) => {
+                println!(
+                    "sound_{}={} (applies to future posts)",
+                    if *enabled { "on" } else { "off" },
+                    app_id
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("crabby-notifications: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.digest.is_some()
+        || args.digest_interval.is_some()
+        || args.digest_threshold.is_some()
+        || args.digest_max_age.is_some()
+        || args.digest_opt.is_some()
+    {
+        let store = require_store(&shared_store);
+        let now = crabby_notifications::now_unix();
+        let result: Result<String, String> = (|| {
+            if let Some((app_id, enabled)) = &args.digest_opt {
+                let dropped = crabby_notifications::set_app_digest_in_store(
+                    &store, app_id, *enabled, now, &clock,
+                )?;
+                return Ok(format!(
+                    "digest_opt_{}={} dropped={dropped}",
+                    if *enabled { "in" } else { "out" },
+                    app_id
+                ));
+            }
+            match args.digest.as_deref() {
+                Some("flush") => {
+                    let outcome = crabby_notifications::flush_digest_in_store(&store, now, &clock)?;
+                    Ok(match outcome.delivered() {
+                        Some((summary, post)) => format!(
+                            "digest_flushed={} digest_critical={} id={} delivery={}",
+                            summary.total,
+                            summary.critical,
+                            post.id
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "none".into()),
+                            post.delivery.label()
+                        ),
+                        None => outcome.label(),
+                    })
+                }
+                Some("status") => {
+                    Ok(crabby_notifications::digest_status_in_store(&store, now, &clock)?.line())
+                }
+                action => {
+                    // on/off and/or policy retune: start from
+                    // the stored policy, apply what was given.
+                    let mut policy = crabby_notifications::digest_status_in_store(
+                        &store, now, &clock,
+                    )
+                    .map(|st| crabby_notifications::DigestPolicy {
+                        enabled: st.enabled,
+                        interval_secs: st.interval_secs,
+                        flush_threshold: st.flush_threshold,
+                        max_age_secs: st.max_age_secs,
+                    })?;
+                    if let Some(action) = action {
+                        policy.enabled = action == "on";
+                    }
+                    if let Some(n) = args.digest_interval {
+                        policy.interval_secs = n;
+                    }
+                    if let Some(n) = args.digest_threshold {
+                        policy.flush_threshold = n;
+                    }
+                    if let Some(n) = args.digest_max_age {
+                        policy.max_age_secs = n;
+                    }
+                    crabby_notifications::set_digest_policy_in_store(&store, policy, now, &clock)?;
+                    Ok(crabby_notifications::digest_status_in_store(&store, now, &clock)?.line())
+                }
+            }
+        })();
+        match result {
+            Ok(line) => {
+                println!("{line}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("crabby-notifications: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.digest_once {
+        let store = require_store(&shared_store);
+        match crabby_notifications::digest_tick_in_store(
+            &store,
+            crabby_notifications::now_unix(),
+            &clock,
+            args.digest_dry_run,
+        ) {
+            Ok(tick) => {
+                println!("{}", tick.line());
+                return;
+            }
+            Err(e) => {
+                eprintln!("crabby-notifications: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.digest_daemon {
+        let store = require_store(&shared_store);
+        let offset_min = args.offset_min;
+        let tz_name = args.tz_name.clone();
+        let result = crabby_notifications::run_digest_daemon(
+            &store,
+            args.digest_poll_secs
+                .unwrap_or(crabby_notifications::DEFAULT_DIGEST_POLL_SECS),
+            || crabby_notifications::discover_local_clock(offset_min, tz_name.as_deref()),
+            |line| println!("{line}"),
+        );
+        if let Err(e) = result {
+            eprintln!("crabby-notifications: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
     if args.dump_a11y {
         let shared_store = require_store(&shared_store);
@@ -2694,12 +3390,15 @@ fn main() {
     // GUI shares the default store with --post/--serve-dbus
     // unless demo/render (seeded, never persisted).
     let store = if demo { None } else { shared_store.clone() };
-    let app_offset = if demo && args.offset_min.is_none() {
-        -300
+    // Demo/render stay deterministic (frozen clock at UTC-5)
+    // unless the user explicitly pinned an offset or zone.
+    let app_clock = if demo && args.offset_min.is_none() && args.tz_name.is_none() {
+        LocalClock::FixedOffsetMin(-300)
     } else {
-        offset_min
+        clock
     };
-    let mut app = App::new(kind, demo, store, args.focus, app_offset);
+    let mut app = App::new(kind, demo, store, args.focus, app_clock, args.no_sound);
+    app.sound.set_settings(sound_settings(&args));
     if let Some(locale) = args.locale {
         app.locale = locale;
     }
@@ -2841,7 +3540,14 @@ mod tests {
     use super::*;
 
     fn demo() -> App {
-        App::new(ThemeKind::Light, true, None, None, -300)
+        App::new(
+            ThemeKind::Light,
+            true,
+            None,
+            None,
+            LocalClock::FixedOffsetMin(-300),
+            true,
+        )
     }
 
     #[test]
@@ -2906,6 +3612,8 @@ mod tests {
     fn strict_args_offset_utf8_render_guard() {
         let p = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()).collect());
         assert!(p(&["--offset-min", "-300"]).is_ok());
+        assert!(p(&["--tz", "America/New_York"]).is_ok());
+        assert!(p(&["--tz=Europe/London"]).is_ok());
         assert!(p(&["--post", "--app-id", "a", "--title", "t"]).is_ok());
         for bad in [
             vec!["--demo", "--demo"],
@@ -2916,6 +3624,10 @@ mod tests {
             vec!["--render", "--demo"],
             vec!["--render="],
             vec!["--offset-min", "9999"],
+            vec!["--tz", "../../etc/passwd"],
+            vec!["--tz", "/etc/passwd"],
+            vec!["--tz", "America/New_York", "--tz", "UTC"],
+            vec!["--tz"],
             vec!["--help", "--demo"],
             vec!["--bogus"],
         ] {
@@ -2948,6 +3660,157 @@ mod tests {
     }
 
     #[test]
+    fn sound_cli_parse() {
+        let p = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()).collect());
+        assert!(p(&["--no-sound"]).unwrap().no_sound);
+        assert!(p(&["--no-sound", "--serve-dbus"]).is_ok());
+        assert_eq!(
+            p(&["--sound-test", "critical"]).unwrap().sound_test,
+            Some(Urgency::Critical)
+        );
+        assert_eq!(
+            p(&["--sound-test=low", "--sound-name", "bell"])
+                .unwrap()
+                .sound_test_name
+                .as_deref(),
+            Some("bell")
+        );
+        for bad in [
+            vec!["--no-sound", "--no-sound"],
+            vec!["--no-sound=x"],
+            vec!["--sound-test"],
+            vec!["--sound-test", "loud"],
+            vec!["--sound-test", "normal", "--sound-test", "low"],
+            vec!["--sound-name", "bell"],
+            vec!["--sound-test", "normal", "--sound-name", "../etc/passwd"],
+            vec!["--sound-test", "normal", "--sound-name", "Bell"],
+            vec!["--sound-test", "normal", "--demo"],
+            vec!["--sound-test", "normal", "--serve-dbus"],
+            vec!["--sound-test", "normal", "--sound-off", "mail"],
+        ] {
+            assert!(p(&bad).is_err(), "{bad:?}");
+        }
+        // Demo apps never play, whatever the flags say.
+        assert!(!demo().sound.enabled());
+    }
+
+    #[test]
+    fn chief1141_sound_volume_device_cli_parse() {
+        let p = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()).collect());
+        let a = p(&["--sound-volume", "40", "--sound-device", "hw:1,0"]).unwrap();
+        assert_eq!(a.sound_volume, Some(40));
+        assert_eq!(a.sound_device.as_deref(), Some("hw:1,0"));
+        // CLI overrides env base field-by-field.
+        let settings = sound_settings(&a);
+        assert_eq!(settings.volume_percent, 40);
+        assert_eq!(settings.output_device.as_deref(), Some("hw:1,0"));
+        assert_eq!(p(&["--sound-volume=0"]).unwrap().sound_volume, Some(0));
+        assert_eq!(
+            p(&["--sound-volume", "100"]).unwrap().sound_volume,
+            Some(100)
+        );
+        assert!(p(&["--sound-volume", "50", "--serve-dbus"]).is_ok());
+        assert!(p(&["--sound-volume", "50", "--sound-test", "low"]).is_ok());
+        assert!(p(&["--sound-device", "alsa_output.test.analog-stereo"]).is_ok());
+        for bad in [
+            vec!["--sound-volume"],
+            vec!["--sound-volume", "101"],
+            vec!["--sound-volume", "-1"],
+            vec!["--sound-volume", "loud"],
+            vec!["--sound-volume", "50%"],
+            vec!["--sound-volume", "50", "--sound-volume", "60"],
+            vec!["--sound-device"],
+            vec!["--sound-device", "-D"],
+            vec!["--sound-device", "sink name"],
+            vec!["--sound-device", "/dev/dsp"],
+            vec!["--sound-device", "hw:0", "--sound-device", "hw:1"],
+            vec!["--sound-volume", "50", "--no-sound"],
+            vec!["--sound-device", "hw:0", "--demo"],
+            vec!["--sound-volume", "50", "--render", "x.png"],
+            vec!["--sound-volume", "50", "--sound-off", "mail"],
+        ] {
+            assert!(p(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn digest_cli_parse_and_gui_flush_and_optout_toggle() {
+        let p = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()).collect());
+        assert_eq!(
+            p(&["--digest", "status"]).unwrap().digest.as_deref(),
+            Some("status")
+        );
+        assert!(p(&["--digest", "flush"]).is_ok());
+        assert!(p(&["--digest", "on", "--digest-interval", "1800"]).is_ok());
+        assert!(p(&["--digest-threshold", "5"]).is_ok());
+        assert!(p(&["--digest-opt-out", "mail"]).is_ok());
+        assert_eq!(
+            p(&["--sound-off", "mail"]).unwrap().sound_opt,
+            Some(("mail".into(), false))
+        );
+        assert!(p(&["--sound-on", "mail"]).is_ok());
+        assert!(p(&["--sound-off", "mail", "--sound-on", "mail"]).is_err());
+        assert!(p(&["--sound-off", "mail", "--digest", "status"]).is_err());
+        assert!(p(&["--sound-off", "mail", "--demo"]).is_err());
+        assert!(p(&["--digest-once"]).is_ok());
+        assert!(p(&["--digest-once", "--digest-dry-run"]).is_ok());
+        assert!(p(&["--digest-daemon", "--digest-poll-secs", "30"]).is_ok());
+        for bad in [
+            vec!["--digest", "later"],
+            vec!["--digest", "status", "--digest-interval", "1800"],
+            vec!["--digest", "flush", "--summary"],
+            vec!["--digest-interval", "30"],
+            vec!["--digest-threshold", "0"],
+            vec!["--digest-max-age", "60"],
+            vec!["--digest-opt-out", "mail", "--digest", "off"],
+            vec!["--digest", "on", "--digest", "off"],
+            vec!["--digest-daemon", "--digest-once"],
+            vec!["--digest-daemon", "--digest-dry-run"],
+            vec!["--digest-dry-run"],
+            vec!["--digest-poll-secs", "30"],
+            vec!["--digest-daemon", "--digest-poll-secs", "1"],
+            vec!["--digest-daemon", "--digest-poll-secs", "99999"],
+            vec!["--digest-once", "--digest", "flush"],
+            vec!["--digest-once", "--summary"],
+            vec!["--digest-daemon", "--digest-daemon"],
+        ] {
+            assert!(p(&bad).is_err(), "{bad:?}");
+        }
+        // GUI: silenced item queues, Apps digest toggle drops
+        // it, manual flush delivers the rest as a summary.
+        let mut app = demo();
+        app.demo = false;
+        app.frozen_now = Some(DEMO_NOW_UNIX);
+        app.center = Center::default();
+        app.center.focus = FocusMode::DoNotDisturb;
+        app.center
+            .post(
+                NewNotification::new("mail", "Mail", "One", ""),
+                DEMO_NOW_UNIX,
+            )
+            .unwrap();
+        app.center
+            .post(
+                NewNotification::new("chat", "Chat", "Two", ""),
+                DEMO_NOW_UNIX,
+            )
+            .unwrap();
+        assert_eq!(app.center.digest.len(), 2);
+        app.activate("app-toggle:mail:digest");
+        assert!(!app.center.permission("mail").unwrap().digest);
+        assert_eq!(app.center.digest.len(), 1);
+        assert!(app.status.contains("Digest off"), "{}", app.status);
+        app.activate("digest-flush");
+        assert!(app.center.digest.is_empty());
+        assert!(app
+            .center
+            .items()
+            .iter()
+            .any(|n| n.app_id == crabby_notifications::DIGEST_APP_ID));
+        assert!(app.status.contains("digest delivered"), "{}", app.status);
+    }
+
+    #[test]
     fn shared_store_reload_retries_after_failure() {
         let dir = std::env::temp_dir().join(format!(
             "crabby-notifications-reload-{}",
@@ -2957,7 +3820,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("notifications.crabby");
         crabby_notifications::save(&Center::default(), &store).unwrap();
-        let mut app = App::new(ThemeKind::Light, false, Some(store.clone()), None, -300);
+        let mut app = App::new(
+            ThemeKind::Light,
+            false,
+            Some(store.clone()),
+            None,
+            LocalClock::FixedOffsetMin(-300),
+            true,
+        );
         // External writer corrupts the store; reload fails
         // closed and the sync fingerprint must NOT advance, so
         // the next tick retries instead of consuming the change.
@@ -3002,7 +3872,8 @@ mod tests {
             false,
             Some(store.clone()),
             Some(FocusMode::Focus),
-            -300,
+            LocalClock::FixedOffsetMin(-300),
+            true,
         );
         // Unsaved local edit (card click marks read, no persist).
         assert!(app.center.mark_read(1));
