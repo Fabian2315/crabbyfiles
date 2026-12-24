@@ -620,3 +620,17 @@ mod proof12_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_registry_refuses_unparseable_keys() {
+        let mut r = ShortcutRegistry::new();
+        assert!(r.register(Chord::new("F99"), WmAction::Minimize).is_err());
+        assert!(r.register(Chord::new("a b"), WmAction::Minimize).is_err());
+        assert!(r.register(Chord::new("+"), WmAction::Minimize).is_err());
+        r.rebind(Chord::new("F99"), WmAction::Minimize);
+        assert!(r.entries().is_empty(), "invalid chords installed");
+    }
+}

@@ -69,9 +69,12 @@ pub fn sanitize_media_text(text: &str, max_chars: usize) -> String {
     // Bounded scan: a megabyte of spaces/control characters
     // after the cap is not walked (and the cap check is O(1),
     // not a recount of the output per character).
+    // Junk-prefix budget (proof20): leading spaces/format
+    // chars must not hide the real title, within a hard
+    // scan bound.
     for c in text
         .chars()
-        .take(max_chars.saturating_mul(4).saturating_add(64))
+        .take(max_chars.saturating_mul(4).saturating_add(64).max(16_384))
     {
         if is_format_spoof(c) && !c.is_control() {
             // Invisible format payload is stripped, not turned
@@ -579,9 +582,12 @@ fn micros_to_secs(micros: i64) -> f64 {
 fn metadata_artist(entries: &[(&str, Option<&Value>)]) -> String {
     match prop(entries, "xesam:artist") {
         Some(Some(Value::Array { items, .. })) => {
+            // Filter before capping (proof20): junk entries
+            // must not consume the artist budget. Scan is
+            // still bounded.
             let names: Vec<String> = items
                 .iter()
-                .take(3)
+                .take(128)
                 .filter_map(|v| match unvariant(v) {
                     Value::String(s) => {
                         let s = sanitize_media_text(s, MAX_TITLE_CHARS);
@@ -589,6 +595,7 @@ fn metadata_artist(entries: &[(&str, Option<&Value>)]) -> String {
                     }
                     _ => None,
                 })
+                .take(3)
                 .collect();
             sanitize_media_text(&names.join(", "), MAX_TITLE_CHARS)
         }
@@ -2787,6 +2794,31 @@ mod proof19_tests {
         assert!(
             names.iter().any(|n| n == "org.mpris.MediaPlayer2.aaa-real"),
             "real player crowded out: {names:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_media_artist_junk_does_not_crowd_out_real() {
+        let artist = Value::array(
+            "s",
+            vec![
+                Value::String(String::new()),
+                Value::String("\u{202e}".into()),
+                Value::Int64(1),
+                Value::String("Real Artist".into()),
+            ],
+        );
+        assert_eq!(
+            metadata_artist(&[("xesam:artist", Some(&artist))]),
+            "Real Artist"
+        );
+        assert_eq!(
+            sanitize_media_text(&format!("{}Song", " ".repeat(1000)), 200),
+            "Song"
         );
     }
 }

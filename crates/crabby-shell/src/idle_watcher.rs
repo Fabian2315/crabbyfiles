@@ -259,6 +259,19 @@ impl IdleWatcher {
     /// timeout is "never", or everything already fired), so the
     /// loop need not wake for the watcher at all.
     pub fn next_deadline_secs(&self, now_secs: i64) -> Option<i64> {
+        // Poison stamps must agree with tick (proof20): a
+        // far-future activity/retry stamp is due now, not a
+        // sleep of centuries that never reaches tick.
+        if self
+            .last_activity_secs
+            .is_some_and(|last| last > now_secs.saturating_add(Self::MAX_FUTURE_SKEW_SECS))
+        {
+            return ACTIONS
+                .iter()
+                .enumerate()
+                .any(|(i, action)| !self.fired[i] && self.timeout_secs(*action).is_some())
+                .then_some(0);
+        }
         let idle = self.idle_secs(now_secs)?;
         ACTIONS
             .iter()
@@ -266,10 +279,16 @@ impl IdleWatcher {
             .filter(|(i, _)| !self.fired[*i])
             .filter_map(|(i, action)| {
                 self.timeout_secs(*action).map(|timeout| {
-                    timeout
-                        .saturating_sub(idle)
-                        .max(self.retry_not_before[i].saturating_sub(now_secs))
-                        .max(0)
+                    let retry = self.retry_not_before[i];
+                    let retry_wait = if retry
+                        > now_secs
+                            .saturating_add(Self::MAX_FUTURE_SKEW_SECS + IDLE_RETRY_BACKOFF_SECS)
+                    {
+                        0
+                    } else {
+                        retry.saturating_sub(now_secs)
+                    };
+                    timeout.saturating_sub(idle).max(retry_wait).max(0)
                 })
             })
             .min()
@@ -524,5 +543,28 @@ mod proof3_tests {
         assert!(w.tick(1_200).is_empty());
         // Rearming an action that never fired is a no-op.
         assert!(!w.rearm(IdleAction::SleepRequest, 1_200));
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    fn timeouts(display_mins: u32, sleep_mins: u32, hibernate_mins: u32) -> EffectiveTimeouts {
+        EffectiveTimeouts {
+            display_mins,
+            sleep_mins,
+            hibernate_mins,
+        }
+    }
+    #[test]
+    fn proof20_next_deadline_retry_poison_is_due_now() {
+        let mut w = IdleWatcher::new(timeouts(0, 0, 0), 300, true);
+        w.note_activity(0);
+        assert_eq!(w.tick(300), vec![IdleAction::Lock]);
+        assert!(w.rearm(IdleAction::Lock, 10_000_000_000));
+        // tick() treats the far-future retry stamp as poison and
+        // refires; the sleep deadline must agree, not park the
+        // loop for ~317 years so tick is never called again.
+        assert_eq!(w.next_deadline_secs(400), Some(0));
     }
 }

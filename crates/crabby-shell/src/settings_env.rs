@@ -656,6 +656,25 @@ pub fn apply_env_host_with(runner: &dyn CommandRunner, os: OsKind, s: &EnvSettin
         "BASH_ENV",
         "ENV",
         "ZDOTDIR",
+        // Interpreter/tool code-loading variables (proof20):
+        // same session-wide injection class as LD_PRELOAD.
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "RUBYOPT",
+        "RUBYLIB",
+        "PERL5OPT",
+        "PERL5LIB",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "GIT_SSH_COMMAND",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+        "PAGER",
+        "LESSOPEN",
+        "OPENSSL_CONF",
+        "SSLKEYLOGFILE",
     ];
     let mut applied_names = std::collections::HashSet::new();
     for var in s.set.user.iter().take(MAX_VARS_PER_SCOPE) {
@@ -1043,5 +1062,35 @@ mod proof16_tests {
             "duplicate pref last-won"
         );
         assert_eq!(skipped, 2, "duplicate prefs not counted");
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    use crate::settings_backends::MockRunner;
+    #[test]
+    fn proof20_env_interpreter_injection_vars_refused() {
+        let mut s = EnvSettings::default();
+        for (name, value) in [
+            ("NODE_OPTIONS", "--require=/tmp/evil.js"),
+            ("PYTHONPATH", "/tmp/evil"),
+            ("RUBYOPT", "-r/tmp/evil"),
+            ("PERL5OPT", "-Mevil"),
+            ("JAVA_TOOL_OPTIONS", "-javaagent:/tmp/evil.jar"),
+            ("GIT_SSH_COMMAND", "/tmp/evil"),
+        ] {
+            s.set.user.push(EnvVar {
+                name: name.into(),
+                value: value.into(),
+            });
+        }
+        let out = apply_env_host_with(&MockRunner::new(), OsKind::Linux, &s);
+        assert!(
+            out.attempted.is_empty(),
+            "injection vars applied: {:?}",
+            out.attempted
+        );
+        assert!(out.message.contains("NODE_OPTIONS"), "{}", out.message);
     }
 }

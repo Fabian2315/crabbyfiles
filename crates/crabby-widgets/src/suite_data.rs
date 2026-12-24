@@ -339,6 +339,12 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
     let mut seen_reminders: Vec<u64> = Vec::new();
     let mut seen_next_id = false;
     let mut next_id: Option<u64> = None;
+    // Cross-references validated after the loop (record
+    // order is free): note -> notebook, body/attachment ->
+    // note, one body per note (proof20).
+    let mut note_notebooks: Vec<u64> = Vec::new();
+    let mut aux_note_refs: Vec<u64> = Vec::new();
+    let mut seen_bodies: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let canon_u64 = |s: &str| -> Option<u64> {
         if s.is_empty()
             || !s.bytes().all(|b| b.is_ascii_digit())
@@ -383,8 +389,11 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                     return Err(format!("notes store line {}: duplicate note id", n + 2));
                 }
                 seen_ids.push(id);
-                if f[1] != "-" && canon_u64(f[1]).filter(|v| *v != 0).is_none() {
-                    return Err(format!("notes store line {}: bad notebook", n + 2));
+                if f[1] != "-" {
+                    match canon_u64(f[1]).filter(|v| *v != 0) {
+                        Some(nb) => note_notebooks.push(nb),
+                        None => return Err(format!("notes store line {}: bad notebook", n + 2)),
+                    }
                 }
                 let pinned = flag(f[2])?;
                 let archived = flag(f[3])?;
@@ -525,6 +534,15 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                         seen_reminders.push(v);
                     }
                 }
+                if kind == "body" && !seen_bodies.insert(id(f[0]).unwrap()) {
+                    return Err(format!("notes store line {}: duplicate body", n + 2));
+                }
+                if kind == "body" || kind == "attachment" {
+                    aux_note_refs.push(id(f[0]).unwrap());
+                }
+                for field in &f[1..] {
+                    unescape_notes_field(field)?;
+                }
             }
             Some(other) => {
                 return Err(format!(
@@ -534,6 +552,12 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
             }
             None => {}
         }
+    }
+    if note_notebooks.iter().any(|nb| !seen_notebooks.contains(nb)) {
+        return Err("notes store: note references a missing notebook".into());
+    }
+    if aux_note_refs.iter().any(|id| !seen_ids.contains(id)) {
+        return Err("notes store: body/attachment references a missing note".into());
     }
     // next-id must not reissue a live note id (proof16).
     if let Some(next) = next_id {
@@ -1213,6 +1237,9 @@ pub fn parse_calendar_ics(
                 cancelled = true;
                 ambiguous = true;
             }
+            // Duplicate RRULE is conflicting evidence
+            // (proof20): an empty first RRULE must not hide
+            // a recurring series behind a one-off listing.
             "RRULE" => {
                 if rrule_seen {
                     ambiguous = true;
@@ -2008,5 +2035,39 @@ mod proof19_tests {
         let dup_notebook = "crabby-notes-store\tv1\nnotebook\t1\t2563eb\tWork\n\
                             notebook\t1\t2563eb\tHome\n";
         assert!(parse_notes_store(dup_notebook).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_ics_duplicate_rrule_drops_event() {
+        let text = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Standup\r\nDTSTART:20261216T140000Z\r\nRRULE:\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let s = parse_calendar_ics(text, 1_797_372_330, -300).unwrap();
+        assert!(
+            s.upcoming.is_empty(),
+            "duplicate RRULE listed as one-off: {:?}",
+            s.upcoming.len()
+        );
+    }
+    #[test]
+    fn proof20_notes_dangling_or_duplicate_aux_refused() {
+        let dangling = "crabby-notes-store\tv1\nnext-id\t2\nnote\t1\t-\t0\t0\t0\t1\t1\t\tTitle\nbody\t999\ttext\n";
+        assert!(
+            parse_notes_store(dangling).is_err(),
+            "dangling body loaded clean"
+        );
+        let dup = "crabby-notes-store\tv1\nnext-id\t2\nnote\t1\t-\t0\t0\t0\t1\t1\t\tTitle\nbody\t1\tfirst\nbody\t1\tsecond\n";
+        assert!(
+            parse_notes_store(dup).is_err(),
+            "duplicate body loaded clean"
+        );
+        let dangling_nb =
+            "crabby-notes-store\tv1\nnext-id\t2\nnote\t1\t999\t0\t0\t0\t1\t1\t\tTitle\n";
+        assert!(
+            parse_notes_store(dangling_nb).is_err(),
+            "dangling notebook loaded clean"
+        );
     }
 }

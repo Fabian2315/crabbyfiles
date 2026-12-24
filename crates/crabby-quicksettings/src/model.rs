@@ -639,8 +639,11 @@ impl QuickState {
             );
         }
         if !self.airplane && self.saved_radios.is_some() {
-            // Saved radios only mean something while airplane is on.
+            // Saved radios only mean something while airplane
+            // is on. Clearing is a repair, not silent loss:
+            // the load must not report clean (proof20).
             self.saved_radios = None;
+            notes.push("Saved radio state without airplane mode was discarded".into());
         }
         let b = Slider::Brightness.clamp(self.brightness as i32);
         if b != self.brightness {

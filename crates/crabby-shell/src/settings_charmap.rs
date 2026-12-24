@@ -451,6 +451,9 @@ impl CharmapSettings {
         }
         let mut s = CharmapSettings::default();
         let mut skipped = 0usize;
+        // Duplicate keys: first wins, later copies counted
+        // instead of silently replacing state (proof20).
+        let mut seen: Vec<&str> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() {
@@ -460,19 +463,32 @@ impl CharmapSettings {
                 skipped += 1;
                 continue;
             };
+            if matches!(
+                key,
+                "charmap.block" | "charmap.favorites" | "charmap.recents" | "charmap.copy"
+            ) && seen.contains(&key)
+            {
+                skipped += 1;
+                continue;
+            }
             match key {
                 "charmap.block" => {
-                    if !s.select_block(value) {
+                    if s.select_block(value) {
+                        seen.push(key);
+                    } else {
                         skipped += 1;
                     }
                 }
                 "charmap.favorites" => {
+                    seen.push(key);
                     s.favorites = parse_list(value, MAX_FAVORITES, true, &mut skipped);
                 }
                 "charmap.recents" => {
+                    seen.push(key);
                     s.recents = parse_list(value, MAX_RECENTS, true, &mut skipped);
                 }
                 "charmap.copy" => {
+                    seen.push(key);
                     s.copy_buffer = parse_list(value, MAX_COPY_LEN, false, &mut skipped)
                         .into_iter()
                         .collect();
@@ -694,5 +710,20 @@ mod proof16_tests {
             assert_eq!(parse_codepoint(text), None, "{text} accepted");
         }
         assert_eq!(parse_codepoint("U+2192"), Some('\u{2192}'));
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_charmap_duplicate_keys_first_wins_counted() {
+        let (s, skipped) = CharmapSettings::from_text_counted(
+            "charmap.block=Basic Latin\ncharmap.favorites=U+0041\ncharmap.copy=U+0043\ncharmap.block=Arrows\ncharmap.favorites=U+0042\ncharmap.copy=U+0044\n",
+        ).unwrap();
+        assert_eq!(s.block, "Basic Latin");
+        assert_eq!(s.favorites, vec!['A']);
+        assert_eq!(s.copy_buffer, "C");
+        assert_eq!(skipped, 3, "duplicates not counted");
     }
 }

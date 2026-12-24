@@ -273,7 +273,11 @@ fn clean_value(raw: &str) -> Option<String> {
     // Same spoof set as the credential/identity surfaces:
     // a narrower local list remembered invisibles (braille
     // blank, Khmer inherent, Hangul filler, NBSP) as identity.
-    let hostile = |c: char| c.is_control() || crabby_auth::is_format_spoof(c);
+    // Proof20 gap: musical format controls U+1D17B..=U+1D182
+    // are not yet in the shared set.
+    let hostile = |c: char| {
+        c.is_control() || crabby_auth::is_format_spoof(c) || matches!(c, '\u{1d17b}'..='\u{1d182}')
+    };
     // Identifiers are exact: padded or path-shaped values
     // are not remembered choices the writer emits (proof19).
     if value.is_empty()
@@ -1026,5 +1030,27 @@ mod proof19_tests {
         assert_eq!(prefs.last_session, None);
         assert_eq!(prefs.locale_code, None);
         assert_eq!(prefs.keyboard_code, None);
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_remembered_invisible_suffix_dropped() {
+        for bad in [
+            "alice\u{e0100}",
+            "alice\u{2800}",
+            "alice\u{3164}",
+            "alice\u{1d173}",
+            "alice\u{fffc}",
+        ] {
+            let text = format!("crabby-greeter\t1\nuser\t{bad}\n");
+            assert_eq!(
+                GreeterPrefs::deserialize(&text).last_user,
+                None,
+                "{bad:?} kept"
+            );
+        }
     }
 }

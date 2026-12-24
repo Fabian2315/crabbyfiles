@@ -321,8 +321,24 @@ impl ColorSettings {
     }
 
     pub fn to_text(&self) -> String {
+        // Re-validate at serialization (proof20): forged
+        // pub-field entries must not inject lines or grant
+        // assignments install/assign would refuse. Only
+        // entries that round-trip honestly are emitted.
         let mut lines = vec![format!("color.intent={}", self.intent.slug())];
+        let mut profiles: Vec<&IccProfile> = Vec::new();
         for p in &self.profiles {
+            if profiles.len() >= MAX_PROFILES
+                || !valid_profile_file(&p.file)
+                || p.description.len() > MAX_NAME_LEN
+                || p.description.chars().any(|c| c.is_control())
+                || profiles
+                    .iter()
+                    .any(|q| q.file.eq_ignore_ascii_case(&p.file))
+            {
+                continue;
+            }
+            profiles.push(p);
             lines.push(format!(
                 "color.profile.{}={}:{}",
                 p.file,
@@ -330,7 +346,21 @@ impl ColorSettings {
                 esc(&p.description)
             ));
         }
+        let installed = |class: DeviceClass, file: &str| {
+            profiles.iter().any(|p| p.file == file && p.class == class)
+        };
+        let mut seen_devices: Vec<&str> = Vec::new();
         for (device, class, file) in &self.assignments {
+            if seen_devices.len() >= MAX_DEVICES
+                || device.is_empty()
+                || device.len() > MAX_NAME_LEN
+                || device.chars().any(|c| c.is_control() || c == '=')
+                || seen_devices.contains(&device.as_str())
+                || !installed(*class, file)
+            {
+                continue;
+            }
+            seen_devices.push(device);
             lines.push(format!(
                 "color.assign.{}={}:{}",
                 esc(device),
@@ -338,7 +368,12 @@ impl ColorSettings {
                 file
             ));
         }
+        let mut seen_defaults: Vec<DeviceClass> = Vec::new();
         for (class, file) in &self.class_defaults {
+            if seen_defaults.contains(class) || !installed(*class, file) {
+                continue;
+            }
+            seen_defaults.push(*class);
             lines.push(format!("color.default.{}={file}", class.slug()));
         }
         lines.join("\n")
@@ -698,6 +733,33 @@ mod proof17_tests {
             s.effective_profile("Monitor 1", DeviceClass::Display),
             None,
             "assignment survived profile removal"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_color_to_text_forged_assignment_cannot_inject_line() {
+        let mut s = ColorSettings::default();
+        s.install(IccProfile {
+            file: "Adobe.icc".into(),
+            description: "d".into(),
+            class: DeviceClass::Display,
+        })
+        .unwrap();
+        s.assignments.push((
+            "Monitor 1".into(),
+            DeviceClass::Display,
+            "missing.icc\ncolor.assign.Monitor 1=display:Adobe.icc".into(),
+        ));
+        assert_eq!(s.effective_profile("Monitor 1", DeviceClass::Display), None);
+        let (back, _) = ColorSettings::from_text(&s.to_text()).unwrap();
+        assert_eq!(
+            back.effective_profile("Monitor 1", DeviceClass::Display),
+            None,
+            "round-trip granted injected assignment"
         );
     }
 }
