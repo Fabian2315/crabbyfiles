@@ -28,10 +28,12 @@
 //!
 //! All functions are pure canvas-to-canvas (library depth;
 //! GUI wiring is owed integration). Hostile-input rules:
-//! inconsistent canvases refused, radii/offsets clamped,
-//! blur is separable box blur with bounded radius, work is
+//! inconsistent canvases refused, radii/offsets/opacity
+//! outside their documented ranges refused (never clamped
+//! or sanitised into a different effect, proof19), blur is
+//! separable box blur with bounded radius, work is
 //! O(pixels * radius) worst case with the radius cap
-//! keeping it bounded, no panics, NaN parameters sanitised.
+//! keeping it bounded, no panics.
 
 use crate::canvas::{blend_over, Canvas};
 use crate::imaging::is_consistent_canvas;
@@ -43,13 +45,16 @@ pub const MAX_EFFECT_OFFSET: i32 = 4096;
 /// Most effects in one stack.
 pub const MAX_EFFECT_STACK: usize = 16;
 
-fn sane_opacity(v: f32) -> f32 {
-    // NaN opacity is not full opacity; it is no effect.
-    if v.is_nan() {
-        0.0
-    } else {
-        v.clamp(0.0, 1.0)
-    }
+fn valid_opacity(v: f32) -> bool {
+    (0.0..=1.0).contains(&v)
+}
+
+fn valid_offset(v: i32) -> bool {
+    (-MAX_EFFECT_OFFSET..=MAX_EFFECT_OFFSET).contains(&v)
+}
+
+fn valid_radius(v: u32) -> bool {
+    v <= MAX_EFFECT_RADIUS
 }
 
 /// Pixel cap for effect planes (consistent canvases can
@@ -150,7 +155,6 @@ fn paint_silhouette(
     dy: i32,
 ) {
     let (w, h) = (base.width as i32, base.height as i32);
-    let opacity = sane_opacity(opacity);
     for y in 0..h {
         for x in 0..w {
             let (sx, sy) = (x - dx, y - dy);
@@ -183,7 +187,12 @@ pub fn drop_shadow(
     color: u32,
     opacity: f32,
 ) -> Option<Canvas> {
-    if !consistent_pair(layer, background) {
+    if !consistent_pair(layer, background)
+        || !valid_offset(offset_x)
+        || !valid_offset(offset_y)
+        || !valid_radius(blur_radius)
+        || !valid_opacity(opacity)
+    {
         return None;
     }
     let silhouette = blur_plane(
@@ -193,14 +202,7 @@ pub fn drop_shadow(
         blur_radius,
     );
     let mut out = background.clone();
-    paint_silhouette(
-        &mut out,
-        &silhouette,
-        color,
-        opacity,
-        offset_x.clamp(-MAX_EFFECT_OFFSET, MAX_EFFECT_OFFSET),
-        offset_y.clamp(-MAX_EFFECT_OFFSET, MAX_EFFECT_OFFSET),
-    );
+    paint_silhouette(&mut out, &silhouette, color, opacity, offset_x, offset_y);
     for (dst, &src) in out.pixels.iter_mut().zip(&layer.pixels) {
         *dst = blend_over(*dst, src);
     }
@@ -218,7 +220,11 @@ pub fn outer_glow(
     color: u32,
     opacity: f32,
 ) -> Option<Canvas> {
-    if !consistent_pair(layer, background) {
+    if !consistent_pair(layer, background)
+        || !valid_radius(blur_radius)
+        || !valid_radius(spread)
+        || !valid_opacity(opacity)
+    {
         return None;
     }
     let plane = dilate_plane(
@@ -331,7 +337,11 @@ pub fn stroke_outline(
     color: u32,
     opacity: f32,
 ) -> Option<Canvas> {
-    if !consistent_pair(layer, background) {
+    if !consistent_pair(layer, background)
+        || width_px == 0
+        || !valid_radius(width_px)
+        || !valid_opacity(opacity)
+    {
         return None;
     }
     let (w, h) = (layer.width as usize, layer.height as usize);
@@ -366,7 +376,12 @@ pub fn inner_shadow(
     color: u32,
     opacity: f32,
 ) -> Option<Canvas> {
-    if !effects_usable(layer) {
+    if !effects_usable(layer)
+        || !valid_offset(offset_x)
+        || !valid_offset(offset_y)
+        || !valid_radius(blur_radius)
+        || !valid_opacity(opacity)
+    {
         return None;
     }
     let (w, h) = (layer.width as usize, layer.height as usize);
@@ -374,9 +389,8 @@ pub fn inner_shadow(
     let inverted: Vec<u8> = alpha.iter().map(|&a| 255 - a).collect();
     let blurred = blur_plane(&inverted, w, h, blur_radius);
     let mut out = layer.clone();
-    let dx = offset_x.clamp(-MAX_EFFECT_OFFSET, MAX_EFFECT_OFFSET);
-    let dy = offset_y.clamp(-MAX_EFFECT_OFFSET, MAX_EFFECT_OFFSET);
-    let opacity = sane_opacity(opacity);
+    let dx = offset_x;
+    let dy = offset_y;
     for y in 0..h as i32 {
         for x in 0..w as i32 {
             let (sx, sy) = (x - dx, y - dy);
@@ -456,16 +470,59 @@ impl LayerEffect {
 /// Apply a stack in canonical order regardless of list
 /// order: shadows/glows/outside-stroke under the content,
 /// then content, then inside-stroke/inner-shadow. Stacks
-/// past [`MAX_EFFECT_STACK`] are truncated.
+/// past [`MAX_EFFECT_STACK`], and enabled effects with
+/// out-of-range parameters, refuse whole (disabled effects
+/// are explicitly off and not checked).
 pub fn apply_effects(
     layer: &Canvas,
     background: &Canvas,
     effects: &[LayerEffect],
 ) -> Option<Canvas> {
-    if !consistent_pair(layer, background) {
+    if !consistent_pair(layer, background) || effects.len() > MAX_EFFECT_STACK {
         return None;
     }
-    let effects = &effects[..effects.len().min(MAX_EFFECT_STACK)];
+    // Validate enabled effects up front so a bad entry
+    // late in the stack cannot half-apply.
+    for effect in effects.iter().filter(|e| e.enabled()) {
+        let ok = match *effect {
+            LayerEffect::DropShadow {
+                offset_x,
+                offset_y,
+                blur_radius,
+                opacity,
+                ..
+            } => {
+                valid_offset(offset_x)
+                    && valid_offset(offset_y)
+                    && valid_radius(blur_radius)
+                    && valid_opacity(opacity)
+            }
+            LayerEffect::OuterGlow {
+                blur_radius,
+                spread,
+                opacity,
+                ..
+            } => valid_radius(blur_radius) && valid_radius(spread) && valid_opacity(opacity),
+            LayerEffect::Stroke {
+                width_px, opacity, ..
+            } => width_px > 0 && valid_radius(width_px) && valid_opacity(opacity),
+            LayerEffect::InnerShadow {
+                offset_x,
+                offset_y,
+                blur_radius,
+                opacity,
+                ..
+            } => {
+                valid_offset(offset_x)
+                    && valid_offset(offset_y)
+                    && valid_radius(blur_radius)
+                    && valid_opacity(opacity)
+            }
+        };
+        if !ok {
+            return None;
+        }
+    }
     let (w, h) = (layer.width as usize, layer.height as usize);
     let alpha = alpha_plane(layer);
     let mut out = background.clone();
@@ -483,14 +540,7 @@ pub fn apply_effects(
                 ..
             } => {
                 let sil = blur_plane(&alpha, w, h, blur_radius);
-                paint_silhouette(
-                    &mut out,
-                    &sil,
-                    color,
-                    opacity,
-                    offset_x.clamp(-MAX_EFFECT_OFFSET, MAX_EFFECT_OFFSET),
-                    offset_y.clamp(-MAX_EFFECT_OFFSET, MAX_EFFECT_OFFSET),
-                );
+                paint_silhouette(&mut out, &sil, color, opacity, offset_x, offset_y);
             }
             LayerEffect::OuterGlow {
                 blur_radius,
@@ -543,9 +593,8 @@ pub fn apply_effects(
             } => {
                 let inverted: Vec<u8> = alpha.iter().map(|&a| 255 - a).collect();
                 let blurred = blur_plane(&inverted, w, h, blur_radius);
-                let dx = offset_x.clamp(-MAX_EFFECT_OFFSET, MAX_EFFECT_OFFSET);
-                let dy = offset_y.clamp(-MAX_EFFECT_OFFSET, MAX_EFFECT_OFFSET);
-                let opacity = sane_opacity(opacity);
+                let dx = offset_x;
+                let dy = offset_y;
                 for y in 0..h as i32 {
                     for x in 0..w as i32 {
                         let (sx, sy) = (x - dx, y - dy);
@@ -695,6 +744,13 @@ fn luma(px: u32) -> u8 {
 /// luma and the `underlying` composite luma.
 pub fn apply_blend_if(layer: &Canvas, underlying: &Canvas, blend_if: BlendIf) -> Option<Canvas> {
     if !consistent_pair(layer, underlying) {
+        return None;
+    }
+    // Ranges must be non-decreasing
+    // (low <= low_feather <= high_feather <= high); an
+    // inverted range was repaired into a different gate.
+    let ordered = |r: (u8, u8, u8, u8)| r.0 <= r.1 && r.1 <= r.2 && r.2 <= r.3;
+    if !ordered(blend_if.current) || !ordered(blend_if.underlying) {
         return None;
     }
     let pixels = layer

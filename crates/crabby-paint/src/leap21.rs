@@ -122,6 +122,15 @@ fn finite3(v: [f64; 3]) -> bool {
     v.iter().all(|&x| x.is_finite())
 }
 
+/// A world position: finite and within the same 1e6 bound
+/// the SDF shapes use. Unbounded ray-scene coordinates
+/// overflowed the intersection quadratics into false
+/// misses (proof19). Directions are not positions and
+/// stay scale-free via [`vnorm`].
+fn bounded3(v: [f64; 3]) -> bool {
+    v.iter().all(|&x| x.is_finite() && x.abs() <= 1.0e6)
+}
+
 fn clamp01(v: f64) -> f64 {
     if v.is_nan() {
         0.0
@@ -204,11 +213,18 @@ fn vlen(a: [f64; 3]) -> f64 {
     vdot(a, a).sqrt()
 }
 fn vnorm(a: [f64; 3]) -> Option<[f64; 3]> {
-    let l = vlen(a);
-    if !l.is_finite() || l < 1e-12 {
+    // Scale first: a huge-but-finite direction overflowed
+    // the raw length to inf and was refused (proof19).
+    let scale = a[0].abs().max(a[1].abs()).max(a[2].abs());
+    if !scale.is_finite() || scale == 0.0 {
         return None;
     }
-    Some(vscale(a, 1.0 / l))
+    let scaled = vscale(a, 1.0 / scale);
+    let l = vlen(scaled);
+    if !l.is_finite() || l == 0.0 {
+        return None;
+    }
+    Some(vscale(scaled, 1.0 / l))
 }
 fn vmul(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
@@ -279,7 +295,7 @@ impl RayMaterial {
             && self.shininess.is_finite()
             && (1.0..=1024.0).contains(&self.shininess)
             && self.checker_scale.is_finite()
-            && self.checker_scale > 0.0
+            && (1.0e-6..=1.0e6).contains(&self.checker_scale)
             && self.checker.map_or(true, |c| {
                 finite3(c) && c.iter().all(|&x| (0.0..=1.0).contains(&x))
             })
@@ -322,13 +338,13 @@ impl RayPrimitive {
         }
         match *self {
             RayPrimitive::Sphere { center, radius, .. } => {
-                finite3(center) && radius.is_finite() && radius > 0.0 && radius <= 1e6
+                bounded3(center) && radius.is_finite() && radius > 0.0 && radius <= 1e6
             }
-            RayPrimitive::Plane { point, normal, .. } => finite3(point) && vnorm(normal).is_some(),
+            RayPrimitive::Plane { point, normal, .. } => bounded3(point) && vnorm(normal).is_some(),
             RayPrimitive::Triangle { a, b, c, .. } => {
-                finite3(a)
-                    && finite3(b)
-                    && finite3(c)
+                bounded3(a)
+                    && bounded3(b)
+                    && bounded3(c)
                     && vlen(vcross(vsub(b, a), vsub(c, a))) > 1e-12
             }
         }
@@ -378,7 +394,7 @@ pub struct RayLight {
 
 impl RayLight {
     fn valid(&self) -> bool {
-        finite3(self.position)
+        bounded3(self.position)
             && finite3(self.color)
             && self.color.iter().all(|&c| (0.0..=4.0).contains(&c))
     }
@@ -428,8 +444,8 @@ impl Default for RayCamera {
 
 impl RayCamera {
     fn frame(&self) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
-        if !finite3(self.eye)
-            || !finite3(self.target)
+        if !bounded3(self.eye)
+            || !bounded3(self.target)
             || !finite3(self.up)
             || !self.fov_degrees.is_finite()
             || !(1.0..=179.0).contains(&self.fov_degrees)
@@ -437,7 +453,9 @@ impl RayCamera {
             return None;
         }
         let forward = vnorm(vsub(self.target, self.eye))?;
-        let right = vnorm(vcross(forward, self.up))?;
+        // Normalise up first so a huge up vector cannot
+        // overflow the cross product.
+        let right = vnorm(vcross(forward, vnorm(self.up)?))?;
         let true_up = vcross(right, forward);
         Some((forward, right, true_up))
     }
@@ -538,7 +556,7 @@ fn orient_normal(n: [f64; 3], dir: [f64; 3]) -> [f64; 3] {
 /// as the audit path for the BVH. `dir` need not be unit; it
 /// is normalised internally and `t` is in world units.
 pub fn ray_cast_bruteforce(scene: &RayScene, origin: [f64; 3], dir: [f64; 3]) -> Option<RayHit> {
-    if !scene.valid() || !finite3(origin) {
+    if !scene.valid() || !bounded3(origin) {
         return None;
     }
     let dir = vnorm(dir)?;
@@ -695,7 +713,7 @@ impl Bvh {
     /// Closest hit using the hierarchy; must agree with
     /// [`ray_cast_bruteforce`] on the same scene.
     pub fn cast(&self, scene: &RayScene, origin: [f64; 3], dir: [f64; 3]) -> Option<RayHit> {
-        if !scene.valid() || !finite3(origin) {
+        if !scene.valid() || !bounded3(origin) {
             return None;
         }
         // The BVH indexes into the scene it was built from;
@@ -722,7 +740,7 @@ impl Bvh {
     /// must have validated `scene` and built this BVH
     /// from it.
     fn cast_unchecked(&self, scene: &RayScene, origin: [f64; 3], dir: [f64; 3]) -> Option<RayHit> {
-        if !finite3(origin) {
+        if !bounded3(origin) {
             return None;
         }
         let dir = vnorm(dir)?;
@@ -982,8 +1000,8 @@ pub struct RayReport {
 
 /// Render `scene` from `camera` at `width` x `height`, with
 /// `samples` Halton supersamples per pixel (1 = pixel centre)
-/// and mirror recursion to `max_depth` (clamped to
-/// [`MAX_RAY_DEPTH`]).
+/// and mirror recursion to `max_depth` (at most
+/// [`MAX_RAY_DEPTH`]; deeper requests refuse).
 pub fn render_raytraced(
     scene: &RayScene,
     camera: &RayCamera,
@@ -993,11 +1011,11 @@ pub fn render_raytraced(
     max_depth: u32,
 ) -> Option<(Canvas, RayReport)> {
     let (w, h, n) = valid_dims(width, height, MAX_LEAP21_PIXELS)?;
-    if !scene.valid() || samples == 0 || samples > MAX_RAY_SAMPLES {
+    if !scene.valid() || samples == 0 || samples > MAX_RAY_SAMPLES || max_depth > MAX_RAY_DEPTH {
         return None;
     }
     let (forward, right, up) = camera.frame()?;
-    let depth = max_depth.min(MAX_RAY_DEPTH);
+    let depth = max_depth;
     // Charge pixels * samples * casts: each reflection
     // level casts a primary ray plus one shadow ray per
     // light, so the factor is (depth + 1) * (lights + 1),

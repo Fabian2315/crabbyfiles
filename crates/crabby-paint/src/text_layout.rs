@@ -46,20 +46,15 @@ pub const MAX_LAYOUT_LINES: usize = 10_000;
 /// Largest measure / font size honoured, in pixels.
 pub const MAX_LAYOUT_SIZE: f32 = 100_000.0;
 
-fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback
-    }
-}
-
 fn advance_of(advance: &dyn Fn(char) -> f32, ch: char) -> f32 {
+    // An invalid advance (non-finite, negative, past the
+    // layout cap) measures infinite, never zero: zero made
+    // hostile-metric text fit any measure (proof19).
     let a = advance(ch);
-    if a.is_finite() {
-        a.clamp(0.0, MAX_LAYOUT_SIZE)
+    if (0.0..=MAX_LAYOUT_SIZE).contains(&a) {
+        a
     } else {
-        0.0
+        f32::INFINITY
     }
 }
 
@@ -80,11 +75,19 @@ pub fn monospace_advance(font_size: f32) -> impl Fn(char) -> f32 {
 /// Width of `text` under `advance`, plus `letter_spacing`
 /// between chars (not after the last). Newlines measure as
 /// zero-width here; use the wrappers for multi-line text.
+/// Invalid spacing, an invalid advance, or text past
+/// [`MAX_LAYOUT_CHARS`] measures `f32::INFINITY` (it fits
+/// no measure), never a truncated/zero width.
 pub fn measure_text(text: &str, advance: &dyn Fn(char) -> f32, letter_spacing: f32) -> f32 {
-    let spacing = sane(letter_spacing, -100.0, 1000.0, 0.0);
+    if !(-100.0..=1000.0).contains(&letter_spacing)
+        || text.chars().take(MAX_LAYOUT_CHARS + 1).count() > MAX_LAYOUT_CHARS
+    {
+        return f32::INFINITY;
+    }
+    let spacing = letter_spacing;
     let mut width = 0f32;
     let mut count = 0usize;
-    for ch in text.chars().take(MAX_LAYOUT_CHARS) {
+    for ch in text.chars() {
         if ch == '\n' || ch == '\r' {
             continue;
         }
@@ -136,20 +139,14 @@ pub struct WrapOptions {
 
 impl WrapOptions {
     pub fn new(max_width: f32) -> Self {
+        // Stored as given: sanitising here hid the bad
+        // request from entry-point validation, which then
+        // laid out at a default measure (proof19).
         Self {
-            max_width: sane(max_width, 1.0, MAX_LAYOUT_SIZE, 320.0),
+            max_width,
             word_spacing: 0.0,
             letter_spacing: 0.0,
             break_long_words: true,
-        }
-    }
-
-    fn sanitised(self) -> Self {
-        Self {
-            max_width: sane(self.max_width, 1.0, MAX_LAYOUT_SIZE, 320.0),
-            word_spacing: sane(self.word_spacing, -100.0, 1000.0, 0.0),
-            letter_spacing: sane(self.letter_spacing, -100.0, 1000.0, 0.0),
-            break_long_words: self.break_long_words,
         }
     }
 
@@ -323,7 +320,9 @@ pub fn wrap_greedy(text: &str, opts: WrapOptions, advance: &dyn Fn(char) -> f32)
         return Vec::new();
     }
     let lines = wrap_greedy_limit(text, opts, advance, MAX_LAYOUT_LINES + 1);
-    if lines.len() > MAX_LAYOUT_LINES {
+    if lines.len() > MAX_LAYOUT_LINES || lines.iter().any(|l| !l.width.is_finite()) {
+        // A hostile metric measures infinite; refuse whole
+        // rather than returning lines that claim to fit.
         Vec::new()
     } else {
         lines
@@ -336,7 +335,6 @@ fn wrap_greedy_limit(
     advance: &dyn Fn(char) -> f32,
     limit: usize,
 ) -> Vec<LineBox> {
-    let opts = opts.sanitised();
     let mut lines = Vec::new();
     for (words, _is_last, base) in prepare_words(text, &opts, advance) {
         if words.is_empty() {
@@ -430,7 +428,7 @@ pub fn wrap_optimal(text: &str, opts: WrapOptions, advance: &dyn Fn(char) -> f32
         return Vec::new();
     }
     let lines = wrap_optimal_limit(text, opts, advance, MAX_LAYOUT_LINES + 1);
-    if lines.len() > MAX_LAYOUT_LINES {
+    if lines.len() > MAX_LAYOUT_LINES || lines.iter().any(|l| !l.width.is_finite()) {
         Vec::new()
     } else {
         lines
@@ -443,7 +441,6 @@ fn wrap_optimal_limit(
     advance: &dyn Fn(char) -> f32,
     limit: usize,
 ) -> Vec<LineBox> {
-    let opts = opts.sanitised();
     let space = space_width(&opts, advance);
     let mut lines = Vec::new();
     for (words, _is_last, base) in prepare_words(text, &opts, advance) {
@@ -591,7 +588,10 @@ impl TextAlign {
 /// gaps. Returns `(gap_count, extra_per_gap)`; paragraph-end
 /// lines and single-word lines get no stretch.
 pub fn justify_line(line: &LineBox, max_width: f32) -> (usize, f32) {
-    if !(1.0..=MAX_LAYOUT_SIZE).contains(&max_width) || !line.width.is_finite() || line.width < 0.0
+    if !(1.0..=MAX_LAYOUT_SIZE).contains(&max_width)
+        || !line.width.is_finite()
+        || line.width < 0.0
+        || line.text.chars().take(MAX_LAYOUT_CHARS + 1).count() > MAX_LAYOUT_CHARS
     {
         return (0, 0.0);
     }
@@ -622,9 +622,11 @@ pub struct BlockSpec {
 
 impl BlockSpec {
     pub fn new(max_width: f32, font_size: f32) -> Self {
+        // Stored as given; layout_block validates and
+        // refuses an invalid spec as truncated-empty.
         Self {
-            max_width: sane(max_width, 1.0, MAX_LAYOUT_SIZE, 320.0),
-            font_size: sane(font_size, 1.0, 1024.0, 16.0),
+            max_width,
+            font_size,
             line_height_factor: 1.25,
             align: TextAlign::Left,
             optimal: false,
@@ -691,6 +693,15 @@ pub fn layout_block(text: &str, spec: BlockSpec, advance: &dyn Fn(char) -> f32) 
     } else {
         wrap_greedy_limit(text, opts, advance, MAX_LAYOUT_LINES + 1)
     };
+    if wrapped.iter().any(|l| !l.width.is_finite()) {
+        return BlockLayout {
+            lines: Vec::new(),
+            width: 0.0,
+            height: 0.0,
+            line_height: 0.0,
+            truncated: true,
+        };
+    }
     let cap = if spec.max_lines == 0 {
         MAX_LAYOUT_LINES
     } else {
@@ -846,19 +857,47 @@ pub fn hyphenation_points(word: &str) -> Vec<usize> {
 /// stretch) to the nearest caret position. Clicks past the
 /// line end land at the line's end; an empty layout gives 0.
 pub fn hit_test(layout: &BlockLayout, x: f32, y: f32, advance: &dyn Fn(char) -> f32) -> usize {
-    if layout.lines.is_empty() || !x.is_finite() || !y.is_finite() {
+    // Forged layouts refuse (0, like an empty layout):
+    // offsets/heights/widths must be producer-shaped and
+    // text/line counts within the layout caps, instead of
+    // mapping a click through invented geometry.
+    let honest = !layout.lines.is_empty()
+        && layout.lines.len() <= MAX_LAYOUT_LINES
+        && layout.line_height.is_finite()
+        && layout.line_height > 0.0
+        && layout.line_height <= 4096.0
+        && layout.width.is_finite()
+        && layout.width >= 0.0
+        && layout.height.is_finite()
+        && layout.height >= 0.0
+        && layout.lines.iter().all(|placed| {
+            placed.x_offset.is_finite()
+                && placed.x_offset >= 0.0
+                && placed.baseline_y.is_finite()
+                && placed.baseline_y >= 0.0
+                && placed.gap_stretch.is_finite()
+                && placed.gap_stretch >= 0.0
+                && placed.line.width.is_finite()
+                && placed.line.width >= 0.0
+                && placed.line.start_char <= MAX_LAYOUT_CHARS
+                && placed.line.text.chars().take(MAX_LAYOUT_CHARS + 1).count() <= MAX_LAYOUT_CHARS
+        });
+    if !honest || !x.is_finite() || !y.is_finite() {
         return 0;
     }
     let line_index = if y < 0.0 {
         0
     } else {
-        ((y / layout.line_height.max(1.0)).floor() as usize).min(layout.lines.len() - 1)
+        ((y / layout.line_height).floor() as usize).min(layout.lines.len() - 1)
     };
     let placed = &layout.lines[line_index];
     let mut cursor = placed.x_offset;
     let mut index = placed.line.start_char;
     for ch in placed.line.text.chars() {
         let mut w = advance_of(advance, ch);
+        if !w.is_finite() {
+            return 0;
+        }
         if ch == ' ' {
             w += placed.gap_stretch;
         }
@@ -893,9 +932,10 @@ mod tests {
         assert!(cut.ends_with('…'));
         assert!(measure_text(&cut, &adv, 0.0) <= 42.0);
         assert_eq!(truncate_to_width("hello", 3.0, "…", &adv), "");
-        // Hostile metric: NaN advances count as zero.
+        // Hostile metric: NaN advances measure infinite
+        // (proof19), never zero-width.
         let nan = |_| f32::NAN;
-        assert_eq!(measure_text("abc", &nan, 0.0), 0.0);
+        assert_eq!(measure_text("abc", &nan, 0.0), f32::INFINITY);
     }
 
     #[test]

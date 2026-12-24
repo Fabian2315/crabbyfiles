@@ -129,14 +129,24 @@ pub struct MeshWarp {
 }
 
 impl MeshWarp {
-    /// An identity mesh. Grid edges clamp to `2..=MAX`.
+    /// An identity mesh for a grid in `2..=MAX` per axis.
+    /// An out-of-range grid is stored as given with no
+    /// displacements (an invalid mesh every entry point
+    /// refuses), never clamped into a different mesh and
+    /// never allocated at the hostile size.
     pub fn new(cols: usize, rows: usize) -> Self {
-        let cols = cols.clamp(2, MAX_MESH_POINTS);
-        let rows = rows.clamp(2, MAX_MESH_POINTS);
-        Self {
-            cols,
-            rows,
-            displacements: vec![(0.0, 0.0); cols * rows],
+        if (2..=MAX_MESH_POINTS).contains(&cols) && (2..=MAX_MESH_POINTS).contains(&rows) {
+            Self {
+                cols,
+                rows,
+                displacements: vec![(0.0, 0.0); cols * rows],
+            }
+        } else {
+            Self {
+                cols,
+                rows,
+                displacements: Vec::new(),
+            }
         }
     }
 
@@ -200,13 +210,18 @@ impl MeshWarp {
         }
     }
 
-    /// Set one control point's displacement (sanitised;
-    /// out-of-range writes are ignored).
+    /// Set one control point's displacement. Out-of-range
+    /// positions and invalid displacements are ignored
+    /// (the mesh is left unmutated), never sanitised into
+    /// a different displacement.
     pub fn set_point(&mut self, col: usize, row: usize, dx: f32, dy: f32) {
+        if !disp_ok(dx) || !disp_ok(dy) {
+            return;
+        }
         if col < self.cols && row < self.rows {
             let index = row.checked_mul(self.cols).and_then(|i| i.checked_add(col));
             if let Some(slot) = index.and_then(|i| self.displacements.get_mut(i)) {
-                *slot = (sane_disp(dx), sane_disp(dy));
+                *slot = (dx, dy);
             }
         }
     }
@@ -255,38 +270,51 @@ impl MeshWarp {
     }
 
     /// Scale all displacements (0 = identity, 1 = as-is,
-    /// negative inverts). Sanitised to `-4..=4`.
+    /// negative inverts; factor in `-4..=4`). An invalid
+    /// factor, a forged mesh, or a result past the
+    /// displacement cap yields an invalid mesh (dims kept,
+    /// no displacements) that entry points refuse, never
+    /// a clamped/padded mesh or a false identity.
     pub fn scaled(&self, factor: f32) -> MeshWarp {
-        let factor = sane(factor, -4.0, 4.0, 1.0);
-        // Normalise forged dims (pub fields) so the result
-        // is always a consistent mesh: dims clamped to the
-        // grid cap, displacements padded/truncated to fit.
-        let cols = self.cols.clamp(2, MAX_MESH_POINTS);
-        let rows = self.rows.clamp(2, MAX_MESH_POINTS);
-        let mut displacements: Vec<(f32, f32)> = self
-            .displacements
-            .iter()
-            .take(cols * rows)
-            .map(|(dx, dy)| (sane_disp(dx * factor), sane_disp(dy * factor)))
-            .collect();
-        displacements.resize(cols * rows, (0.0, 0.0));
+        let invalid = MeshWarp {
+            cols: self.cols,
+            rows: self.rows,
+            displacements: Vec::new(),
+        };
+        if !self.valid() || !(-4.0..=4.0).contains(&factor) {
+            return invalid;
+        }
+        let mut displacements = Vec::with_capacity(self.displacements.len());
+        for &(dx, dy) in &self.displacements {
+            let (dx, dy) = (dx * factor, dy * factor);
+            if !disp_ok(dx) || !disp_ok(dy) {
+                return invalid;
+            }
+            displacements.push((dx, dy));
+        }
         MeshWarp {
-            cols,
-            rows,
+            cols: self.cols,
+            rows: self.rows,
             displacements,
         }
     }
 
     /// Displacement at normalised canvas position `(u, v)`
     /// (0..1 across), Catmull-Rom bicubic over the grid so
-    /// the field is C1-smooth. Out-of-range positions clamp
-    /// to the border cells.
+    /// the field is C1-smooth. Out-of-range positions
+    /// return `(NaN, NaN)`.
     pub fn displacement_at(&self, u: f32, v: f32) -> (f32, f32) {
         if !self.valid() {
             return (0.0, 0.0);
         }
-        let gx = sane(u, 0.0, 1.0, 0.0) * (self.cols - 1) as f32;
-        let gy = sane(v, 0.0, 1.0, 0.0) * (self.rows - 1) as f32;
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            // Outside the normalised canvas there is no
+            // displacement to report; NaN signals it
+            // instead of clamping to a border value.
+            return (f32::NAN, f32::NAN);
+        }
+        let gx = u * (self.cols - 1) as f32;
+        let gy = v * (self.rows - 1) as f32;
         let x1 = (gx.floor() as i32).clamp(0, self.cols as i32 - 2);
         let y1 = (gy.floor() as i32).clamp(0, self.rows as i32 - 2);
         let fx = (gx - x1 as f32).clamp(0.0, 1.0);
@@ -370,18 +398,20 @@ impl MeshWarp {
     /// Text interchange: header + one `dx dy` line per point,
     /// milli-pixel integers so round-trips are exact.
     pub fn to_text(&self) -> String {
-        // Normalise forged dims like `scaled`, so the text
-        // always round-trips through `from_text` instead of
-        // declaring a grid the parser must refuse.
-        let cols = self.cols.clamp(2, MAX_MESH_POINTS);
-        let rows = self.rows.clamp(2, MAX_MESH_POINTS);
+        // A forged/invalid mesh has no text form; empty
+        // signals it instead of normalising dims, padding
+        // displacements or sanitising values into the text
+        // of a different mesh.
+        if !self.valid() {
+            return String::new();
+        }
+        let (cols, rows) = (self.cols, self.rows);
         let mut out = format!("crabby-mesh-warp 1\n{cols} {rows}\n");
-        for i in 0..cols * rows {
-            let (dx, dy) = self.displacements.get(i).copied().unwrap_or((0.0, 0.0));
+        for &(dx, dy) in &self.displacements {
             out.push_str(&format!(
                 "{} {}\n",
-                (sane_disp(dx) * 1000.0).round() as i64,
-                (sane_disp(dy) * 1000.0).round() as i64
+                (dx * 1000.0).round() as i64,
+                (dy * 1000.0).round() as i64
             ));
         }
         out

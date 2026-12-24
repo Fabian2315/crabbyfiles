@@ -292,14 +292,12 @@ mod tests {
         assert_eq!(mesh.point(0, 1), (0.0, 0.0));
         mesh.set_point(0, 1, 5.0, 5.0); // must not panic/write
         assert!(mesh.displacements.is_empty());
-        // to_text of a forged mesh still round-trips
-        // through from_text (dims clamped, points padded).
-        let text = mesh.to_text();
-        let back = MeshWarp::from_text(&text).expect("forged mesh text did not round-trip");
-        assert_eq!(back.displacements.len(), back.cols * back.rows);
+        // A forged mesh has no text form and scales to an
+        // invalid mesh (proof19), not a normalised one.
+        assert_eq!(mesh.to_text(), "");
         let scaled = mesh.scaled(2.0);
-        assert_eq!(scaled.displacements.len(), scaled.cols * scaled.rows);
-        assert!(scaled.cols <= crate::warp_mesh::MAX_MESH_POINTS);
+        assert!(scaled.displacements.is_empty());
+        assert!(!scaled.is_identity());
     }
 
     // --- alpha-0 / canonicalisation leftovers ---

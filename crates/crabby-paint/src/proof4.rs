@@ -501,6 +501,8 @@ mod tests {
             line_height: 16.0,
             truncated: false,
         };
-        assert_eq!(hit_test(&forged, 100.0, 0.0, &advance), usize::MAX);
+        // Forged start_char refuses as 0 (proof19), not a
+        // click mapped to usize::MAX.
+        assert_eq!(hit_test(&forged, 100.0, 0.0, &advance), 0);
     }
 }

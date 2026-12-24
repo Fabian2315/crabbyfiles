@@ -813,6 +813,15 @@ pub struct DistanceField {
 }
 
 impl DistanceField {
+    /// Shape matches the distances and no entry is NaN
+    /// (signed fields may be negative, empty-target fields
+    /// may be +inf; NaN is never produced).
+    fn honest(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && self.width.checked_mul(self.height) == Some(self.distances.len())
+            && self.distances.iter().all(|d| !d.is_nan())
+    }
     pub fn at(&self, x: usize, y: usize) -> f32 {
         if x >= self.width || y >= self.height {
             return f32::INFINITY;
@@ -820,16 +829,32 @@ impl DistanceField {
         y.checked_mul(self.width)
             .and_then(|r| r.checked_add(x))
             .and_then(|i| self.distances.get(i).copied())
+            .filter(|d| !d.is_nan())
             .unwrap_or(f32::INFINITY)
     }
     pub fn max_finite(&self) -> f32 {
-        self.distances
+        if !self.honest() {
+            return 0.0;
+        }
+        // Signed fields can be all-negative: the maximum
+        // is then negative, not a fabricated 0. No finite
+        // entries at all reads 0.
+        let max = self
+            .distances
             .iter()
             .copied()
             .filter(|d| d.is_finite())
-            .fold(0.0f32, f32::max)
+            .fold(f32::NEG_INFINITY, f32::max);
+        if max.is_finite() {
+            max
+        } else {
+            0.0
+        }
     }
     pub fn mean_finite(&self) -> f32 {
+        if !self.honest() {
+            return 0.0;
+        }
         let (mut sum, mut count) = (0.0f64, 0usize);
         for &d in &self.distances {
             if d.is_finite() {
@@ -846,7 +871,9 @@ impl DistanceField {
     /// Greyscale rendering, distances normalised by `scale`
     /// (non-finite distances render white).
     pub fn to_canvas(&self, scale: f32) -> Option<Canvas> {
-        let scale = sane(scale, 0.001, 1.0e6, 32.0);
+        if !self.honest() || !(0.001..=1.0e6).contains(&scale) {
+            return None;
+        }
         let field: Vec<f32> = self
             .distances
             .iter()
@@ -966,10 +993,9 @@ pub fn exact_distance_transform(
 
 /// Threshold a canvas into a foreground mask (luma >= level).
 pub fn threshold_mask(canvas: &Canvas, level: f32) -> Option<Vec<bool>> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !(0.0..=1.0).contains(&level) {
         return None;
     }
-    let level = sane(level, 0.0, 1.0, 0.5);
     Some(canvas.pixels.iter().map(|&px| luma(px) >= level).collect())
 }
 
@@ -1229,10 +1255,9 @@ pub fn medial_axis(mask: &[bool], width: usize, height: usize) -> Option<Vec<(us
 /// within `width_px` of the thresholded foreground, fading with
 /// distance (a glow when wide, a keyline when narrow).
 pub fn distance_outline(canvas: &Canvas, level: f32, width_px: f32, color: u32) -> Option<Canvas> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !(0.5..=512.0).contains(&width_px) {
         return None;
     }
-    let width_px = sane(width_px, 0.5, 512.0, 4.0);
     let field = canvas_distance(canvas, level, DistanceSide::BackgroundToForeground)?;
     let (cr, cg, cb) = {
         let [r, g, b] = rgb(color);
@@ -1364,15 +1389,12 @@ impl Default for MeanShiftSpec {
 }
 
 impl MeanShiftSpec {
-    fn sanitised(self) -> Self {
-        MeanShiftSpec {
-            spatial: sane(self.spatial, 1.0, MAX_MEAN_SHIFT_SPATIAL, 8.0),
-            range: sane(self.range, 0.01, 2.0, 0.25),
-            kernel: self.kernel,
-            max_iterations: self.max_iterations.clamp(1, MAX_MEAN_SHIFT_ITERATIONS),
-            merge_spatial: sane(self.merge_spatial, 0.0, MAX_MEAN_SHIFT_SPATIAL, 8.0),
-            merge_range: sane(self.merge_range, 0.0, 2.0, 0.25),
-        }
+    fn valid(self) -> bool {
+        (1.0..=MAX_MEAN_SHIFT_SPATIAL).contains(&self.spatial)
+            && (0.01..=2.0).contains(&self.range)
+            && (1..=MAX_MEAN_SHIFT_ITERATIONS).contains(&self.max_iterations)
+            && (0.0..=MAX_MEAN_SHIFT_SPATIAL).contains(&self.merge_spatial)
+            && (0.0..=2.0).contains(&self.merge_range)
     }
 }
 
@@ -1399,22 +1421,51 @@ impl MeanShiftResult {
     /// Posterised render: every pixel replaced by its region's
     /// mean colour.
     pub fn to_canvas(&self) -> Option<Canvas> {
-        if self.labels.len() != self.width.checked_mul(self.height)? {
+        // Forged results refuse whole: labels must name a
+        // region, region pixel counts must match the
+        // labels, colours/centres/iterations must be in
+        // producer range. Rendering unknown labels black
+        // reported a posterisation that never happened.
+        if self.width == 0
+            || self.height == 0
+            || self.labels.len() != self.width.checked_mul(self.height)?
+            || self.labels.is_empty()
+            || self.regions.is_empty()
+            || !(0.0..=MAX_MEAN_SHIFT_ITERATIONS as f32).contains(&self.mean_iterations)
+        {
             return None;
+        }
+        let mut counts = vec![0usize; self.regions.len()];
+        for &l in &self.labels {
+            *counts.get_mut(l as usize)? += 1;
+        }
+        for (region, &count) in self.regions.iter().zip(&counts) {
+            if region.pixels != count
+                || count == 0
+                || !region.centre.0.is_finite()
+                || !region.centre.1.is_finite()
+                || region.centre.0 < 0.0
+                || region.centre.1 < 0.0
+                || region.centre.0 > (self.width - 1) as f32
+                || region.centre.1 > (self.height - 1) as f32
+                || region.mean_color.iter().any(|c| !(0.0..=1.0).contains(c))
+            {
+                return None;
+            }
         }
         let pixels: Vec<u32> = self
             .labels
             .iter()
             .map(|&l| {
-                let c = self
-                    .regions
-                    .get(l as usize)
-                    .map(|r| r.mean_color)
-                    .unwrap_or([0.0; 3]);
+                let c = self.regions[l as usize].mean_color;
                 argb(0xff, c[0], c[1], c[2])
             })
             .collect();
-        Canvas::from_pixels(self.width as u32, self.height as u32, pixels)
+        Canvas::from_pixels(
+            u32::try_from(self.width).ok()?,
+            u32::try_from(self.height).ok()?,
+            pixels,
+        )
     }
 }
 
@@ -1424,10 +1475,9 @@ impl MeanShiftResult {
 /// per-pixel window search is quadratic in bandwidth), as are
 /// bandwidths whose window would make the total work explode.
 pub fn mean_shift_segment(canvas: &Canvas, spec: MeanShiftSpec) -> Option<MeanShiftResult> {
-    if !canvas_ok(canvas) || canvas.pixels.len() > 512 * 512 {
+    if !canvas_ok(canvas) || canvas.pixels.len() > 512 * 512 || !spec.valid() {
         return None;
     }
-    let spec = spec.sanitised();
     let (w, h) = dims(canvas);
     let colors: Vec<[f32; 3]> = canvas.pixels.iter().map(|&px| rgb(px)).collect();
     let radius = spec.spatial.ceil() as i32;
@@ -1819,16 +1869,18 @@ fn quantised_luma(canvas: &Canvas, levels: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Build a GLCM at offset `(dx, dy)` (each clamped to
-/// ±[`MAX_GLCM_DISTANCE`], not both zero after clamping unless
-/// the caller asked for it, in which case it is refused).
+/// Build a GLCM at offset `(dx, dy)` (each within
+/// ±[`MAX_GLCM_DISTANCE`], not both zero; out-of-range
+/// levels/offsets refuse instead of clamping).
 pub fn glcm(canvas: &Canvas, levels: u32, dx: i32, dy: i32) -> Option<Glcm> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas)
+        || !(2..=MAX_GLCM_LEVELS).contains(&levels)
+        || dx.unsigned_abs() > MAX_GLCM_DISTANCE
+        || dy.unsigned_abs() > MAX_GLCM_DISTANCE
+    {
         return None;
     }
-    let levels = levels.clamp(2, MAX_GLCM_LEVELS) as usize;
-    let dx = dx.clamp(-(MAX_GLCM_DISTANCE as i32), MAX_GLCM_DISTANCE as i32);
-    let dy = dy.clamp(-(MAX_GLCM_DISTANCE as i32), MAX_GLCM_DISTANCE as i32);
+    let levels = levels as usize;
     if dx == 0 && dy == 0 {
         return None;
     }
@@ -1876,7 +1928,9 @@ pub struct GlcmReport {
 }
 
 pub fn glcm_report(canvas: &Canvas, levels: u32, distance: u32) -> Option<GlcmReport> {
-    let distance = distance.clamp(1, MAX_GLCM_DISTANCE);
+    if !(1..=MAX_GLCM_DISTANCE).contains(&distance) {
+        return None;
+    }
     let d = distance as i32;
     let offsets = [(d, 0), (d, d), (0, d), (-d, d)];
     let mut feats = Vec::with_capacity(4);
@@ -1905,7 +1959,7 @@ pub fn glcm_report(canvas: &Canvas, levels: u32, distance: u32) -> Option<GlcmRe
     Some(GlcmReport {
         mean,
         contrast_spread: spread,
-        levels: levels.clamp(2, MAX_GLCM_LEVELS) as usize,
+        levels: levels as usize,
         distance,
     })
 }
@@ -1914,6 +1968,32 @@ pub fn glcm_report(canvas: &Canvas, levels: u32, distance: u32) -> Option<GlcmRe
 /// feature scaled by a typical magnitude so no single term
 /// dominates purely by units).
 pub fn glcm_feature_distance(a: &GlcmFeatures, b: &GlcmFeatures) -> f64 {
+    // Forged feature sets (non-finite or outside producer
+    // ranges) are infinitely far, even from themselves:
+    // identical NaN features reported a perfect match.
+    // Ranges are the ones averaging in glcm_report
+    // preserves.
+    let honest = |f: &GlcmFeatures| {
+        f.contrast.is_finite()
+            && f.contrast >= 0.0
+            && f.dissimilarity.is_finite()
+            && f.dissimilarity >= 0.0
+            && (0.0..=1.0).contains(&f.homogeneity)
+            && (0.0..=1.0).contains(&f.energy)
+            && f.entropy.is_finite()
+            && f.entropy >= 0.0
+            && (-1.0..=1.0).contains(&f.correlation)
+            && (0.0..=1.0).contains(&f.asm)
+            && (0.0..=1.0).contains(&f.max_probability)
+            && f.cluster_shade.is_finite()
+            && f.cluster_prominence.is_finite()
+            && (0.0..=1.0).contains(&f.inverse_difference_moment)
+            && f.sum_average.is_finite()
+            && f.sum_average >= 0.0
+    };
+    if !honest(a) || !honest(b) {
+        return f64::INFINITY;
+    }
     const SCALES: [f64; 8] = [50.0, 5.0, 0.5, 0.5, 3.0, 1.0, 0.5, 0.5];
     let (va, vb) = (a.to_vec(), b.to_vec());
     va.iter()
@@ -3765,7 +3845,7 @@ mod tests {
         // Non-finite parameters refuse (proof18).
         assert!(canny_detect(&canvas, f32::NAN, f32::INFINITY, f32::NAN).is_none());
         assert!(structure_tensor(&canvas, f32::INFINITY, f32::NAN).is_none());
-        assert!(glcm_report(&canvas, 0, 0).is_some());
+        assert!(glcm_report(&canvas, 0, 0).is_none());
         assert!(mean_shift_segment(
             &canvas,
             MeanShiftSpec {
@@ -3777,7 +3857,7 @@ mod tests {
                 merge_range: f32::NAN,
             }
         )
-        .is_some());
+        .is_none());
         // Inconsistent canvas refused everywhere.
         let bad = Canvas {
             width: 10,
