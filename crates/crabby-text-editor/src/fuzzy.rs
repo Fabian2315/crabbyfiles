@@ -144,10 +144,16 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
     // which dominated ranking many candidates (proof18).
     let mut best = vec![NEG; n * m];
     let mut back = vec![usize::MAX; n * m];
+    // Boundary-ness depends only on the candidate position;
+    // computing it per DP cell (unicode property checks)
+    // dominated ranking many candidates (proof18 landing).
+    let boundary: Vec<bool> = (0..m)
+        .map(|j| is_boundary(if j == 0 { None } else { Some(c[j - 1]) }, c[j]))
+        .collect();
     for j in 0..m {
         if eq(q[0], c[j]) {
             let mut s = SCORE_MATCH - PENALTY_LEADING_GAP * j as i32;
-            if is_boundary(if j == 0 { None } else { Some(c[j - 1]) }, c[j]) {
+            if boundary[j] {
                 s += BONUS_BOUNDARY;
             }
             if q[0] == c[j] {
@@ -191,7 +197,7 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
                     arg = j - 1;
                 }
             }
-            if is_boundary(if j == 0 { None } else { Some(c[j - 1]) }, c[j]) {
+            if boundary[j] {
                 s += BONUS_BOUNDARY;
             }
             if q[i] == c[j] {

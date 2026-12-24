@@ -15,11 +15,17 @@ Checked, against the root Cargo.toml as source of truth:
   (AUR/nix/macOS/winget/MSIX) assumes when it reads the app
   version and stamps it on the whole suite;
 - package names are unique across members;
+- no dependency (member, workspace, patch/replace) names an
+  alternate `registry =` -- ADR 0002 audits crates.io only, and a
+  registry dep is neither git nor path so it rode past both pins;
+  dependency tables that are not tables are drift, not skipped;
 - every internal path dependency (dependencies,
-  dev-dependencies, build-dependencies, target tables)
-  resolves to a workspace member whose package name matches
-  the dependency key (or its `package` rename), so a renamed
-  crate cannot leave dependents pointing at the wrong package.
+  dev-dependencies, build-dependencies, target tables, plus
+  root [workspace.dependencies] and [patch.*]/[replace]
+  redirections) resolves to a workspace member whose package
+  name matches the dependency key (or its `package` rename),
+  so a renamed crate cannot leave dependents pointing at the
+  wrong package; member/excluded paths traverse no symlink.
 
 Static only: this does not build anything; cargo itself remains
 the authority on whether the workspace compiles. External
@@ -97,23 +103,39 @@ def load_toml(path, problems):
     return data
 
 
-def dep_tables(manifest):
-    """Yield (table_name, deps_dict) for every dependency table."""
+def dep_tables(manifest, owner, problems):
+    """Yield (table_name, deps_dict) for every dependency table.
+
+    A non-table dependencies/target value was silently skipped,
+    so dependencies = "evil" (cargo rejects it) stayed green."""
     for name in ("dependencies", "dev-dependencies",
                  "build-dependencies"):
         deps = manifest.get(name)
+        if deps is None:
+            continue
         if isinstance(deps, dict):
             yield name, deps
+        else:
+            problems.append(f"{owner} [{name}] is not a table")
     target = manifest.get("target")
+    if target is not None and not isinstance(target, dict):
+        problems.append(f"{owner} [target] is not a table")
+        return
     if isinstance(target, dict):
         for cfg, tables in target.items():
             if not isinstance(tables, dict):
+                problems.append(f"{owner} [target.{cfg}] is not a table")
                 continue
             for name in ("dependencies", "dev-dependencies",
                          "build-dependencies"):
                 deps = tables.get(name)
+                if deps is None:
+                    continue
                 if isinstance(deps, dict):
                     yield f"target.{cfg}.{name}", deps
+                else:
+                    problems.append(
+                        f"{owner} [target.{cfg}.{name}] is not a table")
 
 
 def check(root):
@@ -125,6 +147,12 @@ def check(root):
     if not isinstance(ws, dict):
         problems.append("root Cargo.toml [workspace] is not a table")
         return problems
+    # A root [package] is an implicit workspace member this
+    # checker never inspected (uniformity, name, path deps).
+    if "package" in workspace:
+        problems.append(
+            "root Cargo.toml declares [package] (implicit "
+            "member); the workspace root must stay virtual")
     members = ws.get("members", [])
     exclude = ws.get("exclude", [])
     # TOML type confusion (members = "crates/app", members =
@@ -157,12 +185,40 @@ def check(root):
         return problems
     if len(set(members)) != len(members):
         problems.append("workspace members contain duplicates")
+    # default-members silently shrinks the default build.
+    default_members = ws.get("default-members")
+    if default_members is not None and (
+            not isinstance(default_members, list)
+            or set(default_members) != set(members)
+            or len(default_members) != len(members)):
+        problems.append(
+            "workspace default-members must list every member "
+            "exactly (a subset silently shrinks the build)")
     for rel in members:
         if rel in exclude:
             problems.append(f"{rel} is both a member and excluded")
     for rel in exclude:
         if not (root / rel).is_dir():
             problems.append(f"excluded path {rel} does not exist")
+    # A plain relative spelling can still escape through a
+    # symlink: crates/evil -> /elsewhere passed uniformity
+    # from the external manifest while git tracks only the
+    # link. No component of a member/excluded path (or its
+    # manifest) may be a symlink.
+    for rel in list(members) + list(exclude):
+        probe = root
+        for part in rel.split("/"):
+            probe = probe / part
+            if probe.is_symlink():
+                problems.append(
+                    f"{rel} traverses a symlink at {part!r}; "
+                    "members must be real directories in the repo")
+                break
+        else:
+            if (root / rel / "Cargo.toml").is_symlink():
+                problems.append(
+                    f"{rel}/Cargo.toml is a symlink; members "
+                    "must carry a real manifest in the repo")
 
     crates_dir = root / "crates"
     on_disk = ({f"crates/{p.name}" for p in crates_dir.iterdir()
@@ -231,45 +287,111 @@ def check(root):
                 f"{EXPECTED_EDITION!r}")
 
     member_set = set(members)
+
+    def check_path_dep(owner, table, dep_name, spec, base):
+        if not isinstance(spec["path"], str) or not isinstance(
+                spec.get("package", dep_name), str):
+            problems.append(
+                f"{owner} {table}.{dep_name} path/package "
+                "must be strings")
+            return
+        try:
+            target = (base / spec["path"]).resolve()
+            target_rel = target.relative_to(
+                root.resolve()).as_posix()
+        except (ValueError, RuntimeError):
+            problems.append(
+                f"{owner} {table}.{dep_name} path "
+                f"{spec['path']} escapes the repo")
+            return
+        if target_rel not in member_set:
+            problems.append(
+                f"{owner} {table}.{dep_name} path "
+                f"{spec['path']} resolves to {target_rel}, "
+                f"not a workspace member")
+            return
+        target_pkg = manifests.get(target_rel, {}).get(
+            "package", {})
+        if not isinstance(target_pkg, dict):
+            target_pkg = {}
+        expected = spec.get("package", dep_name)
+        if target_pkg.get("name") != expected:
+            problems.append(
+                f"{owner} {table}.{dep_name} expects package "
+                f"{expected}, {target_rel} is "
+                f"{target_pkg.get('name')!r}")
+
+    # Root-level redirections were never walked: a member's
+    # foo.workspace=true inherits [workspace.dependencies],
+    # and [patch.*]/[replace] substitute whole crates, so a
+    # path there escaped the member/name pin entirely.
+    ws_deps = ws.get("dependencies", {})
+    if not isinstance(ws_deps, dict):
+        problems.append(
+            "root [workspace.dependencies] is not a table")
+        ws_deps = {}
+    root_tables = [("workspace.dependencies", ws_deps)]
+    for section in ("patch", "replace"):
+        tables = workspace.get(section, {})
+        if section == "replace":
+            tables = {"": tables} if tables else {}
+        if not isinstance(tables, dict):
+            problems.append(f"root [{section}] is not a table")
+            continue
+        for registry, deps in tables.items():
+            if not isinstance(deps, dict):
+                problems.append(
+                    f"root [{section}.{registry}] is not a table")
+                continue
+            label = f"{section}.{registry}" if registry else section
+            root_tables.append((label, deps))
+    for table, deps in root_tables:
+        for dep_name, spec in deps.items():
+            if isinstance(spec, dict) and "registry" in spec:
+                problems.append(
+                    f"root Cargo.toml {table}.{dep_name} uses "
+                    f"alternate registry {spec['registry']!r} "
+                    "(ADR 0002 audits crates.io only)")
+            if isinstance(spec, dict) and "git" in spec:
+                # A git redirection substitutes unaudited code
+                # for a registry crate; ADR 0002 allows only
+                # the pinned registry + member path deps.
+                problems.append(
+                    f"root Cargo.toml {table}.{dep_name} is a "
+                    "git dependency (unaudited source)")
+            if isinstance(spec, dict) and "path" in spec:
+                # [replace] keys are "name:version".
+                name = dep_name.split(":", 1)[0] \
+                    if table == "replace" else dep_name
+                check_path_dep("root Cargo.toml", table,
+                               name, spec, root)
+
     for rel in members:
         manifest = manifests.get(rel)
         if manifest is None:
             continue
-        for table, deps in dep_tables(manifest):
+        for table, deps in dep_tables(manifest, rel, problems):
             for dep_name, spec in deps.items():
-                if not isinstance(spec, dict) or "path" not in spec:
+                if not isinstance(spec, dict):
                     continue
-                if not isinstance(spec["path"], str) or not isinstance(
-                        spec.get("package", dep_name), str):
+                if "registry" in spec:
                     problems.append(
-                        f"{rel} {table}.{dep_name} path/package "
-                        "must be strings")
-                    continue
-                try:
-                    target = (root / rel / spec["path"]).resolve()
-                    target_rel = target.relative_to(
-                        root.resolve()).as_posix()
-                except (ValueError, RuntimeError):
+                        f"{rel} {table}.{dep_name} uses alternate "
+                        f"registry {spec['registry']!r} "
+                        "(ADR 0002 audits crates.io only)")
+                if "git" in spec:
                     problems.append(
-                        f"{rel} {table}.{dep_name} path "
-                        f"{spec['path']} escapes the repo")
-                    continue
-                if target_rel not in member_set:
+                        f"{rel} {table}.{dep_name} is a git "
+                        "dependency (unaudited source)")
+                if spec.get("workspace") is True \
+                        and dep_name not in ws_deps:
                     problems.append(
-                        f"{rel} {table}.{dep_name} path "
-                        f"{spec['path']} resolves to {target_rel}, "
-                        f"not a workspace member")
-                    continue
-                target_pkg = manifests.get(target_rel, {}).get(
-                    "package", {})
-                if not isinstance(target_pkg, dict):
-                    target_pkg = {}
-                expected = spec.get("package", dep_name)
-                if target_pkg.get("name") != expected:
-                    problems.append(
-                        f"{rel} {table}.{dep_name} expects package "
-                        f"{expected}, {target_rel} is "
-                        f"{target_pkg.get('name')!r}")
+                        f"{rel} {table}.{dep_name} inherits "
+                        "workspace.dependencies, which has no "
+                        f"{dep_name} entry")
+                if "path" in spec:
+                    check_path_dep(rel, table, dep_name, spec,
+                                   root / rel)
     return problems
 
 

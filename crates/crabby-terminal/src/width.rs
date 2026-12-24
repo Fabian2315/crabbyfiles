@@ -105,6 +105,17 @@ pub fn cluster_width(cluster: &str, ambiguous: Ambiguous) -> usize {
     if has_vs16 && base_width == 1 && is_emoji_capable(base as u32) {
         return 2;
     }
+    if base_width == 0 {
+        // A leading ZWJ/combining mark joins the following
+        // glyph into its cluster; the visible glyph still
+        // occupies its cells (proof15). Measure the widest
+        // scalar in the cluster instead of swallowing it.
+        return rest
+            .iter()
+            .map(|&c| char_width(c, ambiguous))
+            .max()
+            .unwrap_or(0);
+    }
     base_width
 }
 
@@ -234,8 +245,12 @@ pub fn truncate_to_width(
 
 /// Pad with spaces to exactly `cells` cell width (no-op when the
 /// text is already that wide or wider). `align_right` pads on the
-/// left, for numeric columns.
+/// left, for numeric columns. `cells` is capped at
+/// [`MAX_LINE_CHARS`]: a geometry value from a hostile config or
+/// protocol field must not become an unbounded `repeat`
+/// allocation (proof round 7).
 pub fn pad_to_width(text: &str, cells: usize, align_right: bool, ambiguous: Ambiguous) -> String {
+    let cells = cells.min(MAX_LINE_CHARS);
     let width = str_width(text, ambiguous);
     if width >= cells {
         return text.to_string();
@@ -250,17 +265,27 @@ pub fn pad_to_width(text: &str, cells: usize, align_right: bool, ambiguous: Ambi
 
 /// Expand tabs to spaces at `tab_stop` columns (measured in cells,
 /// wide characters counted). A tab at a stop advances a full stop,
-/// as terminals do. `tab_stop == 0` is treated as 8.
+/// as terminals do. `tab_stop == 0` is treated as 8. The stop and
+/// the total expansion are capped (proof round 7): one tab at a
+/// hostile stop, or many tabs at a large stop, must not amplify a
+/// short input into an unbounded allocation. Non-tab content is
+/// never truncated; only tab advance is budgeted, to at most
+/// `max(MAX_LINE_CHARS, text.len())` output bytes.
 pub fn expand_tabs(text: &str, tab_stop: usize, ambiguous: Ambiguous) -> String {
-    let stop = if tab_stop == 0 { 8 } else { tab_stop };
+    let stop = if tab_stop == 0 {
+        8
+    } else {
+        tab_stop.min(MAX_LINE_CHARS)
+    };
+    let budget = MAX_LINE_CHARS.max(text.len());
     let mut out = String::with_capacity(text.len());
     let mut col = 0usize;
     for (s, e) in clusters(text) {
         let cluster = &text[s..e];
         if cluster == "\t" {
-            let advance = stop - (col % stop);
+            let advance = (stop - (col % stop)).min(budget.saturating_sub(out.len()));
             out.extend(std::iter::repeat(' ').take(advance));
-            col += advance;
+            col = col.saturating_add(advance);
         } else if cluster == "\n" || cluster == "\r\n" || cluster == "\r" {
             out.push_str(cluster);
             col = 0;

@@ -63,7 +63,8 @@ fn write_registry(dir: &Path, entries: &[(&str, &Path)]) -> String {
     for (id, path) in entries {
         text.push_str(&format!(
             "P\t{id}\t{id}\t{}\twine\twin64\t-\t0\t-\n",
-            path.display()
+            // Registry fields are backslash-escaped on disk.
+            path.display().to_string().replace('\\', "\\\\")
         ));
     }
     let registry = dir.join("registry.txt");

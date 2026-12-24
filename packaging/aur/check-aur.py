@@ -99,7 +99,7 @@ def parse_srcinfo(text):
     fields = {}
     for line in text.splitlines():
         m = re.match(r'\t?(\w+) = (.*)$', line)
-        if m and m.group(1) != "pkgbase":
+        if m:
             fields.setdefault(m.group(1), []).append(m.group(2))
     return fields
 
@@ -149,24 +149,52 @@ def main():
         # same bash variable without a second ^name= line:
         # depends+=('vulkan...') built a package this checker
         # never saw while .SRCINFO stayed in sync.
-        if re.search(
-                rf"^[ \t]*(?:export[ \t]+|declare[ \t]+(?:-\w+[ \t]+)?|"
-                rf"local[ \t]+|readonly[ \t]+)?{name}\+?=",
-                pkgbuild, re.M) and \
-                len(re.findall(rf"^{name}=", pkgbuild, re.M)) != \
-                len(re.findall(
-                    rf"^[ \t]*(?:export[ \t]+|declare[ \t]+"
-                    rf"(?:-\w+[ \t]+)?|local[ \t]+|readonly[ \t]+)?"
-                    rf"{name}\+?=", pkgbuild, re.M)):
-            err(f"{name} mutated by an append/indented/export "
-                "assignment in PKGBUILD (checker reads only the "
-                "plain top-level assignment)")
+        # Also: element assignment (sha256sums[0]=...), and
+        # mutation after a command separator (true; depends+=)
+        # or in a subshell -- none is a second ^name= line.
+        # Conditional/indented forms too: `if true; then
+        # depends=(...)` and a leading-space assignment execute
+        # in bash but matched neither ^name= nor a separator.
+        mutations = len(re.findall(
+            rf"(?:^\s*|[;&|({{]\s*|\b(?:then|do|else)\s+)"
+            rf"(?:export\s+|declare\s+(?:-\w+\s+)*|"
+            rf"typeset\s+(?:-\w+\s+)*|local\s+|readonly\s+)?"
+            rf"{name}(?:\[[^\]]*\])?\+?=",
+            pkgbuild, re.M))
+        if mutations != len(re.findall(rf"^{name}=", pkgbuild, re.M)):
+            err(f"{name} mutated by an append/indented/export/"
+                "element assignment in PKGBUILD (checker reads "
+                "only the plain top-level assignment)")
+    # Fields outside the checked set are still honoured by
+    # makepkg: install= (scriptlet), epoch=, depends_x86_64=
+    # and friends built a package this checker never saw.
+    for m in re.finditer(
+            r"(?:^\s*|[;&|({]\s*|\b(?:then|do|else)\s+)"
+            r"(?:export\s+|declare\s+(?:-\w+\s+)*|"
+            r"typeset\s+(?:-\w+\s+)*|local\s+|readonly\s+)?"
+            r"([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=",
+            pkgbuild, re.M):
+        if m.group(1) not in SCALARS + ARRAYS:
+            err(f"unchecked PKGBUILD field {m.group(1)}= "
+                "(makepkg honours it; checker does not)")
+    # Bash functions are last-definition-wins and makepkg calls
+    # prepare/build/check/package (pkgver() would override the
+    # pinned version): exactly those four, once each.
+    functions = re.findall(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{",
+                           pkgbuild, re.M)
+    if sorted(functions) != ["build", "check", "package",
+                             "prepare"]:
+        err(f"PKGBUILD functions {sorted(functions)} != exactly "
+            "prepare/build/check/package once each")
 
     for name in SCALARS + ARRAYS:
         if pkg.get(name) != src.get(name):
             err(f"{name} desync: PKGBUILD {pkg.get(name)} != "
                 f".SRCINFO {src.get(name)} (rerun makepkg --printsrcinfo)")
 
+    if src.get("pkgbase") != pkg.get("pkgname"):
+        err(f"pkgbase desync: .SRCINFO {src.get('pkgbase')} != "
+            f"PKGBUILD pkgname {pkg.get('pkgname')}")
     version_match = re.search(r'^version = "([^"]+)"', app_toml, re.M)
     if not version_match:
         print("check-aur: no version in crates/app/Cargo.toml")
@@ -203,14 +231,35 @@ def main():
         if needle not in pkgbuild:
             err(f"PKGBUILD lost `{needle}`")
 
-    installs = re.findall(r'install -Dm(\d+) (\S+) \\\n\s+"([^"]+)"',
-                          pkgbuild)
+    installs = re.findall(
+        r'install -Dm(\d+)[ \t]+(\S+)(?:[ \t]+\\\n[ \t]*|[ \t]+)'
+        r'"?([^"\s]+)"?', pkgbuild)
     if not installs:
         err("no install lines parsed from package()")
     for mode, _src, dest in installs:
-        if not dest.startswith(("$pkgdir/usr/", '"$pkgdir/usr/')):
+        # Prefix alone is not containment:
+        # $pkgdir/usr/share/../../../../etc/cron.d/x starts
+        # with $pkgdir/usr/ and lands outside /usr. Resolve
+        # dot components lexically and require usr/ after.
+        rel = dest.strip('"')
+        rel = rel[len("$pkgdir/"):] if rel.startswith("$pkgdir/") \
+            else rel
+        parts = []
+        for part in rel.split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if parts:
+                    parts.pop()
+                else:
+                    parts.append(part)
+            else:
+                parts.append(part)
+        if not dest.startswith(("$pkgdir/usr/", '"$pkgdir/usr/')) \
+                or not parts or parts[0] != "usr" \
+                or ".." in parts:
             err(f"install destination outside /usr: {dest}")
-        want = "755" if "/usr/bin/" in dest else "644"
+        want = "755" if parts[:2] == ["usr", "bin"] else "644"
         if mode != want:
             err(f"install mode {mode} for {dest}, want {want}")
     for rel in ("packaging/linux/crabbyfiles.desktop", "assets/icon.svg",

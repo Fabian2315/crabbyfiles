@@ -229,11 +229,30 @@ pub fn effective_timeouts_now(
 ) -> settings_power_plans::EffectiveTimeouts {
     let prefix = if on_ac { "ac" } else { "dc" };
     if let Ok(Some(text)) = read_bounded_regular(&power_plan_file(roots)) {
+        // The synced file is machine-written with canonical
+        // bounded decimals, each key once. Anything else —
+        // duplicated key, sign/leading-zero/whitespace form, or
+        // a value past the power-plan timeout bound — is not
+        // adopted; fall through to backend state/defaults.
         let get = |key: &str| -> Option<u32> {
-            text.lines()
+            let mut values = text
+                .lines()
                 .filter_map(|l| l.split_once('='))
-                .find(|(k, _)| k.trim() == key)
-                .and_then(|(_, v)| v.trim().parse::<u32>().ok())
+                .filter(|(k, _)| *k == key)
+                .map(|(_, v)| v);
+            let v = values.next()?;
+            if values.next().is_some() {
+                return None;
+            }
+            if v.is_empty()
+                || !v.bytes().all(|b| b.is_ascii_digit())
+                || (v.len() > 1 && v.starts_with('0'))
+            {
+                return None;
+            }
+            v.parse::<u32>()
+                .ok()
+                .filter(|mins| *mins <= settings_power_plans::MAX_TIMEOUT_MINS)
         };
         if let (Some(d), Some(s), Some(h)) = (
             get(&format!("{prefix}.display_mins")),
@@ -780,6 +799,148 @@ pub fn sync_consumers(
                 .push("trim/defrag not run (needs privileged helper); state only (eligibility plan in settings_applet_plans)".into());
             Ok(())
         }
+        // Shell-next17 surfaces: state only here; the surface
+        // outcome says which host backend leg is still owed.
+        "sound" => {
+            report.notes.push(
+                "sound prefs stored; PulseAudio/PipeWire host leg applies volume/mute/spatial, mic privacy enforcement is the portal/backend leg"
+                    .into(),
+            );
+            Ok(())
+        }
+        "power" => {
+            report.notes.push(
+                "power prefs stored; profile/timeout/button host legs (power-profiles-daemon, logind) not driven from here, nothing sleeps or shuts down"
+                    .into(),
+            );
+            Ok(())
+        }
+        "notifications" => {
+            report.notes.push(
+                "notification/focus prefs stored; delivery decision is the shared model, daemon enforcement leg still owed"
+                    .into(),
+            );
+            Ok(())
+        }
+        "devices" => {
+            report.notes.push(
+                "device prefs stored; no pairing/connecting/printing/scanning is performed, inventory is sysfs read-only"
+                    .into(),
+            );
+            Ok(())
+        }
+        // Shell-next18 surfaces: state only here; the surface
+        // outcome says which host backend leg is still owed.
+        "update" => {
+            report.notes.push(
+                "update/recovery prefs stored; package-manager/update backend leg not driven from here, nothing is checked, installed, restarted or reset"
+                    .into(),
+            );
+            Ok(())
+        }
+        "apps" => {
+            report.notes.push(
+                "apps/defaults records stored; default-apps registry/xdg-mime host leg not driven from here, nothing is installed or uninstalled"
+                    .into(),
+            );
+            Ok(())
+        }
+        "display" => {
+            report.notes.push(
+                "display/graphics prefs stored; compositor/display host leg not driven from here, nothing is reconfigured"
+                    .into(),
+            );
+            Ok(())
+        }
+        "accounts" => {
+            report.notes.push(
+                "accounts/sign-in prefs stored; accountsservice/logind host leg not driven from here, no account or credential is changed"
+                    .into(),
+            );
+            Ok(())
+        }
+        // Shell-next19 surfaces: state only here; the surface
+        // outcome says which host backend leg is still owed.
+        "personalization" => {
+            report.notes.push(
+                "personalization prefs stored; compositor/theming host leg not driven from here, nothing is repainted"
+                    .into(),
+            );
+            Ok(())
+        }
+        "network" => {
+            report.notes.push(
+                "network prefs stored; NetworkManager/wpa_supplicant host leg not driven from here, nothing is connected or broadcast and no password is stored"
+                    .into(),
+            );
+            Ok(())
+        }
+        "time_language" => {
+            report.notes.push(
+                "time/language prefs stored; timedate/locale/keyboard host legs not driven from here, the clock and layouts are unchanged"
+                    .into(),
+            );
+            Ok(())
+        }
+        "privacy_security" => {
+            report.notes.push(
+                "privacy prefs stored; privacy-portal enforcement host leg not driven from here, no permission is enforced and no telemetry is collected"
+                    .into(),
+            );
+            Ok(())
+        }
+        // Shell-next20 surfaces: state only here; the surface
+        // outcome says which host backend leg is still owed.
+        "gaming" => {
+            report.notes.push(
+                "gaming prefs stored; game-mode/overlay/capture/controller host legs not driven from here, nothing is launched or recorded"
+                    .into(),
+            );
+            Ok(())
+        }
+        "accessibility" => {
+            report.notes.push(
+                "accessibility prefs stored; magnifier/filter/narrator/caption host legs not driven from here, nothing is magnified, filtered or spoken"
+                    .into(),
+            );
+            Ok(())
+        }
+        "multitasking" => {
+            report.notes.push(
+                "multitasking prefs stored; compositor snap/tiling/desktop host leg not driven from here, no window is moved"
+                    .into(),
+            );
+            Ok(())
+        }
+        "input" => {
+            report.notes.push(
+                "input prefs stored; libinput/compositor input host leg not driven from here, no device is reconfigured"
+                    .into(),
+            );
+            Ok(())
+        }
+        // Shell-next21 grouped surfaces: state only here; the
+        // surface outcome names the owed host leg. Cleanup,
+        // remote and casting never execute from settings.
+        "storage" => {
+            report.notes.push(
+                "storage prefs stored; cleanup is preview only and nothing was deleted, trimmed or pooled"
+                    .into(),
+            );
+            Ok(())
+        }
+        "fonts_text"
+        | "colour_effects"
+        | "speech_typing"
+        | "remote_casting"
+        | "storage_maintenance"
+        | "advanced_system" => {
+            report.notes.push(
+                "grouped surface prefs stored; host legs not driven from here, nothing was installed, spoken, connected, cast or deleted"
+                    .into(),
+            );
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -827,11 +988,19 @@ mod tests {
             "system.hostname",
             settings_config_editor::ConfigValue::Str("secret-host".into()),
         );
+        // Seeded protected values are not persisted
+        // (proof18): export excludes them, so our own state
+        // syncs clean and the protected value never leaks.
+        assert!(!s.to_text().contains("secret-host"));
         seed(&r, "config_editor", &s.to_text());
-        // A protected entry in the state file is a line the
-        // parser drops, so the state is partially corrupt:
-        // sync refuses to overwrite it and nothing is
-        // materialized (the protected value never leaks).
+        // A hand-planted protected entry in the state file
+        // is still a line the parser drops: sync refuses to
+        // overwrite partially-corrupt state.
+        seed(
+            &r,
+            "config_editor",
+            "config_editor.show_protected=true\nsystem.hostname=str:secret-host\n",
+        );
         let err = sync_module(&r, "config_editor", &[]).expect_err("protected entry refuses");
         assert!(err.contains("refusing to overwrite"), "{err}");
         assert!(!config_tree_file(&r).exists());
@@ -1198,6 +1367,71 @@ mod integrity_tests {
         assert_eq!(
             std::fs::read_to_string(victim_dir.join("50-crabby-hidden.conf")).unwrap(),
             "keep"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    fn roots(tag: &str) -> BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-appletcons-proof15-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+
+    fn seed_synced(roots: &BackendRoots, text: &str) {
+        let path = power_plan_file(roots);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn proof15_synced_power_timeout_garbage_not_adopted() {
+        // The synced plan file is only ever written with bounded
+        // canonical timeouts; absurd, duplicated, or non-canonical
+        // values in it must not be adopted by the idle watcher.
+        let r = roots("huge");
+        seed_synced(
+            &r,
+            "ac.display_mins=15\nac.sleep_mins=4294967295\nac.hibernate_mins=0\n",
+        );
+        assert_ne!(
+            effective_timeouts_now(&r, true).sleep_mins,
+            4294967295,
+            "absurd synced sleep timeout adopted"
+        );
+        let r = roots("duplicate");
+        seed_synced(
+            &r,
+            "ac.display_mins=15\nac.sleep_mins=4294967295\nac.sleep_mins=30\n\
+             ac.hibernate_mins=0\n",
+        );
+        assert_ne!(
+            effective_timeouts_now(&r, true).sleep_mins,
+            4294967295,
+            "duplicated synced sleep timeout adopted"
+        );
+        let r = roots("noncanonical");
+        seed_synced(
+            &r,
+            "ac.display_mins=11\nac.sleep_mins=+30\nac.hibernate_mins=12\n",
+        );
+        let got = effective_timeouts_now(&r, true);
+        assert_ne!(
+            (got.display_mins, got.sleep_mins, got.hibernate_mins),
+            (11, 30, 12),
+            "non-canonical synced timeouts adopted"
         );
     }
 }

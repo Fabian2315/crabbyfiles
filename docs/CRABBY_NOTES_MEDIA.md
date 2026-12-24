@@ -59,3 +59,25 @@ in `screenshots/apps/notes/` and `screenshots/apps/media/`.
   (H.264 etc.) are indexed-only and labeled as such, AAC in MP4 is
   not decoded, there is no tag editing, no playlist rename/reorder
   GUI yet (model supports it), and no network streaming or telemetry.
+
+## Notes Leap-34: health panel, tag taxonomy, hubs, rollup
+
+- **Library health** (`src/leap34.rs`, Health panel /
+  `CRABBY_NOTES_RENDER_STATE=health`): deterministic
+  0-100 score aggregating orphan notes, broken wiki-link
+  targets, duplicate-title groups, stale (180d+),
+  untagged, empty and unfiled notes over the existing
+  `links` primitives; issue rows click through to the
+  note. Trashed notes are excluded and never edited.
+- **Tag taxonomy**: near-duplicate tag suggestions
+  (plural/singular, `-`/`_`/separator variants, edit
+  distance 1 typos) with the larger tag as target;
+  merging needs a second confirming click (GUI) or
+  always-confirm (agent) and retags live notes only.
+- **Hub notes + rollup**: most-linked notes by
+  inbound+outbound wiki links; checklist completion and
+  reminder pending/overdue rollup.
+- **Agent facade (Leap-34)**: `note_health`,
+  `tag_taxonomy`, `hub_notes`, `checklist_rollup`
+  (sensitive reads) and `tag_merge_apply` (sensitive,
+  always-confirm).
