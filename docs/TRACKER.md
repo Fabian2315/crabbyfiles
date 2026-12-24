@@ -85,6 +85,17 @@ claim is made for current main.
   default-window view. Physical hardware and other views are untested.
   [#777](https://github.com/crabbyfiles/crabbyfiles/issues/777)
 
+## Mail sidebar overlap fix (2026-12-24)
+
+- Fixed #991: adaptive sidebar metrics (roomy/compact/minimum),
+  reserved summary band, tool stack anchored below the last
+  folder row; folder rows window around the selection when
+  they cannot all fit. Geometry regression tests cover the
+  default 1240x780 size at 100%/125%/150% in all themes plus
+  shorter/taller windows; headless Light/Dark/Glass renders
+  inspected. Native X11 125%/150% re-capture still owed.
+  [#991](https://github.com/crabbyfiles/crabbyfiles/issues/991)
+
 ## Mail fractional-scale screenshots (2026-12-24)
 
 - Captured the demo inbox in Light, Dark and Glass at 125% and 150%

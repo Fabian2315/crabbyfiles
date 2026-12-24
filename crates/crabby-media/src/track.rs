@@ -1307,7 +1307,7 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// Thresholding states 1..=3, CellWidth/CellLength
 /// state a positive dithering-matrix dimension
 /// together, FillOrder states 1 or 2, JPEGProc
-/// states 1 or 14, Predictor
+/// states 1 or 14, InkSet states 1 or 2, Predictor
 /// states 1..=3 (3, the floating-point
 /// predictor, contradicting a SampleFormat stating
 /// any non-floating-point sample, mixed formats
@@ -1582,6 +1582,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0143
                     | 0x0144
                     | 0x0145
+                    | 0x014C
                     | 0x0152
                     | 0x0153
                     | 0x0154
@@ -2008,6 +2009,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     });
                     true
                 }
+                // InkSet: the ink set, 1 CMYK or 2 not
+                // CMYK.
+                0x014C => ty == 3 && n == 1 && matches!(short1(value), 1 | 2),
                 0x0152 => {
                     extra_count = Some(n);
                     ty == 3 && shorts(value).iter().all(|v| *v <= 2)
@@ -4236,6 +4240,11 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// A2B/gamt carry an mAB element, B2A/preview an
 /// mBA element, lut8/lut16 either). The clot output
 /// colorant table is a clrt element, as clrt is.
+/// In a v4 profile with a Lab PCS (`lab_pcs`) the
+/// stated PCS coordinates in `clrt`/`clot`/`ncl2`
+/// are PCSLAB encodings, so their L* value is at
+/// most 65280 (L* 100); a*/b* span the whole u16
+/// range, as every PCSXYZ value does.
 /// mAB/mBA stage contents are exact:
 /// B curves always, A curves iff CLUT, M curves iff
 /// matrix, curve arrays of their stage's channel
@@ -4292,6 +4301,7 @@ fn icc_tag_element_exact(
     element: &[u8],
     expected: Option<(u8, u8)>,
     channels: u8,
+    lab_pcs: bool,
 ) -> bool {
     let kind = &element[..4];
     let u32_at = |at: usize| u32::from_be_bytes(element[at..at + 4].try_into().unwrap());
@@ -4778,7 +4788,8 @@ fn icc_tag_element_exact(
             // and the clot output table alike): a count,
             // then entries
             // of a distinct non-empty 32-byte name and
-            // three PCS values.
+            // three PCS values (in a v4 Lab PCS the
+            // first is an L* encoding, at most 65280).
             if kind != b"clrt" || element.len() < 12 {
                 return false;
             }
@@ -4794,6 +4805,12 @@ fn icc_tag_element_exact(
                     || !field[..text_len].iter().all(|b| (0x20..=0x7E).contains(b))
                     || !field[text_len..].iter().all(|b| *b == 0)
                     || names.contains(&&field[..text_len])
+                    || (lab_pcs
+                        && u16::from_be_bytes(
+                            element[12 + 38 * i + 32..12 + 38 * i + 34]
+                                .try_into()
+                                .unwrap(),
+                        ) > 65280)
                 {
                     return false;
                 }
@@ -5133,7 +5150,15 @@ fn icc_tag_element_exact(
                     return false;
                 };
                 let name = &element[at..at + name_len];
-                if name.is_empty() || names.contains(&name) {
+                // The PCS coordinates follow the name;
+                // in a v4 Lab PCS the first is an L*
+                // encoding, at most 65280.
+                if name.is_empty()
+                    || names.contains(&name)
+                    || (lab_pcs
+                        && u16::from_be_bytes(element[at + 32..at + 34].try_into().unwrap())
+                            > 65280)
+                {
                     return false;
                 }
                 names.push(name);
@@ -5628,7 +5653,18 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
             b"pre0" | b"pre1" | b"pre2" => Some((pcs_channels, channels)),
             _ => None,
         };
-        if !icc_tag_element_exact(&sig, &profile[offset..offset + size], expected, channels) {
+        // A v4 Lab PCS states PCSLAB encodings (the
+        // v2/v5 Lab encodings stay unpinned); a device
+        // link's PCS field states an output space, not
+        // a PCS.
+        let lab_pcs = class != b"link" && pcs == b"Lab " && profile[8] == 4;
+        if !icc_tag_element_exact(
+            &sig,
+            &profile[offset..offset + size],
+            expected,
+            channels,
+            lab_pcs,
+        ) {
             return None;
         }
         tags.push((sig, offset, size));
@@ -32823,5 +32859,220 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "PNG eXIf JPEGProc cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof272_heif_icc_pcs_lab_lightness_encoding() {
+        // The clrt/clot colorant tables and the ncl2
+        // named colours state each colour's PCS
+        // coordinates as three u16 values. In a v4
+        // profile whose PCS is Lab those are PCSLAB
+        // encodings: L* 0..=100 encodes as
+        // 0..=65280 (0xFF00), while a*/b* encode
+        // -128..=127 over the whole u16 range, so an
+        // L* past 65280 states no colour. In an XYZ
+        // PCS the same fields are PCSXYZ encodings,
+        // where every u16 states a value. The v2/v5
+        // Lab encodings, transform-table PCS values,
+        // resp/devs/bfd internals, the meas/view
+        // illuminant enum against its XYZ, and a
+        // chromaticity x of zero stay unpinned
+        // (proof264/267/269).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let clrt = |pcs: [u16; 3]| {
+            let mut e = b"clrt".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&1u32.to_be_bytes());
+            e.extend_from_slice(b"red");
+            e.resize(12 + 32, 0);
+            for v in pcs {
+                e.extend_from_slice(&v.to_be_bytes());
+            }
+            e
+        };
+        let ncl2 = |pcs: [u16; 3]| {
+            let mut e = p236_ncl2();
+            for (i, v) in pcs.iter().enumerate() {
+                e[112 + 2 * i..114 + 2 * i].copy_from_slice(&v.to_be_bytes());
+            }
+            e
+        };
+        // A LUT model states PCSLAB; a matrix model
+        // states PCSXYZ (proof236).
+        let profile = |pcs: &[u8; 4], extra: (&'static [u8; 4], Vec<u8>)| {
+            let tags = p236_joined(&[
+                p236_base(),
+                vec![
+                    (b"A2B0" as &'static [u8; 4], p236_mft2(3, 3)),
+                    (b"B2A0", p236_mft2(3, 3)),
+                    extra,
+                ],
+            ]);
+            let mut p = p236_profile(b"mntr", b"RGB ", &tags);
+            p[20..24].copy_from_slice(pcs);
+            p
+        };
+        for (extra, label) in [
+            (
+                (b"clrt" as &'static [u8; 4], clrt([65280, 32768, 32768])),
+                "pin: clrt Lab L* 100",
+            ),
+            (
+                (b"clrt", clrt([0, u16::MAX, u16::MAX])),
+                "pin: clrt Lab a*/b* maximal",
+            ),
+            ((b"clot", clrt([65280, 0, 0])), "pin: clot Lab L* 100"),
+            (
+                (b"ncl2", ncl2([65280, 32768, 32768])),
+                "pin: ncl2 Lab L* 100",
+            ),
+        ] {
+            add(&profile(b"Lab ", extra), true, label);
+        }
+        add(
+            &profile(b"XYZ ", (b"clrt", clrt([u16::MAX, u16::MAX, u16::MAX]))),
+            true,
+            "pin: clrt XYZ maximal",
+        );
+        for (extra, label) in [
+            (
+                (b"clrt" as &'static [u8; 4], clrt([65281, 32768, 32768])),
+                "clrt Lab L* past 100",
+            ),
+            (
+                (b"clrt", clrt([u16::MAX, 32768, 32768])),
+                "clrt Lab L* maximal",
+            ),
+            (
+                (b"clot", clrt([u16::MAX, 32768, 32768])),
+                "clot Lab L* maximal",
+            ),
+            (
+                (b"ncl2", ncl2([65281, 32768, 32768])),
+                "ncl2 Lab L* past 100",
+            ),
+        ] {
+            add(&profile(b"Lab ", extra), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC PCSLAB lightness cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof272_png_exif_ink_set_values() {
+        // InkSet (0x014C, beside ExtraSamples) is a
+        // main-IFD SHORT stating the ink set: 1
+        // (CMYK) or 2 (not CMYK). No other value,
+        // form, or IFD states it; it previously
+        // passed as an unknown tag in any form or
+        // IFD, as JPEGProc did (proof271). Whether
+        // it requires NumberOfInks/InkNames (or they
+        // require it) stays unpinned, as does
+        // Predictor 2 over complex floating point
+        // (proof264).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let single = |e: Vec<u8>| rgb(exif(ifd(&[e], 0), &[]));
+        for value in [1u16, 2] {
+            add(
+                &single(entry(0x014C, 3, 1, sh(value))),
+                true,
+                "pin: InkSet stated value",
+            );
+        }
+        for (e, label) in [
+            (entry(0x014C, 3, 1, sh(0)), "InkSet zero"),
+            (entry(0x014C, 3, 1, sh(3)), "InkSet 3"),
+            (entry(0x014C, 3, 1, sh(u16::MAX)), "InkSet maximal"),
+            (entry(0x014C, 4, 1, 1u32.to_le_bytes()), "InkSet LONG form"),
+            (entry(0x014C, 3, 2, [1, 0, 2, 0]), "InkSet count two"),
+        ] {
+            add(&single(e), false, label);
+        }
+        // InkSet does not state in the Exif IFD: the
+        // pointer IFD0 ends at 26.
+        add(
+            &rgb(exif(
+                ifd(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())], 0),
+                &ifd(&[entry(0x014C, 3, 1, sh(1))], 0),
+            )),
+            false,
+            "InkSet in Exif IFD",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf InkSet cases wrong: {bad:?}");
     }
 }
