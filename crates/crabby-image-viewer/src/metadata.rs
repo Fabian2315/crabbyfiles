@@ -4036,22 +4036,16 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
     // kept arbitrary multi-chunk payload verbatim while
     // the reader rejected the assembly.
     let mut icc_chunks: Vec<(u8, u8, Vec<u8>)> = Vec::new();
-    let mut icc_stub = false;
     walk_jpeg_segments_pub(data, &mut |marker, seg| {
-        if marker == 0xE2 && seg.starts_with(b"ICC_PROFILE\0") {
-            if seg.len() >= 14 {
-                icc_chunks.push((seg[12], seg[13], seg[14..].to_vec()));
-            } else {
-                // 12-13-byte stub: no seq/total pair. The
-                // reader voids the whole set on one; if
-                // collection just skipped it, the keep arm
-                // below carried the stub through beside a
-                // valid set.
-                icc_stub = true;
-            }
+        if marker == 0xE2 && seg.starts_with(b"ICC_PROFILE\0") && seg.len() >= 14 {
+            icc_chunks.push((seg[12], seg[13], seg[14..].to_vec()));
         }
     });
-    let icc_set_valid = !icc_stub && {
+    // A 12-13-byte ICC stub beside a valid set is dropped
+    // by the strip arm below (proof23), so it must not void
+    // the kept set here (main's icc_stub voiding dropped the
+    // valid profile along with the stub).
+    let icc_set_valid = {
         let total = icc_chunks.first().map(|c| c.1).unwrap_or(0);
         total >= 1
             && icc_chunks.len() == total as usize
