@@ -647,11 +647,20 @@ pub fn encode_frame(message: &Json) -> Vec<u8> {
 #[derive(Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    /// Resume offset for the header-terminator search in
+    /// the current partial frame (proof22: rescanning the
+    /// partial header from byte 0 on every chunk made a
+    /// trickled header quadratic).
+    scan: usize,
+    /// Parsed `(body_start, content_length)` for the
+    /// current frame once its header is complete, so a
+    /// trickled body does not re-parse the header either.
+    header: Option<(usize, usize)>,
 }
 
 impl FrameDecoder {
     pub fn new() -> FrameDecoder {
-        FrameDecoder { buf: Vec::new() }
+        FrameDecoder::default()
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<Json>, String> {
@@ -663,66 +672,133 @@ impl FrameDecoder {
         // frames. On error the stream is desynchronised, so
         // the buffer is dropped rather than re-reported.
         let mut offset = 0usize;
-        let result = (|| -> Result<(), String> {
-            loop {
-                let available = &self.buf[offset..];
-                // Only the first 64 KiB can be a header; do not
-                // rescan a whole buffered body per chunk.
-                let search = &available[..available.len().min(64 * 1024 + 4)];
-                let Some(header_end) = find_header_end(search) else {
-                    if available.len() > 64 * 1024 {
-                        return Err("LSP header exceeds 64 KiB without terminator".into());
-                    }
-                    break;
-                };
-                let header = std::str::from_utf8(&available[..header_end])
-                    .map_err(|_| "LSP header is not UTF-8")?;
-                let mut content_length: Option<usize> = None;
-                for line in header.split("\r\n") {
-                    if line.is_empty() {
-                        continue;
-                    }
-                    let Some((name, value)) = line.split_once(':') else {
-                        return Err("malformed LSP header line".into());
-                    };
-                    if name.trim().eq_ignore_ascii_case("content-length") {
-                        if content_length.is_some() {
-                            return Err("duplicate Content-Length header".into());
-                        }
-                        let value = value.trim();
-                        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                            return Err("bad Content-Length header".into());
-                        }
-                        content_length = Some(
-                            value
-                                .parse::<usize>()
-                                .map_err(|_| "bad Content-Length header")?,
-                        );
-                    }
-                    // Content-Type and anything else: ignored per spec.
-                }
-                let len = content_length.ok_or("missing Content-Length header")?;
-                if len > MAX_MESSAGE_BYTES {
-                    return Err(format!("LSP message of {len} bytes exceeds cap"));
-                }
-                let body_start = header_end + 4;
-                if available.len() < body_start + len {
-                    break; // wait for the rest of the body
-                }
-                let body = std::str::from_utf8(&available[body_start..body_start + len])
-                    .map_err(|_| "LSP message body is not UTF-8")?;
-                messages.push(Json::parse(body)?);
-                offset += body_start + len;
+        let mut outcome: Result<(), String> = Ok(());
+        'frames: loop {
+            let available_len = self.buf.len() - offset;
+            if available_len == 0 {
+                self.scan = 0;
+                self.header = None;
+                break;
             }
-            Ok(())
-        })();
-        match result {
+            let (body_start, len) = match (offset, self.header) {
+                (0, Some(cached)) => cached,
+                _ => {
+                    // Only the first 64 KiB can be a header; do
+                    // not rescan a whole buffered body per chunk,
+                    // and resume where the last search stopped
+                    // (minus the 3 bytes a terminator could
+                    // span).
+                    let search_start = if offset == 0 {
+                        self.scan.min(available_len)
+                    } else {
+                        0
+                    };
+                    let search_end = available_len.min(64 * 1024 + 4);
+                    let found = if search_start < search_end {
+                        find_header_end(&self.buf[offset + search_start..offset + search_end])
+                            .map(|i| search_start + i)
+                    } else {
+                        None
+                    };
+                    let Some(header_end) = found else {
+                        if available_len > 64 * 1024 {
+                            outcome = Err("LSP header exceeds 64 KiB without terminator".into());
+                        } else {
+                            self.scan = available_len.saturating_sub(3);
+                            self.header = None;
+                        }
+                        break 'frames;
+                    };
+                    let header = match std::str::from_utf8(&self.buf[offset..offset + header_end]) {
+                        Ok(header) => header.to_string(),
+                        Err(_) => {
+                            outcome = Err("LSP header is not UTF-8".into());
+                            break 'frames;
+                        }
+                    };
+                    let mut content_length: Option<usize> = None;
+                    let mut malformed: Option<String> = None;
+                    for line in header.split("\r\n") {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let Some((name, value)) = line.split_once(':') else {
+                            malformed = Some("malformed LSP header line".into());
+                            break;
+                        };
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            if content_length.is_some() {
+                                malformed = Some("duplicate Content-Length header".into());
+                                break;
+                            }
+                            let value = value.trim();
+                            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                                malformed = Some("bad Content-Length header".into());
+                                break;
+                            }
+                            match value.parse::<usize>() {
+                                Ok(parsed) => content_length = Some(parsed),
+                                Err(_) => {
+                                    malformed = Some("bad Content-Length header".into());
+                                    break;
+                                }
+                            }
+                        }
+                        // Content-Type and anything else: ignored per spec.
+                    }
+                    if let Some(e) = malformed {
+                        outcome = Err(e);
+                        break 'frames;
+                    }
+                    let Some(len) = content_length else {
+                        outcome = Err("missing Content-Length header".into());
+                        break 'frames;
+                    };
+                    if len > MAX_MESSAGE_BYTES {
+                        outcome = Err(format!("LSP message of {len} bytes exceeds cap"));
+                        break 'frames;
+                    }
+                    (header_end + 4, len)
+                }
+            };
+            if available_len < body_start + len {
+                // Wait for the rest of the body; cache the
+                // parsed header for the next chunk. The
+                // values are frame-relative, so they stay
+                // correct after the drain below.
+                self.header = Some((body_start, len));
+                self.scan = 0;
+                break;
+            }
+            let body = match std::str::from_utf8(
+                &self.buf[offset + body_start..offset + body_start + len],
+            ) {
+                Ok(body) => body.to_string(),
+                Err(_) => {
+                    outcome = Err("LSP message body is not UTF-8".into());
+                    break;
+                }
+            };
+            match Json::parse(&body) {
+                Ok(message) => messages.push(message),
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
+            }
+            offset += body_start + len;
+            self.header = None;
+            self.scan = 0;
+        }
+        match outcome {
             Ok(()) => {
                 self.buf.drain(..offset);
                 Ok(messages)
             }
             Err(e) => {
                 self.buf.clear();
+                self.scan = 0;
+                self.header = None;
                 Err(e)
             }
         }
@@ -2580,23 +2656,39 @@ impl LspClient {
     }
 
     fn handle(&mut self, message: Json) -> Option<LspEvent> {
-        let id = message.get("id").and_then(Json::as_i64);
+        let numeric_id = message.get("id").and_then(Json::as_i64);
+        // String ids are spec-legal for server-to-client
+        // requests (proof22): classifying them as
+        // notifications left the request unanswered and
+        // hung the server. Our own requests use numeric
+        // ids, so responses stay numeric-only.
+        let request_id = match message.get("id") {
+            Some(id @ Json::Str(_)) => Some(id.clone()),
+            Some(_) => numeric_id.map(|id| Json::Num(id as f64)),
+            None => None,
+        };
         let method = message
             .get("method")
             .and_then(Json::as_str)
             .map(str::to_string);
-        match (id, method) {
+        match (numeric_id, request_id, method) {
             // Response to one of our requests. Unsolicited or
             // duplicate responses are dropped, not stored
             // forever keyed by an id the server invented.
-            (Some(id), None) => {
+            (Some(id), _, None) => {
                 if self.pending.remove(&id).is_none() {
                     return None;
                 }
                 let result = match message.get("error") {
-                    None | Some(Json::Null) => {
-                        Ok(message.get("result").cloned().unwrap_or(Json::Null))
-                    }
+                    None | Some(Json::Null) => match message.get("result") {
+                        Some(result) => Ok(result.clone()),
+                        // Neither result nor error (proof22):
+                        // malformed replies resolved as
+                        // Ok(Null) and reported success.
+                        None => {
+                            Err("language server response has neither result nor error".to_string())
+                        }
+                    },
                     Some(error) => {
                         let text = error
                             .get("message")
@@ -2611,26 +2703,27 @@ impl LspClient {
                 self.responses.insert(id, result);
                 None
             }
-            // Server-to-client request: must be answered.
-            (Some(id), Some(method)) => {
+            // Server-to-client request: must be answered,
+            // echoing its id (string or numeric) verbatim.
+            (_, Some(id), Some(method)) => {
                 let params = message.get("params").cloned().unwrap_or(Json::Null);
                 self.answer_server_request(id, &method, &params);
                 None
             }
             // Notification.
-            (None, Some(method)) => {
+            (_, None, Some(method)) => {
                 let params = message.get("params").cloned().unwrap_or(Json::Null);
                 self.handle_notification(&method, &params)
             }
-            (None, None) => None,
+            _ => None,
         }
     }
 
-    fn answer_server_request(&mut self, id: i64, method: &str, params: &Json) {
+    fn answer_server_request(&mut self, id: Json, method: &str, params: &Json) {
         let reply = |client: &mut LspClient, mut body: Json| {
             let mut fields = vec![
                 ("jsonrpc".to_string(), Json::Str("2.0".into())),
-                ("id".to_string(), Json::Num(id as f64)),
+                ("id".to_string(), id.clone()),
             ];
             if let Json::Object(extra) = &mut body {
                 fields.append(extra);
@@ -2796,6 +2889,14 @@ impl LspClient {
                 if !self.diagnostics.contains_key(uri) && self.diagnostics.len() >= 512 {
                     return None;
                 }
+                // Malformed publish (proof22): a missing or
+                // non-array diagnostics field cleared stored
+                // diagnostics, a false all-clear. Only an
+                // explicit array (possibly empty) replaces.
+                let Some(items) = params.get("diagnostics").and_then(Json::as_array) else {
+                    return None;
+                };
+                let items: Vec<Json> = items.to_vec();
                 let uri = uri.to_string();
                 // Aggregate budgets across all URIs: per-URI
                 // caps alone (512 URIs x 4096 diagnostics x
@@ -2814,7 +2915,7 @@ impl LspClient {
                     }
                 }
                 let mut diags: Vec<Diagnostic> = Vec::new();
-                if let Some(items) = params.get("diagnostics").and_then(Json::as_array) {
+                {
                     for diag in items.iter().filter_map(Diagnostic::from_json) {
                         if diags.len() >= 4096
                             || total_count + diags.len() >= MAX_TOTAL_DIAGNOSTICS
@@ -5965,7 +6066,7 @@ mod proof_tests {
         let mut client = LspClient::from_transport(Box::new(Shared(sink.clone())), rx);
         let items = Json::Array(vec![Json::Null; 5000]);
         client.answer_server_request(
-            3,
+            Json::Num(3.0),
             "workspace/configuration",
             &Json::obj(vec![("items", items)]),
         );

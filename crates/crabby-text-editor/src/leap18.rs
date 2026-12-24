@@ -138,15 +138,29 @@ struct TomlParser<'a> {
     /// every assignment under a long header re-join and
     /// re-hash the whole header, and stored a full copy of
     /// it per frozen key).
-    explicit: HashSet<usize>,
+    /// Each entry carries an epoch stamp: the generations
+    /// of the array-of-tables ancestors it was recorded
+    /// under. Appending a `[[header]]` element bumps that
+    /// header's epoch, which lazily invalidates every
+    /// entry recorded under the previous element
+    /// (proof22: clearing by rescanning the whole frozen
+    /// set per append was root-keys x appends, and the
+    /// explicit/table-array sets were not cleared at all,
+    /// so `[fruit.physical]` under a second `[[fruit]]`
+    /// element was refused as defined twice).
+    explicit: HashMap<usize, Vec<(usize, u64)>>,
     /// Paths that may not be extended: inline tables, values,
     /// static arrays and everything inside them.
-    frozen: HashSet<usize>,
-    /// Paths that are arrays of tables (`[[header]]`).
-    table_arrays: HashSet<usize>,
+    frozen: HashMap<usize, Vec<(usize, u64)>>,
+    /// Paths that are arrays of tables (`[[header]]`) in
+    /// the current element context.
+    table_arrays: HashMap<usize, Vec<(usize, u64)>>,
+    /// Current epoch per array-of-tables path ID, bumped
+    /// on every `[[header]]` append.
+    epochs: HashMap<usize, u64>,
     /// Member index: table path ID -> key -> member position
     /// (proof17 duplicate/navigation scans).
-    member_index: HashMap<usize, HashMap<String, usize>>,
+    member_index: HashMap<usize, MemberEntry>,
     /// Interned paths: parent ID -> segment -> path ID.
     /// Root is ID 0.
     path_children: HashMap<usize, HashMap<String, usize>>,
@@ -182,15 +196,12 @@ fn child_path_id(
     id
 }
 
-/// True when `id` is strictly below `ancestor`.
-fn is_descendant_path(parents: &[usize], mut id: usize, ancestor: usize) -> bool {
-    while id != 0 {
-        id = parents[id];
-        if id == ancestor {
-            return true;
-        }
-    }
-    false
+/// Member index entry with its epoch stamp (see
+/// `TomlParser::explicit`).
+#[derive(Default)]
+struct MemberEntry {
+    stamp: Vec<(usize, u64)>,
+    members: HashMap<String, usize>,
 }
 impl<'a> TomlParser<'a> {
     fn err(&self, message: impl Into<String>) -> Leap18Error {
@@ -460,7 +471,7 @@ impl<'a> TomlParser<'a> {
     fn parse_inline_table(&mut self, depth: usize) -> Res<JsonValue> {
         self.pos += 1; // {
         let mut table = JsonValue::Object(Vec::new());
-        let mut index: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+        let mut index: HashMap<usize, MemberEntry> = HashMap::new();
         let mut children: HashMap<usize, HashMap<String, usize>> = HashMap::new();
         let mut parents: Vec<usize> = vec![0];
         self.skip_ws();
@@ -517,7 +528,7 @@ fn insert_dotted(
     table: &mut JsonValue,
     key: &[String],
     value: JsonValue,
-    index: &mut HashMap<usize, HashMap<String, usize>>,
+    index: &mut HashMap<usize, MemberEntry>,
     children: &mut HashMap<usize, HashMap<String, usize>>,
     parents: &mut Vec<usize>,
     base_id: usize,
@@ -525,7 +536,10 @@ fn insert_dotted(
     let mut cur = table;
     let mut parent_id = base_id;
     for (i, segment) in key.iter().enumerate() {
-        let existing = index.get(&parent_id).and_then(|m| m.get(segment)).copied();
+        let existing = index
+            .get(&parent_id)
+            .and_then(|entry| entry.members.get(segment))
+            .copied();
         if i + 1 == key.len() {
             if existing.is_some() {
                 return Err(err(format!("duplicate key {segment:?}")));
@@ -534,6 +548,7 @@ fn insert_dotted(
             index
                 .entry(parent_id)
                 .or_default()
+                .members
                 .insert(segment.clone(), pos);
             return Ok(());
         }
@@ -544,6 +559,7 @@ fn insert_dotted(
                 index
                     .entry(parent_id)
                     .or_default()
+                    .members
                     .insert(segment.clone(), pos);
                 pos
             }
@@ -682,9 +698,10 @@ pub fn parse_toml(text: &str) -> Res<JsonValue> {
         text,
         pos: 0,
         nodes: 0,
-        explicit: HashSet::new(),
-        frozen: HashSet::new(),
-        table_arrays: HashSet::new(),
+        explicit: HashMap::new(),
+        frozen: HashMap::new(),
+        table_arrays: HashMap::new(),
+        epochs: HashMap::new(),
         member_index: HashMap::new(),
         path_children: HashMap::new(),
         path_parents: vec![0],
@@ -744,9 +761,94 @@ impl<'a> TomlParser<'a> {
         }
         ids
     }
+    /// True when every stamped epoch is still current.
+    fn stamp_current(&self, stamp: &[(usize, u64)]) -> bool {
+        stamp
+            .iter()
+            .all(|(id, epoch)| self.epochs.get(id) == Some(epoch))
+    }
+    /// Epoch stamp for an entry recorded at `id`: the
+    /// generations of the array-of-tables ancestors that
+    /// are valid in the current element context (a stale
+    /// nested array from a previous element must not be
+    /// stamped, or redeclaring it would invalidate
+    /// unrelated entries). `include_self` for entries
+    /// belonging to the last element of `id` itself
+    /// (the member index).
+    fn stamp_for(&self, id: usize, include_self: bool) -> Vec<(usize, u64)> {
+        let mut stamp = Vec::new();
+        let mut cur = if include_self {
+            id
+        } else {
+            self.path_parents[id]
+        };
+        loop {
+            if cur == 0 {
+                break;
+            }
+            if let Some(entry_stamp) = self.table_arrays.get(&cur) {
+                if self.stamp_current(entry_stamp) {
+                    stamp.push((cur, self.epochs.get(&cur).copied().unwrap_or(0)));
+                }
+            }
+            cur = self.path_parents[cur];
+        }
+        stamp
+    }
+    fn frozen_valid(&self, id: usize) -> bool {
+        self.frozen
+            .get(&id)
+            .is_some_and(|stamp| self.stamp_current(stamp))
+    }
+    fn explicit_valid(&self, id: usize) -> bool {
+        self.explicit
+            .get(&id)
+            .is_some_and(|stamp| self.stamp_current(stamp))
+    }
+    fn table_array_valid(&self, id: usize) -> bool {
+        self.table_arrays
+            .get(&id)
+            .is_some_and(|stamp| self.stamp_current(stamp))
+    }
+    /// Member position of `segment` under `parent_id` in
+    /// the current element, dropping a stale entry left
+    /// by a previous array element.
+    fn member_pos(&mut self, parent_id: usize, segment: &str) -> Option<usize> {
+        let stale = self
+            .member_index
+            .get(&parent_id)
+            .is_some_and(|entry| !self.stamp_current(&entry.stamp));
+        if stale {
+            self.member_index.remove(&parent_id);
+            return None;
+        }
+        self.member_index
+            .get(&parent_id)
+            .and_then(|entry| entry.members.get(segment))
+            .copied()
+    }
+    fn member_insert(&mut self, parent_id: usize, segment: String, pos: usize) {
+        let stale = self
+            .member_index
+            .get(&parent_id)
+            .is_some_and(|entry| !self.stamp_current(&entry.stamp));
+        if stale {
+            self.member_index.remove(&parent_id);
+        }
+        let stamp = self.stamp_for(parent_id, true);
+        self.member_index
+            .entry(parent_id)
+            .or_insert_with(|| MemberEntry {
+                stamp,
+                members: HashMap::new(),
+            })
+            .members
+            .insert(segment, pos);
+    }
     fn is_frozen_ids(&self, ids: &[usize]) -> bool {
-        // Frozen if the path or any ancestor was assigned.
-        ids[1..].iter().any(|id| self.frozen.contains(id))
+        // Frozen if the path or any ancestor was assigned
+        // in the current element context.
+        ids[1..].iter().any(|id| self.frozen_valid(*id))
     }
     /// Navigate to the table at `path`, creating implicit
     /// intermediate tables. Returns a mutable reference.
@@ -776,12 +878,8 @@ impl<'a> TomlParser<'a> {
         let mut cur = root;
         for (i, segment) in path.iter().enumerate() {
             let parent_id = ids[i];
-            let existing = self
-                .member_index
-                .get(&parent_id)
-                .and_then(|m| m.get(segment))
-                .copied();
-            if self.table_arrays.contains(&ids[i + 1]) {
+            let existing = self.member_pos(parent_id, segment);
+            if self.table_array_valid(ids[i + 1]) {
                 let pos = existing.ok_or_else(|| self.err("array of tables was replaced"))?;
                 cur = match obj_at_mut(cur, pos) {
                     Some(JsonValue::Array(items)) => items
@@ -799,10 +897,7 @@ impl<'a> TomlParser<'a> {
                     self.charge()?;
                     let pos = obj_push(cur, segment.clone(), JsonValue::Object(Vec::new()))
                         .map_err(|e| self.err(e.message))?;
-                    self.member_index
-                        .entry(parent_id)
-                        .or_default()
-                        .insert(segment.clone(), pos);
+                    self.member_insert(parent_id, segment.clone(), pos);
                     pos
                 }
             };
@@ -831,17 +926,13 @@ impl<'a> TomlParser<'a> {
         }
         let key_id = *ids.last().expect("non-empty header");
         if array_table {
-            if self.explicit.contains(&key_id) {
+            if self.explicit_valid(key_id) {
                 return Err(self.err("table already defined; cannot become an array"));
             }
             let (last, parent_path) = header.split_last().expect("non-empty header");
             let parent_id = ids[header.len() - 1];
             let parent = self.navigate(root, parent_path)?;
-            let existing = self
-                .member_index
-                .get(&parent_id)
-                .and_then(|m| m.get(last))
-                .copied();
+            let existing = self.member_pos(parent_id, last);
             match existing {
                 None => {
                     self.charge()?;
@@ -851,14 +942,11 @@ impl<'a> TomlParser<'a> {
                         JsonValue::Array(vec![JsonValue::Object(Vec::new())]),
                     )
                     .map_err(|e| self.err(e.message))?;
-                    self.member_index
-                        .entry(parent_id)
-                        .or_default()
-                        .insert(last.clone(), pos);
+                    self.member_insert(parent_id, last.clone(), pos);
                 }
                 Some(pos) => match obj_at_mut(parent, pos) {
                     Some(JsonValue::Array(items)) => {
-                        if !self.table_arrays.contains(&key_id) {
+                        if !self.table_array_valid(key_id) {
                             return Err(self.err("static array cannot become an array of tables"));
                         }
                         self.charge()?;
@@ -867,23 +955,23 @@ impl<'a> TomlParser<'a> {
                     _ => return Err(self.err("key already holds a non-array value")),
                 },
             }
-            // New array element: frozen paths and the member
-            // index below it start fresh.
-            let parents = &self.path_parents;
-            self.frozen
-                .retain(|&f| !is_descendant_path(parents, f, key_id));
-            self.member_index.retain(|&path_id, _| {
-                path_id != key_id && !is_descendant_path(parents, path_id, key_id)
-            });
-            self.table_arrays.insert(key_id);
+            // New array element (proof22): bump the epoch
+            // so frozen/explicit/table-array/member entries
+            // recorded under the previous element go stale
+            // lazily, instead of rescanning those sets.
+            let stamp = self.stamp_for(key_id, false);
+            *self.epochs.entry(key_id).or_insert(0) += 1;
+            self.table_arrays.insert(key_id, stamp);
             return Ok(());
         }
-        if self.table_arrays.contains(&key_id) {
+        if self.table_array_valid(key_id) {
             return Err(self.err("array of tables cannot be redefined as a table"));
         }
-        if !self.explicit.insert(key_id) {
+        if self.explicit_valid(key_id) {
             return Err(self.err("table defined twice"));
         }
+        let stamp = self.stamp_for(key_id, false);
+        self.explicit.insert(key_id, stamp);
         self.navigate(root, header)?;
         Ok(())
     }
@@ -900,6 +988,7 @@ impl<'a> TomlParser<'a> {
         let base_id = self.cached_ids[current.len()];
         // Dotted-key intermediates are frozen once defined.
         let mut parent = base_id;
+        let mut parent_ids = vec![base_id];
         for segment in &key[..key.len().saturating_sub(1)] {
             parent = child_path_id(
                 &mut self.path_children,
@@ -907,8 +996,22 @@ impl<'a> TomlParser<'a> {
                 parent,
                 segment,
             );
-            if self.frozen.contains(&parent) {
+            if self.frozen_valid(parent) {
                 return Err(self.err("dotted-key table cannot be extended"));
+            }
+            parent_ids.push(parent);
+        }
+        // Drop stale member entries (previous array
+        // element) along the key path before the duplicate
+        // check in insert_dotted; entries it creates are
+        // stamped below.
+        for &parent_id in &parent_ids {
+            let stale = self
+                .member_index
+                .get(&parent_id)
+                .is_some_and(|entry| !self.stamp_current(&entry.stamp));
+            if stale {
+                self.member_index.remove(&parent_id);
             }
         }
         insert_dotted(
@@ -921,6 +1024,12 @@ impl<'a> TomlParser<'a> {
             base_id,
         )
         .map_err(|e| self.err(e.message))?;
+        for &parent_id in &parent_ids {
+            let stamp = self.stamp_for(parent_id, true);
+            if let Some(entry) = self.member_index.get_mut(&parent_id) {
+                entry.stamp = stamp;
+            }
+        }
         // Everything assigned by key=value is frozen: later
         // headers/dotted keys may not extend it.
         let mut parent = base_id;
@@ -931,7 +1040,8 @@ impl<'a> TomlParser<'a> {
                 parent,
                 segment,
             );
-            self.frozen.insert(parent);
+            let stamp = self.stamp_for(parent, false);
+            self.frozen.insert(parent, stamp);
         }
         Ok(())
     }

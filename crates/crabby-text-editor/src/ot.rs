@@ -21,6 +21,11 @@
 //! are errors, never panics.
 
 pub const MAX_COMPONENTS: usize = 10_000;
+/// Cap on author length in chars. `build` refuses past
+/// it instead of silently truncating (proof22: distinct
+/// authors sharing a 128-char prefix collided), and
+/// `validate` refuses a forged over-cap author.
+pub const MAX_AUTHOR_CHARS: usize = 128;
 pub const MAX_INSERT_CHARS: usize = 1_000_000;
 pub const MAX_DOC_CHARS: usize = 2_000_000;
 
@@ -110,7 +115,12 @@ impl OpBuilder {
             (Some(Component::Retain(_)), Component::Retain(_))
                 | (Some(Component::Delete(_)), Component::Delete(_))
                 | (Some(Component::Insert(_)), Component::Insert(_))
-        );
+        ) || (matches!(c, Component::Insert(_))
+            && matches!(self.components.last(), Some(Component::Delete(_)))
+            && matches!(
+                self.components.get(self.components.len().wrapping_sub(2)),
+                Some(Component::Insert(_))
+            ));
         if self.components.len() >= MAX_COMPONENTS && !merges {
             self.fail("too many components");
             return;
@@ -127,12 +137,23 @@ impl OpBuilder {
             }
             // Canonical order: insert before delete at same position.
             (Some(Component::Delete(_)), Component::Insert(_)) => {
+                // Insert/delete/insert (proof22): merge into
+                // the insert before the delete instead of
+                // emitting a second insert component, so a
+                // canonical two-component op does not hit
+                // the component cap.
+                if let Component::Insert(text) = &c {
+                    let n = self.components.len();
+                    if n >= 2 {
+                        if let Component::Insert(prev) = &mut self.components[n - 2] {
+                            prev.push_str(text);
+                            return;
+                        }
+                    }
+                }
                 let del = self.components.pop();
                 self.components.push(c);
                 if let Some(d) = del {
-                    // Re-merge with a following delete if present later;
-                    // simply append — a later delete merges via last_mut
-                    // only if this stays last, which it does.
                     self.components.push(d);
                 }
             }
@@ -191,11 +212,14 @@ impl OpBuilder {
         if let Some(e) = self.error {
             return Err(e);
         }
+        if author.chars().count() > MAX_AUTHOR_CHARS {
+            return Err("author too long".to_string());
+        }
         Ok(Operation {
             components: self.components,
             base_len: self.base_len,
             target_len: self.target_len,
-            author: author.chars().take(128).collect(),
+            author: author.to_string(),
             seq,
         })
     }
@@ -265,6 +289,9 @@ impl Operation {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.author.chars().count() > MAX_AUTHOR_CHARS {
+            return Err("author too long".to_string());
+        }
         if self.components.len() > MAX_COMPONENTS {
             return Err("too many components".to_string());
         }
