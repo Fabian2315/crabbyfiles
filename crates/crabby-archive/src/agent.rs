@@ -215,7 +215,13 @@ fn sensitive_name(name: &str) -> bool {
             continue;
         }
         at_component_start = c == '/';
-        normalized.push(if c == '\u{ff0e}' { '.' } else { c });
+        normalized.push(match c {
+            '\u{ff0e}' => '.',
+            '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + 'A' as u32).unwrap_or(c),
+            '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + 'a' as u32).unwrap_or(c),
+            '\u{ff10}'..='\u{ff19}' => char::from_u32(c as u32 - 0xff10 + '0' as u32).unwrap_or(c),
+            _ => c,
+        });
     }
     let name = normalized.trim_end_matches(unicode_space);
     let stripped: String = name
@@ -273,7 +279,9 @@ fn sensitive_component(rel: &Path) -> Option<String> {
     // spellings other toolchains normalize: judge the
     // components they spell, not the whole string.
     let text = rel.to_string_lossy();
-    let normalized = text.replace(['\u{ff0f}', '\u{ff3c}'], "/");
+    let normalized = text
+        .replace(['\u{ff0f}', '\u{ff3c}'], "/")
+        .replace('\\', "/");
     normalized
         .split('/')
         .find(|name| sensitive_name(name))

@@ -225,7 +225,7 @@ fn ar_member13(name: &[u8], data: &[u8]) -> Vec<u8> {
 }
 fn cpio_entry13(name: &str, mode: u32, data: &[u8], mutate: &dyn Fn(&mut [u32; 13])) -> Vec<u8> {
     let mut fields = [
-        1u32,
+        if name == "TRAILER!!!" { 0 } else { 1 },
         mode,
         0,
         0,

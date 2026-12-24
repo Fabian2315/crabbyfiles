@@ -182,7 +182,8 @@ fn ar_member11(name: &[u8], data: &[u8]) -> Vec<u8> {
 
 fn cpio_entry11(name: &str, mode: u32, rdevmajor: u32, data: &[u8]) -> Vec<u8> {
     let fields = [
-        1u32,
+        // Plain trailer carries ino 0 (proof19).
+        if name == "TRAILER!!!" { 0 } else { 1 },
         mode,
         0,
         0,

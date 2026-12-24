@@ -258,15 +258,17 @@ pub fn find_name_collisions<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut seen: HashSet<&str> = HashSet::new();
     for name in names {
-        let key = name.trim_end_matches('/');
         // Exact repeats are duplicates, not collisions:
         // folding/cloning a 4 KB name per repeat was the
-        // deep-name quadratic.
-        if !seen.insert(key) {
+        // deep-name quadratic. The repeat key is the raw
+        // spelling: trimming the slash first made `a` and
+        // `a/` (one destination, two spellings) vanish
+        // instead of colliding.
+        if !seen.insert(name) {
             continue;
         }
-        let fold = windows_fold(key);
-        groups.entry(fold).or_default().push(key.to_string());
+        let fold = windows_fold(name.trim_end_matches('/'));
+        groups.entry(fold).or_default().push(name.to_string());
     }
     groups
         .into_iter()
@@ -933,9 +935,10 @@ fn judge_extra_singletons(
     where_: &str,
     f: &mut Findings,
 ) {
-    const SINGLETONS: [u16; 19] = [
+    const SINGLETONS: [u16; 25] = [
         0x5455, 0x000a, 0x7075, 0x6375, 0x7875, 0x7855, 0x756e, 0x000d, 0x5855, 0x2605, 0x554e,
-        0x0017, 0x0014, 0x0015, 0x0016, 0x0019, 0x0021, 0x0022, 0x0023,
+        0x0017, 0x0014, 0x0015, 0x0016, 0x0019, 0x0021, 0x0022, 0x0023, 0x4453, 0x000f, 0x0018,
+        0x0020, 0x2705, 0x2805,
     ];
     // Set membership, not a linear scan per tag, and a
     // capped display name: formatting a 60 KB name into
@@ -1400,7 +1403,8 @@ fn judge_extra_singletons(
                     ),
                 );
             }
-            0x0014 | 0x0015 | 0x0016 | 0x0019 | 0x0021 | 0x0022 | 0x0023 => {
+            0x0014 | 0x0015 | 0x0016 | 0x0019 | 0x0021 | 0x0022 | 0x0023 | 0x4453 | 0x000f
+            | 0x0018 | 0x0020 => {
                 // Certificate/policy extras (PKCS#7, X.509,
                 // policy, record-hash families): a signature
                 // claim this audit does not verify must not
@@ -1408,11 +1412,11 @@ fn judge_extra_singletons(
                 f.warning(
                     "zip.security-extra",
                     format!(
-                        "entry {name:?} {where_} carries a certificate/policy extra ({tag:#06x}); the signature claim is not verified here"
+                        "entry {name:?} {where_} carries a certificate/policy/security extra ({tag:#06x}); the claim is not verified here"
                     ),
                 );
             }
-            0x2605 | 0x554e => {
+            0x2605 | 0x554e | 0x2705 | 0x2805 => {
                 // Alternate-filename extras (ZipIt Macintosh,
                 // Xceed Unicode): readers honouring them use
                 // a name the directory never shows — the
@@ -2417,7 +2421,7 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                         for tag in [
                             0x5455u16, 0x000a, 0x7875, 0x7855, 0x756e, 0x000d, 0x6375, 0x7075,
                             0x5855, 0x2605, 0x554e, 0x0017, 0x0014, 0x0015, 0x0016, 0x0019, 0x0021,
-                            0x0022, 0x0023,
+                            0x0022, 0x0023, 0x4453, 0x000f, 0x0018, 0x0020, 0x2705, 0x2805,
                         ] {
                             let central = bodies(extra, tag);
                             let local_b = bodies(local_extra, tag);
@@ -2469,6 +2473,12 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                                     | 0x0021
                                     | 0x0022
                                     | 0x0023
+                                    | 0x4453
+                                    | 0x000f
+                                    | 0x0018
+                                    | 0x0020
+                                    | 0x2705
+                                    | 0x2805
                             ) && central.is_empty() != local_b.is_empty()
                             {
                                 f.warning(
@@ -3164,8 +3174,14 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
     // for the next entry (x) or every following entry (g):
     // header-owner judging must not fire on a superseded
     // header identity.
-    let mut pending_owner_override = false;
-    let mut global_owner_override = false;
+    // (uname, gname, uid, gid) claims from pax headers,
+    // judged against the following entry's effective
+    // identity: a name claim in the override beside an id
+    // claim in the entry header (or vice versa) is the
+    // same owner split as both in one header.
+    type OwnerClaims = (Option<String>, Option<String>, Option<u64>, Option<u64>);
+    let mut pending_owner: OwnerClaims = (None, None, None, None);
+    let mut global_owner: OwnerClaims = (None, None, None, None);
     let mut names: Vec<String> = Vec::new();
     let mut name_kinds: Vec<(String, bool)> = Vec::new();
     let mut aggregate: Option<u64> = Some(0);
@@ -3394,6 +3410,25 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                 format!("{prefix}/{name}")
             }
         };
+        // Base-256 encoding for a value that fits the
+        // field's octal capacity: readers split on signed
+        // vs unsigned and on which fields may use it.
+        for (field, what, octal_max) in [
+            (&block[100..108], "mode", 0o7_777_777u64),
+            (&block[108..116], "uid", 0o7_777_777),
+            (&block[116..124], "gid", 0o7_777_777),
+            (&block[124..136], "size", 0o77_777_777_777),
+            (&block[136..148], "mtime", 0o77_777_777_777),
+        ] {
+            if field[0] & 0x80 != 0 && tar_octal(field).is_some_and(|v| v <= octal_max) {
+                f.warning(
+                    "tar.base256-small-field",
+                    format!(
+                        "header at {pos} {what} field uses base-256 for a value that fits octal; readers split on the encoding"
+                    ),
+                );
+            }
+        }
         // Non-zero bytes after a fixed field's NUL
         // terminator: C readers stop at the NUL, fixed-width
         // readers see a second value smuggled in the same
@@ -3515,16 +3550,18 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
             // extract the override header itself under its
             // name/prefix/linkname, so those fields are
             // judged like a regular entry's.
-            if is_override {
+            // Volume headers too: their name/linkname are
+            // archive identity other readers surface.
+            if is_override || typeflag == b'V' {
                 match classify_entry_name(&header_name) {
                     NameClass::Unsafe(why) => f.refusal(
                         "tar.override-identity",
-                        format!("override header at {pos} name {header_name:?}: {why}"),
+                        format!("override/volume header at {pos} name {header_name:?}: {why}"),
                     ),
                     NameClass::WindowsHostile(why) => f.warning(
                         "tar.override-identity",
                         format!(
-                            "override header at {pos} name {header_name:?} is Windows-hostile: {why}"
+                            "override/volume header at {pos} name {header_name:?} is Windows-hostile: {why}"
                         ),
                     ),
                     NameClass::Safe => {}
@@ -3534,7 +3571,7 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                     f.warning(
                         "tar.override-identity",
                         format!(
-                            "override header at {pos} carries link target {linkname:?} on a non-link header"
+                            "override/volume header at {pos} carries link target {linkname:?} on a non-link header"
                         ),
                     );
                 }
@@ -3739,6 +3776,8 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                             || key == "SCHILY.fflags"
                             || key == "SCHILY.ino"
                             || key == "SCHILY.nlink"
+                            || key == "SCHILY.dev"
+                            || key == "SCHILY.dir"
                             || key.starts_with("LIBARCHIVE.xattr.")
                             || key == "LIBARCHIVE.creationtime"
                         {
@@ -3875,11 +3914,14 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                             }
                         }
                     }
-                    let owner_override = ["uname", "gname", "uid", "gid"]
-                        .iter()
-                        .any(|key| records.contains_key(*key));
+                    let owner_claims: OwnerClaims = (
+                        records.get("uname").cloned(),
+                        records.get("gname").cloned(),
+                        records.get("uid").and_then(|v| pax_u64(v)),
+                        records.get("gid").and_then(|v| pax_u64(v)),
+                    );
                     if typeflag == b'x' {
-                        pending_owner_override = owner_override;
+                        pending_owner = owner_claims;
                         // Replacement x clears the prior pax
                         // set whole; stale size/name slots
                         // walked/judged by overrides core
@@ -3890,7 +3932,7 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                         pending_pax_size = size;
                         pending_sparse_realsize = sparse;
                     } else {
-                        global_owner_override = owner_override;
+                        global_owner = owner_claims;
                         global_name = cap_override(name.take(), &mut f);
                         global_link = cap_override(link.take(), &mut f);
                         global_pax_size = size;
@@ -4123,29 +4165,44 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                 // uid is resolved to 0 by owner-name-lookup
                 // extractors, unless a pax owner override
                 // supersedes the header identity.
-                if block[257..263].starts_with(b"ustar")
-                    && typeflag != b'S'
-                    && !pending_owner_override
-                    && !global_owner_override
-                {
-                    for (field, id_field, what) in [
-                        (&block[265..297], &block[108..116], "uname"),
-                        (&block[297..329], &block[116..124], "gname"),
+                if block[257..263].starts_with(b"ustar") && typeflag != b'S' {
+                    // Effective identity: pax claim wins per
+                    // field, header fills the rest. Judge
+                    // the split shapes (name and id from
+                    // different headers) and the plain
+                    // header shape; both-in-pax was judged
+                    // in the pax arm.
+                    for (idx, field, id_field, what) in [
+                        (0usize, &block[265..297], &block[108..116], "uname"),
+                        (1, &block[297..329], &block[116..124], "gname"),
                     ] {
-                        let owner = tar_cstr(field);
+                        let pax_name = if idx == 0 {
+                            pending_owner.0.clone().or_else(|| global_owner.0.clone())
+                        } else {
+                            pending_owner.1.clone().or_else(|| global_owner.1.clone())
+                        };
+                        let pax_id = if idx == 0 {
+                            pending_owner.2.or(global_owner.2)
+                        } else {
+                            pending_owner.3.or(global_owner.3)
+                        };
+                        let name_from_pax = pax_name.is_some();
+                        let owner = pax_name.unwrap_or_else(|| tar_cstr(field));
+                        let id = pax_id.or_else(|| tar_octal(id_field));
                         if matches!(owner.as_str(), "root" | "wheel")
-                            && tar_octal(id_field).is_some_and(|v| v != 0)
+                            && id.is_some_and(|v| v != 0)
+                            && !(name_from_pax && pax_id.is_some())
                         {
                             f.warning(
                                 "tar.owner-mismatch",
                                 format!(
-                                    "entry {name:?} header {what}={owner:?} beside a non-zero id; owner-name-lookup extractors resolve it to 0"
+                                    "entry {name:?} effective {what}={owner:?} beside a non-zero id; owner-name-lookup extractors resolve it to 0"
                                 ),
                             );
                         }
                     }
                 }
-                pending_owner_override = false;
+                pending_owner = (None, None, None, None);
                 if tar_octal(&block[108..116]).is_none()
                     || tar_octal(&block[116..124]).is_none()
                     || tar_octal(&block[136..148]).is_none()
@@ -4435,6 +4492,12 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
             format!("reserved flag bits set ({flags:#04x})"),
         );
     }
+    if flags & 0x01 != 0 {
+        f.warning(
+            "gzip.ftext",
+            "FTEXT flag set; text-mode readers may translate the payload".into(),
+        );
+    }
     // XFL is defined only as 0 (none), 2 (maximum), and
     // 4 (fastest); OS ids are assigned 0-18 plus 255
     // (unknown). Other values are shapes readers split
@@ -4571,6 +4634,15 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
             f.warning(
                 "gzip.name-encoding-unknown",
                 format!("{what} field is not valid UTF-8; readers decode it differently"),
+            );
+        } else if data[start..*pos].iter().any(|&b| b >= 0x80) {
+            // RFC 1952 fields are ISO-8859-1; UTF-8 bytes
+            // render as different text to spec readers.
+            f.warning(
+                "gzip.name-encoding-split",
+                format!(
+                    "{what} field carries non-ASCII bytes; ISO-8859-1 and UTF-8 readers render different text"
+                ),
             );
         }
         // Control bytes (terminal escapes, forged lines) in
@@ -5198,7 +5270,7 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
         if !matches!(
             raw_name.as_str(),
             "//" | "/" | "/SYM64/" | "__.SYMDEF" | "__.SYMDEF SORTED"
-        ) && !raw_name.starts_with('#')
+        ) && !raw_name.starts_with("#1/")
             && !raw_name.starts_with('/')
             && (raw_name.contains(' ')
                 || raw_name.chars().any(|c| c.is_control())
@@ -5898,6 +5970,9 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
     let mut hardlink_groups: HashMap<(u64, u64), (u64, u64, u64, u64, Option<u64>, bool)> =
         HashMap::new();
     let mut inodes: HashMap<u64, String> = HashMap::new();
+    // (dev key, ino) -> (first name, its nlink), for
+    // inode reuse beside a single-link claim.
+    let mut seen_inodes: HashMap<(u64, u64, u64), (String, u64)> = HashMap::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut names: Vec<String> = Vec::new();
     let mut name_kinds: Vec<(String, bool)> = Vec::new();
@@ -6023,10 +6098,11 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
                     ),
                 );
             }
-            if uid != 0 || gid != 0 || nlink != 1 || dev != 0 || rdev != 0 || mtime != 0 {
+            if uid != 0 || gid != 0 || nlink != 1 || dev != 0 || rdev != 0 || mtime != 0 || ino != 0
+            {
                 f.warning(
                     "cpio.trailer-identity",
-                    "trailer entry carries identity fields (uid/gid/nlink/dev/rdev/mtime); not a plain terminator".into(),
+                    "trailer entry carries identity fields (uid/gid/nlink/dev/rdev/mtime/ino); not a plain terminator".into(),
                 );
             }
             let mut next = data_at + filesize as usize;
@@ -6127,6 +6203,25 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
                 "cpio.folder-shaped-file",
                 format!("regular entry {name:?} is named like a folder"),
             );
+        }
+        if mode & 0o170000 == 0o100000 && ino != 0 {
+            // Sharing dev+ino is the hardlink identity
+            // shape; beside an nlink=1 claim it is inode
+            // reuse ino-keying readers alias.
+            match seen_inodes.get(&(dev, 0, ino)) {
+                Some((first, first_nlink)) if *first_nlink == 1 || nlink == 1 => {
+                    f.warning(
+                        "cpio.inode-reuse",
+                        format!(
+                            "entries {first:?} and {name:?} share dev/inode {ino} beside a single-link claim; readers split on whether they alias"
+                        ),
+                    );
+                }
+                Some(_) => {}
+                None => {
+                    seen_inodes.insert((dev, 0, ino), (name.clone(), nlink));
+                }
+            }
         }
         if nlink > 1 && mode & 0o170000 == 0o100000 && ino != 0 {
             let group = hardlink_groups.entry((dev, ino)).or_default();
@@ -6313,6 +6408,9 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut names: Vec<String> = Vec::new();
     let mut inodes: HashMap<u64, String> = HashMap::new();
+    // (dev key, ino) -> (first name, its nlink), for
+    // inode reuse beside a single-link claim.
+    let mut seen_inodes: HashMap<(u64, u64, u64), (String, u64)> = HashMap::new();
     // Hardlink groups keyed by (devMajor, devMinor, ino):
     // (members, carrier size, stored sum, claimed nlink,
     // first carrier body hash, carriers disagree). Core
@@ -6548,7 +6646,8 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
                     ),
                 );
             }
-            if field(2).unwrap_or(0) != 0
+            if field(0).unwrap_or(0) != 0
+                || field(2).unwrap_or(0) != 0
                 || field(3).unwrap_or(0) != 0
                 || nlink != 1
                 || field(5).unwrap_or(0) != 0
@@ -6557,7 +6656,7 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
             {
                 f.warning(
                     "cpio.trailer-identity",
-                    "trailer entry carries identity fields (uid/gid/nlink/mtime/dev); not a plain terminator".into(),
+                    "trailer entry carries identity fields (ino/uid/gid/nlink/mtime/dev); not a plain terminator".into(),
                 );
             }
             segment_magic = None;
@@ -6686,6 +6785,25 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
         // Hardlink sets share an inode; only the last usually
         // carries data. Name the set so a reader does not
         // mistake the empty members for empty files.
+        if mode & 0o170000 == 0o100000 && ino != 0 {
+            match seen_inodes.get(&(field(7).unwrap_or(0), field(8).unwrap_or(0), ino)) {
+                Some((first, first_nlink)) if *first_nlink == 1 || nlink == 1 => {
+                    f.warning(
+                        "cpio.inode-reuse",
+                        format!(
+                            "entries {first:?} and {name:?} share dev/inode {ino} beside a single-link claim; readers split on whether they alias"
+                        ),
+                    );
+                }
+                Some(_) => {}
+                None => {
+                    seen_inodes.insert(
+                        (field(7).unwrap_or(0), field(8).unwrap_or(0), ino),
+                        (name.clone(), nlink),
+                    );
+                }
+            }
+        }
         if nlink > 1 && mode & 0o170000 == 0o100000 && ino != 0 {
             let group = hardlink_groups
                 .entry((field(7).unwrap_or(0), field(8).unwrap_or(0), ino))
@@ -7261,6 +7379,64 @@ pub fn audit_archive_bytes(file_name: &str, data: &[u8]) -> StrictAudit {
             }
         },
     };
+    // Name/content mismatch: the extension is what
+    // callers and other tools judge by; a tar wearing a
+    // .zip name must not audit as plain tar.
+    {
+        let lower = file_name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(file_name)
+            .trim_end_matches(['.', ' '])
+            .to_ascii_lowercase();
+        let expected = [
+            (".tar.gz", "gzip"),
+            (".tar.xz", "xz"),
+            (".tar.bz2", "bzip2"),
+            (".tar.zst", "zstd"),
+            (".tar.lz4", "LZ4"),
+            (".tgz", "gzip"),
+            (".txz", "xz"),
+            (".tbz2", "bzip2"),
+            (".tbz", "bzip2"),
+            (".zip", "ZIP"),
+            (".jar", "ZIP"),
+            (".war", "ZIP"),
+            (".ear", "ZIP"),
+            (".apk", "ZIP"),
+            (".epub", "ZIP"),
+            (".cbz", "ZIP"),
+            (".tar", "TAR"),
+            (".gz", "gzip"),
+            (".xz", "xz"),
+            (".bz2", "bzip2"),
+            (".zst", "zstd"),
+            (".zstd", "zstd"),
+            (".7z", "7z"),
+            (".rar", "RAR"),
+            (".deb", "DEB"),
+            (".rpm", "RPM"),
+            (".cab", "CAB"),
+            (".iso", "ISO"),
+            (".cpio", "cpio"),
+            (".lz4", "LZ4"),
+            (".ar", "ar"),
+            (".a", "ar"),
+        ]
+        .iter()
+        .find(|(ext, _)| lower.ends_with(ext))
+        .map(|(_, kind)| *kind);
+        if let Some(expected) = expected {
+            if kind != expected && kind != "unrecognized" {
+                f.warning(
+                    "audit.name-content-mismatch",
+                    format!(
+                        "file name {file_name:?} claims {expected} but the content is {kind}; readers judging by name and by content split"
+                    ),
+                );
+            }
+        }
+    }
     out.kind = kind;
     out.findings.extend(f.list);
     out.findings_truncated = f.truncated;

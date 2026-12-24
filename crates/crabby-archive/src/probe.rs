@@ -26,9 +26,10 @@ pub struct SplitVolume {
     pub base_name: String,
 }
 
-const ARCHIVE_EXTS: [&str; 25] = [
-    "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "tgz", "cbz", "iso", "deb", "cpio", "cab",
-    "rpm", "lz4", "ar", "jar", "war", "apk", "epub", "txz", "tbz2", "dmg", "img",
+const ARCHIVE_EXTS: [&str; 38] = [
+    "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "zstd", "tgz", "cbz", "cbr", "iso", "deb",
+    "cpio", "cab", "rpm", "lz4", "ar", "jar", "war", "ear", "apk", "epub", "txz", "tbz2", "tbz",
+    "tlz", "dmg", "img", "whl", "nupkg", "crate", "gem", "msi", "xar", "wim", "ova",
 ];
 
 pub(crate) fn has_archive_ext(name: &str) -> bool {
@@ -425,11 +426,18 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
                         let body = extra.get(at + 4..at + 4 + len)?;
                         match tag {
                             0x0017 => strong_extra = true,
-                            0x0014 | 0x0015 | 0x0016 | 0x0019 | 0x0021 | 0x0022 | 0x0023 => {
-                                security_extra = true
-                            }
+                            0x0014 | 0x0015 | 0x0016 | 0x0019 | 0x0021 | 0x0022 | 0x0023
+                            | 0x4453 | 0x000f | 0x0018 | 0x0020 => security_extra = true,
                             0x9901 => {
-                                if body.len() != 7 || &body[2..4] != b"AE" {
+                                // Shape, not just presence:
+                                // vendor version 1/2, strength
+                                // 1..=3, actual method not 99.
+                                if body.len() != 7
+                                    || &body[2..4] != b"AE"
+                                    || !matches!(u16le(body, 0), Some(1 | 2))
+                                    || !matches!(body[4], 1..=3)
+                                    || u16le(body, 5) == Some(99)
+                                {
                                     return None;
                                 }
                                 aes_extra = true;
@@ -896,7 +904,10 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
                 probe.malformed_pax_headers += 1;
             }
         }
-        let size = if is_override {
+        // A volume header consumes no override, as in
+        // the strict audit: applying a global size to it
+        // landed the walk inside the following entry.
+        let size = if is_override || block[156] == b'V' {
             header_size
         } else {
             pending_pax_size
@@ -1336,41 +1347,24 @@ impl ArchiveProbe {
 }
 
 /// A parseable ZIP local-header entry at `at` whose whole
-/// extent stays within `limit`: version/method/flags a
-/// writer could emit, a printable name, and data that fits.
-/// Used to name complete entries smuggled into regions no
-/// central-directory entry references (prefix/gaps), while
-/// a non-ZIP SFX stub stays unjudged.
+/// extent stays within `limit`. Version/method/flags/name
+/// hostility do not exempt it: a complete header+extent in
+/// unreferenced bytes is the smuggled shape however hostile
+/// its fields (streaming readers still see the entry),
+/// while a non-ZIP SFX stub has no such header+extent.
 pub(crate) fn parseable_local_entry(data: &[u8], at: usize, limit: usize) -> Option<String> {
     if data.get(at..at + 4) != Some(b"PK\x03\x04".as_slice()) {
         return None;
     }
-    let version = u16le(data, at + 4)?;
     let flags = u16le(data, at + 6)?;
-    let method = u16le(data, at + 8)?;
     let comp = u32le(data, at + 18)?;
     let nl = u16le(data, at + 26)? as usize;
     let el = u16le(data, at + 28)? as usize;
-    if version > 63
-        || flags & !(0x003f | 0x0040 | 0x0800 | 0x2000) != 0
-        // Every assigned APPNOTE method: a smuggled entry
-        // using a legacy method (Implode, Reduced, ...) is
-        // still a complete entry streaming readers extract.
-        || !matches!(
-            method,
-            0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 14 | 18 | 19 | 93 | 94 | 95
-                | 96 | 97 | 98 | 99
-        )
-        || nl == 0
-        || nl > 4096
-    {
+    if nl == 0 || nl > 4096 {
         return None;
     }
     let name_at = at.checked_add(30)?;
     let name = data.get(name_at..name_at.checked_add(nl)?)?;
-    if name.iter().any(|&b| b < 0x20 || b == 0x7f) {
-        return None;
-    }
     let data_at = name_at.checked_add(nl)?.checked_add(el)?;
     if data_at > limit {
         return None;
@@ -1488,6 +1482,28 @@ fn smuggled_zip_local(data: &[u8], z: &ZipProbe) -> Option<(usize, String)> {
 /// extra, or an AES extra on a non-AES method: the
 /// directory claim cannot be decrypted as described.
 fn zip_aes_extra_mismatch(data: &[u8], z: &ZipProbe) -> bool {
+    fn aes_body(extra: &[u8]) -> Option<Option<&[u8]>> {
+        // Outer None: extra does not tile. Inner: AES body.
+        let mut found = None;
+        let mut at = 0usize;
+        while at < extra.len() {
+            let tag = u16le(extra, at)?;
+            let len = u16le(extra, at + 2)? as usize;
+            let body = extra.get(at + 4..at + 4 + len)?;
+            if tag == 0x9901 {
+                found = Some(body);
+            }
+            at += 4 + len;
+        }
+        Some(found)
+    }
+    fn aes_shape_ok(body: &[u8]) -> bool {
+        body.len() == 7
+            && &body[2..4] == b"AE"
+            && matches!(u16le(body, 0), Some(1 | 2))
+            && matches!(body[4], 1..=3)
+            && u16le(body, 5) != Some(99)
+    }
     if z.multi_disk || z.entries_total > MAX_PROBE_CD_ENTRIES {
         return false;
     }
@@ -1510,25 +1526,30 @@ fn zip_aes_extra_mismatch(data: &[u8], z: &ZipProbe) -> bool {
         let Some(extra) = data.get(extra_at..extra_at + el as usize) else {
             return false;
         };
-        let mut aes_extra = false;
-        let mut at = 0usize;
-        while at + 4 <= extra.len() {
-            let (Some(tag), Some(len)) = (u16le(extra, at), u16le(extra, at + 2)) else {
-                break;
-            };
-            let len = len as usize;
-            if tag == 0x9901 {
-                aes_extra = extra
-                    .get(at + 4..at + 4 + len)
-                    .is_some_and(|body| body.len() == 7 && &body[2..4] == b"AE");
-                if !aes_extra {
-                    return true;
+        let central = aes_body(extra);
+        match central {
+            Some(Some(body)) if !aes_shape_ok(body) => return true,
+            Some(body) if body.is_some() != (method == 99) => return true,
+            None => return true,
+            _ => {}
+        }
+        // Local/central AES bodies must agree: strength or
+        // actual-method disagreement splits readers on how
+        // the entry decrypts.
+        if let Some(local) = u32le(data, pos + 42).filter(|&o| o != 0xffff_ffff) {
+            let local = local as usize;
+            if data.get(local..local + 4) == Some(b"PK\x03\x04".as_slice()) {
+                if let (Some(lnl), Some(lel)) = (u16le(data, local + 26), u16le(data, local + 28)) {
+                    let at = local + 30 + lnl as usize;
+                    if let Some(local_extra) = data.get(at..at + lel as usize) {
+                        match (central, aes_body(local_extra)) {
+                            (Some(c), Some(l)) if c != l => return true,
+                            (_, Some(Some(body))) if !aes_shape_ok(body) => return true,
+                            _ => {}
+                        }
+                    }
                 }
             }
-            at += 4 + len;
-        }
-        if aes_extra != (method == 99) {
-            return true;
         }
         let Some(next) = pos.checked_add(46 + nl as usize + el as usize + cl as usize) else {
             return false;
@@ -1623,7 +1644,7 @@ fn tar_hostile_overrides(data: &[u8]) -> (bool, bool) {
                 }
             }
         }
-        let size = if is_override {
+        let size = if is_override || block[156] == b'V' {
             header_size
         } else {
             pending_pax_size
@@ -1971,6 +1992,11 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
                 .warnings
                 .push("gzip FEXTRA flag set but the extra field is empty".into());
         }
+        if data.get(3).is_some_and(|flags| flags & 0x01 != 0) {
+            probe
+                .warnings
+                .push("gzip FTEXT flag set; text-mode readers may translate the payload".into());
+        }
         if data.get(8).is_some_and(|xfl| !matches!(xfl, 0 | 2 | 4)) {
             probe.warnings.push("gzip undefined XFL value".into());
         }
@@ -2100,6 +2126,59 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
                 .warnings
                 .push("dangling pax/GNU override header with no following entry".into());
         }
+    }
+    // ar/cpio container labels name hostile structure the
+    // strict audit refuses, not only truncation: duplicate
+    // or hostile member names, malformed fields, a missing
+    // trailer. Bounded: first finding only.
+    if matches!(probe.container, Some("ar" | "thin ar (external members)")) {
+        let audit = crate::strict::audit_ar(data);
+        if let Some(finding) = audit
+            .findings
+            .iter()
+            .find(|f| f.severity != crate::Severity::Info)
+        {
+            probe
+                .warnings
+                .push(format!("ar structure: {}", finding.message));
+        }
+    }
+    if matches!(probe.container, Some("cpio (newc)" | "cpio (odc)")) {
+        let audit = crate::strict::audit_cpio(data);
+        if let Some(finding) = audit
+            .findings
+            .iter()
+            .find(|f| f.severity != crate::Severity::Info)
+        {
+            probe
+                .warnings
+                .push(format!("cpio structure: {}", finding.message));
+        }
+    }
+    // Bare/truncated magics for the remaining formats are
+    // named, as strict audit names truncated signatures.
+    for (magic, label, min_len) in [
+        (&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c][..], "7z", 32usize),
+        (b"Rar!\x1a\x07\x00", "RAR", 32),
+        (b"Rar!\x1a\x07\x01\x00", "RAR", 32),
+        (&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00][..], "xz", 32),
+        (&[0x28, 0xb5, 0x2f, 0xfd][..], "zstd", 18),
+        (b"MSCF", "CAB", 36),
+        (&[0xed, 0xab, 0xee, 0xdb][..], "RPM", 96),
+    ] {
+        if data.starts_with(magic) && data.len() < min_len {
+            probe.warnings.push(format!(
+                "{label} signature present but the archive is truncated"
+            ));
+        }
+    }
+    if data.starts_with(b"BZh")
+        && data.get(3).is_some_and(|b| (b'1'..=b'9').contains(b))
+        && data.len() < 14
+    {
+        probe
+            .warnings
+            .push("bzip2 signature present but the stream is truncated".into());
     }
     // Complete local entries in regions the directory does
     // not reference (SFX prefix, gaps): a smuggled second
