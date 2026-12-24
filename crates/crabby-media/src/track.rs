@@ -1307,12 +1307,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// Predictor states 1..=3 and ColorMap three SHORT
 /// planes of 2^BitsPerSample entries when both state
 /// (every stated sample depth agreeing).
-/// TileWidth/TileLength are multiples of 16, and
+/// TileWidth/TileLength are multiples of 16,
 /// StripOffsets states ceil(ImageLength /
 /// RowsPerStrip) strips (times SamplesPerPixel
 /// under planar configuration 2) when that geometry
-/// states. GPS
-/// references pair with their values (latitude,
+/// states, and TileOffsets states the tile columns
+/// and rows covering the stated image size likewise.
+/// GPS references pair with their values (latitude,
 /// longitude, altitude, speed, track, image
 /// direction, and destination latitude, longitude,
 /// bearing, and distance), directions under 360
@@ -1388,7 +1389,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut tile_counts: Option<Vec<u32>> = None;
         let mut free_offsets: Option<Vec<u32>> = None;
         let mut free_counts: Option<Vec<u32>> = None;
-        let (mut tile_width, mut tile_length) = (false, false);
+        let (mut tile_width, mut tile_length) = (None::<u64>, None::<u64>);
         let mut jpeg_offset: Option<u32> = None;
         let mut jpeg_length: Option<u32> = None;
         let mut compression: Option<u16> = None;
@@ -1399,8 +1400,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut bear_ref, mut bear, mut dist_ref, mut dist) = (false, false, false, false);
         let (mut bps_count, mut spp_value) = (None::<u64>, None::<u16>);
         let (mut bps_values, mut cmap_count) = (None::<Vec<u16>>, None::<u64>);
-        let (mut image_length, mut rows_per_strip, mut planar) =
-            (None::<u64>, None::<u64>, None::<u16>);
+        let (mut image_width, mut image_length, mut rows_per_strip, mut planar) =
+            (None::<u64>, None::<u64>, None::<u64>, None::<u16>);
         let (mut photometric, mut extra_count, mut transfer_count) =
             (None::<u16>, None::<u64>, None::<u64>);
         let (mut composite_state, mut source_number, mut source_times) =
@@ -1695,17 +1696,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
             let form = match tag {
                 0x00FE => ty == 4 && n == 1 && longs(value)[0] & !7 == 0,
                 0x00FF => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
-                0x0100 => dim(ty, n, value),
-                0x0101 | 0x0116 => {
+                0x0100 | 0x0101 | 0x0116 => {
                     let stated = match (ty, n) {
                         (3, 1) => u64::from(short1(value)),
                         (4, 1) => u64::from(longs(value)[0]),
                         _ => 0,
                     };
-                    if tag == 0x0101 {
-                        image_length = Some(stated);
-                    } else {
-                        rows_per_strip = Some(stated);
+                    match tag {
+                        0x0100 => image_width = Some(stated),
+                        0x0101 => image_length = Some(stated),
+                        _ => rows_per_strip = Some(stated),
                     }
                     dim(ty, n, value)
                 }
@@ -1828,16 +1828,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // TileWidth/TileLength: positive
                 // SHORT-or-LONG multiples of 16.
                 0x0142 | 0x0143 => {
-                    if tag == 0x0142 {
-                        tile_width = true;
-                    } else {
-                        tile_length = true;
-                    }
                     let stated = match ty {
                         3 => u64::from(short1(value)),
                         4 => u64::from(longs(value).first().copied().unwrap_or(0)),
                         _ => 0,
                     };
+                    if tag == 0x0142 {
+                        tile_width = Some(stated);
+                    } else {
+                        tile_length = Some(stated);
+                    }
                     n == 1 && stated > 0 && stated % 16 == 0
                 }
                 0x0144 => {
@@ -2427,19 +2427,35 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // tile pair states tile data under it in
         // whichever IFD states the pair, as strips do;
         // strip, tile, and JPEG layouts never combine.
-        if tile_width != tile_length {
+        if tile_width.is_some() != tile_length.is_some() {
             return false;
         }
         match (&tile_offsets, &tile_counts) {
             (None, None) => {}
             (Some(offsets), Some(counts)) => {
-                if !tile_width
+                if tile_width.is_none()
                     || offsets.len() != counts.len()
                     || counts.iter().any(|c| *c == 0)
                     || strip_offsets.is_some()
                     || jpeg_offset.is_some()
                 {
                     return false;
+                }
+                // Stated geometry states the tile count:
+                // the tile columns and rows covering the
+                // image, per sample plane under planar
+                // configuration 2, as strips state.
+                if let (Some(width), Some(length), Some(tile_w), Some(tile_l)) =
+                    (image_width, image_length, tile_width, tile_length)
+                {
+                    let mut expected =
+                        u128::from(width.div_ceil(tile_w)) * u128::from(length.div_ceil(tile_l));
+                    if planar == Some(2) {
+                        expected *= u128::from(spp_value.unwrap_or(1));
+                    }
+                    if offsets.len() as u128 != expected {
+                        return false;
+                    }
                 }
                 for (offset, count) in offsets.iter().zip(counts) {
                     let (offset, count) = (*offset as usize, *count as usize);
@@ -3882,7 +3898,9 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// `sig` element stating a rendering intent
 /// (`perc`/`relc`/`sat `/`absc`), `clro` a
 /// permutation of every channel, and
-/// `ps2s`/`psd0`..=`psd3` are `data` elements whose
+/// `psid` a `psei` set of 16-byte profile IDs with
+/// mluc descriptions, `ps2s`/`psd0`..=`psd3` are
+/// `data` elements whose
 /// flag states ASCII (0) or binary (1) data. Tags without
 /// a fixed form here (private tags) are opaque and
 /// need only a trailing-space-padded element type
@@ -4190,6 +4208,40 @@ fn icc_tag_element_exact(
             return None;
         }
         Some(size)
+    };
+    // An embedded mluc description: its records
+    // state where its strings end, which is where
+    // the next field starts.
+    let mluc_len = |at: usize| -> Option<usize> {
+        let e = element.get(at..)?;
+        if e.len() < 16 || &e[..4] != b"mluc" || e[4..8] != [0, 0, 0, 0] {
+            return None;
+        }
+        let count = u32::from_be_bytes(e[8..12].try_into().unwrap()) as usize;
+        if count == 0 || count > (e.len() - 16) / 12 {
+            return None;
+        }
+        let mut end = 16 + 12 * count;
+        for i in 0..count {
+            let rec = 16 + 12 * i;
+            let len = u32::from_be_bytes(e[rec + 4..rec + 8].try_into().unwrap()) as usize;
+            let offset = u32::from_be_bytes(e[rec + 8..rec + 12].try_into().unwrap()) as usize;
+            end = end.max(offset.checked_add(len)?);
+        }
+        if end > e.len() || !mluc_exact(&e[..end]) {
+            return None;
+        }
+        // Zero padding to the four-byte boundary
+        // before the next field; the element may
+        // end at the unpadded description.
+        let aligned = (end + 3) & !3;
+        if end == e.len() {
+            Some(end)
+        } else if aligned <= e.len() && e[end..aligned].iter().all(|b| *b == 0) {
+            Some(aligned)
+        } else {
+            None
+        }
     };
     match sig {
         b"desc" => match kind {
@@ -4553,6 +4605,31 @@ fn icc_tag_element_exact(
             }
             _ => false,
         },
+        b"psid" => {
+            // profileSequenceIdentifierTag: a psei
+            // element stating a count, then that many
+            // entries of a 16-byte profile ID and an
+            // mluc profile description, consumed whole.
+            if kind != b"psei" || element.len() < 12 {
+                return false;
+            }
+            let count = u32_at(8) as usize;
+            if count == 0 {
+                return false;
+            }
+            let mut at = 12usize;
+            for _ in 0..count {
+                if at.checked_add(16).is_none_or(|end| end > element.len()) {
+                    return false;
+                }
+                at += 16;
+                let Some(len) = mluc_len(at) else {
+                    return false;
+                };
+                at += len;
+            }
+            at == element.len()
+        }
         b"pseq" => {
             if kind != b"pseq" || element.len() < 12 {
                 return false;
@@ -4565,41 +4642,6 @@ fn icc_tag_element_exact(
                     || (field[0] != b' '
                         && field.iter().all(|b| (0x20..=0x7E).contains(b))
                         && !field.iter().skip_while(|b| **b != b' ').any(|b| *b != b' '))
-            };
-            // An embedded mluc description: its records
-            // state where its strings end, which is where
-            // the next field starts.
-            let mluc_len = |at: usize| -> Option<usize> {
-                let e = element.get(at..)?;
-                if e.len() < 16 || &e[..4] != b"mluc" || e[4..8] != [0, 0, 0, 0] {
-                    return None;
-                }
-                let count = u32::from_be_bytes(e[8..12].try_into().unwrap()) as usize;
-                if count == 0 || count > (e.len() - 16) / 12 {
-                    return None;
-                }
-                let mut end = 16 + 12 * count;
-                for i in 0..count {
-                    let rec = 16 + 12 * i;
-                    let len = u32::from_be_bytes(e[rec + 4..rec + 8].try_into().unwrap()) as usize;
-                    let offset =
-                        u32::from_be_bytes(e[rec + 8..rec + 12].try_into().unwrap()) as usize;
-                    end = end.max(offset.checked_add(len)?);
-                }
-                if end > e.len() || !mluc_exact(&e[..end]) {
-                    return None;
-                }
-                // Zero padding to the four-byte boundary
-                // before the next field; the element may
-                // end at the unpadded description.
-                let aligned = (end + 3) & !3;
-                if end == e.len() {
-                    Some(end)
-                } else if aligned <= e.len() && e[end..aligned].iter().all(|b| *b == 0) {
-                    Some(aligned)
-                } else {
-                    None
-                }
             };
             let count = u32_at(8) as usize;
             if count == 0 {
@@ -26670,8 +26712,8 @@ mod proof223b_tests {
         // mutually exclusive, as the JPEG thumbnail
         // pair and strips already are. Tile dimensions
         // alone state geometry without data here and
-        // stay pinned valid; whether tile counts must
-        // cover a stated image size stays unpinned.
+        // stay pinned valid; tile counts covering a
+        // stated image size are pinned in proof257.
         let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
         let mut cases: Vec<(bool, bool, &str)> = Vec::new();
         let mut add = |value: &[u8], want: bool, label: &'static str| {
@@ -28009,5 +28051,325 @@ mod proof223b_tests {
             bad.is_empty(),
             "PNG eXIf ColorMap/tile/strip cases wrong: {bad:?}"
         );
+    }
+
+    #[test]
+    fn proof257_heif_icc_psid_sequence_identifier() {
+        // psid (profileSequenceIdentifierTag) is a psei
+        // element: a count, then that many entries of a
+        // 16-byte profile ID and an mluc profile
+        // description, consumed whole, as pseq entries
+        // state their descriptions.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.push((b"psid", element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let entry = |id: &[u8; 16]| {
+            let mut e = id.to_vec();
+            e.extend_from_slice(&p234_mluc());
+            e
+        };
+        let psid = |entries: &[Vec<u8>]| {
+            let mut e = b"psei".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            for entry in entries {
+                e.extend_from_slice(entry);
+            }
+            e
+        };
+        add(
+            &extra(psid(&[entry(&[7; 16])])),
+            true,
+            "pin: psid one entry",
+        );
+        add(
+            &extra(psid(&[entry(&[7; 16]), entry(&[9; 16])])),
+            true,
+            "pin: psid two entries",
+        );
+        add(
+            &extra(psid(&[entry(&[0; 16])])),
+            true,
+            "pin: psid zero profile ID",
+        );
+        let mut wrong_kind = psid(&[entry(&[7; 16])]);
+        wrong_kind[..4].copy_from_slice(b"pseq");
+        add(&extra(wrong_kind), false, "psid pseq element");
+        let mut text_kind = psid(&[entry(&[7; 16])]);
+        text_kind[..4].copy_from_slice(b"text");
+        add(&extra(text_kind), false, "psid text element");
+        add(&extra(psid(&[])), false, "psid count zero");
+        let mut count_two = psid(&[entry(&[7; 16])]);
+        count_two[8..12].copy_from_slice(&2u32.to_be_bytes());
+        add(&extra(count_two), false, "psid count past entries");
+        let mut no_entry = psid(&[entry(&[7; 16])]);
+        no_entry.truncate(12);
+        add(&extra(no_entry), false, "psid count one, no entry");
+        let mut truncated_id = psid(&[entry(&[7; 16])]);
+        truncated_id.truncate(20);
+        add(&extra(truncated_id), false, "psid profile ID truncated");
+        let mut truncated_mluc = psid(&[entry(&[7; 16])]);
+        truncated_mluc.truncate(truncated_mluc.len() - 4);
+        add(&extra(truncated_mluc), false, "psid description truncated");
+        let mut trailing = psid(&[entry(&[7; 16])]);
+        trailing.extend_from_slice(&[0; 4]);
+        add(&extra(trailing), false, "psid trailing bytes");
+        let mut bad_desc = psid(&[entry(&[7; 16])]);
+        bad_desc[28..32].copy_from_slice(b"text");
+        add(&extra(bad_desc), false, "psid description not mluc");
+        let mut mluc_count_zero = psid(&[entry(&[7; 16])]);
+        mluc_count_zero[36..40].copy_from_slice(&0u32.to_be_bytes());
+        add(&extra(mluc_count_zero), false, "psid mluc count zero");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC psid cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof257_png_exif_tile_count_geometry() {
+        // TileOffsets states one tile per tile column
+        // and row covering the image:
+        // ceil(ImageWidth / TileWidth) *
+        // ceil(ImageLength / TileLength) tiles, times
+        // SamplesPerPixel under planar configuration 2,
+        // as StripOffsets states its strip count. With
+        // no stated image size the count stays unpinned.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let tile_case = |dims: Option<(u32, u32)>,
+                         spp: Option<u16>,
+                         planar: Option<u16>,
+                         tile: (u32, u32),
+                         ntiles: u32| {
+            let k = 4
+                + if dims.is_some() { 2 } else { 0 }
+                + spp.is_some() as usize
+                + planar.is_some() as usize;
+            let ifd_end = 8 + 2 + 12 * k + 4;
+            let arrays = if ntiles > 1 { 8 * ntiles as usize } else { 0 };
+            let data_at = ifd_end + arrays;
+            let mut entries = Vec::new();
+            if let Some((width, length)) = dims {
+                entries.push(entry(0x0100, 4, 1, lg(width)));
+                entries.push(entry(0x0101, 4, 1, lg(length)));
+            }
+            if let Some(spp) = spp {
+                entries.push(entry(0x0115, 3, 1, sh(spp)));
+            }
+            if let Some(planar) = planar {
+                entries.push(entry(0x011C, 3, 1, sh(planar)));
+            }
+            entries.push(entry(0x0142, 4, 1, lg(tile.0)));
+            entries.push(entry(0x0143, 4, 1, lg(tile.1)));
+            entries.push(if ntiles == 1 {
+                entry(0x0144, 4, 1, lg(data_at as u32))
+            } else {
+                entry(0x0144, 4, ntiles, lg(ifd_end as u32))
+            });
+            entries.push(if ntiles == 1 {
+                entry(0x0145, 4, 1, lg(4))
+            } else {
+                entry(
+                    0x0145,
+                    4,
+                    ntiles,
+                    lg((ifd_end + 4 * ntiles as usize) as u32),
+                )
+            });
+            let mut extra = Vec::new();
+            if ntiles > 1 {
+                for i in 0..ntiles {
+                    extra.extend_from_slice(&lg(data_at as u32 + 4 * i));
+                }
+                for _ in 0..ntiles {
+                    extra.extend_from_slice(&lg(4));
+                }
+            }
+            extra.extend_from_slice(&vec![7u8; 4 * ntiles as usize]);
+            rgb(exif(ifd(&entries, 0), &extra))
+        };
+        for (dims, spp, planar, tile, n, label) in [
+            (
+                Some((32, 32)),
+                None,
+                None,
+                (16, 16),
+                4,
+                "pin: four tiles for 32x32/16",
+            ),
+            (
+                Some((33, 17)),
+                None,
+                None,
+                (16, 16),
+                6,
+                "pin: six tiles for 33x17/16",
+            ),
+            (
+                Some((16, 16)),
+                None,
+                None,
+                (32, 32),
+                1,
+                "pin: one tile larger than image",
+            ),
+            (
+                Some((32, 16)),
+                Some(3),
+                Some(2),
+                (16, 16),
+                6,
+                "pin: planar tiles per sample",
+            ),
+            (
+                Some((32, 16)),
+                Some(3),
+                Some(1),
+                (16, 16),
+                2,
+                "pin: chunky tiles",
+            ),
+            (None, None, None, (16, 16), 3, "pin: no image size stated"),
+        ] {
+            add(&tile_case(dims, spp, planar, tile, n), true, label);
+        }
+        for (dims, spp, planar, tile, n, label) in [
+            (
+                Some((32, 32)),
+                None,
+                None,
+                (16, 16),
+                1,
+                "one tile for 32x32/16",
+            ),
+            (
+                Some((32, 32)),
+                None,
+                None,
+                (16, 16),
+                3,
+                "three tiles for 32x32/16",
+            ),
+            (
+                Some((32, 32)),
+                None,
+                None,
+                (16, 16),
+                5,
+                "five tiles for 32x32/16",
+            ),
+            (
+                Some((33, 17)),
+                None,
+                None,
+                (16, 16),
+                4,
+                "four tiles for 33x17/16",
+            ),
+            (
+                Some((16, 16)),
+                None,
+                None,
+                (32, 32),
+                4,
+                "four tiles larger than image",
+            ),
+            (
+                Some((32, 16)),
+                Some(3),
+                Some(2),
+                (16, 16),
+                2,
+                "planar chunky tile count",
+            ),
+            (
+                Some((32, 16)),
+                Some(3),
+                Some(1),
+                (16, 16),
+                6,
+                "chunky planar tile count",
+            ),
+        ] {
+            add(&tile_case(dims, spp, planar, tile, n), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf tile count cases wrong: {bad:?}");
     }
 }
