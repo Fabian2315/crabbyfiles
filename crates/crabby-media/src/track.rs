@@ -33671,4 +33671,288 @@ mod proof223b_tests {
             .collect();
         assert!(bad.is_empty(), "PNG eXIf DotRange cases wrong: {bad:?}");
     }
+
+    #[test]
+    fn proof275_heif_icc_nmcl_named_color_v2() {
+        // A named-colour profile's colour list is the
+        // v4 ncl2 or the v2 ncol (proof274): the class
+        // states a named-colour list, not one version's
+        // tag for it, as desc/cprt state their v2 and
+        // v4 forms alike. An nmcl profile whose list
+        // is ncol previously stated no list at all.
+        // The ncol internals stay as proof274 states
+        // them, wherever the tag sits.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let field32 = |text: &[u8]| {
+            let mut f = vec![0u8; 32];
+            f[..text.len()].copy_from_slice(text);
+            f
+        };
+        let ncol = |vendor: u32, names: &[&[u8]]| {
+            let mut e = b"ncol".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&vendor.to_be_bytes());
+            e.extend_from_slice(&(names.len() as u32).to_be_bytes());
+            e.extend_from_slice(&field32(b""));
+            e.extend_from_slice(&field32(b""));
+            for name in names {
+                e.extend_from_slice(&field32(name));
+                e.extend_from_slice(&[0; 6]); // PCS coordinates
+            }
+            e
+        };
+        let ncl2 = |names: &[&[u8]]| {
+            let mut e = b"ncl2".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&0u32.to_be_bytes());
+            e.extend_from_slice(&(names.len() as u32).to_be_bytes());
+            e.extend_from_slice(&field32(b""));
+            e.extend_from_slice(&field32(b""));
+            for name in names {
+                e.extend_from_slice(&field32(name));
+                e.extend_from_slice(&[0; 6]); // PCS coordinates
+                e.extend_from_slice(&[0; 6]); // device coordinates, RGB
+            }
+            e
+        };
+        let nmcl = |extra: Vec<(&'static [u8; 4], Vec<u8>)>| {
+            let mut tags: Vec<(&'static [u8; 4], Vec<u8>)> = vec![
+                (b"desc", p234_mluc()),
+                (b"wtpt", p234_d50()),
+                (b"cprt", p234_mluc()),
+            ];
+            tags.extend(extra);
+            p236_profile(b"nmcl", b"RGB ", &tags)
+        };
+        for (profile, label) in [
+            (
+                nmcl(vec![(b"ncol", ncol(0, &[b"red"]))]),
+                "pin: nmcl ncol one colour",
+            ),
+            (
+                nmcl(vec![(b"ncol", ncol(1, &[b"red", b"green"]))]),
+                "pin: nmcl ncol two colours",
+            ),
+            (
+                nmcl(vec![(b"ncl2", ncl2(&[b"red"]))]),
+                "pin: nmcl ncl2 one colour",
+            ),
+            (
+                nmcl(vec![
+                    (b"ncl2", ncl2(&[b"red"])),
+                    (b"ncol", ncol(0, &[b"red"])),
+                ]),
+                "pin: nmcl both colour lists",
+            ),
+        ] {
+            add(&profile, true, label);
+        }
+        for (profile, label) in [
+            (nmcl(vec![]), "nmcl no colour list"),
+            (
+                nmcl(vec![(b"ncol", ncol(2, &[b"red"]))]),
+                "nmcl ncol vendor flag two",
+            ),
+            (
+                nmcl(vec![(b"ncol", ncol(0, &[b"red", b"red"]))]),
+                "nmcl ncol duplicate name",
+            ),
+            (
+                nmcl(vec![(b"ncol", ncol(0, &[]))]),
+                "nmcl ncol count zero",
+            ),
+        ] {
+            add(&profile, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC nmcl ncol cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof275_png_exif_ink_names_target_printer() {
+        // InkNames (0x014E) and TargetPrinter (0x0151)
+        // flank DotRange (0x0150, proof274) in the ink
+        // tag set: both main-IFD ASCII. InkNames names
+        // each ink, one NUL-terminated name per ink
+        // (the count is the whole byte count, NULs
+        // included), so its name count agrees with a
+        // stated NumberOfInks; TargetPrinter is one
+        // NUL-terminated description of the printing
+        // environment. Both previously passed as
+        // unknown tags in any form or IFD, and a stated
+        // multi-ink InkNames was refused outright for
+        // its interior NULs. Whether InkNames requires
+        // InkSet, and TargetPrinter's content, stay
+        // unpinned.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        // One entry stating an external value: the
+        // pointer IFD0 ends at 26.
+        let external = |tag: u16, ty: u16, count: u32, value: &[u8]| {
+            rgb(exif(
+                ifd(&[entry(tag, ty, count, 26u32.to_le_bytes())], 0),
+                value,
+            ))
+        };
+        let ascii = |tag: u16, value: &[u8]| external(tag, 2, value.len() as u32, value);
+        // NumberOfInks plus an external InkNames: the
+        // two-entry IFD0 ends at 38.
+        let with_inks = |inks: u16, names: &[u8]| {
+            rgb(exif(
+                ifd(
+                    &[
+                        entry(0x014D, 3, 1, sh(inks)),
+                        entry(0x014E, 2, names.len() as u32, 38u32.to_le_bytes()),
+                    ],
+                    0,
+                ),
+                names,
+            ))
+        };
+        let single = |e: Vec<u8>| rgb(exif(ifd(&[e], 0), &[]));
+        for (png, label) in [
+            (
+                ascii(0x014E, b"Cyan\0Magenta\0Yellow\0Black\0"),
+                "pin: InkNames four inks, count unstated",
+            ),
+            (
+                with_inks(4, b"Cyan\0Magenta\0Yellow\0Black\0"),
+                "pin: InkNames name per stated ink",
+            ),
+            (ascii(0x014E, b"Black\0"), "pin: InkNames one ink"),
+            (
+                ascii(0x0151, b"Commercial press\0"),
+                "pin: TargetPrinter description",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                with_inks(4, b"Cyan\0"),
+                "InkNames one name, four inks stated",
+            ),
+            (
+                with_inks(2, b"Cyan\0Magenta\0Yellow\0"),
+                "InkNames three names, two inks stated",
+            ),
+            (ascii(0x014E, b"Cyan\0\0"), "InkNames empty name"),
+            (ascii(0x014E, b"\0"), "InkNames only an empty name"),
+            (ascii(0x014E, b"Cyan"), "InkNames unterminated"),
+            (
+                external(0x014E, 4, 1, &[0, 0, 0, 0]),
+                "InkNames LONG form",
+            ),
+            (
+                external(0x0151, 4, 1, &[0, 0, 0, 0]),
+                "TargetPrinter LONG form",
+            ),
+            (
+                single(entry(0x0151, 3, 1, sh(1))),
+                "TargetPrinter SHORT form",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        // Neither states in the Exif IFD: the pointer
+        // IFD0 ends at 26, the stated value follows
+        // the sub-IFD.
+        for (tag, value, label) in [
+            (0x014Eu16, b"Cyan\0" as &[u8], "InkNames in Exif IFD"),
+            (0x0151, b"Press\0", "TargetPrinter in Exif IFD"),
+        ] {
+            let sub = ifd(
+                &[entry(tag, 2, value.len() as u32, 44u32.to_le_bytes())],
+                0,
+            );
+            let mut extra = sub;
+            extra.extend_from_slice(value);
+            add(
+                &rgb(exif(
+                    ifd(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())], 0),
+                    &extra,
+                )),
+                false,
+                label,
+            );
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf InkNames/TargetPrinter cases wrong: {bad:?}"
+        );
+    }
 }
