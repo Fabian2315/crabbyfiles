@@ -189,6 +189,20 @@ fn deflate_fixed(data: &[u8]) -> Vec<u8> {
 }
 
 fn encode(pixels: &[u32], width: u32, height: u32, bpp: usize, color_type: u8) -> Vec<u8> {
+    // Zero or over-cap geometry has no valid PNG encoding:
+    // return empty (callers already treat empty as no image)
+    // instead of emitting an IHDR no decoder may accept, or
+    // overflowing the raw-buffer size math.
+    if width == 0
+        || height == 0
+        || u64::from(width) * u64::from(height) > 100_000_000
+        // Exact pixel count only: padding a truncated buffer
+        // with invented pixels (or dropping surplus ones)
+        // exports a valid-looking image of the wrong content.
+        || pixels.len() as u64 != u64::from(width) * u64::from(height)
+    {
+        return Vec::new();
+    }
     let (w, h) = (width as usize, height as usize);
     let stride = w * bpp;
     let mut raw = Vec::with_capacity(h * (1 + stride));
@@ -196,10 +210,7 @@ fn encode(pixels: &[u32], width: u32, height: u32, bpp: usize, color_type: u8) -
     for y in 0..h {
         let mut row = vec![0u8; stride];
         for x in 0..w {
-            // RGB drops alpha (opaque screenshots): missing pixels
-            // are black. RGBA preserves alpha: missing are clear.
-            let fallback = if bpp == 4 { 0 } else { 0xff00_0000 };
-            let px = pixels.get(y * w + x).copied().unwrap_or(fallback);
+            let px = pixels[y * w + x];
             row[x * bpp] = ((px >> 16) & 0xff) as u8;
             row[x * bpp + 1] = ((px >> 8) & 0xff) as u8;
             row[x * bpp + 2] = (px & 0xff) as u8;
@@ -303,5 +314,26 @@ mod tests {
         assert_eq!(img.pixels, px);
         let img = render::decode_image(&encode_png_rgba(&[0x8012_3456], 1, 1)).expect("1x1");
         assert_eq!(img.pixels, vec![0x8012_3456]);
+    }
+
+    #[test]
+    fn proof42_zero_and_huge_geometry_encode_empty() {
+        assert!(encode_png_argb(&[], 0, 10).is_empty());
+        assert!(encode_png_rgba(&[0], 10, 0).is_empty());
+        assert!(encode_png_argb(&[], u32::MAX, u32::MAX).is_empty());
+        assert!(encode_png_argb(&[], 20_000, 20_000).is_empty());
+    }
+
+    #[test]
+    fn proof61_pixel_count_must_match_geometry() {
+        // A truncated framebuffer must not export as a valid
+        // full-size image padded with invented black/clear
+        // pixels, and surplus pixels must not be silently
+        // dropped: both mean caller geometry is wrong.
+        assert!(encode_png_argb(&[0xff11_2233], 2, 1).is_empty());
+        assert!(encode_png_argb(&[0xff11_2233, 0xff44_5566, 0], 2, 1).is_empty());
+        assert!(encode_png_rgba(&[0xff11_2233], 1, 2).is_empty());
+        assert!(encode_png_rgba(&[0xff11_2233, 0xff44_5566, 0], 1, 2).is_empty());
+        assert!(!encode_png_argb(&[0xff11_2233, 0xff44_5566], 2, 1).is_empty());
     }
 }

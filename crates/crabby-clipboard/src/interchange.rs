@@ -36,7 +36,29 @@ pub const MAX_CONTAINER_ITEMS: usize = 512;
 /// extracted and does not look sensitive; when the
 /// fragment looks sensitive it is withheld
 /// (`fragment_withheld`) and only its length is reported.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for CfHtml {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CfHtml")
+            .field("version", &self.version)
+            .field("start_html", &self.start_html)
+            .field("end_html", &self.end_html)
+            .field("start_fragment", &self.start_fragment)
+            .field("end_fragment", &self.end_fragment)
+            .field(
+                "source_url_bytes",
+                &self.source_url.as_ref().map(|u| u.len()),
+            )
+            .field("source_url_had_userinfo", &self.source_url_had_userinfo)
+            .field("fragment_bytes", &self.fragment_bytes)
+            .field("fragment_withheld", &self.fragment_withheld)
+            .field("diagnostics", &self.diagnostics.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct CfHtml {
     pub version: Option<String>,
     pub start_html: Option<usize>,
@@ -137,12 +159,32 @@ pub fn parse_cf_html(payload: &str) -> Result<CfHtml, String> {
     }
     let (fields, header_bytes) = parse_offset_header(payload);
     let mut diagnostics: Vec<String> = Vec::new();
+    // Duplicate headers are ambiguous (first-wins here,
+    // last-wins elsewhere): never well-formed.
+    for key in [
+        "Version",
+        "StartHTML",
+        "EndHTML",
+        "StartFragment",
+        "EndFragment",
+        "SourceURL",
+    ] {
+        if fields.iter().filter(|(k, _)| k == key).count() > 1 {
+            diagnostics.push(format!("duplicate {key} header"));
+        }
+    }
     let version = fields
         .iter()
         .find(|(k, _)| k == "Version")
         .map(|(_, v)| v.clone());
-    if version.is_none() {
-        diagnostics.push("missing Version header".into());
+    match version.as_deref() {
+        None => diagnostics.push("missing Version header".into()),
+        // The defined CF_HTML versions. `Version:banana`
+        // (or an unknown future version whose offset
+        // semantics we cannot vouch for) is not
+        // well-formed, however consistent its offsets are.
+        Some("0.9" | "1.0") => {}
+        Some(_) => diagnostics.push("unsupported CF_HTML Version".into()),
     }
     let start_html = offset_value(&fields, "StartHTML");
     let end_html = offset_value(&fields, "EndHTML");
@@ -165,7 +207,16 @@ pub fn parse_cf_html(payload: &str) -> Result<CfHtml, String> {
     {
         Some(raw) => {
             let (clean, had) = strip_userinfo(&raw);
-            (Some(clean), had)
+            // Userinfo stripping is not enough: a token in
+            // the query/fragment is still a credential, so
+            // a sensitive-looking source URL is withheld
+            // whole, like a sensitive fragment.
+            if looks_sensitive(&clean) {
+                diagnostics.push("source URL withheld: looks sensitive".into());
+                (None, had)
+            } else {
+                (Some(clean), had)
+            }
         }
         None => (None, false),
     };
@@ -195,6 +246,37 @@ pub fn parse_cf_html(payload: &str) -> Result<CfHtml, String> {
         if sf < sh || ef > eh {
             diagnostics.push("fragment range escapes the HTML range".into());
         }
+        // Consistent offsets around plain text are not
+        // CF_HTML: the HTML range must contain an <html>
+        // element and the fragment markers, with the
+        // declared fragment between them.
+        if let Some(html) = payload.get(sh..eh) {
+            let find_ci = |needle: &str| {
+                html.as_bytes()
+                    .windows(needle.len())
+                    .position(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+            };
+            let has_html_element = find_ci("<html").is_some_and(|pos| {
+                html.as_bytes()
+                    .get(pos + 5)
+                    .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+            });
+            if !has_html_element {
+                diagnostics.push("HTML range contains no <html> element".into());
+            }
+            const START_MARKER: &str = "<!--StartFragment-->";
+            const END_MARKER: &str = "<!--EndFragment-->";
+            match (html.find(START_MARKER), html.find(END_MARKER)) {
+                (Some(start_marker), Some(end_marker)) => {
+                    if end_marker < start_marker {
+                        diagnostics.push("fragment markers are out of order".into());
+                    } else if sf < sh + start_marker || ef > sh + end_marker + END_MARKER.len() {
+                        diagnostics.push("fragment range escapes the fragment markers".into());
+                    }
+                }
+                _ => diagnostics.push("missing StartFragment/EndFragment markers".into()),
+            }
+        }
     }
 
     // Extract the fragment, preferring the declared offsets
@@ -202,7 +284,14 @@ pub fn parse_cf_html(payload: &str) -> Result<CfHtml, String> {
     // many producers embed.
     let mut fragment_text: Option<String> = None;
     if let (Some(s), Some(e)) = (start_fragment, end_fragment) {
-        if s <= e && e <= bytes.len() && payload.is_char_boundary(s) && payload.is_char_boundary(e)
+        // Offsets into the header would return header text
+        // (offsets, SourceURL line) as the fragment: the
+        // diagnostic above is not enough, withhold it.
+        if s >= header_bytes
+            && s <= e
+            && e <= bytes.len()
+            && payload.is_char_boundary(s)
+            && payload.is_char_boundary(e)
         {
             fragment_text = Some(payload[s..e].to_string());
         } else if s <= e && e <= bytes.len() {
@@ -268,7 +357,19 @@ pub fn build_cf_html(fragment: &str, source_url: Option<&str>) -> Result<String,
     }
     let source_line = match source_url {
         Some(url) => {
+            // The URL is interpolated into the offset
+            // header, so it must not carry control
+            // characters (CRLF would inject duplicate
+            // offset headers), must be size-bounded, and
+            // must not package a credential (token query)
+            // verbatim. Userinfo is stripped as before.
+            if url.len() > 16 * 1024 || url.chars().any(|c| c.is_control()) {
+                return Err("source URL is oversized or contains control characters".into());
+            }
             let (clean, _) = strip_userinfo(url);
+            if looks_sensitive(&clean) {
+                return Err("refused: sensitive-looking source URL is never packaged".into());
+            }
             format!("SourceURL:{clean}\r\n")
         }
         None => String::new(),
@@ -290,6 +391,13 @@ pub fn build_cf_html(fragment: &str, source_url: Option<&str>) -> Result<String,
          StartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n{source_line}"
     );
     debug_assert_eq!(header.len(), header_template.len());
+    // The built payload must stay inside the parse cap:
+    // header, markers and suffix count against it too.
+    if end_html > MAX_INTERCHANGE_BYTES {
+        return Err(format!(
+            "built CF_HTML payload would be {end_html} bytes; the limit is {MAX_INTERCHANGE_BYTES}"
+        ));
+    }
     Ok(format!("{header}{html_prefix}{fragment}{html_suffix}"))
 }
 
@@ -402,6 +510,52 @@ fn percent_encode_path(path: &str) -> String {
 }
 
 fn parse_one_uri(raw: &str) -> ParsedUri {
+    // Malformed percent escapes (`%zz`, trailing `%`) and
+    // escapes decoding to control characters (`%00`) are
+    // withheld whole: a local path must never be invented
+    // from a non-canonical encoding.
+    {
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        let mut bad = false;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                if i + 2 >= bytes.len()
+                    || !bytes[i + 1].is_ascii_hexdigit()
+                    || !bytes[i + 2].is_ascii_hexdigit()
+                {
+                    bad = true;
+                    break;
+                }
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("0");
+                let decoded = u8::from_str_radix(hex, 16).unwrap_or(0);
+                if decoded.is_ascii_control() {
+                    bad = true;
+                    break;
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        if bad {
+            let scheme = raw.split(':').next().unwrap_or("").to_ascii_lowercase();
+            let kind = match scheme.as_str() {
+                "file" => UriKind::LocalFile,
+                "http" | "https" | "ftp" => UriKind::WebUrl,
+                "mailto" => UriKind::Mailto,
+                _ => UriKind::Other,
+            };
+            return ParsedUri {
+                kind,
+                scheme,
+                display: None,
+                local_path: None,
+                had_userinfo: false,
+                withheld: true,
+            };
+        }
+    }
     let scheme = raw.split(':').next().unwrap_or("").to_ascii_lowercase();
     let kind = match scheme.as_str() {
         "file" => UriKind::LocalFile,
@@ -433,21 +587,30 @@ fn parse_one_uri(raw: &str) -> ParsedUri {
         };
     }
     let local_path = if kind == UriKind::LocalFile {
-        let rest = clean
-            .strip_prefix("file://")
-            .or_else(|| clean.strip_prefix("file:"))
-            .unwrap_or(&clean);
-        // file://host/path — a non-empty, non-localhost host
-        // is a network path; keep it visible in the path.
-        let path = if let Some(stripped) = rest.strip_prefix("localhost") {
-            stripped
-        } else if !rest.starts_with('/') {
-            // host/path form
-            rest
+        // Parse the authority properly (scheme is
+        // case-insensitive): only an empty authority or
+        // exact `localhost` is a local path. A remote
+        // host (`file://evilhost/etc/passwd`,
+        // `file://localhost.evil.com/path`) is a network
+        // path and must not be reported as a local file.
+        let after_scheme = clean.split_once(':').map(|(_, r)| r).unwrap_or(&clean);
+        let path = if let Some(rest) = after_scheme.strip_prefix("//") {
+            if let Some(path) = rest.strip_prefix('/') {
+                // Empty authority: file:///path
+                Some(format!("/{path}"))
+            } else if let Some(path) = rest
+                .strip_prefix("localhost/")
+                .or_else(|| rest.strip_prefix("LOCALHOST/"))
+            {
+                Some(format!("/{path}"))
+            } else {
+                None
+            }
         } else {
-            rest
+            // file:/path or file:path forms.
+            Some(after_scheme.to_string())
         };
-        Some(percent_decode(path))
+        path.map(|p| percent_decode(&p))
     } else {
         None
     };
@@ -496,22 +659,88 @@ pub fn parse_uri_list(payload: &str) -> Result<UriList, String> {
     Ok(list)
 }
 
-/// Build a `text/uri-list` payload from local paths and/or
-/// URLs. Paths become percent-encoded `file://` URIs;
-/// anything sensitive-looking is refused whole.
+/// Build a `text/uri-list` payload from absolute local
+/// paths and/or URLs. Paths become percent-encoded
+/// `file://` URIs; empty, relative, control-bearing, or
+/// sensitive-looking items are refused whole, so the
+/// payload always round-trips through `parse_uri_list`.
 pub fn build_uri_list(items: &[&str]) -> Result<String, String> {
+    if items.is_empty() {
+        return Err("refused: no uri-list items".into());
+    }
     if items.len() > MAX_URIS {
         return Err(format!("{} items; the limit is {MAX_URIS}", items.len()));
     }
     let mut out = String::new();
     for item in items {
+        // Length first: no sensitivity scan/oracle for
+        // an item too large to package, and the total
+        // output stays inside the interchange cap. The
+        // charge is the packaged size: percent-encoding
+        // triples escaped bytes and each line carries a
+        // `file://` prefix and CRLF, so charging the raw
+        // item length built payloads the parser refuses.
+        let packaged = if item.contains("://") || item.starts_with("mailto:") {
+            item.len()
+        } else {
+            let escaped = item
+                .bytes()
+                .filter(|b| {
+                    !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/'))
+                })
+                .count();
+            "file://".len() + item.len() + escaped * 2
+        } + "\r\n".len();
+        if item.len() > MAX_INTERCHANGE_BYTES
+            || out.len().saturating_add(packaged) > MAX_INTERCHANGE_BYTES
+        {
+            return Err(format!(
+                "uri-list exceeds the {MAX_INTERCHANGE_BYTES}-byte limit"
+            ));
+        }
         if looks_sensitive(item) {
             return Err("refused: sensitive-looking item is never packaged as a uri-list".into());
         }
-        if item.contains(['\r', '\n']) {
-            return Err("refused: item contains a line break".into());
+        // Everything built here must round-trip through
+        // `parse_uri_list` as what it claims to be. Empty
+        // items, control characters (line breaks would
+        // inject extra uri-list lines; tab/ESC ride into
+        // terminals), and relative paths (which would
+        // build a `file://a%20b.txt` whose authority is
+        // the filename, not a local path) are refused
+        // rather than packaged into a list that parses
+        // back as something else.
+        if item.is_empty() {
+            return Err("refused: empty uri-list item".into());
         }
-        if item.contains("://") || item.starts_with("mailto:") {
+        if item.chars().any(|c| c.is_control()) {
+            return Err("refused: item contains a control character".into());
+        }
+        let is_url = item.contains("://") || item.starts_with("mailto:");
+        if is_url {
+            if item.contains(' ') {
+                return Err("refused: URL item contains an unescaped space".into());
+            }
+            // Only schemes the parser round-trips, with a
+            // host/address actually present: `https://`
+            // and `foo://…` are not packaged payloads.
+            let valid_url = if let Some(rest) = item.strip_prefix("mailto:") {
+                rest.contains('@')
+            } else {
+                ["https://", "http://", "file://"].iter().any(|scheme| {
+                    item.strip_prefix(scheme).is_some_and(|rest| {
+                        !rest.is_empty() && !rest.starts_with(['/', '?', '#'])
+                            || item.starts_with("file:///")
+                    })
+                })
+            };
+            if !valid_url {
+                return Err("refused: URL item has no host or unsupported scheme".into());
+            }
+        } else if !item.starts_with('/') {
+            return Err("refused: local path item is not absolute".into());
+        }
+        if is_url {
             let (clean, _) = strip_userinfo(item);
             out.push_str(&clean);
         } else {
@@ -538,21 +767,38 @@ pub struct GnomeCopiedFiles {
 }
 
 pub fn parse_gnome_copied_files(payload: &str) -> Result<GnomeCopiedFiles, String> {
+    // Length first, and the error never echoes the
+    // header line (it may be a secret pasted whole).
+    if payload.len() > MAX_INTERCHANGE_BYTES {
+        return Err(format!(
+            "payload is {} bytes; the limit is {MAX_INTERCHANGE_BYTES}",
+            payload.len()
+        ));
+    }
     let mut lines = payload.lines();
     let first = lines.next().unwrap_or("").trim();
     let action = match first {
         "copy" => FileDropAction::Copy,
         "cut" => FileDropAction::Cut,
-        _ => return Err(format!("expected copy/cut header, found {first:?}")),
+        _ => return Err("expected copy/cut header".into()),
     };
     let rest: Vec<&str> = lines.collect();
     let uris = parse_uri_list(&rest.join("\n"))?;
+    if uris.uris.is_empty() {
+        return Err("gnome copied-files payload has no files".into());
+    }
     Ok(GnomeCopiedFiles { action, uris })
 }
 
 /// Parse a uri-list held in one entry. Effective-sensitive
 /// entries are refused before parsing.
 pub fn uri_list_for_entry(entry: &Entry) -> Result<UriList, String> {
+    if entry.text.len() > MAX_INTERCHANGE_BYTES {
+        return Err(format!(
+            "payload is {} bytes; the limit is {MAX_INTERCHANGE_BYTES}",
+            entry.text.len()
+        ));
+    }
     if entry.is_sensitive() {
         return Err("refused: sensitive entries are not parsed as uri-lists".into());
     }
@@ -629,12 +875,73 @@ impl ItemSink {
             truncated: 0,
         }
     }
-    fn push(&mut self, item: ContainerItem) {
+    fn push(&mut self, mut item: ContainerItem) {
+        // Item names come from raw container bytes: control
+        // characters (terminal escapes) never ride into a
+        // report, whatever the format walker produced.
+        if item.name.chars().any(|c| c.is_control()) {
+            item.name = item
+                .name
+                .chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect();
+        }
         if self.items.len() < MAX_CONTAINER_ITEMS {
             self.items.push(item);
         } else {
             self.truncated += 1;
         }
+    }
+}
+
+/// Bounded problem list: a hostile container with
+/// millions of bad chunks must not allocate a problem
+/// string per chunk. The first problems are kept and the
+/// rest counted into one summary line.
+struct ProblemSink {
+    list: Vec<String>,
+    total: usize,
+}
+
+impl ProblemSink {
+    const MAX_LISTED: usize = 128;
+    fn new() -> Self {
+        Self {
+            list: Vec::new(),
+            total: 0,
+        }
+    }
+    fn push(&mut self, problem: String) {
+        self.total += 1;
+        if self.list.len() < Self::MAX_LISTED {
+            // Problem strings embed raw chunk names; strip
+            // control characters at the sink so no walker
+            // can leak terminal escapes into logs.
+            let problem = if problem.chars().any(|c| c.is_control()) {
+                problem
+                    .chars()
+                    .map(|c| if c.is_control() { '?' } else { c })
+                    .collect()
+            } else {
+                problem
+            };
+            self.list.push(problem);
+        }
+    }
+    fn finish(mut self) -> Vec<String> {
+        if self.total > self.list.len() {
+            let more = self.total - self.list.len();
+            self.list.push(format!("... and {more} more problem(s)"));
+        }
+        self.list
+    }
+}
+
+/// Flags are a small closed set; pushing per chunk/frame
+/// grew the vec with the input. Dedupe on push.
+fn push_flag(flags: &mut Vec<&'static str>, flag: &'static str) {
+    if !flags.contains(&flag) {
+        flags.push(flag);
     }
 }
 
@@ -652,7 +959,7 @@ fn inspect_png(
     bytes: &[u8],
     sink: &mut ItemSink,
     flags: &mut Vec<&'static str>,
-    problems: &mut Vec<String>,
+    problems: &mut ProblemSink,
 ) {
     let mut offset = 8usize; // signature
     let mut saw_iend = false;
@@ -662,7 +969,19 @@ fn inspect_png(
         };
         let length = length as usize;
         let name_bytes = &bytes[offset + 4..offset + 8];
-        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        // Chunk names are raw bytes: keep only the ASCII
+        // letters the format allows so control/escape
+        // bytes never ride into items or problem strings.
+        let name: String = name_bytes
+            .iter()
+            .map(|b| {
+                if b.is_ascii_alphabetic() {
+                    *b as char
+                } else {
+                    '?'
+                }
+            })
+            .collect();
         let data_start = offset + 8;
         let data_end = data_start.saturating_add(length);
         if data_end + 4 > bytes.len() {
@@ -682,9 +1001,9 @@ fn inspect_png(
             problems.push(format!("PNG chunk {name} at {offset} has a bad CRC"));
         }
         match name.as_str() {
-            "tEXt" | "zTXt" | "iTXt" => flags.push("has-text-chunk"),
-            "tRNS" => flags.push("alpha"),
-            "acTL" => flags.push("animated"),
+            "tEXt" | "zTXt" | "iTXt" => push_flag(flags, "has-text-chunk"),
+            "tRNS" => push_flag(flags, "alpha"),
+            "acTL" => push_flag(flags, "animated"),
             "IEND" => saw_iend = true,
             _ => {}
         }
@@ -703,7 +1022,7 @@ fn inspect_png(
         problems.push("PNG has no IEND chunk".into());
     }
     if offset < bytes.len() && saw_iend {
-        flags.push("trailing-data");
+        push_flag(flags, "trailing-data");
     }
 }
 
@@ -731,7 +1050,7 @@ fn inspect_jpeg(
     bytes: &[u8],
     sink: &mut ItemSink,
     flags: &mut Vec<&'static str>,
-    problems: &mut Vec<String>,
+    problems: &mut ProblemSink,
 ) {
     let mut offset = 0usize;
     let mut saw_eoi = false;
@@ -779,7 +1098,7 @@ fn inspect_jpeg(
                     size,
                     crc_ok: None,
                 });
-                flags.push("scan-data");
+                push_flag(flags, "scan-data");
                 if bytes.windows(2).any(|w| w == [0xff, 0xd9]) {
                     saw_eoi = true;
                 }
@@ -803,7 +1122,7 @@ fn inspect_jpeg(
                     return;
                 }
                 if marker == 0xc2 {
-                    flags.push("progressive");
+                    push_flag(flags, "progressive");
                 }
                 if marker == 0xe1
                     && bytes
@@ -811,7 +1130,7 @@ fn inspect_jpeg(
                         .map(|s| s == b"Exif\0\0")
                         .unwrap_or(false)
                 {
-                    flags.push("exif");
+                    push_flag(flags, "exif");
                 }
                 sink.push(ContainerItem {
                     name,
@@ -832,7 +1151,7 @@ fn inspect_gif(
     bytes: &[u8],
     sink: &mut ItemSink,
     flags: &mut Vec<&'static str>,
-    problems: &mut Vec<String>,
+    problems: &mut ProblemSink,
 ) {
     // Header (6) + logical screen descriptor (7).
     if bytes.len() < 13 {
@@ -896,7 +1215,7 @@ fn inspect_gif(
                     0
                 };
                 if ipacked & 0x40 != 0 {
-                    flags.push("interlaced");
+                    push_flag(flags, "interlaced");
                 }
                 let data_start = offset + 10 + lct_size + 1;
                 match skip_sub_blocks(data_start) {
@@ -940,10 +1259,10 @@ fn inspect_gif(
                                 .map(|s| s == b"NETSCAPE2.0")
                                 .unwrap_or(false)
                         {
-                            flags.push("looping");
+                            push_flag(flags, "looping");
                         }
                         if label == 0xfe {
-                            flags.push("has-comment");
+                            push_flag(flags, "has-comment");
                         }
                         sink.push(ContainerItem {
                             name: name.into(),
@@ -966,7 +1285,12 @@ fn inspect_gif(
         }
     }
     if frames > 1 {
-        flags.push("animated");
+        push_flag(flags, "animated");
+    }
+    if frames == 0 {
+        // Header + trailer with no image descriptor is
+        // not a clean container.
+        problems.push("GIF has no image".into());
     }
     if !saw_trailer {
         problems.push("GIF has no trailer".into());
@@ -977,13 +1301,27 @@ fn inspect_webp(
     bytes: &[u8],
     sink: &mut ItemSink,
     flags: &mut Vec<&'static str>,
-    problems: &mut Vec<String>,
+    problems: &mut ProblemSink,
 ) {
     // RIFF header (12) then chunks: FourCC + LE size,
     // payload padded to even.
     let mut offset = 12usize;
     while offset + 8 <= bytes.len() {
-        let name = String::from_utf8_lossy(&bytes[offset..offset + 4]).into_owned();
+        // FourCCs are raw bytes: keep only the ASCII
+        // alphanumerics/space the format allows (as the
+        // PNG walker does for chunk names), so an
+        // ESC[31-shaped chunk name cannot ride into items
+        // or problem strings.
+        let name: String = bytes[offset..offset + 4]
+            .iter()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || *b == b' ' {
+                    *b as char
+                } else {
+                    '?'
+                }
+            })
+            .collect();
         let Some(size) = le_u32_at(bytes, offset + 4) else {
             break;
         };
@@ -1000,28 +1338,28 @@ fn inspect_webp(
             return;
         }
         match name.as_str() {
-            "VP8 " => flags.push("lossy"),
-            "VP8L" => flags.push("lossless"),
+            "VP8 " => push_flag(flags, "lossy"),
+            "VP8L" => push_flag(flags, "lossless"),
             "VP8X" => {
                 if let Some(&feature) = bytes.get(data_start) {
                     if feature & 0x10 != 0 {
-                        flags.push("alpha");
+                        push_flag(flags, "alpha");
                     }
                     if feature & 0x02 != 0 {
-                        flags.push("animated");
+                        push_flag(flags, "animated");
                     }
                     if feature & 0x08 != 0 {
-                        flags.push("exif");
+                        push_flag(flags, "exif");
                     }
                     if feature & 0x04 != 0 {
-                        flags.push("xmp");
+                        push_flag(flags, "xmp");
                     }
                 }
             }
-            "ANIM" => flags.push("animated"),
-            "ALPH" => flags.push("alpha"),
-            "EXIF" => flags.push("exif"),
-            "XMP " => flags.push("xmp"),
+            "ANIM" => push_flag(flags, "animated"),
+            "ALPH" => push_flag(flags, "alpha"),
+            "EXIF" => push_flag(flags, "exif"),
+            "XMP " => push_flag(flags, "xmp"),
             _ => {}
         }
         sink.push(ContainerItem {
@@ -1041,7 +1379,7 @@ fn inspect_bmp(
     bytes: &[u8],
     sink: &mut ItemSink,
     flags: &mut Vec<&'static str>,
-    problems: &mut Vec<String>,
+    problems: &mut ProblemSink,
 ) {
     // BITMAPFILEHEADER (14) + DIB header.
     if bytes.len() < 18 {
@@ -1065,17 +1403,48 @@ fn inspect_bmp(
     if dib_size >= 40 {
         if let Some(height) = le_u32_at(bytes, 22).map(|v| v as i32) {
             if height < 0 {
-                flags.push("top-down");
+                push_flag(flags, "top-down");
             }
         }
         if let Some(compression) = le_u32_at(bytes, 30) {
             if compression != 0 {
-                flags.push("compressed");
+                push_flag(flags, "compressed");
             }
         }
         if let Some(planes) = le_u16_at(bytes, 26) {
             if planes != 1 {
                 problems.push(format!("BMP plane count is {planes}, expected 1"));
+            }
+        }
+    }
+    // Declared file size must match the actual input; a
+    // header claiming 1000 bytes over a 54-byte payload is
+    // truncated, not clean. Zero means "unspecified" in
+    // some writers and stays tolerated.
+    if let Some(declared) = le_u32_at(bytes, 2) {
+        if declared != 0 && declared as usize != bytes.len() {
+            problems.push(format!(
+                "BMP declared file size {declared} does not match input {}",
+                bytes.len()
+            ));
+        }
+    }
+    if dib_size >= 40 {
+        let width = le_u32_at(bytes, 18).map(|v| v as i32).unwrap_or(0);
+        let height = le_u32_at(bytes, 22).map(|v| v as i32).unwrap_or(0);
+        let bpp = le_u16_at(bytes, 28).unwrap_or(0) as u64;
+        let compression = le_u32_at(bytes, 30).unwrap_or(0);
+        if width <= 0 || height == 0 {
+            problems.push("BMP has zero or negative dimensions".into());
+        } else if compression == 0 && bpp > 0 {
+            // Uncompressed pixel data: rows padded to a
+            // 4-byte stride. Less data than that is a
+            // truncated image, however clean the header.
+            let stride = ((width as u64 * bpp + 31) / 32) * 4;
+            let needed = stride.saturating_mul(height.unsigned_abs() as u64);
+            let available = bytes.len().saturating_sub(data_offset) as u64;
+            if available < needed {
+                problems.push("BMP pixel data is truncated".into());
             }
         }
     }
@@ -1100,14 +1469,14 @@ pub fn inspect_image_container(bytes: &[u8]) -> Option<ImageContainer> {
     let info = sniff_image(bytes)?;
     let mut sink = ItemSink::new();
     let mut flags: Vec<&'static str> = Vec::new();
-    let mut problems: Vec<String> = Vec::new();
+    let mut problems = ProblemSink::new();
     match info.format {
         ImageFormat::Png => inspect_png(bytes, &mut sink, &mut flags, &mut problems),
         ImageFormat::Jpeg => inspect_jpeg(bytes, &mut sink, &mut flags, &mut problems),
         ImageFormat::Gif => inspect_gif(bytes, &mut sink, &mut flags, &mut problems),
         ImageFormat::WebP => inspect_webp(bytes, &mut sink, &mut flags, &mut problems),
         ImageFormat::Bmp => inspect_bmp(bytes, &mut sink, &mut flags, &mut problems),
-        ImageFormat::Ico => flags.push("icon-directory"),
+        ImageFormat::Ico => push_flag(&mut flags, "icon-directory"),
     }
     flags.sort_unstable();
     flags.dedup();
@@ -1116,7 +1485,7 @@ pub fn inspect_image_container(bytes: &[u8]) -> Option<ImageContainer> {
         items: sink.items,
         items_truncated: sink.truncated,
         flags,
-        problems,
+        problems: problems.finish(),
     })
 }
 
@@ -1353,6 +1722,9 @@ mod tests {
         bmp[22..26].copy_from_slice(&(-2i32).to_le_bytes()); // height top-down
         bmp[26..28].copy_from_slice(&1u16.to_le_bytes()); // planes
         bmp[28..30].copy_from_slice(&24u16.to_le_bytes()); // bpp
+        bmp.extend_from_slice(&[0u8; 24]); // 4x2 24bpp pixels
+        let size = bmp.len() as u32;
+        bmp[2..6].copy_from_slice(&size.to_le_bytes());
         let container = inspect_image_container(&bmp).unwrap();
         assert_eq!(container.info.format, ImageFormat::Bmp);
         assert!(container.flags.contains(&"top-down"));

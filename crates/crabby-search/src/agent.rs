@@ -13,6 +13,12 @@
 //! - Clipboard results are excluded unless the caller holds
 //!   `can_read_clipboard`; sensitive-looking entries stay
 //!   masked even then unless `can_read_sensitive`.
+//! - Saved searches (`list_saved_searches` /
+//!   `save_saved_search` / `delete_saved_search`) operate on
+//!   the shared store handle the host wired in; without one
+//!   they refuse as not wired. Save/delete need
+//!   `can_execute` plus confirmation, are undoable, and
+//!   audit counts only — never the saved query text.
 //! - Library facade only, not a network endpoint.
 //! - Session bounds: a shared `SessionQuota` (request/mutation
 //!   caps + grant expiry, `crabby-agent-types`) is enforced on
@@ -22,6 +28,9 @@
 
 use crabby_agent_types::SessionQuota;
 
+use crate::explain::{
+    explain_query as explain_model_query, facet_counts, group_results, suggest_corrections,
+};
 use crate::federation::{
     candidates_from_search_items, plan_federation, plan_forget, sanitize_query, Caps, ForgetScope,
     PrivacyPolicy, Source,
@@ -31,6 +40,7 @@ use crate::index_maintenance::{
     RootState,
 };
 use crate::model::{Category, Engine, ItemAction, ScoredItem, SourceStatus};
+use crate::query_recovery::{recovery_report, Severity};
 use crate::smart_folder::{
     evaluate_smart_folder, preset_smart_folders, validate_smart_folder, FileEntry, SmartFolder,
 };
@@ -129,33 +139,10 @@ impl HostPlan {
     }
 }
 
-/// Settings catalog slugs the shell resolver accepts
-/// (`crabby-shell` `settings_deeplink` aliases); a slug outside
-/// this list is not a page this overlay may ask it to open.
-const SETTINGS_SLUGS: &[&str] = &[
-    "appearance",
-    "wallpaper",
-    "display",
-    "network",
-    "bluetooth",
-    "sound",
-    "notifications",
-    "privacy",
-    "accounts",
-    "accessibility",
-    "keyboard",
-    "search",
-    "about",
-    "power",
-    "storage",
-    "printers",
-    "default-apps",
-    "startup",
-    "gaming",
-    "time-language",
-    "update",
-];
-
+/// Settings pages the shell resolver accepts: every mirrored
+/// core page id plus the legacy category slugs
+/// (`crate::settings_catalog`); a page outside that catalog is
+/// not one this overlay may ask Shell to open.
 /// Suite catalog id -> installed binary. `files` is the one
 /// whose binary is not `crabby-<id>`; anything outside this
 /// table is not a suite app and never reaches argv.
@@ -199,11 +186,18 @@ fn valid_absolute_path(s: &str) -> bool {
 }
 
 fn valid_program(s: &str) -> bool {
+    // Bare program name only: no path, no flag-shaped or
+    // dot-segment argv[0].
     !s.is_empty()
         && s.len() <= 128
+        && !s.starts_with(['-', '.'])
         && !s.contains(['/', '\\'])
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+}
+
+fn valid_home(home: &str) -> bool {
+    valid_absolute_path(home) && !home.split(['/', '\\']).any(|seg| seg == "..")
 }
 
 /// Build the host plan for an item action. `meta` is the
@@ -220,7 +214,7 @@ pub fn host_plan(action: &ItemAction, meta: &[(String, String)], home: &str) -> 
             if let Some(entry) = meta_get("Entry") {
                 if entry.ends_with(".desktop")
                     && valid_absolute_path(&entry)
-                    && !entry.split('/').any(|seg| seg == "..")
+                    && !entry.split(['/', '\\']).any(|seg| seg == "..")
                 {
                     let mut chain = vec![vec!["gio".into(), "launch".into(), entry]];
                     if let Some(program) = meta_get("Program").filter(|p| valid_program(p)) {
@@ -277,7 +271,7 @@ pub fn host_plan(action: &ItemAction, meta: &[(String, String)], home: &str) -> 
             })
         }
         ItemAction::OpenSetting(slug) => {
-            if !SETTINGS_SLUGS.contains(&slug.as_str()) {
+            if !crate::settings_catalog::is_openable_settings_page(slug) {
                 return None;
             }
             Some(HostPlan::SpawnChain {
@@ -309,6 +303,9 @@ pub fn host_plan(action: &ItemAction, meta: &[(String, String)], home: &str) -> 
                 argv_chain: vec![argv(&["systemctl", "poweroff"])],
             }),
             "screenshot" => {
+                if !valid_home(home) {
+                    return None;
+                }
                 let shot = format!("{home}/Pictures/crabby-screenshot.png");
                 Some(HostPlan::SpawnChain {
                     description: "Take a screenshot to ~/Pictures/crabby-screenshot.png".into(),
@@ -331,18 +328,18 @@ pub fn host_plan(action: &ItemAction, meta: &[(String, String)], home: &str) -> 
                     vec!["foot".into()],
                 ],
             }),
-            "empty-trash" => Some(HostPlan::EmptyTrash {
+            "empty-trash" if valid_home(home) => Some(HostPlan::EmptyTrash {
                 dirs: vec![
                     format!("{home}/.local/share/Trash/files"),
                     format!("{home}/.local/share/Trash/info"),
                 ],
             }),
-            "new-folder" => Some(HostPlan::CreateFolder {
+            "new-folder" if valid_home(home) => Some(HostPlan::CreateFolder {
                 parent: home.to_string(),
             }),
             _ => None,
         },
-        ItemAction::CopyText(_) | ItemAction::Info => None,
+        ItemAction::CopyText(_) | ItemAction::ApplySavedSearch(_) | ItemAction::Info => None,
     }
 }
 
@@ -356,6 +353,10 @@ pub struct Execution {
     pub copy_text: Option<String>,
     /// Theme the host should switch to, if any.
     pub theme: Option<String>,
+    /// Query the host should put in the search field, if any
+    /// (applying a saved search). Applying it executes
+    /// nothing by itself; the host re-runs the search.
+    pub apply_query: Option<String>,
     pub undoable: bool,
     /// Host-executable plan (launch/open/system action), if
     /// any. The library never spawns; the host does.
@@ -459,13 +460,112 @@ pub struct SmartFolderView {
     pub summary: String,
 }
 
+/// One query diagnostic as an agent may see it: the caller's
+/// own token echoed back sanitised, plus the rewritten fix
+/// when the recovery model has an obvious one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagnosticView {
+    pub kind: String,
+    pub severity: String,
+    pub token: String,
+    pub message: String,
+    pub fix: Option<String>,
+}
+
+/// One zero-result widening rewrite. Built only from the
+/// caller's own tokens; running it is the caller's choice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelaxationView {
+    pub label: String,
+    pub query: String,
+    pub changed: Vec<String>,
+}
+
+/// One typo correction. The correction word comes only from
+/// a title the caller is permitted to see (see
+/// [`AgentApi::explain_query`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuggestionView {
+    pub query: String,
+    pub mistyped: String,
+    pub correction: String,
+    pub distance: usize,
+}
+
+/// Query explanation + recovery as an agent may see it:
+/// how the query parses, facet/group counts over the results
+/// the caller is permitted to see, diagnostics always, and
+/// relaxations + typo suggestions only on zero visible
+/// results. Counts are over at most
+/// [`MAX_EXPLAIN_RESULTS`] visible results;
+/// `results_capped` says when that bound was hit, so a
+/// capped count is never presented as a total.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExplainView {
+    pub summary: String,
+    pub scope: Option<String>,
+    pub terms: Vec<String>,
+    pub phrases: Vec<String>,
+    pub exclusions: Vec<String>,
+    pub operators: Vec<(String, String)>,
+    pub is_browse: bool,
+    pub conversion: Option<String>,
+    pub result_count: usize,
+    pub results_capped: bool,
+    /// (category label, visible count), every category,
+    /// zeros included. Clipboard is 0 without
+    /// `can_read_clipboard`, never its real count.
+    pub facets: Vec<(String, usize)>,
+    /// (category label, visible count, top score) in the
+    /// grouped order the overlay sections would use.
+    pub groups: Vec<(String, usize, Option<i32>)>,
+    pub diagnostics: Vec<DiagnosticView>,
+    pub relaxations: Vec<RelaxationView>,
+    pub suggestions: Vec<SuggestionView>,
+    pub recovery_summary: String,
+}
+
+/// One saved search as an agent may see it. The query is
+/// the user's own saved text, returned only to a caller
+/// holding `can_query` (and masked by the sensitive rules
+/// on the query path when it looks like a credential).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedSearchView {
+    pub name: String,
+    pub query: String,
+    pub created_unix: i64,
+    pub last_run_unix: i64,
+    pub run_count: u32,
+}
+
+/// Saved-searches store as an agent may see it: honest
+/// status/note plus the entries, most recently run first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedSearchesView {
+    pub status: String,
+    pub note: String,
+    pub searches: Vec<SavedSearchView>,
+}
+
+/// Visible results the explain verb counts over. Deeper than
+/// a query page so facets are meaningful, still bounded.
+pub const MAX_EXPLAIN_RESULTS: usize = 1_000;
+
 enum Undo {
     RestoreHistory(crate::model::History),
+    RestoreSavedSearches(
+        crate::saved_searches::SavedSearches,
+        crate::file_search::SavedSearchStore,
+    ),
 }
 
 pub struct AgentApi {
     pub engine: Engine,
     pub permissions: AgentPermissions,
+    /// Shared saved-searches store, when the host wired one
+    /// (same handle the provider renders). `None` = the
+    /// saved-search verbs refuse as not wired.
+    saved: Option<crate::saved_searches::SavedSearches>,
     quota: SessionQuota,
     requests_done: u64,
     mutations_done: u64,
@@ -478,6 +578,7 @@ impl AgentApi {
         Self {
             engine,
             permissions,
+            saved: None,
             quota: SessionQuota::default(),
             requests_done: 0,
             mutations_done: 0,
@@ -496,6 +597,18 @@ impl AgentApi {
 
     pub fn quota(&self) -> SessionQuota {
         self.quota
+    }
+
+    /// Wire the shared saved-searches store (the same handle
+    /// given to the provider assembly). Host-only, like
+    /// `with_quota`: an agent argument can never reach this.
+    pub fn with_saved_searches(mut self, saved: crate::saved_searches::SavedSearches) -> Self {
+        self.saved = Some(saved);
+        self
+    }
+
+    pub fn saved_searches(&self) -> Option<crate::saved_searches::SavedSearches> {
+        self.saved.clone()
     }
 
     /// Charge one request against the quota. Refusals still
@@ -518,7 +631,13 @@ impl AgentApi {
         // and bound the length.
         let detail: String = detail
             .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
+            .map(|c| {
+                if c.is_control() || crate::model::is_format_char(c) {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .take(512)
             .collect();
         if self.audit.len() >= MAX_AUDIT_ENTRIES {
@@ -542,7 +661,13 @@ impl AgentApi {
         // exactly what the title mask was hiding.
         let mask = item.sensitive && !self.permissions.can_read_sensitive;
         ResultView {
-            id: item.id.clone(),
+            // Ids can be path-bearing (files:/…/credentials.json):
+            // mask them with the title, or the mask leaks.
+            id: if mask {
+                "sensitive:hidden".into()
+            } else {
+                item.id.clone()
+            },
             title: if mask {
                 "Sensitive entry (hidden)".into()
             } else {
@@ -582,9 +707,17 @@ impl AgentApi {
             ));
         }
         let limit = limit.clamp(1, MAX_QUERY_LIMIT);
+        // Filtering clipboard out after a shallow search
+        // starved non-clipboard results below a wall of
+        // clipboard hits; search deeper when filtering.
+        let depth = if self.permissions.can_read_clipboard {
+            limit
+        } else {
+            1_000
+        };
         Ok(self
             .engine
-            .search(text, None, limit * 2, now)
+            .search(text, None, depth, now)
             .iter()
             .filter(|r| {
                 self.permissions.can_read_clipboard || r.item.category != Category::Clipboard
@@ -639,6 +772,17 @@ impl AgentApi {
                     "allowed when an undoable action exists".into()
                 } else {
                     "permission denied: agent is query-only".into()
+                },
+            },
+            ActionInfo {
+                name: "explain_query",
+                description: "Explain how a query parses, with facet/group counts over visible results, operator diagnostics, and zero-result relaxations + typo suggestions (clipboard withheld and sensitive titles never used as suggestion sources without permission)",
+                allowed: self.permissions.can_query,
+                requires_confirmation: false,
+                reason: if self.permissions.can_query {
+                    "allowed".into()
+                } else {
+                    "permission denied".into()
                 },
             },
             ActionInfo {
@@ -718,7 +862,166 @@ impl AgentApi {
                     "permission denied".into()
                 },
             },
+            ActionInfo {
+                name: "list_saved_searches",
+                description: "List saved searches (name, query, run history) from the wired store; refuses when no store is wired",
+                allowed: self.permissions.can_query && self.saved.is_some(),
+                requires_confirmation: false,
+                reason: if !self.permissions.can_query {
+                    "permission denied".into()
+                } else if self.saved.is_none() {
+                    "not wired: no saved-searches store".into()
+                } else {
+                    "allowed".into()
+                },
+            },
+            ActionInfo {
+                name: "save_saved_search",
+                description: "Save or replace a named search query in the wired store (undoable; audit carries counts only, never the query)",
+                allowed: self.permissions.can_execute && self.saved.is_some(),
+                requires_confirmation: self.permissions.require_confirmation,
+                reason: if !self.permissions.can_execute {
+                    "permission denied: agent is query-only".into()
+                } else if self.saved.is_none() {
+                    "not wired: no saved-searches store".into()
+                } else {
+                    "allowed".into()
+                },
+            },
+            ActionInfo {
+                name: "delete_saved_search",
+                description: "Delete a saved search by name from the wired store (undoable; audit carries counts only)",
+                allowed: self.permissions.can_execute && self.saved.is_some(),
+                requires_confirmation: self.permissions.require_confirmation,
+                reason: if !self.permissions.can_execute {
+                    "permission denied: agent is query-only".into()
+                } else if self.saved.is_none() {
+                    "not wired: no saved-searches store".into()
+                } else {
+                    "allowed".into()
+                },
+            },
         ]
+    }
+
+    /// Explain a query and, on zero visible results, plan its
+    /// recovery. Read-only: runs the same ranked search as
+    /// [`AgentApi::query`] for counts, records no history,
+    /// executes nothing.
+    ///
+    /// Permission rules match `query`, with one addition for
+    /// the suggestion vocabulary: a correction word is drawn
+    /// only from titles the caller may already see.
+    /// Clipboard titles need `can_read_clipboard`; sensitive
+    /// titles need `can_read_sensitive` even then. Without
+    /// those, a mistyped query near a clipboard/sensitive
+    /// word simply gets no suggestion for it, and facet
+    /// counts never reveal how many clipboard items matched.
+    pub fn explain_query(&mut self, text: &str, now: i64) -> Result<ExplainView, String> {
+        self.charge(false, now)?;
+        if !self.permissions.can_query {
+            return Err("permission denied: agent may not query search".into());
+        }
+        if text.chars().count() > MAX_QUERY_CHARS {
+            return Err(format!(
+                "invalid input: query exceeds {MAX_QUERY_CHARS} characters"
+            ));
+        }
+        let explanation = explain_model_query(text);
+        // Search one past the cap (or, when clipboard is
+        // withheld, to the candidate cap) so `results_capped`
+        // is exact and a wall of withheld clipboard hits can
+        // never fake a zero-result recovery.
+        let depth = if self.permissions.can_read_clipboard {
+            MAX_EXPLAIN_RESULTS + 1
+        } else {
+            crate::model::MAX_CANDIDATES
+        };
+        let mut visible: Vec<ScoredItem> = self
+            .engine
+            .search(text, None, depth, now)
+            .into_iter()
+            .filter(|r| {
+                self.permissions.can_read_clipboard || r.item.category != Category::Clipboard
+            })
+            .collect();
+        let results_capped = visible.len() > MAX_EXPLAIN_RESULTS;
+        visible.truncate(MAX_EXPLAIN_RESULTS);
+        let result_count = visible.len();
+        let facets = facet_counts(&visible)
+            .into_iter()
+            .map(|(cat, n)| (cat.label().to_string(), n))
+            .collect();
+        let groups = group_results(visible)
+            .into_iter()
+            .map(|g| (g.label().to_string(), g.items.len(), g.top_score()))
+            .collect();
+        let recovery = recovery_report(text, result_count);
+        let suggestions = if result_count == 0 && !explanation.is_browse {
+            let titles: Vec<String> = self
+                .engine
+                .candidate_items(explanation.scope)
+                .into_iter()
+                .filter(|item| {
+                    (self.permissions.can_read_clipboard || item.category != Category::Clipboard)
+                        && (self.permissions.can_read_sensitive || !item.sensitive)
+                })
+                .map(|item| item.title)
+                .collect();
+            let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+            suggest_corrections(text, &refs)
+                .into_iter()
+                .map(|s| SuggestionView {
+                    query: s.query,
+                    mistyped: s.mistyped,
+                    correction: s.correction,
+                    distance: s.distance,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(ExplainView {
+            summary: explanation.summary(),
+            scope: explanation.scope.map(|c| c.label().to_string()),
+            terms: explanation.terms,
+            phrases: explanation.phrases,
+            exclusions: explanation.exclusions,
+            operators: explanation.operators,
+            is_browse: explanation.is_browse,
+            conversion: explanation.conversion,
+            result_count,
+            results_capped,
+            facets,
+            groups,
+            diagnostics: recovery
+                .diagnostics
+                .iter()
+                .map(|d| DiagnosticView {
+                    kind: d.kind.label().to_string(),
+                    severity: match d.severity {
+                        Severity::Error => "error",
+                        Severity::Warning => "warning",
+                        Severity::Info => "info",
+                    }
+                    .to_string(),
+                    token: d.token.clone(),
+                    message: d.message.clone(),
+                    fix: d.fix.clone(),
+                })
+                .collect(),
+            relaxations: recovery
+                .relaxations
+                .iter()
+                .map(|r| RelaxationView {
+                    label: r.label.to_string(),
+                    query: r.query.clone(),
+                    changed: r.changed.clone(),
+                })
+                .collect(),
+            suggestions,
+            recovery_summary: recovery.summary(),
+        })
     }
 
     /// Leap-12 federation plan over provider items. Read-only:
@@ -826,7 +1129,7 @@ impl AgentApi {
                 Source::from_id(value)
                     .ok_or_else(|| format!("invalid input: unknown source {value:?}"))?,
             ),
-            other => return Err(format!("invalid input: unknown forget scope {other:?}")),
+            _ => return Err("invalid input: unknown forget scope".into()),
         };
         let plan = plan_forget(&scope);
         Ok(ForgetPlanView {
@@ -1055,6 +1358,7 @@ impl AgentApi {
             message: String::new(),
             copy_text: None,
             theme: None,
+            apply_query: None,
             undoable: false,
             host_plan: None,
         };
@@ -1064,7 +1368,7 @@ impl AgentApi {
                 execution.wired = true;
                 execution.copy_text = Some(text.clone());
                 execution.message = format!(
-                    "Copied {} result to the clipboard.",
+                    "Ready to copy {} result; host puts it on the clipboard.",
                     item.category.singular().to_lowercase()
                 );
             }
@@ -1072,7 +1376,8 @@ impl AgentApi {
                 "theme-light" | "theme-dark" | "theme-glass" => {
                     let theme = action.trim_start_matches("theme-").to_string();
                     execution.wired = true;
-                    execution.message = format!("Switched overlay theme to {theme}.");
+                    execution.message =
+                        format!("Ready to switch overlay theme to {theme}; host applies it.");
                     execution.theme = Some(theme);
                 }
                 "clear-recents" => {
@@ -1146,13 +1451,64 @@ impl AgentApi {
                     }
                 }
             }
+            ItemAction::ApplySavedSearch(name) => {
+                match &self.saved {
+                    Some(saved) => match saved.apply(name, now) {
+                        Ok(applied) => {
+                            execution.wired = true;
+                            execution.message = match &applied.warning {
+                                Some(warning) => {
+                                    format!("Saved search {:?} applied; {warning}.", applied.name)
+                                }
+                                None => format!(
+                                    "Saved search {:?} applied; run recorded.",
+                                    applied.name
+                                ),
+                            };
+                            execution.apply_query = Some(applied.query);
+                        }
+                        Err(e) => {
+                            execution.message = format!("Cannot apply saved search {name:?}: {e}.");
+                        }
+                    },
+                    None => {
+                        // Provider rendered the item but no
+                        // shared handle reached this facade:
+                        // apply the query the item carries,
+                        // honestly without recording the run.
+                        let query = item
+                            .preview
+                            .meta
+                            .iter()
+                            .find(|(k, _)| k == "Query")
+                            .map(|(_, v)| v.clone());
+                        match query {
+                            Some(query) => {
+                                execution.wired = true;
+                                execution.message = format!(
+                                    "Saved search {name:?} applied; run not recorded (no store handle wired)."
+                                );
+                                execution.apply_query = Some(query);
+                            }
+                            None => {
+                                execution.message = format!(
+                                    "Cannot apply saved search {name:?}: no query recorded."
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             ItemAction::Info => {
                 execution.message = "Informational result; nothing to execute.".into();
             }
         }
-        // Frecency: record intent even for catalog items, but
-        // not for clear-recents (it just erased history).
-        if id != "actions:clear-recents" {
+        // Frecency: record intent for real executions and
+        // ready host plans, but not for clear-recents (it
+        // just erased history) and not when nothing happened
+        // (Info rows, unknown/invalid actions).
+        let acted = execution.wired || execution.host_plan.is_some();
+        if acted && id != "actions:clear-recents" {
             self.engine.history.record(id, now);
         }
         let undo_note = if execution.undoable {
@@ -1166,10 +1522,225 @@ impl AgentApi {
             now,
             "execute",
             format!("{id}: wired={} ({})", execution.wired, item.status.label()),
-            true,
+            acted,
             undo_note,
         );
         Ok(execution)
+    }
+
+    /// List saved searches from the wired store. Read-only;
+    /// the store refreshes from disk first, so external
+    /// edits are visible.
+    pub fn list_saved_searches(&mut self, now: i64) -> Result<SavedSearchesView, String> {
+        self.charge(false, now)?;
+        if !self.permissions.can_query {
+            return Err("permission denied: agent may not query search".into());
+        }
+        let Some(saved) = &self.saved else {
+            return Err(
+                "saved searches are not wired: no store handle (host must wire \
+                 the canonical default or --saved-searches PATH)"
+                    .into(),
+            );
+        };
+        Ok(SavedSearchesView {
+            status: saved.status().label().to_string(),
+            note: saved.note(),
+            searches: saved
+                .list()
+                .into_iter()
+                .map(|s| SavedSearchView {
+                    name: s.name,
+                    query: s.query,
+                    created_unix: s.created_unix,
+                    last_run_unix: s.last_run_unix,
+                    run_count: s.run_count,
+                })
+                .collect(),
+        })
+    }
+
+    /// Save or replace a named search. Needs `can_execute`
+    /// and, when the host requires it, explicit confirmation.
+    /// Undoable; the audit entry carries counts only, never
+    /// the name or query text.
+    pub fn save_saved_search(
+        &mut self,
+        name: &str,
+        query: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        if let Err(e) = self.charge(true, now) {
+            self.log(
+                now,
+                "save_saved_search",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if !self.permissions.can_execute {
+            self.log(
+                now,
+                "save_saved_search",
+                "refused: query-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent is query-only".into());
+        }
+        if self.permissions.require_confirmation && !confirmed {
+            self.log(
+                now,
+                "save_saved_search",
+                "confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required to save a search".into());
+        }
+        let Some(saved) = self.saved.clone() else {
+            self.log(
+                now,
+                "save_saved_search",
+                "refused: not wired".into(),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "saved searches are not wired: no store handle (host must wire \
+                 the canonical default or --saved-searches PATH)"
+                    .into(),
+            );
+        };
+        let snapshot = saved.snapshot();
+        match saved.save(name, query, now) {
+            Ok((entry, replaced)) => {
+                if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
+                    self.undo_stack.remove(0);
+                }
+                self.undo_stack
+                    .push(Undo::RestoreSavedSearches(saved.clone(), snapshot));
+                let total = saved.len();
+                self.log(
+                    now,
+                    "save_saved_search",
+                    format!("saved search stored ({total} total, replaced={replaced})"),
+                    true,
+                    "call undo to restore",
+                );
+                Ok(if replaced {
+                    format!("Saved search {:?} updated ({total} total).", entry.name)
+                } else {
+                    format!("Saved search {:?} stored ({total} total).", entry.name)
+                })
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "save_saved_search",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Delete a saved search by name. Same gates as
+    /// [`AgentApi::save_saved_search`]; undoable.
+    pub fn delete_saved_search(
+        &mut self,
+        name: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        if let Err(e) = self.charge(true, now) {
+            self.log(
+                now,
+                "delete_saved_search",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if !self.permissions.can_execute {
+            self.log(
+                now,
+                "delete_saved_search",
+                "refused: query-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent is query-only".into());
+        }
+        if self.permissions.require_confirmation && !confirmed {
+            self.log(
+                now,
+                "delete_saved_search",
+                "confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required to delete a saved search".into());
+        }
+        let Some(saved) = self.saved.clone() else {
+            self.log(
+                now,
+                "delete_saved_search",
+                "refused: not wired".into(),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "saved searches are not wired: no store handle (host must wire \
+                 the canonical default or --saved-searches PATH)"
+                    .into(),
+            );
+        };
+        let snapshot = saved.snapshot();
+        match saved.delete(name) {
+            Ok(true) => {
+                if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
+                    self.undo_stack.remove(0);
+                }
+                self.undo_stack
+                    .push(Undo::RestoreSavedSearches(saved.clone(), snapshot));
+                let total = saved.len();
+                self.log(
+                    now,
+                    "delete_saved_search",
+                    format!("saved search deleted ({total} remain)"),
+                    true,
+                    "call undo to restore",
+                );
+                Ok(format!("Saved search {name:?} deleted ({total} remain)."))
+            }
+            Ok(false) => {
+                self.log(
+                    now,
+                    "delete_saved_search",
+                    "no such saved search".into(),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("no saved search named {name:?}"))
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "delete_saved_search",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
     }
 
     pub fn undo(&mut self, now: i64) -> Result<String, String> {
@@ -1206,6 +1777,31 @@ impl AgentApi {
                 );
                 Ok(format!("Restored {n} search recents."))
             }
+            Some(Undo::RestoreSavedSearches(saved, snapshot)) => {
+                let n = snapshot.len();
+                match saved.restore(snapshot) {
+                    Ok(()) => {
+                        self.log(
+                            now,
+                            "undo",
+                            format!("restored saved searches ({n} entries)"),
+                            true,
+                            "redo by saving/deleting again",
+                        );
+                        Ok(format!("Restored saved searches ({n} entries)."))
+                    }
+                    Err(e) => {
+                        self.log(
+                            now,
+                            "undo",
+                            format!("refused: {e}"),
+                            false,
+                            "no state changed",
+                        );
+                        Err(e)
+                    }
+                }
+            }
             None => {
                 self.log(
                     now,
@@ -1239,6 +1835,332 @@ mod tests {
 
     fn api(perms: AgentPermissions) -> AgentApi {
         AgentApi::new(Engine::new(demo_providers(NOW)), perms)
+    }
+
+    // -- explain_query verb -----------------------------------
+
+    struct ExplainFixture(Category);
+
+    fn fixture_item(
+        id: &str,
+        title: &str,
+        category: Category,
+        sensitive: bool,
+    ) -> crate::model::SearchItem {
+        crate::model::SearchItem {
+            id: id.into(),
+            title: title.into(),
+            subtitle: String::new(),
+            category,
+            keywords: Vec::new(),
+            provider: "fixture".into(),
+            status: SourceStatus::Demo,
+            action: ItemAction::Info,
+            preview: crate::model::Preview {
+                heading: title.into(),
+                body: Vec::new(),
+                meta: Vec::new(),
+            },
+            sensitive,
+            rank_hint: None,
+        }
+    }
+
+    impl crate::model::Provider for ExplainFixture {
+        fn id(&self) -> &'static str {
+            "explain-fixture"
+        }
+        fn label(&self) -> &'static str {
+            "Fixture"
+        }
+        fn category(&self) -> Category {
+            self.0
+        }
+        fn status(&self) -> SourceStatus {
+            SourceStatus::Demo
+        }
+        fn note(&self) -> String {
+            "fixture".into()
+        }
+        fn items(&self, _query: &str) -> Vec<crate::model::SearchItem> {
+            vec![
+                fixture_item("apps:report", "Quarterly report", Category::App, false),
+                fixture_item(
+                    "clip:secret",
+                    "zebraunicorn secretphrase",
+                    Category::Clipboard,
+                    true,
+                ),
+                fixture_item("clip:plain", "melonharbor note", Category::Clipboard, false),
+                fixture_item(
+                    "files:vault",
+                    "vaultcombination ledger",
+                    Category::File,
+                    true,
+                ),
+            ]
+            .into_iter()
+            .filter(|item| item.category == self.0)
+            .collect()
+        }
+    }
+
+    fn explain_api(perms: AgentPermissions) -> AgentApi {
+        AgentApi::new(
+            Engine::new(
+                [Category::App, Category::File, Category::Clipboard]
+                    .into_iter()
+                    .map(|c| Box::new(ExplainFixture(c)) as Box<dyn crate::model::Provider>)
+                    .collect(),
+            ),
+            perms,
+        )
+    }
+
+    #[test]
+    fn explain_query_reports_parse_facets_and_groups() {
+        let mut facade = explain_api(AgentPermissions::default());
+        let view = facade
+            .explain_query("file:report ext:pdf -draft", NOW)
+            .unwrap();
+        assert_eq!(view.scope.as_deref(), Some("Files"));
+        assert_eq!(view.terms, ["report"]);
+        assert_eq!(view.exclusions, ["draft"]);
+        assert_eq!(view.operators, [("ext".into(), "pdf".into())]);
+        assert!(!view.is_browse);
+        assert!(view.summary.contains("Files"), "{}", view.summary);
+        // Facets cover every category; groups only non-empty.
+        assert_eq!(view.facets.len(), Category::ALL.len());
+        assert!(view
+            .groups
+            .iter()
+            .all(|(_, n, top)| *n > 0 && top.is_some()));
+        assert_eq!(
+            view.facets.iter().map(|(_, n)| n).sum::<usize>(),
+            view.result_count
+        );
+        assert!(facade
+            .actions()
+            .iter()
+            .any(|a| a.name == "explain_query" && a.allowed));
+    }
+
+    #[test]
+    fn explain_query_diagnostics_and_zero_result_recovery() {
+        let mut facade = explain_api(AgentPermissions::default());
+        // Near-miss operator: diagnostic with a rewritten fix,
+        // and (zero visible results) relaxations.
+        let view = facade.explain_query("report exts:pdf", NOW).unwrap();
+        assert_eq!(view.result_count, 0);
+        assert!(
+            view.diagnostics.iter().any(|d| {
+                d.kind == "misspelled operator"
+                    && d.severity == "error"
+                    && d.fix.as_deref() == Some("report ext:pdf")
+            }),
+            "{:?}",
+            view.diagnostics
+        );
+        assert!(!view.relaxations.is_empty());
+        assert!(!view.recovery_summary.is_empty());
+        // A matching query is never second-guessed.
+        let view = facade.explain_query("report", NOW).unwrap();
+        assert!(view.result_count > 0);
+        assert!(view.relaxations.is_empty());
+        assert!(view.suggestions.is_empty());
+    }
+
+    #[test]
+    fn explain_query_suggestions_never_leak_withheld_titles() {
+        // Visible typo: corrected from the app title.
+        let mut facade = explain_api(AgentPermissions::default());
+        let view = facade.explain_query("reprot", NOW).unwrap();
+        assert_eq!(view.result_count, 0);
+        assert!(
+            view.suggestions
+                .iter()
+                .any(|s| s.correction == "report" && s.query == "report"),
+            "{:?}",
+            view.suggestions
+        );
+        // Clipboard + sensitive words are not suggestion
+        // sources without their permissions: no correction,
+        // and the withheld words appear nowhere in the view.
+        for typo in ["zebraunicornn", "melonharborr", "vaultcombinationn"] {
+            let view = facade.explain_query(typo, NOW).unwrap();
+            assert_eq!(view.result_count, 0, "{typo}");
+            // The typo itself echoes the caller's own text;
+            // what must never appear is a correction drawn
+            // from a withheld title.
+            for secret in ["zebraunicorn", "melonharbor", "vaultcombination"] {
+                assert!(
+                    view.suggestions.iter().all(|s| s.correction != secret),
+                    "{typo} leaked {secret}: {:?}",
+                    view.suggestions
+                );
+            }
+        }
+        // Clipboard permission alone still withholds the
+        // sensitive clipboard word, but allows the plain one.
+        let mut clip = explain_api(AgentPermissions {
+            can_read_clipboard: true,
+            ..AgentPermissions::default()
+        });
+        let view = clip.explain_query("melonharborr", NOW).unwrap();
+        assert!(
+            view.suggestions
+                .iter()
+                .any(|s| s.correction == "melonharbor"),
+            "{:?}",
+            view.suggestions
+        );
+        let view = clip.explain_query("zebraunicornn", NOW).unwrap();
+        assert!(view
+            .suggestions
+            .iter()
+            .all(|s| s.correction != "zebraunicorn"));
+        // Both permissions: the sensitive word may be offered.
+        let mut full = explain_api(AgentPermissions {
+            can_read_clipboard: true,
+            can_read_sensitive: true,
+            ..AgentPermissions::default()
+        });
+        let view = full.explain_query("zebraunicornn", NOW).unwrap();
+        assert!(
+            view.suggestions
+                .iter()
+                .any(|s| s.correction == "zebraunicorn"),
+            "{:?}",
+            view.suggestions
+        );
+    }
+
+    #[test]
+    fn explain_query_counts_never_reveal_withheld_clipboard() {
+        // Exact clipboard text matches a withheld item; the
+        // view must read as zero results, clipboard facet 0.
+        let mut facade = explain_api(AgentPermissions::default());
+        let view = facade.explain_query("zebraunicorn", NOW).unwrap();
+        assert_eq!(view.result_count, 0);
+        assert!(view
+            .facets
+            .iter()
+            .any(|(label, n)| label == "Clipboard" && *n == 0));
+        assert!(view.groups.iter().all(|(label, _, _)| label != "Clipboard"));
+        // Scoped to clipboard without permission: still zero,
+        // no suggestions harvested from the scope.
+        let view = facade.explain_query("clip:melonharborr", NOW).unwrap();
+        assert_eq!(view.result_count, 0);
+        assert!(view.suggestions.is_empty());
+        // With permission the same query counts honestly.
+        let mut clip = explain_api(AgentPermissions {
+            can_read_clipboard: true,
+            ..AgentPermissions::default()
+        });
+        let view = clip.explain_query("zebraunicorn", NOW).unwrap();
+        assert_eq!(view.result_count, 1);
+        assert!(view
+            .facets
+            .iter()
+            .any(|(label, n)| label == "Clipboard" && *n == 1));
+    }
+
+    struct FloodFixture(Category, usize);
+
+    impl crate::model::Provider for FloodFixture {
+        fn id(&self) -> &'static str {
+            "flood-fixture"
+        }
+        fn label(&self) -> &'static str {
+            "Flood"
+        }
+        fn category(&self) -> Category {
+            self.0
+        }
+        fn status(&self) -> SourceStatus {
+            SourceStatus::Demo
+        }
+        fn note(&self) -> String {
+            "fixture".into()
+        }
+        fn items(&self, _query: &str) -> Vec<crate::model::SearchItem> {
+            (0..self.1)
+                .map(|i| {
+                    fixture_item(
+                        &format!("flood:{i}"),
+                        &format!("report flood {i}"),
+                        self.0,
+                        false,
+                    )
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn explain_query_capped_counts_and_clipboard_wall() {
+        // Over the cap: count is the cap, flagged capped.
+        let mut facade = AgentApi::new(
+            Engine::new(vec![Box::new(FloodFixture(
+                Category::File,
+                MAX_EXPLAIN_RESULTS + 5,
+            ))]),
+            AgentPermissions::default(),
+        );
+        let view = facade.explain_query("report", NOW).unwrap();
+        assert_eq!(view.result_count, MAX_EXPLAIN_RESULTS);
+        assert!(view.results_capped);
+        assert!(view.relaxations.is_empty());
+        // A wall of withheld clipboard hits must not fake
+        // zero visible results when a file also matches.
+        let mut facade = AgentApi::new(
+            Engine::new(vec![
+                Box::new(FloodFixture(Category::Clipboard, MAX_EXPLAIN_RESULTS + 5)),
+                Box::new(ExplainFixture(Category::App)),
+            ]),
+            AgentPermissions::default(),
+        );
+        let view = facade.explain_query("report", NOW).unwrap();
+        assert_eq!(view.result_count, 1);
+        assert!(!view.results_capped);
+        assert!(view.relaxations.is_empty());
+        assert!(view.suggestions.is_empty());
+    }
+
+    #[test]
+    fn explain_query_gates_permission_cap_and_quota() {
+        let mut denied = explain_api(AgentPermissions {
+            can_query: false,
+            ..AgentPermissions::default()
+        });
+        assert!(denied.explain_query("report", NOW).is_err());
+        assert!(denied
+            .actions()
+            .iter()
+            .any(|a| a.name == "explain_query" && !a.allowed));
+        let mut facade = explain_api(AgentPermissions::default());
+        let long = "x".repeat(MAX_QUERY_CHARS + 1);
+        assert!(facade.explain_query(&long, NOW).is_err());
+        // Hostile control/format characters in the query are
+        // stripped from the rendered summary.
+        let view = facade
+            .explain_query("report\u{202e}\u{0007} ext:pdf", NOW)
+            .unwrap();
+        assert!(!view.summary.contains('\u{202e}'));
+        assert!(!view.summary.contains('\u{0007}'));
+        // Quota: one request, then refused.
+        let mut limited = explain_api(AgentPermissions::default()).with_quota(SessionQuota {
+            max_requests: 1,
+            max_mutations: 0,
+            expires_at_unix: None,
+        });
+        assert!(limited.explain_query("report", NOW).is_ok());
+        let err = limited.explain_query("report", NOW).unwrap_err();
+        assert!(err.contains("quota"), "{err}");
+        // Browse query: no suggestions, no relaxations storm.
+        let view = facade.explain_query("", NOW).unwrap();
+        assert!(view.is_browse);
+        assert!(view.suggestions.is_empty());
     }
 
     #[test]
@@ -1548,6 +2470,13 @@ mod tests {
         assert!(host_plan(&ItemAction::OpenPath("relative/a.txt".into()), &[], home).is_none());
         assert!(host_plan(&ItemAction::LaunchApp("not-a-suite-app".into()), &[], home).is_none());
         assert!(host_plan(&ItemAction::OpenSetting("not-a-page".into()), &[], home).is_none());
+        assert!(host_plan(&ItemAction::OpenSetting("system.unknown".into()), &[], home).is_none());
+        assert!(host_plan(
+            &ItemAction::OpenSetting("system.display/../etc".into()),
+            &[],
+            home
+        )
+        .is_none());
         // Suite binary map: files -> crabbyfiles.
         match host_plan(&ItemAction::LaunchApp("files".into()), &[], home) {
             Some(HostPlan::SpawnChain { argv_chain, .. }) => {
@@ -1555,7 +2484,22 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // Settings deep link; folder opens in CrabbyFiles first.
+        // Settings deep link (core page id; legacy slug above
+        // stays openable too); folder opens in CrabbyFiles first.
+        match host_plan(
+            &ItemAction::OpenSetting("system.group-policy".into()),
+            &[],
+            home,
+        ) {
+            Some(HostPlan::SpawnChain { argv_chain, .. }) => assert_eq!(
+                argv_chain,
+                vec![vec![
+                    "crabby-shell".to_string(),
+                    "--open-settings=crabby-settings://system.group-policy".to_string()
+                ]]
+            ),
+            other => panic!("{other:?}"),
+        }
         match host_plan(&ItemAction::OpenSetting("network".into()), &[], home) {
             Some(HostPlan::SpawnChain { argv_chain, .. }) => assert_eq!(
                 argv_chain,
@@ -1590,5 +2534,277 @@ mod tests {
             Some(HostPlan::CreateFolder { .. })
         ));
         assert!(host_plan(&ItemAction::RunAction("theme-dark".into()), &[], home).is_none());
+    }
+    // -- saved searches verbs --------------------------------
+
+    fn saved_api(perms: AgentPermissions) -> (AgentApi, crate::saved_searches::SavedSearches) {
+        let saved = crate::saved_searches::SavedSearches::demo(NOW);
+        let engine = Engine::new(crate::providers::demo_providers_with_saved(
+            NOW,
+            saved.clone(),
+        ));
+        (
+            AgentApi::new(engine, perms).with_saved_searches(saved.clone()),
+            saved,
+        )
+    }
+
+    #[test]
+    fn saved_search_verbs_are_gated_audited_and_undoable() {
+        // No handle wired: verbs refuse, actions say so.
+        let mut unwired = api(AgentPermissions {
+            can_execute: true,
+            ..AgentPermissions::default()
+        });
+        assert!(unwired.list_saved_searches(NOW).is_err());
+        assert!(unwired.save_saved_search("X", "file:x", true, NOW).is_err());
+        assert!(unwired
+            .actions()
+            .iter()
+            .any(|a| a.name == "save_saved_search" && !a.allowed));
+
+        // Query-only: list works, mutations refuse.
+        let (mut readonly, _saved) = saved_api(AgentPermissions::default());
+        let view = readonly.list_saved_searches(NOW).unwrap();
+        assert_eq!(view.searches.len(), 3);
+        assert_eq!(view.status, "Demo data");
+        assert!(readonly
+            .save_saved_search("X", "file:x", true, NOW)
+            .is_err());
+        assert!(readonly
+            .delete_saved_search("Recent PDFs", true, NOW)
+            .is_err());
+
+        // Execute permission without confirmation: refused.
+        let (mut facade, saved) = saved_api(AgentPermissions {
+            can_execute: true,
+            ..AgentPermissions::default()
+        });
+        assert!(facade
+            .save_saved_search("Mine", "file:mine", false, NOW)
+            .is_err());
+        assert_eq!(saved.len(), 3);
+
+        // Confirmed save lands in the shared store; audit
+        // carries counts only, never the query text.
+        let msg = facade
+            .save_saved_search("Mine", "file:mine-secret-query", true, NOW)
+            .unwrap();
+        assert!(msg.contains("Mine"));
+        assert_eq!(saved.len(), 4);
+        let audit = facade.audit().last().unwrap();
+        assert_eq!(audit.action, "save_saved_search");
+        assert!(audit.ok);
+        assert!(!audit.detail.contains("mine-secret-query"));
+        assert!(!audit.detail.contains("Mine"));
+
+        // Undo restores the pre-save store.
+        facade.undo(NOW).unwrap();
+        assert_eq!(saved.len(), 3);
+
+        // Delete + undo round-trips too; missing name errors.
+        facade
+            .delete_saved_search("Recent PDFs", true, NOW)
+            .unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(facade
+            .delete_saved_search("Recent PDFs", true, NOW)
+            .is_err());
+        facade.undo(NOW).unwrap();
+        assert_eq!(saved.len(), 3);
+    }
+
+    #[test]
+    fn execute_saved_search_applies_query_and_records_run() {
+        let (mut facade, saved) = saved_api(AgentPermissions {
+            can_execute: true,
+            can_read_clipboard: true,
+            ..AgentPermissions::default()
+        });
+        let views = facade.query("saved:recent", 10, NOW).unwrap();
+        assert_eq!(views[0].id, "saved:Recent PDFs");
+        assert_eq!(views[0].category, "Saved search");
+        assert_eq!(views[0].verb, "Run search");
+        assert!(views[0].wired);
+        assert!(!views[0].host_plan);
+
+        let before = saved.list()[0].run_count;
+        let exec = facade
+            .execute("saved:Recent PDFs", false, NOW + 60)
+            .unwrap();
+        assert!(exec.wired);
+        assert_eq!(exec.apply_query.as_deref(), Some("ext:pdf modified:week"));
+        assert!(exec.host_plan.is_none());
+        let entry = saved
+            .list()
+            .into_iter()
+            .find(|s| s.name == "Recent PDFs")
+            .unwrap();
+        assert_eq!(entry.run_count, before + 1);
+        assert_eq!(entry.last_run_unix, NOW + 60);
+    }
+
+    #[test]
+    fn sensitive_saved_search_is_masked_and_execute_refused() {
+        let saved = crate::saved_searches::SavedSearches::demo(NOW);
+        saved
+            .save("Token hunt", "password=hunter2hunter2", NOW)
+            .unwrap();
+        let engine = Engine::new(crate::providers::demo_providers_with_saved(
+            NOW,
+            saved.clone(),
+        ));
+        let mut facade = AgentApi::new(
+            engine,
+            AgentPermissions {
+                can_execute: true,
+                can_read_clipboard: true,
+                ..AgentPermissions::default()
+            },
+        )
+        .with_saved_searches(saved);
+        let views = facade.query("saved:token", 10, NOW).unwrap();
+        assert_eq!(views[0].title, "Sensitive entry (hidden)");
+        assert!(facade.execute("saved:Token hunt", true, NOW).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    use crate::model::{Preview, Provider};
+    #[test]
+    fn proof82_host_plan_home_program_and_entry_validation() {
+        // Home-anchored plans need a real absolute home; an
+        // unset/relative HOME must not aim trash/new-folder/
+        // screenshot at filesystem-root or cwd paths.
+        for home in ["", "relative/home", "/home/u\u{7}"] {
+            assert!(
+                host_plan(&ItemAction::RunAction("empty-trash".into()), &[], home).is_none(),
+                "{home:?}"
+            );
+            assert!(
+                host_plan(&ItemAction::RunAction("new-folder".into()), &[], home).is_none(),
+                "{home:?}"
+            );
+            assert!(
+                host_plan(&ItemAction::RunAction("screenshot".into()), &[], home).is_none(),
+                "{home:?}"
+            );
+        }
+        assert!(host_plan(&ItemAction::RunAction("empty-trash".into()), &[], "/home/u").is_some());
+        // Program meta that is really a path/flag/dot-segment
+        // never reaches argv[0].
+        for prog in ["..", ".", "-rf", "--help"] {
+            let meta = vec![("Program".to_string(), prog.to_string())];
+            assert!(
+                host_plan(&ItemAction::LaunchApp("x".into()), &meta, "/home/u").is_none(),
+                "{prog}"
+            );
+        }
+        // Windows-spelled traversal in a desktop entry path.
+        let meta = vec![(
+            "Entry".to_string(),
+            "C:\\apps\\..\\..\\evil.desktop".to_string(),
+        )];
+        assert!(host_plan(&ItemAction::LaunchApp("x".into()), &meta, "/home/u").is_none());
+    }
+
+    struct Fixed(Vec<crate::model::SearchItem>);
+    impl Provider for Fixed {
+        fn id(&self) -> &'static str {
+            "fixed"
+        }
+        fn label(&self) -> &'static str {
+            "Fixed"
+        }
+        fn category(&self) -> Category {
+            Category::File
+        }
+        fn status(&self) -> SourceStatus {
+            SourceStatus::Live
+        }
+        fn note(&self) -> String {
+            String::new()
+        }
+        fn items(&self, _q: &str) -> Vec<crate::model::SearchItem> {
+            self.0.clone()
+        }
+    }
+    fn item(id: &str, title: &str, cat: Category, sensitive: bool) -> crate::model::SearchItem {
+        crate::model::SearchItem {
+            id: id.into(),
+            title: title.into(),
+            subtitle: "sub".into(),
+            category: cat,
+            keywords: Vec::new(),
+            provider: "Fixed".into(),
+            status: SourceStatus::Live,
+            action: ItemAction::Info,
+            preview: Preview {
+                heading: title.into(),
+                body: Vec::new(),
+                meta: Vec::new(),
+            },
+            sensitive,
+            rank_hint: Some(2_000),
+        }
+    }
+    #[test]
+    fn proof82_sensitive_id_masked_and_clipboard_filter_complete() {
+        // Masking title/subtitle while echoing a path-bearing
+        // id leaks exactly what was masked.
+        let secret = item(
+            "files:/home/u/credentials.json",
+            "credentials.json",
+            Category::File,
+            true,
+        );
+        let mut api = AgentApi::new(
+            Engine::new(vec![Box::new(Fixed(vec![secret]))]),
+            AgentPermissions::default(),
+        );
+        let views = api.query("credentials", 10, 1_700_000_000).unwrap();
+        assert_eq!(views.len(), 1);
+        assert!(!views[0].id.contains("credentials"), "{}", views[0].id);
+        // Clipboard filtering must not starve non-clipboard
+        // results ranked below a wall of clipboard hits.
+        let mut items: Vec<_> = (0..250)
+            .map(|i| {
+                item(
+                    &format!("clipboard:{i}"),
+                    "report clip",
+                    Category::Clipboard,
+                    false,
+                )
+            })
+            .collect();
+        let mut file = item("files:report", "report file", Category::File, false);
+        file.rank_hint = Some(0);
+        items.push(file);
+        let mut api = AgentApi::new(
+            Engine::new(vec![Box::new(Fixed(items))]),
+            AgentPermissions::default(),
+        );
+        let views = api.query("report", 10, 1_700_000_000).unwrap();
+        assert!(
+            views.iter().any(|v| v.id == "files:report"),
+            "{:?}",
+            views.iter().map(|v| &v.id).collect::<Vec<_>>()
+        );
+        // Executing an Info row records no frecency and does
+        // not audit as a success.
+        let info = item("files:info", "info", Category::File, false);
+        let mut api = AgentApi::new(
+            Engine::new(vec![Box::new(Fixed(vec![info]))]),
+            AgentPermissions {
+                can_execute: true,
+                ..AgentPermissions::default()
+            },
+        );
+        let exec = api.execute("files:info", false, 1_700_000_000).unwrap();
+        assert!(!exec.wired);
+        assert!(api.engine.history.entries.is_empty());
+        assert!(!api.audit().last().unwrap().ok);
     }
 }

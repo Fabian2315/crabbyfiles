@@ -99,8 +99,44 @@ impl Grid {
         let rows = lines.len().clamp(1, MAX_DIM).min(MAX_CELLS / cols);
         let mut grid = Grid::blank(cols, rows);
         for (y, line) in lines.iter().take(rows).enumerate() {
-            for (x, ch) in line.chars().take(cols).enumerate() {
+            // Strip ANSI escape sequences whole (proof22):
+            // from_lines built grids the encoder refuses
+            // when a line carried CSI. Other controls stay
+            // as cells, so the encoder still refuses them
+            // honestly (pinned contract). Chief-call.
+            let mut x = 0usize;
+            let mut chars = line.chars().peekable();
+            while x < cols {
+                let Some(ch) = chars.next() else { break };
+                if ch == '\x1b' {
+                    match chars.peek() {
+                        Some('[') => {
+                            chars.next();
+                            for c in chars.by_ref() {
+                                if ('\x40'..='\x7e').contains(&c) {
+                                    break;
+                                }
+                            }
+                        }
+                        Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => {
+                            chars.next();
+                            let mut prev = '\0';
+                            for c in chars.by_ref() {
+                                if c == '\x07' || (prev == '\x1b' && c == '\\') {
+                                    break;
+                                }
+                                prev = c;
+                            }
+                        }
+                        Some(_) => {
+                            chars.next();
+                        }
+                        None => {}
+                    }
+                    continue;
+                }
                 grid.cells[y * cols + x] = Cell::new(ch, 0);
+                x += 1;
             }
         }
         grid
@@ -153,11 +189,20 @@ impl Grid {
                 hash = hash.wrapping_mul(0x0100_0193);
             }
         };
-        mix(self.cols as u32);
-        mix(self.rows as u32);
-        mix(self.cursor.0 as u32);
-        mix(self.cursor.1 as u32);
-        for cell in &self.cells {
+        // Mix full usize dimensions (proof22): truncating
+        // to u32 made cols differing by 2^32 collide, and
+        // a forged oversized cell vec was scanned whole.
+        // Chief-call: checksum values change.
+        let mut mix_usize = |v: usize| {
+            mix(v as u32);
+            mix((v >> 32) as u32);
+        };
+        mix_usize(self.cols);
+        mix_usize(self.rows);
+        mix_usize(self.cursor.0);
+        mix_usize(self.cursor.1);
+        mix_usize(self.cells.len());
+        for cell in self.cells.iter().take(MAX_CELLS) {
             mix(cell.ch as u32);
             mix(cell.style);
         }
@@ -190,7 +235,8 @@ impl Grid {
 /// the encoder can never emit a frame the decoder refuses:
 /// no control scalars except tab, style within [`MAX_STYLE`].
 fn cell_is_encodable(cell: Cell) -> bool {
-    cell.style <= MAX_STYLE && ((cell.ch as u32) >= 0x20 || cell.ch == '\t')
+    let cp = cell.ch as u32;
+    cell.style <= MAX_STYLE && (cp >= 0x20 && !(0x7F..=0x9F).contains(&cp) || cell.ch == '\t')
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,6 +336,12 @@ impl<'a> Reader<'a> {
             let byte = self.byte()?;
             value |= ((byte & 0x7F) as u64) << (7 * i);
             if byte & 0x80 == 0 {
+                // Canonical form only: an overlong encoding
+                // (leading zero group) is not a frame this
+                // encoder emits (proof 12).
+                if i > 0 && byte == 0 {
+                    return Err(CodecError::BadVarint);
+                }
                 if value > u32::MAX as u64 {
                     return Err(CodecError::BadVarint);
                 }
@@ -301,7 +353,7 @@ impl<'a> Reader<'a> {
     fn cell(&mut self) -> Result<Cell, CodecError> {
         let cp = self.varint()?;
         let ch = char::from_u32(cp).ok_or(CodecError::BadCodepoint)?;
-        if (ch as u32) < 0x20 && ch != '\t' {
+        if ((ch as u32) < 0x20 || (0x7F..=0x9F).contains(&(ch as u32))) && ch != '\t' {
             // Control scalars have no cell representation; a frame
             // carrying one is crafted or corrupt.
             return Err(CodecError::BadCodepoint);
@@ -402,7 +454,14 @@ fn plan_ops(base: Option<&Grid>, next: &Grid) -> Vec<Op> {
 }
 
 fn encode_with(base: Option<&Grid>, next: &Grid) -> (Vec<u8>, FrameStats) {
-    let ops = plan_ops(base, next);
+    let mut ops = plan_ops(base, next);
+    if ops.len() > MAX_OPS {
+        // Alternating short runs on a max-size grid plan
+        // more ops than the decoder accepts; emitting them
+        // would produce a frame our own decoder refuses.
+        // One literal op always fits (cells are capped).
+        ops = vec![Op::Literal(next.cells.clone())];
+    }
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
     out.push(if base.is_some() {
@@ -480,7 +539,15 @@ pub fn encode_frame(base: Option<&Grid>, next: &Grid) -> Result<(Vec<u8>, FrameS
     match base {
         None => Ok(key),
         Some(b) => {
-            let diff = encode_diff(b, next)?;
+            // The base is only an optimisation hint: a
+            // stale/corrupt base falls back to the keyframe
+            // instead of hard-failing a frame that encoded
+            // fine (proof 19). Only an invalid `next`
+            // refuses (encode_keyframe above).
+            let diff = match encode_diff(b, next) {
+                Ok(diff) => diff,
+                Err(_) => return Ok(key),
+            };
             if diff.0.len() < key.0.len() {
                 Ok(diff)
             } else {
@@ -687,7 +754,11 @@ pub fn estimate_keyframe_bytes(grid: &Grid) -> usize {
     if !grid.is_valid() {
         return 0;
     }
-    let ops = plan_ops(None, grid);
+    let mut ops = plan_ops(None, grid);
+    if ops.len() > MAX_OPS {
+        // Mirror encode_with's op-cap fallback.
+        ops = vec![Op::Literal(grid.cells.clone())];
+    }
     let mut bytes = 4
         + 1
         + varint_len(grid.cols as u32)

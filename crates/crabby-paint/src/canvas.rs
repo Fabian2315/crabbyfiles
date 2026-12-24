@@ -3450,10 +3450,141 @@ mod tests {
         let changed = c.flood_fill(4, 0, RED, 0);
         assert_eq!(changed, 10);
         assert_eq!(c.get(0, 4), Some(WHITE));
-        // Fill colour within tolerance of the seed still
-        // terminates and fills the whole region exactly once.
+    }
+
+    #[test]
+    fn flood_fill_stays_inside_an_enclosed_region() {
+        let mut c = Canvas::from_pixels(
+            6,
+            6,
+            [
+                [WHITE, WHITE, WHITE, WHITE, WHITE, WHITE],
+                [WHITE, BLACK, BLACK, BLACK, BLACK, WHITE],
+                [WHITE, BLACK, WHITE, WHITE, BLACK, WHITE],
+                [WHITE, BLACK, WHITE, WHITE, BLACK, WHITE],
+                [WHITE, BLACK, BLACK, BLACK, BLACK, WHITE],
+                [WHITE, WHITE, WHITE, WHITE, WHITE, WHITE],
+            ]
+            .concat(),
+        )
+        .unwrap();
+
+        assert_eq!(c.flood_fill(2, 2, RED, 0), 4, "2×2 interior");
+        assert_eq!(
+            c.pixels,
+            [
+                [WHITE, WHITE, WHITE, WHITE, WHITE, WHITE],
+                [WHITE, BLACK, BLACK, BLACK, BLACK, WHITE],
+                [WHITE, BLACK, RED, RED, BLACK, WHITE],
+                [WHITE, BLACK, RED, RED, BLACK, WHITE],
+                [WHITE, BLACK, BLACK, BLACK, BLACK, WHITE],
+                [WHITE, WHITE, WHITE, WHITE, WHITE, WHITE],
+            ]
+            .concat(),
+            "only the interior should change"
+        );
+    }
+
+    #[test]
+    fn flood_fill_four_connected_cannot_leak_through_a_diagonal_gap() {
+        let mut rows = [
+            [WHITE, WHITE, WHITE, WHITE, WHITE],
+            [WHITE, WHITE, BLACK, BLACK, WHITE],
+            [WHITE, BLACK, WHITE, BLACK, WHITE],
+            [WHITE, BLACK, BLACK, BLACK, WHITE],
+            [WHITE, WHITE, WHITE, WHITE, WHITE],
+        ];
+        let mut c = Canvas::from_pixels(5, 5, rows.concat()).unwrap();
+
+        // The missing corner (1, 1) touches the seed (2, 2) only diagonally.
+        assert_eq!(c.flood_fill(2, 2, RED, 0), 1, "diagonal gap");
+        let mut expected = rows;
+        expected[2][2] = RED;
+        assert_eq!(c.pixels, expected.concat(), "diagonal gap must stay white");
+
+        // Move the gap one pixel so it shares an edge with the seed.
+        rows[1].swap(1, 2);
+        let mut c = Canvas::from_pixels(5, 5, rows.concat()).unwrap();
+        assert_eq!(c.flood_fill(2, 2, RED, 0), 18, "orthogonal gap");
+        assert_eq!(
+            c.pixels,
+            [
+                [RED, RED, RED, RED, RED],
+                [RED, BLACK, RED, BLACK, RED],
+                [RED, BLACK, RED, BLACK, RED],
+                [RED, BLACK, BLACK, BLACK, RED],
+                [RED, RED, RED, RED, RED],
+            ]
+            .concat(),
+            "the fill should reach the exterior through the orthogonal gap"
+        );
+    }
+
+    #[test]
+    fn flood_fill_seed_on_boundary_recolours_the_boundary() {
+        let mut c = Canvas::from_pixels(
+            4,
+            4,
+            [
+                [BLACK, BLACK, BLACK, BLACK],
+                [BLACK, WHITE, WHITE, BLACK],
+                [BLACK, WHITE, WHITE, BLACK],
+                [BLACK, BLACK, BLACK, BLACK],
+            ]
+            .concat(),
+        )
+        .unwrap();
+
+        assert_eq!(c.flood_fill(0, 1, RED, 0), 12, "boundary pixels");
+        assert_eq!(
+            c.pixels,
+            [
+                [RED, RED, RED, RED],
+                [RED, WHITE, WHITE, RED],
+                [RED, WHITE, WHITE, RED],
+                [RED, RED, RED, RED],
+            ]
+            .concat(),
+            "the enclosed pixels should stay white"
+        );
+    }
+
+    #[test]
+    fn flood_fill_tolerance_is_inclusive_per_channel_and_seed_relative() {
+        const FIRST_STEP: u32 = 0xff0a_0503;
+        const SECOND_STEP: u32 = 0xff14_0a06;
+        // Red sets the threshold at 10 for one step and 20 from the seed
+        // to the last pixel. Green and blue also change along the ramp.
+        for (tolerance, count, expected) in [
+            (9, 1, [RED, FIRST_STEP, SECOND_STEP]),
+            (10, 2, [RED, RED, SECOND_STEP]),
+            (11, 2, [RED, RED, SECOND_STEP]),
+        ] {
+            let mut c = Canvas::from_pixels(3, 1, vec![BLACK, FIRST_STEP, SECOND_STEP]).unwrap();
+            assert_eq!(
+                c.flood_fill(0, 0, RED, tolerance),
+                count,
+                "tolerance {tolerance}"
+            );
+            assert_eq!(c.pixels, expected, "ramp at tolerance {tolerance}");
+        }
+    }
+
+    #[test]
+    fn flood_fill_reaches_all_edges_with_replacement_inside_tolerance() {
+        // The replacement remains eligible under the seed-relative threshold.
         let mut c = Canvas::new(30, 30, 0xff64_6464);
-        assert_eq!(c.flood_fill(15, 15, 0xff6e_6e6e, 20), 900);
+        let replacement = 0xff6e_6e6e;
+        assert_eq!(c.flood_fill(15, 15, replacement, 20), 900, "entire canvas");
+        assert_eq!(c.pixels, vec![replacement; 900], "all edges and interior");
+    }
+
+    #[test]
+    fn flood_fill_single_pixel_counts_only_actual_changes() {
+        let mut c = Canvas::new(1, 1, WHITE);
+        assert_eq!(c.flood_fill(0, 0, RED, 0), 1, "first fill");
+        assert_eq!(c.flood_fill(0, 0, RED, 0), 0, "same-colour refill");
+        assert_eq!(c.pixels, [RED], "single pixel after refill");
     }
 
     #[test]

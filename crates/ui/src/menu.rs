@@ -90,7 +90,7 @@ pub struct MenuItem {
 
 fn clean_menu_text(s: String, max_chars: usize) -> String {
     s.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::accessibility::is_format_char(*c))
         .take(max_chars)
         .collect()
 }
@@ -255,6 +255,39 @@ impl ContextMenu {
         const MAX_MENU_ENTRIES: usize = 512;
         let mut entries = entries;
         entries.truncate(MAX_MENU_ENTRIES);
+        // Re-sanitise regardless of construction path: MenuEntry::
+        // Header and MenuItem's pub fields bypass the cleaning
+        // constructors, and duplicate/empty ids would make
+        // activation ambiguous (first wins, as in Dialog).
+        let mut seen_ids = std::collections::HashSet::new();
+        let entries: Vec<MenuEntry> = entries
+            .into_iter()
+            .filter_map(|e| match e {
+                MenuEntry::Header(h) => {
+                    let h = clean_menu_text(h, 128);
+                    if h.trim().is_empty() {
+                        None
+                    } else {
+                        Some(MenuEntry::Header(h))
+                    }
+                }
+                MenuEntry::Item(mut item) => {
+                    if item.id.is_empty() || !seen_ids.insert(item.id) {
+                        return None;
+                    }
+                    item.label = clean_menu_text(item.label, 256);
+                    if item.label.trim().is_empty() {
+                        item.label = item.id.to_string();
+                    }
+                    item.shortcut = item
+                        .shortcut
+                        .map(|s| clean_menu_text(s, 64))
+                        .filter(|s| !s.is_empty());
+                    Some(MenuEntry::Item(item))
+                }
+                MenuEntry::Separator => Some(MenuEntry::Separator),
+            })
+            .collect();
         let entries = normalize(entries);
         let highlighted = entries
             .iter()
@@ -306,7 +339,7 @@ impl ContextMenu {
     /// menus. Returns true when an item matched (the highlight
     /// may already be on it while the buffer keeps refining).
     pub fn handle_char(&mut self, ch: char, now_ms: u64) -> bool {
-        if ch.is_control() {
+        if ch.is_control() || crate::accessibility::is_format_char(ch) {
             return false;
         }
         if now_ms.saturating_sub(self.type_ahead_at_ms) > 800 {
@@ -1469,5 +1502,29 @@ mod tests {
         assert_eq!(m.handle_key(MenuKey::PageDown), MenuOutcome::None);
         assert_eq!(m.handle_key(MenuKey::PageUp), MenuOutcome::None);
         assert_eq!(m.mouse_wheel(f32::NAN), false);
+    }
+    #[test]
+    fn proof62_menu_sanitizes_direct_entries_and_duplicate_ids() {
+        // Direct variant/field construction bypasses MenuItem::new/header():
+        // ContextMenu::new must still bound/clean and drop empty/duplicate ids.
+        let mut raw = MenuItem::new("open", "Open");
+        raw.label = "Safe\u{202e}evil\u{200b}".to_string();
+        let m = ContextMenu::new(vec![
+            MenuEntry::Header("Head\u{202e}er".to_string()),
+            MenuEntry::Item(raw),
+            MenuEntry::Item(MenuItem::new("open", "Duplicate")),
+            MenuEntry::Item(MenuItem::new("", "Empty id")),
+            MenuEntry::Item(MenuItem::new("quit", "Quit")),
+        ]);
+        let labels: Vec<String> = m
+            .entries()
+            .iter()
+            .map(|e| match e {
+                MenuEntry::Item(i) => format!("{}:{}", i.id, i.label),
+                MenuEntry::Header(h) => format!("H:{h}"),
+                MenuEntry::Separator => "S".into(),
+            })
+            .collect();
+        assert_eq!(labels, ["H:Header", "open:Safeevil", "quit:Quit"]);
     }
 }

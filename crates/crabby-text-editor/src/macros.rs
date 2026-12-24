@@ -47,6 +47,10 @@ pub const MAX_LIBRARY_BYTES: usize = 1024 * 1024;
 pub const MAX_MACRO_DEPTH: usize = 8;
 /// Most steps one playback plan may expand to.
 pub const MAX_PLAYBACK_STEPS: usize = 100_000;
+/// Most payload bytes (insert/key/command text) one playback
+/// plan may clone into its steps. The step cap alone let
+/// 90k steps of a 256KiB insert clone ~23GiB (proof14).
+pub const MAX_PLAYBACK_BYTES: usize = 16 * 1024 * 1024;
 /// Largest repeat count for one playback/invocation.
 pub const MAX_REPEAT: usize = 1_000;
 /// Most text [`apply_events`] will produce.
@@ -204,6 +208,34 @@ pub fn valid_macro_name(name: &str) -> bool {
 /// Consecutive inserts coalesce into one event and repeated
 /// single deletions into one counted event, so playback is
 /// one undo step per recorded burst, not per keystroke.
+/// Event rules shared by recorder, text parser and library
+/// insert, so a forged `Macro` cannot smuggle counts/names
+/// the other paths refuse.
+fn validate_event(event: &MacroEvent) -> Result<(), String> {
+    let count_ok = |n: usize| (1..=MAX_REPEAT * 10).contains(&n);
+    match event {
+        MacroEvent::Insert(_) => Ok(()),
+        MacroEvent::DeleteBackward(n) | MacroEvent::DeleteForward(n) if count_ok(*n) => Ok(()),
+        MacroEvent::Move { count, .. } if count_ok(*count) => Ok(()),
+        MacroEvent::Command(name)
+            if !name.is_empty()
+                && name.len() <= 128
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) =>
+        {
+            Ok(())
+        }
+        MacroEvent::Invoke { name, repeat }
+            if valid_macro_name(name) && (1..=MAX_REPEAT).contains(repeat) =>
+        {
+            Ok(())
+        }
+        MacroEvent::KeySequence(keys) if keys.len() <= MAX_MACRO_INSERT_BYTES => Ok(()),
+        _ => Err("invalid macro event".into()),
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MacroRecorder {
     recording: Option<Macro>,
@@ -262,11 +294,25 @@ impl MacroRecorder {
                 return Ok(true);
             }
             (MacroEvent::DeleteBackward(n), Some(MacroEvent::DeleteBackward(prev))) => {
-                *prev = prev.saturating_add(*n).min(MAX_REPEAT * 10);
+                // Clamping silently changed what replay does
+                // (proof11); overflow discards like the caps.
+                match prev.checked_add(*n).filter(|v| *v <= MAX_REPEAT * 10) {
+                    Some(v) => *prev = v,
+                    None => {
+                        self.recording = None;
+                        return Err("macro count cap exceeded; recording discarded".into());
+                    }
+                }
                 return Ok(true);
             }
             (MacroEvent::DeleteForward(n), Some(MacroEvent::DeleteForward(prev))) => {
-                *prev = prev.saturating_add(*n).min(MAX_REPEAT * 10);
+                match prev.checked_add(*n).filter(|v| *v <= MAX_REPEAT * 10) {
+                    Some(v) => *prev = v,
+                    None => {
+                        self.recording = None;
+                        return Err("macro count cap exceeded; recording discarded".into());
+                    }
+                }
                 return Ok(true);
             }
             (
@@ -276,7 +322,16 @@ impl MacroRecorder {
                     count: prev_count,
                 }),
             ) if kind == prev_kind => {
-                *prev_count = prev_count.saturating_add(*count).min(MAX_REPEAT * 10);
+                match prev_count
+                    .checked_add(*count)
+                    .filter(|v| *v <= MAX_REPEAT * 10)
+                {
+                    Some(v) => *prev_count = v,
+                    None => {
+                        self.recording = None;
+                        return Err("macro count cap exceeded; recording discarded".into());
+                    }
+                }
                 return Ok(true);
             }
             _ => {}
@@ -292,11 +347,7 @@ impl MacroRecorder {
             }
             self.insert_bytes += text.len();
         }
-        if let MacroEvent::Invoke { repeat, .. } = &event {
-            if *repeat == 0 || *repeat > MAX_REPEAT {
-                return Err(format!("invoke repeat must be 1..={MAX_REPEAT}"));
-            }
-        }
+        validate_event(&event)?;
         macro_.events.push(event);
         Ok(true)
     }
@@ -318,6 +369,42 @@ impl MacroRecorder {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MacroLibrary {
     macros: BTreeMap<String, Macro>,
+}
+
+/// Length of `escape(text)` without building it.
+fn escaped_len(text: &str) -> usize {
+    let mut len = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        len += match c {
+            '\\' | '\n' | '\r' | '\t' => 2,
+            ' ' if chars.peek().is_none_or(|&next| next == ' ') => 4,
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => 4,
+            c => c.len_utf8(),
+        };
+    }
+    len
+}
+
+/// Exact serialised size of one macro in `to_text` form.
+fn serialized_len(macro_: &Macro) -> usize {
+    let mut len = "macro ".len() + macro_.name.len() + 1 + "end\n".len();
+    for event in &macro_.events {
+        len += match event {
+            MacroEvent::Insert(t) => "insert ".len() + escaped_len(t) + 1,
+            MacroEvent::DeleteBackward(n) => "delete-backward ".len() + n.to_string().len() + 1,
+            MacroEvent::DeleteForward(n) => "delete-forward ".len() + n.to_string().len() + 1,
+            MacroEvent::Move { kind, count } => {
+                "move ".len() + kind.name().len() + 1 + count.to_string().len() + 1
+            }
+            MacroEvent::Command(name) => "command ".len() + escaped_len(name) + 1,
+            MacroEvent::Invoke { name, repeat } => {
+                "invoke ".len() + name.len() + 1 + repeat.to_string().len() + 1
+            }
+            MacroEvent::KeySequence(keys) => "keys ".len() + escaped_len(keys) + 1,
+        };
+    }
+    len
 }
 
 impl MacroLibrary {
@@ -356,8 +443,31 @@ impl MacroLibrary {
         {
             return Err("macro exceeds size caps".into());
         }
+        // Forged macros bypass recorder/parser validation;
+        // hold them to the same event rules (proof11).
+        for event in &macro_.events {
+            validate_event(event)?;
+        }
         if !self.macros.contains_key(&macro_.name) && self.macros.len() >= MAX_MACROS {
             return Err(format!("macro library full (max {MAX_MACROS})"));
+        }
+        // The whole library must round-trip through from_text,
+        // which caps serialised size: KeySequence payloads
+        // were not charged anywhere, so a validated library
+        // could serialise past the cap it refuses to parse
+        // (proof14).
+        let total: usize = "crabby-macro 1\n".len()
+            + self
+                .macros
+                .values()
+                .filter(|m| m.name != macro_.name)
+                .map(serialized_len)
+                .sum::<usize>()
+            + serialized_len(&macro_);
+        if total > MAX_LIBRARY_BYTES {
+            return Err(format!(
+                "macro library exceeds serialised cap (max {MAX_LIBRARY_BYTES} bytes)"
+            ));
         }
         self.macros.insert(macro_.name.clone(), macro_);
         Ok(())
@@ -517,12 +627,20 @@ fn parse_count(text: &str) -> Result<usize, String> {
 
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            // A space at the end (or before another space)
+            // would be eaten by the parser's trim_end:
+            // escape it so Insert("foo ") round-trips
+            // (proof13). Interior single spaces stay literal.
+            ' ' if chars.peek().is_none_or(|&next| next == ' ') => {
+                out.push_str("\\x20");
+            }
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
                 out.push_str(&format!("\\x{:02x}", c as u32))
             }
@@ -551,6 +669,12 @@ fn unescape(text: &str) -> Result<String, String> {
                 match (hi, lo) {
                     (Some(hi), Some(lo)) => {
                         let byte = (hi * 16 + lo) as u8;
+                        // escape() only emits \x for controls;
+                        // \x80..=\xff reinterpreted as Latin-1
+                        // was silent corruption (proof11).
+                        if byte >= 0x80 {
+                            return Err("bad \\x escape".into());
+                        }
                         out.push(byte as char);
                     }
                     _ => return Err("bad \\x escape".into()),
@@ -610,8 +734,21 @@ pub fn expand_macro(
         macros_used: Vec::new(),
     };
     let mut stack: Vec<String> = Vec::new();
+    // Work budget shared across the whole expansion. The step
+    // cap alone never charged empty macros, so nested invokes
+    // of an empty macro multiplied unchecked (1000^depth
+    // expansions pushing zero steps, never erroring).
+    let mut budget = MAX_PLAYBACK_STEPS;
+    let mut byte_budget = MAX_PLAYBACK_BYTES;
     for _ in 0..repeat {
-        expand_into(library, entry, &mut stack, &mut plan)?;
+        expand_into(
+            library,
+            entry,
+            &mut stack,
+            &mut plan,
+            &mut budget,
+            &mut byte_budget,
+        )?;
     }
     Ok(plan)
 }
@@ -621,7 +758,16 @@ fn expand_into(
     name: &str,
     stack: &mut Vec<String>,
     plan: &mut PlaybackPlan,
+    budget: &mut usize,
+    byte_budget: &mut usize,
 ) -> Result<(), String> {
+    // Every macro entry costs budget, empty or not.
+    if *budget == 0 {
+        return Err(format!(
+            "macro expansion exceeds {MAX_PLAYBACK_STEPS} invocations/steps"
+        ));
+    }
+    *budget -= 1;
     if stack.iter().any(|n| n == name) {
         let mut cycle = stack.clone();
         cycle.push(name.to_string());
@@ -643,8 +789,16 @@ fn expand_into(
                 name: inner,
                 repeat,
             } => {
+                // Validate here too: programmatic macros bypass
+                // the recorder/text-parser repeat checks, and
+                // repeat=usize::MAX on an empty macro looped
+                // forever.
+                if *repeat == 0 || *repeat > MAX_REPEAT {
+                    stack.pop();
+                    return Err(format!("invoke repeat must be 1..={MAX_REPEAT}"));
+                }
                 for _ in 0..*repeat {
-                    expand_into(library, inner, stack, plan)?;
+                    expand_into(library, inner, stack, plan, budget, byte_budget)?;
                 }
             }
             other => {
@@ -652,6 +806,19 @@ fn expand_into(
                     stack.pop();
                     return Err(format!("playback plan exceeds {MAX_PLAYBACK_STEPS} steps"));
                 }
+                // Charge cloned payload bytes, not just steps.
+                let payload = match other {
+                    MacroEvent::Insert(t) | MacroEvent::KeySequence(t) => t.len(),
+                    MacroEvent::Command(name) => name.len(),
+                    _ => 0,
+                };
+                if payload > *byte_budget {
+                    stack.pop();
+                    return Err(format!(
+                        "macro expansion exceeds {MAX_PLAYBACK_BYTES} payload bytes"
+                    ));
+                }
+                *byte_budget -= payload;
                 plan.steps.push(other.clone());
             }
         }
@@ -681,111 +848,287 @@ fn snap_boundary(text: &str, mut offset: usize) -> usize {
     offset
 }
 
-fn word_left(text: &str, caret: usize) -> usize {
-    let mut i = caret;
-    while i > 0 {
-        let prev = text[..i].chars().next_back().unwrap();
-        if !prev.is_whitespace() {
-            break;
-        }
-        i -= prev.len_utf8();
-    }
-    while i > 0 {
-        let prev = text[..i].chars().next_back().unwrap();
-        if !(prev.is_alphanumeric() || prev == '_') {
-            break;
-        }
-        i -= prev.len_utf8();
-    }
-    i
+/// Work budget for one [`apply_events`] simulation: gap
+/// travel, move scanning and buffer rebuilds are charged
+/// per byte. The step/byte caps alone allowed ~100k edits
+/// each shifting a 4MiB tail (~400GB of memmove).
+pub const MAX_APPLY_WORK_BYTES: usize = 512 * 1024 * 1024;
+
+/// Gap buffer for macro simulation: insert/delete at the
+/// caret is O(edit size) instead of O(tail). The caret is
+/// a logical offset separate from the gap, so pure moves
+/// never travel the gap; only edits do, and travel is
+/// charged to the work budget (alternating edits at
+/// opposite ends of a huge document refuse honestly past
+/// the budget instead of memmoving without bound).
+struct GapBuf {
+    buf: Vec<u8>,
+    gap_start: usize,
+    gap_end: usize,
+    work: usize,
 }
 
-fn word_right(text: &str, caret: usize) -> usize {
-    let mut i = caret;
-    let mut chars = text[i..].chars();
-    // Skip the current word, then whitespace: land on the
-    // next word start (Vim `w` / Emacs `M-f` differ in the
-    // whitespace landing; word-start is the useful plan
-    // semantics and is documented as such).
-    for c in chars.by_ref() {
-        if c.is_alphanumeric() || c == '_' {
-            i += c.len_utf8();
-        } else {
-            break;
+impl GapBuf {
+    fn new(text: &str, caret: usize) -> GapBuf {
+        let gap = 64 * 1024;
+        let mut buf = Vec::with_capacity(text.len() + gap);
+        buf.extend_from_slice(&text.as_bytes()[..caret]);
+        buf.resize(caret + gap, 0);
+        buf.extend_from_slice(&text.as_bytes()[caret..]);
+        GapBuf {
+            buf,
+            gap_start: caret,
+            gap_end: caret + gap,
+            work: 0,
         }
     }
-    for c in text[i..].chars() {
-        if c.is_whitespace() {
-            i += c.len_utf8();
-        } else {
-            break;
-        }
-    }
-    i
-}
 
-fn move_caret(text: &str, caret: usize, kind: MacroMove, count: usize) -> usize {
-    let mut caret = snap_boundary(text, caret);
-    for _ in 0..count.min(MAX_REPEAT * 10) {
-        caret = match kind {
-            MacroMove::Left => text[..caret]
-                .chars()
-                .next_back()
-                .map_or(0, |c| caret - c.len_utf8()),
-            MacroMove::Right => text[caret..]
-                .chars()
-                .next()
-                .map_or(text.len(), |c| caret + c.len_utf8()),
-            MacroMove::Up | MacroMove::Down => {
-                // Keep the char column where possible.
-                let line_start = text[..caret].rfind('\n').map_or(0, |p| p + 1);
-                let col = text[line_start..caret].chars().count();
-                let target_start = if kind == MacroMove::Up {
-                    if line_start == 0 {
+    fn len(&self) -> usize {
+        self.buf.len() - (self.gap_end - self.gap_start)
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), String> {
+        self.work = self.work.saturating_add(bytes);
+        if self.work > MAX_APPLY_WORK_BYTES {
+            return Err("macro simulation exceeds work budget".into());
+        }
+        Ok(())
+    }
+
+    fn byte_at(&self, pos: usize) -> u8 {
+        if pos < self.gap_start {
+            self.buf[pos]
+        } else {
+            self.buf[pos + (self.gap_end - self.gap_start)]
+        }
+    }
+
+    fn char_at(&self, pos: usize) -> Option<char> {
+        if pos >= self.len() {
+            return None;
+        }
+        let mut bytes = [0u8; 4];
+        let mut n = 0;
+        while n < 4 && pos + n < self.len() {
+            bytes[n] = self.byte_at(pos + n);
+            n += 1;
+            if let Ok(s) = std::str::from_utf8(&bytes[..n]) {
+                return s.chars().next();
+            }
+        }
+        None
+    }
+
+    fn char_before(&self, pos: usize) -> Option<char> {
+        if pos == 0 {
+            return None;
+        }
+        let mut start = pos - 1;
+        while start > 0 && pos - start < 4 && (self.byte_at(start) & 0xC0) == 0x80 {
+            start -= 1;
+        }
+        self.char_at(start)
+    }
+
+    fn find_newline(&mut self, from: usize) -> Result<Option<usize>, String> {
+        let mut i = from;
+        while i < self.len() {
+            if self.byte_at(i) == b'\n' {
+                self.charge(i - from)?;
+                return Ok(Some(i));
+            }
+            i += 1;
+        }
+        self.charge(self.len() - from)?;
+        Ok(None)
+    }
+
+    fn rfind_newline(&mut self, before: usize) -> Result<Option<usize>, String> {
+        let mut i = before;
+        while i > 0 {
+            i -= 1;
+            if self.byte_at(i) == b'\n' {
+                self.charge(before - i)?;
+                return Ok(Some(i));
+            }
+        }
+        self.charge(before)?;
+        Ok(None)
+    }
+
+    fn move_gap(&mut self, pos: usize) -> Result<(), String> {
+        if pos < self.gap_start {
+            let n = self.gap_start - pos;
+            self.charge(n)?;
+            self.buf.copy_within(pos..self.gap_start, self.gap_end - n);
+            self.gap_start = pos;
+            self.gap_end -= n;
+        } else if pos > self.gap_start {
+            let n = pos - self.gap_start;
+            self.charge(n)?;
+            self.buf
+                .copy_within(self.gap_end..self.gap_end + n, self.gap_start);
+            self.gap_start = pos;
+            self.gap_end += n;
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, pos: usize, text: &str) -> Result<(), String> {
+        self.move_gap(pos)?;
+        if self.gap_end - self.gap_start < text.len() {
+            // Grow the gap (doubling): rebuild copies are
+            // charged, so growth stays amortised-linear.
+            self.charge(self.len())?;
+            let logical = self.to_string();
+            let gap = (text.len() * 2).max(64 * 1024);
+            let mut buf = Vec::with_capacity(logical.len() + gap);
+            buf.extend_from_slice(&logical.as_bytes()[..pos]);
+            buf.resize(pos + gap, 0);
+            buf.extend_from_slice(&logical.as_bytes()[pos..]);
+            self.buf = buf;
+            self.gap_start = pos;
+            self.gap_end = pos + gap;
+        }
+        self.buf[self.gap_start..self.gap_start + text.len()].copy_from_slice(text.as_bytes());
+        self.gap_start += text.len();
+        Ok(())
+    }
+
+    fn delete(&mut self, start: usize, end: usize) -> Result<(), String> {
+        self.move_gap(start)?;
+        self.gap_end += end - start;
+        Ok(())
+    }
+
+    fn to_string(&self) -> String {
+        let mut out = Vec::with_capacity(self.len());
+        out.extend_from_slice(&self.buf[..self.gap_start]);
+        out.extend_from_slice(&self.buf[self.gap_end..]);
+        // Only valid UTF-8 ever enters (input text + inserts
+        // on char boundaries); lossy is a panic-free fallback.
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn word_left(&mut self, caret: usize) -> Result<usize, String> {
+        let mut i = caret;
+        while i > 0 {
+            let prev = self.char_before(i).unwrap_or(' ');
+            if !prev.is_whitespace() {
+                break;
+            }
+            i -= prev.len_utf8();
+        }
+        while i > 0 {
+            let prev = self.char_before(i).unwrap_or(' ');
+            if !(prev.is_alphanumeric() || prev == '_') {
+                break;
+            }
+            i -= prev.len_utf8();
+        }
+        self.charge(caret - i)?;
+        Ok(i)
+    }
+
+    fn word_right(&mut self, caret: usize) -> Result<usize, String> {
+        let mut i = caret;
+        while let Some(c) = self.char_at(i) {
+            if c.is_alphanumeric() || c == '_' {
+                i += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        while let Some(c) = self.char_at(i) {
+            if c.is_whitespace() {
+                i += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        self.charge(i - caret)?;
+        Ok(i)
+    }
+
+    fn move_caret(&mut self, caret: usize, kind: MacroMove, count: usize) -> Result<usize, String> {
+        let mut caret = caret.min(self.len());
+        // Charge one work unit per move iteration, in bulk
+        // up front: scanning moves (word/line/up/down) also
+        // charge the bytes they scan, but Left/Right and
+        // DocStart/DocEnd charged nothing, so e.g. 100k
+        // steps of 10k no-progress Left moves at offset 0
+        // looped 1e9 times inside the budget. Bulk charging
+        // keeps the refusal itself O(1) per step instead of
+        // iterating up to the budget before erroring.
+        let iterations = count.min(MAX_REPEAT * 10);
+        self.charge(iterations)?;
+        for _ in 0..iterations {
+            let before = caret;
+            caret = match kind {
+                MacroMove::Left => self.char_before(caret).map_or(0, |c| caret - c.len_utf8()),
+                MacroMove::Right => self
+                    .char_at(caret)
+                    .map_or(self.len(), |c| caret + c.len_utf8()),
+                MacroMove::Up | MacroMove::Down => {
+                    // Keep the char column where possible.
+                    let line_start = self.rfind_newline(caret)?.map_or(0, |p| p + 1);
+                    self.charge(caret - line_start)?;
+                    let col = (line_start..caret)
+                        .filter(|&i| (self.byte_at(i) & 0xC0) != 0x80)
+                        .count();
+                    let target_start = if kind == MacroMove::Up {
+                        if line_start == 0 {
+                            caret
+                        } else {
+                            self.rfind_newline(line_start - 1)?.map_or(0, |p| p + 1)
+                        }
+                    } else {
+                        match self.find_newline(caret)? {
+                            Some(p) => p + 1,
+                            None => caret,
+                        }
+                    };
+                    if target_start == caret {
                         caret
                     } else {
-                        text[..line_start - 1].rfind('\n').map_or(0, |p| p + 1)
-                    }
-                } else {
-                    match text[caret..].find('\n') {
-                        Some(p) => caret + p + 1,
-                        None => caret,
-                    }
-                };
-                // First line going up / last line going down:
-                // the target is the caret itself; stay put.
-                if target_start == caret {
-                    caret
-                } else {
-                    let line_end = text[target_start..]
-                        .find('\n')
-                        .map_or(text.len(), |p| target_start + p);
-                    let mut pos = target_start;
-                    for _ in 0..col {
-                        match text[pos..line_end].chars().next() {
-                            Some(c) => pos += c.len_utf8(),
-                            None => break,
+                        let line_end = self.find_newline(target_start)?.unwrap_or(self.len());
+                        let mut pos = target_start;
+                        for _ in 0..col {
+                            match self.char_at(pos) {
+                                Some(c) if pos < line_end => pos += c.len_utf8(),
+                                _ => break,
+                            }
                         }
+                        pos
                     }
-                    pos
                 }
+                MacroMove::WordLeft => self.word_left(caret)?,
+                MacroMove::WordRight => self.word_right(caret)?,
+                MacroMove::LineStart => self.rfind_newline(caret)?.map_or(0, |p| p + 1),
+                MacroMove::LineEnd => self.find_newline(caret)?.unwrap_or(self.len()),
+                MacroMove::DocStart => 0,
+                MacroMove::DocEnd => self.len(),
+            };
+            // The text does not change during a move, so an
+            // iteration that leaves the caret where it was
+            // is a fixed point: every later iteration would
+            // repeat it exactly. Break instead of spinning
+            // (the iterations were already charged above).
+            if caret == before {
+                break;
             }
-            MacroMove::WordLeft => word_left(text, caret),
-            MacroMove::WordRight => word_right(text, caret),
-            MacroMove::LineStart => text[..caret].rfind('\n').map_or(0, |p| p + 1),
-            MacroMove::LineEnd => text[caret..].find('\n').map_or(text.len(), |p| caret + p),
-            MacroMove::DocStart => 0,
-            MacroMove::DocEnd => text.len(),
-        };
+        }
+        Ok(caret.min(self.len()))
     }
-    snap_boundary(text, caret)
 }
 
 /// Simulate `steps` on `(text, caret)`. Insert/delete/move
 /// steps apply; host steps are counted in
 /// `skipped_host_steps`. Refuses (atomically — the input
 /// text is untouched on error) when the result would
-/// exceed [`MAX_APPLY_BYTES`].
+/// exceed [`MAX_APPLY_BYTES`] or the simulation work
+/// (gap travel + move scanning) exceeds
+/// [`MAX_APPLY_WORK_BYTES`].
 pub fn apply_events(
     text: &str,
     caret: usize,
@@ -797,46 +1140,77 @@ pub fn apply_events(
     if steps.len() > MAX_PLAYBACK_STEPS {
         return Err(format!("too many steps (max {MAX_PLAYBACK_STEPS})"));
     }
-    let mut buf = text.to_string();
-    let mut caret = snap_boundary(&buf, caret);
+    let caret = snap_boundary(text, caret);
+    let mut buf = GapBuf::new(text, caret);
+    let mut caret = caret;
     let mut applied = 0usize;
     let mut skipped = 0usize;
     for step in steps {
         match step {
             MacroEvent::Insert(insert) => {
+                if insert.is_empty() {
+                    continue;
+                }
                 if buf.len() + insert.len() > MAX_APPLY_BYTES {
                     return Err("macro result exceeds apply cap".into());
                 }
-                buf.insert_str(caret, insert);
+                buf.insert(caret, insert)?;
                 caret += insert.len();
                 applied += 1;
             }
             MacroEvent::DeleteBackward(n) => {
+                // Forged counts refuse (proof20: silently
+                // clamped); zero is a no-op, not applied.
+                if *n > MAX_REPEAT * 10 {
+                    return Err("macro delete count out of range".into());
+                }
+                if *n == 0 {
+                    continue;
+                }
                 let mut start = caret;
-                for _ in 0..(*n).min(MAX_REPEAT * 10) {
-                    match buf[..start].chars().next_back() {
+                for _ in 0..*n {
+                    match buf.char_before(start) {
                         Some(c) => start -= c.len_utf8(),
                         None => break,
                     }
                 }
-                buf.replace_range(start..caret, "");
+                if start != caret {
+                    applied += 1;
+                }
+                buf.delete(start, caret)?;
                 caret = start;
-                applied += 1;
             }
             MacroEvent::DeleteForward(n) => {
+                if *n > MAX_REPEAT * 10 {
+                    return Err("macro delete count out of range".into());
+                }
+                if *n == 0 {
+                    continue;
+                }
                 let mut end = caret;
-                for _ in 0..(*n).min(MAX_REPEAT * 10) {
-                    match buf[end..].chars().next() {
+                for _ in 0..*n {
+                    match buf.char_at(end) {
                         Some(c) => end += c.len_utf8(),
                         None => break,
                     }
                 }
-                buf.replace_range(caret..end, "");
-                applied += 1;
+                if end != caret {
+                    applied += 1;
+                }
+                buf.delete(caret, end)?;
             }
             MacroEvent::Move { kind, count } => {
-                caret = move_caret(&buf, caret, *kind, *count);
-                applied += 1;
+                if *count > MAX_REPEAT * 10 {
+                    return Err("macro move count out of range".into());
+                }
+                if *count == 0 {
+                    continue;
+                }
+                let before = caret;
+                caret = buf.move_caret(caret, *kind, *count)?;
+                if caret != before {
+                    applied += 1;
+                }
             }
             MacroEvent::Command(_) | MacroEvent::KeySequence(_) | MacroEvent::Invoke { .. } => {
                 skipped += 1;
@@ -844,7 +1218,7 @@ pub fn apply_events(
         }
     }
     Ok(ApplyOutcome {
-        text: buf,
+        text: buf.to_string(),
         caret,
         applied,
         skipped_host_steps: skipped,
@@ -863,9 +1237,27 @@ impl LastChange {
     }
 
     pub fn record(&mut self, events: Vec<MacroEvent>) {
-        if !events.is_empty() && events.len() <= MAX_MACRO_EVENTS {
-            self.events = events;
+        if events.is_empty() {
+            return;
         }
+        // Oversize/invalid clears (proof20: silently
+        // keeping the previous change made dot-repeat
+        // replay a stale edit).
+        let insert_bytes: usize = events
+            .iter()
+            .map(|e| match e {
+                MacroEvent::Insert(text) => text.len(),
+                _ => 0,
+            })
+            .fold(0usize, usize::saturating_add);
+        if events.len() > MAX_MACRO_EVENTS
+            || insert_bytes > MAX_MACRO_INSERT_BYTES
+            || events.iter().any(|e| validate_event(e).is_err())
+        {
+            self.events.clear();
+            return;
+        }
+        self.events = events;
     }
 
     pub fn record_one(&mut self, event: MacroEvent) {
@@ -1295,5 +1687,192 @@ mod tests {
         assert_eq!(last.repeat_plan().unwrap().len(), 1);
         last.record(vec![]);
         assert_eq!(last.repeat_plan().unwrap().len(), 1);
+    }
+    #[test]
+    fn proof3_empty_macro_invoke_bomb_refused() {
+        // Empty macros push no steps, so the step cap never
+        // charged nested invokes: 1000^5 expansions of nothing.
+        let mut text = String::from("crabby-macro 1\n");
+        for i in 0..5 {
+            text.push_str(&format!("macro m{i}\ninvoke m{} 1000\nend\n", i + 1));
+        }
+        text.push_str("macro m5\nend\n");
+        let library = library_with(&text);
+        assert!(expand_macro(&library, "m0", 1).is_err());
+        // A modest empty-invoke chain still expands fine.
+        let library = library_with("crabby-macro 1\nmacro a\ninvoke b 3\nend\nmacro b\nend\n");
+        assert_eq!(expand_macro(&library, "a", 1).unwrap().steps.len(), 0);
+        // Programmatic invoke repeats are validated at
+        // expansion, not only by the recorder / text parser.
+        // proof11: library insert now refuses them up front.
+        let mut library = MacroLibrary::new();
+        assert!(library
+            .insert(Macro {
+                name: "a".into(),
+                events: vec![MacroEvent::Invoke {
+                    name: "b".into(),
+                    repeat: usize::MAX,
+                }],
+            })
+            .is_err());
+        library
+            .insert(Macro {
+                name: "b".into(),
+                events: vec![],
+            })
+            .unwrap();
+        assert!(expand_macro(&library, "a", 1).is_err());
+    }
+    #[test]
+    fn proof8_apply_events_insert_at_start_not_quadratic() {
+        // Each Insert memmoved the whole tail: 20k inserts at
+        // offset 0 of a ~2MiB buffer shifted ~40GB.
+        let text = "a".repeat(3_900_000);
+        let mut steps = Vec::new();
+        for _ in 0..40_000 {
+            steps.push(MacroEvent::Move {
+                kind: MacroMove::DocStart,
+                count: 1,
+            });
+            steps.push(MacroEvent::Insert("x".into()));
+        }
+        let out = apply_events(&text, 0, &steps).unwrap();
+        assert_eq!(out.text.len(), 3_940_000);
+        assert!(out.text.starts_with(&"x".repeat(40_000)));
+        assert_eq!(out.caret, 1);
+        // DeleteForward at offset 0 had the same tail shift.
+        let steps: Vec<MacroEvent> = (0..40_000).map(|_| MacroEvent::DeleteForward(1)).collect();
+        let out = apply_events(&text, 0, &steps).unwrap();
+        assert_eq!(out.text.len(), 3_900_000 - 40_000);
+        // Moves still see the edited text exactly.
+        let steps = vec![
+            MacroEvent::Insert("hello world".into()),
+            MacroEvent::Move {
+                kind: MacroMove::WordLeft,
+                count: 1,
+            },
+            MacroEvent::Insert("big ".into()),
+            MacroEvent::Move {
+                kind: MacroMove::LineEnd,
+                count: 1,
+            },
+            MacroEvent::Insert("!".into()),
+        ];
+        let out = apply_events("", 0, &steps).unwrap();
+        assert_eq!(out.text, "hello big world!");
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_recorder_clamp_and_forged_events_refused() {
+        // Coalescing must not silently clamp counts (replay would differ).
+        let mut rec = MacroRecorder::new();
+        rec.start("a").unwrap();
+        rec.record(MacroEvent::DeleteBackward(MAX_REPEAT * 10))
+            .unwrap();
+        assert!(
+            rec.record(MacroEvent::DeleteBackward(1)).is_err(),
+            "coalesced count silently clamped"
+        );
+        // Zero / absurd single-event counts refused at record time.
+        let mut rec = MacroRecorder::new();
+        rec.start("a").unwrap();
+        assert!(rec.record(MacroEvent::DeleteBackward(0)).is_err());
+        assert!(rec
+            .record(MacroEvent::Move {
+                kind: MacroMove::Left,
+                count: usize::MAX
+            })
+            .is_err());
+        // Forged macro inserted into the library is validated like parsed text.
+        let mut lib = MacroLibrary::new();
+        let forged = Macro {
+            name: "x".into(),
+            events: vec![MacroEvent::Invoke {
+                name: "bad name!".into(),
+                repeat: 0,
+            }],
+        };
+        assert!(
+            lib.insert(forged).is_err(),
+            "forged invoke accepted into library"
+        );
+        let forged = Macro {
+            name: "x".into(),
+            events: vec![MacroEvent::DeleteForward(usize::MAX)],
+        };
+        assert!(lib.insert(forged).is_err());
+        let forged = Macro {
+            name: "x".into(),
+            events: vec![MacroEvent::Command("rm -rf".into())],
+        };
+        assert!(lib.insert(forged).is_err());
+        // \x escapes above ASCII are not Latin-1 characters in disguise.
+        let text = "crabby-macro 1\nmacro a\ninsert \\xff\nend\n";
+        assert!(
+            MacroLibrary::from_text(text).is_err(),
+            "bad \\x escape silently reinterpreted"
+        );
+        let ok = Macro {
+            name: "x".into(),
+            events: vec![MacroEvent::Insert("hi".into())],
+        };
+        assert!(lib.insert(ok).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_macro_trailing_spaces_round_trip() {
+        let mut library = MacroLibrary::new();
+        let mut m = Macro::new("pad");
+        m.events.push(MacroEvent::Insert("foo ".into()));
+        m.events.push(MacroEvent::KeySequence("ctrl+k ".into()));
+        library.insert(m).unwrap();
+        let again = MacroLibrary::from_text(&library.to_text()).unwrap();
+        assert_eq!(again, library);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_library_insert_respects_serialized_cap() {
+        let mut m = Macro::new("a");
+        m.events = vec![MacroEvent::KeySequence("x".repeat(256 * 1024)); 5];
+        let mut lib = MacroLibrary::new();
+        // A library built through validated APIs must always
+        // round-trip through its own text format.
+        if lib.insert(m).is_ok() {
+            assert!(MacroLibrary::from_text(&lib.to_text()).is_ok());
+        }
+    }
+    #[test]
+    fn proof14_expand_macro_byte_budget() {
+        let mut lib = MacroLibrary::new();
+        let mut a = Macro::new("a");
+        a.events = vec![MacroEvent::Insert("x".repeat(64 * 1024))];
+        lib.insert(a).unwrap();
+        let mut b = Macro::new("b");
+        b.events = vec![MacroEvent::Invoke {
+            name: "a".into(),
+            repeat: 100,
+        }];
+        lib.insert(b).unwrap();
+        let mut c = Macro::new("c");
+        c.events = vec![MacroEvent::Invoke {
+            name: "b".into(),
+            repeat: 10,
+        }];
+        lib.insert(c).unwrap();
+        // 1,000 steps is under the step cap but clones
+        // 64 MiB of insert text into the plan.
+        assert!(expand_macro(&lib, "c", 1).is_err());
     }
 }
