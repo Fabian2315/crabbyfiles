@@ -111,13 +111,7 @@ fn vint25(out: &mut Vec<u8>, mut value: u64) {
 /// RAR5 block with explicit header flags and extra area:
 /// header CRC, header size, type, flags, [extra size],
 /// [data size], fields, extra area, then the data area.
-fn rar5_block25(
-    header_type: u64,
-    flags: u64,
-    fields: &[u8],
-    extra: &[u8],
-    data: &[u8],
-) -> Vec<u8> {
+fn rar5_block25(header_type: u64, flags: u64, fields: &[u8], extra: &[u8], data: &[u8]) -> Vec<u8> {
     let mut content = Vec::new();
     vint25(&mut content, header_type);
     vint25(&mut content, flags);
@@ -224,13 +218,7 @@ fn proof25_rar5_extra_area_tiling_and_header_fill() {
     // Duplicate extra record type (two hash records).
     let data = rar5_25(vec![
         main.clone(),
-        rar5_block25(
-            2,
-            0x0003,
-            &fields,
-            &[3, 0x02, 0x00, 3, 0x02, 0x00],
-            b"hi",
-        ),
+        rar5_block25(2, 0x0003, &fields, &[2, 0x02, 0x00, 2, 0x02, 0x00], b"hi"),
         end.clone(),
     ]);
     assert!(
@@ -327,7 +315,9 @@ fn sevenzip25(next: &[u8]) -> Vec<u8> {
 #[test]
 fn proof25_sevenzip_name_count_termination_surrogates() {
     // Two files declared, one name present.
-    let data = sevenzip25(&[0x01, 0x05, 0x02, 0x11, 0x05, 0x00, b'a', 0x00, 0x00, 0x00, 0x00]);
+    let data = sevenzip25(&[
+        0x01, 0x05, 0x02, 0x11, 0x05, 0x00, b'a', 0x00, 0x00, 0x00, 0x00,
+    ]);
     assert!(
         warn25("x.7z", &data, &["name count", "names for"]),
         "7z short name list probed clean: {:?}",
@@ -336,7 +326,11 @@ fn proof25_sevenzip_name_count_termination_surrogates() {
     // One file, name not NUL-terminated.
     let data = sevenzip25(&[0x01, 0x05, 0x01, 0x11, 0x03, 0x00, b'a', 0x00, 0x00, 0x00]);
     assert!(
-        warn25("x.7z", &data, &["not nul-terminated", "unterminated", "name count"]),
+        warn25(
+            "x.7z",
+            &data,
+            &["not nul-terminated", "unterminated", "name count"]
+        ),
         "7z unterminated name probed clean: {:?}",
         probe_archive("x.7z", &data).warnings
     );
@@ -365,12 +359,16 @@ fn proof25_sevenzip_section_order_and_property_sizes() {
     // FilesInfo twice in one header.
     let data = sevenzip25(&[0x01, 0x05, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00]);
     assert!(
-        warn25("x.7z", &data, &["duplicate filesinfo", "duplicate header section"]),
+        warn25(
+            "x.7z",
+            &data,
+            &["duplicate filesinfo", "duplicate header section"]
+        ),
         "7z duplicate FilesInfo section probed clean: {:?}",
         probe_archive("x.7z", &data).warnings
     );
     // kWinAttrib payload must be 1 + 4*NumFiles.
-    let data = sevenzip25(&[0x01, 0x05, 0x01, 0x15, 0x02, 0x00, 0x00, 0x00, 0x00]);
+    let data = sevenzip25(&[0x01, 0x05, 0x01, 0x15, 0x02, 0x01, 0x00, 0x00, 0x00]);
     assert!(
         warn25("x.7z", &data, &["winattrib", "attribute property size"]),
         "7z short WinAttrib probed clean: {:?}",
@@ -380,7 +378,11 @@ fn proof25_sevenzip_section_order_and_property_sizes() {
     // 9 files need 2 bytes, not 1.
     let data = sevenzip25(&[0x01, 0x05, 0x09, 0x0e, 0x01, 0x00, 0x00, 0x00]);
     assert!(
-        warn25("x.7z", &data, &["emptystream", "bit vector", "property size"]),
+        warn25(
+            "x.7z",
+            &data,
+            &["emptystream", "bit vector", "property size"]
+        ),
         "7z short EmptyStream probed clean: {:?}",
         probe_archive("x.7z", &data).warnings
     );
@@ -473,7 +475,11 @@ fn proof25_cab_unreferenced_inside_declared_and_block_expansion() {
         0,
     );
     assert!(
-        warn25("x.cab", &data, &["duplicate entry name", "duplicate cabinet entry"]),
+        warn25(
+            "x.cab",
+            &data,
+            &["duplicate entry name", "duplicate cabinet entry"]
+        ),
         "cab duplicate entry name probed clean: {:?}",
         probe_archive("x.cab", &data).warnings
     );
@@ -578,7 +584,11 @@ fn proof25_rpm_signature_index_and_missing_main() {
     // header or payload follows.
     let data = sig(0, &[], &[]);
     assert!(
-        warn25("x.rpm", &data, &["main header is missing", "no main header"]),
+        warn25(
+            "x.rpm",
+            &data,
+            &["main header is missing", "no main header"]
+        ),
         "rpm missing main header probed clean: {:?}",
         probe_archive("x.rpm", &data).warnings
     );
@@ -632,7 +642,11 @@ fn proof25_iso_root_record_and_pvd_tail() {
         data[at + 156 + 14..at + 156 + 18].copy_from_slice(&4096u32.to_be_bytes());
     });
     assert!(
-        warn25("x.iso", &data, &["root directory length", "root record length"]),
+        warn25(
+            "x.iso",
+            &data,
+            &["root directory length", "root record length"]
+        ),
         "iso root length disagreement probed clean: {:?}",
         probe_archive("x.iso", &data).warnings
     );
@@ -642,7 +656,11 @@ fn proof25_iso_root_record_and_pvd_tail() {
         data[at + 156 + 25] |= 0x20;
     });
     assert!(
-        warn25("x.iso", &data, &["root directory flags", "reserved file flag"]),
+        warn25(
+            "x.iso",
+            &data,
+            &["root directory flags", "reserved file flag"]
+        ),
         "iso root reserved flag probed clean: {:?}",
         probe_archive("x.iso", &data).warnings
     );
@@ -659,7 +677,11 @@ fn proof25_iso_root_record_and_pvd_tail() {
         data[at + 156 + 19] = 13;
     });
     assert!(
-        warn25("x.iso", &data, &["root directory recording date", "recording date"]),
+        warn25(
+            "x.iso",
+            &data,
+            &["root directory recording date", "recording date"]
+        ),
         "iso root bad date probed clean: {:?}",
         probe_archive("x.iso", &data).warnings
     );
@@ -711,7 +733,14 @@ fn proof25_xz_block_header_declared_sizes() {
     // no block is zero bytes on either side.
     let data = xz25(&xz_block25(0xc0, &[0x00, 0x00, 0x01, 0x01, 0x00]));
     assert!(
-        warn25("x.xz", &data, &["block header compressed size is zero", "declared block size"]),
+        warn25(
+            "x.xz",
+            &data,
+            &[
+                "block header compressed size is zero",
+                "declared block size"
+            ]
+        ),
         "xz zero block sizes probed clean: {:?}",
         probe_archive("x.xz", &data).warnings
     );
@@ -731,14 +760,22 @@ fn proof25_xz_block_header_declared_sizes() {
     body.extend_from_slice(&[0x01, 0x01, 0x00]);
     let data = xz25(&xz_block25(0xc0, &body));
     assert!(
-        warn25("x.xz", &data, &["block header uncompressed size", "ratio budget"]),
+        warn25(
+            "x.xz",
+            &data,
+            &["block header uncompressed size", "ratio budget"]
+        ),
         "xz huge declared uncompressed probed clean: {:?}",
         probe_archive("x.xz", &data).warnings
     );
     // Declared compressed size past the bytes present.
     let data = xz25(&xz_block25(0x40, &[0xf0, 0xa2, 0x04, 0x01, 0x01, 0x00]));
     assert!(
-        warn25("x.xz", &data, &["block header compressed size", "past end of file"]),
+        warn25(
+            "x.xz",
+            &data,
+            &["block header compressed size", "past end of file"]
+        ),
         "xz compressed size past EOF probed clean: {:?}",
         probe_archive("x.xz", &data).warnings
     );
@@ -810,5 +847,230 @@ fn proof25_gzip_bgzf_bsize_lie() {
         warn25("x.gz", &data, &["bgzf", "bsize"]),
         "gzip BGZF wrong length probed clean: {:?}",
         probe_archive("x.gz", &data).warnings
+    );
+}
+
+// ------------------------------------------------------------ names / folds
+
+#[test]
+fn proof25_compatibility_fold_ligature_regional_cherokee() {
+    // Long-s ligatures, regional-indicator letters, and
+    // Cherokee lookalikes fold to the plain spelling they
+    // render as.
+    for (spelled, plain) in [
+        ("\u{fb05}.txt", "st.txt"),
+        ("\u{fb06}.txt", "st.txt"),
+        ("\u{1f1e8}\u{1f1f4}\u{1f1f3}.txt", "con.txt"),
+        ("\u{13a2}.txt", "i.txt"),
+        ("\u{13aa}.txt", "d.txt"),
+        ("\u{13d4}.txt", "w.txt"),
+        ("\u{13df}.txt", "c.txt"),
+    ] {
+        assert!(
+            names_collide_windows(spelled, plain),
+            "{spelled:?} / {plain:?} do not collide"
+        );
+    }
+    assert_ne!(
+        classify_entry_name("\u{1f1e8}\u{1f1f4}\u{1f1f3}.txt"),
+        NameClass::Safe,
+        "regional-indicator CON classified safe"
+    );
+}
+
+#[test]
+fn proof25_windows_planting_thumbs_and_system_files() {
+    for name in [
+        "thumbs.db",
+        "dir/ehthumbs.db",
+        "dir/ehthumbs_vista.db",
+        ".DS_Store",
+        "dir/.DS_Store",
+        "$Extend/$RmMetadata/evil.txt",
+        "$Extend/$TxfLog/evil.txt",
+        "pagefile.sys",
+        "hiberfil.sys",
+        "swapfile.sys",
+        "bootmgr",
+        "found.000/evil.txt",
+    ] {
+        assert_ne!(
+            classify_entry_name(name),
+            NameClass::Safe,
+            "{name:?} classified safe"
+        );
+    }
+}
+
+#[test]
+fn proof25_nested_archive_firmware_and_package_extensions() {
+    for name in [
+        "inner.swu",
+        "inner.raucb",
+        "inner.tibx",
+        "inner.phar",
+        "inner.hpi",
+        "inner.warc",
+        "inner.zim",
+        "inner.dar",
+        "inner.kgb",
+        "inner.b1",
+        "inner.sz",
+        "inner.sfs",
+        "inner.opk",
+        "inner.maff",
+        "inner.webarchive",
+        "inner.hdd",
+        "inner.ima",
+        "inner.flp",
+    ] {
+        assert!(looks_like_nested_archive(name), "{name} not nested-archive");
+    }
+}
+
+#[test]
+fn proof25_split_volume_two_digit_and_more_extensions() {
+    for (name, index) in [
+        ("a.zip.01", Some(1)),
+        ("a.zip.02", Some(2)),
+        ("a.lzma.001", Some(1)),
+        ("a.lzo.002", Some(2)),
+        ("a.zst.01", Some(1)),
+    ] {
+        let split = detect_split_volume(name);
+        assert!(
+            split.as_ref().is_some_and(|s| s.index == index),
+            "{name:?} split detection: {split:?}"
+        );
+    }
+}
+
+#[test]
+fn proof25_link_target_tilde_user_and_env() {
+    for target in [
+        "~root/evil",
+        "~root",
+        "$PWD/evil",
+        "$HOME",
+        "$env:USERPROFILE\\evil",
+        "file:///etc/passwd",
+    ] {
+        assert_eq!(
+            classify_link_target("link", Some("symlink"), target),
+            LinkEscape::Absolute,
+            "link target {target:?} not judged absolute"
+        );
+    }
+}
+
+// ------------------------------------------------------------ query / converted / prefs
+
+#[test]
+fn proof25_query_kind_refused_and_fold() {
+    // type:encrypted is a file filter like type:file: an
+    // encrypted folder or link is not a matching file.
+    let mut dir = forged25(0, "folder/", 0);
+    dir.is_dir = true;
+    dir.encryption = Encryption::Yes;
+    assert!(
+        !entry_matches_query(&dir, "type:encrypted"),
+        "type:encrypted matched an encrypted folder"
+    );
+    let mut link = forged25(1, "link.bin", 4);
+    link.is_link = true;
+    link.link_kind = Some("symlink".into());
+    link.encryption = Encryption::Yes;
+    assert!(
+        !entry_matches_query(&link, "type:encrypted"),
+        "type:encrypted matched an encrypted link"
+    );
+    // A special file carrying a forged link target is not
+    // a link.
+    let mut fifo = forged25(2, "fifo", 0);
+    fifo.special = Some("fifo".into());
+    fifo.link_target = Some("elsewhere".into());
+    assert!(
+        !entry_matches_query(&fifo, "type:link"),
+        "type:link matched a fifo with a forged target"
+    );
+    // The query fold sees the long-s ligature spelling.
+    assert!(
+        entry_matches_query(&forged25(3, "\u{fb05}.txt", 4), "st"),
+        "query st misses long-s ligature name"
+    );
+    assert!(
+        entry_matches_query(&forged25(4, "st.txt", 4), "\u{fb05}"),
+        "query long-s ligature misses plain name"
+    );
+}
+
+#[test]
+fn proof25_converted_leading_option_spellings() {
+    for name in ["+evil.zip", "~evil.zip", "#evil.zip", "@evil.zip"] {
+        let converted = converted_name(name, CreateSpec::default());
+        assert!(
+            !converted.starts_with(['+', '~', '#', '@']),
+            "converted name is option/shell-shaped: {converted:?}"
+        );
+    }
+}
+
+#[test]
+fn proof25_prefs_canonical_order_fail_closed() {
+    // The serializer emits header, format, level, sort,
+    // overwrite, recents, unknown lines in that order;
+    // any other order would be silently rewritten on save.
+    for text in [
+        "format=tar\n# Crabby Archive preferences\n",
+        "level=fast\nformat=tar\n",
+        "future=1\nformat=tar\n",
+        "recent=/tmp/a.zip\noverwrite=skip\n",
+        "sort=name\nlevel=fast\n",
+    ] {
+        assert!(
+            parse_archive_prefs(text).load_failed,
+            "prefs {text:?} accepted and would be reordered on save"
+        );
+    }
+    assert!(
+        !parse_archive_prefs(
+            "# Crabby Archive preferences\nformat=tar\nlevel=fast\nrecent=/tmp/a.zip\nfuture=1\n"
+        )
+        .load_failed,
+        "canonical-order prefs refused"
+    );
+}
+
+// ------------------------------------------------------------ agent
+
+#[test]
+fn proof25_agent_sensitive_new_names() {
+    agent_refuses25(
+        &[
+            sens25(&[".vault", "-token"]),
+            sens25(&[".terraform", "rc"]),
+            sens25(&["kube", "config"]),
+            sens25(&[".docker", "configjson"]),
+            sens25(&["docker", "configjson"]),
+            sens25(&[".gnupg/private", "-keys-v1.d/key.key"]),
+        ],
+        "agent-new-names-25",
+    );
+}
+
+#[test]
+fn proof25_agent_parent_pair_new_and_ads() {
+    agent_refuses25(
+        &[
+            sens25(&["glab-cli/config", ".yml"]),
+            sens25(&[".config/glab-cli/config", ".yml"]),
+            sens25(&["gcloud/credentials", ".db"]),
+            sens25(&[".azure/azure", "Profile.json"]),
+            // ADS spellings of a pair leaf/parent name the
+            // same credential file on Windows.
+            sens25(&["gh/hosts", ".yml:evil"]),
+            sens25(&["docker/config", ".json:evil"]),
+        ],
+        "agent-pair-25",
     );
 }
