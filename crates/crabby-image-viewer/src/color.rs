@@ -1048,8 +1048,106 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
                 parse_lut(t, pcs_lab).is_some() || parse_mab_sig(t, pcs_lab, mab_sig).is_some()
             })
     });
+    // Every other tag body this viewer can name must parse
+    // exactly too: wtpt/bkpt XYZ, chad sf32 matrix, cprt
+    // text/desc/mluc, and the matrix/TRC tags were only
+    // read when they were the conversion path, so garbage
+    // beside a valid LUT still converted.
+    let present = |sig: &[u8; 4]| {
+        (0..count).any(|i| p.get(132 + i * 12..136 + i * 12).is_some_and(|s| s == sig))
+    };
+    let xyz_tag_valid = |sig: &[u8; 4]| {
+        !present(sig) || xyz(sig).is_some_and(|v| v.iter().all(|c| (-0.25..=2.0).contains(c)))
+    };
+    let chad_valid = !present(b"chad")
+        || tag(b"chad").is_some_and(|t| {
+            if t.len() != 44
+                || t.get(..4) != Some(b"sf32".as_slice())
+                || t[4..8].iter().any(|&b| b != 0)
+            {
+                return false;
+            }
+            let m: Vec<f64> = (0..9).filter_map(|i| s15(&t[8 + i * 4..])).collect();
+            if m.len() != 9 || m.iter().any(|v| !(-4.0..=4.0).contains(v)) {
+                return false;
+            }
+            let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
+                + m[2] * (m[3] * m[7] - m[4] * m[6]);
+            det.abs() > 0.001
+        });
+    let cprt_valid = !present(b"cprt")
+        || tag(b"cprt").is_some_and(|t| match t.get(..4) {
+            Some(b"text") => {
+                t.len() > 8
+                    && t[4..8].iter().all(|&b| b == 0)
+                    && t.last() == Some(&0)
+                    && !t[8..t.len() - 1].contains(&0)
+            }
+            Some(b"desc" | b"mluc") => parse_desc(t).is_some(),
+            _ => false,
+        });
+    let matrix_tags_valid = [b"rXYZ", b"gXYZ", b"bXYZ", b"wtpt", b"bkpt"]
+        .iter()
+        .all(|sig| xyz_tag_valid(sig))
+        && [b"rTRC", b"gTRC", b"bTRC", b"kTRC"]
+            .iter()
+            .all(|sig| !present(sig) || tag(sig).is_some_and(|t| parse_trc(t).is_some()))
+        && chad_valid
+        && cprt_valid;
+    // Tag extents: 4-byte aligned, inside the profile, and
+    // not partially overlapping (identical sharing is the
+    // legal dedup form). Unknown tags were never read, so
+    // their geometry was never checked at all.
+    let mut extents: Vec<(usize, usize)> = Vec::new();
+    let mut extents_valid = true;
+    for i in 0..count {
+        let e = &p[132 + i * 12..144 + i * 12];
+        let off = u32::from_be_bytes(e[4..8].try_into().unwrap()) as usize;
+        let size = u32::from_be_bytes(e[8..12].try_into().unwrap()) as usize;
+        if off % 4 != 0
+            || off < 132 + count * 12
+            || off.checked_add(size).is_none_or(|end| end > p.len())
+        {
+            extents_valid = false;
+        }
+        extents.push((off, off.saturating_add(size)));
+    }
+    for i in 0..extents.len() {
+        for j in i + 1..extents.len() {
+            let (a, b) = (extents[i], extents[j]);
+            if a.0 < b.1 && b.0 < a.1 && a != b {
+                extents_valid = false;
+            }
+        }
+    }
+    // Header fields past the illuminant: version is a real
+    // ICC version with BCD minor, rendering intent 0..=3,
+    // creation date is a date (all-zero is unspecified).
+    // All-zero version is the unspecified form minimal
+    // writers emit (like the zero illuminant).
+    let version_valid = p[8..12] == [0, 0, 0, 0]
+        || (matches!(p[8], 2 | 4 | 5)
+            && p[9] >> 4 <= 9
+            && p[9] & 0x0F <= 9
+            && p[10] == 0
+            && p[11] == 0);
+    let intent_valid = u32::from_be_bytes(p[64..68].try_into().unwrap()) <= 3;
+    let date_fields: Vec<u16> = (0..6)
+        .map(|i| u16::from_be_bytes([p[24 + i * 2], p[25 + i * 2]]))
+        .collect();
+    let date_valid = date_fields.iter().all(|&v| v == 0)
+        || ((1..=12).contains(&date_fields[1])
+            && (1..=31).contains(&date_fields[2])
+            && date_fields[3] < 24
+            && date_fields[4] < 60
+            && date_fields[5] <= 60);
     let header_sane = desc_valid
         && transform_tags_valid
+        && matrix_tags_valid
+        && extents_valid
+        && version_valid
+        && intent_valid
+        && date_valid
         && p[100..128].iter().all(|&b| b == 0)
         && match illuminant {
             [Some(x), Some(y), Some(z)] => {

@@ -254,8 +254,8 @@ mod tests {
         // only ORed in the XMP flag, so the "tagged copy"
         // hid the EXIF from every flag-checking reader.
         let mut chunks = vp8x(0);
-        chunks.extend(webp_chunk(b"EXIF", b"II*\0gps"));
         chunks.extend(webp_chunk(b"VP8 ", &[1, 2, 3, 4]));
+        chunks.extend(webp_chunk(b"EXIF", b"II*\0gps"));
         let (out, _) = crate::metadata::embed_xmp(&webp(chunks), &meta).unwrap();
         assert_eq!(out[20] & 0b0000_1100, 0b0000_1100, "EXIF+XMP flags");
         // Converse: flags claiming ICC/animation with no such

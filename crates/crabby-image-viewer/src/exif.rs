@@ -521,8 +521,8 @@ impl<'a> Tiff<'a> {
         let unit = match ty {
             1 | 6 => 1,
             3 | 8 => 2,
-            4 | 9 => 4,
-            16 | 17 => 8,
+            4 | 9 | 13 => 4,
+            16 | 17 | 18 => 8,
             _ => return None,
         };
         // Signed types: a negative value is not a huge
@@ -543,7 +543,7 @@ impl<'a> Tiff<'a> {
                     .map(|v| v as i16)
                     .filter(|v| *v >= 0)
                     .map(|v| v as u32),
-                4 => sub.u32(at),
+                4 | 13 => sub.u32(at),
                 9 => sub
                     .u32(at)
                     .map(|v| v as i32)
@@ -551,7 +551,7 @@ impl<'a> Tiff<'a> {
                     .map(|v| v as u32),
                 // BigTIFF LONG8/SLONG8 (sub-IFD pointers): only
                 // values that fit u32 are usable offsets/counts.
-                16 => sub.u64(at).and_then(|v| u32::try_from(v).ok()),
+                16 | 18 => sub.u64(at).and_then(|v| u32::try_from(v).ok()),
                 17 => sub
                     .u64(at)
                     .map(|v| v as i64)
