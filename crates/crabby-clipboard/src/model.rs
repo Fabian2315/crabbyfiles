@@ -2684,6 +2684,78 @@ fn has_secret_name_value_pair(text: &str, ctx: Option<&ScanContext>) -> bool {
 /// `$VAR` reference values stay visible, as do the
 /// prompt/stdin forms (`mysql -p`, `--password-stdin`)
 /// and `docker -p` port publishing outside `login`.
+/// A prose password value (`password is …`): credential
+///-shaped, or a plain alphabetic word long enough to be a
+/// password and not a status/adjective word (`required`,
+/// `weak`, `expired`, `on`, …).
+fn prose_password_value(value: &str) -> bool {
+    if value.len() < 6 {
+        return false;
+    }
+    let credential_shaped = value.bytes().any(|b| b.is_ascii_digit())
+        || value.bytes().any(|b| !b.is_ascii_alphanumeric())
+        || (value.bytes().any(|b| b.is_ascii_lowercase())
+            && value.bytes().any(|b| b.is_ascii_uppercase()))
+        || value.len() >= 16;
+    if credential_shaped {
+        return true;
+    }
+    // Plain-alpha password (proof20). Status/adjective
+    // prose words are not values.
+    value.len() >= 7
+        && value.bytes().all(|b| b.is_ascii_alphabetic())
+        && !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "required"
+                | "incorrect"
+                | "expired"
+                | "enabled"
+                | "disabled"
+                | "missing"
+                | "optional"
+                | "weak"
+                | "strong"
+                | "valid"
+                | "invalid"
+                | "wrong"
+                | "correct"
+                | "changed"
+                | "protected"
+                | "visible"
+                | "hidden"
+                | "known"
+                | "unknown"
+                | "present"
+                | "absent"
+                | "mandatory"
+                | "temporary"
+                | "permanent"
+                | "personal"
+                | "private"
+                | "public"
+                | "shared"
+                | "unique"
+                | "common"
+                | "simple"
+                | "complex"
+                | "secure"
+                | "insecure"
+                | "default"
+                | "custom"
+                | "random"
+                | "generated"
+                | "manual"
+                | "automatic"
+                | "forgotten"
+                | "remembered"
+                | "stored"
+                | "written"
+                | "printed"
+                | "available"
+                | "unavailable"
+        )
+}
+
 fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
     const GATE: &[&str] = &[
         "sshpass",
@@ -2905,6 +2977,10 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         "product key",
         "activation",
         "serial",
+        // Round-20 labels / shapes.
+        "authenticator",
+        "ansible_vault",
+        "g-",
         // Round-15 labels / CLI shapes.
         "cvv",
         "cvc",
@@ -3051,23 +3127,41 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 }
             }
         }
-        // Prose: `the password is hunter2secret`. The
-        // value must be credential-shaped (digit, symbol
-        // or mixed case, or long), so `the password is
-        // required/incorrect/expired` stays visible.
+        // Prose: `the password is hunter2secret`, and the
+        // plain-alpha form `wifi password is huntertwo`
+        // (proof20): a plain alphabetic value counts too,
+        // unless it is a prose adjective/status word, so
+        // `the password is required/incorrect/weak/on the
+        // router` stays visible.
         if matches!(word(i), "password" | "passphrase") && word(i + 1) == "is" {
             if let Some(value) = tokens.get(i + 2) {
                 let value = value.trim_end_matches(['.', ',', ';']);
-                let credential_shaped = value.len() >= 6
-                    && (value.bytes().any(|b| b.is_ascii_digit())
-                        || value.bytes().any(|b| !b.is_ascii_alphanumeric())
-                        || (value.bytes().any(|b| b.is_ascii_lowercase())
-                            && value.bytes().any(|b| b.is_ascii_uppercase()))
-                        || value.len() >= 16);
-                if credential_shaped && real_value(value) {
+                if prose_password_value(value) && real_value(value) {
                     return true;
                 }
             }
+        }
+        // Ansible Vault header: the ciphertext body is
+        // hex, but the header alone names encrypted
+        // secret material.
+        if tok.starts_with("$ansible_vault;") {
+            return true;
+        }
+        // Google verification code `G-482913`: bare, or
+        // named as a code; a gate/room label with the
+        // same shape and no code context stays visible.
+        if tok.len() == 8
+            && tok.starts_with("g-")
+            && tok[2..].bytes().all(|b| b.is_ascii_digit())
+            && (tokens.len() == 1
+                || lower.iter().any(|w| {
+                    matches!(
+                        w.trim_end_matches(':'),
+                        "code" | "verification" | "google" | "otp" | "authenticator"
+                    )
+                }))
+        {
+            return true;
         }
         // Prose code shapes: `PIN is 1234`, `otp is
         // 123456`, `pwd is hunter2x`. The value must be
@@ -3081,6 +3175,38 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                     return true;
                 }
             }
+        }
+        // `otp code is 482913`, `authenticator code:
+        // 482913` (proof20): code label, optional `is`,
+        // then a short digit code. Prose (`otp code is
+        // sent by text`) has no digit value.
+        if matches!(
+            word(i),
+            "otp" | "totp" | "authenticator" | "verification" | "one-time" | "2fa" | "mfa"
+        ) && word(i + 1) == "code"
+        {
+            let value_at = if word(i + 2) == "is" { i + 3 } else { i + 2 };
+            if let Some(value) = tokens.get(value_at) {
+                let value = value.trim_end_matches(['.', ',', ';']);
+                if (4..=8).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit()) {
+                    return true;
+                }
+            }
+        }
+        // Value-first code prose: `482913 is your
+        // verification code` (proof20). An order number
+        // with the same shape stays visible.
+        if (4..=8).contains(&tok.len())
+            && tok.bytes().all(|b| b.is_ascii_digit())
+            && word(i + 1) == "is"
+            && word(i + 2) == "your"
+            && ((matches!(
+                word(i + 3),
+                "verification" | "one-time" | "otp" | "authenticator" | "login" | "security"
+            ) && word(i + 4) == "code")
+                || word(i + 3) == "code")
+        {
+            return true;
         }
         if word(i) == "pwd" && word(i + 1) == "is" {
             if let Some(value) = tokens.get(i + 2) {
@@ -3176,12 +3302,23 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         if matches!(word(i), "recovery" | "backup") && matches!(word(i + 1), "code" | "codes") {
             for next in &tokens[i + 2..(i + 6).min(tokens.len())] {
                 let value = next.trim_end_matches(['.', ',', ';']);
+                // Digit-bearing codes, and (proof20)
+                // all-alpha dash-grouped codes
+                // (`ABCD-EFGH-IJKL`, `aaaa-bbbb`): at
+                // least two groups of 3+ alphanumerics.
+                let dash_groups = value.split('-').collect::<Vec<_>>();
+                let alpha_grouped = dash_groups.len() >= 2
+                    && dash_groups
+                        .iter()
+                        .all(|g| g.len() >= 3 && g.bytes().all(|b| b.is_ascii_alphanumeric()));
                 let code_shaped = value.len() >= 6
                     && value
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    && value.bytes().any(|b| b.is_ascii_digit())
-                    && (value.contains('-') || value.bytes().any(|b| b.is_ascii_alphabetic()));
+                    && ((value.bytes().any(|b| b.is_ascii_digit())
+                        && (value.contains('-')
+                            || value.bytes().any(|b| b.is_ascii_alphabetic())))
+                        || alpha_grouped);
                 if code_shaped && real_value(value) {
                     return true;
                 }
@@ -6096,9 +6233,13 @@ fn normalize_for_detection(text: &str) -> std::borrow::Cow<'_, str> {
     // Fast path: plain ASCII without escape introducers
     // needs no work (the common clipboard case).
     if text.is_ascii()
-        && !text.contains('&')
-        && !text.contains('\\')
-        && !text.contains('%')
+        && !text.contains(['&', '\\', '%'])
+        // Comment/emphasis-split keywords (`pass/**/word=`,
+        // `pass<!--x-->word=`, `pass**word**=`, proof20)
+        // need the joining pass below.
+        && !text.contains("/*")
+        && !text.contains("<!--")
+        && !text.contains("**")
         // Quoted-string concatenation can split a key
         // (`"pass" + "word" = ...`); that needs the
         // joining pass below.
@@ -6111,6 +6252,40 @@ fn normalize_for_detection(text: &str) -> std::borrow::Cow<'_, str> {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
+        // Comment-split keyword (proof20): drop a
+        // `/*...*/` or `<!--...-->` span whole so the
+        // halves join (`pass/**/word=` -> `password=`).
+        // An unterminated comment drops the rest, which
+        // can only remove material, never invent an
+        // assignment that was not split by the comment.
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        if c == '<'
+            && chars.get(i + 1) == Some(&'!')
+            && chars.get(i + 2) == Some(&'-')
+            && chars.get(i + 3) == Some(&'-')
+        {
+            i += 4;
+            while i + 2 < chars.len()
+                && !(chars[i] == '-' && chars[i + 1] == '-' && chars[i + 2] == '>')
+            {
+                i += 1;
+            }
+            i = (i + 3).min(chars.len());
+            continue;
+        }
+        // Markdown emphasis-split keyword
+        // (`pass**word**=`): drop `**` markers.
+        if c == '*' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            continue;
+        }
         // HTML entities: &#58; &#x3a; &colon; &Tab; ...
         if c == '&' {
             if let Some((decoded, consumed)) = decode_html_entity(&chars[i..]) {
@@ -6732,6 +6907,18 @@ fn decoded_looks_sensitive(bytes: &[u8]) -> bool {
         Ok(text) => {
             looks_sensitive_core(text, None)
                 || has_secret_key_assignment(&normalize_for_detection(text), None)
+                || (contains_any_ci(
+                    text,
+                    &[
+                        "password",
+                        "passphrase",
+                        "otp",
+                        "code",
+                        "authenticator",
+                        "ansible_vault",
+                        "g-",
+                    ],
+                ) && has_secret_phrase_or_cli(&normalize_for_detection(text), None))
         }
         Err(_) => false,
     }
