@@ -19,7 +19,24 @@
 //! characters coalesce across keystrokes like single-cursor
 //! typing; any cursor movement breaks the coalescing.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use crate::{compute_folds, Document, EditKind};
+
+/// Most selections in one cursor set. Occurrence selection
+/// and session restore are capped here: an unbounded set
+/// (every `a` in a multi-megabyte file) made every edit,
+/// movement and paint pass over the set quadratic-or-worse
+/// and could allocate without bound.
+pub const MAX_SELECTIONS: usize = 8192;
+/// Largest document a multi-cursor edit may produce.
+/// Inserting a large paste at thousands of cursors is an
+/// allocation multiplier; past this the edit is a no-op
+/// rather than an out-of-memory abort.
+pub const MAX_MULTI_EDIT_RESULT_BYTES: usize = 64 * 1024 * 1024;
+/// Most indent bytes Enter copies per cursor.
+const MAX_COPIED_INDENT: usize = 1024;
 
 /// One cursor + its selection anchor (byte offsets, char boundaries).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +116,7 @@ impl MultiCursor {
     /// Drop every cursor except the primary (Esc). The primary
     /// selection itself (not just a caret) survives.
     pub fn collapse(&mut self, doc: &mut Document) {
+        self.normalize(doc);
         let p = self.primary();
         let goal = self.goal_cols.get(self.primary).copied().flatten();
         self.sels = vec![p];
@@ -123,12 +141,23 @@ impl MultiCursor {
             self.reseed(doc);
             return self.count();
         }
-        self.sels = selections
+        // Cap the set, keeping the primary selection even when
+        // it sits past the cap.
+        let primary = primary.min(selections.len() - 1);
+        let mut kept: Vec<(usize, usize)> =
+            selections.iter().take(MAX_SELECTIONS).copied().collect();
+        let primary = if primary >= MAX_SELECTIONS {
+            kept[MAX_SELECTIONS - 1] = selections[primary];
+            MAX_SELECTIONS - 1
+        } else {
+            primary
+        };
+        self.sels = kept
             .iter()
             .map(|&(anchor, head)| Selection { anchor, head })
             .collect();
         self.goal_cols = vec![None; self.sels.len()];
-        self.primary = primary.min(self.sels.len() - 1);
+        self.primary = primary;
         self.normalize(doc);
         self.sync(doc);
         self.count()
@@ -153,6 +182,26 @@ impl MultiCursor {
     /// every offset cannot silently move the primary to a
     /// different cursor.
     fn normalize(&mut self, doc: &Document) {
+        if self.sels.len() > MAX_SELECTIONS {
+            let primary = self.primary.min(self.sels.len() - 1);
+            let mut kept: Vec<Selection> = self.sels.iter().take(MAX_SELECTIONS).copied().collect();
+            let mut goals: Vec<Option<usize>> = self
+                .goal_cols
+                .iter()
+                .take(MAX_SELECTIONS)
+                .copied()
+                .collect();
+            goals.resize(MAX_SELECTIONS, None);
+            if primary >= MAX_SELECTIONS {
+                kept[MAX_SELECTIONS - 1] = self.sels[primary];
+                goals[MAX_SELECTIONS - 1] = self.goal_cols.get(primary).copied().flatten();
+                self.primary = MAX_SELECTIONS - 1;
+            } else {
+                self.primary = primary;
+            }
+            self.sels = kept;
+            self.goal_cols = goals;
+        }
         // (selection, is_primary, goal_col)
         let mut sels: Vec<(Selection, bool, Option<usize>)> = self
             .sels
@@ -218,6 +267,11 @@ impl MultiCursor {
     /// adding one on an existing caret or on a selection edge
     /// merges instead of duplicating. Returns the new count.
     pub fn add_caret(&mut self, doc: &mut Document, offset: usize) -> usize {
+        self.normalize(doc);
+        if self.sels.len() >= MAX_SELECTIONS {
+            self.sync(doc);
+            return self.count();
+        }
         self.sels
             .push(Selection::caret(clamp_boundary(&doc.text, offset)));
         self.goal_cols.push(None);
@@ -237,7 +291,9 @@ impl MultiCursor {
     /// same columns (direction preserved, clamped per column);
     /// a multi-line base spawns a caret at its head column.
     pub fn add_cursor_vertical(&mut self, doc: &mut Document, delta: isize) -> bool {
-        if delta == 0 {
+        self.normalize(doc);
+        if delta == 0 || self.sels.len() >= MAX_SELECTIONS {
+            self.sync(doc);
             return false;
         }
         let delta = delta.signum();
@@ -249,6 +305,7 @@ impl MultiCursor {
         let (line, col) = doc.line_col(base.head);
         let target = line as isize + delta;
         if target < 0 || target as usize >= doc.line_count() {
+            self.sync(doc);
             return false;
         }
         let target = target as usize;
@@ -290,6 +347,11 @@ impl MultiCursor {
     /// skipped the same way. Returns false when every occurrence
     /// is already selected.
     pub fn add_next_occurrence(&mut self, doc: &mut Document) -> bool {
+        self.normalize(doc);
+        if self.sels.len() >= MAX_SELECTIONS {
+            self.sync(doc);
+            return false;
+        }
         let p = self.primary();
         if p.is_empty() {
             doc.select_word_at(p.head);
@@ -302,42 +364,64 @@ impl MultiCursor {
                 self.sync(doc);
                 return true;
             }
+            self.sync(doc);
             return false;
         }
         let (s, e) = p.range();
         let needle = doc.text[s..e].to_string();
         if needle.is_empty() {
+            self.sync(doc);
             return false;
         }
+        // Taken ranges are sorted (normalize). Candidates are
+        // streamed in two passes -- after the last selection,
+        // then wrapping -- instead of collecting every
+        // occurrence into a Vec and testing each against every
+        // selection, which was quadratic in occurrence count.
         let taken: Vec<(usize, usize)> = self.sels.iter().map(|s| s.range()).collect();
         let last_end = taken.iter().map(|&(_, e)| e).max().unwrap_or(e);
-        // Every candidate start in document order (stepping one
-        // char at a time so overlapping candidates are enumerated
-        // and then skipped, and a multibyte needle never slices
-        // mid-char), visited after the last selection first, then
-        // wrapping to the top — including any untaken occurrence
-        // sitting between existing selections.
-        let mut candidates = Vec::new();
-        let mut from = 0;
-        while let Some(rel) = doc.text[from..].find(&needle) {
-            let a = from + rel;
-            candidates.push(a);
-            from = next_boundary(&doc.text, a);
-        }
-        candidates.sort_by_key(|&a| (a < last_end, a));
-        for a in candidates {
-            let b = a + needle.len();
-            if taken.iter().any(|&(ts, te)| a < te && ts < b) {
-                continue;
+        let overlaps = |a: usize, b: usize| -> bool {
+            // First taken range ending after `a` is the only
+            // one that can overlap [a, b) from the left; check
+            // it and its successor.
+            let idx = taken.partition_point(|&(_, te)| te <= a);
+            taken[idx..]
+                .iter()
+                .take(2)
+                .any(|&(ts, te)| a < te && ts < b)
+        };
+        // KMP candidate stream per pass: restarting find()
+        // after each overlapping candidate re-preprocessed a
+        // long needle per candidate.
+        for (from, until) in [(last_end, doc.text.len()), (0, last_end)] {
+            let mut found: Option<usize> = None;
+            crate::for_each_kmp_match(&doc.text, &needle, &mut |a| {
+                if a < from {
+                    return true;
+                }
+                if a >= until {
+                    return false;
+                }
+                if !overlaps(a, a + needle.len()) {
+                    found = Some(a);
+                    return false;
+                }
+                true
+            });
+            if let Some(a) = found {
+                self.sels.push(Selection {
+                    anchor: a,
+                    head: a + needle.len(),
+                });
+                self.goal_cols.push(None);
+                self.primary = self.sels.len() - 1;
+                self.normalize(doc);
+                doc.break_coalesce();
+                self.sync(doc);
+                return true;
             }
-            self.sels.push(Selection { anchor: a, head: b });
-            self.goal_cols.push(None);
-            self.primary = self.sels.len() - 1;
-            self.normalize(doc);
-            doc.break_coalesce();
-            self.sync(doc);
-            return true;
         }
+        self.sync(doc);
         false
     }
 
@@ -346,27 +430,48 @@ impl MultiCursor {
     /// cursor set; the original selection stays primary.
     /// Occurrences are non-overlapping, left to right; adjacent
     /// occurrences stay separate selections. The selection may
-    /// span lines. Returns the total count.
+    /// span lines. Returns the total count. When there are
+    /// more occurrences than [`MAX_SELECTIONS`], the current
+    /// set is left untouched (returning its count) rather
+    /// than building an unbounded set or silently selecting
+    /// a prefix that loses the primary.
     pub fn select_all_occurrences(&mut self, doc: &mut Document) -> usize {
+        self.normalize(doc);
         let p = self.primary();
         if p.is_empty() {
             doc.select_word_at(p.head);
             if !doc.has_selection() {
+                self.sync(doc);
                 return self.count();
             }
             self.sels[self.primary] = Selection {
                 anchor: doc.anchor,
                 head: doc.cursor,
             };
+            self.normalize(doc);
         }
         let (s, e) = self.primary().range();
         let needle = doc.text[s..e].to_string();
         if needle.is_empty() {
+            self.sync(doc);
             return self.count();
         }
+        // Anchored at the primary occurrence (proof23): a
+        // primary selection off the greedy scan grid
+        // (`aa` at offset 1 in `aaa`) was silently replaced
+        // by the grid occurrence at 0, discarding the
+        // user's actual selection. Occurrences before the
+        // primary must end at or before it, occurrences
+        // after start at or after its end, and the primary
+        // itself is always in the set. Past MAX_SELECTIONS
+        // the capped set is selected (primary slot
+        // reserved) instead of abandoning the operation.
         let mut sels = Vec::new();
         let mut from = 0;
-        while let Some(rel) = doc.text[from..].find(&needle) {
+        while sels.len() + 1 < MAX_SELECTIONS {
+            let Some(rel) = doc.text[from..s].find(&needle) else {
+                break;
+            };
             let a = from + rel;
             sels.push(Selection {
                 anchor: a,
@@ -374,14 +479,26 @@ impl MultiCursor {
             });
             from = a + needle.len().max(1);
         }
-        if !sels.is_empty() {
-            self.primary = sels.iter().position(|x| x.range() == (s, e)).unwrap_or(0);
-            self.goal_cols = vec![None; sels.len()];
-            self.sels = sels;
-            self.normalize(doc);
-            doc.break_coalesce();
-            self.sync(doc);
+        let primary_at = sels.len();
+        sels.push(self.primary());
+        let mut from = e;
+        while sels.len() < MAX_SELECTIONS {
+            let Some(rel) = doc.text[from..].find(&needle) else {
+                break;
+            };
+            let a = from + rel;
+            sels.push(Selection {
+                anchor: a,
+                head: a + needle.len(),
+            });
+            from = a + needle.len().max(1);
         }
+        self.primary = primary_at;
+        self.goal_cols = vec![None; sels.len()];
+        self.sels = sels;
+        self.normalize(doc);
+        doc.break_coalesce();
+        self.sync(doc);
         self.count()
     }
 
@@ -391,7 +508,12 @@ impl MultiCursor {
     /// land after the inserted text. Empty text is a no-op that
     /// keeps the selections.
     pub fn insert(&mut self, doc: &mut Document, text: &str) {
+        // Normalize at entry like every sibling operation, so a
+        // hostile/stale selection set is clamped before any
+        // slicing rather than relying on edit_all's internals.
+        self.normalize(doc);
         if text.is_empty() {
+            self.sync(doc);
             return;
         }
         let kind = if !text.contains('\n') && text.chars().count() == 1 {
@@ -399,7 +521,9 @@ impl MultiCursor {
         } else {
             EditKind::Other
         };
-        self.edit_all(doc, kind, |_, _| text.to_string());
+        // Borrowed, not cloned per cursor; edit_all enforces
+        // the result-size cap before rebuilding.
+        self.edit_all(doc, kind, |_, _| Cow::Borrowed(text));
     }
 
     /// Enter at every cursor: newline plus each cursor line's
@@ -410,35 +534,56 @@ impl MultiCursor {
     /// are not shifted by earlier cursors' newlines. One undo
     /// step; selections are replaced like typing.
     pub fn insert_newline(&mut self, doc: &mut Document) {
-        let replacements: Vec<String> = self
-            .sels
-            .iter()
-            .map(|sel| {
-                let start = sel.range().0;
-                let (line, _) = doc.line_col(start);
-                let (line_start, _) = doc.line_range(line);
-                let line_text = doc.line_text(line);
-                let indent: String = line_text
-                    .chars()
-                    .take_while(|c| *c == ' ' || *c == '\t')
-                    .collect();
-                let before = &line_text[..start - line_start];
-                let extra = if before.trim_end().ends_with(['{', '[', '(', ':']) {
-                    "    "
-                } else {
-                    ""
-                };
-                format!("\n{indent}{extra}")
-            })
-            .collect();
+        self.normalize(doc);
+        // One forward scan over the pre-edit text: resolving
+        // each cursor's line with line_col/line_range rescanned
+        // the document per cursor (quadratic), and copying a
+        // whole line's indent per cursor amplified a
+        // pathological indent. Indent copies are capped.
+        let mut replacements: Vec<String> = Vec::with_capacity(self.sels.len());
+        let mut scan = 0usize;
+        let mut line_start = 0usize;
+        let mut last_non_ws: Option<char> = None;
+        let mut indent_cache: Option<(usize, String)> = None;
+        for sel in &self.sels {
+            let start = sel.range().0;
+            for (off, ch) in doc.text[scan..start].char_indices() {
+                if ch == '\n' {
+                    line_start = scan + off + 1;
+                    last_non_ws = None;
+                } else if !ch.is_whitespace() {
+                    last_non_ws = Some(ch);
+                }
+            }
+            scan = start;
+            let indent = match &indent_cache {
+                Some((cached_start, indent)) if *cached_start == line_start => indent.clone(),
+                _ => {
+                    let indent: String = doc.text[line_start..]
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .take(MAX_COPIED_INDENT)
+                        .collect();
+                    indent_cache = Some((line_start, indent.clone()));
+                    indent
+                }
+            };
+            let extra = if matches!(last_non_ws, Some('{' | '[' | '(' | ':')) {
+                "    "
+            } else {
+                ""
+            };
+            replacements.push(format!("\n{indent}{extra}"));
+        }
         self.edit_all(doc, EditKind::Other, |i, _| {
-            replacements.get(i).cloned().unwrap_or_else(|| "\n".into())
+            Cow::Owned(replacements.get(i).cloned().unwrap_or_else(|| "\n".into()))
         });
     }
 
     /// Backspace at every cursor: delete the selection, or the char
     /// before an empty caret. One undo step.
     pub fn backspace(&mut self, doc: &mut Document) {
+        self.normalize(doc);
         // Expand empty carets to cover the preceding char first so
         // the shared edit path (and its overlap merge) applies.
         for sel in &mut self.sels {
@@ -448,18 +593,19 @@ impl MultiCursor {
             }
         }
         self.normalize(doc);
-        self.edit_all(doc, EditKind::Other, |_, _| String::new());
+        self.edit_all(doc, EditKind::Other, |_, _| Cow::Borrowed(""));
     }
 
     /// Delete-forward at every cursor. One undo step.
     pub fn delete_forward(&mut self, doc: &mut Document) {
+        self.normalize(doc);
         for sel in &mut self.sels {
             if sel.is_empty() && sel.head < doc.text.len() {
                 sel.head = next_boundary(&doc.text, sel.head);
             }
         }
         self.normalize(doc);
-        self.edit_all(doc, EditKind::Other, |_, _| String::new());
+        self.edit_all(doc, EditKind::Other, |_, _| Cow::Borrowed(""));
     }
 
     /// Shared multi-edit: `replacement(index, selected_text)` per
@@ -468,7 +614,7 @@ impl MultiCursor {
     /// (backspace with every caret at offset 0, delete-forward
     /// with every caret at EOF) takes no snapshot and leaves the
     /// dirty flag alone.
-    fn edit_all<F: FnMut(usize, &str) -> String>(
+    fn edit_all<'a, F: FnMut(usize, &str) -> Cow<'a, str>>(
         &mut self,
         doc: &mut Document,
         kind: EditKind,
@@ -478,15 +624,37 @@ impl MultiCursor {
         // Nothing to do if every selection is empty and the
         // replacement is empty (backspace at offset 0 everywhere).
         let any_range = self.sels.iter().any(|s| !s.is_empty());
-        let mut out = String::with_capacity(doc.text.len());
+        // Collect replacements first and budget the result:
+        // building straight into a String let a large paste at
+        // thousands of cursors attempt an unbounded allocation.
+        let replacements: Vec<Cow<'a, str>> = self
+            .sels
+            .iter()
+            .enumerate()
+            .map(|(i, sel)| {
+                let (s, e) = sel.range();
+                replacement(i, &doc.text[s..e])
+            })
+            .collect();
+        let selected_bytes: usize = self.sels.iter().map(|s| s.range().1 - s.range().0).sum();
+        let replacement_bytes: usize = replacements.iter().map(|r| r.len()).sum();
+        let result_len = doc
+            .text
+            .len()
+            .saturating_sub(selected_bytes)
+            .saturating_add(replacement_bytes);
+        if result_len > MAX_MULTI_EDIT_RESULT_BYTES {
+            self.sync(doc);
+            return;
+        }
+        let mut out = String::with_capacity(result_len);
         let mut new_sels = Vec::with_capacity(self.sels.len());
         let mut pos = 0usize;
-        for (i, sel) in self.sels.iter().enumerate() {
+        for (sel, rep) in self.sels.iter().zip(&replacements) {
             let (s, e) = sel.range();
             out.push_str(&doc.text[pos..s]);
-            let rep = replacement(i, &doc.text[s..e]);
             let head = out.len() + rep.len();
-            out.push_str(&rep);
+            out.push_str(rep);
             new_sels.push(Selection::caret(head));
             pos = e;
         }
@@ -511,6 +679,13 @@ impl MultiCursor {
     /// neighbouring selection merges the two; collapsing two
     /// selections onto one caret merges them.
     pub fn move_horizontal(&mut self, doc: &mut Document, delta: isize, extend: bool) {
+        self.normalize(doc);
+        if delta == 0 {
+            // Zero is a no-op (as in move_vertical), not a
+            // step right / collapse to the selection end.
+            self.sync(doc);
+            return;
+        }
         for sel in &mut self.sels {
             if extend {
                 sel.head = step_boundary(&doc.text, sel.head, delta);
@@ -535,22 +710,87 @@ impl MultiCursor {
     /// hidden line, and without `extend` each selection collapses
     /// to its moved head. Cursors converging on one offset merge.
     pub fn move_vertical(&mut self, doc: &mut Document, delta: isize, extend: bool) {
+        self.normalize(doc);
         if delta == 0 {
+            self.sync(doc);
             return;
         }
-        let folds = if doc.folds.collapsed_count() > 0 {
-            Some(compute_folds(doc))
+        // Index lines once: line_col/offset_of/line_count and
+        // visible_step each rescanned the document (or rebuilt
+        // the visible-line list) per cursor, so moving a large
+        // cursor set was quadratic in document size.
+        let mut line_starts = vec![0usize];
+        line_starts.extend(
+            doc.text
+                .bytes()
+                .enumerate()
+                .filter(|(_, b)| *b == b'\n')
+                .map(|(i, _)| i + 1),
+        );
+        let total_lines = line_starts.len();
+        let line_of =
+            |offset: usize| -> usize { line_starts.partition_point(|&start| start <= offset) - 1 };
+        let visible: Option<Vec<usize>> = if doc.folds.collapsed_count() > 0 {
+            let folds = compute_folds(doc);
+            Some(doc.folds.visible_lines(&folds, total_lines))
         } else {
             None
         };
+        // Goal columns in one forward scan over heads sorted
+        // by offset: counting from the line start per cursor
+        // is quadratic when many cursors share a long line.
+        let mut cols = vec![0usize; self.sels.len()];
+        {
+            let mut order: Vec<usize> = (0..self.sels.len()).collect();
+            order.sort_by_key(|&i| self.sels[i].head);
+            let (mut pos, mut col) = (0usize, 0usize);
+            for i in order {
+                let head = self.sels[i].head;
+                for ch in doc.text[pos..head].chars() {
+                    if ch == '\n' {
+                        col = 0;
+                    } else {
+                        col += 1;
+                    }
+                }
+                pos = head;
+                cols[i] = col;
+            }
+        }
+        let mut offset_cache: HashMap<(usize, usize), usize> = HashMap::new();
         for (i, sel) in self.sels.iter_mut().enumerate() {
-            let (line, col) = doc.line_col(sel.head);
+            let line = line_of(sel.head);
+            let col = cols[i];
             let goal = self.goal_cols.get(i).copied().flatten().unwrap_or(col);
-            let target = match &folds {
-                Some(folds) => doc.folds.visible_step(folds, doc.line_count(), line, delta),
-                None => (line as isize + delta).clamp(0, doc.line_count() as isize - 1) as usize,
+            let target = match &visible {
+                Some(vis) => {
+                    if vis.is_empty() {
+                        0
+                    } else {
+                        let idx = match vis.binary_search(&line) {
+                            Ok(i) => i as isize,
+                            Err(i) => i as isize - 1,
+                        };
+                        let idx = idx.saturating_add(delta).clamp(0, vis.len() as isize - 1);
+                        vis[idx as usize]
+                    }
+                }
+                None => (line as isize)
+                    .saturating_add(delta)
+                    .clamp(0, total_lines as isize - 1) as usize,
             };
-            let offset = doc.offset_of(target, goal);
+            let offset = *offset_cache.entry((target, goal)).or_insert_with(|| {
+                let start = line_starts[target];
+                let end = line_starts
+                    .get(target + 1)
+                    .map(|next| next - 1)
+                    .unwrap_or(doc.text.len());
+                let mut off = start;
+                for ch in doc.text[start..end].chars().take(goal) {
+                    off += ch.len_utf8();
+                }
+                off
+            });
             sel.head = offset;
             if !extend {
                 sel.anchor = offset;
@@ -1225,5 +1465,357 @@ impl Document {
     /// primary selection outside the multi-cursor model.
     pub fn reseed_multi(&mut self) {
         self.multi = MultiCursor::from_doc(self);
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn doc(text: &str) -> Document {
+        Document::from_path(PathBuf::from("t.rs"), text.to_string())
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    fn assert_invariants(mc: &MultiCursor, d: &Document) {
+        assert!(
+            mc.count() >= 1 && mc.count() <= 8192,
+            "count {}",
+            mc.count()
+        );
+        assert!(mc.primary_index() < mc.count());
+        for pair in mc.selections().windows(2) {
+            let (a, b) = (pair[0].range(), pair[1].range());
+            assert!(a.0 <= b.0, "unsorted {a:?} {b:?}");
+            assert!(
+                b.0 >= a.1 || (b.0 == a.1 && !pair[0].is_empty() && !pair[1].is_empty()),
+                "overlap {a:?} {b:?}"
+            );
+            if b.0 == a.1 {
+                assert!(
+                    !pair[0].is_empty() && !pair[1].is_empty(),
+                    "caret touch {a:?} {b:?}"
+                );
+            }
+        }
+        for sel in mc.selections() {
+            for offset in [sel.anchor, sel.head] {
+                assert!(offset <= d.text.len(), "offset {offset} past end");
+                assert!(d.text.is_char_boundary(offset), "offset {offset} mid-char");
+            }
+        }
+        assert_eq!(d.cursor, mc.primary().head);
+        assert_eq!(d.anchor, mc.primary().anchor);
+    }
+
+    #[test]
+    fn proof_hostile_offsets_never_panic() {
+        // Selections seeded with out-of-range / mid-char offsets
+        // (stale session, hand-built state) must degrade, not
+        // panic, on every operation.
+        for (anchor, head) in [(999, 1), (1, 999), (usize::MAX, 0), (3, 3), (5, 2)] {
+            let mut d = doc("éé x\nsecond line\n");
+            let mut mc = MultiCursor::single(anchor, head);
+            mc.insert(&mut d, "x");
+            assert_invariants(&mc, &d);
+
+            let mut d = doc("éé x\nsecond line\n");
+            let mut mc = MultiCursor::single(anchor, head);
+            mc.insert_newline(&mut d);
+            assert_invariants(&mc, &d);
+
+            let mut d = doc("éé x\nsecond line\n");
+            let mut mc = MultiCursor::single(anchor, head);
+            let _ = mc.add_next_occurrence(&mut d);
+            assert_invariants(&mc, &d);
+
+            let mut d = doc("éé x\nsecond line\n");
+            let mut mc = MultiCursor::single(anchor, head);
+            let _ = mc.select_all_occurrences(&mut d);
+            assert_invariants(&mc, &d);
+
+            let mut d = doc("éé x\nsecond line\n");
+            let mut mc = MultiCursor::single(anchor, head);
+            mc.backspace(&mut d);
+            assert_invariants(&mc, &d);
+            mc.delete_forward(&mut d);
+            assert_invariants(&mc, &d);
+            mc.move_horizontal(&mut d, -1, true);
+            assert_invariants(&mc, &d);
+            mc.move_horizontal(&mut d, 1, false);
+            assert_invariants(&mc, &d);
+            mc.move_vertical(&mut d, 1, true);
+            assert_invariants(&mc, &d);
+            let _ = mc.add_cursor_vertical(&mut d, 1);
+            assert_invariants(&mc, &d);
+            mc.collapse(&mut d);
+            assert_invariants(&mc, &d);
+        }
+    }
+
+    #[test]
+    fn proof_selection_count_is_capped() {
+        // Restore of an absurd set is capped, primary kept.
+        let text = "a ".repeat(30_000);
+        let mut d = doc(&text);
+        let mut mc = MultiCursor::from_doc(&d);
+        let sels: Vec<(usize, usize)> = (0..20_000).map(|i| (i * 2, i * 2)).collect();
+        let n = mc.restore(&mut d, &sels, 19_999);
+        assert!(n <= 8192, "{n}");
+        assert_eq!(mc.primary().range(), (39_998, 39_998));
+        assert_invariants(&mc, &d);
+        // Adding at the cap does not grow the set.
+        let before = mc.count();
+        mc.add_caret(&mut d, 1);
+        assert!(mc.count() <= before.max(8192));
+        assert!(!mc.add_cursor_vertical(&mut d, 1) || mc.count() <= 8192);
+
+        // Select-all over more occurrences than the cap
+        // selects the capped set (proof23: it used to
+        // abandon the operation and keep the single
+        // selection, although the cap exists to bound the
+        // set, not to refuse it).
+        let mut d = doc(&"a ".repeat(10_000));
+        d.move_to(0, false);
+        d.move_to(1, true);
+        let mut mc = MultiCursor::from_doc(&d);
+        assert_eq!(mc.select_all_occurrences(&mut d), MAX_SELECTIONS);
+        assert_eq!(mc.primary().range(), (0, 1));
+        // Under the cap it still selects everything.
+        let mut d = doc(&"a ".repeat(100));
+        d.move_to(0, false);
+        d.move_to(1, true);
+        let mut mc = MultiCursor::from_doc(&d);
+        assert_eq!(mc.select_all_occurrences(&mut d), 100);
+    }
+
+    #[test]
+    fn proof_insert_amplification_is_bounded() {
+        // Pasting a large text at thousands of cursors must
+        // not attempt a multi-hundred-MB rebuild.
+        let text = "a ".repeat(20_000);
+        let mut d = doc(&text);
+        let mut mc = MultiCursor::from_doc(&d);
+        let sels: Vec<(usize, usize)> = (0..8192).map(|i| (i * 2, i * 2)).collect();
+        mc.restore(&mut d, &sels, 0);
+        let before = d.text.clone();
+        mc.insert(&mut d, &"x".repeat(100_000));
+        assert_eq!(d.text, before);
+        assert!(!d.dirty);
+        // A modest insert at many cursors still works.
+        mc.insert(&mut d, "z");
+        assert_eq!(d.text.matches('z').count(), 8192);
+    }
+
+    #[test]
+    fn proof_insert_newline_indent_is_bounded() {
+        // A line with kilobytes of indent, Enter at two
+        // cursors: copied indent is capped per cursor.
+        let indent = " ".repeat(5000);
+        let text = format!("{indent}x\n{indent}y\n");
+        let mut d = doc(&text);
+        let mut mc = MultiCursor::from_doc(&d);
+        mc.restore(&mut d, &[(5001, 5001), (10003, 10003)], 0);
+        let before = d.text.len();
+        mc.insert_newline(&mut d);
+        let grew = d.text.len() - before;
+        assert!(grew <= 2 * (1 + 1024 + 4), "grew by {grew}");
+        assert_invariants(&mc, &d);
+        // Ordinary indent still copies exactly.
+        let mut d = doc("    x\n        y\n");
+        let mut mc = MultiCursor::from_doc(&d);
+        mc.restore(&mut d, &[(5, 5), (15, 15)], 0);
+        mc.insert_newline(&mut d);
+        assert_eq!(d.text, "    x\n    \n        y\n        \n");
+    }
+
+    #[test]
+    fn proof_add_next_occurrence_streaming_correctness() {
+        // Repeated Ctrl+D selects each non-overlapping
+        // occurrence exactly once, wrapping, multibyte and
+        // multi-line needles included.
+        for (text, start, end) in [
+            ("éé éé éé éé", 0, 4),
+            ("ab\ncd xx ab\ncd xx ab\ncd", 0, 5),
+            ("aaaaaa", 0, 2),
+            ("aXaXaXa", 0, 1),
+        ] {
+            let mut d = doc(text);
+            d.move_to(start, false);
+            d.move_to(end, true);
+            let mut mc = MultiCursor::from_doc(&d);
+            let needle = &text[start..end];
+            let mut guard = 0;
+            while mc.add_next_occurrence(&mut d) {
+                guard += 1;
+                assert!(guard < 100);
+                assert_invariants(&mc, &d);
+            }
+            for sel in mc.selections() {
+                let (s, e) = sel.range();
+                assert_eq!(&d.text[s..e], needle);
+            }
+            // Every occurrence is either selected or overlaps
+            // a selection.
+            let mut from = 0;
+            while let Some(rel) = d.text[from..].find(needle) {
+                let a = from + rel;
+                let b = a + needle.len();
+                assert!(
+                    mc.selections()
+                        .iter()
+                        .any(|s| a < s.range().1 && s.range().0 < b),
+                    "occurrence at {a} neither selected nor overlapped in {text:?}"
+                );
+                from = a + 1;
+                while from < d.text.len() && !d.text.is_char_boundary(from) {
+                    from += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn proof_move_vertical_goal_columns_multibyte() {
+        let mut d = doc("ééééé\nx\n🦀🦀🦀🦀\n");
+        let mut mc = MultiCursor::from_doc(&d);
+        // Carets at char column 4 of line 0 (byte 8).
+        mc.restore(&mut d, &[(8, 8)], 0);
+        mc.move_vertical(&mut d, 1, false);
+        // Short line clamps to its end (byte 12).
+        assert_eq!(mc.primary().head, 12);
+        mc.move_vertical(&mut d, 1, false);
+        // Goal column 4 restored on the crab line: byte
+        // 13 + 4*4 = 29.
+        assert_eq!(mc.primary().head, 29);
+        mc.move_vertical(&mut d, -99, false);
+        assert_eq!(mc.primary().head, 8);
+        assert_invariants(&mc, &d);
+    }
+
+    #[test]
+    fn proof_seeded_random_operations_keep_invariants() {
+        let pieces = [
+            "a",
+            "b",
+            "é",
+            "🦀",
+            " ",
+            "\n",
+            "ab",
+            "  ",
+            "{",
+            ":",
+            "x y",
+            "\t",
+            "e\u{301}",
+            "👨‍👩‍👧",
+            "🇫🇷",
+        ];
+        let mut rng = Rng(0xABCD_1234);
+        for _round in 0..60 {
+            let mut text = String::new();
+            for _ in 0..rng.below(80) {
+                text.push_str(pieces[rng.below(pieces.len())]);
+            }
+            let mut d = doc(&text);
+            let mut mc = MultiCursor::from_doc(&d);
+            for _step in 0..120 {
+                match rng.below(12) {
+                    0 => {
+                        mc.add_caret(&mut d, rng.below(text.len() + 50));
+                    }
+                    1 => {
+                        mc.move_horizontal(
+                            &mut d,
+                            if rng.below(2) == 0 { -1 } else { 1 },
+                            rng.below(2) == 0,
+                        );
+                    }
+                    2 => {
+                        mc.move_vertical(&mut d, rng.below(7) as isize - 3, rng.below(2) == 0);
+                    }
+                    3 => mc.insert(&mut d, pieces[rng.below(pieces.len())]),
+                    4 => mc.backspace(&mut d),
+                    5 => mc.delete_forward(&mut d),
+                    6 => mc.insert_newline(&mut d),
+                    7 => {
+                        let _ = mc.add_next_occurrence(&mut d);
+                    }
+                    8 => {
+                        let _ = mc.select_all_occurrences(&mut d);
+                    }
+                    9 => {
+                        let _ =
+                            mc.add_cursor_vertical(&mut d, if rng.below(2) == 0 { -1 } else { 1 });
+                    }
+                    10 => {
+                        let sels: Vec<(usize, usize)> = (0..rng.below(8))
+                            .map(|_| (rng.below(500), rng.below(500)))
+                            .collect();
+                        let primary = rng.below(10);
+                        mc.restore(&mut d, &sels, primary);
+                    }
+                    _ => {
+                        if rng.below(4) == 0 {
+                            mc.collapse(&mut d);
+                        } else {
+                            let _ = d.undo();
+                            mc.reseed(&d);
+                        }
+                    }
+                }
+                assert_invariants(&mc, &d);
+            }
+        }
+    }
+    #[test]
+    fn proof7b_move_vertical_extreme_and_occurrence_flood() {
+        let mut d = doc("one\ntwo\nthree\n");
+        d.move_to(5, false);
+        let mut mc = MultiCursor::from_doc(&d);
+        mc.move_vertical(&mut d, isize::MAX, false);
+        assert_eq!(d.line_col(d.cursor).0, 3);
+        mc.move_vertical(&mut d, isize::MIN, false);
+        assert_eq!(d.line_col(d.cursor).0, 0);
+        // Overlapping-candidate flood: needle 20k in 200k run.
+        let mut d2 = doc(&"a".repeat(200_000));
+        d2.anchor = 0;
+        d2.cursor = 20_000;
+        let mut mc2 = MultiCursor::from_doc(&d2);
+        assert!(mc2.add_next_occurrence(&mut d2));
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    use std::path::PathBuf;
+    #[test]
+    fn proof14_move_horizontal_zero_is_noop() {
+        let mut doc = Document::from_path(PathBuf::from("t.txt"), "abc".into());
+        let mut mc = MultiCursor::single(1, 1);
+        mc.move_horizontal(&mut doc, 0, false);
+        assert_eq!(doc.cursor, 1);
+        let mut mc = MultiCursor::single(0, 3);
+        mc.move_horizontal(&mut doc, 0, false);
+        assert_eq!(mc.sels[0].range(), (0, 3));
+        mc.move_horizontal(&mut doc, 0, true);
+        assert_eq!(mc.sels[0].range(), (0, 3));
     }
 }

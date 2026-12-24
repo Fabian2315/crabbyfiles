@@ -310,9 +310,14 @@ pub enum AgentRequest {
     BatchRenamePlan { renames: Vec<(PathBuf, String)> },
     /// Create one directory; its parent must exist.
     CreateDir { path: PathBuf },
-    /// Create a `SHA256SUMS` checksum manifest in a folder
-    /// (Leap-8): bounded recursive SHA-256 of every regular
-    /// file, GNU `sha256sum` format. A bounded write, gated
+    /// Create a checksum manifest in a folder (Leap-8):
+    /// bounded recursive hashing of every regular file with
+    /// `algorithm` (SHA-256 unless explicitly named; weak
+    /// algorithms only when named, and labelled weak in the
+    /// response), written under the algorithm's conventional
+    /// name (`SHA256SUMS`, `B2SUMS`, `MD5SUMS`,
+    /// `checksums.sfv`, ...) in GNU/SFV format. A bounded
+    /// write, gated
     /// like the other mutations: the folder must be in a
     /// read-write root, an existing manifest is never
     /// overwritten, and a truncated (partial-coverage) build
@@ -320,7 +325,11 @@ pub enum AgentRequest {
     /// entries are excluded and counted as skipped, never
     /// hashed into the manifest. Undoable (the manifest is
     /// trashed, never permanently deleted).
-    ChecksumCreate { path: PathBuf, include_hidden: bool },
+    ChecksumCreate {
+        path: PathBuf,
+        include_hidden: bool,
+        algorithm: crate::checksum::ChecksumAlg,
+    },
     /// Verify a folder against its checksum manifest
     /// (Leap-8, read-only). `path` is either the folder
     /// (conventional manifest name probed inside it) or the
@@ -448,6 +457,98 @@ pub enum AgentRequest {
         categories: Vec<crate::cleanup::CleanupCategory>,
         limit: Option<usize>,
     },
+    /// Read-only status of a persisted search-index file inside
+    /// a granted root (the file the Explorer index/cache dialog
+    /// manages). Counts only: indexed root paths are never
+    /// disclosed, only how many roots the index covers.
+    IndexStatus { path: PathBuf },
+    /// Read-only list of saved searches / collections in a
+    /// library sidecar file inside a granted root. Names,
+    /// queries, and root counts; root paths stay undisclosed.
+    SavedSearches { path: PathBuf },
+    /// Read-only property snapshot for one path inside the
+    /// grant (Explorer Properties dialog model): kind, size,
+    /// dates, mode, link state, embedded-tag format/fields.
+    /// Credential-named paths are refused like reads.
+    Properties { path: PathBuf },
+    /// Read-only folder customization for one folder inside
+    /// the grant (Windows `desktop.ini` + KDE `.directory`
+    /// merged, `crate::folder_custom`): display name/tooltip
+    /// (resource references reported, never resolved), icon
+    /// reference classified without loading it, folder type
+    /// and flags, parse diagnostics. Symlinked customization
+    /// files are refused, never followed.
+    FolderCustomization { path: PathBuf },
+    /// Read-only preview-handler document for one file:
+    /// handler identity, capped lines/fields. The core
+    /// handlers redact private-key material before lines
+    /// exist; credential-named paths are refused outright.
+    Preview {
+        path: PathBuf,
+        max_lines: Option<usize>,
+    },
+    /// Read-only status of a trash root directory inside the
+    /// grant: item/size stats, structural health counts, and
+    /// how many items a retention prune would take. Counts
+    /// only: original names/paths are never disclosed.
+    TrashStatus {
+        path: PathBuf,
+        max_age_days: Option<i64>,
+    },
+    /// Read-only drop validation (keyboard-drag / drag-drop
+    /// planner): which sources may drop into `dest` under
+    /// `effect`, and why the rest were rejected. Nothing is
+    /// copied, moved, or linked.
+    DropPlan {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        effect: crate::drag_drop::DropEffect,
+    },
+    /// Read-only folder comparison (Explorer Compare/Sync dialog
+    /// model, `crate::folder_compare`): both roots inside the
+    /// grant, neither containing the other. Entries whose
+    /// relative path touches a credential-named component are
+    /// excluded and counted, never named; `limit` caps listed
+    /// difference entries (summary counts stay exact).
+    CompareFolders {
+        left: PathBuf,
+        right: PathBuf,
+        hash: crate::folder_compare::FolderHashMode,
+        include_hidden: bool,
+        limit: Option<usize>,
+    },
+    /// Read-only sync plan over a fresh comparison: the exact
+    /// copy/delete/conflict/skip actions a mode would take.
+    /// Nothing is copied or deleted; execution stays with the
+    /// host/GUI after confirmation. Same exclusion rules as
+    /// `CompareFolders`.
+    SyncPlan {
+        left: PathBuf,
+        right: PathBuf,
+        mode: crate::folder_compare::FolderSyncMode,
+        hash: crate::folder_compare::FolderHashMode,
+        include_hidden: bool,
+        limit: Option<usize>,
+    },
+    /// Read-only filename-portability audit of one folder tree
+    /// (`crate::namecheck`): issue tags, names, and safe-rename
+    /// suggestions. Credential-named entries are excluded and
+    /// counted, never named; nothing is renamed.
+    NameAudit { path: PathBuf, limit: Option<usize> },
+    /// Read-only broken/looping link scan of one folder tree
+    /// (`crate::links`): problem links with stored/final
+    /// targets. Credential-named links and links whose target
+    /// is credential-named are excluded and counted, never
+    /// named; nothing is repointed or removed.
+    LinkScan { path: PathBuf, limit: Option<usize> },
+    /// Read-only status of an operation-journal file inside a
+    /// granted root (the file the Explorer journal dialog
+    /// manages, `crate::opjournal`). Counts and recent
+    /// transaction metadata only: recorded paths and labels are
+    /// never disclosed, and a transaction touching a
+    /// credential-named path is excluded from the list and
+    /// counted. Recovery/undo execution stays with the host/GUI.
+    JournalStatus { path: PathBuf, limit: Option<usize> },
     /// Move to the agent trash. Needs the trash grant. Undoable.
     Trash { path: PathBuf },
     /// Undo the most recent mutation by this agent.
@@ -479,6 +580,18 @@ impl AgentRequest {
             AgentRequest::OrganizePlan { .. } => "organize_plan",
             AgentRequest::TransferPlan { .. } => "transfer_plan",
             AgentRequest::CleanupPlan { .. } => "cleanup_plan",
+            AgentRequest::IndexStatus { .. } => "index_status",
+            AgentRequest::SavedSearches { .. } => "saved_searches",
+            AgentRequest::Properties { .. } => "properties",
+            AgentRequest::FolderCustomization { .. } => "folder_customization",
+            AgentRequest::Preview { .. } => "preview",
+            AgentRequest::TrashStatus { .. } => "trash_status",
+            AgentRequest::DropPlan { .. } => "drop_plan",
+            AgentRequest::CompareFolders { .. } => "compare_folders",
+            AgentRequest::SyncPlan { .. } => "sync_plan",
+            AgentRequest::NameAudit { .. } => "name_audit",
+            AgentRequest::LinkScan { .. } => "link_scan",
+            AgentRequest::JournalStatus { .. } => "journal_status",
             AgentRequest::Trash { .. } => "trash",
             AgentRequest::Undo => "undo",
             AgentRequest::Redo => "redo",
@@ -502,6 +615,18 @@ impl AgentRequest {
                 | AgentRequest::OrganizePlan { .. }
                 | AgentRequest::TransferPlan { .. }
                 | AgentRequest::CleanupPlan { .. }
+                | AgentRequest::IndexStatus { .. }
+                | AgentRequest::SavedSearches { .. }
+                | AgentRequest::Properties { .. }
+                | AgentRequest::FolderCustomization { .. }
+                | AgentRequest::Preview { .. }
+                | AgentRequest::TrashStatus { .. }
+                | AgentRequest::DropPlan { .. }
+                | AgentRequest::CompareFolders { .. }
+                | AgentRequest::SyncPlan { .. }
+                | AgentRequest::NameAudit { .. }
+                | AgentRequest::LinkScan { .. }
+                | AgentRequest::JournalStatus { .. }
                 | AgentRequest::BatchRenamePlan { .. }
         )
     }
@@ -521,7 +646,25 @@ impl AgentRequest {
             | AgentRequest::StorageAnalyze { path, .. }
             | AgentRequest::OrganizePlan { path, .. }
             | AgentRequest::CleanupPlan { path, .. }
+            | AgentRequest::IndexStatus { path }
+            | AgentRequest::SavedSearches { path }
+            | AgentRequest::Properties { path }
+            | AgentRequest::FolderCustomization { path }
+            | AgentRequest::Preview { path, .. }
+            | AgentRequest::TrashStatus { path, .. }
+            | AgentRequest::NameAudit { path, .. }
+            | AgentRequest::LinkScan { path, .. }
+            | AgentRequest::JournalStatus { path, .. }
             | AgentRequest::Trash { path } => vec![path.clone()],
+            AgentRequest::CompareFolders { left, right, .. }
+            | AgentRequest::SyncPlan { left, right, .. } => {
+                vec![left.clone(), right.clone()]
+            }
+            AgentRequest::DropPlan { sources, dest, .. } => {
+                let mut paths = sources.clone();
+                paths.push(dest.clone());
+                paths
+            }
             AgentRequest::TransferPlan { path, dest, .. } => {
                 vec![path.clone(), dest.clone()]
             }
@@ -601,6 +744,31 @@ pub struct AgentStorageFile {
     pub hardlink_duplicate: bool,
 }
 
+/// One saved search / collection as reported to the agent:
+/// name and query (the caller can already read the sidecar
+/// inside its grant), root count only, never root paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSavedSearch {
+    pub name: String,
+    pub query: String,
+    pub root_count: usize,
+}
+
+/// One recent journal transaction as reported to the agent:
+/// identity/state/step tallies only. Labels and recorded paths
+/// stay host-side (a label can embed a path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentJournalTransaction {
+    pub id: u64,
+    pub created_unix: i64,
+    pub state: crate::opjournal::TransactionState,
+    pub steps: usize,
+    pub done_steps: usize,
+    pub failed_steps: usize,
+    /// `(kind label, count)` sorted by label; fixed vocabulary.
+    pub kinds: Vec<(&'static str, usize)>,
+}
+
 /// Typed result of a successful request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentResponse {
@@ -666,8 +834,11 @@ pub enum AgentResponse {
     ChecksumCreated {
         /// Folder the manifest covers.
         root: PathBuf,
-        /// Manifest file written (`<root>/SHA256SUMS`).
+        /// Manifest file written (the algorithm's conventional
+        /// name under `root`, e.g. `<root>/SHA256SUMS`).
         manifest: PathBuf,
+        /// Algorithm every entry was hashed with.
+        algorithm: crate::checksum::ChecksumAlg,
         /// Files hashed into the manifest.
         entries: usize,
         /// Entries left out (symlink/hidden/sensitive/denied/...).
@@ -691,6 +862,10 @@ pub enum AgentResponse {
         /// True only when every entry verified and the
         /// manifest was non-empty.
         clean: bool,
+        /// Entries that verified OK under a weak algorithm
+        /// (SHA-1/MD5/CRC-32). `weak_ok == ok` means the clean
+        /// result proves only accidental-corruption detection.
+        weak_ok: usize,
         failures: Vec<String>,
     },
     /// Outcome of `DuplicatesFind` (read-only plan preview).
@@ -811,6 +986,126 @@ pub enum AgentResponse {
         truncated: bool,
         plan_fingerprint: String,
     },
+    /// Outcome of `IndexStatus` (read-only, counts only).
+    IndexStatus {
+        path: PathBuf,
+        /// Size of the index file itself.
+        file_bytes: u64,
+        status: crate::index::IndexStatus,
+    },
+    /// Outcome of `SavedSearches` (read-only).
+    SavedSearches {
+        path: PathBuf,
+        collections: Vec<AgentSavedSearch>,
+    },
+    /// Outcome of `Properties` (read-only snapshot; the
+    /// embedded-tag fields are the file's own metadata).
+    Properties {
+        path: PathBuf,
+        properties: crate::properties::FileProperties,
+        /// Embedded tag format label, empty when unsupported.
+        tag_format: String,
+        tags: Vec<(String, String)>,
+    },
+    /// Outcome of `FolderCustomization` (read-only merged
+    /// `desktop.ini`/`.directory` model).
+    FolderCustomization {
+        path: PathBuf,
+        customization: crate::folder_custom::FolderCustomization,
+    },
+    /// Outcome of `Preview` (read-only, capped lines).
+    Preview {
+        path: PathBuf,
+        handler: String,
+        handler_label: String,
+        lines: Vec<String>,
+        fields: Vec<(String, String)>,
+        truncated: bool,
+    },
+    /// Outcome of `TrashStatus` (counts only).
+    TrashStatus {
+        path: PathBuf,
+        stats: crate::trash_service::TrashStats,
+        healthy_items: usize,
+        orphan_files: usize,
+        orphan_infos: usize,
+        malformed_infos: usize,
+        prune_candidates: usize,
+        prune_bytes: u64,
+        max_age_days: i64,
+    },
+    /// Outcome of `DropPlan` (read-only validation).
+    DropPlan {
+        dest: PathBuf,
+        effect: crate::drag_drop::DropEffect,
+        accepted: Vec<PathBuf>,
+        rejected: Vec<(PathBuf, String)>,
+        legal: bool,
+        description: String,
+    },
+    /// Outcome of `CompareFolders` (read-only; difference
+    /// entries capped, summary exact, sensitive excluded).
+    CompareFolders {
+        left: PathBuf,
+        right: PathBuf,
+        summary: crate::folder_compare::FolderCompareSummary,
+        entries: Vec<crate::folder_compare::FolderCompareEntry>,
+        total_differences: usize,
+        excluded_entries: usize,
+        failures: usize,
+        truncated: bool,
+        case_collisions: usize,
+        normalization_collisions: usize,
+        /// Entries with percent-escaped non-UTF-8 names,
+        /// compared byte-exactly (chief1511).
+        non_utf8_entries: usize,
+    },
+    /// Outcome of `SyncPlan` (read-only dry run).
+    SyncPlan {
+        left: PathBuf,
+        right: PathBuf,
+        mode: crate::folder_compare::FolderSyncMode,
+        summary: crate::folder_compare::FolderSyncSummary,
+        actions: Vec<crate::folder_compare::FolderSyncAction>,
+        total_actions: usize,
+        excluded_entries: usize,
+        from_partial_scan: bool,
+    },
+    /// Outcome of `NameAudit` (read-only).
+    NameAudit {
+        path: PathBuf,
+        scanned: usize,
+        truncated: bool,
+        issues: Vec<crate::namecheck::NameIssue>,
+        total_issues: usize,
+        excluded_entries: usize,
+        counts_by_tag: Vec<(&'static str, usize)>,
+    },
+    /// Outcome of `LinkScan` (read-only).
+    LinkScan {
+        path: PathBuf,
+        entries_seen: usize,
+        links_seen: usize,
+        ok_links: usize,
+        problems: Vec<crate::links::LinkInfo>,
+        total_problems: usize,
+        excluded_entries: usize,
+        truncated: bool,
+    },
+    /// Outcome of `JournalStatus` (read-only, counts/metadata
+    /// only; `recent` is newest-first, capped at the limit).
+    JournalStatus {
+        path: PathBuf,
+        file_bytes: u64,
+        /// Torn/corrupt tail lines recovery decode dropped.
+        dropped_lines: usize,
+        summary: crate::opjournal::JournalSummary,
+        recent: Vec<AgentJournalTransaction>,
+        /// Transactions withheld from `recent` because a step
+        /// touches a credential-named path (counted, never named).
+        excluded_transactions: usize,
+        truncated: bool,
+    },
     Trashed {
         original: PathBuf,
         trashed: PathBuf,
@@ -860,6 +1155,7 @@ enum Record {
         root: PathBuf,
         manifest: PathBuf,
         include_hidden: bool,
+        algorithm: crate::checksum::ChecksumAlg,
     },
     Trash {
         original: PathBuf,
@@ -938,6 +1234,7 @@ enum Validated {
         root: PathBuf,
         manifest: PathBuf,
         include_hidden: bool,
+        algorithm: crate::checksum::ChecksumAlg,
     },
     ChecksumVerify {
         root: PathBuf,
@@ -981,6 +1278,58 @@ enum Validated {
         root: PathBuf,
         include_hidden: bool,
         categories: Vec<crate::cleanup::CleanupCategory>,
+        limit: usize,
+    },
+    IndexStatus {
+        path: PathBuf,
+    },
+    SavedSearches {
+        path: PathBuf,
+    },
+    Properties {
+        path: PathBuf,
+    },
+    FolderCustomization {
+        path: PathBuf,
+    },
+    Preview {
+        path: PathBuf,
+        max_lines: usize,
+    },
+    TrashStatus {
+        path: PathBuf,
+        max_age_days: i64,
+    },
+    DropPlan {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        effect: crate::drag_drop::DropEffect,
+    },
+    CompareFolders {
+        left: PathBuf,
+        right: PathBuf,
+        hash: crate::folder_compare::FolderHashMode,
+        include_hidden: bool,
+        limit: usize,
+    },
+    SyncPlan {
+        left: PathBuf,
+        right: PathBuf,
+        mode: crate::folder_compare::FolderSyncMode,
+        hash: crate::folder_compare::FolderHashMode,
+        include_hidden: bool,
+        limit: usize,
+    },
+    NameAudit {
+        path: PathBuf,
+        limit: usize,
+    },
+    LinkScan {
+        path: PathBuf,
+        limit: usize,
+    },
+    JournalStatus {
+        path: PathBuf,
         limit: usize,
     },
     Trash {
@@ -1037,11 +1386,18 @@ impl Validated {
                 root,
                 manifest,
                 include_hidden,
+                algorithm,
             } => (
                 format!(
-                    "Create checksum manifest {} covering {}{} (never overwrites)",
+                    "Create {} checksum manifest {} covering {}{}{} (never overwrites)",
+                    algorithm.label(),
                     manifest.display(),
                     root.display(),
+                    if algorithm.is_weak() {
+                        " (weak algorithm: corruption check only, not authenticity)"
+                    } else {
+                        ""
+                    },
                     if *include_hidden {
                         ", hidden files included"
                     } else {
@@ -1119,6 +1475,99 @@ impl Validated {
                     if categories.len() == 1 { "y" } else { "ies" }
                 ),
                 vec![root.clone()],
+            ),
+            Validated::IndexStatus { path } => (
+                format!(
+                    "Report search-index status of {} (read-only)",
+                    path.display()
+                ),
+                vec![path.clone()],
+            ),
+            Validated::SavedSearches { path } => (
+                format!("List saved searches in {} (read-only)", path.display()),
+                vec![path.clone()],
+            ),
+            Validated::Properties { path } => (
+                format!("Report properties of {} (read-only)", path.display()),
+                vec![path.clone()],
+            ),
+            Validated::FolderCustomization { path } => (
+                format!(
+                    "Report folder customization of {} (read-only)",
+                    path.display()
+                ),
+                vec![path.clone()],
+            ),
+            Validated::Preview { path, max_lines } => (
+                format!(
+                    "Preview up to {max_lines} lines of {} (read-only)",
+                    path.display()
+                ),
+                vec![path.clone()],
+            ),
+            Validated::TrashStatus { path, max_age_days } => (
+                format!(
+                    "Report trash status of {} (prune horizon {max_age_days} days, counts only, read-only)",
+                    path.display()
+                ),
+                vec![path.clone()],
+            ),
+            Validated::DropPlan {
+                sources,
+                dest,
+                effect,
+            } => (
+                format!(
+                    "Validate {} drop of {} item(s) into {} (read-only)",
+                    effect.label(),
+                    sources.len(),
+                    dest.display()
+                ),
+                {
+                    let mut paths = sources.clone();
+                    paths.push(dest.clone());
+                    paths
+                },
+            ),
+            Validated::CompareFolders { left, right, .. } => (
+                format!(
+                    "Compare {} with {} (read-only)",
+                    left.display(),
+                    right.display()
+                ),
+                vec![left.clone(), right.clone()],
+            ),
+            Validated::SyncPlan {
+                left, right, mode, ..
+            } => (
+                format!(
+                    "Plan {} sync {} / {} (read-only dry run, nothing copied or deleted)",
+                    mode.label(),
+                    left.display(),
+                    right.display()
+                ),
+                vec![left.clone(), right.clone()],
+            ),
+            Validated::NameAudit { path, .. } => (
+                format!(
+                    "Audit filename portability under {} (read-only)",
+                    path.display()
+                ),
+                vec![path.clone()],
+            ),
+            Validated::LinkScan { path, .. } => (
+                format!(
+                    "Scan for broken or looping links under {} (read-only)",
+                    path.display()
+                ),
+                vec![path.clone()],
+            ),
+            Validated::JournalStatus { path, .. } => (
+                format!(
+                    "Report operation-journal status of {} (counts only, read-only)",
+                    path.display()
+                ),
+                vec![path.clone()],
             ),
             Validated::Trash { path } => (
                 format!("Move {} to trash", path.display()),
@@ -2075,7 +2524,7 @@ impl Agent {
                     });
                 }
                 let parsed = parse_query(query);
-                if !parsed.content_phrases().is_empty() && !self.policy.allow_content_search {
+                if parsed.has_content_terms() && !self.policy.allow_content_search {
                     return Err(AgentError::PermissionDenied {
                         reason: "content search is not granted".to_string(),
                     });
@@ -2263,6 +2712,7 @@ impl Agent {
             AgentRequest::ChecksumCreate {
                 path,
                 include_hidden,
+                algorithm,
             } => {
                 // Bounded write: the folder itself must be in a
                 // read-write root (a read-only folder can be
@@ -2276,7 +2726,7 @@ impl Agent {
                         reason: format!("not a directory: {}", root.display()),
                     });
                 }
-                let manifest = root.join(crate::checksum::MANIFEST_NAME);
+                let manifest = root.join(algorithm.manifest_name());
                 self.require(&manifest, Access::ReadWrite)?;
                 self.check_not_sensitive(&manifest)?;
                 if fs::symlink_metadata(&manifest).is_ok() {
@@ -2289,6 +2739,7 @@ impl Agent {
                     root,
                     manifest,
                     include_hidden: *include_hidden,
+                    algorithm: *algorithm,
                 })
             }
             AgentRequest::ChecksumVerify { path } => {
@@ -2528,6 +2979,217 @@ impl Agent {
                     limit: self.cap(*limit),
                 })
             }
+            AgentRequest::IndexStatus { path } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_file() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a regular file: {}", path.display()),
+                    });
+                }
+                Ok(Validated::IndexStatus { path })
+            }
+            AgentRequest::SavedSearches { path } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_file() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a regular file: {}", path.display()),
+                    });
+                }
+                Ok(Validated::SavedSearches { path })
+            }
+            AgentRequest::Properties { path } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                Ok(Validated::Properties { path })
+            }
+            AgentRequest::FolderCustomization { path } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a directory: {}", path.display()),
+                    });
+                }
+                Ok(Validated::FolderCustomization { path })
+            }
+            AgentRequest::Preview { path, max_lines } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_file() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a regular file: {}", path.display()),
+                    });
+                }
+                if *max_lines == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "max_lines must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::Preview {
+                    path,
+                    max_lines: max_lines.unwrap_or(40).min(200),
+                })
+            }
+            AgentRequest::TrashStatus { path, max_age_days } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("trash root is not a directory: {}", path.display()),
+                    });
+                }
+                let max_age_days = max_age_days.unwrap_or(30);
+                if !(0..=36_500).contains(&max_age_days) {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("max_age_days out of range: {max_age_days}"),
+                    });
+                }
+                Ok(Validated::TrashStatus { path, max_age_days })
+            }
+            AgentRequest::DropPlan {
+                sources,
+                dest,
+                effect,
+            } => {
+                if sources.is_empty() {
+                    return Err(AgentError::InvalidInput {
+                        reason: "drop plan needs at least one source".to_string(),
+                    });
+                }
+                if sources.len() > self.policy.max_entries {
+                    return Err(AgentError::LimitExceeded {
+                        reason: format!(
+                            "drop plan of {} sources exceeds cap {}",
+                            sources.len(),
+                            self.policy.max_entries
+                        ),
+                    });
+                }
+                if *effect == crate::drag_drop::DropEffect::None {
+                    return Err(AgentError::InvalidInput {
+                        reason: "drop effect must be copy, move, or link".to_string(),
+                    });
+                }
+                let mut resolved = Vec::with_capacity(sources.len());
+                for source in sources {
+                    let source = self.resolve_existing(source, Access::ReadOnly)?;
+                    self.check_not_sensitive(&source)?;
+                    resolved.push(source);
+                }
+                let dest = self.resolve_existing(dest, Access::ReadOnly)?;
+                self.check_not_sensitive(&dest)?;
+                if !dest.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("drop destination is not a directory: {}", dest.display()),
+                    });
+                }
+                Ok(Validated::DropPlan {
+                    sources: resolved,
+                    dest,
+                    effect: *effect,
+                })
+            }
+
+            AgentRequest::CompareFolders {
+                left,
+                right,
+                hash,
+                include_hidden,
+                limit,
+            } => {
+                let (left, right) = self.resolve_compare_roots(left, right)?;
+                if *limit == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "limit must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::CompareFolders {
+                    left,
+                    right,
+                    hash: *hash,
+                    include_hidden: *include_hidden,
+                    limit: self.cap(*limit),
+                })
+            }
+            AgentRequest::SyncPlan {
+                left,
+                right,
+                mode,
+                hash,
+                include_hidden,
+                limit,
+            } => {
+                let (left, right) = self.resolve_compare_roots(left, right)?;
+                if *limit == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "limit must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::SyncPlan {
+                    left,
+                    right,
+                    mode: *mode,
+                    hash: *hash,
+                    include_hidden: *include_hidden,
+                    limit: self.cap(*limit),
+                })
+            }
+            AgentRequest::NameAudit { path, limit } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("name audit root is not a directory: {}", path.display()),
+                    });
+                }
+                if *limit == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "limit must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::NameAudit {
+                    path,
+                    limit: self.cap(*limit),
+                })
+            }
+            AgentRequest::LinkScan { path, limit } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("link scan root is not a directory: {}", path.display()),
+                    });
+                }
+                if *limit == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "limit must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::LinkScan {
+                    path,
+                    limit: self.cap(*limit),
+                })
+            }
+            AgentRequest::JournalStatus { path, limit } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_file() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a regular file: {}", path.display()),
+                    });
+                }
+                if *limit == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "limit must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::JournalStatus {
+                    path,
+                    limit: self.cap(*limit),
+                })
+            }
             AgentRequest::Trash { path } => {
                 if !self.policy.allow_trash {
                     return Err(AgentError::PermissionDenied {
@@ -2555,6 +3217,332 @@ impl Agent {
                 }
             }
         }
+    }
+
+    /// Resolve both compare roots: existing folders inside the
+    /// grant, not credential-named, neither containing the other
+    /// (a sync plan over nested roots could delete its own source).
+    fn resolve_compare_roots(&self, left: &Path, right: &Path) -> AgentResult<(PathBuf, PathBuf)> {
+        let left = self.resolve_existing(left, Access::ReadOnly)?;
+        self.check_not_sensitive(&left)?;
+        let right = self.resolve_existing(right, Access::ReadOnly)?;
+        self.check_not_sensitive(&right)?;
+        if !left.is_dir() || !right.is_dir() {
+            return Err(AgentError::InvalidInput {
+                reason: "compare roots must both be directories".to_string(),
+            });
+        }
+        if left == right || left.starts_with(&right) || right.starts_with(&left) {
+            return Err(AgentError::InvalidInput {
+                reason: "compare roots must not be the same folder or contain each other"
+                    .to_string(),
+            });
+        }
+        Ok((left, right))
+    }
+
+    /// True when any component of a relative compare path is
+    /// credential-named: such entries are excluded from agent
+    /// compare/sync/name-audit results and only counted.
+    fn rel_is_sensitive(rel: &str) -> bool {
+        // Judge the decoded name (chief1511): a credential file
+        // with a non-UTF-8 suffix must not slip the exclusion
+        // behind its percent-escaped spelling.
+        match crate::folder_compare::decode_compare_rel(rel) {
+            Some(decoded) => decoded.components().any(|part| {
+                crabby_agent_types::is_sensitive_file_name(&part.as_os_str().to_string_lossy())
+            }),
+            None => rel
+                .split('/')
+                .any(|part| crabby_agent_types::is_sensitive_file_name(part)),
+        }
+    }
+
+    fn compare_report(
+        &self,
+        left: &Path,
+        right: &Path,
+        hash: crate::folder_compare::FolderHashMode,
+        include_hidden: bool,
+    ) -> AgentResult<crate::folder_compare::FolderCompareReport> {
+        let opts = crate::folder_compare::FolderCompareOptions {
+            hash,
+            include_hidden,
+            max_entries: self.policy.max_entries.saturating_mul(20).max(1_000),
+            ..Default::default()
+        };
+        crate::folder_compare::compare_folders(
+            left,
+            right,
+            &opts,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .map_err(|e| AgentError::Io {
+            reason: e.to_string(),
+        })
+    }
+
+    fn run_compare_folders(
+        &self,
+        left: PathBuf,
+        right: PathBuf,
+        hash: crate::folder_compare::FolderHashMode,
+        include_hidden: bool,
+        limit: usize,
+    ) -> AgentResult<AgentResponse> {
+        let report = self.compare_report(&left, &right, hash, include_hidden)?;
+        let mut excluded = 0usize;
+        let mut entries = Vec::new();
+        let mut total_differences = 0usize;
+        for entry in report.differences() {
+            if Self::rel_is_sensitive(&entry.rel) {
+                excluded += 1;
+                continue;
+            }
+            total_differences += 1;
+            if entries.len() < limit {
+                let mut entry = entry.clone();
+                // Digests stay host-side; identity is in the status.
+                if let Some(side) = &mut entry.left {
+                    side.sha256_hex = None;
+                }
+                if let Some(side) = &mut entry.right {
+                    side.sha256_hex = None;
+                }
+                entries.push(entry);
+            }
+        }
+        Ok(AgentResponse::CompareFolders {
+            left,
+            right,
+            summary: report.summary,
+            entries,
+            total_differences,
+            excluded_entries: excluded,
+            failures: report.total_failures as usize,
+            truncated: report.truncated || report.cancelled,
+            case_collisions: report.case_collisions.len(),
+            normalization_collisions: report.normalization_collisions.len(),
+            non_utf8_entries: report.non_utf8_entries,
+        })
+    }
+
+    fn run_sync_plan(
+        &self,
+        left: PathBuf,
+        right: PathBuf,
+        mode: crate::folder_compare::FolderSyncMode,
+        hash: crate::folder_compare::FolderHashMode,
+        include_hidden: bool,
+        limit: usize,
+    ) -> AgentResult<AgentResponse> {
+        let report = self.compare_report(&left, &right, hash, include_hidden)?;
+        let plan = crate::folder_compare::plan_folder_sync(&report, mode);
+        let mut excluded = 0usize;
+        let mut actions = Vec::new();
+        let mut total_actions = 0usize;
+        // Summary is recomputed over the disclosed actions only,
+        // so excluded sensitive entries cannot be probed through
+        // copy/delete counts either.
+        let mut summary = crate::folder_compare::FolderSyncSummary::default();
+        for action in &plan.actions {
+            if Self::rel_is_sensitive(&action.rel) {
+                excluded += 1;
+                continue;
+            }
+            total_actions += 1;
+            match action.kind {
+                crate::folder_compare::FolderSyncActionKind::CopyLeftToRight
+                | crate::folder_compare::FolderSyncActionKind::CopyRightToLeft => {
+                    summary.copies += 1;
+                    summary.copy_bytes = summary.copy_bytes.saturating_add(action.bytes);
+                }
+                crate::folder_compare::FolderSyncActionKind::DeleteLeft
+                | crate::folder_compare::FolderSyncActionKind::DeleteRight => {
+                    summary.deletes += 1;
+                    summary.delete_bytes = summary.delete_bytes.saturating_add(action.bytes);
+                }
+                crate::folder_compare::FolderSyncActionKind::Conflict => summary.conflicts += 1,
+                crate::folder_compare::FolderSyncActionKind::Skip => summary.skips += 1,
+            }
+            if actions.len() < limit {
+                actions.push(action.clone());
+            }
+        }
+        Ok(AgentResponse::SyncPlan {
+            left,
+            right,
+            mode,
+            summary,
+            actions,
+            total_actions,
+            excluded_entries: excluded,
+            from_partial_scan: plan.from_partial_scan,
+        })
+    }
+
+    fn run_name_audit(&self, path: PathBuf, limit: usize) -> AgentResponse {
+        let audit = crate::namecheck::audit_tree(
+            &path,
+            crate::namecheck::NameAuditOptions {
+                max_entries: self.policy.max_entries.saturating_mul(20).max(1_000),
+                ..Default::default()
+            },
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        let mut excluded = 0usize;
+        let mut issues = Vec::new();
+        let mut total_issues = 0usize;
+        let mut counts: std::collections::HashMap<&'static str, usize> =
+            std::collections::HashMap::new();
+        for issue in audit.issues {
+            let rel = issue
+                .path
+                .strip_prefix(&path)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| issue.name.clone());
+            if Self::rel_is_sensitive(&rel) {
+                excluded += 1;
+                continue;
+            }
+            total_issues += 1;
+            *counts.entry(issue.kind.tag()).or_default() += 1;
+            if issues.len() < limit {
+                issues.push(issue);
+            }
+        }
+        let mut counts_by_tag: Vec<(&'static str, usize)> = counts.into_iter().collect();
+        counts_by_tag.sort_unstable();
+        AgentResponse::NameAudit {
+            path,
+            scanned: audit.scanned,
+            truncated: audit.truncated,
+            issues,
+            total_issues,
+            excluded_entries: excluded,
+            counts_by_tag,
+        }
+    }
+
+    fn run_link_scan(&self, path: PathBuf, limit: usize) -> AgentResult<AgentResponse> {
+        let report = crate::links::scan_links(
+            &path,
+            &crate::links::ScanOptions {
+                max_entries: self.policy.max_entries.saturating_mul(20).max(1_000),
+                ..Default::default()
+            },
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .map_err(|e| AgentError::Io {
+            reason: e.to_string(),
+        })?;
+        let mut excluded = 0usize;
+        let mut problems = Vec::new();
+        let mut total_problems = 0usize;
+        for info in report.broken.iter().chain(report.looping.iter()) {
+            let rel = info
+                .path
+                .strip_prefix(&path)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| {
+                    info.path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                });
+            // A benign-named link pointing at a credential-named
+            // target would disclose that target's name and
+            // location; exclude and count it instead.
+            let target_sensitive = info
+                .final_target
+                .as_ref()
+                .is_some_and(|t| self.check_not_sensitive(t).is_err())
+                || info.stored_target.as_ref().is_some_and(|t| {
+                    t.components().any(|c| {
+                        crabby_agent_types::is_sensitive_file_name(&c.as_os_str().to_string_lossy())
+                    })
+                });
+            if Self::rel_is_sensitive(&rel) || target_sensitive {
+                excluded += 1;
+                continue;
+            }
+            total_problems += 1;
+            if problems.len() < limit {
+                problems.push(info.clone());
+            }
+        }
+        Ok(AgentResponse::LinkScan {
+            path,
+            entries_seen: report.entries_seen,
+            links_seen: report.links_seen,
+            ok_links: report.ok_links,
+            problems,
+            total_problems,
+            excluded_entries: excluded,
+            truncated: report.truncated,
+        })
+    }
+
+    fn run_journal_status(&self, path: PathBuf, limit: usize) -> AgentResult<AgentResponse> {
+        let file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let store = crate::opjournal::JournalStore::new(path.clone());
+        let (journal, dropped_lines) = store.load().map_err(|e| AgentError::InvalidInput {
+            reason: format!("not a readable operation journal: {e}"),
+        })?;
+        let summary = journal.summary();
+        let mut recent = Vec::new();
+        let mut excluded_transactions = 0usize;
+        let mut visible = 0usize;
+        for txn in journal.transactions.iter().rev() {
+            // A step touching a credential-named path withholds
+            // the whole transaction from the list: even its kind
+            // mix/timing is that file's activity record.
+            let sensitive = txn.steps.iter().any(|step| {
+                let (before, after) = step.kind.before_after();
+                [before, Some(after)].into_iter().flatten().any(|p| {
+                    p.components().any(|c| {
+                        crabby_agent_types::is_sensitive_file_name(&c.as_os_str().to_string_lossy())
+                    })
+                })
+            });
+            if sensitive {
+                excluded_transactions += 1;
+                continue;
+            }
+            visible += 1;
+            if recent.len() >= limit {
+                continue;
+            }
+            let mut kinds: std::collections::HashMap<&'static str, usize> =
+                std::collections::HashMap::new();
+            for step in &txn.steps {
+                *kinds.entry(step.kind.label()).or_default() += 1;
+            }
+            let mut kinds: Vec<(&'static str, usize)> = kinds.into_iter().collect();
+            kinds.sort_unstable();
+            recent.push(AgentJournalTransaction {
+                id: txn.id,
+                created_unix: txn.created_unix,
+                state: txn.state,
+                steps: txn.steps.len(),
+                done_steps: txn.done_steps(),
+                failed_steps: txn
+                    .steps
+                    .iter()
+                    .filter(|s| s.state == crate::opjournal::StepState::Failed)
+                    .count(),
+                kinds,
+            });
+        }
+        Ok(AgentResponse::JournalStatus {
+            path,
+            file_bytes,
+            dropped_lines,
+            summary,
+            truncated: visible > recent.len(),
+            recent,
+            excluded_transactions,
+        })
     }
 
     fn cap(&self, requested: Option<usize>) -> usize {
@@ -2676,11 +3664,162 @@ impl Agent {
                 path,
                 include_hidden,
             } => Ok(self.run_usage(path, include_hidden)),
+            Validated::IndexStatus { path } => {
+                let file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let index =
+                    crate::index::FileIndex::load(&path).map_err(|e| AgentError::InvalidInput {
+                        reason: format!("not a readable search index: {e}"),
+                    })?;
+                // Counts only: strip root paths before reporting.
+                let mut status = index.status();
+                status.roots = Vec::new();
+                Ok(AgentResponse::IndexStatus {
+                    path,
+                    file_bytes,
+                    status,
+                })
+            }
+            Validated::SavedSearches { path } => {
+                let store = crate::library::LibraryStore::load(&path).map_err(|e| {
+                    AgentError::InvalidInput {
+                        reason: format!("not a readable library sidecar: {e}"),
+                    }
+                })?;
+                Ok(AgentResponse::SavedSearches {
+                    path,
+                    collections: store
+                        .collections
+                        .iter()
+                        .map(|c| AgentSavedSearch {
+                            name: c.name.clone(),
+                            query: c.query.clone(),
+                            root_count: c.roots.len(),
+                        })
+                        .collect(),
+                })
+            }
+            Validated::Properties { path } => {
+                let properties = crate::properties::properties_for(&path).map_err(|e| {
+                    AgentError::InvalidInput {
+                        reason: e.to_string(),
+                    }
+                })?;
+                let (tag_format, tags) = if properties.is_dir {
+                    (String::new(), Vec::new())
+                } else {
+                    match crate::properties::read_tags(&path) {
+                        Ok(tags) => (
+                            tags.format.label().to_string(),
+                            tags.fields
+                                .iter()
+                                .map(|(f, v)| (f.label().to_string(), v.clone()))
+                                .collect(),
+                        ),
+                        Err(_) => (String::new(), Vec::new()),
+                    }
+                };
+                Ok(AgentResponse::Properties {
+                    path,
+                    properties,
+                    tag_format,
+                    tags,
+                })
+            }
+            Validated::FolderCustomization { path } => {
+                let customization = crate::folder_custom::read_folder_customization(&path)?;
+                Ok(AgentResponse::FolderCustomization {
+                    path,
+                    customization,
+                })
+            }
+            Validated::Preview { path, max_lines } => {
+                let doc =
+                    crate::preview::preview_document_file(&path, max_lines).ok_or_else(|| {
+                        AgentError::InvalidInput {
+                            reason: format!("no preview handler for {}", path.display()),
+                        }
+                    })?;
+                // Bound line length as well as count.
+                let lines = doc
+                    .lines
+                    .into_iter()
+                    .take(max_lines)
+                    .map(|line| line.chars().take(500).collect())
+                    .collect();
+                Ok(AgentResponse::Preview {
+                    path,
+                    handler: doc.handler.id().to_string(),
+                    handler_label: doc.handler.label().to_string(),
+                    lines,
+                    fields: doc
+                        .fields
+                        .into_iter()
+                        .take(32)
+                        .map(|(k, v)| (k, v.chars().take(500).collect()))
+                        .collect(),
+                    truncated: doc.truncated,
+                })
+            }
+            Validated::TrashStatus { path, max_age_days } => {
+                let trash = crate::trash::Trash::at(&path);
+                let stats = trash.stats()?;
+                let health = trash.health()?;
+                let policy = crate::trash_service::RetentionPolicy {
+                    max_age_days: Some(max_age_days),
+                    ..Default::default()
+                };
+                let plan = trash.plan_prune(&policy, crate::entry::now_unix())?;
+                Ok(AgentResponse::TrashStatus {
+                    path,
+                    stats,
+                    healthy_items: health.healthy_items,
+                    orphan_files: health.orphan_files.len(),
+                    orphan_infos: health.orphan_infos.len(),
+                    malformed_infos: health.malformed_infos.len(),
+                    prune_candidates: plan.candidates.len(),
+                    prune_bytes: plan.bytes_to_reclaim,
+                    max_age_days,
+                })
+            }
+            Validated::DropPlan {
+                sources,
+                dest,
+                effect,
+            } => {
+                let plan = crate::drag_drop::plan_drop_with_effect(&sources, &dest, effect);
+                Ok(AgentResponse::DropPlan {
+                    dest,
+                    effect: plan.effect,
+                    legal: plan.is_legal(),
+                    description: plan.describe(),
+                    accepted: plan.sources,
+                    rejected: plan
+                        .rejected
+                        .into_iter()
+                        .map(|(p, r)| (p, r.describe().to_string()))
+                        .collect(),
+                })
+            }
             Validated::Copy {
                 src,
                 dest,
                 conflict,
             } => {
+                // Agent contract is per-item: Fail/Skip see any
+                // existing destination (folder included) as a
+                // conflict/skip, even though ops copy merges
+                // folder-into-folder for the host UI.
+                if std::fs::symlink_metadata(&dest).is_ok() {
+                    match conflict {
+                        AgentConflict::Fail => {
+                            return Err(OpError::Conflict(dest.clone()).into());
+                        }
+                        AgentConflict::Skip => {
+                            return Ok(AgentResponse::Copied { src, dest: None });
+                        }
+                        AgentConflict::Rename => {}
+                    }
+                }
                 let actual = copy_path(&src, &dest, conflict.to_ops(), &cancel, &mut |_| {})?;
                 if let Some(actual) = &actual {
                     self.push_record(Record::Copy {
@@ -2739,12 +3878,15 @@ impl Agent {
                 root,
                 manifest,
                 include_hidden,
+                algorithm,
             } => {
-                let response = self.run_checksum_create(&root, &manifest, include_hidden)?;
+                let response =
+                    self.run_checksum_create(&root, &manifest, include_hidden, algorithm)?;
                 self.push_record(Record::ChecksumCreate {
                     root,
                     manifest,
                     include_hidden,
+                    algorithm,
                 });
                 Ok(response)
             }
@@ -2800,6 +3942,24 @@ impl Agent {
                 categories,
                 limit,
             } => Ok(self.run_cleanup_plan(root, include_hidden, &categories, limit)),
+            Validated::CompareFolders {
+                left,
+                right,
+                hash,
+                include_hidden,
+                limit,
+            } => Ok(self.run_compare_folders(left, right, hash, include_hidden, limit)?),
+            Validated::SyncPlan {
+                left,
+                right,
+                mode,
+                hash,
+                include_hidden,
+                limit,
+            } => Ok(self.run_sync_plan(left, right, mode, hash, include_hidden, limit)?),
+            Validated::NameAudit { path, limit } => Ok(self.run_name_audit(path, limit)),
+            Validated::LinkScan { path, limit } => Ok(self.run_link_scan(path, limit)?),
+            Validated::JournalStatus { path, limit } => self.run_journal_status(path, limit),
             Validated::Trash { path } => {
                 let trashed = self.move_into_trash(&path)?;
                 self.push_record(Record::Trash {
@@ -2884,6 +4044,7 @@ impl Agent {
         root: &Path,
         manifest: &Path,
         include_hidden: bool,
+        algorithm: crate::checksum::ChecksumAlg,
     ) -> AgentResult<AgentResponse> {
         let build = crate::checksum::build_manifest(
             root,
@@ -2894,6 +4055,11 @@ impl Agent {
                 include_hidden,
                 max_file_bytes: Some(self.policy.max_copy_bytes),
                 exclude: Some(manifest.to_path_buf()),
+                algorithm,
+                // Sibling root manifests excluded like the GUI
+                // create path; they surface in skipped_by_tag
+                // as `checksum-manifest`.
+                exclude_root_manifests: true,
                 ..crate::checksum::ManifestOptions::default()
             },
             &AtomicBool::new(false),
@@ -2951,6 +4117,7 @@ impl Agent {
             Ok(()) => Ok(AgentResponse::ChecksumCreated {
                 root: root.to_path_buf(),
                 manifest: manifest.to_path_buf(),
+                algorithm,
                 entries: entries.len(),
                 skipped,
                 skipped_by_tag,
@@ -2981,7 +4148,10 @@ impl Agent {
                 manifest.display()
             ),
         })?;
-        let parse = crate::checksum::parse_manifest(&text);
+        let parse = crate::checksum::parse_manifest_named(
+            &text,
+            manifest.file_name().and_then(|n| n.to_str()),
+        );
         if parse.entries.len() > self.policy.max_search_visited {
             return Err(AgentError::LimitExceeded {
                 reason: format!(
@@ -3035,6 +4205,7 @@ impl Agent {
             failed,
             parse_errors: parse.errors.len(),
             clean: failed == 0 && ok > 0 && !report.cancelled,
+            weak_ok: report.weak_ok_count(),
             failures,
         })
     }
@@ -3424,9 +4595,9 @@ impl Agent {
         let mut excluded_entries = 0usize;
         let mut truncated = false;
         let walk = |base: &PathBuf,
-                        visited: &mut usize,
-                        excluded: &mut usize,
-                        truncated: &mut bool|
+                    visited: &mut usize,
+                    excluded: &mut usize,
+                    truncated: &mut bool|
          -> Vec<(
             PathBuf,
             PathBuf,
@@ -3999,6 +5170,7 @@ impl Agent {
     ) -> AgentResult<AgentResponse> {
         let query = parse_query(query_text);
         let phrases = query.content_phrases();
+        let negated_phrases = query.negated_content_phrases();
         let mut entries = Vec::new();
         let mut visited = 0usize;
         let mut truncated = false;
@@ -4073,18 +5245,36 @@ impl Agent {
                         .unwrap_or(0),
                     extension: path
                         .extension()
-                        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                        .map(|e| e.to_string_lossy().to_lowercase())
                         .unwrap_or_default(),
                 };
                 if !query.matches(&index_entry) {
                     continue;
                 }
-                if !phrases.is_empty()
-                    && (is_real_dir
-                        || !read_text_file(&path, MAX_CONTENT_BYTES)
-                            .is_some_and(|text| text_matches_phrases(&text, &phrases)))
-                {
-                    continue;
+                if !phrases.is_empty() || !negated_phrases.is_empty() {
+                    // Folders fail positive content, pass negated.
+                    if is_real_dir {
+                        if !phrases.is_empty() {
+                            continue;
+                        }
+                    } else {
+                        let text = read_text_file(&path, MAX_CONTENT_BYTES);
+                        if !phrases.is_empty()
+                            && !text
+                                .as_deref()
+                                .is_some_and(|t| text_matches_phrases(t, &phrases))
+                        {
+                            continue;
+                        }
+                        if let Some(t) = text.as_deref() {
+                            if negated_phrases
+                                .iter()
+                                .any(|phrase| text_matches_phrases(t, &[phrase]))
+                            {
+                                continue;
+                            }
+                        }
+                    }
                 }
                 if entries.len() >= limit {
                     truncated = true;
@@ -4223,13 +5413,14 @@ impl Agent {
                 root,
                 manifest,
                 include_hidden,
+                algorithm,
             } => {
                 // Redo rebuilds the manifest from the current
                 // tree; create_new still refuses to overwrite
                 // anything that appeared since the undo.
                 let root = self.resolve_existing(root, Access::ReadWrite)?;
                 self.recheck_writable(manifest)?;
-                self.run_checksum_create(&root, manifest, *include_hidden)?;
+                self.run_checksum_create(&root, manifest, *include_hidden, *algorithm)?;
             }
             Record::Trash { original, trashed } => {
                 self.recheck_writable(original)?;
@@ -6128,6 +7319,48 @@ mod tests {
     }
 
     #[test]
+    fn chief0511_folder_customization_is_read_only() {
+        let f = fixture("agent-folder-custom");
+        fs::write(
+            f.root.join("desktop.ini"),
+            "[.ShellClassInfo]\nLocalizedResourceName=Family\nIconResource=icons\\family.ico,0\n",
+        )
+        .unwrap();
+        let policy = AgentPolicy::read_only(&f.root);
+        let mut agent = Agent::new("test-agent", policy, &f.trash).unwrap();
+        let request = AgentRequest::FolderCustomization {
+            path: f.root.clone(),
+        };
+        assert!(!request.is_mutation());
+        assert_eq!(request.kind(), "folder_customization");
+        match agent.execute(request).unwrap() {
+            AgentResponse::FolderCustomization { customization, .. } => {
+                assert_eq!(
+                    customization.display_name.as_ref().unwrap().plain(),
+                    Some("Family")
+                );
+                assert_eq!(
+                    customization.icon.as_ref().unwrap().kind,
+                    crate::folder_custom::IconKind::RelativeFile
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // Outside the grant and non-directories are refused.
+        assert!(agent
+            .execute(AgentRequest::FolderCustomization {
+                path: f.outside.clone(),
+            })
+            .is_err());
+        fs::write(f.root.join("plain.txt"), b"x").unwrap();
+        assert!(agent
+            .execute(AgentRequest::FolderCustomization {
+                path: f.root.join("plain.txt"),
+            })
+            .is_err());
+    }
+
+    #[test]
     fn cleanup_plan_is_read_only_and_policy_filtered() {
         use crate::cleanup::CleanupCategory;
         let f = fixture("agent-cleanup");
@@ -6265,6 +7498,7 @@ mod tests {
         assert!(AgentRequest::ChecksumCreate {
             path: f.root.clone(),
             include_hidden: false,
+            algorithm: crate::checksum::ChecksumAlg::Sha256,
         }
         .is_mutation());
         assert!(!AgentRequest::ChecksumVerify {
@@ -6276,6 +7510,7 @@ mod tests {
             .plan(&AgentRequest::ChecksumCreate {
                 path: f.root.clone(),
                 include_hidden: false,
+                algorithm: crate::checksum::ChecksumAlg::Sha256,
             })
             .unwrap();
         assert!(plan.mutates && plan.requires_confirmation);
@@ -6288,6 +7523,7 @@ mod tests {
             .execute(AgentRequest::ChecksumCreate {
                 path: f.root.clone(),
                 include_hidden: false,
+                algorithm: crate::checksum::ChecksumAlg::Sha256,
             })
             .unwrap()
         {
@@ -6314,6 +7550,7 @@ mod tests {
             agent.execute(AgentRequest::ChecksumCreate {
                 path: f.root.clone(),
                 include_hidden: false,
+                algorithm: crate::checksum::ChecksumAlg::Sha256,
             }),
             Err(AgentError::Conflict { .. })
         ));
@@ -6360,6 +7597,163 @@ mod tests {
     }
 
     #[test]
+    fn chief1111_checksum_create_algorithm_choice() {
+        use crate::checksum::ChecksumAlg;
+        let f = fixture("agent-checksum-alg");
+        fs::write(f.root.join("a.txt"), b"alpha").unwrap();
+        let mut agent = rw_agent(&f);
+        // BLAKE2s-256: plan names B2SSUMS, create writes it,
+        // folder verify discovers and verifies it (64-hex lines
+        // read as BLAKE2s by manifest name, not SHA-256).
+        let plan = agent
+            .plan(&AgentRequest::ChecksumCreate {
+                path: f.root.clone(),
+                include_hidden: false,
+                algorithm: ChecksumAlg::Blake2s256,
+            })
+            .unwrap();
+        assert!(plan.description.contains("B2SSUMS"), "{}", plan.description);
+        assert!(
+            plan.description.contains("BLAKE2s-256"),
+            "{}",
+            plan.description
+        );
+        match agent
+            .execute(AgentRequest::ChecksumCreate {
+                path: f.root.clone(),
+                include_hidden: false,
+                algorithm: ChecksumAlg::Blake2s256,
+            })
+            .unwrap()
+        {
+            AgentResponse::ChecksumCreated {
+                manifest,
+                algorithm,
+                entries,
+                ..
+            } => {
+                assert_eq!(manifest, f.root.join("B2SSUMS"));
+                assert_eq!(algorithm, ChecksumAlg::Blake2s256);
+                assert_eq!(entries, 1);
+            }
+            other => panic!("expected ChecksumCreated, got {other:?}"),
+        }
+        match agent
+            .execute(AgentRequest::ChecksumVerify {
+                path: f.root.clone(),
+            })
+            .unwrap()
+        {
+            AgentResponse::ChecksumVerified {
+                manifest,
+                ok,
+                clean,
+                weak_ok,
+                ..
+            } => {
+                assert_eq!(manifest, f.root.join("B2SSUMS"));
+                assert_eq!((ok, clean, weak_ok), (1, true, 0));
+            }
+            other => panic!("expected ChecksumVerified, got {other:?}"),
+        }
+        // Undo trashes B2SSUMS; redo rebuilds the same algorithm
+        // under the same name (not a SHA256SUMS).
+        agent.execute(AgentRequest::Undo).unwrap();
+        assert!(!f.root.join("B2SSUMS").exists());
+        agent.execute(AgentRequest::Redo).unwrap();
+        assert!(f.root.join("B2SSUMS").exists());
+        assert!(!f.root.join("SHA256SUMS").exists());
+        // A different algorithm's manifest does not conflict
+        // with the existing B2SSUMS; the same one does.
+        let plan = agent
+            .plan(&AgentRequest::ChecksumCreate {
+                path: f.root.clone(),
+                include_hidden: false,
+                algorithm: ChecksumAlg::Md5,
+            })
+            .unwrap();
+        assert!(plan.description.contains("MD5SUMS"), "{}", plan.description);
+        assert!(
+            plan.description.contains("weak"),
+            "weak create must be labelled: {}",
+            plan.description
+        );
+        match agent
+            .execute(AgentRequest::ChecksumCreate {
+                path: f.root.clone(),
+                include_hidden: false,
+                algorithm: ChecksumAlg::Md5,
+            })
+            .unwrap()
+        {
+            AgentResponse::ChecksumCreated {
+                manifest,
+                algorithm,
+                ..
+            } => {
+                assert_eq!(manifest, f.root.join("MD5SUMS"));
+                assert_eq!(algorithm, ChecksumAlg::Md5);
+                assert!(algorithm.is_weak());
+            }
+            other => panic!("expected ChecksumCreated, got {other:?}"),
+        }
+        assert!(matches!(
+            agent.execute(AgentRequest::ChecksumCreate {
+                path: f.root.clone(),
+                include_hidden: false,
+                algorithm: ChecksumAlg::Md5,
+            }),
+            Err(AgentError::Conflict { .. })
+        ));
+    }
+
+    #[test]
+    fn checksum_verify_legacy_manifest_reports_weak_ok() {
+        let f = fixture("agent-checksum-legacy");
+        fs::write(f.root.join("a.txt"), b"abc").unwrap();
+        // MD5SUMS in the folder: folder verify finds it (no
+        // SHA256SUMS present) and reports the clean as weak.
+        fs::write(
+            f.root.join("MD5SUMS"),
+            "900150983cd24fb0d6963f7d28e17f72 *a.txt\n",
+        )
+        .unwrap();
+        let mut agent = rw_agent(&f);
+        match agent
+            .execute(AgentRequest::ChecksumVerify {
+                path: f.root.clone(),
+            })
+            .unwrap()
+        {
+            AgentResponse::ChecksumVerified {
+                ok,
+                failed,
+                clean,
+                weak_ok,
+                ..
+            } => assert_eq!((ok, failed, clean, weak_ok), (1, 0, true, 1)),
+            other => panic!("expected ChecksumVerified, got {other:?}"),
+        }
+        // Bare-digest sidecar by manifest path.
+        fs::write(
+            f.root.join("a.txt.md5"),
+            "900150983cd24fb0d6963f7d28e17f72\n",
+        )
+        .unwrap();
+        match agent
+            .execute(AgentRequest::ChecksumVerify {
+                path: f.root.join("a.txt.md5"),
+            })
+            .unwrap()
+        {
+            AgentResponse::ChecksumVerified {
+                ok, clean, weak_ok, ..
+            } => assert_eq!((ok, clean, weak_ok), (1, true, 1)),
+            other => panic!("expected ChecksumVerified, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn checksum_policy_gates() {
         let f = fixture("agent-checksum-policy");
         fs::write(f.root.join("a.txt"), b"alpha").unwrap();
@@ -6371,6 +7765,7 @@ mod tests {
             ro.execute(AgentRequest::ChecksumCreate {
                 path: f.root.clone(),
                 include_hidden: true,
+                algorithm: crate::checksum::ChecksumAlg::Sha256,
             }),
             Err(AgentError::PermissionDenied { .. })
         ));
@@ -6387,6 +7782,7 @@ mod tests {
             .execute(AgentRequest::ChecksumCreate {
                 path: f.root.clone(),
                 include_hidden: true,
+                algorithm: crate::checksum::ChecksumAlg::Sha256,
             })
             .unwrap()
         {
@@ -6446,6 +7842,7 @@ mod tests {
             agent.execute(AgentRequest::ChecksumCreate {
                 path: f.outside.clone(),
                 include_hidden: false,
+                algorithm: crate::checksum::ChecksumAlg::Sha256,
             }),
             Err(AgentError::OutsideRoot { .. })
         ));
@@ -6455,5 +7852,416 @@ mod tests {
             }),
             Err(AgentError::OutsideRoot { .. })
         ));
+    }
+
+    #[test]
+    fn index_status_and_saved_searches_are_read_only_counts() {
+        let f = fixture("agent-index-status");
+        fs::write(f.root.join("report.pdf"), b"%PDF").unwrap();
+        let (index, _) = crate::index::FileIndex::build(std::slice::from_ref(&f.root));
+        let index_file = f.root.join("index.bin");
+        index.save(&index_file).unwrap();
+        let mut store = crate::library::LibraryStore::new();
+        store.upsert_collection(crate::library::Collection::new(
+            "Reports",
+            "ext:pdf",
+            vec![f.root.clone()],
+        ));
+        let library_file = f.root.join("library.toml");
+        store.save(&library_file).unwrap();
+        let mut agent = Agent::new("a", AgentPolicy::read_only(&f.root), &f.trash).unwrap();
+        match agent
+            .execute(AgentRequest::IndexStatus { path: index_file })
+            .unwrap()
+        {
+            AgentResponse::IndexStatus {
+                file_bytes, status, ..
+            } => {
+                assert!(file_bytes > 0);
+                assert_eq!(status.root_count(), 1);
+                assert!(status.roots.is_empty(), "root paths never disclosed");
+                assert!(status.entries >= 2);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match agent
+            .execute(AgentRequest::SavedSearches { path: library_file })
+            .unwrap()
+        {
+            AgentResponse::SavedSearches { collections, .. } => {
+                assert_eq!(collections.len(), 1);
+                assert_eq!(collections[0].name, "Reports");
+                assert_eq!(collections[0].query, "ext:pdf");
+                assert_eq!(collections[0].root_count, 1);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Outside the grant refuses; a non-index file refuses.
+        assert!(agent
+            .execute(AgentRequest::IndexStatus {
+                path: f.outside.join("index.bin"),
+            })
+            .is_err());
+        assert!(matches!(
+            agent.execute(AgentRequest::IndexStatus {
+                path: f.root.join("report.pdf"),
+            }),
+            Err(AgentError::InvalidInput { .. })
+        ));
+        assert!(!AgentRequest::IndexStatus {
+            path: PathBuf::from("x"),
+        }
+        .is_mutation());
+    }
+
+    #[test]
+    fn compare_sync_plan_name_audit_are_read_only_and_exclude_sensitive() {
+        let f = fixture("agent-compare");
+        let left = f.root.join("left");
+        let right = f.root.join("right");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::write(left.join("same.txt"), b"same").unwrap();
+        fs::write(right.join("same.txt"), b"same").unwrap();
+        fs::write(left.join("new.txt"), b"new").unwrap();
+        fs::write(right.join("extra.txt"), b"extra").unwrap();
+        fs::write(left.join(".env"), b"SECRET=<redacted>").unwrap();
+        fs::write(left.join("CON.txt"), b"x").unwrap();
+        let mut agent = Agent::new("a", AgentPolicy::read_only(&f.root), &f.trash).unwrap();
+        for request in [
+            AgentRequest::CompareFolders {
+                left: left.clone(),
+                right: right.clone(),
+                hash: crate::folder_compare::FolderHashMode::WhenSizeMatches,
+                include_hidden: true,
+                limit: None,
+            },
+            AgentRequest::SyncPlan {
+                left: left.clone(),
+                right: right.clone(),
+                mode: crate::folder_compare::FolderSyncMode::MirrorLeftToRight,
+                hash: crate::folder_compare::FolderHashMode::Never,
+                include_hidden: true,
+                limit: None,
+            },
+            AgentRequest::NameAudit {
+                path: left.clone(),
+                limit: None,
+            },
+        ] {
+            assert!(!request.is_mutation(), "{}", request.kind());
+            let plan = agent.plan(&request).unwrap();
+            assert!(!plan.mutates && !plan.requires_confirmation);
+        }
+        match agent
+            .execute(AgentRequest::CompareFolders {
+                left: left.clone(),
+                right: right.clone(),
+                hash: crate::folder_compare::FolderHashMode::WhenSizeMatches,
+                include_hidden: true,
+                limit: None,
+            })
+            .unwrap()
+        {
+            AgentResponse::CompareFolders {
+                entries,
+                excluded_entries,
+                ..
+            } => {
+                assert_eq!(excluded_entries, 1, ".env counted, never named");
+                assert!(entries.iter().all(|e| !e.rel.contains(".env")));
+                assert!(entries.iter().any(|e| e.rel == "new.txt"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match agent
+            .execute(AgentRequest::SyncPlan {
+                left: left.clone(),
+                right: right.clone(),
+                mode: crate::folder_compare::FolderSyncMode::MirrorLeftToRight,
+                hash: crate::folder_compare::FolderHashMode::Never,
+                include_hidden: true,
+                limit: None,
+            })
+            .unwrap()
+        {
+            AgentResponse::SyncPlan {
+                summary,
+                actions,
+                excluded_entries,
+                ..
+            } => {
+                assert_eq!(excluded_entries, 1);
+                assert_eq!(summary.deletes, 1, "extra.txt only; .env not probed");
+                assert!(actions.iter().all(|a| !a.rel.contains(".env")));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Dry plan changed nothing.
+        assert!(right.join("extra.txt").exists());
+        assert!(!right.join("new.txt").exists());
+        match agent
+            .execute(AgentRequest::NameAudit {
+                path: left.clone(),
+                limit: None,
+            })
+            .unwrap()
+        {
+            AgentResponse::NameAudit {
+                issues,
+                excluded_entries,
+                counts_by_tag,
+                ..
+            } => {
+                assert_eq!(excluded_entries, 1, ".env issue excluded, never named");
+                assert!(issues.iter().all(|i| i.name != ".env"));
+                assert!(issues.iter().any(|i| i.name == "CON.txt"
+                    && i.kind.tag() == "reserved-device"
+                    && i.suggestion.is_some()));
+                assert!(counts_by_tag
+                    .iter()
+                    .any(|(tag, count)| *tag == "reserved-device" && *count == 1));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Nested roots refuse.
+        assert!(agent
+            .execute(AgentRequest::CompareFolders {
+                left: f.root.clone(),
+                right: left.clone(),
+                hash: crate::folder_compare::FolderHashMode::Never,
+                include_hidden: true,
+                limit: None,
+            })
+            .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_scan_is_read_only_and_excludes_sensitive() {
+        let f = fixture("agent-link-scan");
+        fs::write(f.root.join("real.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(f.root.join("real.txt"), f.root.join("good.txt")).unwrap();
+        std::os::unix::fs::symlink(f.root.join("missing.txt"), f.root.join("broken.txt")).unwrap();
+        std::os::unix::fs::symlink(f.root.join("loop-b"), f.root.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink(f.root.join("loop-a"), f.root.join("loop-b")).unwrap();
+        // Benign name, credential-named target: must be excluded.
+        std::os::unix::fs::symlink(f.root.join(".env"), f.root.join("innocent.txt")).unwrap();
+        let mut agent = Agent::new("a", AgentPolicy::read_only(&f.root), &f.trash).unwrap();
+        let request = AgentRequest::LinkScan {
+            path: f.root.clone(),
+            limit: None,
+        };
+        assert!(!request.is_mutation());
+        let plan = agent.plan(&request).unwrap();
+        assert!(!plan.mutates && !plan.requires_confirmation);
+        match agent.execute(request).unwrap() {
+            AgentResponse::LinkScan {
+                ok_links,
+                problems,
+                total_problems,
+                excluded_entries,
+                ..
+            } => {
+                assert_eq!(ok_links, 1);
+                assert_eq!(excluded_entries, 1, ".env target counted, never named");
+                assert_eq!(total_problems, 3, "broken + two looping");
+                assert!(problems.iter().all(|info| {
+                    !info.path.to_string_lossy().contains(".env")
+                        && info
+                            .final_target
+                            .as_ref()
+                            .is_none_or(|t| !t.to_string_lossy().contains(".env"))
+                }));
+                assert!(problems
+                    .iter()
+                    .any(|info| info.path.ends_with("broken.txt")));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Nothing was repointed or removed.
+        assert!(f.root.join("broken.txt").symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn journal_status_is_read_only_and_excludes_sensitive() {
+        let f = fixture("agent-journal-status");
+        let journal_file = f.root.join("operation-journal.txt");
+        let mut journal = crate::opjournal::Journal::new();
+        journal
+            .record_committed_renames(
+                "Rename /secret/label/path.txt",
+                &[(f.root.join("a.txt"), f.root.join("b.txt"))],
+                10,
+            )
+            .unwrap();
+        journal
+            .record_committed_renames(
+                "sensitive",
+                &[(f.root.join(".env"), f.root.join("env.bak"))],
+                11,
+            )
+            .unwrap();
+        let pending = journal
+            .begin(
+                "interrupted",
+                vec![crate::opjournal::JournalStep::new(
+                    crate::opjournal::JournalStepKind::Move {
+                        from: f.root.join("c.txt"),
+                        to: f.root.join("d.txt"),
+                    },
+                )],
+                12,
+            )
+            .unwrap();
+        journal
+            .transition(pending, crate::opjournal::TransactionState::InProgress)
+            .unwrap();
+        crate::opjournal::JournalStore::new(journal_file.clone())
+            .save(&journal)
+            .unwrap();
+        let before = fs::read(&journal_file).unwrap();
+        let mut agent = Agent::new("a", AgentPolicy::read_only(&f.root), &f.trash).unwrap();
+        let request = AgentRequest::JournalStatus {
+            path: journal_file.clone(),
+            limit: Some(1),
+        };
+        assert!(!request.is_mutation());
+        let plan = agent.plan(&request).unwrap();
+        assert!(!plan.mutates && !plan.requires_confirmation);
+        match agent.execute(request).unwrap() {
+            AgentResponse::JournalStatus {
+                dropped_lines,
+                summary,
+                recent,
+                excluded_transactions,
+                truncated,
+                ..
+            } => {
+                assert_eq!(dropped_lines, 0);
+                assert_eq!(summary.transactions, 3);
+                assert_eq!(summary.committed, 2);
+                assert_eq!(summary.needs_recovery, 1);
+                assert_eq!(excluded_transactions, 1, ".env txn counted, never listed");
+                assert_eq!(recent.len(), 1, "limit caps the list");
+                assert_eq!(recent[0].id, pending, "newest first");
+                assert_eq!(recent[0].kinds, vec![("move", 1)]);
+                assert!(truncated);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(fs::read(&journal_file).unwrap(), before, "read-only");
+        // A non-journal file refuses instead of guessing.
+        let bogus = f.root.join("bogus.txt");
+        fs::write(&bogus, "hello\n").unwrap();
+        assert!(agent
+            .execute(AgentRequest::JournalStatus {
+                path: bogus,
+                limit: None,
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn properties_preview_trash_status_drop_plan_are_read_only() {
+        let f = fixture("agent-depth");
+        let note = f.root.join("note.txt");
+        fs::write(&note, "hello preview\nsecond\n").unwrap();
+        fs::create_dir(f.root.join("dest")).unwrap();
+        let trash_root = f.root.join("Trash");
+        let victim = f.root.join("victim.txt");
+        fs::write(&victim, "bye").unwrap();
+        crate::trash::Trash::at(&trash_root).trash(&victim).unwrap();
+        let mut agent = Agent::new("a", AgentPolicy::read_only(&f.root), &f.trash).unwrap();
+        for request in [
+            AgentRequest::Properties { path: note.clone() },
+            AgentRequest::Preview {
+                path: note.clone(),
+                max_lines: Some(1),
+            },
+            AgentRequest::TrashStatus {
+                path: trash_root.clone(),
+                max_age_days: None,
+            },
+            AgentRequest::DropPlan {
+                sources: vec![note.clone()],
+                dest: f.root.join("dest"),
+                effect: crate::drag_drop::DropEffect::Copy,
+            },
+        ] {
+            assert!(!request.is_mutation(), "{}", request.kind());
+            let plan = agent.plan(&request).unwrap();
+            assert!(!plan.mutates && !plan.requires_confirmation);
+        }
+        match agent
+            .execute(AgentRequest::Properties { path: note.clone() })
+            .unwrap()
+        {
+            AgentResponse::Properties { properties, .. } => {
+                assert_eq!(properties.name, "note.txt");
+                assert!(!properties.is_dir);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match agent
+            .execute(AgentRequest::Preview {
+                path: note.clone(),
+                max_lines: Some(1),
+            })
+            .unwrap()
+        {
+            AgentResponse::Preview { handler, lines, .. } => {
+                assert_eq!(handler, "text");
+                assert_eq!(lines.len(), 1);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match agent
+            .execute(AgentRequest::TrashStatus {
+                path: trash_root,
+                max_age_days: None,
+            })
+            .unwrap()
+        {
+            AgentResponse::TrashStatus {
+                stats,
+                healthy_items,
+                ..
+            } => {
+                assert_eq!(stats.items, 1);
+                assert_eq!(healthy_items, 1);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match agent
+            .execute(AgentRequest::DropPlan {
+                sources: vec![note.clone()],
+                dest: f.root.clone(),
+                effect: crate::drag_drop::DropEffect::Move,
+            })
+            .unwrap()
+        {
+            AgentResponse::DropPlan {
+                legal, rejected, ..
+            } => {
+                assert!(!legal);
+                assert_eq!(rejected.len(), 1);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Credential-named and outside paths refuse.
+        fs::write(f.root.join(".env"), "SECRET=1").unwrap();
+        assert!(agent
+            .execute(AgentRequest::Preview {
+                path: f.root.join(".env"),
+                max_lines: None,
+            })
+            .is_err());
+        assert!(agent
+            .execute(AgentRequest::Properties {
+                path: f.outside.join("x.txt"),
+            })
+            .is_err());
+        assert!(note.exists(), "read-only verbs changed nothing");
     }
 }

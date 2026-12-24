@@ -28,11 +28,26 @@ pub const MAX_TOP: usize = 20;
 pub const MAX_DISPLAY_CHARS: usize = 80;
 
 /// One finished-or-running command, distilled from a block.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` carries counts/lengths only, never command
+/// text (proof 16).
+#[derive(Clone, PartialEq, Eq)]
 pub struct CommandRecord {
     pub command: Option<String>,
     pub exit_code: Option<i32>,
     pub duration_ms: Option<u64>,
+}
+
+impl std::fmt::Debug for CommandRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandRecord")
+            .field(
+                "command_chars",
+                &self.command.as_ref().map(|c| c.chars().count()),
+            )
+            .field("exit_code", &self.exit_code)
+            .field("duration_ms", &self.duration_ms)
+            .finish()
+    }
 }
 
 impl From<&CommandBlock> for CommandRecord {
@@ -46,110 +61,76 @@ impl From<&CommandBlock> for CommandRecord {
 }
 
 pub fn records_from_blocks(blocks: &[CommandBlock]) -> Vec<CommandRecord> {
+    // Cap before cloning: only the most recent MAX_RECORDS
+    // blocks are ever analysed (proof14 late audit).
+    let blocks = if blocks.len() > MAX_RECORDS {
+        &blocks[blocks.len() - MAX_RECORDS..]
+    } else {
+        blocks
+    };
     blocks.iter().map(CommandRecord::from).collect()
 }
 
 /// Sanitize a command for display: strip controls and bidi /
 /// zero-width marks (a command must read the way it renders),
 /// collapse whitespace, cap length with an ellipsis.
+/// Examined input is bounded: a long hidden prefix is not
+/// scanned whole to find visible text past the cap.
 pub fn sanitize_command(command: &str) -> String {
+    // Secret-bearing commands redact wholesale: this is
+    // the "safe display" helper, so it must not clean a
+    // secret into readable form (proof 16 supplement).
+    if crate::command_analytics::contains_secret_marker(command) {
+        return "<redacted>".to_string();
+    }
     let mut out = String::new();
-    let mut last_space = true;
-    for c in command.chars() {
-        let hidden = c.is_control()
-            || matches!(c,
-                '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{feff}');
+    let mut out_chars = 0usize;
+    let mut pending_space = false;
+    for c in command.chars().take(4096) {
+        let hidden = c.is_control() || crate::proof3::is_spoof_format(c);
         if hidden {
             continue;
         }
         if c.is_whitespace() {
-            if !last_space {
-                out.push(' ');
-                last_space = true;
-            }
+            pending_space = out_chars > 0;
             continue;
         }
-        if out.chars().count() >= MAX_DISPLAY_CHARS {
+        let need = usize::from(pending_space) + 1;
+        if out_chars + need > MAX_DISPLAY_CHARS {
             out.push('…');
-            break;
+            return out;
+        }
+        if pending_space {
+            out.push(' ');
+            out_chars += 1;
+            pending_space = false;
         }
         out.push(c);
-        last_space = false;
+        out_chars += 1;
     }
-    out.trim_end().to_string()
+    // Examined-cap truncation is signalled, not silent
+    // (proof 19: a whitespace/hidden prefix consumed the
+    // cap and the visible tail vanished with no ellipsis).
+    if command.chars().nth(4096).is_some() && !out.ends_with('…') {
+        out.push('…');
+    }
+    out
 }
 
 /// Extract the program a command line ran, for frequency
-/// counting. Skips leading `NAME=value` environment
-/// assignments and common wrappers (`sudo`, `doas`, `env`,
-/// `command`, `builtin`, `exec`, `time`, `nice`, `nohup`,
-/// `xargs` is *not* skipped — it is the program), strips
-/// directory prefixes and quotes, and drops all arguments.
-/// Returns `None` for empty or assignment-only lines.
+/// counting. Shared with `command_analytics` so both
+/// modules refuse assignment-shaped secrets, unknown
+/// wrapper flags, and overlong names identically instead
+/// of diverging (proof14 late audit).
 pub fn program_of(command: &str) -> Option<String> {
-    let mut tokens = command.split_whitespace().peekable();
-    // Bound the scan: a pathological line must not loop here.
-    for _ in 0..16 {
-        let token = tokens.next()?;
-        let token = token.trim_matches(|c| c == '"' || c == '\'');
-        if token.is_empty() {
-            continue;
-        }
-        if is_env_assignment(token) {
-            continue;
-        }
-        let base = basename(token);
-        match base {
-            "sudo" | "doas" | "env" | "command" | "builtin" | "exec" | "time" | "nice"
-            | "nohup" | "stdbuf" => {
-                // Skip wrapper flags (and flag values for the
-                // common `-u user` / `-n 10` shapes is beyond
-                // scope; a following non-flag token that is a
-                // bare number is treated as a flag value).
-                while let Some(next) = tokens.peek() {
-                    let next = next.trim_matches(|c| c == '"' || c == '\'');
-                    if next.starts_with('-') && next.len() > 1 {
-                        tokens.next();
-                    } else if is_env_assignment(next) {
-                        tokens.next();
-                    } else {
-                        break;
-                    }
-                }
-                continue;
-            }
-            _ => {
-                if base.is_empty() {
-                    return None;
-                }
-                return Some(base.chars().take(64).collect());
-            }
-        }
+    // Same privacy rule as command_analytics::program_name
+    // (proof 16 supplement: this path bypassed the
+    // secret-marker check and counted secret-bearing
+    // programs by name).
+    if crate::command_analytics::contains_secret_marker(command) {
+        return None;
     }
-    None
-}
-
-fn is_env_assignment(token: &str) -> bool {
-    match token.split_once('=') {
-        Some((name, _)) => {
-            !name.is_empty()
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
-        }
-        None => false,
-    }
-}
-
-fn basename(token: &str) -> &str {
-    token
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(token)
-        .trim_end_matches(".exe")
+    crate::command_analytics::extract_program(command)
 }
 
 /// Per-program rollup.
@@ -188,6 +169,10 @@ pub struct HistoryStats {
     pub longest_failure_streak: usize,
     /// Failures at the tail (most recent commands).
     pub current_failure_streak: usize,
+    /// Input past [`MAX_RECORDS`] was dropped; the stats
+    /// cover only the most recent records (proof 16:
+    /// previously silent).
+    pub truncated_input: bool,
 }
 
 /// Percentile of a sorted slice, nearest-rank, `p` in 1..=100.
@@ -203,19 +188,21 @@ fn percentile(sorted: &[u64], p: usize) -> Option<u64> {
 /// `top_n` is clamped to [`MAX_TOP`].
 pub fn analyze(records: &[CommandRecord], top_n: usize) -> HistoryStats {
     let top_n = top_n.min(MAX_TOP);
-    let records = if records.len() > MAX_RECORDS {
+    let truncated_input = records.len() > MAX_RECORDS;
+    let records = if truncated_input {
         &records[records.len() - MAX_RECORDS..]
     } else {
         records
     };
     let mut stats = HistoryStats {
         total: records.len(),
+        truncated_input,
         ..HistoryStats::default()
     };
     let mut durations: Vec<u64> = Vec::new();
     let mut programs: BTreeMap<String, ProgramStats> = BTreeMap::new();
     let mut exit_codes: BTreeMap<i32, usize> = BTreeMap::new();
-    let mut slowest: Vec<(String, u64)> = Vec::new();
+    let mut slowest_refs: Vec<(&str, u64)> = Vec::new();
     let mut streak = 0usize;
 
     for record in records {
@@ -234,15 +221,17 @@ pub fn analyze(records: &[CommandRecord], top_n: usize) -> HistoryStats {
                 *exit_codes.entry(code).or_default() += 1;
             }
             None => {
-                // Running / unknown: breaks neither streak
-                // count nor success math.
+                // Running / unknown breaks the streak, as
+                // in command_analytics (proof 19: the two
+                // modules disagreed on the same history).
+                streak = 0;
             }
         }
         if let Some(duration) = record.duration_ms {
             durations.push(duration);
             stats.total_duration_ms = stats.total_duration_ms.saturating_add(duration);
             if let Some(command) = &record.command {
-                slowest.push((sanitize_command(command), duration));
+                slowest_refs.push((command.as_str(), duration));
             }
         }
         if let Some(program) = record.command.as_deref().and_then(program_of) {
@@ -267,7 +256,10 @@ pub fn analyze(records: &[CommandRecord], top_n: usize) -> HistoryStats {
     }
     durations.sort_unstable();
     if !durations.is_empty() {
-        stats.mean_duration_ms = Some(stats.total_duration_ms / durations.len() as u64);
+        // u128 accumulation (proof24): the saturating u64
+        // total halved the mean of two u64::MAX durations.
+        let sum: u128 = durations.iter().map(|&d| u128::from(d)).sum();
+        stats.mean_duration_ms = Some((sum / durations.len() as u128) as u64);
         stats.median_duration_ms = percentile(&durations, 50);
         stats.p90_duration_ms = percentile(&durations, 90);
         stats.p99_duration_ms = percentile(&durations, 99);
@@ -282,9 +274,29 @@ pub fn analyze(records: &[CommandRecord], top_n: usize) -> HistoryStats {
     top.truncate(top_n);
     stats.top_programs = top;
 
-    slowest.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    slowest.truncate(top_n);
-    stats.slowest = slowest;
+    // Only the surviving top-N are sanitised; secret-marker
+    // commands are redacted wholesale, never echoed with
+    // the secret intact (proof14 late audit).
+    // Tie-break on a bounded prefix only (proof22):
+    // comparing whole commands made equal-duration sorts
+    // memcmp huge shared prefixes. Stable sort keeps
+    // input order past the prefix. Chief-call.
+    slowest_refs.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.chars().take(64).cmp(b.0.chars().take(64)))
+    });
+    slowest_refs.truncate(top_n);
+    stats.slowest = slowest_refs
+        .into_iter()
+        .map(|(command, duration)| {
+            let shown = if crate::command_analytics::contains_secret_marker(command) {
+                "<redacted>".to_string()
+            } else {
+                sanitize_command(command)
+            };
+            (shown, duration)
+        })
+        .collect();
 
     let mut codes: Vec<(i32, usize)> = exit_codes.into_iter().collect();
     codes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -372,8 +384,9 @@ mod tests {
         assert_eq!(stats.slowest[0], ("cargo test".into(), 5000));
         assert_eq!(stats.exit_codes, vec![(0, 3), (101, 2)]);
         assert_eq!(stats.longest_failure_streak, 1);
-        // Running tail does not reset the streak.
-        assert_eq!(stats.current_failure_streak, 1);
+        // Proof 19: a running record breaks the streak,
+        // matching command_analytics.
+        assert_eq!(stats.current_failure_streak, 0);
     }
 
     #[test]

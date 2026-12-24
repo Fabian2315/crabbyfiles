@@ -31,7 +31,12 @@ pub const MAX_DISPLAY_SETS: usize = 32;
 
 fn clean_name(name: &str) -> Option<String> {
     let name = name.trim();
-    let ok = (1..=48).contains(&name.chars().count()) && !name.chars().any(|c| c.is_control());
+    // Bidi/zero-width format chars are name-spoofing kit, not
+    // profile-name text (proof21).
+    let ok = (1..=48).contains(&name.chars().count())
+        && !name
+            .chars()
+            .any(|c| c.is_control() || settings_bundle::is_bidi_or_zero_width(c));
     ok.then(|| name.to_string())
 }
 
@@ -52,6 +57,9 @@ fn esc(s: &str) -> String {
         .replace('\n', "%0A")
         .replace('\r', "%0D")
         .replace('=', "%3D")
+        // Comma joins the monitor fingerprint (proof16):
+        // an id containing one must not split into two.
+        .replace(',', "%2C")
 }
 
 fn unesc(s: &str) -> String {
@@ -59,7 +67,70 @@ fn unesc(s: &str) -> String {
         .replace("%0A", "\n")
         .replace("%0D", "\r")
         .replace("%3D", "=")
+        .replace("%2C", ",")
         .replace("%25", "%")
+}
+
+/// Bounded regular-file read: a planted FIFO must not
+/// block load and an oversized file must not be slurped.
+fn read_bounded_text(path: &Path) -> Option<String> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() <= MAX_BYTES => {}
+        _ => return None,
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    if f.by_ref()
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() as u64 > MAX_BYTES
+    {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// Unique create_new temp + rename, owner-only on Unix: a
+/// predictable/direct write would let a pre-planted symlink
+/// redirect the truncate onto another file.
+fn write_private_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("txt.tmp-{}-{nonce}", std::process::id()));
+    let write_tmp = |tmp: &Path| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    };
+    if let Err(e) = write_tmp(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 /// Validate one key/value pair for a profile. Returns the refusal
@@ -67,15 +138,32 @@ fn unesc(s: &str) -> String {
 /// so capture/import can tell the user exactly what was excluded.
 pub fn validate_entry(key: &str, value: &str) -> Result<(), String> {
     let key = key.trim();
-    if key.is_empty() || key.len() > 160 || key.chars().any(|c| c.is_control() || c.is_whitespace())
+    // Settings keys are dotted ascii identifiers; anything
+    // else (slashes, bidi/format chars, empty segments) is
+    // not a key a profile may carry into a merge.
+    if key.is_empty()
+        || key.len() > 160
+        || key.split('.').any(|seg| seg.is_empty())
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
         return Err(format!("invalid settings key {key:?}"));
     }
-    if value.chars().count() > 4096 || value.chars().any(|c| c.is_control() && c != '\t') {
+    if value.chars().count() > 4096
+        || value
+            .chars()
+            .any(|c| (c.is_control() && c != '\t') || settings_bundle::is_bidi_or_zero_width(c))
+    {
         return Err(format!("invalid value for {key}"));
     }
     if is_sensitive_key(key) {
         return Err(format!("{key} is sensitive and cannot live in a profile"));
+    }
+    if settings_bundle::value_has_url_credentials(value) {
+        return Err(format!(
+            "{key} carries URL credentials and cannot live in a profile"
+        ));
     }
     Ok(())
 }
@@ -167,7 +255,12 @@ impl ProfileStore {
         for (key, value) in snapshot {
             match validate_entry(key, value) {
                 Ok(()) => {
-                    if values.len() < MAX_KEYS_PER_PROFILE {
+                    // Canonical-key first wins (proof21): a
+                    // whitespace-aliased duplicate must not
+                    // overwrite the value already captured.
+                    if values.contains_key(key.trim()) {
+                        refused.push(format!("duplicate profile key {} ignored", key.trim()));
+                    } else if values.len() < MAX_KEYS_PER_PROFILE {
                         values.insert(key.trim().to_string(), value.clone());
                     } else {
                         refused.push(format!("{key} (profile key limit)"));
@@ -300,6 +393,11 @@ impl ProfileStore {
         let p = self.get(name_or_id)?;
         let mut out = format!("# Crabby Settings profile v1\nname\t{}\n", esc(&p.name));
         for (k, v) in &p.values {
+            // Re-check at export: a hand-built or stale store
+            // must not leak what capture would refuse today.
+            if validate_entry(k, v).is_err() {
+                continue;
+            }
             out.push_str(&format!("{}\t{}\n", esc(k), esc(v)));
         }
         Some(out)
@@ -311,6 +409,7 @@ impl ProfileStore {
         }
         let mut name = None;
         let mut values = BTreeMap::new();
+        let mut duplicate_refusals: Vec<String> = Vec::new();
         for line in text.lines().take(MAX_KEYS_PER_PROFILE + 64) {
             if line.starts_with('#') || line.trim().is_empty() {
                 continue;
@@ -318,14 +417,29 @@ impl ProfileStore {
             let Some((k, v)) = line.split_once('\t') else {
                 continue;
             };
-            if k == "name" && name.is_none() {
-                name = Some(unesc(v));
+            if k == "name" {
+                if name.is_none() {
+                    name = Some(unesc(v));
+                } else {
+                    duplicate_refusals.push("duplicate profile name line ignored".into());
+                }
+                continue;
+            }
+            // First wins: an appended duplicate line must
+            // not flip a value the file already stated.
+            // Canonicalise the key first (proof21): capture
+            // trims keys, so a padded spelling is the same key.
+            let (key, value) = (unesc(k).trim().to_string(), unesc(v));
+            if values.contains_key(&key) {
+                duplicate_refusals.push(format!("duplicate profile key {key} ignored"));
             } else {
-                values.insert(unesc(k), unesc(v));
+                values.insert(key, value);
             }
         }
         let name = name.ok_or("profile file has no name line")?;
-        self.capture(&name, &values, now_unix)
+        let mut refused = self.capture(&name, &values, now_unix)?;
+        refused.extend(duplicate_refusals);
+        Ok(refused)
     }
 
     pub fn serialize(&self) -> String {
@@ -345,24 +459,32 @@ impl ProfileStore {
     pub fn deserialize(text: &str) -> ProfileStore {
         let mut store = ProfileStore::new();
         let mut current: Option<(String, i64, BTreeMap<String, String>)> = None;
+        // First wins throughout: appended duplicate active /
+        // profile / value lines must not flip stored state.
         let flush =
             |store: &mut ProfileStore,
              current: &mut Option<(String, i64, BTreeMap<String, String>)>| {
                 if let Some((name, updated, values)) = current.take() {
-                    let _ = store.capture(&name, &values, updated);
+                    if store.get(&name).is_none() {
+                        let _ = store.capture(&name, &values, updated);
+                    }
                 }
             };
         for line in text.lines().take(64 * 1024) {
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.as_slice() {
-                ["active", id] => store.active = Some(unesc(id)),
+                ["active", id] => {
+                    if store.active.is_none() {
+                        store.active = Some(unesc(id));
+                    }
+                }
                 ["profile", name, updated] => {
                     flush(&mut store, &mut current);
                     current = Some((unesc(name), updated.parse().unwrap_or(0), BTreeMap::new()));
                 }
                 ["value", k, v] => {
                     if let Some((_, _, values)) = &mut current {
-                        values.insert(unesc(k), unesc(v));
+                        values.entry(unesc(k)).or_insert_with(|| unesc(v));
                     }
                 }
                 _ => {}
@@ -377,13 +499,10 @@ impl ProfileStore {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, self.serialize())
+        write_private_atomic(path, &self.serialize())
     }
     pub fn load_from(path: &Path) -> ProfileStore {
-        std::fs::read_to_string(path)
+        read_bounded_text(path)
             .map(|t| ProfileStore::deserialize(&t))
             .unwrap_or_default()
     }
@@ -398,9 +517,11 @@ pub fn flatten_scalars(cfg: &Config) -> (BTreeMap<String, String>, Vec<String>) 
     let mut out = BTreeMap::new();
     let mut skipped = Vec::new();
     for (key, value) in cfg.flatten() {
-        match value {
+        // Borrow: ConfigValue implements Drop (iterative
+        // deep-drop in foundation), so fields cannot move out.
+        match &value {
             ConfigValue::String(v) => {
-                out.insert(key, v);
+                out.insert(key, v.clone());
             }
             ConfigValue::Bool(v) => {
                 out.insert(key, v.to_string());
@@ -432,7 +553,11 @@ pub fn merged_config_for_plan(
     plan: &[(String, String)],
 ) -> Result<Config, String> {
     let mut merged = current.clone();
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for (key, value) in plan {
+        if !seen.insert(key.as_str()) {
+            return Err(format!("plan repeats key {key}"));
+        }
         validate_entry(key, value)?;
         let typed = match current.get(key) {
             Some(ConfigValue::Bool(_)) => match value.as_str() {
@@ -554,10 +679,21 @@ impl DisplayRecallStore {
         if fingerprint.is_empty() {
             return Err("no monitors to remember".into());
         }
+        // One override per monitor, first wins (proof21):
+        // contradictory duplicates (incl. padded-id aliases)
+        // must not both reach apply/serialize.
+        let mut seen_monitors: Vec<String> = Vec::new();
         let overrides: Vec<MonitorOverride> = overrides
             .into_iter()
             .filter_map(|o| o.validated())
             .filter(|o| fingerprint.contains(&o.monitor_id))
+            .filter(|o| {
+                let first = !seen_monitors.contains(&o.monitor_id);
+                if first {
+                    seen_monitors.push(o.monitor_id.clone());
+                }
+                first
+            })
             .collect();
         // At most one primary; first marked wins.
         let mut seen_primary = false;
@@ -619,7 +755,11 @@ impl DisplayRecallStore {
         for set in &self.sets {
             out.push_str(&format!(
                 "set\t{}\t{}\n",
-                esc(&set.monitors.join(",")),
+                set.monitors
+                    .iter()
+                    .map(|m| esc(m))
+                    .collect::<Vec<_>>()
+                    .join(","),
                 esc(set.profile_id.as_deref().unwrap_or(""))
             ));
             for o in &set.overrides {
@@ -655,9 +795,11 @@ impl DisplayRecallStore {
             match parts.as_slice() {
                 ["set", monitors, profile] => {
                     flush(&mut store, &mut current);
-                    let ids: Vec<String> = unesc(monitors)
+                    // Split on separator commas first, then
+                    // unescape each id (proof16).
+                    let ids: Vec<String> = monitors
                         .split(',')
-                        .map(|s| s.to_string())
+                        .map(unesc)
                         .filter(|s| !s.is_empty())
                         .collect();
                     let profile = unesc(profile);
@@ -682,13 +824,10 @@ impl DisplayRecallStore {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, self.serialize())
+        write_private_atomic(path, &self.serialize())
     }
     pub fn load_from(path: &Path) -> DisplayRecallStore {
-        std::fs::read_to_string(path)
+        read_bounded_text(path)
             .map(|t| DisplayRecallStore::deserialize(&t))
             .unwrap_or_default()
     }
@@ -881,5 +1020,155 @@ mod tests {
         assert!(merged_config_for_plan(&live, &bad).is_err());
         let bad_bool = vec![("display.night_light".to_string(), "yes".to_string())];
         assert!(merged_config_for_plan(&live, &bad_bool).is_err());
+    }
+
+    #[test]
+    fn proof4_profile_values_cannot_carry_url_credentials() {
+        let mut store = ProfileStore::new();
+        let values: BTreeMap<String, String> = [(
+            "network.proxy".to_string(),
+            "http://user:pass@host:8080".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let refused = store.capture("Work", &values, 1).unwrap();
+        assert_eq!(refused.len(), 1);
+        let exported = store.export_profile("Work").unwrap();
+        assert!(!exported.contains("pass@host"), "{exported}");
+        assert!(validate_entry("network.proxy", "http://user:pass@host").is_err());
+        assert!(validate_entry("theme\u{202e}x", "dark").is_err());
+    }
+
+    #[test]
+    fn proof4_import_profile_duplicates_first_wins() {
+        let mut store = ProfileStore::new();
+        let text = "# Crabby Settings profile v1\nname\tWork\n\
+                    personalization.theme\tdark\npersonalization.theme\tlight\n\
+                    name\tOther\n";
+        let refused = store.import_profile(text, 1).unwrap();
+        let profile = store.get("Work").unwrap();
+        assert_eq!(
+            profile
+                .values
+                .get("personalization.theme")
+                .map(String::as_str),
+            Some("dark")
+        );
+        assert!(!profile.values.contains_key("name"));
+        assert!(!refused.is_empty(), "duplicates are reported");
+    }
+
+    #[test]
+    fn proof4_deserialize_duplicates_first_wins() {
+        let text = "# Crabby Settings profiles v1\nactive\twork\nactive\tother\n\
+                    profile\tWork\t1\nvalue\tpersonalization.theme\tdark\n\
+                    value\tpersonalization.theme\tlight\n\
+                    profile\tWork!\t2\nvalue\tpersonalization.theme\tglass\n\
+                    profile\tOther\t3\nvalue\tpersonalization.theme\tlight\n";
+        let store = ProfileStore::deserialize(text);
+        assert_eq!(store.active_id(), Some("work"));
+        assert_eq!(
+            store
+                .get("Work")
+                .unwrap()
+                .values
+                .get("personalization.theme")
+                .map(String::as_str),
+            Some("dark")
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_display_recall_comma_monitor_id_round_trips() {
+        let mut store = DisplayRecallStore::new();
+        store
+            .remember(
+                &["DP-1,HDMI-1"],
+                None,
+                vec![MonitorOverride {
+                    monitor_id: "DP-1,HDMI-1".into(),
+                    scale_pct: Some(125),
+                    brightness_pct: None,
+                    night_light: None,
+                    primary: true,
+                }],
+            )
+            .unwrap();
+        let back = DisplayRecallStore::deserialize(&store.serialize());
+        assert_eq!(back.sets().len(), 1);
+        assert_eq!(
+            back.sets()[0].monitors,
+            vec!["DP-1,HDMI-1".to_string()],
+            "comma id split into two monitors"
+        );
+        assert_eq!(back.sets()[0].overrides.len(), 1, "override dropped");
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_import_padded_duplicate_key_cannot_flip_value() {
+        let mut store = ProfileStore::new();
+        let text = "# Crabby Settings profile v1\nname\tWork\n personalization.theme \tdark\npersonalization.theme\tlight\n";
+        store.import_profile(text, 1).unwrap();
+        assert_eq!(
+            store
+                .get("work")
+                .unwrap()
+                .values
+                .get("personalization.theme")
+                .map(String::as_str),
+            Some("dark"),
+            "whitespace-aliased duplicate flipped the imported value"
+        );
+    }
+    #[test]
+    fn proof21_display_recall_duplicate_monitor_override_first_wins() {
+        let mut store = DisplayRecallStore::new();
+        store
+            .remember(
+                &["DP-1"],
+                None,
+                vec![
+                    MonitorOverride {
+                        monitor_id: "DP-1".into(),
+                        scale_pct: Some(100),
+                        brightness_pct: None,
+                        night_light: None,
+                        primary: true,
+                    },
+                    MonitorOverride {
+                        monitor_id: " DP-1 ".into(),
+                        scale_pct: Some(200),
+                        brightness_pct: None,
+                        night_light: None,
+                        primary: true,
+                    },
+                ],
+            )
+            .unwrap();
+        let recall = store.resolve(&["DP-1"]).unwrap();
+        assert_eq!(
+            recall.overrides.len(),
+            1,
+            "contradictory duplicate overrides kept: {:?}",
+            recall.overrides
+        );
+        assert_eq!(recall.overrides[0].scale_pct, Some(100));
+    }
+    #[test]
+    fn proof21_profile_name_bidi_spoof_refused() {
+        let mut store = ProfileStore::new();
+        assert!(store
+            .capture("Work\u{202e}evil", &BTreeMap::new(), 1)
+            .is_err());
+        assert!(store.is_empty());
     }
 }

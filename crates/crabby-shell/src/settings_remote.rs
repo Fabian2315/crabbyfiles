@@ -71,6 +71,7 @@ pub enum RemoteError {
     InvalidExpiryHours(u32),
     AssistanceWithoutPassword,
     TextTooLong(usize),
+    DuplicateKey(String),
 }
 
 impl std::fmt::Display for RemoteError {
@@ -101,6 +102,9 @@ impl std::fmt::Display for RemoteError {
             }
             RemoteError::TextTooLong(n) => {
                 write!(f, "text is {n} bytes (max {MAX_TEXT_BYTES})")
+            }
+            RemoteError::DuplicateKey(k) => {
+                write!(f, "duplicate remote settings key: {k}")
             }
         }
     }
@@ -166,7 +170,11 @@ impl RemoteDesktopSettings {
         if !valid_user(user) {
             return Err(RemoteError::InvalidUser(user.into()));
         }
-        if self.allowed_users.iter().any(|u| u == user) {
+        if self
+            .allowed_users
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(user))
+        {
             return Err(RemoteError::DuplicateUser(user.into()));
         }
         if self.allowed_users.len() >= MAX_ALLOWED_USERS {
@@ -178,8 +186,25 @@ impl RemoteDesktopSettings {
     }
 
     pub fn remove_allowed_user(&mut self, user: &str) -> Result<(), RemoteError> {
+        // Removing the last user while enabled would break
+        // validate()'s invariant and leave a false-ready
+        // exposure (proof18): refuse, state unchanged.
+        // Forged duplicates too (proof20): refuse whenever
+        // removal would leave an enabled desktop userless.
+        if self.enabled
+            && self
+                .allowed_users
+                .iter()
+                .any(|u| u.eq_ignore_ascii_case(user))
+            && self
+                .allowed_users
+                .iter()
+                .all(|u| u.eq_ignore_ascii_case(user))
+        {
+            return Err(RemoteError::DesktopWithoutUsers);
+        }
         let before = self.allowed_users.len();
-        self.allowed_users.retain(|u| u != user);
+        self.allowed_users.retain(|u| !u.eq_ignore_ascii_case(user));
         if self.allowed_users.len() == before {
             return Err(RemoteError::InvalidUser(user.into()));
         }
@@ -198,7 +223,10 @@ impl RemoteDesktopSettings {
             if !valid_user(user) {
                 return Err(RemoteError::InvalidUser(user.clone()));
             }
-            if self.allowed_users[..i].contains(user) {
+            if self.allowed_users[..i]
+                .iter()
+                .any(|u| u.eq_ignore_ascii_case(user))
+            {
                 return Err(RemoteError::DuplicateUser(user.clone()));
             }
         }
@@ -268,7 +296,12 @@ impl RemoteSettings {
     }
 
     pub fn exposure(&self) -> RemoteExposure {
-        match (self.desktop.enabled, self.assistance.enabled) {
+        // Only a valid enabled half exposes (proof24): an
+        // invalid configuration will not be applied, so it
+        // must not report exposure either.
+        let desktop = self.desktop.enabled && self.desktop.validate().is_ok();
+        let assistance = self.assistance.enabled && self.assistance.validate().is_ok();
+        match (desktop, assistance) {
             (false, false) => RemoteExposure::None,
             (false, true) => RemoteExposure::AssistanceOnly,
             (true, false) => RemoteExposure::DesktopOnly,
@@ -279,6 +312,11 @@ impl RemoteSettings {
     /// Non-fatal concerns worth surfacing next to the rows.
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        // Invalid forged state never reports clean
+        // (proof22).
+        if self.validate().is_err() {
+            out.push("Remote settings are invalid and will not be applied".into());
+        }
         if self.desktop.enabled && !self.desktop.require_network_level_auth {
             out.push(
                 "Network Level Authentication is off; anyone who can reach the port \
@@ -342,7 +380,22 @@ impl RemoteSettings {
         }
         let mut s = RemoteSettings::default();
         let mut skipped = 0usize;
+        // Scalar keys are single-assignment: an appended
+        // duplicate must not flip enabled/NLA/password
+        // posture last-wins. allowed_user stays repeatable.
+        let mut seen_scalars: Vec<&str> = Vec::new();
         for line in text.lines() {
+            if let Some((key, _)) = line.trim().split_once('=') {
+                if key != "remote.desktop.allowed_user"
+                    && key.starts_with("remote.")
+                    && seen_scalars.contains(&key)
+                {
+                    return Err(RemoteError::DuplicateKey(key.to_string()));
+                }
+                if key != "remote.desktop.allowed_user" {
+                    seen_scalars.push(key);
+                }
+            }
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -631,5 +684,104 @@ mod rows_tests {
             enabled.kind,
             crate::settings::RowKind::Toggle { on: false, .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_duplicate_security_keys_refused() {
+        let text = "remote.desktop.enabled=false\nremote.desktop.enabled=true\nremote.desktop.require_network_level_auth=true\nremote.desktop.require_network_level_auth=false\nremote.desktop.allowed_user=mallory\n";
+        assert!(
+            RemoteSettings::from_text(text).is_err(),
+            "appended duplicates flipped remote security posture"
+        );
+        let text2 = "remote.assistance.enabled=false\nremote.assistance.enabled=true\n";
+        assert!(RemoteSettings::from_text(text2).is_err());
+        // Repeatable allowed_user still works.
+        let ok = "remote.desktop.allowed_user=alice\nremote.desktop.allowed_user=bob\n";
+        assert!(RemoteSettings::from_text(ok).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_remove_last_user_while_enabled_refused() {
+        let mut s = RemoteDesktopSettings::default();
+        s.add_allowed_user("alice").unwrap();
+        s.enabled = true;
+        assert!(s.remove_allowed_user("alice").is_err());
+        assert_eq!(s.allowed_users, vec!["alice".to_string()]);
+        assert!(s.validate().is_ok());
+        // Disabled: removal is fine.
+        s.enabled = false;
+        assert!(s.remove_allowed_user("alice").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_remote_duplicate_users_cannot_empty_enabled_desktop() {
+        let mut s = RemoteDesktopSettings::default();
+        s.enabled = true;
+        s.allowed_users = vec!["alice".into(), "alice".into()];
+        assert!(
+            s.remove_allowed_user("alice").is_err(),
+            "enabled desktop emptied"
+        );
+        assert_eq!(s.allowed_users.len(), 2, "state mutated on refusal");
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_invalid_remote_state_warns_not_clean() {
+        let mut s = RemoteSettings::default();
+        s.desktop.enabled = true;
+        s.desktop.port = 0;
+        s.assistance.enabled = true;
+        s.assistance.require_password = false;
+        assert!(s.validate().is_err());
+        assert!(
+            !s.warnings().is_empty(),
+            "invalid state reported no concerns"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_exposure_invalid_and_case_variant_users() {
+        let mut s = RemoteSettings::default();
+        s.desktop.enabled = true;
+        s.desktop.port = 0;
+        s.assistance.enabled = true;
+        s.assistance.require_password = false;
+        assert_eq!(
+            s.exposure(),
+            RemoteExposure::None,
+            "invalid remote claimed exposure"
+        );
+        let mut d = RemoteDesktopSettings::default();
+        d.add_allowed_user("Alice").unwrap();
+        assert!(
+            d.add_allowed_user("alice").is_err(),
+            "case-variant duplicate user"
+        );
+        d.remove_allowed_user("ALICE").unwrap();
+        assert!(
+            d.allowed_users.is_empty(),
+            "case-variant removal left user allowed"
+        );
     }
 }

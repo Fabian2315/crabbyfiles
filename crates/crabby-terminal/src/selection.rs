@@ -31,12 +31,17 @@
 /// selection spanning `0..=usize::MAX` lines or columns would
 /// loop/allocate without bound building the copy text.
 pub const MAX_EXTRACT_LINES: usize = 100_000;
-/// Widest block row [`Selection::extract`] will materialise.
+/// Widest row [`Selection::extract`] will materialise.
 pub const MAX_EXTRACT_COLS: usize = 16_384;
 /// Largest copy text [`Selection::extract`] will build.
 pub const MAX_EXTRACT_BYTES: usize = 16 * 1024 * 1024;
 /// Longest token [`word_range`] will expand to.
 pub const MAX_WORD_CHARS: usize = 8_192;
+/// Aggregate examined-chars budget per extract (proof 17:
+/// rows of spaces collect+trim 16k chars each and the byte
+/// cap only saw the post-trim row, so examined work was
+/// unbounded and truncation stayed false).
+pub const MAX_EXTRACT_EXAMINED_CHARS: usize = 16 * 1024 * 1024;
 
 /// One cell position: absolute line + cell column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -240,6 +245,12 @@ impl Selection {
     /// every line in the rectangle, clipped to the line; a line
     /// shorter than the rectangle's left edge selects nothing.
     pub fn cols_on_line(&self, line: usize, line_len: usize) -> Option<(usize, usize)> {
+        // A click selects nothing (see is_empty): it must
+        // not highlight or extract the cell under it
+        // (proof 17).
+        if self.is_empty() {
+            return None;
+        }
         if self.is_block() {
             let (first_line, last_line, first_col, last_col) = self.block_rect();
             if line < first_line || line > last_line || first_col >= line_len {
@@ -293,6 +304,9 @@ impl Selection {
     /// [`Selection::extract`] plus whether a cap truncated the
     /// result. Truncation keeps the first rows/columns/bytes.
     pub fn extract_capped(&self, lines: &[String]) -> (String, bool) {
+        if self.is_empty() {
+            return (String::new(), false);
+        }
         let (first_line, last_line) = if self.is_block() {
             let (first, last, _, _) = self.block_rect();
             (first, last)
@@ -304,10 +318,19 @@ impl Selection {
         let rows = span.min(MAX_EXTRACT_LINES);
         let mut truncated = span > rows;
         let mut out = String::new();
+        let mut examined = 0usize;
         for offset in 0..rows {
             // offset < span, so this cannot overflow.
             let line_idx = first_line + offset;
-            let row = self.extract_row(lines.get(line_idx), line_idx, &mut truncated);
+            let (row, row_examined) =
+                self.extract_row(lines.get(line_idx), line_idx, &mut truncated);
+            examined = examined.saturating_add(row_examined);
+            if examined > MAX_EXTRACT_EXAMINED_CHARS {
+                truncated = true;
+                // Keep what was already extracted; the row
+                // that crossed the budget is not appended.
+                break;
+            }
             let sep = usize::from(offset > 0);
             if out.len() + sep + row.len() > MAX_EXTRACT_BYTES {
                 if offset > 0 && out.len() < MAX_EXTRACT_BYTES {
@@ -330,9 +353,18 @@ impl Selection {
         (out, truncated)
     }
 
-    fn extract_row(&self, line: Option<&String>, line_idx: usize, truncated: &mut bool) -> String {
+    /// Returns the row text and how many chars were
+    /// examined to produce it (bounded counting: a huge
+    /// line with a small selection was counted whole,
+    /// proof 17).
+    fn extract_row(
+        &self,
+        line: Option<&String>,
+        line_idx: usize,
+        truncated: &mut bool,
+    ) -> (String, usize) {
         let Some(line) = line else {
-            return String::new();
+            return (String::new(), 0);
         };
         if self.is_block() {
             let (_, _, first_col, last_col) = self.block_rect();
@@ -340,34 +372,46 @@ impl Selection {
             if width > MAX_EXTRACT_COLS {
                 *truncated = true;
             }
-            // Cells past the line's end would be spaces, which
-            // the trailing-blank trim removes anyway, so only
-            // the intersection with the line is materialised.
-            let row: String = line
+            let take = width.min(MAX_EXTRACT_COLS);
+            // Charge the real skip (proof 18), but only what
+            // iteration actually reaches (proof21): a short
+            // row at a huge first_col was charged first_col
+            // examined chars although skip() stops at the
+            // line end. Counting is capped at the budget.
+            let examined = line
                 .chars()
-                .skip(first_col)
-                .take(width.min(MAX_EXTRACT_COLS))
-                .collect();
-            return row.trim_end().to_string();
+                .take(
+                    first_col
+                        .saturating_add(take)
+                        .min(MAX_EXTRACT_EXAMINED_CHARS + 1),
+                )
+                .count();
+            let row: String = line.chars().skip(first_col).take(take).collect();
+            return (row.trim_end().to_string(), examined);
         }
         let (start, end) = self.range();
-        let char_len = line.chars().count();
-        let from = if line_idx == start.line {
-            start.col.min(char_len)
+        let from_want = if line_idx == start.line { start.col } else { 0 };
+        let to_want = if line_idx == end.line {
+            end.col.saturating_add(1)
         } else {
-            0
+            usize::MAX
         };
-        let to = if line_idx == end.line {
-            end.col.saturating_add(1).min(char_len)
-        } else {
-            char_len
-        };
-        let row: String = line
-            .chars()
-            .skip(from)
-            .take(to.saturating_sub(from))
-            .collect();
-        row.trim_end().to_string()
+        // Only count as far as the answer can depend on:
+        // from + cap + 1 (to judge truncation), or the
+        // selection end, whichever is smaller.
+        let count_cap = from_want
+            .saturating_add(MAX_EXTRACT_COLS)
+            .saturating_add(1)
+            .min(to_want.max(from_want));
+        let char_len = line.chars().take(count_cap).count();
+        let from = from_want.min(char_len);
+        let to = to_want.min(char_len);
+        if char_len.saturating_sub(from) > MAX_EXTRACT_COLS {
+            *truncated = true;
+        }
+        let take = to.saturating_sub(from).min(MAX_EXTRACT_COLS);
+        let row: String = line.chars().skip(from).take(take).collect();
+        (row.trim_end().to_string(), char_len)
     }
 }
 
@@ -384,7 +428,17 @@ impl Selection {
 /// capped at [`MAX_WORD_CHARS`]. Returns `None` on whitespace
 /// or past the line's end. `col` is a char/cell column.
 pub fn word_range(line: &str, col: usize) -> Option<(usize, usize)> {
-    let chars: Vec<char> = line.chars().collect();
+    // Collect only the window expansion can reach: the whole
+    // line was allocated before the cap applied, so a click
+    // at column 0 of a 64 MiB line cost ~256 MiB (proof 12).
+    let half = MAX_WORD_CHARS / 2;
+    let win_start = col.saturating_sub(half);
+    let chars: Vec<char> = line
+        .chars()
+        .skip(win_start)
+        .take(half.saturating_mul(2).saturating_add(1))
+        .collect();
+    let col = col - win_start;
     let ch = *chars.get(col)?;
     if !is_word_char(ch) {
         return None;
@@ -393,16 +447,37 @@ pub fn word_range(line: &str, col: usize) -> Option<(usize, usize)> {
     while start > 0 && col - start < MAX_WORD_CHARS / 2 && is_word_char(chars[start - 1]) {
         start -= 1;
     }
+    // Expansion stopped at the cap with word characters
+    // still beyond it (or beyond the examined window):
+    // the range would be a silently truncated token, so
+    // refuse instead of presenting part as the word
+    // (proof 16).
+    if col - start >= MAX_WORD_CHARS / 2
+        && ((start == 0 && win_start > 0) || (start > 0 && is_word_char(chars[start - 1])))
+    {
+        return None;
+    }
     let mut end = col;
     while end + 1 < chars.len() && end - col < MAX_WORD_CHARS / 2 && is_word_char(chars[end + 1]) {
         end += 1;
+    }
+    if end - col >= MAX_WORD_CHARS / 2
+        && ((end + 1 < chars.len() && is_word_char(chars[end + 1]))
+            || (end + 1 >= chars.len() && line.chars().nth(win_start + end + 1).is_some()))
+    {
+        return None;
+    }
+    // Exact-fit boundary (proof23): half-cap each side
+    // plus the clicked char is MAX_WORD_CHARS + 1.
+    if end - start + 1 > MAX_WORD_CHARS {
+        return None;
     }
     while end > start && matches!(chars[end], '.' | ':') && chars[end - 1].is_alphanumeric() {
         end -= 1;
     }
     // Clicking the trimmed punctuation itself still selects
     // the token before it.
-    Some((start, end))
+    Some((start + win_start, end + win_start))
 }
 
 fn is_word_char(c: char) -> bool {
@@ -451,13 +526,23 @@ pub fn prepare_paste(text: &str, bracketed: bool) -> String {
 pub fn paste_submits(text: &str) -> bool {
     // A newline submits whatever non-blank text precedes it
     // on its line; text after the last newline is only typed.
-    let mut line_start = 0;
-    for (i, c) in text.char_indices() {
+    // Blank is defined the way the paste path + shell see
+    // it: sanitize_paste strips controls (except tab), and
+    // only ASCII space/tab are shell whitespace. NBSP-family
+    // chars survive paste and are not IFS whitespace, so a
+    // line containing only NBSP still submits a command
+    // (proof14 late audit).
+    let mut line_has_content = false;
+    for c in text.chars() {
         if c == '\r' || c == '\n' {
-            if !text[line_start..i].trim().is_empty() {
+            if line_has_content {
                 return true;
             }
-            line_start = i + c.len_utf8();
+            line_has_content = false;
+        } else if c == ' ' || c == '\t' || c.is_control() {
+            // Blank or stripped by sanitize_paste.
+        } else {
+            line_has_content = true;
         }
     }
     false
@@ -824,10 +909,10 @@ mod hardening_tests {
         let line = "cafe\u{301} open";
         let (a, b) = word_range(line, 1).unwrap();
         assert_eq!((a, b), (0, 4));
-        // Expansion cap.
+        // Expansion cap: an over-cap token is refused,
+        // not returned as a truncated range (proof 16).
         let long = "a".repeat(50_000);
-        let (a, b) = word_range(&long, 25_000).unwrap();
-        assert!(b - a + 1 <= MAX_WORD_CHARS + 1);
+        assert_eq!(word_range(&long, 25_000), None);
     }
 
     #[test]

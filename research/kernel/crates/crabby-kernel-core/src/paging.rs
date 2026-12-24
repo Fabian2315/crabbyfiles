@@ -94,6 +94,10 @@ pub enum PagingError {
     /// Table store handed back a frame already in use as a table:
     /// linking it would alias two levels into one frame.
     DuplicateFrame(u64),
+    /// A present 4 KiB leaf already maps this va to a different
+    /// frame or with different flags: silently retargeting it
+    /// would alias whatever the old frame held. Unmap first.
+    AlreadyMapped(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +206,24 @@ pub fn map_page_4k<S: TableStore>(
     if leaf_flags & !LEAF_ALLOWED != 0 {
         return Err(PagingError::InvalidFlags(leaf_flags));
     }
+    // A GLOBAL user page survives address-space switches in
+    // the TLB: never a legitimate leaf combination.
+    if leaf_flags & flags::USER != 0 && leaf_flags & flags::GLOBAL != 0 {
+        return Err(PagingError::InvalidFlags(leaf_flags));
+    }
+    // A USER leaf in the kernel half would make kernel-half
+    // addresses ring-3 accessible (and upgrade the shared
+    // kernel-half intermediates to USER): user mappings belong
+    // in the user half only, mirroring user_accessible.
+    if leaf_flags & flags::USER != 0 && va >> 47 != 0 {
+        return Err(PagingError::InvalidFlags(leaf_flags));
+    }
+    // A USER leaf naming a frame below the 1 MiB low-memory
+    // reserve hands ring 3 the IVT/BDA/legacy area (the same
+    // reserve the frame allocators never hand out).
+    if leaf_flags & flags::USER != 0 && pa < 0x10_0000 {
+        return Err(PagingError::InvalidFlags(leaf_flags));
+    }
     let (i4, i3, i2, i1) = indices(va);
     // Existing path entries must be encodable: reserved bits or
     // NX on an intermediate would fault/block the leaf we are
@@ -262,6 +284,12 @@ pub fn map_page_4k<S: TableStore>(
         if e2 & flags::HUGE != 0 && entry_addr(e2) & (HUGE_PAGE_SIZE - 1) != 0 {
             return Err(PagingError::InvalidFlags(e2));
         }
+        // Splitting a USER|GLOBAL huge leaf would propagate
+        // the combination map_page_4k refuses to create into
+        // 512 placeholder leaves.
+        if e2 & flags::HUGE != 0 && e2 & flags::USER != 0 && e2 & flags::GLOBAL != 0 {
+            return Err(PagingError::InvalidFlags(e2));
+        }
     }
     // XD on any intermediate blocks execution below it and cannot
     // be cleared by the flag upgrade (that would widen access):
@@ -273,6 +301,25 @@ pub fn map_page_4k<S: TableStore>(
             || (is_present(e2) && e2 & flags::HUGE == 0 && e2 & flags::NO_EXECUTE != 0))
     {
         return Err(PagingError::InvalidFlags(leaf_flags));
+    }
+    // A present PT leaf may only be remapped identically
+    // (the LAPIC page is named by both MADT and the MSR base),
+    // unless it is a split placeholder (available bit 9, set
+    // only by the huge-page split below; explicit leaf flags
+    // cannot carry it): a different frame or wider flags over
+    // an explicit mapping is a silent alias.
+    if is_present(e2) && e2 & flags::HUGE == 0 {
+        let e1 = store.table(entry_addr(e2))[i1];
+        // ACCESSED/DIRTY are CPU-set on a live leaf: an
+        // identical remap must not compare unequal over them.
+        const AD: u64 = flags::ACCESSED | flags::DIRTY;
+        if is_present(e1)
+            && e1 & (1 << 9) == 0
+            && (entry_addr(e1) != pa
+                || e1 & !ADDR_MASK & !AD != (leaf_flags | flags::PRESENT) & !AD)
+        {
+            return Err(PagingError::AlreadyMapped(e1));
+        }
     }
     let needed = if !is_present(e4) {
         3
@@ -292,6 +339,21 @@ pub fn map_page_4k<S: TableStore>(
         is_present(e3).then(|| entry_addr(e3)),
         (is_present(e2) && e2 & flags::HUGE == 0).then(|| entry_addr(e2)),
     ];
+    // A user leaf naming a page-table frame on this path hands
+    // ring 3 its own page tables. (Supervisor leaves naming
+    // tables are the identity/direct-map design; table frames
+    // off this path cannot be known from the store trait.)
+    if leaf_flags & flags::USER != 0 && in_use.iter().flatten().any(|&u| u == pa) {
+        return Err(PagingError::DuplicateFrame(pa));
+    }
+    // A user leaf naming a page-table frame on this path (or
+    // one about to be linked into it) hands ring 3 its own
+    // page tables. Supervisor leaves are a separate design
+    // (the identity map already covers table frames); a USER
+    // alias of a known table frame is never legitimate.
+    if leaf_flags & flags::USER != 0 && in_use.iter().flatten().any(|&u| u == pa) {
+        return Err(PagingError::DuplicateFrame(pa));
+    }
     for i in 0..needed {
         let f = store.alloc_table().ok_or(PagingError::OutOfFrames)?;
         if f & !ADDR_MASK != 0 {
@@ -299,6 +361,14 @@ pub fn map_page_4k<S: TableStore>(
         }
         if prealloc[..i].contains(&f) || in_use.iter().flatten().any(|&u| u == f) {
             return Err(PagingError::DuplicateFrame(f));
+        }
+        // Same rule for a table frame allocated by this call:
+        // the user leaf must not name the PT being linked.
+        if leaf_flags & flags::USER != 0 && f == pa {
+            return Err(PagingError::DuplicateFrame(pa));
+        }
+        if leaf_flags & flags::USER != 0 && f == pa {
+            return Err(PagingError::DuplicateFrame(pa));
         }
         prealloc[i] = f;
     }
@@ -340,7 +410,9 @@ pub fn map_page_4k<S: TableStore>(
     } else if e2 & flags::HUGE != 0 {
         let pt = take();
         let base = entry_addr(e2) & !(HUGE_PAGE_SIZE - 1);
-        let split_flags = e2 & !ADDR_MASK & !flags::HUGE;
+        // Mark split placeholders with available bit 9 so a
+        // later explicit map may replace them (see above).
+        let split_flags = (e2 & !ADDR_MASK & !flags::HUGE) | (1 << 9);
         {
             let table = store.table_mut(pt);
             for j in 0..512u64 {
@@ -391,6 +463,15 @@ fn entry_valid(entry: u64, level: u8) -> bool {
     if !is_present(entry) || entry & !allowed != 0 {
         return false;
     }
+    // A GLOBAL user leaf survives address-space switches in
+    // the TLB: map_page_4k refuses to create one, and the
+    // software walk must not vouch for a forged one either.
+    if (level == 1 || (huge && (level == 3 || level == 2)))
+        && entry & flags::USER != 0
+        && entry & flags::GLOBAL != 0
+    {
+        return false;
+    }
     // Huge-page phys must be naturally aligned: the low address
     // bits are reserved and fault on the CPU, so truncating
     // them in translate/split would vouch for a mapping that
@@ -415,6 +496,22 @@ pub fn translate<S: TableStore>(store: &S, root_phys: u64, va: u64) -> Option<Tr
     if !entry_valid(e4, 4) {
         return None;
     }
+    // Effective flags: the CPU ANDs USER/WRITABLE across
+    // levels and XD at any level blocks execution, so the
+    // leaf's raw bits alone would overstate access.
+    let effective = |leaf: u64, path: &[u64]| {
+        let mut f = leaf & !ADDR_MASK;
+        if path.iter().any(|e| e & flags::USER == 0) {
+            f &= !flags::USER;
+        }
+        if path.iter().any(|e| e & flags::WRITABLE == 0) {
+            f &= !flags::WRITABLE;
+        }
+        if path.iter().any(|e| e & flags::NO_EXECUTE != 0) {
+            f |= flags::NO_EXECUTE;
+        }
+        f
+    };
     let e3 = store.table(entry_addr(e4))[i3];
     if !entry_valid(e3, 3) {
         return None;
@@ -423,7 +520,7 @@ pub fn translate<S: TableStore>(store: &S, root_phys: u64, va: u64) -> Option<Tr
         let base = entry_addr(e3) & !(GIB - 1);
         return Some(Translation {
             phys: base + (va & (GIB - 1)),
-            flags: e3 & !ADDR_MASK,
+            flags: effective(e3, &[e4]),
             page_size: GIB,
         });
     }
@@ -435,7 +532,7 @@ pub fn translate<S: TableStore>(store: &S, root_phys: u64, va: u64) -> Option<Tr
         let base = entry_addr(e2) & !(HUGE_PAGE_SIZE - 1);
         return Some(Translation {
             phys: base + (va & (HUGE_PAGE_SIZE - 1)),
-            flags: e2 & !ADDR_MASK,
+            flags: effective(e2, &[e4, e3]),
             page_size: HUGE_PAGE_SIZE,
         });
     }
@@ -445,7 +542,7 @@ pub fn translate<S: TableStore>(store: &S, root_phys: u64, va: u64) -> Option<Tr
     }
     Some(Translation {
         phys: entry_addr(e1) + (va & (PAGE_SIZE - 1)),
-        flags: e1 & !ADDR_MASK,
+        flags: effective(e1, &[e4, e3, e2]),
         page_size: PAGE_SIZE,
     })
 }
@@ -607,6 +704,39 @@ mod tests {
         assert!(is_canonical(0x0000_7FFF_FFFF_FFFF));
         assert!(!is_canonical(0x0000_8000_0000_0000));
         assert!(!is_canonical(0xFFFF_0000_0000_0000));
+    }
+
+    #[test]
+    fn proof17_user_global_leaf_never_vouched_or_split() {
+        // map_page_4k refuses to create a USER|GLOBAL leaf (a
+        // global TLB entry survives address-space switches);
+        // a forged one already in the tables must not be
+        // vouched for by translate/user_accessible, nor
+        // propagated into 512 split placeholders.
+        let mut store = FakeStore::new();
+        let stats = build_identity(&mut store, 4).unwrap();
+        // Forge the 2 MiB leaf covering 0 as USER|GLOBAL.
+        let pdpt = entry_addr(store.table(stats.root_phys)[0]);
+        let pd = entry_addr(store.table(pdpt)[0]);
+        store.table_mut(pd)[0] |= flags::USER | flags::GLOBAL;
+        assert_eq!(translate(&store, stats.root_phys, 0x1000), None);
+        assert!(!user_accessible(
+            &store,
+            stats.root_phys,
+            0x1000,
+            false,
+            false
+        ));
+        assert!(map_page_4k(
+            &mut store,
+            stats.root_phys,
+            0x1000,
+            0x1000,
+            flags::PRESENT | flags::USER,
+        )
+        .is_err());
+        // The failed split left the huge leaf untouched.
+        assert!(store.table(pd)[0] & flags::HUGE != 0);
     }
 
     #[test]
@@ -808,6 +938,54 @@ mod tests {
             false
         ));
         assert_eq!(unmap_page_4k(&mut store, stats.root_phys, 0x401000), None);
+    }
+    #[test]
+    fn proof7_remap_present_leaf_must_be_identical() {
+        let mut store = FakeStore::new();
+        let stats = build_identity(&mut store, 4).unwrap();
+        let va = 0x40_0000u64;
+        // Split the huge page for an uncacheable MMIO mapping.
+        map_page_4k(&mut store, stats.root_phys, va, va, flags::MMIO_UC).unwrap();
+        // Identical remap is idempotent (LAPIC address may be
+        // named twice by MADT and the MSR base).
+        map_page_4k(&mut store, stats.root_phys, va, va, flags::MMIO_UC).unwrap();
+        // Retargeting a present leaf, or widening it to user /
+        // executable, silently aliases whatever the old frame
+        // held: refused, mapping unchanged.
+        assert!(map_page_4k(&mut store, stats.root_phys, va, 0x50_0000, flags::MMIO_UC).is_err());
+        assert!(map_page_4k(
+            &mut store,
+            stats.root_phys,
+            va,
+            va,
+            flags::MMIO_UC | flags::USER
+        )
+        .is_err());
+        let t = translate(&store, stats.root_phys, va).unwrap();
+        assert_eq!(t.phys, va);
+        assert_eq!(t.flags & flags::USER, 0);
+    }
+
+    #[test]
+    fn proof20_user_leaf_must_not_alias_page_table_frame() {
+        // Mapping the PML4 frame itself user-writable would let
+        // ring 3 rewrite its own page tables.
+        let mut store = FakeStore::new();
+        let stats = build_identity(&mut store, 4).unwrap();
+        let va = 0x40_0000u64;
+        assert!(map_page_4k(
+            &mut store,
+            stats.root_phys,
+            va,
+            stats.root_phys,
+            flags::USER | flags::WRITABLE
+        )
+        .is_err());
+        assert!(!user_accessible(&store, stats.root_phys, va, true, false));
+        // The identity huge page is untouched by the refusal.
+        let t = translate(&store, stats.root_phys, va).unwrap();
+        assert_eq!(t.phys, va);
+        assert_eq!(t.page_size, HUGE_PAGE_SIZE);
     }
 }
 
@@ -1083,5 +1261,215 @@ mod proof2_tests {
             (GIB + 0x1000) | flags::PRESENT | flags::WRITABLE | flags::USER | flags::HUGE;
         assert_eq!(translate(&s, 0, 0), None);
         assert!(!user_accessible(&s, 0, 0, true, false));
+    }
+    // ---- proof round 8 seeded ----
+    #[test]
+    fn proof8_translate_reports_effective_flags_and_global_user_refused() {
+        let mut store = Store {
+            frames: [[0; 512]; 8],
+            next: 0,
+        };
+        let stats = build_identity(&mut store, 4).unwrap();
+        // User leaf under supervisor intermediates is not
+        // user-accessible; translate must not report USER /
+        // WRITABLE the CPU would not grant, and an NX
+        // intermediate must show in the effective flags.
+        map_page_4k(
+            &mut store,
+            stats.root_phys,
+            0x400000,
+            0x300000,
+            flags::PRESENT | flags::USER | flags::WRITABLE,
+        )
+        .unwrap();
+        // Demote intermediates back to supervisor read-only NX
+        // (forged/demoted path the walk must report honestly).
+        let root = stats.root_phys;
+        let e4 = store.table(root)[0];
+        store.table_mut(root)[0] = (e4 & ADDR_MASK) | flags::PRESENT | flags::NO_EXECUTE;
+        let t = translate(&store, root, 0x400000).unwrap();
+        assert_eq!(t.flags & flags::USER, 0, "effective USER");
+        assert_eq!(t.flags & flags::WRITABLE, 0, "effective WRITABLE");
+        assert_ne!(t.flags & flags::NO_EXECUTE, 0, "effective NX");
+        assert!(!user_accessible(&store, root, 0x400000, true, false));
+        // GLOBAL user pages survive address-space switches:
+        // never a legitimate leaf combination here.
+        assert!(map_page_4k(
+            &mut store,
+            root,
+            0x800000,
+            0x310000,
+            flags::PRESENT | flags::USER | flags::GLOBAL,
+        )
+        .is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+
+    struct FakeStore {
+        frames: [[u64; 512]; 24],
+        next: usize,
+    }
+
+    impl TableStore for FakeStore {
+        fn alloc_table(&mut self) -> Option<u64> {
+            if self.next >= self.frames.len() {
+                return None;
+            }
+            let phys = self.next as u64 * PAGE_SIZE;
+            self.frames[self.next] = [0; 512];
+            self.next += 1;
+            Some(phys)
+        }
+        fn table_mut(&mut self, phys: u64) -> &mut [u64; 512] {
+            &mut self.frames[(phys / PAGE_SIZE) as usize]
+        }
+        fn table(&self, phys: u64) -> &[u64; 512] {
+            &self.frames[(phys / PAGE_SIZE) as usize]
+        }
+    }
+
+    #[test]
+    fn proof23_user_leaf_in_kernel_half_is_refused() {
+        // Seeded: map_page_4k accepted a USER leaf at a
+        // kernel-half canonical VA, creating a ring-3-accessible
+        // mapping (and USER intermediates) in the half
+        // user_accessible already refuses to vouch for. A user
+        // leaf is only legitimate in the user half.
+        let mut store = FakeStore {
+            frames: [[0; 512]; 24],
+            next: 0,
+        };
+        let stats = build_identity(&mut store, 4).unwrap();
+        for va in [STACK_VA_BASE, 0xFFFF_FFFF_FFFF_F000] {
+            assert_eq!(
+                map_page_4k(
+                    &mut store,
+                    stats.root_phys,
+                    va,
+                    0x20_0000,
+                    flags::PRESENT | flags::USER | flags::WRITABLE | flags::NO_EXECUTE,
+                ),
+                Err(PagingError::InvalidFlags(
+                    flags::PRESENT | flags::USER | flags::WRITABLE | flags::NO_EXECUTE
+                )),
+                "va {va:#x}"
+            );
+            assert_eq!(translate(&store, stats.root_phys, va), None, "va {va:#x}");
+        }
+        // Supervisor kernel-half and USER user-half still map.
+        map_page_4k(
+            &mut store,
+            stats.root_phys,
+            kernel_stack_base_va(),
+            0x20_0000,
+            flags::PRESENT | flags::WRITABLE | flags::NO_EXECUTE,
+        )
+        .unwrap();
+        map_page_4k(
+            &mut store,
+            stats.root_phys,
+            0x40_0000,
+            0x21_0000,
+            flags::PRESENT | flags::USER | flags::NO_EXECUTE,
+        )
+        .unwrap();
+        assert!(user_accessible(
+            &store,
+            stats.root_phys,
+            0x40_0000,
+            false,
+            false
+        ));
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    struct FakeStore {
+        frames: [[u64; 512]; 24],
+        next: usize,
+    }
+    impl TableStore for FakeStore {
+        fn alloc_table(&mut self) -> Option<u64> {
+            if self.next >= self.frames.len() {
+                return None;
+            }
+            let phys = self.next as u64 * PAGE_SIZE;
+            self.frames[self.next] = [0; 512];
+            self.next += 1;
+            Some(phys)
+        }
+        fn table_mut(&mut self, phys: u64) -> &mut [u64; 512] {
+            &mut self.frames[(phys / PAGE_SIZE) as usize]
+        }
+        fn table(&self, phys: u64) -> &[u64; 512] {
+            &self.frames[(phys / PAGE_SIZE) as usize]
+        }
+    }
+    fn store() -> (FakeStore, u64) {
+        let mut s = FakeStore {
+            frames: [[0; 512]; 24],
+            next: 0,
+        };
+        let root = build_identity(&mut s, 4).unwrap().root_phys;
+        (s, root)
+    }
+
+    #[test]
+    fn proof34_identical_remap_ignores_accessed_dirty() {
+        // The CPU sets ACCESSED/DIRTY on a live leaf; an
+        // identical remap (the LAPIC-named-twice case) then
+        // compared unequal and was refused as AlreadyMapped.
+        let (mut s, root) = store();
+        let leaf = flags::PRESENT | flags::WRITABLE | flags::NO_EXECUTE;
+        map_page_4k(&mut s, root, 0x40_0000, 0x30_0000, leaf).unwrap();
+        // Simulate CPU A/D updates on the leaf.
+        let (i4, i3, i2, i1) = indices(0x40_0000);
+        let pdpt = entry_addr(s.table(root)[i4]);
+        let pd = entry_addr(s.table(pdpt)[i3]);
+        let pt = entry_addr(s.table(pd)[i2]);
+        s.table_mut(pt)[i1] |= flags::ACCESSED | flags::DIRTY;
+        map_page_4k(&mut s, root, 0x40_0000, 0x30_0000, leaf)
+            .expect("identical remap refused over CPU A/D bits");
+        // A genuinely different frame still refuses.
+        assert!(map_page_4k(&mut s, root, 0x40_0000, 0x31_0000, leaf).is_err());
+    }
+
+    #[test]
+    fn proof34_user_leaf_below_low_reserve_refused() {
+        // A USER leaf naming a frame below the 1 MiB reserve
+        // hands ring 3 the IVT/BDA/legacy area; the table-
+        // frame check only covered frames on this path.
+        let (mut s, root) = store();
+        for pa in [0u64, 0x8000, 0xF_F000] {
+            assert!(
+                map_page_4k(
+                    &mut s,
+                    root,
+                    0x40_0000,
+                    pa,
+                    flags::PRESENT | flags::USER | flags::NO_EXECUTE,
+                )
+                .is_err(),
+                "user leaf to low frame {pa:#x} mapped"
+            );
+            assert!(!user_accessible(&s, root, 0x40_0000, false, false));
+        }
+        // Supervisor identity-style low mapping and a user
+        // leaf at/above the reserve still map.
+        map_page_4k(
+            &mut s,
+            root,
+            0x40_0000,
+            0x10_0000,
+            flags::PRESENT | flags::USER,
+        )
+        .unwrap();
+        assert!(user_accessible(&s, root, 0x40_0000, false, false));
     }
 }

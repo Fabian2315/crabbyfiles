@@ -54,7 +54,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::bus::{
     schema, ActionDescriptor, BusError, CallOutcome, Registry, SemanticApp, UndoToken,
 };
-use crate::json::Json;
+use crate::json::{is_display_forgery, Json};
 
 // ------------------------------------------------------------ snapshots
 
@@ -524,6 +524,14 @@ fn check_code(field: &str, code: &Option<String>) -> Result<(), BusError> {
             && code.len() <= 16
             && code
                 .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && code
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && code
+                .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
         if !ok {
             return Err(invalid_provider(field));
@@ -534,11 +542,12 @@ fn check_code(field: &str, code: &Option<String>) -> Result<(), BusError> {
 
 fn check_label(label: &Option<String>) -> Result<(), BusError> {
     if let Some(label) = label {
-        let ok = !label.is_empty()
+        let ok = !label.trim().is_empty()
+            && label.trim() == label
             && label.chars().count() <= 64
             && label
                 .chars()
-                .all(|c| !c.is_control() && c != '/' && c != '\\');
+                .all(|c| !is_display_forgery(c) && c != '/' && c != '\\');
         if !ok {
             return Err(invalid_provider("backend_label"));
         }
@@ -611,6 +620,11 @@ fn lockout_policy_json(policy: &Option<LockoutPolicySnapshot>) -> Json {
 }
 
 fn auth_status_json(status: &AuthStatus) -> Result<Json, BusError> {
+    // Demo/unavailable verifies nothing: claiming non-preview
+    // would let a consumer mistake it for a real auth state.
+    if status.backend_state != AuthBackendState::OsBackend && !status.preview_only {
+        return Err(invalid_provider("preview_only"));
+    }
     check_label(&status.backend_label)?;
     check_lockout_policy(&status.lockout_policy)?;
     let mut kinds: Vec<Json> = Vec::new();
@@ -633,6 +647,15 @@ fn auth_status_json(status: &AuthStatus) -> Result<Json, BusError> {
 }
 
 fn login_status_json(status: &LoginStatus) -> Result<Json, BusError> {
+    // Cross-field honesty: a selected session cannot exist
+    // when there are none, and a sample session is a preview
+    // that must stay labelled as one.
+    if status.selected_session_kind.is_some() && status.session_count == 0 {
+        return Err(invalid_provider("selected_session_kind"));
+    }
+    if status.selected_session_kind == Some(LoginSessionKind::Sample) && !status.preview_only {
+        return Err(invalid_provider("preview_only"));
+    }
     check_count("user_count", status.user_count)?;
     check_count("session_count", status.session_count)?;
     check_count("accessibility_active", status.accessibility_active as usize)?;
@@ -671,6 +694,9 @@ fn login_status_json(status: &LoginStatus) -> Result<Json, BusError> {
 
 fn lock_status_json(status: &LockStatus) -> Result<Json, BusError> {
     check_count("notification_count", status.notification_count)?;
+    if status.battery_charging && status.battery_percent.is_none() {
+        return Err(invalid_provider("battery_charging"));
+    }
     if status.battery_percent.is_some_and(|percent| percent > 100) {
         return Err(invalid_provider("battery_percent"));
     }
@@ -728,7 +754,7 @@ fn check_token(field: &str, value: &str) -> Result<(), BusError> {
 }
 
 fn check_text(field: &str, value: &str, max_chars: usize) -> Result<(), BusError> {
-    if value.chars().count() > max_chars || value.chars().any(|c| c.is_control()) {
+    if value.chars().count() > max_chars || value.chars().any(is_display_forgery) {
         return Err(invalid_provider(field));
     }
     Ok(())
@@ -739,8 +765,13 @@ fn accessibility_tree_json(nodes: &[AuthAccessNode]) -> Result<Json, BusError> {
         return Err(invalid_provider("accessibility_nodes"));
     }
     let mut out = Vec::new();
+    let mut seen_ids: Vec<&str> = Vec::new();
     for node in nodes {
         check_token("accessibility_node_id", &node.id)?;
+        if seen_ids.contains(&node.id.as_str()) {
+            return Err(invalid_provider("accessibility_node_id"));
+        }
+        seen_ids.push(&node.id);
         check_token("accessibility_node_role", &node.role)?;
         check_text("accessibility_node_label", &node.label, 128)?;
         check_text("accessibility_node_value", &node.value, 128)?;
@@ -1080,6 +1111,52 @@ mod tests {
     }
 
     #[test]
+    fn proof69_forgery_text_dup_nodes_and_incoherent_status_refused() {
+        // Format/invisible chars in provider free text.
+        assert!(check_label(&Some("PAM\u{202e} (greetd)".into())).is_err());
+        assert!(check_label(&Some("   ".into())).is_err());
+        assert!(check_text("label", "Sign\u{200b} in", 128).is_err());
+        assert!(check_code("locale_code", &Some("-en".into())).is_err());
+        assert!(check_code("locale_code", &Some("en-".into())).is_err());
+        // Duplicate accessibility node ids are ambiguous.
+        let node = |id: &str| AuthAccessNode {
+            id: id.into(),
+            role: "button".into(),
+            label: "x".into(),
+            value: String::new(),
+            detail: String::new(),
+            enabled: true,
+            focusable: true,
+        };
+        assert!(accessibility_tree_json(&[node("a"), node("a")]).is_err());
+        // Demo/unavailable must not claim non-preview (false-ready).
+        let demo = AuthStatus {
+            backend_state: AuthBackendState::Demo,
+            backend_label: None,
+            credential_kinds: vec![],
+            lockout_policy: None,
+            preview_only: false,
+        };
+        assert!(auth_status_json(&demo).is_err());
+        // Charging with no battery percent is incoherent.
+        let lock = LockStatus {
+            locked: true,
+            notification_count: 0,
+            media_playing: false,
+            battery_percent: None,
+            battery_charging: true,
+            network: LockNetworkKind::Wifi,
+            vpn_active: false,
+            lockout_remaining_secs: 0,
+            failed_attempts: 0,
+            auto_lock_idle_minutes: None,
+            lock_on_suspend: true,
+            preview_only: true,
+        };
+        assert!(lock_status_json(&lock).is_err());
+    }
+
+    #[test]
     fn catalog_shape_and_counts() {
         let registry = registry("*");
         let descriptors = registry.descriptors();
@@ -1339,5 +1416,41 @@ mod tests {
                 .map(|kinds| kinds.len()),
             Some(2)
         );
+    }
+}
+
+#[cfg(test)]
+mod proof169_tests {
+    use super::*;
+
+    fn login() -> LoginStatus {
+        LoginStatus {
+            awaiting_sign_in: true,
+            user_count: 1,
+            session_count: 1,
+            selected_session_kind: Some(LoginSessionKind::Wayland),
+            locale_code: None,
+            keyboard_code: None,
+            lockout_remaining_secs: 0,
+            failed_attempts: 0,
+            accessibility_active: 0,
+            power_confirmation_pending: false,
+            preview_only: false,
+        }
+    }
+
+    #[test]
+    fn proof169_login_status_cross_field_false_ready_refused() {
+        assert!(login_status_json(&login()).is_ok());
+        // A selected session cannot exist when there are none.
+        let mut s = login();
+        s.session_count = 0;
+        assert!(login_status_json(&s).is_err());
+        // A sample session is a preview, never a real greeter.
+        let mut s = login();
+        s.selected_session_kind = Some(LoginSessionKind::Sample);
+        assert!(login_status_json(&s).is_err());
+        s.preview_only = true;
+        assert!(login_status_json(&s).is_ok());
     }
 }

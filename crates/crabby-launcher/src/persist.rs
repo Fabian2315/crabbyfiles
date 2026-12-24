@@ -36,13 +36,32 @@ const MAX_STORE_LINES: usize = 8192;
 pub fn clean_app_id(id: &str) -> Option<String> {
     let ok = !id.is_empty()
         && id.chars().count() <= MAX_ID_CHARS
-        && !id.chars().any(|c| {
-            c.is_whitespace()
-                || c.is_control()
-                || c == ','
-                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{feff}')
-        });
+        && !id
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == ',' || crate::is_format_spoof(c));
     ok.then(|| id.to_string())
+}
+
+/// Canonical decimal as `serialize` writes it: no sign on
+/// unsigned, no `+`, no leading zeros, no `-0`.
+fn canon_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn canon_i64(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
 }
 
 fn cleaned_layout(layout: &StartLayout) -> StartLayout {
@@ -52,10 +71,12 @@ fn cleaned_layout(layout: &StartLayout) -> StartLayout {
         if out.groups.len() >= crate::start::MAX_PIN_GROUPS {
             break;
         }
-        let name = group.name.trim();
+        let name = group.name.trim_matches(' ');
         if name.is_empty()
             || name.chars().count() > crate::start::MAX_GROUP_NAME_CHARS
-            || name.chars().any(|c| c.is_control())
+            || name.chars().any(|c| {
+                c.is_control() || (c.is_whitespace() && c != ' ') || crate::is_format_spoof(c)
+            })
             || out.groups.iter().any(|g| g.name.eq_ignore_ascii_case(name))
         {
             continue;
@@ -112,10 +133,10 @@ impl StartStyle {
     }
 
     pub fn from_slug(s: &str) -> Option<StartStyle> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "windows" | "win" => Some(StartStyle::Windows),
+        match s {
+            "windows" => Some(StartStyle::Windows),
             "linux" => Some(StartStyle::Linux),
-            "crabby" | "crab" => Some(StartStyle::Crabby),
+            "crabby" => Some(StartStyle::Crabby),
             _ => None,
         }
     }
@@ -189,14 +210,22 @@ impl LauncherPrefs {
     /// resolve are kept in the prefs file but skipped here, so
     /// reinstalling an app restores its pin.
     pub fn apply_to(&self, reg: &mut Registry) {
-        if !self.pinned.is_empty() {
-            reg.pinned = self
-                .pinned
-                .iter()
-                .filter(|id| reg.get(id).is_some())
-                .cloned()
-                .collect();
+        // The saved set replaces the registry's, including when
+        // it is empty: a profile with every app unpinned must
+        // not resurrect the default pins on load. Duplicate
+        // rows collapse, unresolved ids are skipped (they stay
+        // in the prefs value for a future reinstall).
+        let mut pinned: Vec<String> = Vec::new();
+        for id in &self.pinned {
+            if pinned.len() >= MAX_PINS {
+                break;
+            }
+            if reg.get(id).is_some() && !pinned.contains(id) {
+                pinned.push(id.clone());
+            }
         }
+        reg.pinned = pinned;
+        reg.usage.clear();
         for (id, u) in &self.usage {
             if reg.get(id).is_some() {
                 reg.usage.insert(id.clone(), *u);
@@ -247,11 +276,35 @@ impl LauncherPrefs {
         }
         let mut prefs = LauncherPrefs::default();
         let mut saw_header = false;
-        for raw in text.lines().take(MAX_STORE_LINES) {
+        let mut saw_style = false;
+        let mut line_count = 0usize;
+        // split('\n'), not lines(): lines() silently strips a
+        // trailing CR, repairing CRLF into the writer grammar
+        // (proof155).
+        for raw in text.split('\n') {
+            line_count += 1;
+            if line_count > MAX_STORE_LINES {
+                return Err(format!(
+                    "launcher store too many lines (limit {MAX_STORE_LINES})"
+                ));
+            }
+            // Exact writer grammar: blank lines and `#` comments
+            // at column 0 only; records are single-ASCII-space
+            // fields with no indent/padding. Unicode/tab/doubled
+            // separators are a second spelling, never repaired
+            // into a record (proof137).
+            if raw.is_empty() || raw.starts_with('#') {
+                continue;
+            }
+            if !saw_header {
+                if raw != "crabby-launcher 1" {
+                    return Err("not a crabby-launcher store (header must come first)".into());
+                }
+                saw_header = true;
+                continue;
+            }
             if raw.starts_with("group\t") {
                 if let Some(mut group) = StartLayout::parse_line(raw) {
-                    // Ids validated/deduped across groups and
-                    // capped, exactly as serialize writes them.
                     let existing: Vec<String> = prefs
                         .layout
                         .groups
@@ -282,52 +335,60 @@ impl LauncherPrefs {
                 }
                 continue;
             }
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+            let parts: Vec<&str> = raw.split(' ').collect();
+            if parts.iter().any(|f| f.is_empty()) {
+                continue; // doubled/leading/trailing space
             }
-            let mut parts = line.split_whitespace();
-            match parts.next() {
-                Some("crabby-launcher") => {
-                    let version = parts.next().unwrap_or("");
-                    if version != "1" {
-                        return Err(format!("unsupported launcher store version {version:?}"));
-                    }
-                    saw_header = true;
+            match parts[0] {
+                "crabby-launcher" => {
+                    return Err("duplicate launcher store header".into());
                 }
-                Some("style") => {
-                    if let Some(style) = parts.next().and_then(StartStyle::from_slug) {
-                        prefs.style = style;
+                // Known records: exact field count, canonical
+                // numbers; anything else is ignored, never
+                // partially applied.
+                "style" if parts.len() == 2 => {
+                    // First style record wins; a spliced second
+                    // style must not silently override it.
+                    if !saw_style {
+                        saw_style = true;
+                        // Exact slug only in the store: CLI
+                        // aliases/case (win/LINUX/crab) are a
+                        // second spelling the writer never
+                        // emits (proof155).
+                        prefs.style = match parts[1] {
+                            "windows" => StartStyle::Windows,
+                            "linux" => StartStyle::Linux,
+                            "crabby" => StartStyle::Crabby,
+                            _ => prefs.style,
+                        };
                     }
                 }
-                Some("pin") => {
-                    if let Some(id) = parts.next().and_then(clean_app_id) {
+                "pin" if parts.len() == 2 => {
+                    if let Some(id) = clean_app_id(parts[1]) {
                         if prefs.pinned.len() < MAX_PINS && !prefs.pinned.iter().any(|p| p == &id) {
                             prefs.pinned.push(id);
                         }
                     }
                 }
-                Some("usage") => {
-                    if let (Some(id), Some(n), Some(t)) = (parts.next(), parts.next(), parts.next())
-                    {
-                        if let (Some(id), Ok(launches), Ok(last)) =
-                            (clean_app_id(id), n.parse::<u32>(), t.parse::<i64>())
-                        {
-                            // Duplicate rows: last wins, one row kept.
-                            if let Some(row) = prefs.usage.iter_mut().find(|(u, _)| u == &id) {
-                                row.1 = Usage {
+                "usage" if parts.len() == 4 => {
+                    if let (Some(id), Some(launches), Some(last)) = (
+                        clean_app_id(parts[1]),
+                        canon_u32(parts[2]),
+                        canon_i64(parts[3]),
+                    ) {
+                        if let Some(row) = prefs.usage.iter_mut().find(|(u, _)| u == &id) {
+                            row.1 = Usage {
+                                launches,
+                                last_launched_unix: last,
+                            };
+                        } else if prefs.usage.len() < MAX_USAGE_ROWS {
+                            prefs.usage.push((
+                                id,
+                                Usage {
                                     launches,
                                     last_launched_unix: last,
-                                };
-                            } else if prefs.usage.len() < MAX_USAGE_ROWS {
-                                prefs.usage.push((
-                                    id,
-                                    Usage {
-                                        launches,
-                                        last_launched_unix: last,
-                                    },
-                                ));
-                            }
+                                },
+                            ));
                         }
                     }
                 }
@@ -369,14 +430,15 @@ pub fn default_store_path_from(
             return false;
         }
         if os == "windows" {
+            // Local drive paths only: a UNC base would put the
+            // prefs store on a network share.
             let b = text.as_bytes();
-            (b.len() >= 3
+            b.len() >= 3
                 && b[0].is_ascii_alphabetic()
                 && b[1] == b':'
-                && (b[2] == b'\\' || b[2] == b'/'))
-                || text.starts_with("\\\\")
+                && (b[2] == b'\\' || b[2] == b'/')
         } else {
-            text.starts_with('/')
+            text.starts_with('/') && !text.starts_with("//")
         }
     };
     let dir = match os {
@@ -576,7 +638,7 @@ mod tests {
         assert!(LauncherPrefs::deserialize("style linux\n").is_err());
         assert!(LauncherPrefs::deserialize("crabby-launcher 99\n").is_err());
         let ok = LauncherPrefs::deserialize(
-            "crabby-launcher 1\nfuture-record x y\nstyle crab\npin suite:files\npin suite:files\n",
+            "crabby-launcher 1\nfuture-record x y\nstyle crabby\npin suite:files\npin suite:files\n",
         )
         .unwrap();
         assert_eq!(ok.style, StartStyle::Crabby);
@@ -588,7 +650,7 @@ mod tests {
         for style in StartStyle::ALL {
             assert_eq!(StartStyle::from_slug(style.slug()), Some(style));
         }
-        assert_eq!(StartStyle::from_slug("crab"), Some(StartStyle::Crabby));
+        assert_eq!(StartStyle::from_slug("crab"), None); // proof170: exact slug only
         assert_eq!(StartStyle::from_slug("nope"), None);
         // Host default is a convention style, never Crabby.
         assert_ne!(StartStyle::host_default(), StartStyle::Crabby);
@@ -652,6 +714,31 @@ mod tests {
     }
 
     #[test]
+    fn proof41_header_exact_fields_canonical_and_format_ids() {
+        // Records before the header, a duplicate header, and a
+        // header with trailing fields are not a store we wrote.
+        assert!(LauncherPrefs::deserialize("pin a\ncrabby-launcher 1\n").is_err());
+        assert!(LauncherPrefs::deserialize("group\tG\ta\ncrabby-launcher 1\n").is_err());
+        assert!(LauncherPrefs::deserialize("crabby-launcher 1\ncrabby-launcher 1\n").is_err());
+        assert!(LauncherPrefs::deserialize("crabby-launcher 1 junk\n").is_err());
+        let prefs = LauncherPrefs::deserialize(
+            "crabby-launcher 1\nstyle windows junk\npin good extra\npin ok\n\
+             usage a +9 100\nusage b 009 100\nusage c 9 -0\nusage d 9 0100\n\
+             usage e 9 100 extra\npin a\u{200b}b\npin a\u{2060}b\npin a\u{00ad}b\n",
+        )
+        .unwrap();
+        assert_eq!(prefs.style, StartStyle::host_default());
+        assert_eq!(prefs.pinned, vec!["ok"]);
+        assert!(prefs.usage.is_empty(), "{:?}", prefs.usage);
+        // Silent truncation past the line cap is false-complete.
+        let mut big = String::from("crabby-launcher 1\n");
+        for _ in 0..MAX_STORE_LINES {
+            big.push_str("# filler\n");
+        }
+        assert!(LauncherPrefs::deserialize(&big).is_err());
+    }
+
+    #[test]
     fn default_store_path_absolute_only() {
         assert_eq!(
             default_store_path_from(Some(PathBuf::from("/xdg")), None, None, "linux"),
@@ -708,5 +795,114 @@ mod tests {
         drop(f);
         assert!(load_prefs(&big).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof61_tests {
+    use super::*;
+
+    #[test]
+    fn proof61_apply_empty_pins_clears_and_dedupes() {
+        // A saved profile with every app unpinned must not
+        // resurrect the default pinned set on load.
+        let mut reg = Registry::with_suite();
+        assert!(!reg.pinned.is_empty());
+        let prefs = LauncherPrefs {
+            pinned: Vec::new(),
+            ..LauncherPrefs::default()
+        };
+        prefs.apply_to(&mut reg);
+        assert!(reg.pinned.is_empty(), "{:?}", reg.pinned);
+        // Duplicate pins in a hand-edited prefs value collapse.
+        let prefs = LauncherPrefs {
+            pinned: vec![
+                "suite:files".into(),
+                "suite:files".into(),
+                "suite:clock".into(),
+            ],
+            ..LauncherPrefs::default()
+        };
+        prefs.apply_to(&mut reg);
+        assert_eq!(reg.pinned, vec!["suite:files", "suite:clock"]);
+        // A network (UNC) config base is not a local store.
+        assert_eq!(
+            default_store_path_from(
+                None,
+                None,
+                Some(PathBuf::from("\\\\server\\share\\roaming")),
+                "windows"
+            ),
+            None
+        );
+        assert_eq!(
+            default_store_path_from(
+                None,
+                None,
+                Some(PathBuf::from("//server/share/roaming")),
+                "windows"
+            ),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof137_tests {
+    use super::*;
+    #[test]
+    fn proof137_store_exact_ascii_grammar_and_dup_style() {
+        // Writer emits single ASCII spaces, no indent. Unicode/
+        // tab/doubled separators are a second spelling, not a
+        // record this store wrote.
+        assert!(LauncherPrefs::deserialize("\u{a0}crabby-launcher 1\n").is_err());
+        assert!(LauncherPrefs::deserialize("crabby-launcher\u{a0}1\n").is_err());
+        assert!(LauncherPrefs::deserialize(" crabby-launcher 1\n").is_err());
+        let prefs = LauncherPrefs::deserialize(
+            "crabby-launcher 1\nstyle linux\nstyle windows\npin\tsuite:files\npin\u{a0}suite:clock\npin  suite:mail\n pin suite:notes\nusage suite:files  3 100\nusage suite:clock\t3\t100\npin suite:browser\n",
+        )
+        .unwrap();
+        assert_eq!(prefs.style, StartStyle::Linux, "first style wins");
+        assert_eq!(prefs.pinned, vec!["suite:browser"]);
+        assert!(prefs.usage.is_empty(), "{:?}", prefs.usage);
+    }
+}
+
+#[cfg(test)]
+mod proof155_tests {
+    use super::*;
+    #[test]
+    fn proof155_store_crlf_and_style_alias_not_repaired() {
+        // Writer emits LF lines and the exact style slug; CRLF
+        // (lines() silently strips CR) and CLI aliases/case are
+        // second spellings, never repaired into records.
+        assert!(LauncherPrefs::deserialize("crabby-launcher 1\r\nstyle linux\n").is_err());
+        let prefs = LauncherPrefs::deserialize(
+            "crabby-launcher 1\nstyle linux\r\npin suite:files\r\npin suite:clock\n",
+        )
+        .unwrap();
+        assert_eq!(prefs.style, StartStyle::host_default());
+        assert_eq!(prefs.pinned, vec!["suite:clock"]);
+        for alias in ["win", "LINUX", "crab", "Windows"] {
+            let prefs =
+                LauncherPrefs::deserialize(&format!("crabby-launcher 1\nstyle {alias}\n")).unwrap();
+            assert_eq!(prefs.style, StartStyle::host_default(), "{alias}");
+        }
+        let prefs = LauncherPrefs::deserialize("crabby-launcher 1\nstyle crabby\n").unwrap();
+        assert_eq!(prefs.style, StartStyle::Crabby);
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_start_style_slug_exact() {
+        for bad in ["win", "crab", "WINDOWS", " windows", "linux "] {
+            assert_eq!(StartStyle::from_slug(bad), None, "{bad:?}");
+        }
+        for s in StartStyle::ALL {
+            assert_eq!(StartStyle::from_slug(s.slug()), Some(s));
+        }
     }
 }

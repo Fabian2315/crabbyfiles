@@ -25,7 +25,9 @@ Pre-release build. Read the honest status first:
 
 ## Install
 
-1. Verify the download against `SHA256SUMS.txt` from the same
+1. Verify the download against `SHA256SUMS-macos-<arch>.txt`
+   (`SHA256SUMS-macos-arm64.txt` on Apple Silicon,
+   `SHA256SUMS-macos-x86_64.txt` on Intel) from the same
    GitHub release:
 
    ```sh
@@ -35,7 +37,7 @@ Pre-release build. Read the honest status first:
    (using the exact filename you downloaded, e.g.
    `crabbyfiles-macos-arm64.zip` on Apple Silicon or
    `crabbyfiles-macos-x86_64.zip` on Intel). The hash must match
-   that filename's line in `SHA256SUMS.txt`. If it does not,
+   that filename's line in `SHA256SUMS-macos-<arch>.txt`. If it does not,
    delete the zip and re-download
    from https://github.com/crabbyfiles/crabbyfiles/releases — do
    not run it.
@@ -72,7 +74,7 @@ installer with a component-choice page yet — that needs
 Developer ID signing/notarization — so picking apps is manual:
 
 1. Verify the checksum exactly as above (the suite zip has its
-   own `SHA256SUMS.txt` line).
+   own `SHA256SUMS-macos-<arch>.txt` line).
 2. Unzip and drag only the `.app` bundles you want to
    `/Applications`. `CrabbyFiles.app` is the core file explorer;
    the rest are optional and independent.

@@ -119,6 +119,7 @@ impl SortKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExplorerError {
     InvalidPath(String),
+    DuplicatePath(String),
     TextTooLong(usize),
 }
 
@@ -130,6 +131,9 @@ impl std::fmt::Display for ExplorerError {
                     f,
                     "invalid folder path: {p:?} (1..={MAX_PATH_LEN} bytes, no control characters)"
                 )
+            }
+            ExplorerError::DuplicatePath(p) => {
+                write!(f, "duplicate folder-view path: {p:?}")
             }
             ExplorerError::TextTooLong(n) => {
                 write!(f, "text is {n} bytes (max {MAX_TEXT_BYTES})")
@@ -213,9 +217,14 @@ pub struct FolderViewMemory {
 
 impl FolderViewMemory {
     pub fn validate(&self) -> Result<(), ExplorerError> {
-        for entry in &self.entries {
+        for (i, entry) in self.entries.iter().enumerate() {
             if !valid_path(&entry.path) {
                 return Err(ExplorerError::InvalidPath(entry.path.clone()));
+            }
+            // Duplicate paths are ambiguous: recall serves the
+            // first while serialization emits both.
+            if self.entries[..i].iter().any(|e| e.path == entry.path) {
+                return Err(ExplorerError::DuplicatePath(entry.path.clone()));
             }
         }
         Ok(())
@@ -310,7 +319,19 @@ impl ExplorerSettings {
                 o.default_open_location.slug()
             ),
         ];
-        for entry in &self.folder_views.entries {
+        // Canonical export (proof24): valid paths only,
+        // first twin wins, capped.
+        let mut seen_paths: Vec<&str> = Vec::new();
+        for entry in self.folder_views.entries.iter().filter(|e| {
+            if seen_paths.len() >= MAX_FOLDER_VIEWS
+                || !valid_path(&e.path)
+                || seen_paths.contains(&e.path.as_str())
+            {
+                return false;
+            }
+            seen_paths.push(&e.path);
+            true
+        }) {
             lines.push(format!(
                 "explorer.folder_view={}:{}:{}:{}",
                 esc(&entry.path),
@@ -328,6 +349,18 @@ impl ExplorerSettings {
         }
         let mut settings = ExplorerSettings::default();
         let mut skipped = 0usize;
+        // Duplicate scalars: the first occurrence claims the
+        // key, even if its value then fails to parse, so a
+        // later duplicate can never override it (proof14
+        // fail-safe). HashSet: unknown keys are claimed too,
+        // and a Vec scan was quadratic over ~65k short lines.
+        let mut seen_scalars: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        // Duplicate folder_view paths: first valid wins and
+        // later copies are counted, instead of remember()
+        // silently overwriting the earlier persisted view.
+        // Tracked across the whole parse so eviction past the
+        // cap cannot resurrect a duplicate either (proof17).
+        let mut seen_folder_views: Vec<String> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -335,6 +368,11 @@ impl ExplorerSettings {
             }
             let ok = (|| {
                 let (key, value) = line.split_once('=')?;
+                if key != "explorer.folder_view" {
+                    if !seen_scalars.insert(key) {
+                        return None;
+                    }
+                }
                 let o = &mut settings.options;
                 match key {
                     "explorer.show_hidden_files" => o.show_hidden_files = parse_bool(value)?,
@@ -366,18 +404,24 @@ impl ExplorerSettings {
                         o.default_open_location = DefaultOpenLocation::from_slug(value)?
                     }
                     "explorer.folder_view" => {
+                        // Malformed first row claims its path
+                        // (proof24): a later valid twin must
+                        // not surrender-claim it.
+                        let path = unesc(value.split(':').next().unwrap_or(""));
+                        if seen_folder_views.contains(&path) {
+                            return None;
+                        }
+                        seen_folder_views.push(path.clone());
                         let parts: Vec<&str> = value.split(':').collect();
                         if parts.len() != 4 {
                             return None;
                         }
+                        let view_mode = FolderViewMode::from_slug(parts[1])?;
+                        let sort_key = SortKey::from_slug(parts[2])?;
+                        let ascending = parse_bool(parts[3])?;
                         settings
                             .folder_views
-                            .remember(
-                                &unesc(parts[0]),
-                                FolderViewMode::from_slug(parts[1])?,
-                                SortKey::from_slug(parts[2])?,
-                                parse_bool(parts[3])?,
-                            )
+                            .remember(&path, view_mode, sort_key, ascending)
                             .ok()?;
                     }
                     _ => return None,
@@ -874,5 +918,113 @@ mod rows_tests {
         ] {
             assert!(rows.iter().any(|r| r.id == id), "missing {id}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_duplicate_scalars_cannot_expose_protected_files() {
+        let (s, skipped) = ExplorerSettings::from_text("explorer.show_hidden_files=false\nexplorer.hide_protected_system_files=true\nexplorer.search_system_files=false\nexplorer.show_hidden_files=true\nexplorer.hide_protected_system_files=false\nexplorer.search_system_files=true\n").unwrap();
+        let o = &s.options;
+        assert!(
+            !o.show_hidden_files && o.hide_protected_system_files && !o.search_system_files,
+            "{o:?}"
+        );
+        assert!(skipped >= 3, "duplicates not counted: {skipped}");
+    }
+
+    #[test]
+    fn proof15_invalid_first_scalar_still_claims_key() {
+        // Fail-safe pin: a malformed first value claims the
+        // key, so the later well-formed duplicate that would
+        // expose protected files is still refused and the
+        // protective default stands.
+        let (s, skipped) = ExplorerSettings::from_text(
+            "explorer.hide_protected_system_files=junk\nexplorer.hide_protected_system_files=false\n",
+        )
+        .unwrap();
+        assert!(s.options.hide_protected_system_files, "{:?}", s.options);
+        assert!(skipped >= 2, "both lines not counted: {skipped}");
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_duplicate_folder_view_first_wins_and_validate_refuses_dupes() {
+        // Duplicate persisted folder_view lines for one path:
+        // first wins and the later copy is counted, instead of
+        // remember() silently overwriting the earlier view.
+        let (s, skipped) = ExplorerSettings::from_text(
+            "explorer.folder_view=/docs:details:name:true\n\
+             explorer.folder_view=/docs:icons:size:false\n",
+        )
+        .unwrap();
+        let entry = s.folder_views.recall("/docs").expect("folder view kept");
+        assert_eq!(
+            entry.view_mode,
+            FolderViewMode::Details,
+            "duplicate last-won"
+        );
+        assert!(entry.ascending, "duplicate last-won");
+        assert!(skipped >= 1, "duplicate folder_view not counted: {skipped}");
+        // Forged pub-field memory with duplicate paths is not
+        // a valid memory (recall would serve the first while
+        // serialization emits both).
+        let forged = FolderViewMemory {
+            entries: vec![
+                FolderViewEntry {
+                    path: "/docs".into(),
+                    view_mode: FolderViewMode::Details,
+                    sort_key: SortKey::Name,
+                    ascending: true,
+                },
+                FolderViewEntry {
+                    path: "/docs".into(),
+                    view_mode: FolderViewMode::Icons,
+                    sort_key: SortKey::Size,
+                    ascending: false,
+                },
+            ],
+        };
+        assert!(forged.validate().is_err(), "duplicate entries validated");
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_malformed_folder_view_claims_path_and_to_text_canonical() {
+        let text = "explorer.folder_view=/home/u:garbage:name:true\n\
+                    explorer.folder_view=/home/u:icons:name:true\n";
+        let (s, skipped) = ExplorerSettings::from_text(text).unwrap();
+        assert!(
+            s.folder_views.recall("/home/u").is_none(),
+            "malformed twin surrendered path"
+        );
+        assert_eq!(skipped, 2);
+        let mut s = ExplorerSettings::default();
+        for _ in 0..2 {
+            s.folder_views.entries.push(FolderViewEntry {
+                path: "/docs".into(),
+                view_mode: FolderViewMode::Icons,
+                sort_key: SortKey::Name,
+                ascending: true,
+            });
+        }
+        s.folder_views.entries.push(FolderViewEntry {
+            path: "/bad\u{7}path".into(),
+            view_mode: FolderViewMode::Icons,
+            sort_key: SortKey::Name,
+            ascending: true,
+        });
+        let (back, skipped) = ExplorerSettings::from_text(&s.to_text()).unwrap();
+        assert_eq!(back.folder_views.entries.len(), 1);
+        assert_eq!(skipped, 0, "to_text emitted duplicate/control folder views");
     }
 }

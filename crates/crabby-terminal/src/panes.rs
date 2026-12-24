@@ -96,10 +96,11 @@ impl SplitLayout {
 
     /// Set the ratio, sanitising non-finite input to an even split.
     pub fn set_ratio(&mut self, ratio: f32) {
-        self.ratio = if ratio.is_finite() {
-            ratio.clamp(MIN_RATIO, MAX_RATIO)
-        } else {
+        self.ratio = if ratio.is_nan() {
             0.5
+        } else {
+            // Infinities clamp to the ends (proof 20).
+            ratio.clamp(MIN_RATIO, MAX_RATIO)
         };
     }
 
@@ -128,13 +129,35 @@ impl SplitLayout {
     }
 
     /// (primary rect, secondary rect, divider rect) inside `area`.
+    /// All three tile within a finite non-negative area —
+    /// the divider shrinks in tiny areas instead of escaping
+    /// them; an invalid area yields empty rects
+    /// (proof14 late audit).
     pub fn rects(&self, area: Rect) -> (Rect, Rect, Rect) {
+        if !area.x().is_finite()
+            || !area.y().is_finite()
+            || !area.width().is_finite()
+            || !area.height().is_finite()
+            || area.width() < 0.0
+            || area.height() < 0.0
+            // Finite-but-huge areas overflowed to infinite
+            // rects (proof22). Logical-pixel geometry past
+            // this bound is invalid, like NaN. Chief-call.
+            || area.x().abs() > 10_000_000.0
+            || area.y().abs() > 10_000_000.0
+            || area.width() > 10_000_000.0
+            || area.height() > 10_000_000.0
+        {
+            let empty = Rect::new(0.0, 0.0, 0.0, 0.0);
+            return (empty, empty, empty);
+        }
         match self.orientation {
             SplitOrientation::SideBySide => {
-                let avail = (area.width() - DIVIDER).max(0.0);
-                let pw = (avail * self.ratio()).round();
+                let divider_t = DIVIDER.min(area.width());
+                let avail = (area.width() - divider_t).max(0.0);
+                let pw = (avail * self.ratio()).round().clamp(0.0, avail);
                 let primary = Rect::new(area.x(), area.y(), pw, area.height());
-                let divider = Rect::new(area.x() + pw, area.y(), DIVIDER, area.height());
+                let divider = Rect::new(area.x() + pw, area.y(), divider_t, area.height());
                 let secondary = Rect::new(
                     divider.right(),
                     area.y(),
@@ -144,10 +167,11 @@ impl SplitLayout {
                 (primary, secondary, divider)
             }
             SplitOrientation::Stacked => {
-                let avail = (area.height() - DIVIDER).max(0.0);
-                let ph = (avail * self.ratio()).round();
+                let divider_t = DIVIDER.min(area.height());
+                let avail = (area.height() - divider_t).max(0.0);
+                let ph = (avail * self.ratio()).round().clamp(0.0, avail);
                 let primary = Rect::new(area.x(), area.y(), area.width(), ph);
-                let divider = Rect::new(area.x(), area.y() + ph, area.width(), DIVIDER);
+                let divider = Rect::new(area.x(), area.y() + ph, area.width(), divider_t);
                 let secondary = Rect::new(
                     area.x(),
                     divider.bottom(),
@@ -172,7 +196,14 @@ impl SplitLayout {
     }
 
     pub fn divider_contains(&self, area: Rect, pt: Point) -> bool {
-        // Widen the hit target a little beyond the painted divider.
+        if !pt.x.is_finite() || !pt.y.is_finite() {
+            return false;
+        }
+        // Never claim hits outside the area, however wide
+        // the hit target is widened.
+        if pt.x < area.x() || pt.x >= area.right() || pt.y < area.y() || pt.y >= area.bottom() {
+            return false;
+        }
         let (_, _, d) = self.rects(area);
         let hit = match self.orientation {
             SplitOrientation::SideBySide => {
@@ -183,8 +214,19 @@ impl SplitLayout {
         hit.contains(pt)
     }
 
-    /// Drag the divider to `pt`; ratio clamps so neither pane vanishes.
+    /// Drag the divider to `pt`; ratio clamps so neither pane
+    /// vanishes. An invalid (non-finite) drag is a no-op
+    /// preserving the ratio, not a silent reset to 0.5.
     pub fn drag_to(&mut self, area: Rect, pt: Point) {
+        if !pt.x.is_finite()
+            || !pt.y.is_finite()
+            || !area.x().is_finite()
+            || !area.y().is_finite()
+            || !area.width().is_finite()
+            || !area.height().is_finite()
+        {
+            return;
+        }
         let frac = match self.orientation {
             SplitOrientation::SideBySide => {
                 if area.width() <= DIVIDER {
@@ -199,11 +241,19 @@ impl SplitLayout {
                 (pt.y - area.y() - DIVIDER / 2.0) / (area.height() - DIVIDER)
             }
         };
-        self.set_ratio(frac);
+        if frac.is_finite() {
+            self.set_ratio(frac);
+        }
     }
 
     /// Keyboard resize: move the divider by a fraction of the axis.
     pub fn resize_by(&mut self, delta: f32) {
+        // NaN preserves the ratio (like drag_to); infinities
+        // clamp to the ends. set_ratio's non-finite -> 0.5
+        // reset silently undid the user's split (proof 20).
+        if delta.is_nan() {
+            return;
+        }
         self.set_ratio(self.ratio() + delta);
     }
 
@@ -298,10 +348,13 @@ mod tests {
         let mut l = SplitLayout::new(SplitOrientation::SideBySide);
         l.set_ratio(f32::NAN);
         assert_eq!(l.ratio(), 0.5);
+        // Infinities clamp to the ends and a NaN resize
+        // preserves the ratio (proof 20 supersedes the
+        // reset-to-0.5 pin).
         l.set_ratio(f32::INFINITY);
-        assert_eq!(l.ratio(), 0.5);
+        assert_eq!(l.ratio(), MAX_RATIO);
         l.resize_by(f32::NAN);
-        assert_eq!(l.ratio(), 0.5);
+        assert_eq!(l.ratio(), MAX_RATIO);
         // Even a directly-written corrupt field reads sanitised.
         l.ratio = f32::NAN;
         let (p, s, _) = l.rects(area());

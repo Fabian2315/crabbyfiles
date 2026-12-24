@@ -486,6 +486,39 @@ mod tests {
             "zero-alpha attempt flood painted"
         );
         assert_eq!(canvas.pixels, before, "refused stroke mutated canvas");
+        // Paint-then-flood: a painting prefix followed by a
+        // zero-alpha attempt flood over budget must also
+        // refuse whole — the prefix stamps are only planned,
+        // never laid, when the attempt budget trips.
+        let mut points: Vec<StrokePoint> = vec![
+            StrokePoint {
+                x: 0.0,
+                y: 32.0,
+                pressure: 1.0,
+                dt_ms: 16.0,
+            },
+            StrokePoint {
+                x: 64.0,
+                y: 32.0,
+                pressure: 1.0,
+                dt_ms: 16.0,
+            },
+        ];
+        points.extend((0..10_000).map(|i| StrokePoint {
+            x: if i % 2 == 0 { 0.0 } else { 64.0 },
+            y: 32.0,
+            pressure: 0.0,
+            dt_ms: 16.0,
+        }));
+        assert_eq!(
+            stroke_dynamic(&mut canvas, &points, 0xff00_0000, dynamics),
+            0,
+            "paint-then-flood stroke was not refused whole"
+        );
+        assert_eq!(
+            canvas.pixels, before,
+            "paint-then-flood refusal mutated canvas"
+        );
         // A transparent colour paints nothing, promptly.
         let dot = [StrokePoint {
             x: 32.0,

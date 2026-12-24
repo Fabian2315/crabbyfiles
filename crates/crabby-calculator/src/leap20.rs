@@ -44,10 +44,21 @@ pub const MAX_KRYLOV_DIM: usize = 128;
 pub const MAX_KRYLOV_STEPS: usize = 128;
 pub const MAX_GMRES_ITERATIONS: usize = 4_096;
 pub const MAX_MATCHING_SIZE: usize = 512;
+/// Combined voting/matching work budget (ballots x
+/// candidates^2 comparisons, Floyd-Warshall cells, proposal
+/// scans), in the same units as the automaton budget.
+const MAX_VOTING_WORK: u128 = 64_000_000;
 pub const MAX_KEMENY_CANDIDATES: usize = 8;
 pub const MAX_AUTOMATON_STATES: usize = 2_048;
 pub const MAX_REGEX_PATTERN: usize = 1_024;
 pub const MAX_AUTOMATON_TEXT: usize = 100_000;
+/// Total NFA edges (symbol + epsilon). States/alphabet
+/// caps alone admit a forged NFA with millions of
+/// duplicate edges in one cell, rescanned per character.
+pub const MAX_AUTOMATON_EDGES: usize = 65_536;
+/// Combined automaton work budget (edge visits /
+/// length x states x alphabet DP cells).
+pub const MAX_AUTOMATON_WORK: u128 = 64_000_000;
 pub const MAX_QUBITS: usize = 12;
 pub const MAX_MEASUREMENT_SHOTS: usize = 1_000_000;
 
@@ -82,7 +93,14 @@ fn dot(x: &[f64], y: &[f64]) -> f64 {
 }
 
 fn norm(x: &[f64]) -> f64 {
-    dot(x, x).sqrt()
+    // Max-scaled: dot(x, x) underflowed to 0 at 1e-310
+    // (GMRES reported x = 0 converged) and overflowed at
+    // 1e200.
+    let m = x.iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
+    if m == 0.0 || !m.is_finite() {
+        return m;
+    }
+    m * x.iter().map(|v| (v / m) * (v / m)).sum::<f64>().sqrt()
 }
 
 /// Lanczos log-gamma for positive arguments (reflection below
@@ -220,18 +238,39 @@ pub fn legendre_p_and_deriv(n: usize, x: f64) -> Option<(f64, f64)> {
     if n == 0 {
         return Some((1.0, 0.0));
     }
-    let pn = legendre_p(n, x)?;
     let nf = n as f64;
-    let deriv = if x == 1.0 {
-        nf * (nf + 1.0) / 2.0
-    } else if x == -1.0 {
+    if x == 1.0 {
+        return Some((1.0, nf * (nf + 1.0) / 2.0));
+    }
+    if x == -1.0 {
+        let pn = if n % 2 == 0 { 1.0 } else { -1.0 };
         let s = if n % 2 == 0 { -1.0 } else { 1.0 };
-        s * nf * (nf + 1.0) / 2.0
-    } else {
-        let pm1 = legendre_p(n - 1, x)?;
-        nf * (pm1 - x * pn) / (1.0 - x * x)
-    };
-    (fin(pn) && fin(deriv)).then_some((pn, deriv))
+        return Some((pn, s * nf * (nf + 1.0) / 2.0));
+    }
+    // Coupled recurrence for (P_k, P_k'): differentiating
+    // k P_k = (2k-1) x P_{k-1} - (k-1) P_{k-2} gives
+    // k P_k' = (2k-1)(P_{k-1} + x P_{k-1}') - (k-1) P_{k-2}'.
+    // The closed form n(P_{n-1} - x P_n)/(1 - x^2) cancelled
+    // in both factors near x = +-1 (P10' at 1-1e-12 read
+    // 54.9972 for 55.0, proof20).
+    let (mut p0, mut d0) = (1.0, 0.0);
+    let (mut p1, mut d1) = (x, 1.0);
+    if n == 1 {
+        return Some((p1, d1));
+    }
+    for k in 2..=n {
+        let k = k as f64;
+        let p = ((2.0 * k - 1.0) * x * p1 - (k - 1.0) * p0) / k;
+        let d = ((2.0 * k - 1.0) * (p1 + x * d1) - (k - 1.0) * d0) / k;
+        if !fin(p) || !fin(d) {
+            return None;
+        }
+        p0 = p1;
+        d0 = d1;
+        p1 = p;
+        d1 = d;
+    }
+    (fin(p1) && fin(d1)).then_some((p1, d1))
 }
 
 /// Associated Legendre function `P_l^m(x)` including the
@@ -279,23 +318,58 @@ pub fn spherical_harmonic(l: usize, m: i32, theta: f64, phi: f64) -> Option<Comp
     if am > l {
         return None;
     }
-    // log-factorial ratio for the normalisation.
-    let ln_ratio: f64 = ((l - am + 1)..=(l + am)).map(|k| (k as f64).ln()).sum();
-    let norm = ((2 * l + 1) as f64 / (4.0 * std::f64::consts::PI) * (-ln_ratio).exp()).sqrt();
-    let p = associated_legendre(l, am, theta.cos())?;
-    let amp = norm * p;
+    // Normalised recurrence: amp = N(l, am) * P_l^am(cos
+    // theta) with N the spherical-harmonic normalisation.
+    // Forming N and P separately under/overflows at high
+    // degree (Y_90^90 came out 0); the normalised values
+    // stay O(1) throughout.
+    let x = theta.cos();
+    // sin(theta) directly: recovering it from cos(theta)
+    // lost theta^2 to rounding (Y_1^1 at theta = 1e-8
+    // read -0.0). theta in [0, pi] is validated above.
+    let somx2 = theta.sin();
+    let mut amp = 1.0 / (4.0 * std::f64::consts::PI).sqrt();
+    for mm in 1..=am {
+        amp *= -somx2 * ((2 * mm + 1) as f64 / (2 * mm) as f64).sqrt();
+    }
+    if l > am {
+        let mf = am as f64;
+        let mut prev2 = amp;
+        // l = am + 1 step.
+        let ll = (am + 1) as f64;
+        let mut prev1 = ((4.0 * ll * ll - 1.0) / (ll * ll - mf * mf)).sqrt() * x * prev2;
+        if l == am + 1 {
+            amp = prev1;
+        } else {
+            for ll in (am + 2)..=l {
+                let llf = ll as f64;
+                let a_coef = ((4.0 * llf * llf - 1.0) / (llf * llf - mf * mf)).sqrt();
+                let b_coef = (((2.0 * llf + 1.0) / (2.0 * llf - 3.0))
+                    * ((llf + mf - 1.0) * (llf - mf - 1.0) / ((llf - mf) * (llf + mf))))
+                    .sqrt();
+                let cur = a_coef * x * prev1 - b_coef * prev2;
+                prev2 = prev1;
+                prev1 = cur;
+            }
+            amp = prev1;
+        }
+    }
+    if !fin(amp) {
+        return None;
+    }
+    let phase = am as f64 * phi;
     if m >= 0 {
         let v = Complex {
-            re: amp * (am as f64 * phi).cos(),
-            im: amp * (am as f64 * phi).sin(),
+            re: amp * phase.cos(),
+            im: amp * phase.sin(),
         };
         (fin(v.re) && fin(v.im)).then_some(v)
     } else {
         // Y_l^{-m} = (-1)^m conj(Y_l^m).
         let s = if am % 2 == 0 { 1.0 } else { -1.0 };
         let v = Complex {
-            re: s * amp * (am as f64 * phi).cos(),
-            im: -s * amp * (am as f64 * phi).sin(),
+            re: s * amp * phase.cos(),
+            im: -s * amp * phase.sin(),
         };
         (fin(v.re) && fin(v.im)).then_some(v)
     }
@@ -384,18 +458,26 @@ pub fn jacobi_p(n: usize, alpha: f64, beta: f64, x: f64) -> Option<f64> {
     if n == 0 {
         return Some(1.0);
     }
+    // Shifted variables u = alpha+1, v = beta+1 (exact by
+    // Sterbenz when alpha, beta are near -1, where they are
+    // tiny): forming alpha+beta, k+alpha-1 etc. directly
+    // rounded the small quantities alpha+1, beta+1 and
+    // alpha+beta+2 away (proof20). With s2 = u+v =
+    // alpha+beta+2 every recurrence coefficient is a sum of
+    // a non-negative integer and u, v or s2.
+    let (u, v) = (alpha + 1.0, beta + 1.0);
+    let s2 = u + v;
     let mut p0 = 1.0;
-    let mut p1 = 0.5 * ((alpha - beta) + (alpha + beta + 2.0) * x);
+    let mut p1 = 0.5 * ((u - v) + s2 * x);
     if n == 1 {
         return fin(p1).then_some(p1);
     }
     for k in 2..=n {
         let k = k as f64;
-        let s = alpha + beta;
-        let a1 = 2.0 * k * (k + s) * (2.0 * k + s - 2.0);
-        let a2 = (2.0 * k + s - 1.0) * (alpha * alpha - beta * beta);
-        let a3 = (2.0 * k + s - 2.0) * (2.0 * k + s - 1.0) * (2.0 * k + s);
-        let a4 = 2.0 * (k + alpha - 1.0) * (k + beta - 1.0) * (2.0 * k + s);
+        let a1 = 2.0 * k * (k - 2.0 + s2) * (2.0 * k - 4.0 + s2);
+        let a2 = (2.0 * k - 3.0 + s2) * (u - v) * (s2 - 2.0);
+        let a3 = (2.0 * k - 4.0 + s2) * (2.0 * k - 3.0 + s2) * (2.0 * k - 2.0 + s2);
+        let a4 = 2.0 * (k - 2.0 + u) * (k - 2.0 + v) * (2.0 * k - 2.0 + s2);
         if a1 == 0.0 {
             return None;
         }
@@ -604,19 +686,41 @@ pub fn legendre_series_eval(coeffs: &[f64], x: f64) -> Option<f64> {
     {
         return None;
     }
-    let n = coeffs.len() - 1;
+    // Prescale coefficients by a power of two: Clenshaw
+    // intermediates overflowed under cancellation
+    // ([1.7e308, -1.7e308, 1.7e308] at x = 1 sums to
+    // 1.7e308, but 1.5*1.7e308 = inf refused it).
+    let scale = coeffs.iter().fold(0.0f64, |m, c| m.max(c.abs()));
+    if scale == 0.0 {
+        return Some(0.0);
+    }
+    let e = scale.log2().floor() as i32;
+    let scaled: Vec<f64> = coeffs
+        .iter()
+        .map(|c| {
+            crate::numeric::ScaledFloat::from_f64(*c)
+                .shifted(-(e as i64))
+                .to_f64()
+        })
+        .collect::<Option<Vec<f64>>>()?;
+    let n = scaled.len() - 1;
     let (mut b1, mut b2) = (0.0, 0.0);
     for k in (1..=n).rev() {
         let kf = k as f64;
-        let b = (2.0 * kf + 1.0) / (kf + 1.0) * x * b1 - (kf + 1.0) / (kf + 2.0) * b2 + coeffs[k];
+        let b = (2.0 * kf + 1.0) / (kf + 1.0) * x * b1 - (kf + 1.0) / (kf + 2.0) * b2 + scaled[k];
         if !fin(b) {
             return None;
         }
         b2 = b1;
         b1 = b;
     }
-    let v = coeffs[0] + x * b1 - 0.5 * b2;
-    fin(v).then_some(v)
+    let v = scaled[0] + x * b1 - 0.5 * b2;
+    if !fin(v) {
+        return None;
+    }
+    crate::numeric::ScaledFloat::from_f64(v)
+        .shifted(e as i64)
+        .to_f64()
 }
 
 // ----------------------------------------------------------------
@@ -669,12 +773,21 @@ pub fn arnoldi(a: &[Vec<f64>], b: &[f64], steps: usize) -> Option<ArnoldiResult>
             return None;
         }
         done = j + 1;
-        if wn <= 1e-13 * (1.0 + norm(&mat_vec(a, &v[j]))) {
-            breakdown = true;
+        if wn <= 1e-13 * norm(&mat_vec(a, &v[j])) {
+            // Invariant subspace. Breakdown even on the
+            // final requested step when the subspace is
+            // proper (done < n): no new basis vector
+            // exists, so reporting completion left h with
+            // more rows than the basis has vectors. When
+            // done == n the whole space is spanned and
+            // this is ordinary completion.
+            breakdown = done < n;
             break;
         }
         h[j + 1][j] = wn;
-        v.push(w.iter().map(|x| x / wn).collect());
+        if wn > 0.0 {
+            v.push(w.iter().map(|x| x / wn).collect());
+        }
     }
     let rows = if breakdown { done } else { done + 1 };
     h.truncate(rows);
@@ -706,7 +819,7 @@ pub fn lanczos(a: &[Vec<f64>], b: &[f64], steps: usize) -> Option<LanczosResult>
     let scale = a.iter().flatten().fold(0.0_f64, |m, x| m.max(x.abs()));
     for i in 0..n {
         for j in (i + 1)..n {
-            if (a[i][j] - a[j][i]).abs() > 1e-9 * (1.0 + scale) {
+            if (a[i][j] - a[j][i]).abs() > 1e-9 * scale {
                 return None;
             }
         }
@@ -740,8 +853,8 @@ pub fn lanczos(a: &[Vec<f64>], b: &[f64], steps: usize) -> Option<LanczosResult>
         if !fin(wn) || !fin(aj) {
             return None;
         }
-        if wn <= 1e-13 * (1.0 + scale) || j + 1 == steps {
-            breakdown = wn <= 1e-13 * (1.0 + scale);
+        if wn <= 1e-13 * scale || j + 1 == steps {
+            breakdown = wn <= 1e-13 * scale;
             if !breakdown {
                 beta.push(wn);
             }
@@ -929,7 +1042,10 @@ pub fn gmres(
         // is invariant and the residual cannot be reduced here.
         let mut y = vec![0.0; steps];
         for j in (0..steps).rev() {
-            if h[j][j].abs() <= 1e-300 {
+            // Exact zero pivot only: an absolute 1e-300
+            // threshold refused tiny-scale systems whose
+            // pivot is legitimately 1e-310.
+            if h[j][j] == 0.0 {
                 return Some(GmresResult {
                     x,
                     residual_norm: rn,
@@ -949,7 +1065,7 @@ pub fn gmres(
             }
         }
         total += steps;
-        if arn.breakdown && steps < m {
+        if arn.breakdown {
             // Invariant subspace reached; one more residual check
             // at the top of the loop decides convergence, then
             // further restarts cannot help.
@@ -998,13 +1114,49 @@ fn cx_sqrt(p: Cx) -> Cx {
 /// shift from the trailing 2x2 block, Givens rotations,
 pub fn nonsymmetric_eigenvalues(a: &[Vec<f64>]) -> Option<Vec<Complex>> {
     let n = square_matrix(a)?;
+    // Prescale by a power of two at extreme entry scale:
+    // det/disc products underflowed at 1e-300 (shift read
+    // 0, QR never deflated) and overflow at 1e300.
+    // Eigenvalues scale linearly with the matrix.
+    let entry_scale = a.iter().flatten().fold(0.0_f64, |s, x| s.max(x.abs()));
+    if entry_scale > 0.0 && !(1e-100..=1e100).contains(&entry_scale) {
+        let e = entry_scale.log2().floor() as i64;
+        let scaled: Vec<Vec<f64>> = a
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|x| {
+                        crate::numeric::ScaledFloat::from_f64(*x)
+                            .shifted(-e)
+                            .to_f64()
+                    })
+                    .collect::<Option<Vec<f64>>>()
+            })
+            .collect::<Option<Vec<Vec<f64>>>>()?;
+        let vals = nonsymmetric_eigenvalues(&scaled)?;
+        return vals
+            .iter()
+            .map(|z| {
+                Some(Complex {
+                    re: crate::numeric::ScaledFloat::from_f64(z.re)
+                        .shifted(e)
+                        .to_f64()?,
+                    im: crate::numeric::ScaledFloat::from_f64(z.im)
+                        .shifted(e)
+                        .to_f64()?,
+                })
+            })
+            .collect();
+    }
     let (h, _) = hessenberg_reduction(a)?;
     let mut m: Vec<Vec<Cx>> = h
         .iter()
         .map(|row| row.iter().map(|x| (*x, 0.0)).collect())
         .collect();
     let scale = a.iter().flatten().fold(0.0_f64, |s, x| s.max(x.abs()));
-    let eps = 1e-13 * (1.0 + scale);
+    // No absolute floor: 1e-13 * (1 + scale) deflated a
+    // +/-1e-300 spectrum to [0, 0].
+    let eps = 1e-13 * scale;
     let mut active = n;
     let mut budget = 200 * n + 200;
     while active > 1 {
@@ -1060,7 +1212,9 @@ pub fn nonsymmetric_eigenvalues(a: &[Vec<f64>]) -> Option<Vec<Complex>> {
         let mut rotations: Vec<(Cx, Cx)> = Vec::new();
         for j in lo..active - 1 {
             let (x, y) = (m[j][j], m[j + 1][j]);
-            let rho = (cx_abs(x).powi(2) + cx_abs(y).powi(2)).sqrt();
+            // hypot: squared magnitudes underflowed at
+            // 1e-300 scale, stalling QR to budget refusal.
+            let rho = cx_abs(x).hypot(cx_abs(y));
             if rho == 0.0 {
                 rotations.push(((1.0, 0.0), (0.0, 0.0)));
                 continue;
@@ -1252,6 +1406,12 @@ pub fn hospital_residents(
     }
     validate_preferences(resident_prefs, nh)?;
     validate_preferences(hospital_prefs, nr)?;
+    // Each proposal scans the hospital's held list to find
+    // the worst resident: proposals x held worst case.
+    let max_held = capacities.iter().copied().max().unwrap_or(0).min(nr);
+    if nr as u128 * nh as u128 * max_held.max(1) as u128 > MAX_VOTING_WORK {
+        return None;
+    }
     let h_rank = rank_table(hospital_prefs, nr);
     let mut next_proposal = vec![0usize; nr];
     let mut held: Vec<Vec<usize>> = vec![Vec::new(); nh];
@@ -1315,6 +1475,11 @@ pub fn borda_scores(ballots: &[Vec<usize>], candidates: usize) -> Option<Vec<u64
 /// `i` above `j`.
 pub fn pairwise_wins(ballots: &[Vec<usize>], candidates: usize) -> Option<Vec<Vec<u64>>> {
     validate_ballots(ballots, candidates)?;
+    // ballots x candidates^2 inner comparisons: 512x512 at
+    // the caps is 1.3e8, past the combined work budget.
+    if ballots.len() as u128 * (candidates as u128).pow(2) > MAX_VOTING_WORK {
+        return None;
+    }
     let ranks = rank_table(ballots, candidates);
     let mut wins = vec![vec![0u64; candidates]; candidates];
     for rank in &ranks {
@@ -1345,6 +1510,10 @@ pub fn condorcet_winner(ballots: &[Vec<usize>], candidates: usize) -> Option<Opt
 /// strengths by widest-path Floyd–Warshall over pairwise
 /// margins; ties broken by candidate index for determinism.
 pub fn schulze_ranking(ballots: &[Vec<usize>], candidates: usize) -> Option<Vec<usize>> {
+    // Floyd-Warshall is candidates^3 even for one ballot.
+    if (candidates as u128).pow(3) > MAX_VOTING_WORK {
+        return None;
+    }
     let wins = pairwise_wins(ballots, candidates)?;
     let mut p = vec![vec![0i64; candidates]; candidates];
     for i in 0..candidates {
@@ -1378,6 +1547,11 @@ pub fn schulze_ranking(ballots: &[Vec<usize>], candidates: usize) -> Option<Vec<
 /// still standing (ties: highest index eliminated first,
 pub fn instant_runoff(ballots: &[Vec<usize>], candidates: usize) -> Option<(usize, Vec<usize>)> {
     validate_ballots(ballots, candidates)?;
+    // Each round rescans every ballot for its first standing
+    // candidate: rounds x ballots x candidates worst case.
+    if candidates as u128 * ballots.len() as u128 * candidates as u128 > MAX_VOTING_WORK {
+        return None;
+    }
     let mut alive = vec![true; candidates];
     let mut eliminated = Vec::new();
     loop {
@@ -1505,43 +1679,76 @@ pub fn apportion(votes: &[u64], seats: usize, method: ApportionmentMethod) -> Op
         }
         return Some(alloc);
     }
-    // Priority of party with `s` seats for its next seat.
-    // Compared in f64; votes are u64 but priorities only need
-    // ordering, and exact ties in the classical examples are
-    // broken by index.
-    let priority = |v: u64, s: usize| -> f64 {
-        if v == 0 {
-            return -1.0;
+    // Exact priority comparison for the next seat. f64
+    // priorities merge distinct vote counts past 2^53 and
+    // make every Adams/Huntington-Hill first seat an
+    // infinite tie broken by index instead of votes.
+    // Returns Greater when party i should take the seat
+    // before party j.
+    fn cmp_priority(
+        method: ApportionmentMethod,
+        vi: u64,
+        si: usize,
+        vj: u64,
+        sj: usize,
+    ) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (vi == 0, vj == 0) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            (false, false) => {}
         }
-        let v = v as f64;
+        let infinite = |s: usize| {
+            s == 0
+                && matches!(
+                    method,
+                    ApportionmentMethod::Adams | ApportionmentMethod::HuntingtonHill
+                )
+        };
+        match (infinite(si), infinite(sj)) {
+            (true, true) => return vi.cmp(&vj),
+            (true, false) => return Ordering::Greater,
+            (false, true) => return Ordering::Less,
+            (false, false) => {}
+        }
         match method {
-            ApportionmentMethod::Jefferson => v / (s + 1) as f64,
-            ApportionmentMethod::Webster => v / (2 * s + 1) as f64,
-            ApportionmentMethod::HuntingtonHill => {
-                if s == 0 {
-                    f64::INFINITY
-                } else {
-                    v / ((s * (s + 1)) as f64).sqrt()
-                }
+            ApportionmentMethod::Jefferson => {
+                (vi as u128 * (sj + 1) as u128).cmp(&(vj as u128 * (si + 1) as u128))
             }
-            ApportionmentMethod::Adams => {
-                if s == 0 {
-                    f64::INFINITY
-                } else {
-                    v / s as f64
+            ApportionmentMethod::Webster => {
+                (vi as u128 * (2 * sj + 1) as u128).cmp(&(vj as u128 * (2 * si + 1) as u128))
+            }
+            ApportionmentMethod::Adams => (vi as u128 * sj as u128).cmp(&(vj as u128 * si as u128)),
+            ApportionmentMethod::HuntingtonHill => {
+                // vi/sqrt(si(si+1)) vs vj/sqrt(sj(sj+1)),
+                // squared and cross-multiplied in 256 bits:
+                // vi^2 * sj(sj+1) vs vj^2 * si(si+1).
+                fn square_times(v: u64, k: u64) -> [u64; 4] {
+                    let sq = v as u128 * v as u128;
+                    let lo = (sq as u64) as u128 * k as u128;
+                    let hi = (sq >> 64) * k as u128 + (lo >> 64);
+                    [lo as u64, hi as u64, (hi >> 64) as u64, 0]
                 }
+                let lhs = square_times(vi, (sj * (sj + 1)) as u64);
+                let rhs = square_times(vj, (si * (si + 1)) as u64);
+                lhs.iter().rev().cmp(rhs.iter().rev())
             }
             ApportionmentMethod::Hamilton => unreachable!(),
         }
-    };
+    }
     let mut alloc = vec![0usize; parties];
     for _ in 0..seats {
         let mut best: Option<usize> = None;
-        let mut best_p = f64::NEG_INFINITY;
         for i in 0..parties {
-            let p = priority(votes[i], alloc[i]);
-            if p > best_p {
-                best_p = p;
+            let better = match best {
+                None => true,
+                Some(b) => {
+                    cmp_priority(method, votes[i], alloc[i], votes[b], alloc[b])
+                        == std::cmp::Ordering::Greater
+                }
+            };
+            if better {
                 best = Some(i);
             }
         }
@@ -1599,7 +1806,7 @@ impl Dfa {
 /// DFA or over-long text.
 pub fn dfa_accepts(dfa: &Dfa, text: &str) -> Option<bool> {
     dfa.validate()?;
-    if text.chars().count() > MAX_AUTOMATON_TEXT {
+    if text.chars().take(MAX_AUTOMATON_TEXT + 1).count() > MAX_AUTOMATON_TEXT {
         return None;
     }
     let mut state = dfa.start;
@@ -1624,7 +1831,44 @@ pub fn dfa_complete(dfa: &Dfa) -> Option<Dfa> {
         return Some(dfa.clone());
     }
     if n + 1 > MAX_AUTOMATON_STATES {
-        return None;
+        // Prune unreachable states first: a machine at the
+        // state cap whose reachable part is tiny (the rest
+        // unreachable) was refused a sink it easily fits
+        // after pruning. Language is unchanged.
+        let mut reachable = vec![false; n];
+        let mut stack = vec![dfa.start];
+        reachable[dfa.start] = true;
+        while let Some(state) = stack.pop() {
+            for t in dfa.transitions[state].iter().flatten() {
+                if !reachable[*t] {
+                    reachable[*t] = true;
+                    stack.push(*t);
+                }
+            }
+        }
+        let kept: Vec<usize> = (0..n).filter(|&state| reachable[state]).collect();
+        if kept.len() + 1 > MAX_AUTOMATON_STATES {
+            return None;
+        }
+        let mut remap = vec![usize::MAX; n];
+        for (new, &old) in kept.iter().enumerate() {
+            remap[old] = new;
+        }
+        let pruned = Dfa {
+            alphabet: dfa.alphabet.clone(),
+            transitions: kept
+                .iter()
+                .map(|&state| {
+                    dfa.transitions[state]
+                        .iter()
+                        .map(|t| t.map(|t| remap[t]))
+                        .collect()
+                })
+                .collect(),
+            start: remap[dfa.start],
+            accept: kept.iter().map(|&state| dfa.accept[state]).collect(),
+        };
+        return dfa_complete(&pruned);
     }
     let sink = n;
     let mut transitions: Vec<Vec<Option<usize>>> = dfa
@@ -1737,9 +1981,18 @@ pub fn dfa_minimize(dfa: &Dfa) -> Option<Dfa> {
             }
         }
     }
-    // Partition refinement over reachable states.
+    // Partition refinement over reachable states. Moore's
+    // algorithm can split one state per round (a chain DFA),
+    // so charge each round's signature work against the
+    // automaton budget and refuse rather than grind through
+    // ~n rounds of n x width signatures.
     let mut block: Vec<usize> = (0..n).map(|s| if full.accept[s] { 1 } else { 0 }).collect();
+    let mut work: u128 = 0;
     loop {
+        work += n as u128 * width as u128;
+        if work > MAX_AUTOMATON_WORK {
+            return None;
+        }
         let mut signatures: BTreeMap<(bool, Vec<usize>), usize> = BTreeMap::new();
         let mut next_block = vec![0usize; n];
         for s in 0..n {
@@ -1809,9 +2062,46 @@ pub fn dfa_minimize(dfa: &Dfa) -> Option<Dfa> {
 /// Language equivalence of two DFAs (shared alphabet), by
 /// searching the product for a distinguishing pair.
 pub fn dfa_equivalent(a: &Dfa, b: &Dfa) -> Option<bool> {
-    let diff = dfa_difference(a, b)?;
-    let diff2 = dfa_difference(b, a)?;
-    Some(dfa_is_empty(&diff)? && dfa_is_empty(&diff2)?)
+    a.validate()?;
+    b.validate()?;
+    if a.alphabet != b.alphabet {
+        return None;
+    }
+    // BFS over state pairs searching for an accept mismatch,
+    // instead of materialising both difference machines:
+    // the product-output state cap refused pairs whose
+    // languages differ on the empty string (2048- vs
+    // 2047-state cycles, product period ~4.2M). Missing
+    // transitions are a shared rejecting sink (`None`).
+    // Only exhausting the work budget without a mismatch is
+    // an honest refusal.
+    let width = a.alphabet.len();
+    let step = |dfa: &Dfa, state: Option<usize>, sym: usize| -> Option<usize> {
+        state.and_then(|state| dfa.transitions[state][sym])
+    };
+    let accepts =
+        |dfa: &Dfa, state: Option<usize>| -> bool { state.is_some_and(|state| dfa.accept[state]) };
+    let mut seen: BTreeSet<(Option<usize>, Option<usize>)> = BTreeSet::new();
+    let mut queue: VecDeque<(Option<usize>, Option<usize>)> = VecDeque::new();
+    seen.insert((Some(a.start), Some(b.start)));
+    queue.push_back((Some(a.start), Some(b.start)));
+    let mut work: u128 = 0;
+    while let Some((sa, sb)) = queue.pop_front() {
+        if accepts(a, sa) != accepts(b, sb) {
+            return Some(false);
+        }
+        work += width as u128;
+        if work > MAX_AUTOMATON_WORK {
+            return None;
+        }
+        for sym in 0..width {
+            let pair = (step(a, sa, sym), step(b, sb, sym));
+            if seen.insert(pair) {
+                queue.push_back(pair);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// Is the language empty (no accepting state reachable)?
@@ -1872,18 +2162,30 @@ pub fn dfa_shortest_accepted(dfa: &Dfa) -> Option<Option<String>> {
 /// from the start on a path that can still reach acceptance.
 pub fn dfa_language_finite(dfa: &Dfa) -> Option<bool> {
     let n = dfa.validate()?;
-    // States that can reach acceptance (reverse BFS).
-    let mut can_accept = dfa.accept.clone();
-    loop {
-        let mut changed = false;
-        for s in 0..n {
-            if !can_accept[s] && dfa.transitions[s].iter().flatten().any(|&t| can_accept[t]) {
-                can_accept[s] = true;
-                changed = true;
+    // Reverse adjacency, built once: the previous fixpoint
+    // rescanned every state x symbol per pass and propagated
+    // one state per pass on a chain (~n^2 x width checks),
+    // and Kahn pruning rescanned all predecessors per state.
+    let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (s, row) in dfa.transitions.iter().enumerate() {
+        for t in row.iter().flatten() {
+            // One entry per (predecessor, state) pair however
+            // many symbols realise the edge; Kahn pruning
+            // subtracts the symbol count itself.
+            if predecessors[*t].last() != Some(&s) {
+                predecessors[*t].push(s);
             }
         }
-        if !changed {
-            break;
+    }
+    // States that can reach acceptance (reverse BFS).
+    let mut can_accept = dfa.accept.clone();
+    let mut stack: Vec<usize> = (0..n).filter(|&s| can_accept[s]).collect();
+    while let Some(s) = stack.pop() {
+        for &pred in &predecessors[s] {
+            if !can_accept[pred] {
+                can_accept[pred] = true;
+                stack.push(pred);
+            }
         }
     }
     // Reachable-from-start states on accepting paths; a cycle
@@ -1917,15 +2219,17 @@ pub fn dfa_language_finite(dfa: &Dfa) -> Option<bool> {
     let mut pruned = vec![false; n];
     while let Some(s) = queue.pop_front() {
         pruned[s] = true;
-        for p in 0..n {
-            if relevant[p] && !pruned[p] && dfa.transitions[p].iter().flatten().any(|&t| t == s) {
-                out_degree[p] -= dfa.transitions[p]
+        for &pred in &predecessors[s] {
+            if relevant[pred] && !pruned[pred] {
+                // Each predecessor edge into s was counted in
+                // out_degree[pred] once per symbol.
+                out_degree[pred] -= dfa.transitions[pred]
                     .iter()
                     .flatten()
                     .filter(|&&t| t == s)
                     .count();
-                if out_degree[p] == 0 {
-                    queue.push_back(p);
+                if out_degree[pred] == 0 {
+                    queue.push_back(pred);
                 }
             }
         }
@@ -1940,24 +2244,66 @@ pub fn dfa_count_accepted(dfa: &Dfa, length: usize) -> Option<u128> {
     if length > 100_000 {
         return None;
     }
-    let mut counts = vec![0u128; n];
-    counts[dfa.start] = 1;
+    if length as u128 * n as u128 * dfa.alphabet.len() as u128 > MAX_AUTOMATON_WORK {
+        return None;
+    }
+    // Only states that can still reach acceptance contribute;
+    // counting a dead branch too overflowed u128 and refused
+    // representable answers (one accepted string, dead count
+    // 2^k - 1). Counts saturate with an overflow taint that
+    // propagates along transitions: a tainted accepting
+    // total refuses, an untainted one is exact.
+    let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (state, row) in dfa.transitions.iter().enumerate() {
+        for t in row.iter().flatten() {
+            if predecessors[*t].last() != Some(&state) {
+                predecessors[*t].push(state);
+            }
+        }
+    }
+    let mut can_accept = dfa.accept.clone();
+    let mut stack: Vec<usize> = (0..n).filter(|&state| can_accept[state]).collect();
+    while let Some(state) = stack.pop() {
+        for &pred in &predecessors[state] {
+            if !can_accept[pred] {
+                can_accept[pred] = true;
+                stack.push(pred);
+            }
+        }
+    }
+    if !can_accept[dfa.start] {
+        return Some(0);
+    }
+    // (count, tainted) per state.
+    let mut counts: Vec<(u128, bool)> = vec![(0, false); n];
+    counts[dfa.start] = (1, false);
     for _ in 0..length {
-        let mut next = vec![0u128; n];
-        for s in 0..n {
-            if counts[s] == 0 {
+        let mut next: Vec<(u128, bool)> = vec![(0, false); n];
+        for state in 0..n {
+            let (count, tainted) = counts[state];
+            if count == 0 || !can_accept[state] {
                 continue;
             }
-            for t in dfa.transitions[s].iter().flatten() {
-                next[*t] = next[*t].checked_add(counts[s])?;
+            for t in dfa.transitions[state].iter().flatten() {
+                if !can_accept[*t] {
+                    continue;
+                }
+                let entry = &mut next[*t];
+                let (sum, overflow) = entry.0.overflowing_add(count);
+                entry.0 = if overflow { u128::MAX } else { sum };
+                entry.1 = entry.1 || tainted || overflow;
             }
         }
         counts = next;
     }
-    let mut total = 0u128;
-    for s in 0..n {
-        if dfa.accept[s] {
-            total = total.checked_add(counts[s])?;
+    let mut total: u128 = 0;
+    for state in 0..n {
+        if dfa.accept[state] {
+            let (count, tainted) = counts[state];
+            if tainted {
+                return None;
+            }
+            total = total.checked_add(count)?;
         }
     }
     Some(total)
@@ -1992,38 +2338,59 @@ impl Nfa {
         if self.alphabet.iter().any(|c| !seen.insert(*c)) {
             return None;
         }
+        let mut edges = 0usize;
         for (s, row) in self.transitions.iter().enumerate() {
             if row.len() != self.alphabet.len() {
                 return None;
             }
-            if row.iter().flatten().any(|&t| t >= n) || self.epsilon[s].iter().any(|&t| t >= n) {
+            for cell in row {
+                edges += cell.len();
+                if edges > MAX_AUTOMATON_EDGES {
+                    return None;
+                }
+                if cell.iter().any(|&t| t >= n) {
+                    return None;
+                }
+            }
+            edges += self.epsilon[s].len();
+            if edges > MAX_AUTOMATON_EDGES {
+                return None;
+            }
+            if self.epsilon[s].iter().any(|&t| t >= n) {
                 return None;
             }
         }
         Some(n)
     }
 
-    fn epsilon_closure(&self, seeds: &BTreeSet<usize>) -> BTreeSet<usize> {
+    fn epsilon_closure(&self, seeds: &BTreeSet<usize>, work: &mut u128) -> Option<BTreeSet<usize>> {
         let mut closure = seeds.clone();
         let mut stack: Vec<usize> = seeds.iter().copied().collect();
         while let Some(s) = stack.pop() {
+            *work += self.epsilon[s].len() as u128;
+            if *work > MAX_AUTOMATON_WORK {
+                return None;
+            }
             for &t in &self.epsilon[s] {
                 if closure.insert(t) {
                     stack.push(t);
                 }
             }
         }
-        closure
+        Some(closure)
     }
 }
 
 /// Does the epsilon-NFA accept `text` (subset simulation)?
 pub fn nfa_accepts(nfa: &Nfa, text: &str) -> Option<bool> {
     nfa.validate()?;
-    if text.chars().count() > MAX_AUTOMATON_TEXT {
+    if text.chars().take(MAX_AUTOMATON_TEXT + 1).count() > MAX_AUTOMATON_TEXT {
         return None;
     }
-    let mut current = nfa.epsilon_closure(&BTreeSet::from([nfa.start]));
+    // Edge-visit work budget: the edge cap alone still
+    // admits 65k edges rescanned over 100k characters.
+    let mut work: u128 = 0;
+    let mut current = nfa.epsilon_closure(&BTreeSet::from([nfa.start]), &mut work)?;
     for c in text.chars() {
         let idx = match nfa.alphabet.iter().position(|&a| a == c) {
             Some(i) => i,
@@ -2031,12 +2398,16 @@ pub fn nfa_accepts(nfa: &Nfa, text: &str) -> Option<bool> {
         };
         let mut moved = BTreeSet::new();
         for &s in &current {
+            work += nfa.transitions[s][idx].len() as u128;
+            if work > MAX_AUTOMATON_WORK {
+                return None;
+            }
             moved.extend(nfa.transitions[s][idx].iter().copied());
         }
         if moved.is_empty() {
             return Some(false);
         }
-        current = nfa.epsilon_closure(&moved);
+        current = nfa.epsilon_closure(&moved, &mut work)?;
     }
     Some(current.iter().any(|&s| nfa.accept[s]))
 }
@@ -2047,7 +2418,8 @@ pub fn nfa_accepts(nfa: &Nfa, text: &str) -> Option<bool> {
 pub fn nfa_to_dfa(nfa: &Nfa) -> Option<Dfa> {
     nfa.validate()?;
     let width = nfa.alphabet.len();
-    let start_set = nfa.epsilon_closure(&BTreeSet::from([nfa.start]));
+    let mut work: u128 = 0;
+    let start_set = nfa.epsilon_closure(&BTreeSet::from([nfa.start]), &mut work)?;
     let mut ids: BTreeMap<BTreeSet<usize>, usize> = BTreeMap::new();
     let mut sets: Vec<BTreeSet<usize>> = Vec::new();
     let mut queue: VecDeque<BTreeSet<usize>> = VecDeque::new();
@@ -2059,16 +2431,28 @@ pub fn nfa_to_dfa(nfa: &Nfa) -> Option<Dfa> {
         if sets.len() > MAX_AUTOMATON_STATES {
             return None;
         }
+        // Charge the width x |set| cell scans themselves, not
+        // just non-empty cells: empty cells still iterate the
+        // whole subset per symbol, and that scan was uncharged
+        // (269M iterations under a ~1M charge at the caps).
+        work += width as u128 * set.len() as u128;
+        if work > MAX_AUTOMATON_WORK {
+            return None;
+        }
         let mut row = vec![None; width];
         for sym in 0..width {
             let mut moved = BTreeSet::new();
             for &s in &set {
+                work += nfa.transitions[s][sym].len() as u128;
+                if work > MAX_AUTOMATON_WORK {
+                    return None;
+                }
                 moved.extend(nfa.transitions[s][sym].iter().copied());
             }
             if moved.is_empty() {
                 continue;
             }
-            let closure = nfa.epsilon_closure(&moved);
+            let closure = nfa.epsilon_closure(&moved, &mut work)?;
             let id = match ids.get(&closure) {
                 Some(&id) => id,
                 None => {
@@ -2111,15 +2495,22 @@ impl RegexBuilder {
         self.epsilon.push(Vec::new());
         Some(self.transitions.len() - 1)
     }
-    fn symbol(&mut self, c: char) -> usize {
+    fn symbol(&mut self, c: char) -> Option<usize> {
         match self.alphabet.iter().position(|&a| a == c) {
-            Some(i) => i,
+            Some(i) => Some(i),
             None => {
+                // Refuse before growing every transition
+                // row: 1024 distinct literals built a
+                // ~2048x1024 table before validate refused
+                // the oversized alphabet.
+                if self.alphabet.len() >= 256 {
+                    return None;
+                }
                 self.alphabet.push(c);
                 for row in self.transitions.iter_mut() {
                     row.push(Vec::new());
                 }
-                self.alphabet.len() - 1
+                Some(self.alphabet.len() - 1)
             }
         }
     }
@@ -2154,7 +2545,7 @@ impl RegexParser {
         let s = self.builder.new_state()?;
         let t = self.builder.new_state()?;
         for &c in set {
-            let idx = self.builder.symbol(c);
+            let idx = self.builder.symbol(c)?;
             self.builder.transitions[s][idx].push(t);
         }
         Some((s, t))
@@ -2262,6 +2653,12 @@ impl RegexParser {
                         set.extend([' ', '\t', '\n', '\r']);
                         continue;
                     }
+                    // Control escapes mean the same inside a
+                    // class as outside: [\n] is newline, not
+                    // the letter 'n'.
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
                     other => other,
                 }
             } else {
@@ -2272,7 +2669,19 @@ impl RegexParser {
                 && self.chars.get(self.pos + 1).is_some()
             {
                 self.bump(); // '-'
-                let hi = self.bump()?;
+                             // Decode the upper endpoint like the lower:
+                             // taken raw, [\n-\r] widened to
+                             // U+000A..=U+005C plus 'r'.
+                let hi = match self.bump()? {
+                    '\\' => match self.bump()? {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        'd' | 'w' | 's' => return None,
+                        other => other,
+                    },
+                    c => c,
+                };
                 if hi < lo || (hi as u32 - lo as u32) > 256 {
                     return None;
                 }
@@ -2354,7 +2763,7 @@ impl RegexParser {
 /// Thompson construction. Dialect: literals, `.` (printable
 /// ASCII), classes `[a-z]` / `[^...]` (negation over
 pub fn regex_to_nfa(pattern: &str) -> Option<Nfa> {
-    let chars: Vec<char> = pattern.chars().collect();
+    let chars: Vec<char> = pattern.chars().take(MAX_REGEX_PATTERN + 1).collect();
     if chars.len() > MAX_REGEX_PATTERN {
         return None;
     }
@@ -2375,7 +2784,7 @@ pub fn regex_to_nfa(pattern: &str) -> Option<Nfa> {
     if parser.builder.alphabet.is_empty() {
         // Pattern matching only the empty string; give the NFA
         // a dummy alphabet symbol so it stays well-formed.
-        parser.builder.symbol('\0');
+        let _ = parser.builder.symbol('\0');
     }
     let n = parser.builder.transitions.len();
     let mut accept = vec![false; n];
@@ -2401,46 +2810,104 @@ pub fn regex_full_match(pattern: &str, text: &str) -> Option<bool> {
 /// `(start, end)` of the earliest-starting, then longest,
 /// match, or `None` inside `Some` when nothing matches.
 pub fn regex_search(pattern: &str, text: &str) -> Option<Option<(usize, usize)>> {
-    let nfa = regex_to_nfa(pattern)?;
-    let dfa = nfa_to_dfa(&nfa)?;
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let chars: Vec<(usize, char)> = text.char_indices().take(10_001).collect();
     if chars.len() > 10_000 {
         return None;
     }
-    for start in 0..=chars.len() {
-        let mut state = dfa.start;
-        let mut best: Option<usize> = if dfa.accept[state] { Some(start) } else { None };
-        for end in start..chars.len() {
-            let c = chars[end].1;
-            let idx = match dfa.symbol_index(c) {
-                Some(i) => i,
-                None => break,
-            };
-            match dfa.transitions[state][idx] {
-                Some(next) => {
-                    state = next;
-                    if dfa.accept[state] {
-                        best = Some(end + 1);
-                    }
+    let nfa = regex_to_nfa(pattern)?;
+    // Single-pass subset simulation with earliest-start tags
+    // instead of restarting a DFA at every position (which
+    // rescanned the tail per start: quadratic in text length,
+    // times a linear alphabet search per character). Each NFA
+    // state carries the earliest start position that can reach
+    // it; a later start reaching the same state is dominated
+    // (same future, worse leftmost claim). Injecting the start
+    // state at every position explores all starts at once.
+    let symbol_index: BTreeMap<char, usize> = nfa
+        .alphabet
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| (c, i))
+        .collect();
+    let n_states = nfa.transitions.len();
+    let mut work: u128 = 0;
+    // Epsilon closure over tagged states, propagating the
+    // earliest start along epsilon edges.
+    fn close(nfa: &Nfa, tags: &mut [Option<usize>], work: &mut u128) -> Option<()> {
+        let mut stack: Vec<usize> = (0..tags.len()).filter(|&s| tags[s].is_some()).collect();
+        while let Some(s) = stack.pop() {
+            let start = tags[s]?;
+            *work += nfa.epsilon[s].len() as u128;
+            if *work > MAX_AUTOMATON_WORK {
+                return None;
+            }
+            for &t in &nfa.epsilon[s] {
+                if tags[t].is_none_or(|existing| start < existing) {
+                    tags[t] = Some(start);
+                    stack.push(t);
                 }
-                None => break,
             }
         }
-        if let Some(end) = best {
-            let byte_start = if start < chars.len() {
-                chars[start].0
-            } else {
-                text.len()
-            };
-            let byte_end = if end < chars.len() {
-                chars[end].0
-            } else {
-                text.len()
-            };
-            return Some(Some((byte_start, byte_end)));
-        }
+        Some(())
     }
-    Some(None)
+    let mut tags: Vec<Option<usize>> = vec![None; n_states];
+    let mut best: Option<(usize, usize)> = None; // (start, end) in char positions
+    for pos in 0..=chars.len() {
+        // Inject a fresh start at this position.
+        if tags[nfa.start].is_none_or(|existing| pos < existing) {
+            tags[nfa.start] = Some(pos);
+        }
+        close(&nfa, &mut tags, &mut work)?;
+        for s in 0..n_states {
+            if nfa.accept[s] {
+                if let Some(start) = tags[s] {
+                    let better = match best {
+                        None => true,
+                        Some((bs, be)) => start < bs || (start == bs && pos > be),
+                    };
+                    if better {
+                        best = Some((start, pos));
+                    }
+                }
+            }
+        }
+        // Done when no live tag can beat the recorded match:
+        // every future start is later than `best`'s start, and
+        // no live path carries that start any further.
+        if let Some((bs, _)) = best {
+            if tags.iter().flatten().all(|&start| start > bs) {
+                break;
+            }
+        }
+        if pos == chars.len() {
+            break;
+        }
+        let mut next: Vec<Option<usize>> = vec![None; n_states];
+        if let Some(&idx) = symbol_index.get(&chars[pos].1) {
+            for s in 0..n_states {
+                if let Some(start) = tags[s] {
+                    work += nfa.transitions[s][idx].len() as u128;
+                    if work > MAX_AUTOMATON_WORK {
+                        return None;
+                    }
+                    for &t in &nfa.transitions[s][idx] {
+                        if next[t].is_none_or(|existing| start < existing) {
+                            next[t] = Some(start);
+                        }
+                    }
+                }
+            }
+        }
+        tags = next;
+    }
+    let byte_at = |pos: usize| -> usize {
+        if pos < chars.len() {
+            chars[pos].0
+        } else {
+            text.len()
+        }
+    };
+    Some(best.map(|(start, end)| (byte_at(start), byte_at(end))))
 }
 
 // ----------------------------------------------------------------
@@ -3066,7 +3533,18 @@ fn vec3_finite(v: [f64; 3]) -> bool {
     v.iter().all(|x| fin(*x))
 }
 fn vec3_norm(v: [f64; 3]) -> f64 {
-    vec3_dot(v, v).sqrt()
+    // Scaled: the raw squared norm over/underflowed for
+    // components near 1e200 / 1e-200 although the norm
+    // itself is representable.
+    let scale = v.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
+    if scale == 0.0 {
+        return 0.0;
+    }
+    scale
+        * v.iter()
+            .map(|x| (x / scale) * (x / scale))
+            .sum::<f64>()
+            .sqrt()
 }
 fn vec3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -3088,26 +3566,47 @@ pub fn kepler_solve_elliptic(mean_anomaly: f64, eccentricity: f64) -> Option<f64
     }
     let turns = (mean_anomaly / (2.0 * std::f64::consts::PI)).round();
     let m = mean_anomaly - turns * 2.0 * std::f64::consts::PI;
+    // Bracket [m-1, m+1] (E = m + e sin E, e < 1) with
+    // safeguarded Newton: plain Newton from +pi diverged
+    // for m < 0, e -> 1 (first step lands where f' ~ 0,
+    // next jumps hundreds of radians) and refused.
+    let (mut lo, mut hi) = (m - 1.0, m + 1.0);
     let mut e_anom = if eccentricity < 0.8 {
         m
     } else {
-        std::f64::consts::PI
-    };
-    for _ in 0..100 {
-        let f = e_anom - eccentricity * e_anom.sin() - m;
-        let fp = 1.0 - eccentricity * e_anom.cos();
-        let step = f / fp;
-        e_anom -= step;
-        if step.abs() <= 1e-14 {
-            let v = e_anom + turns * 2.0 * std::f64::consts::PI;
-            return fin(v).then_some(v);
-        }
+        std::f64::consts::PI.copysign(m)
     }
-    None
+    .clamp(lo, hi);
+    for _ in 0..200 {
+        let f = e_anom - eccentricity * e_anom.sin() - m;
+        if f > 0.0 {
+            hi = e_anom;
+        } else if f < 0.0 {
+            lo = e_anom;
+        } else {
+            break;
+        }
+        if hi - lo <= 1e-15 {
+            e_anom = 0.5 * (lo + hi);
+            break;
+        }
+        let fp = 1.0 - eccentricity * e_anom.cos();
+        let newton = e_anom - f / fp;
+        e_anom = if newton > lo && newton < hi {
+            newton
+        } else {
+            0.5 * (lo + hi)
+        };
+    }
+    let v = e_anom + turns * 2.0 * std::f64::consts::PI;
+    fin(v).then_some(v)
 }
 
 /// Solve hyperbolic Kepler's equation `M = e sinh H - H` for
-/// `H` (`e > 1`) by Newton iteration with a logarithmic start.
+/// `H` (`e > 1`) by bracketed Newton on the scaled equation
+/// `sinh H - H/e = M/e`, so neither `2M/e` nor `e sinh H`
+/// materialises (both overflowed, refusing representable H
+/// at M = 1e308 and at e = 1e308).
 pub fn kepler_solve_hyperbolic(mean_anomaly: f64, eccentricity: f64) -> Option<f64> {
     if !fin(mean_anomaly) || !fin(eccentricity) || eccentricity <= 1.0 {
         return None;
@@ -3117,23 +3616,56 @@ pub fn kepler_solve_hyperbolic(mean_anomaly: f64, eccentricity: f64) -> Option<f
     }
     let sign = mean_anomaly.signum();
     let m = mean_anomaly.abs();
-    let mut h = (2.0 * m / eccentricity + 1.0).ln().max(1e-6);
-    for _ in 0..100 {
-        let f = eccentricity * h.sinh() - h - m;
-        let fp = eccentricity * h.cosh() - 1.0;
-        if fp <= 0.0 || !fin(f) || !fin(fp) {
-            return None;
-        }
-        let step = f / fp;
-        h -= step;
-        if h < 0.0 {
-            h = 0.0;
-        }
-        if step.abs() <= 1e-14 * (1.0 + h) {
-            return fin(sign * h).then_some(sign * h);
+    let e = eccentricity;
+    let r = m / e;
+    if r == 0.0 {
+        // H ~ M/(e-1) is below the subnormal floor.
+        return Some(0.0);
+    }
+    let g = |h: f64| h.sinh() - h / e - r;
+    let mut lo = 0.0f64;
+    let mut hi = if r > 1.0 {
+        (2.0f64.ln() + m.ln() - e.ln() + 1.0).max(1.0)
+    } else {
+        1.0
+    };
+    while g(hi) < 0.0 {
+        hi *= 2.0;
+        if hi > 2000.0 {
+            break;
         }
     }
-    None
+    let mut h = if r > 1.0 {
+        (2.0f64.ln() + m.ln() - e.ln()).clamp(lo, hi)
+    } else {
+        r.min(hi)
+    };
+    for _ in 0..300 {
+        let gv = g(h);
+        if gv > 0.0 {
+            hi = h;
+        } else if gv < 0.0 {
+            lo = h;
+        } else {
+            break;
+        }
+        if hi - lo <= 1e-15 * (1.0 + h) {
+            h = 0.5 * (lo + hi);
+            break;
+        }
+        let gp = h.cosh() - 1.0 / e;
+        let newton = if gp.is_finite() && gp > 0.0 {
+            h - gv / gp
+        } else {
+            f64::NAN
+        };
+        h = if newton > lo && newton < hi {
+            newton
+        } else {
+            0.5 * (lo + hi)
+        };
+    }
+    fin(sign * h).then_some(sign * h)
 }
 
 /// Barker's equation for parabolic orbits: solve
@@ -3144,8 +3676,28 @@ pub fn barker_solve(m: f64) -> Option<f64> {
         return None;
     }
     // s^3 + 3s - 3m = 0; Cardano with real cube roots.
-    let disc = (2.25 * m * m + 1.0).sqrt();
-    let s = (1.5 * m + disc).cbrt() + (1.5 * m - disc).cbrt();
+    // For large |m| the discriminant squares overflow and
+    // 1.5m + disc overflows too: factor m out and use
+    // s = u - 1/u with u = cbrt(1.5m + disc) (odd in m).
+    let s = if m.abs() > 1.0 {
+        let am = m.abs();
+        let u = am.cbrt() * (1.5 + (2.25 + 1.0 / (am * am)).sqrt()).cbrt();
+        (u - 1.0 / u).copysign(m)
+    } else {
+        // Newton from s = m: the Cardano cube roots are ~+-1
+        // and cancel to s ~ m, losing ~log10(1/|m|) digits
+        // (m = 1e-12 read 0.25% low, proof20). f(s) =
+        // (s - m) + s^3/3 keeps the small residual exact.
+        let mut s = m;
+        for _ in 0..50 {
+            let step = ((s - m) + s * s * s / 3.0) / (1.0 + s * s);
+            s -= step;
+            if step.abs() <= f64::EPSILON * s.abs() {
+                break;
+            }
+        }
+        s
+    };
     fin(s).then_some(s)
 }
 
@@ -3196,8 +3748,20 @@ pub fn orbital_period(mu: f64, semi_major_axis: f64) -> Option<f64> {
     if !fin(mu) || !fin(semi_major_axis) || mu <= 0.0 || semi_major_axis <= 0.0 {
         return None;
     }
-    let v = 2.0 * std::f64::consts::PI * (semi_major_axis.powi(3) / mu).sqrt();
+    let v = orbital_half_period(mu, semi_major_axis)? * 2.0;
     fin(v).then_some(v)
+}
+
+/// Half an orbital period, `pi sqrt(a^3/mu)`, scaled so
+/// `a^3` cannot overflow before the square root.
+fn orbital_half_period(mu: f64, semi_major_axis: f64) -> Option<f64> {
+    let a = crate::numeric::ScaledFloat::from_f64(semi_major_axis);
+    a.mul(a)
+        .mul(a)
+        .div(crate::numeric::ScaledFloat::from_f64(mu))
+        .sqrt()
+        .mul_f64(std::f64::consts::PI)
+        .to_f64()
 }
 
 /// Vis-viva speed at radius `r` on an orbit of semi-major
@@ -3213,11 +3777,24 @@ pub fn vis_viva(mu: f64, r: f64, semi_major_axis: f64) -> Option<f64> {
     {
         return None;
     }
-    let v2 = mu * (2.0 / r - 1.0 / semi_major_axis);
-    if v2 < 0.0 || !fin(v2) {
+    // v^2 = mu (2/r - 1/a), scaled so neither 2/r nor the
+    // product over/underflows before the square root.
+    if semi_major_axis > 0.0 && 2.0 * semi_major_axis < r {
         return None;
     }
-    Some(v2.sqrt())
+    if semi_major_axis > 0.0 && 2.0 * semi_major_axis == r {
+        return Some(0.0);
+    }
+    use crate::numeric::ScaledFloat;
+    // 2/r - 1/a = (2a - r)/(r a): the difference form
+    // cancelled as r -> 2a (apoapsis), where 2a - r is exact
+    // by Sterbenz in scaled arithmetic (proof20). The
+    // factored form is also exact-signed for a < 0.
+    let term = ScaledFloat::from_f64(semi_major_axis)
+        .mul_f64(2.0)
+        .sub(ScaledFloat::from_f64(r))
+        .div(ScaledFloat::from_f64(r).mul(ScaledFloat::from_f64(semi_major_axis)));
+    ScaledFloat::from_f64(mu).mul(term).sqrt().to_f64()
 }
 
 /// Circular-orbit speed `sqrt(mu/r)`.
@@ -3225,13 +3802,16 @@ pub fn circular_velocity(mu: f64, r: f64) -> Option<f64> {
     if !fin(mu) || !fin(r) || mu <= 0.0 || r <= 0.0 {
         return None;
     }
-    let v = (mu / r).sqrt();
+    let v = mu.sqrt() / r.sqrt();
     fin(v).then_some(v)
 }
 
 /// Escape speed `sqrt(2 mu/r)`.
 pub fn escape_velocity(mu: f64, r: f64) -> Option<f64> {
-    circular_velocity(mu, r).map(|v| v * std::f64::consts::SQRT_2)
+    // The sqrt(2) factor can overflow a finite circular
+    // velocity: Some(inf) is not a speed.
+    let v = circular_velocity(mu, r)? * std::f64::consts::SQRT_2;
+    fin(v).then_some(v)
 }
 
 /// Classical orbital elements. Angles in radians:
@@ -3322,29 +3902,80 @@ pub fn state_to_orbital_elements(mu: f64, r: [f64; 3], v: [f64; 3]) -> Option<Or
     if !fin(mu) || mu <= 0.0 || !vec3_finite(r) || !vec3_finite(v) {
         return None;
     }
-    let r_mag = vec3_norm(r);
-    let v2 = vec3_dot(v, v);
-    if r_mag == 0.0 || v2 == 0.0 {
+    // Work with r and v in units of their largest
+    // components: the unscaled norm over/underflowed on
+    // exact circular orbits at 1e200 / 1e-200 scale, and
+    // every quantity below is either scale-invariant
+    // (angles, eccentricity) or recovered from one
+    // dimensionless ratio alpha = mu / (R * V^2).
+    let r_scale = r.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
+    let v_scale = v.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
+    if r_scale == 0.0 || v_scale == 0.0 {
         return None;
     }
-    let h = vec3_cross(r, v);
+    let r_hat = [r[0] / r_scale, r[1] / r_scale, r[2] / r_scale];
+    let v_hat = [v[0] / v_scale, v[1] / v_scale, v[2] / v_scale];
+    let r_hat_mag = vec3_norm(r_hat);
+    let v_hat_mag = vec3_norm(v_hat);
+    let h = vec3_cross(r_hat, v_hat);
     let h_mag = vec3_norm(h);
-    if h_mag <= 1e-12 * r_mag * v2.sqrt() {
+    if h_mag <= 1e-12 * r_hat_mag * v_hat_mag {
         return None; // rectilinear trajectory
     }
-    let energy = v2 / 2.0 - mu / r_mag;
-    if energy.abs() <= 1e-12 * mu / r_mag {
+    // alpha via mantissa/exponent parts, so forming it
+    // cannot over/underflow before the ratio is taken.
+    // alpha = inf / ~0 are the gravity-dominated /
+    // kinetic-dominated limits and the formulas below
+    // degrade to those limits.
+    let decompose = |x: f64| {
+        let e = x.log2().floor();
+        (x / e.exp2(), e)
+    };
+    let (mu_m, mu_e) = decompose(mu);
+    let (r_m, r_e) = decompose(r_scale);
+    let (v_m, v_e) = decompose(v_scale);
+    let alpha_m = mu_m / (r_m * v_m * v_m);
+    let alpha_e = mu_e - r_e - 2.0 * v_e;
+    let alpha = if alpha_e > 1023.0 {
+        f64::INFINITY
+    } else if alpha_e < -1074.0 {
+        f64::MIN_POSITIVE
+    } else {
+        let alpha = alpha_m * alpha_e.exp2();
+        if alpha == 0.0 {
+            f64::MIN_POSITIVE
+        } else {
+            alpha
+        }
+    };
+    // 1/a = (1/R) * D with D dimensionless; the parabolic
+    // refusal |energy| <= 1e-12 * mu/r_mag is
+    // |D| <= 2e-12 / r_hat_mag in these units.
+    let d_hat = 2.0 / r_hat_mag - (v_hat_mag * v_hat_mag) / alpha;
+    if d_hat.abs() <= 2e-12 / r_hat_mag {
         return None; // parabolic: a infinite
     }
-    let a = -mu / (2.0 * energy);
-    // Eccentricity vector points at periapsis.
-    let vh = vec3_cross(v, h);
+    let a = r_scale / d_hat;
+    // Eccentricity vector points at periapsis:
+    // (v x h_vec)/mu - r/r_mag in scaled units.
+    let vh = vec3_cross(v_hat, h);
     let e_vec = [
-        vh[0] / mu - r[0] / r_mag,
-        vh[1] / mu - r[1] / r_mag,
-        vh[2] / mu - r[2] / r_mag,
+        vh[0] / alpha - r_hat[0] / r_hat_mag,
+        vh[1] / alpha - r_hat[1] / r_hat_mag,
+        vh[2] / alpha - r_hat[2] / r_hat_mag,
     ];
-    let e = vec3_norm(e_vec);
+    // Norm and direction separately, so a huge or tiny
+    // eccentricity still gives a usable periapsis angle.
+    let e_scale = e_vec.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
+    let (e, e_hat, e_hat_mag) = if e_scale == 0.0 {
+        (0.0, [0.0; 3], 0.0)
+    } else if !fin(e_scale) {
+        return None;
+    } else {
+        let e_hat = [e_vec[0] / e_scale, e_vec[1] / e_scale, e_vec[2] / e_scale];
+        let e_hat_mag = vec3_norm(e_hat);
+        (e_scale * e_hat_mag, e_hat, e_hat_mag)
+    };
     let inclination = (h[2] / h_mag).clamp(-1.0, 1.0).acos();
     let node = [-h[1], h[0], 0.0];
     let node_mag = vec3_norm(node);
@@ -3367,18 +3998,18 @@ pub fn state_to_orbital_elements(mu: f64, r: [f64; 3], v: [f64; 3]) -> Option<Or
     };
     let (arg_periapsis, true_anomaly) = if circular {
         let nu = if equatorial {
-            angle_from([1.0, 0.0, 0.0], 1.0, r, r_mag)
+            angle_from([1.0, 0.0, 0.0], 1.0, r_hat, r_hat_mag)
         } else {
-            angle_from(node, node_mag, r, r_mag)
+            angle_from(node, node_mag, r_hat, r_hat_mag)
         };
         (0.0, nu)
     } else {
         let argp = if equatorial {
-            angle_from([1.0, 0.0, 0.0], 1.0, e_vec, e)
+            angle_from([1.0, 0.0, 0.0], 1.0, e_hat, e_hat_mag)
         } else {
-            angle_from(node, node_mag, e_vec, e)
+            angle_from(node, node_mag, e_hat, e_hat_mag)
         };
-        let nu = angle_from(e_vec, e, r, r_mag);
+        let nu = angle_from(e_hat, e_hat_mag, r_hat, r_hat_mag);
         (argp, nu)
     };
     let el = OrbitalElements {
@@ -3389,7 +4020,14 @@ pub fn state_to_orbital_elements(mu: f64, r: [f64; 3], v: [f64; 3]) -> Option<Or
         arg_periapsis,
         true_anomaly,
     };
-    (fin(el.semi_major_axis) && fin(el.eccentricity)).then_some(el)
+    (fin(el.semi_major_axis)
+        && el.semi_major_axis != 0.0
+        && fin(el.eccentricity)
+        && fin(el.inclination)
+        && fin(el.raan)
+        && fin(el.arg_periapsis)
+        && fin(el.true_anomaly))
+    .then_some(el)
 }
 
 /// Hohmann transfer between coplanar circular orbits.
@@ -3408,10 +4046,10 @@ pub fn hohmann_transfer(mu: f64, r1: f64, r2: f64) -> Option<HohmannTransfer> {
     if !fin(mu) || !fin(r1) || !fin(r2) || mu <= 0.0 || r1 <= 0.0 || r2 <= 0.0 {
         return None;
     }
-    let a_t = (r1 + r2) / 2.0;
+    let a_t = r1 / 2.0 + r2 / 2.0;
     let dv1 = (vis_viva(mu, r1, a_t)? - circular_velocity(mu, r1)?).abs();
     let dv2 = (circular_velocity(mu, r2)? - vis_viva(mu, r2, a_t)?).abs();
-    let transfer_time = std::f64::consts::PI * (a_t.powi(3) / mu).sqrt();
+    let transfer_time = orbital_half_period(mu, a_t)?;
     let out = HohmannTransfer {
         dv1,
         dv2,
@@ -3432,12 +4070,12 @@ pub fn bielliptic_transfer(mu: f64, r1: f64, rb: f64, r2: f64) -> Option<(f64, f
     if rb < r1.max(r2) {
         return None;
     }
-    let a1 = (r1 + rb) / 2.0;
-    let a2 = (r2 + rb) / 2.0;
+    let a1 = r1 / 2.0 + rb / 2.0;
+    let a2 = r2 / 2.0 + rb / 2.0;
     let dv1 = (vis_viva(mu, r1, a1)? - circular_velocity(mu, r1)?).abs();
     let dv2 = (vis_viva(mu, rb, a2)? - vis_viva(mu, rb, a1)?).abs();
     let dv3 = (circular_velocity(mu, r2)? - vis_viva(mu, r2, a2)?).abs();
-    let time = std::f64::consts::PI * ((a1.powi(3) / mu).sqrt() + (a2.powi(3) / mu).sqrt());
+    let time = orbital_half_period(mu, a1)? + orbital_half_period(mu, a2)?;
     let total = dv1 + dv2 + dv3;
     (fin(total) && fin(time)).then_some((total, time))
 }
@@ -3465,6 +4103,11 @@ fn stumpff(z: f64) -> Option<(f64, f64)> {
 /// Lambert's problem by universal variables (single
 /// revolution): given position vectors `r1`, `r2`, time of
 /// flight and direction (`long_way` selects the transfer
+/// angle past 180 degrees). Lengths are scaled by a power
+/// of two to O(1) first (mu and time rescaled with them):
+/// r1_mag * r2_mag and the raw dot product overflowed at
+/// 1e200-scale positions although the transfer velocities
+/// are ordinary.
 pub fn lambert_solve(
     mu: f64,
     r1: [f64; 3],
@@ -3478,6 +4121,55 @@ pub fn lambert_solve(
     if !fin(time_of_flight) || time_of_flight <= 0.0 {
         return None;
     }
+    // Dimensionless form: r' = r / 2^e, mu' = 1,
+    // tof' = tof * sqrt(mu) / 2^(3e/2), v = v' * sqrt(mu)
+    // / 2^(e/2). Scale factors in scaled arithmetic so the
+    // rescaling itself cannot overflow.
+    use crate::numeric::ScaledFloat;
+    let max_mag = vec3_norm(r1).max(vec3_norm(r2));
+    if max_mag == 0.0 || !fin(max_mag) {
+        return None;
+    }
+    let e = ScaledFloat::from_f64(max_mag).exponent();
+    let scale_r =
+        |r: [f64; 3]| r.map(|v| ScaledFloat::from_f64(v).shifted(-e).to_f64().unwrap_or(0.0));
+    let sqrt_mu = mu.sqrt();
+    let tof_scaled = ScaledFloat::from_f64(time_of_flight)
+        .mul_f64(sqrt_mu)
+        .shifted(-(3 * e).div_euclid(2))
+        .mul_f64(if (3 * e).rem_euclid(2) == 1 {
+            std::f64::consts::FRAC_1_SQRT_2
+        } else {
+            1.0
+        })
+        .to_f64()?;
+    let (v1, v2) = lambert_solve_unit(scale_r(r1), scale_r(r2), tof_scaled, long_way)?;
+    let unscale_v = |v: [f64; 3]| -> Option<[f64; 3]> {
+        let mut out = [0.0; 3];
+        for (o, x) in out.iter_mut().zip(v) {
+            *o = ScaledFloat::from_f64(x)
+                .mul_f64(sqrt_mu)
+                .shifted(-e.div_euclid(2))
+                .mul_f64(if e.rem_euclid(2) == 1 {
+                    std::f64::consts::FRAC_1_SQRT_2
+                } else {
+                    1.0
+                })
+                .to_f64()?;
+        }
+        Some(out)
+    };
+    Some((unscale_v(v1)?, unscale_v(v2)?))
+}
+
+/// Lambert core at mu = 1 with O(1) position magnitudes.
+fn lambert_solve_unit(
+    r1: [f64; 3],
+    r2: [f64; 3],
+    time_of_flight: f64,
+    long_way: bool,
+) -> Option<([f64; 3], [f64; 3])> {
+    let mu: f64 = 1.0;
     let (r1_mag, r2_mag) = (vec3_norm(r1), vec3_norm(r2));
     if r1_mag == 0.0 || r2_mag == 0.0 {
         return None;
@@ -3598,8 +4290,17 @@ pub fn rocket_delta_v(isp_seconds: f64, initial_mass: f64, final_mass: f64) -> O
     if isp_seconds <= 0.0 || initial_mass <= 0.0 || final_mass <= 0.0 || final_mass > initial_mass {
         return None;
     }
-    let v = isp_seconds * 9.80665 * (initial_mass / final_mass).ln();
-    fin(v).then_some(v)
+    // ln ratio without forming the ratio (it overflows
+    // for a subnormal final mass), log1p near ratio 1.
+    let ln_ratio = if initial_mass <= 2.0 * final_mass {
+        ((initial_mass - final_mass) / final_mass).ln_1p()
+    } else {
+        initial_mass.ln() - final_mass.ln()
+    };
+    crate::numeric::ScaledFloat::from_f64(isp_seconds)
+        .mul_f64(9.80665)
+        .mul_f64(ln_ratio)
+        .to_f64()
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ pub enum LinkKind {
     Email,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Link {
     /// Cell column where the link starts.
     pub col: usize,
@@ -28,6 +28,22 @@ pub struct Link {
     pub target: String,
     pub line: Option<usize>,
     pub column: Option<usize>,
+}
+
+// Debug carries lengths/kind only (proof24): the target
+// can carry a userinfo password or token-bearing query,
+// like the Osc8/ParsedUri surfaces after proof17.
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Link")
+            .field("col", &self.col)
+            .field("len", &self.len)
+            .field("kind", &self.kind)
+            .field("target_chars", &self.target.chars().count())
+            .field("line", &self.line)
+            .field("column", &self.column)
+            .finish()
+    }
 }
 
 const URL_SCHEMES: &[&str] = &[
@@ -71,28 +87,70 @@ fn is_token_char(c: char) -> bool {
 /// Trim trailing punctuation that belongs to the sentence, not the
 /// link: `see https://x.dev/a.` / `(https://x.dev/a)` / quoted.
 fn trim_token(token: &str) -> &str {
+    // Bracket balance is counted once and decremented as
+    // closers strip: recounting per stripped bracket made a
+    // hostile line of `))))…` quadratic.
+    let (mut paren, mut square, mut brace) = (0isize, 0isize, 0isize);
+    for c in token.chars() {
+        match c {
+            '(' => paren += 1,
+            ')' => paren -= 1,
+            '[' => square += 1,
+            ']' => square -= 1,
+            '{' => brace += 1,
+            '}' => brace -= 1,
+            _ => {}
+        }
+    }
     let mut t = token;
     loop {
         let Some(last) = t.chars().last() else { break };
         let strip = match last {
             '.' | ',' | ';' | ':' | '!' | '?' | '\'' => true,
             // Unbalanced closing bracket belongs to the prose.
-            ')' => t.matches('(').count() < t.matches(')').count(),
-            ']' => t.matches('[').count() < t.matches(']').count(),
-            '}' => t.matches('{').count() < t.matches('}').count(),
+            ')' => paren < 0,
+            ']' => square < 0,
+            '}' => brace < 0,
             _ => false,
         };
         if !strip {
             break;
+        }
+        match last {
+            ')' => paren += 1,
+            ']' => square += 1,
+            '}' => brace += 1,
+            _ => {}
         }
         t = &t[..t.len() - last.len_utf8()];
     }
     t
 }
 
+/// Longest token classified as a link, in chars. A longer
+/// run is prose/hostile padding, not a link target worth
+/// allocating; it is skipped whole rather than classified
+/// into an unbounded `target` string.
+pub const MAX_LINK_TOKEN_CHARS: usize = 4096;
+/// Most chars of one line scanned for links, and most
+/// links returned: a hostile megabyte line must not
+/// allocate a char vec / link list without bound
+/// (proof 13).
+pub const MAX_LINK_LINE_CHARS: usize = 65_536;
+pub const MAX_LINKS_PER_LINE: usize = 4096;
+
 /// All links in one rendered line, left to right, non-overlapping.
 pub fn find_links(line: &str) -> Vec<Link> {
-    let chars: Vec<char> = line.chars().collect();
+    let truncated_line = line.chars().take(MAX_LINK_LINE_CHARS + 1).count() > MAX_LINK_LINE_CHARS;
+    let chars: Vec<char> = line.chars().take(MAX_LINK_LINE_CHARS).collect();
+    // Prefix cell widths once: recomputing per link was
+    // quadratic on a capped line full of links (proof 20).
+    let mut prefix_widths: Vec<usize> = Vec::with_capacity(chars.len() + 1);
+    prefix_widths.push(0);
+    for c in &chars {
+        let w = crate::width::char_width(*c, crate::width::Ambiguous::Narrow);
+        prefix_widths.push(prefix_widths.last().unwrap() + w);
+    }
     let mut out: Vec<Link> = Vec::new();
     let mut i = 0usize;
     while i < chars.len() {
@@ -102,6 +160,16 @@ pub fn find_links(line: &str) -> Vec<Link> {
             let mut j = i;
             while j < chars.len() && is_token_char(chars[j]) {
                 j += 1;
+            }
+            if j - i > MAX_LINK_TOKEN_CHARS {
+                i = j;
+                continue;
+            }
+            // A token running into the examined cap may
+            // continue past it: classifying its truncated
+            // prefix invents a target (proof 20).
+            if truncated_line && j == chars.len() {
+                break;
             }
             let raw: String = chars[i..j].iter().collect();
             // Leading brackets/quotes belong to the prose:
@@ -121,10 +189,24 @@ pub fn find_links(line: &str) -> Vec<Link> {
                     .map(|(i, _)| i)
                     .unwrap_or(raw.len())..],
             );
-            if let Some(link) = classify(i + lead, token).or_else(|| embedded_link(i + lead, token))
+            if let Some(mut link) =
+                classify(i + lead, token).or_else(|| embedded_link(i + lead, token))
             {
-                i += link.len;
+                // classify reports char offsets; the public
+                // contract is cell columns, so convert over
+                // the line prefix / token span (proof 19:
+                // CJK/emoji prefixes offset every link).
+                let char_col = link.col;
+                let char_len = link.len;
+                let start = char_col.min(chars.len());
+                let span_end = (char_col + char_len).min(chars.len());
+                link.col = prefix_widths[start];
+                link.len = prefix_widths[span_end] - prefix_widths[start];
+                i = char_col + char_len;
                 out.push(link);
+                if out.len() >= MAX_LINKS_PER_LINE {
+                    break;
+                }
                 continue;
             }
             i = j;
@@ -150,7 +232,10 @@ fn embedded_link(col: usize, token: &str) -> Option<Link> {
         }
     }
     starts.sort_unstable();
-    for start in starts.into_iter().filter(|&s| s > 0) {
+    // Bounded work per token: the first few candidate starts
+    // are where a real embedded link lives; a token stuffed
+    // with scheme spellings does not get a classify per one.
+    for start in starts.into_iter().filter(|&s| s > 0).take(16) {
         // Only when glued to prose punctuation, not mid-word
         // (`xhttps://…` is one word, not a link).
         let prev = token[..start].chars().last()?;
@@ -193,6 +278,73 @@ fn valid_email(addr: &str) -> bool {
             .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_alphabetic()))
 }
 
+/// Authority (`[userinfo@]host[:port]`) with a real host:
+/// non-empty labels, canonical-ish port in 1..=65535,
+/// bracketed IPv6. `https://?a`, `https://:8080/`,
+/// `https://@/` have no host and are not links/openable
+/// (proof15; link_policy already refused them).
+fn valid_authority(authority: &str) -> bool {
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((addr, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        // A real IPv6 literal (std parse, RFC 6874 %25 zone
+        // only), as link_policy already required: charset
+        // checking presented [::::] as a host (proof 20).
+        let literal = match addr.split_once("%25") {
+            Some((addr, zone)) => {
+                if zone.is_empty()
+                    || !zone
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~'))
+                {
+                    return false;
+                }
+                addr
+            }
+            None => addr,
+        };
+        if literal.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return tail.is_empty() || tail.strip_prefix(':').is_some_and(|port| valid_port(port));
+    }
+    let host = match host_port.rsplit_once(':') {
+        Some((host, port)) => {
+            if !valid_port(port) {
+                return false;
+            }
+            host
+        }
+        None => host_port,
+    };
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        })
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u32>().is_ok_and(|n| (1..=65_535).contains(&n))
+}
+
 fn classify(col: usize, token: &str) -> Option<Link> {
     if token.len() < 4 {
         return None;
@@ -204,6 +356,15 @@ fn classify(col: usize, token: &str) -> Option<Link> {
         if after_scheme.is_empty() || !after_scheme.contains(|c: char| c.is_alphanumeric()) {
             return None;
         }
+        // Non-file schemes need a real host in the
+        // authority (proof15). file:// may have an empty
+        // authority with an absolute path.
+        if !lower.starts_with("file://") {
+            let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+            if !valid_authority(authority) {
+                return None;
+            }
+        }
         // Bracketed IPv6 host: http://[::1]:8080/path — the bracket
         // must close and hold an address (contains ':'), and what
         // follows is empty, :port, or a path/query/fragment.
@@ -211,10 +372,12 @@ fn classify(col: usize, token: &str) -> Option<Link> {
             let Some((addr, tail)) = rest.split_once(']') else {
                 return None;
             };
-            if !addr.contains(':')
-                || !addr
-                    .chars()
-                    .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'))
+            if addr
+                .split_once("%25")
+                .map(|(a, _)| a)
+                .unwrap_or(addr)
+                .parse::<std::net::Ipv6Addr>()
+                .is_err()
                 || !(tail.is_empty()
                     || tail.starts_with(['/', '?', '#'])
                     || (tail.starts_with(':')
@@ -234,7 +397,12 @@ fn classify(col: usize, token: &str) -> Option<Link> {
             column: None,
         });
     }
-    if lower.starts_with("www.") && token[4..].contains('.') {
+    if lower.starts_with("www.")
+        && token
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|authority| authority.contains('.') && valid_authority(authority))
+    {
         return Some(Link {
             col,
             len: token.chars().count(),
@@ -306,7 +474,7 @@ fn classify(col: usize, token: &str) -> Option<Link> {
     if let Some(link) = msvc_path(col, token) {
         return Some(link);
     }
-    let (path, line_no, column) = split_line_col(token);
+    let (path, line_no, column) = split_line_col(token)?;
     if is_path(path) {
         return Some(Link {
             col,
@@ -323,7 +491,9 @@ fn classify(col: usize, token: &str) -> Option<Link> {
 fn bare_host_port(col: usize, token: &str) -> Option<Link> {
     let (host, rest) = if let Some(r) = token.strip_prefix('[') {
         let (addr, tail) = r.split_once(']')?;
-        if !addr.contains(':') {
+        // proof21: a real IPv6 literal, as valid_authority
+        // already required; [::::] linked as a URL.
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
             return None;
         }
         (format!("[{addr}]"), tail.strip_prefix(':')?)
@@ -332,7 +502,7 @@ fn bare_host_port(col: usize, token: &str) -> Option<Link> {
         let is_ipv4 = host.split('.').count() == 4
             && host
                 .split('.')
-                .all(|o| !o.is_empty() && o.bytes().all(|b| b.is_ascii_digit()));
+                .all(|o| crate::proof2::parse_small_decimal(o, 255).is_some());
         let is_name = host == "localhost"
             || (host.contains('.')
                 && host
@@ -348,13 +518,22 @@ fn bare_host_port(col: usize, token: &str) -> Option<Link> {
         (host.to_string(), rest)
     };
     let (port, path) = rest.split_once('/')?;
-    if port.is_empty()
-        || !port.bytes().all(|b| b.is_ascii_digit())
-        || port.parse::<u32>().is_ok_and(|p| p > 65535)
-    {
-        return None;
+    // Strict bounded parse: an overflowing port spelling is
+    // refused, not read as "parse failed, so not over the
+    // limit" and linked anyway. Port zero is not a service.
+    match crate::proof2::parse_small_decimal(port, 65_535) {
+        Some(1..) => {}
+        _ => return None,
     }
-    let local = host == "localhost" || host.starts_with("127.") || host == "[::1]";
+    // 127.evil.com is a public name, not loopback: only a
+    // numeric 127.0.0.0/8 literal is local (proof23).
+    let loopback_v4 = host.strip_prefix("127.").is_some_and(|rest| {
+        rest.split('.').count() == 3
+            && rest
+                .split('.')
+                .all(|o| crate::proof2::parse_small_decimal(o, 255).is_some())
+    });
+    let local = host == "localhost" || loopback_v4 || host == "[::1]";
     Some(Link {
         col,
         len: token.chars().count(),
@@ -371,6 +550,10 @@ fn bare_host_port(col: usize, token: &str) -> Option<Link> {
 fn msvc_path(col: usize, token: &str) -> Option<Link> {
     let inner = token.strip_suffix(')')?;
     let (path, nums) = inner.rsplit_once('(')?;
+    // proof21: an overflowing or zero line/col was consumed
+    // into the span but silently dropped to None; refuse the
+    // link instead of landing without its location.
+    let pos = |s: &str| s.parse::<usize>().ok().filter(|n| *n >= 1);
     let (line_no, column) = match nums.split_once(',') {
         Some((l, c))
             if !l.is_empty()
@@ -378,10 +561,10 @@ fn msvc_path(col: usize, token: &str) -> Option<Link> {
                 && l.bytes().all(|b| b.is_ascii_digit())
                 && c.bytes().all(|b| b.is_ascii_digit()) =>
         {
-            (l.parse().ok(), c.parse().ok())
+            (Some(pos(l)?), Some(pos(c)?))
         }
         None if !nums.is_empty() && nums.bytes().all(|b| b.is_ascii_digit()) => {
-            (nums.parse().ok(), None)
+            (Some(pos(nums)?), None)
         }
         _ => return None,
     };
@@ -400,25 +583,28 @@ fn msvc_path(col: usize, token: &str) -> Option<Link> {
 
 /// Split `path:line:col` / `path:line` suffixes. A Windows drive
 /// colon (`C:\…`) is not a line suffix.
-fn split_line_col(token: &str) -> (&str, Option<usize>, Option<usize>) {
+fn split_line_col(token: &str) -> Option<(&str, Option<usize>, Option<usize>)> {
     let mut parts: Vec<&str> = token.rsplitn(3, ':').collect();
     parts.reverse();
     let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    // proof21: overflowing/zero line:col refuses the link
+    // (None) instead of consuming the suffix and dropping it.
+    let pos = |s: &str| s.parse::<usize>().ok().filter(|n| *n >= 1);
     match parts.len() {
-        3 if numeric(parts[1]) && numeric(parts[2]) && !parts[0].is_empty() => (
+        3 if numeric(parts[1]) && numeric(parts[2]) && !parts[0].is_empty() => Some((
             // Rejoin: the path itself may contain the first colon
             // only via rsplitn(3) semantics when there were >2.
             &token[..token.len() - parts[1].len() - parts[2].len() - 2],
-            parts[1].parse().ok(),
-            parts[2].parse().ok(),
-        ),
+            Some(pos(parts[1])?),
+            Some(pos(parts[2])?),
+        )),
         _ => {
             if let Some((path, tail)) = token.rsplit_once(':') {
                 if numeric(tail) && !path.is_empty() && path.len() > 1 {
-                    return (path, tail.parse().ok(), None);
+                    return Some((path, Some(pos(tail)?), None));
                 }
             }
-            (token, None, None)
+            Some((token, None, None))
         }
     }
 }
@@ -475,18 +661,35 @@ fn is_path(path: &str) -> bool {
 
 /// The link under cell column `col`, if any.
 pub fn link_at(links: &[Link], col: usize) -> Option<&Link> {
-    links.iter().find(|l| col >= l.col && col < l.col + l.len)
+    // Examined bound: find_links never returns more than
+    // MAX_LINKS_PER_LINE, so a forged list past that is
+    // not scanned whole (proof 20).
+    links
+        .iter()
+        .take(MAX_LINKS_PER_LINE)
+        .find(|l| col >= l.col && col < l.col.saturating_add(l.len))
 }
 
 // ------------------------------------------------------------------
 // OSC 8 explicit hyperlinks: ESC ] 8 ; params ; URI ST … ESC ] 8 ; ; ST
 // ------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Osc8 {
     pub params: String,
     /// Empty URI closes the current hyperlink.
     pub uri: String,
+}
+
+// Debug carries lengths only: URIs can embed credentials
+// (proof16 supplement).
+impl std::fmt::Debug for Osc8 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Osc8")
+            .field("params_len", &self.params.len())
+            .field("uri_len", &self.uri.len())
+            .finish()
+    }
 }
 
 impl Osc8 {
@@ -501,9 +704,24 @@ impl Osc8 {
 
 /// Parse the payload after `ESC ]` (without terminator): returns
 /// Some for `8;params;uri`. Other OSC payloads return None.
+/// The shared OSC grammar applies (`08;…` is the hyperlink
+/// every classifier calls it), and the URI/params are capped
+/// at the registry's limits instead of allocating whatever
+/// a direct caller hands in.
 pub fn parse_osc8(payload: &str) -> Option<Osc8> {
-    let rest = payload.strip_prefix("8;")?;
+    // Total payload cap before command splitting: a huge
+    // leading-zero prefix was scanned whole (proof 20).
+    if payload.len() > 1024 + crate::osc8_registry::MAX_URI_BYTES + 16 {
+        return None;
+    }
+    let (command, rest) = crate::proof2::split_osc_command(payload)?;
+    if command != 8 {
+        return None;
+    }
     let (params, uri) = rest.split_once(';')?;
+    if params.len() > 1024 || uri.len() > crate::osc8_registry::MAX_URI_BYTES {
+        return None;
+    }
     Some(Osc8 {
         params: params.to_string(),
         uri: uri.to_string(),
@@ -515,10 +733,58 @@ pub fn parse_osc8(payload: &str) -> Option<Osc8> {
 /// file schemes are openable — `javascript:`, custom app schemes
 /// and friends are refused (same stance as Windows Terminal).
 pub fn is_openable_uri(uri: &str) -> bool {
+    // Agree with `link_policy` on the basics it refuses
+    // outright: smuggled whitespace/control/hidden-format
+    // characters, and an empty authority/address behind an
+    // allowlisted scheme prefix (`https://` alone opens
+    // nothing). The full risk calculus stays in link_policy.
+    if uri.len() > crate::osc8_registry::MAX_URI_BYTES
+        || uri
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || crate::proof2::is_hidden_format(c))
+    {
+        return false;
+    }
     let lower = uri.to_ascii_lowercase();
-    ["https://", "http://", "mailto:", "file://"]
-        .iter()
-        .any(|s| lower.starts_with(s))
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        // Authority must name a real host (proof15).
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        // proof21: password-bearing userinfo is not openable
+        // without the policy layer's confirmation.
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            if userinfo.contains(':') {
+                return false;
+            }
+        }
+        return valid_authority(authority);
+    }
+    if let Some(rest) = lower.strip_prefix("file://") {
+        if !(rest.starts_with('/') || rest.contains('/')) {
+            return false;
+        }
+        // proof21: executable/network file URIs confirm first
+        // in link_policy; this predicate must not green-light
+        // them past that layer.
+        let plan = crate::link_policy::plan_link_open(uri, "");
+        return !plan
+            .risks
+            .contains(&crate::link_policy::Risk::FileExecutableOrNetwork);
+    }
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        // proof21: header-bearing mailto confirms first in
+        // link_policy (MailtoWithHeaders).
+        if rest.contains('?') {
+            return false;
+        }
+        let address = rest.split('?').next().unwrap_or("");
+        // Same address shape find_links requires: a@b and
+        // a@b..co are not openable mail targets (proof 20).
+        return valid_email(address);
+    }
+    false
 }
 
 #[cfg(test)]

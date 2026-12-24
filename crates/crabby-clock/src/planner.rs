@@ -18,7 +18,10 @@
 //! `solar`; DST figures inherit the rule-engine limits in
 //! `dst`.
 
-use crate::dst::{effective_offset, resolve_local, transitions_between, LocalResolution};
+use crate::dst::{
+    analytics_coverage_start, effective_offset, rule_for_city, transitions_between,
+    valid_std_offset, LocalResolution,
+};
 use crate::model::{Alarm, CountdownTimer, Stopwatch, TimerState, WorldCity};
 use crate::solar::{sun_times, SunTimes};
 use crate::time::{
@@ -59,9 +62,28 @@ impl CivilDate {
         Some(Self { year, month, day })
     }
 
-    /// Days since 1970-01-01.
+    /// Whether the (public) fields form a supported date.
+    /// Entry points that take a `CivilDate` refuse hostile
+    /// hand-built values instead of treating them as the
+    /// epoch or overflowing year arithmetic.
+    pub fn is_valid(self) -> bool {
+        Self::new(self.year, self.month, self.day).is_some()
+    }
+
+    /// Days since 1970-01-01. A forged date reads as the
+    /// epoch; [`Self::to_days_checked`] refuses it.
     pub fn to_days(self) -> i64 {
         checked_days_from_civil(self.year, self.month, self.day).unwrap_or(0)
+    }
+
+    /// [`Self::to_days`] refusing a forged date instead
+    /// of merging it into the epoch (proof 17).
+    pub fn to_days_checked(self) -> Option<i64> {
+        if self.is_valid() {
+            Some(self.to_days())
+        } else {
+            None
+        }
     }
 
     /// Date for a day count, `None` if it lands outside the
@@ -76,8 +98,16 @@ impl CivilDate {
         weekday_from_days(self.to_days())
     }
 
+    /// [`Self::weekday`] refusing a forged date.
+    pub fn weekday_checked(self) -> Option<u32> {
+        self.to_days_checked().map(weekday_from_days)
+    }
+
     /// Shift by whole days; `None` outside the year range.
     pub fn add_days(self, days: i64) -> Option<Self> {
+        if !self.is_valid() {
+            return None;
+        }
         Self::from_days(self.to_days().checked_add(days)?)
     }
 
@@ -87,10 +117,18 @@ impl CivilDate {
         other.to_days() - self.to_days()
     }
 
+    /// [`Self::days_until`] refusing a forged endpoint.
+    pub fn days_until_checked(self, other: CivilDate) -> Option<i64> {
+        Some(other.to_days_checked()? - self.to_days_checked()?)
+    }
+
     /// Shift by whole months. When the day does not exist in
     /// the target month (Jan 31 + 1 month), `Clamp` lands on
     /// the month's last day and `Skip` returns `None`.
     pub fn add_months(self, months: i64, policy: MonthEndPolicy) -> Option<Self> {
+        if !self.is_valid() {
+            return None;
+        }
         let total = self
             .year
             .checked_mul(12)?
@@ -116,7 +154,12 @@ impl CivilDate {
     }
 
     /// `2026-12-18` (years 0..=9999 zero-padded to four).
+    /// An invalid hand-built date reads `Invalid date`
+    /// instead of a plausible-looking `2026-13-40`.
     pub fn iso(self) -> String {
+        if !self.is_valid() {
+            return "Invalid date".to_string();
+        }
         if (0..=9999).contains(&self.year) {
             format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
         } else {
@@ -245,8 +288,8 @@ impl Recurrence {
 
     /// The next `count` occurrence dates on/after both `start`
     /// (the anchor; earlier candidates never occur) and
-    /// `from`. `count` is capped at
-    /// [`MAX_RECURRENCE_OCCURRENCES`]; an invalid rule is an
+    /// `from`. `count` above
+    /// [`MAX_RECURRENCE_OCCURRENCES`] is an error; an invalid rule is an
     /// error rather than an empty list, so a caller bug is not
     /// mistaken for "never happens".
     pub fn occurrences(
@@ -256,7 +299,16 @@ impl Recurrence {
         count: usize,
     ) -> Result<Vec<CivilDate>, String> {
         self.validate()?;
-        let count = count.min(MAX_RECURRENCE_OCCURRENCES);
+        if !start.is_valid() || !from.is_valid() {
+            return Err("invalid recurrence date".into());
+        }
+        if count > MAX_RECURRENCE_OCCURRENCES {
+            // Silently returning the cap read as the full
+            // requested list (proof 17).
+            return Err(format!(
+                "at most {MAX_RECURRENCE_OCCURRENCES} occurrences per call"
+            ));
+        }
         let mut out = Vec::new();
         if count == 0 {
             return Ok(out);
@@ -281,12 +333,13 @@ impl Recurrence {
                 }
             }
             Recurrence::Weekly { interval, weekdays } => {
-                let anchor_sunday = start.add_days(-(start.weekday() as i64));
-                let Some(anchor) = anchor_sunday else {
-                    return Ok(out);
-                };
+                // Anchor on day counts, not a CivilDate: the
+                // Sunday of the start week can precede the
+                // supported year range (start -9999-01-01 is a
+                // Monday) while occurrences are inside it.
+                let anchor_days = start.to_days() - start.weekday() as i64;
                 let from_sunday_days = earliest.to_days() - earliest.weekday() as i64;
-                let weeks_between = (from_sunday_days - anchor.to_days()) / 7;
+                let weeks_between = (from_sunday_days - anchor_days) / 7;
                 let mut week = if weeks_between <= 0 {
                     0
                 } else {
@@ -299,7 +352,7 @@ impl Recurrence {
                         if !weekdays[wd as usize] {
                             continue;
                         }
-                        if let Some(d) = anchor.add_days(week * 7 + wd as i64) {
+                        if let Some(d) = CivilDate::from_days(anchor_days + week * 7 + wd as i64) {
                             if d >= earliest && out.len() < count {
                                 out.push(d);
                             }
@@ -408,24 +461,42 @@ impl Recurrence {
         Ok(out)
     }
 
-    /// Occurrences in `[from, to]` (both inclusive), capped at
-    /// [`MAX_RECURRENCE_OCCURRENCES`]. An inverted window is
-    /// an empty list, not an error.
+    /// Occurrences in `[from, to]` (both inclusive). A
+    /// range holding more than [`MAX_RECURRENCE_OCCURRENCES`]
+    /// occurrences is an error, never a silently truncated
+    /// list presented as the whole range; exactly the cap
+    /// is a complete answer. An inverted window is an
+    /// empty list, not an error.
     pub fn occurrences_between(
         &self,
         start: CivilDate,
         from: CivilDate,
         to: CivilDate,
     ) -> Result<Vec<CivilDate>, String> {
+        if !start.is_valid() || !from.is_valid() || !to.is_valid() {
+            return Err("invalid recurrence date".into());
+        }
         if to < from {
             self.validate()?;
             return Ok(Vec::new());
         }
-        Ok(self
-            .occurrences(start, from, MAX_RECURRENCE_OCCURRENCES)?
-            .into_iter()
-            .filter(|d| *d <= to)
-            .collect())
+        let occ = self.occurrences(start, from, MAX_RECURRENCE_OCCURRENCES)?;
+        let out: Vec<CivilDate> = occ.into_iter().filter(|d| *d <= to).collect();
+        // A range holding more than the cap must refuse,
+        // not present the first cap-many as the whole range
+        // (proof round 15).
+        if out.len() == MAX_RECURRENCE_OCCURRENCES {
+            if let Some(after) = out.last().and_then(|last| last.add_days(1)) {
+                if let Some(next) = self.occurrences(start, after, 1)?.first() {
+                    if *next <= to {
+                        return Err(format!(
+                            "more than {MAX_RECURRENCE_OCCURRENCES} occurrences in range"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// First occurrence strictly after `after`, if any within
@@ -435,6 +506,9 @@ impl Recurrence {
         start: CivilDate,
         after: CivilDate,
     ) -> Result<Option<CivilDate>, String> {
+        if !start.is_valid() || !after.is_valid() {
+            return Err("invalid recurrence date".into());
+        }
         let Some(from) = after.add_days(1) else {
             self.validate()?;
             return Ok(None);
@@ -446,14 +520,39 @@ impl Recurrence {
 // ---------- business days ----------
 
 fn holidays_ok(holidays: &[CivilDate]) -> bool {
-    holidays.len() <= MAX_HOLIDAYS
+    // An invalid hand-built holiday is refused, not
+    // silently dropped: dropping it would leave the day
+    // it meant to block counting as a business day.
+    holidays.len() <= MAX_HOLIDAYS && holidays.iter().all(|d| d.is_valid())
+}
+
+/// Sorted holiday day-numbers for binary-search membership:
+/// the stepping loops below would otherwise be quadratic in
+/// days x holidays on a hostile holiday list.
+fn holiday_days(holidays: &[CivilDate]) -> Vec<i64> {
+    let mut days: Vec<i64> = holidays
+        .iter()
+        .filter(|d| d.is_valid())
+        .map(|d| d.to_days())
+        .collect();
+    days.sort_unstable();
+    days.dedup();
+    days
+}
+
+fn is_business_day_in(date: CivilDate, holiday_days: &[i64]) -> bool {
+    date.is_valid()
+        && (1..=5).contains(&date.weekday())
+        && holiday_days.binary_search(&date.to_days()).is_err()
 }
 
 /// Monday..Friday and not in `holidays`. (Which days are
 /// holidays is the caller's locale knowledge; Clock does not
 /// ship a holiday calendar.)
 pub fn is_business_day(date: CivilDate, holidays: &[CivilDate]) -> bool {
-    (1..=5).contains(&date.weekday()) && !holidays.contains(&date)
+    // Over-cap lists are refused (false) rather than scanned
+    // without bound, matching the stepping entry points.
+    holidays_ok(holidays) && is_business_day_in(date, &holiday_days(holidays))
 }
 
 /// The next business day after `date` (or `date` itself when
@@ -466,12 +565,13 @@ pub fn next_business_day(
     holidays: &[CivilDate],
     inclusive: bool,
 ) -> Option<CivilDate> {
-    if !holidays_ok(holidays) {
+    if !holidays_ok(holidays) || !date.is_valid() {
         return None;
     }
+    let holiday_days = holiday_days(holidays);
     let mut cursor = if inclusive { date } else { date.add_days(1)? };
     for _ in 0..400 {
-        if is_business_day(cursor, holidays) {
+        if is_business_day_in(cursor, &holiday_days) {
             return Some(cursor);
         }
         cursor = cursor.add_days(1)?;
@@ -485,12 +585,13 @@ pub fn next_business_day(
 /// `None` for |n| > 3660, too many holidays, or a holiday
 /// list that blocks stepping for over ~55 years of days.
 pub fn add_business_days(date: CivilDate, n: i64, holidays: &[CivilDate]) -> Option<CivilDate> {
-    if !holidays_ok(holidays) || !(-3660..=3660).contains(&n) {
+    if !holidays_ok(holidays) || !date.is_valid() || !(-3660..=3660).contains(&n) {
         return None;
     }
     if n == 0 {
         return Some(date);
     }
+    let holiday_days = holiday_days(holidays);
     let step: i64 = if n > 0 { 1 } else { -1 };
     let mut remaining = n.unsigned_abs() as i64;
     let mut cursor = date;
@@ -501,7 +602,7 @@ pub fn add_business_days(date: CivilDate, n: i64, holidays: &[CivilDate]) -> Opt
             return None;
         }
         cursor = cursor.add_days(step)?;
-        if is_business_day(cursor, holidays) {
+        if is_business_day_in(cursor, &holiday_days) {
             remaining -= 1;
         }
     }
@@ -518,7 +619,7 @@ pub fn business_days_between(
     to: CivilDate,
     holidays: &[CivilDate],
 ) -> Option<i64> {
-    if !holidays_ok(holidays) {
+    if !holidays_ok(holidays) || !from.is_valid() || !to.is_valid() {
         return None;
     }
     let span = from.days_until(to);
@@ -533,11 +634,12 @@ pub fn business_days_between(
     } else {
         (to, from, -1i64)
     };
+    let holiday_days = holiday_days(holidays);
     let mut count = 0i64;
     let mut cursor = lo;
     while cursor < hi {
         cursor = cursor.add_days(1)?;
-        if is_business_day(cursor, holidays) {
+        if is_business_day_in(cursor, &holiday_days) {
             count += 1;
         }
     }
@@ -556,29 +658,27 @@ pub fn parse_clock_time(text: &str) -> Option<(u32, u32, u32)> {
     if text.chars().count() > 24 || text.chars().any(|c| c.is_control()) {
         return None;
     }
-    let compact: String = text
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    match compact.as_str() {
+    // Strict shape: surrounding whitespace and one space
+    // before a meridiem are fine; internal whitespace
+    // (`7 :30`, `n o o n`, `7p m`) is not a clock time.
+    let trimmed = text.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
         "noon" => return Some((12, 0, 0)),
         "midnight" => return Some((0, 0, 0)),
         _ => {}
     }
-    let (body, meridiem) = if let Some(b) = compact.strip_suffix("a.m.") {
-        (b, Some(false))
-    } else if let Some(b) = compact.strip_suffix("p.m.") {
-        (b, Some(true))
-    } else if let Some(b) = compact.strip_suffix("am") {
-        (b, Some(false))
-    } else if let Some(b) = compact.strip_suffix("pm") {
-        (b, Some(true))
+    let (body, meridiem) = if let Some(b) = trimmed.strip_suffix("a.m.") {
+        (b.trim_end(), Some(false))
+    } else if let Some(b) = trimmed.strip_suffix("p.m.") {
+        (b.trim_end(), Some(true))
+    } else if let Some(b) = trimmed.strip_suffix("am") {
+        (b.trim_end(), Some(false))
+    } else if let Some(b) = trimmed.strip_suffix("pm") {
+        (b.trim_end(), Some(true))
     } else {
-        (compact.as_str(), None)
+        (trimmed.as_str(), None)
     };
-    if body.is_empty() {
+    if body.is_empty() || body.chars().any(|c| c.is_whitespace()) {
         return None;
     }
     let (hour, minute, second) = if body.contains(':') {
@@ -586,11 +686,19 @@ pub fn parse_clock_time(text: &str) -> Option<(u32, u32, u32)> {
         if parts.len() > 3 {
             return None;
         }
+        // Hour 1-2 digits; minute/second exactly two, so
+        // `7:5` is refused rather than read as 07:05.
+        if parts[0].is_empty()
+            || parts[0].len() > 2
+            || !parts[0].bytes().all(|b| b.is_ascii_digit())
+            || parts[1..]
+                .iter()
+                .any(|part| part.len() != 2 || !part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
         let mut nums = [0u32; 3];
         for (i, part) in parts.iter().enumerate() {
-            if part.is_empty() || part.len() > 2 || !part.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
             nums[i] = part.parse().ok()?;
         }
         (nums[0], nums[1], nums[2])
@@ -600,7 +708,9 @@ pub fn parse_clock_time(text: &str) -> Option<(u32, u32, u32)> {
         }
         match body.len() {
             1 | 2 => (body.parse().ok()?, 0, 0),
-            3 => (body[..1].parse().ok()?, body[1..].parse().ok()?, 0),
+            // `730` is 07:30; `070`/`007` are ambiguous
+            // zero-padded fragments, refused.
+            3 if !body.starts_with('0') => (body[..1].parse().ok()?, body[1..].parse().ok()?, 0),
             4 => (body[..2].parse().ok()?, body[2..].parse().ok()?, 0),
             _ => return None,
         }
@@ -700,12 +810,47 @@ fn parse_relative_secs(text: &str) -> Result<i64, String> {
         return Err("say how long, like 'in 2 hours'".into());
     }
     if t.contains(':') {
-        let ms = crate::model::parse_duration(t)?;
-        return Ok(ms / 1000);
+        // Same canonical colon shape as the timer parser
+        // (m:ss / h:mm:ss, two-digit minute/second fields),
+        // but the cap is this parser's 366 days, not the
+        // timer parser's 7: "in 200:00:00" is a valid
+        // relative instant just as "in 200 hours" is.
+        let parts: Vec<&str> = t.split(':').collect();
+        if parts.len() > 3 {
+            return Err("use h:mm:ss at most".into());
+        }
+        let mut secs: i64 = 0;
+        for (i, part) in parts.iter().enumerate() {
+            if part.is_empty()
+                || !part.bytes().all(|b| b.is_ascii_digit())
+                || (i > 0 && part.len() != 2)
+                || (i == 0 && part.len() > 6)
+            {
+                return Err(format!("{part:?} is not a number"));
+            }
+            let v: i64 = part
+                .parse()
+                .map_err(|_| format!("{part:?} is not a number"))?;
+            if i > 0 && v >= 60 {
+                return Err("minutes/seconds must be under 60".into());
+            }
+            secs = secs
+                .checked_mul(60)
+                .and_then(|s| s.checked_add(v))
+                .ok_or_else(|| "that is over a year away".to_string())?;
+            if secs > 366 * 86_400 {
+                return Err("that is over a year away".into());
+            }
+        }
+        if secs <= 0 {
+            return Err("that is not in the future".into());
+        }
+        return Ok(secs);
     }
     let mut rest = t;
     let mut total_secs: f64 = 0.0;
     let mut any = false;
+    let mut seen_units: Vec<&'static str> = Vec::new();
     while !rest.trim().is_empty() {
         rest = rest.trim_start();
         let num_len = rest
@@ -722,21 +867,25 @@ fn parse_relative_secs(text: &str) -> Result<i64, String> {
             .find(|c: char| !c.is_ascii_alphabetic())
             .unwrap_or(rest.len());
         let unit = &rest[..unit_len];
-        let factor = match unit {
+        let (unit_class, factor): (&'static str, f64) = match unit {
             // A bare number after "in" reads as minutes
             // ("in 5" at a clock app), unlike timer durations
             // where it reads as seconds.
-            "" | "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
-            "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
-            "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
-            "d" | "day" | "days" => 86_400.0,
-            "w" | "week" | "weeks" => 604_800.0,
+            "" | "m" | "min" | "mins" | "minute" | "minutes" => ("m", 60.0),
+            "s" | "sec" | "secs" | "second" | "seconds" => ("s", 1.0),
+            "h" | "hr" | "hrs" | "hour" | "hours" => ("h", 3600.0),
+            "d" | "day" | "days" => ("d", 86_400.0),
+            "w" | "week" | "weeks" => ("w", 604_800.0),
             other => {
                 return Err(format!(
                     "unknown unit {other:?}; use minutes, hours or days"
                 ))
             }
         };
+        if seen_units.contains(&unit_class) {
+            return Err(format!("duplicate unit {unit:?} in duration"));
+        }
+        seen_units.push(unit_class);
         if !value.is_finite() || value < 0.0 {
             return Err("duration cannot be negative".into());
         }
@@ -749,6 +898,11 @@ fn parse_relative_secs(text: &str) -> Result<i64, String> {
     }
     if !any || total_secs < 1.0 {
         return Err("that is not in the future".into());
+    }
+    // Fractional seconds are not rounded into a different
+    // instant than the one asked for.
+    if (total_secs - total_secs.round()).abs() > 1e-9 {
+        return Err("that is finer than one second".into());
     }
     Ok(total_secs.round() as i64)
 }
@@ -786,7 +940,12 @@ fn when_unix(date: CivilDate, time: (u32, u32, u32), offset_min: i32) -> Option<
         + time.0 as i128 * 3600
         + time.1 as i128 * 60
         + time.2 as i128;
-    i64::try_from(local - offset_min as i128 * 60).ok()
+    // Supported instant range (year 0..=9999), as in
+    // analytics: a parsed year-10000 instant is not an
+    // answer (proof 16).
+    i64::try_from(local - offset_min as i128 * 60)
+        .ok()
+        .filter(|unix| (-62_167_219_200..=253_402_300_799).contains(unix))
 }
 
 fn time_label(time: (u32, u32, u32)) -> String {
@@ -842,6 +1001,7 @@ pub fn parse_time_expression(
         let secs = parse_relative_secs(rest)?;
         let unix = now_unix
             .checked_add(secs)
+            .filter(|unix| (-62_167_219_200..=253_402_300_799).contains(unix))
             .ok_or_else(|| "that instant is out of range".to_string())?;
         return Ok(ParsedWhen {
             unix,
@@ -889,6 +1049,9 @@ pub fn parse_time_expression(
     } else {
         (tokens[0], false)
     };
+    if skip_week && matches!(head, "today" | "tomorrow") {
+        return Err(format!("could not read a date/time in {text:?}"));
+    }
     let day_word = matches!(head, "today" | "tomorrow") || weekday_from_name(head).is_some();
     if day_word && !skip_week || (skip_week && weekday_from_name(head).is_some()) {
         let rest = &tokens[if skip_week { 2 } else { 1 }..];
@@ -910,16 +1073,19 @@ pub fn parse_time_expression(
         } else {
             let target = weekday_from_name(head).unwrap_or(0);
             let mut ahead = (target as i64 - today.weekday() as i64).rem_euclid(7);
-            // Today only counts if the time is still ahead.
-            if ahead == 0 {
+            if skip_week {
+                // "next <weekday>" is the weekday of next
+                // week whether or not today's time has
+                // passed; applying the passed-time roll as
+                // well pushed it two weeks out.
+                ahead += 7;
+            } else if ahead == 0 {
+                // Today only counts if the time is still ahead.
                 if let Some(unix) = when_unix(today, time, offset_min) {
                     if unix <= now_unix {
                         ahead = 7;
                     }
                 }
-            }
-            if skip_week {
-                ahead += 7;
             }
             (
                 today
@@ -970,17 +1136,46 @@ fn parse_explicit_date(
     if tokens.len() == 1 && tokens[0].contains('-') {
         let parts: Vec<&str> = tokens[0].split('-').collect();
         if parts.len() == 3 {
+            // Strict YYYY-MM-DD: signed or single-digit fields
+            // (`2026-+2-05`, `2026-2-5`) are refused.
+            if parts[0].len() != 4
+                || parts[1].len() != 2
+                || parts[2].len() != 2
+                || !parts
+                    .iter()
+                    .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return None;
+            }
             let year: i64 = parts[0].parse().ok()?;
             let month: u32 = parts[1].parse().ok()?;
             let day: u32 = parts[2].parse().ok()?;
-            if parts[0].len() != 4 {
-                return None;
-            }
             return CivilDate::new(year, month, day);
         }
         return None;
     }
-    // 25 dec 2026 / dec 25 2026 / 25 dec / dec 25
+    // 25 dec 2026 / dec 25 2026 / 25 dec / dec 25. Numeric
+    // tokens are unsigned decimal (day 1-2 digits, year
+    // exactly four): `+25 dec 2026` and `25 dec 02026` are
+    // refused rather than silently normalised.
+    let digits = |tok: &str, min: usize, max: usize| {
+        (min..=max).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_digit())
+    };
+    let numeric_ok = match tokens.len() {
+        2 => {
+            (digits(tokens[0], 1, 2) && month_from_name(tokens[1]).is_some())
+                || (month_from_name(tokens[0]).is_some() && digits(tokens[1], 1, 2))
+        }
+        3 => {
+            digits(tokens[2], 4, 4)
+                && ((digits(tokens[0], 1, 2) && month_from_name(tokens[1]).is_some())
+                    || (month_from_name(tokens[0]).is_some() && digits(tokens[1], 1, 2)))
+        }
+        _ => false,
+    };
+    if !numeric_ok {
+        return None;
+    }
     let (day, month, year) = match tokens.len() {
         2 => {
             if let (Ok(day), Some(month)) = (tokens[0].parse::<u32>(), month_from_name(tokens[1])) {
@@ -1017,7 +1212,9 @@ fn parse_explicit_date(
     }
     // No year: next occurrence of that month/day at `time`
     // (Feb 29 waits for a leap year).
-    for ahead in 0..8 {
+    // 12 years covers Feb 29 across a non-leap century
+    // (2096 -> 2104 is an 8-year wait).
+    for ahead in 0..=12 {
         if let Some(date) = CivilDate::new(today.year + ahead, month, day) {
             if let Some(unix) = when_unix(date, time, offset_min) {
                 if unix > now_unix {
@@ -1069,11 +1266,15 @@ pub fn bedtimes_for_wake(
     count: u32,
 ) -> Result<Vec<SleepOption>, String> {
     validate_sleep_inputs(cycle_min, fall_asleep_min, count)?;
+    if !(-62_167_219_200..=253_402_300_799).contains(&wake_unix) {
+        return Err("that instant is out of range".into());
+    }
     let mut out = Vec::new();
     for cycles in 1..=count {
         let sleep_minutes = cycle_min * cycles as i64;
         let bedtime_unix = wake_unix
             .checked_sub((sleep_minutes + fall_asleep_min) * 60)
+            .filter(|t| (-62_167_219_200..=253_402_300_799).contains(t))
             .ok_or_else(|| "that instant is out of range".to_string())?;
         out.push(SleepOption {
             bedtime_unix,
@@ -1096,11 +1297,15 @@ pub fn wake_times_for_bedtime(
     count: u32,
 ) -> Result<Vec<SleepOption>, String> {
     validate_sleep_inputs(cycle_min, fall_asleep_min, count)?;
+    if !(-62_167_219_200..=253_402_300_799).contains(&bedtime_unix) {
+        return Err("that instant is out of range".into());
+    }
     let mut out = Vec::new();
     for cycles in 1..=count {
         let sleep_minutes = cycle_min * cycles as i64;
         let wake_unix = bedtime_unix
             .checked_add((sleep_minutes + fall_asleep_min) * 60)
+            .filter(|t| (-62_167_219_200..=253_402_300_799).contains(t))
             .ok_or_else(|| "that instant is out of range".to_string())?;
         out.push(SleepOption {
             bedtime_unix,
@@ -1129,7 +1334,9 @@ pub fn bedtime_for_alarm(
     let wake_unix = alarm.next_trigger(now_unix, offset_min)?;
     let sleep_minutes = cycle_min * cycles as i64;
     Some(SleepOption {
-        bedtime_unix: wake_unix.checked_sub((sleep_minutes + fall_asleep_min) * 60)?,
+        bedtime_unix: wake_unix
+            .checked_sub((sleep_minutes + fall_asleep_min) * 60)
+            .filter(|t| (-62_167_219_200..=253_402_300_799).contains(t))?,
         wake_unix,
         cycles,
         sleep_minutes,
@@ -1250,9 +1457,27 @@ fn offset_at_local_noon(city: &WorldCity, date: CivilDate) -> i32 {
 
 /// Daylight analytics for `year` (1900..=2200); `None`
 /// outside that range.
+fn city_is_valid(city: &WorldCity) -> bool {
+    // A DST-rule city's standard offset may not exceed
+    // +13:00, or its daylight offset passes UTC+14:00.
+    // A catalogue name must carry its catalogue offset
+    // (proof 18).
+    valid_std_offset(rule_for_city(city), city.offset_min)
+        && !crate::dst::catalogue_offset_mismatch(city)
+        && city.lat_deg.is_finite()
+        && (-90.0..=90.0).contains(&city.lat_deg)
+        && city.lon_deg.is_finite()
+        && (-180.0..=180.0).contains(&city.lon_deg)
+}
+
 pub fn daylight_year(city: &WorldCity, year: i64) -> Option<DaylightYear> {
-    if !(1900..=2200).contains(&year) {
+    if !city_is_valid(city) || !(1900..=2200).contains(&year) {
         return None;
+    }
+    if let Some(coverage) = analytics_coverage_start(city) {
+        if CivilDate::new(year, 1, 1)?.to_days() * 86_400 < coverage {
+            return None;
+        }
     }
     let jan1 = CivilDate::new(year, 1, 1)?;
     let days = if crate::time::is_leap_year(year) {
@@ -1348,8 +1573,15 @@ pub struct DaylightChange {
 /// `None` for dates outside 1900..=2200 (the neighbours are
 /// read across year boundaries, so Dec 31 / Jan 1 work).
 pub fn daylight_change(city: &WorldCity, date: CivilDate) -> Option<DaylightChange> {
-    if !(1900..=2200).contains(&date.year) {
+    if !city_is_valid(city) || !(1900..=2200).contains(&date.year) || !date.is_valid() {
         return None;
+    }
+    if let Some(coverage) = analytics_coverage_start(city) {
+        // Yesterday is read too: it must be inside coverage,
+        // not just the requested date.
+        if (date.to_days() - 1) * 86_400 < coverage {
+            return None;
+        }
     }
     let length = |d: CivilDate| {
         sun_times(city, d.year, d.month, d.day, offset_at_local_noon(city, d))
@@ -1387,13 +1619,36 @@ pub struct OffsetSegment {
 /// instants whose UTC year is outside 1900..=2200 (the rule
 /// engine's honest range).
 pub fn offset_timeline(city: &WorldCity, from_unix: i64, to_unix: i64) -> Vec<OffsetSegment> {
-    if to_unix <= from_unix || to_unix as i128 - from_unix as i128 > 5 * 366 * 86_400 {
-        return Vec::new();
+    offset_timeline_checked(city, from_unix, to_unix).unwrap_or_default()
+}
+
+/// [`offset_timeline`] with refusal honesty: `None` for an
+/// invalid city, an inverted/empty or over-long window, or
+/// a window outside the rule engine's modelled coverage,
+/// instead of an empty list that reads as a checked
+/// timeline with no segments (proof round 15).
+pub fn offset_timeline_checked(
+    city: &WorldCity,
+    from_unix: i64,
+    to_unix: i64,
+) -> Option<Vec<OffsetSegment>> {
+    if !city_is_valid(city)
+        || to_unix <= from_unix
+        || to_unix as i128 - from_unix as i128 > 5 * 366 * 86_400
+    {
+        return None;
     }
     let from_year = civil_from_unix(from_unix, 0).year;
-    let to_year = civil_from_unix(to_unix, 0).year;
+    // `to_unix` is exclusive: a window ending exactly at
+    // 2201-01-01 covers only instants in 2200.
+    let to_year = civil_from_unix(to_unix - 1, 0).year;
     if !(1900..=2200).contains(&from_year) || !(1900..=2200).contains(&to_year) {
-        return Vec::new();
+        return None;
+    }
+    if let Some(coverage) = analytics_coverage_start(city) {
+        if from_unix < coverage {
+            return None;
+        }
     }
     let mut points: Vec<i64> = transitions_between(city, from_unix, to_unix)
         .into_iter()
@@ -1405,18 +1660,20 @@ pub fn offset_timeline(city: &WorldCity, from_unix: i64, to_unix: i64) -> Vec<Of
     let mut bounds = vec![from_unix];
     bounds.extend(points);
     bounds.push(to_unix);
-    bounds
-        .windows(2)
-        .map(|w| {
-            let (offset_min, is_dst) = effective_offset(city, w[0]);
-            OffsetSegment {
-                from_unix: w[0],
-                to_unix: w[1],
-                offset_min,
-                is_dst,
-            }
-        })
-        .collect()
+    Some(
+        bounds
+            .windows(2)
+            .map(|w| {
+                let (offset_min, is_dst) = effective_offset(city, w[0]);
+                OffsetSegment {
+                    from_unix: w[0],
+                    to_unix: w[1],
+                    offset_min,
+                    is_dst,
+                }
+            })
+            .collect(),
+    )
 }
 
 /// One UTC calendar year of DST for a city. The window is the
@@ -1432,9 +1689,15 @@ pub struct DstYearSummary {
     pub standard_seconds: i64,
     pub min_offset_min: i32,
     pub max_offset_min: i32,
-    /// First spring-forward (standard -> DST) instant, if any.
+    /// First spring-forward instant, if any: the first
+    /// transition where the offset increases (clocks jump
+    /// ahead), whether into DST or, as in Paraguay's 2024
+    /// permanent-offset adoption, into a new standard
+    /// offset. Direction, not the DST flag, decides.
     pub spring_forward: Option<i64>,
-    /// First fall-back (DST -> standard) instant, if any.
+    /// First fall-back instant, if any: the first
+    /// transition where the offset decreases, likewise by
+    /// direction rather than the DST flag.
     pub fall_back: Option<i64>,
 }
 
@@ -1462,15 +1725,22 @@ pub fn dst_year_summary(city: &WorldCity, year: i64) -> Option<DstYearSummary> {
             standard_seconds += seg.to_unix - seg.from_unix;
         }
     }
+    // Spring/fall are clock directions, not DST-flag
+    // edges: Paraguay's permanent-offset adoption springs
+    // forward into a standard offset (dst_after is false),
+    // and reporting no spring-forward that year hid the
+    // gap (proof round 15).
+    let direction =
+        |instant: i64| effective_offset(city, instant).0 - effective_offset(city, instant - 1).0;
     Some(DstYearSummary {
         year,
         spring_forward: transitions
             .iter()
-            .find(|(_, after)| *after)
+            .find(|(instant, _)| direction(*instant) > 0)
             .map(|(instant, _)| *instant),
         fall_back: transitions
             .iter()
-            .find(|(_, after)| !*after)
+            .find(|(instant, _)| direction(*instant) < 0)
             .map(|(instant, _)| *instant),
         transitions,
         dst_seconds,
@@ -1510,7 +1780,11 @@ pub struct AlarmDstDay {
 }
 
 fn alarm_dst_day(city: &WorldCity, hour: u32, minute: u32, date: CivilDate) -> Option<AlarmDstDay> {
-    let resolution = resolve_local(city, date.year, date.month, date.day, hour, minute, 0)?;
+    // Checked resolver: a wall time in the fold/gap at a
+    // coverage boundary (Apia 2021-04-04) resolved Unique
+    // under the fixed-offset model (proof 16).
+    let resolution =
+        crate::dst::resolve_local_checked(city, date.year, date.month, date.day, hour, minute, 0)?;
     Some(match resolution {
         LocalResolution::Unique(unix) => AlarmDstDay {
             date,
@@ -1540,8 +1814,9 @@ fn alarm_dst_day(city: &WorldCity, hour: u32, minute: u32, date: CivilDate) -> O
 }
 
 /// Resolution of a daily `hour:minute` alarm for `days` local
-/// dates from `from` (capped at 62), so a planner can show
-/// the clock-change week honestly. Empty for an invalid time.
+/// dates from `from` (at most 62), so a planner can show
+/// the clock-change week honestly. Empty for an invalid time
+/// or `days` over the cap.
 pub fn alarm_dst_days(
     city: &WorldCity,
     hour: u32,
@@ -1549,13 +1824,30 @@ pub fn alarm_dst_days(
     from: CivilDate,
     days: usize,
 ) -> Vec<AlarmDstDay> {
-    if hour > 23 || minute > 59 {
+    if hour > 23 || minute > 59 || !city_is_valid(city) || !from.is_valid() {
         return Vec::new();
     }
-    (0..days.min(62) as i64)
+    if let Some(coverage) = analytics_coverage_start(city) {
+        if from.to_days() * 86_400 < coverage {
+            return Vec::new();
+        }
+    }
+    if days > 62 {
+        // Clamping to 62 read as checking every requested
+        // date (proof 17); empty is the refusal.
+        return Vec::new();
+    }
+    let wanted = days;
+    let out: Vec<AlarmDstDay> = (0..wanted as i64)
         .filter_map(|i| from.add_days(i))
         .filter_map(|date| alarm_dst_day(city, hour, minute, date))
-        .collect()
+        .collect();
+    // All-or-nothing: a silently shortened list would claim
+    // the missing dates were checked and found ordinary.
+    if out.len() != wanted {
+        return Vec::new();
+    }
+    out
 }
 
 /// Only the gap/fold dates for a daily `hour:minute` alarm in
@@ -1563,22 +1855,48 @@ pub fn alarm_dst_days(
 /// a policy for. Empty for most alarm times (03:30 is usually
 /// safe; 02:30 in US/EU cities is not).
 pub fn alarm_dst_impacts(city: &WorldCity, hour: u32, minute: u32, year: i64) -> Vec<AlarmDstDay> {
-    if hour > 23 || minute > 59 || !(1900..=2200).contains(&year) {
-        return Vec::new();
+    alarm_dst_impacts_checked(city, hour, minute, year).unwrap_or_default()
+}
+
+/// [`alarm_dst_impacts`] with refusal honesty: `None` for
+/// an invalid time, a year outside 1900..=2200, or a year
+/// only partially inside the rule engine's modelled
+/// coverage, instead of an empty list that reads as
+/// "checked, no alarm date affected" (proof round 15).
+/// A fully covered year with no gap/fold dates answers
+/// `Some([])`.
+pub fn alarm_dst_impacts_checked(
+    city: &WorldCity,
+    hour: u32,
+    minute: u32,
+    year: i64,
+) -> Option<Vec<AlarmDstDay>> {
+    if hour > 23 || minute > 59 || !city_is_valid(city) || !(1900..=2200).contains(&year) {
+        return None;
     }
-    let Some(jan1) = CivilDate::new(year, 1, 1) else {
-        return Vec::new();
-    };
+    if let Some(coverage) = analytics_coverage_start(city) {
+        let jan1 = CivilDate::new(year, 1, 1).map(|d| d.to_days() * 86_400);
+        if jan1.map(|start| start < coverage).unwrap_or(true) {
+            return None;
+        }
+    }
+    let jan1 = CivilDate::new(year, 1, 1)?;
     let days = if crate::time::is_leap_year(year) {
         366
     } else {
         365
     };
-    (0..days)
-        .filter_map(|i| jan1.add_days(i))
-        .filter_map(|date| alarm_dst_day(city, hour, minute, date))
-        .filter(|day| day.kind != AlarmDstKind::Unique)
-        .collect()
+    // All-or-nothing like alarm_dst_days: a date that fails
+    // to resolve must not silently shorten the year.
+    let mut out = Vec::new();
+    for i in 0..days {
+        let date = jan1.add_days(i)?;
+        let day = alarm_dst_day(city, hour, minute, date)?;
+        if day.kind != AlarmDstKind::Unique {
+            out.push(day);
+        }
+    }
+    Some(out)
 }
 
 // ---------- timer finish timeline ----------
@@ -1601,9 +1919,8 @@ pub struct TimerFinish {
 /// Every timer-cycle finish in `[now_ms, now_ms + horizon_ms]`
 /// across all timers, soonest first (ties by timer id, then
 /// cycle) — the "what rings next, and after that" view the
-/// single next-timer read cannot give. `horizon_ms` is
-/// clamped to 30 days, at most [`MAX_TIMELINE_TIMERS`] timers
-/// are considered and at most
+/// single next-timer read cannot give. `horizon_ms` must be
+/// 0..=30 days (empty otherwise), every timer is considered and at most
 /// [`MAX_TIMER_TIMELINE_ENTRIES`] finishes returned. Finished
 /// timers contribute nothing; a zero-duration timer finishes
 /// once at `now_ms`.
@@ -1612,58 +1929,123 @@ pub fn timer_finish_timeline(
     now_ms: i64,
     horizon_ms: i64,
 ) -> Vec<TimerFinish> {
-    let horizon_end = now_ms as i128 + horizon_ms.clamp(0, 30 * 86_400_000) as i128;
-    let mut out = Vec::new();
-    for timer in timers.iter().take(MAX_TIMELINE_TIMERS) {
-        if timer.state == TimerState::Finished {
-            continue;
+    if !(0..=30 * 86_400_000).contains(&horizon_ms) {
+        // Clamping a negative/over-long horizon answered
+        // a different question than asked (proof 17).
+        return Vec::new();
+    }
+    let horizon_end = now_ms as i128 + horizon_ms as i128;
+    // Bounded top-N heap of (finish, id, cycle, timer
+    // index): materialising up to 256 finishes (with a
+    // cloned label) per timer before truncating was
+    // unbounded intermediate allocation on a hostile
+    // slice (proof 18). Labels resolve only for retained
+    // entries.
+    let mut heap: std::collections::BinaryHeap<(i64, u64, u32, usize)> =
+        std::collections::BinaryHeap::new();
+    let offer = |heap: &mut std::collections::BinaryHeap<(i64, u64, u32, usize)>,
+                 finish: i128,
+                 id: u64,
+                 cycle: u32,
+                 idx: usize|
+     -> bool {
+        // Returns false when this timer's later (larger)
+        // finishes cannot enter the top set either.
+        if finish > horizon_end || finish > i64::MAX as i128 {
+            return false;
         }
-        let label: String = timer.label.chars().take(200).collect();
-        let projected = timer.state != TimerState::Running;
-        let first_cycle = timer.cycles_done.saturating_add(1);
-        if timer.duration_ms <= 0 {
-            if (now_ms as i128) <= horizon_end {
-                out.push(TimerFinish {
-                    timer_id: timer.id,
-                    label,
-                    cycle: first_cycle,
-                    finish_ms: now_ms,
-                    projected,
-                });
+        if finish < now_ms as i128 {
+            return true;
+        }
+        let key = (finish as i64, id, cycle);
+        if heap.len() >= MAX_TIMER_TIMELINE_ENTRIES {
+            let worst = heap.peek().map(|w| (w.0, w.1, w.2)).unwrap();
+            if key >= worst {
+                return finish < worst.0 as i128;
             }
+            heap.pop();
+        }
+        heap.push((key.0, key.1, key.2, idx));
+        true
+    };
+    // Scan every timer: taking the first MAX_TIMELINE_TIMERS
+    // dropped a sooner finish from a later timer, breaking
+    // soonest-first (proof 16). Output stays capped.
+    for (idx, timer) in timers.iter().enumerate() {
+        if timer.state == TimerState::Finished
+            || timer.cycles_done >= timer.cycles_total.max(1)
+            // Forged Running with no end has no known finish.
+            || (timer.state == TimerState::Running && timer.ends_at_ms().is_none())
+            // Negative duration is invalid, never finishing
+            // (zero keeps its documented immediate finish).
+            || timer.duration_ms < 0
+            // Idle with cycles already done is inconsistent:
+            // start() resets the count, so projecting only
+            // the remaining cycles invents history (proof 18).
+            || (timer.state == TimerState::Idle && timer.cycles_done > 0)
+        {
             continue;
         }
-        let cycles_after = timer
-            .cycles_total
-            .max(1)
-            .saturating_sub(timer.cycles_done.saturating_add(1));
-        let mut finish = now_ms as i128 + timer.remaining_ms(now_ms).max(0) as i128;
-        for i in 0..=cycles_after {
-            if finish > horizon_end {
+        if timer.duration_ms == 0 {
+            offer(
+                &mut heap,
+                now_ms as i128,
+                timer.id,
+                timer.cycles_done.saturating_add(1),
+                idx,
+            );
+            continue;
+        }
+        // First future finish and its cycle. A running timer
+        // overdue by whole cycles has already burned them
+        // (poll semantics): projecting from `now` shifted
+        // every later finish late (proof 18).
+        let (mut finish, mut cycle) = if timer.state == TimerState::Running {
+            let end = timer.ends_at_ms().unwrap_or(now_ms) as i128;
+            let duration = timer.duration_ms as i128;
+            if end > now_ms as i128 {
+                (end, timer.cycles_done.saturating_add(1))
+            } else {
+                let burned = (now_ms as i128 - end) / duration + 1;
+                let done = timer.cycles_done as i128 + burned;
+                if done >= timer.cycles_total.max(1) as i128 {
+                    continue;
+                }
+                (end + burned * duration, done as u32 + 1)
+            }
+        } else {
+            (
+                now_ms as i128 + timer.remaining_ms(now_ms).max(0) as i128,
+                timer.cycles_done.saturating_add(1),
+            )
+        };
+        while cycle <= timer.cycles_total.max(1) {
+            if !offer(&mut heap, finish, timer.id, cycle, idx) {
                 break;
-            }
-            if finish >= now_ms as i128 {
-                out.push(TimerFinish {
-                    timer_id: timer.id,
-                    label: label.clone(),
-                    cycle: first_cycle.saturating_add(i),
-                    finish_ms: finish as i64,
-                    projected,
-                });
             }
             finish += timer.duration_ms as i128;
-            if out.len() >= MAX_TIMER_TIMELINE_ENTRIES * 4 {
-                break;
-            }
+            cycle = cycle.saturating_add(1);
         }
     }
+    let mut out: Vec<TimerFinish> = heap
+        .into_iter()
+        .map(|(finish_ms, timer_id, cycle, idx)| {
+            let timer = &timers[idx];
+            TimerFinish {
+                timer_id,
+                label: timer.label.chars().take(200).collect(),
+                cycle,
+                finish_ms,
+                projected: timer.state != TimerState::Running,
+            }
+        })
+        .collect();
     out.sort_by(|a, b| {
         a.finish_ms
             .cmp(&b.finish_ms)
             .then(a.timer_id.cmp(&b.timer_id))
             .then(a.cycle.cmp(&b.cycle))
     });
-    out.truncate(MAX_TIMER_TIMELINE_ENTRIES);
     out
 }
 
@@ -1728,6 +2110,23 @@ pub fn pace_plan_with_strategy(
 ) -> Option<PacePlan> {
     if target_total_ms <= 0 || total_laps == 0 || total_laps > MAX_PACE_LAPS {
         return None;
+    }
+    // Forged laps must not produce an on-pace plan: within
+    // the configured race, lap_ms must be the exact total
+    // progression and indices sequential. Laps beyond the
+    // race are documented as ignored, so they are neither
+    // validated nor scanned (an unbounded forged tail must
+    // not make this linear in hostile input).
+    let mut prev_total = 0i64;
+    for (i, lap) in stopwatch.laps.iter().take(total_laps).enumerate() {
+        if lap.index != i + 1
+            || lap.lap_ms <= 0
+            || lap.total_ms <= prev_total
+            || lap.total_ms - prev_total != lap.lap_ms
+        {
+            return None;
+        }
+        prev_total = lap.total_ms;
     }
     let weights: Vec<f64> = (0..total_laps)
         .map(|i| {
@@ -2012,9 +2411,14 @@ mod tests {
         .occurrences(d(2026, 1, 1), d(2026, 1, 1), 1)
         .is_err());
         let daily = Recurrence::Daily { interval: 1 };
+        // Proof 17: over-cap count refuses instead of
+        // silently returning the cap.
+        assert!(daily
+            .occurrences(d(2026, 1, 1), d(2026, 1, 1), usize::MAX)
+            .is_err());
         assert_eq!(
             daily
-                .occurrences(d(2026, 1, 1), d(2026, 1, 1), usize::MAX)
+                .occurrences(d(2026, 1, 1), d(2026, 1, 1), MAX_RECURRENCE_OCCURRENCES)
                 .unwrap()
                 .len(),
             MAX_RECURRENCE_OCCURRENCES
@@ -2392,7 +2796,10 @@ mod tests {
         let mut fast = CountdownTimer::new(1, "fast", 1000);
         fast.set_cycles_total(999);
         fast.start(now_ms);
-        let timeline = timer_finish_timeline(&[fast], now_ms, i64::MAX);
+        // Proof 17: over-long horizon refuses (empty)
+        // instead of clamping to 30 days.
+        assert!(timer_finish_timeline(&[fast.clone()], now_ms, i64::MAX).is_empty());
+        let timeline = timer_finish_timeline(&[fast], now_ms, 30 * 86_400_000);
         assert_eq!(timeline.len(), MAX_TIMER_TIMELINE_ENTRIES);
         let zero = CountdownTimer::new(9, "zero", 0);
         let timeline = timer_finish_timeline(&[zero], now_ms, 0);
@@ -2442,5 +2849,222 @@ mod tests {
         assert!(pace_plan(&sw, 600_000, MAX_PACE_LAPS + 1).is_none());
         let single = pace_plan(&sw, 60_000, 1).unwrap();
         assert_eq!(single.splits[0].target_cumulative_ms, 60_000);
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+    use crate::model::WORLD_CITIES;
+
+    fn city(name: &str) -> &'static WorldCity {
+        WORLD_CITIES.iter().find(|c| c.name == name).unwrap()
+    }
+    const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn proof_clock_time_strictness() {
+        for bad in [
+            "7:5",
+            "7:5:05",
+            "007",
+            "070",
+            "7 :30",
+            "7: 30",
+            "n o o n",
+            "7p m",
+            "7 : 30 pm",
+            "+7:30",
+            "7:30:5",
+        ] {
+            assert_eq!(parse_clock_time(bad), None, "{bad:?}");
+        }
+        for (good, want) in [
+            ("7:05", (7, 5, 0)),
+            ("730", (7, 30, 0)),
+            ("0730", (7, 30, 0)),
+            ("19:30", (19, 30, 0)),
+            ("7 pm", (19, 0, 0)),
+            ("7pm", (19, 0, 0)),
+            ("12am", (0, 0, 0)),
+            ("noon", (12, 0, 0)),
+            (" 7:30 ", (7, 30, 0)),
+        ] {
+            assert_eq!(parse_clock_time(good), Some(want), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn proof_explicit_date_strictness() {
+        for bad in [
+            "+25 dec 2026",
+            "25 dec +2026",
+            "dec +25 2026",
+            "2026-2-05",
+            "2026-02-5",
+            "2026-+2-05",
+            "25 dec 02026",
+            "2026-02-30",
+            "31 apr 2026",
+            "25 dec 99999",
+            "0 dec 2026",
+        ] {
+            assert!(parse_time_expression(bad, NOW, -300).is_err(), "{bad:?}");
+        }
+        assert!(parse_time_expression("25 dec 2026", NOW, -300).is_ok());
+        assert!(parse_time_expression("2026-12-25", NOW, -300).is_ok());
+        // Extreme now / offset never panic.
+        for now in [i64::MIN, i64::MAX] {
+            for text in [
+                "tomorrow",
+                "friday 7:30",
+                "25 dec 2026",
+                "in 2 hours",
+                "7:30",
+            ] {
+                let _ = parse_time_expression(text, now, 0);
+            }
+        }
+        assert!(parse_time_expression("tomorrow", NOW, i32::MAX).is_err());
+        assert!(parse_time_expression("tomorrow", NOW, i32::MIN).is_err());
+    }
+
+    #[test]
+    fn proof_hostile_civil_date_refused() {
+        let hostile = CivilDate {
+            year: i64::MAX,
+            month: 1,
+            day: 1,
+        };
+        let valid = CivilDate::new(2026, 1, 15).unwrap();
+        for rule in [
+            Recurrence::Daily { interval: 1 },
+            Recurrence::Weekly {
+                interval: 1,
+                weekdays: [true; 7],
+            },
+            Recurrence::MonthlyDay {
+                interval: 1,
+                day: 15,
+                policy: MonthEndPolicy::Clamp,
+            },
+            Recurrence::MonthlyWeekday {
+                interval: 1,
+                nth: 1,
+                weekday: 1,
+            },
+            Recurrence::Yearly {
+                interval: 1,
+                month: 1,
+                day: 15,
+                policy: MonthEndPolicy::Clamp,
+            },
+        ] {
+            assert!(rule.occurrences(hostile, valid, 3).is_err(), "{rule:?}");
+            assert!(rule.occurrences(valid, hostile, 3).is_err(), "{rule:?}");
+            assert!(
+                rule.occurrences_between(valid, hostile, valid).is_err(),
+                "{rule:?}"
+            );
+        }
+        let bad_month = CivilDate {
+            year: 2026,
+            month: 13,
+            day: 1,
+        };
+        assert_eq!(bad_month.add_days(1), None);
+        assert_eq!(bad_month.add_months(1, MonthEndPolicy::Clamp), None);
+        assert_eq!(hostile.add_months(1, MonthEndPolicy::Clamp), None);
+        assert_eq!(next_business_day(bad_month, &[], true), None);
+        assert_eq!(add_business_days(bad_month, 1, &[]), None);
+        assert_eq!(business_days_between(bad_month, valid, &[]), None);
+        assert_eq!(business_days_between(valid, hostile, &[]), None);
+        assert_eq!(nth_weekday_of_month(i64::MAX, 1, 0, 1), None);
+        assert_eq!(alarm_dst_days(city("Kyiv"), 3, 30, bad_month, 7).len(), 0);
+    }
+
+    #[test]
+    fn proof_pre_era_analytics_refuse() {
+        // Kyiv 1990 is outside the DST engine's era: analytics
+        // must refuse, not report a standard-time year.
+        assert!(daylight_year(city("Kyiv"), 1990).is_none());
+        assert!(dst_year_summary(city("Kyiv"), 1990).is_none());
+        assert!(alarm_dst_impacts(city("Kyiv"), 3, 30, 1990).is_empty());
+        let from_1990 = CivilDate::new(1990, 1, 1).unwrap().to_days() * 86_400;
+        assert!(offset_timeline(city("Kyiv"), from_1990, from_1990 + 86_400).is_empty());
+        // Partial-coverage years refuse whole-year summaries.
+        assert!(dst_year_summary(city("Nuuk"), 2023).is_none());
+        assert!(dst_year_summary(city("Asuncion"), 2016).is_none());
+        // Fully covered years still answer, including the
+        // Paraguay permanent-adoption year.
+        let summary = dst_year_summary(city("Asuncion"), 2024).unwrap();
+        assert_eq!(summary.max_offset_min, -180);
+        assert!(summary.transitions.iter().any(|(_, after)| !after));
+        assert!(dst_year_summary(city("Kyiv"), 2026).is_some());
+        assert!(daylight_year(city("Kyiv"), 2026).is_some());
+        // Nuuk timeline across the 2024 spring-forward splits.
+        let from = CivilDate::new(2024, 3, 1).unwrap().to_days() * 86_400;
+        let timeline = offset_timeline(city("Nuuk"), from, from + 60 * 86_400);
+        assert_eq!(timeline.len(), 2, "{timeline:?}");
+        assert_eq!(
+            (timeline[0].offset_min, timeline[1].offset_min),
+            (-120, -60)
+        );
+    }
+
+    #[test]
+    fn proof_seeded_recurrence_invariants() {
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 33
+        };
+        for _ in 0..60 {
+            let start = CivilDate::new(
+                2020 + (next() % 10) as i64,
+                1 + (next() % 12) as u32,
+                1 + (next() % 28) as u32,
+            )
+            .unwrap();
+            let rules = [
+                Recurrence::Daily {
+                    interval: 1 + (next() % 30) as u32,
+                },
+                Recurrence::Weekly {
+                    interval: 1 + (next() % 4) as u32,
+                    weekdays: [true, false, true, false, true, false, false],
+                },
+                Recurrence::MonthlyDay {
+                    interval: 1 + (next() % 6) as u32,
+                    day: 1 + (next() % 31) as u32,
+                    policy: MonthEndPolicy::Skip,
+                },
+                Recurrence::MonthlyWeekday {
+                    interval: 1,
+                    nth: -1,
+                    weekday: (next() % 7) as u32,
+                },
+                Recurrence::Yearly {
+                    interval: 1,
+                    month: 2,
+                    day: 29,
+                    policy: MonthEndPolicy::Skip,
+                },
+            ];
+            for rule in rules {
+                let occ = rule
+                    .occurrences(start, start, MAX_RECURRENCE_OCCURRENCES)
+                    .unwrap();
+                assert!(occ.len() <= MAX_RECURRENCE_OCCURRENCES);
+                assert!(occ.windows(2).all(|w| w[0] < w[1]), "{rule:?} {occ:?}");
+                assert!(occ.iter().all(|d| *d >= start));
+                if let Recurrence::Weekly { weekdays, .. } = rule {
+                    assert!(occ.iter().all(|d| weekdays[d.weekday() as usize]));
+                }
+                if let Recurrence::Yearly { .. } = rule {
+                    assert!(occ.iter().all(|d| d.month == 2 && d.day == 29));
+                }
+            }
+        }
     }
 }

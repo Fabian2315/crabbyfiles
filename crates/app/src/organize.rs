@@ -260,6 +260,60 @@ pub(crate) fn clipboard_image_name(mime: &str, bytes: &[u8]) -> &'static str {
     }
 }
 
+/// Sidebar row geometry (Saved Searches / Tags), pure with
+/// `rtl` passed in: leading elements anchor left in LTR and
+/// mirror to the right in RTL (where the sidebar itself sits);
+/// the trailing ✕ and its click zone mirror the opposite way.
+/// 16px leading icon (star), 10px inset from the leading edge.
+pub(crate) fn sidebar_row_icon_x(row: Rect, rtl: bool) -> f32 {
+    if rtl {
+        row.right() - 26.0
+    } else {
+        row.left() + 10.0
+    }
+}
+/// Row label after the leading icon/dot: starts 30px from the
+/// leading edge (right-anchored in RTL).
+pub(crate) fn sidebar_row_label_x(row: Rect, label_w: f32, rtl: bool) -> f32 {
+    if rtl {
+        row.right() - 30.0 - label_w
+    } else {
+        row.left() + 30.0
+    }
+}
+/// Trailing ✕ glyph x (~12px wide, 10px from trailing edge).
+pub(crate) fn sidebar_row_trailing_x(row: Rect, rtl: bool) -> f32 {
+    if rtl {
+        row.left() + 10.0
+    } else {
+        row.right() - 22.0
+    }
+}
+/// 30px delete click zone at the trailing edge, following ✕.
+pub(crate) fn sidebar_row_delete_zone(row: Rect, x: f32, rtl: bool) -> bool {
+    if rtl {
+        x <= row.left() + 30.0
+    } else {
+        x >= row.right() - 30.0
+    }
+}
+/// Tag color dot center, 16px from the leading edge.
+pub(crate) fn sidebar_row_dot_cx(row: Rect, rtl: bool) -> f32 {
+    if rtl {
+        row.right() - 16.0
+    } else {
+        row.left() + 16.0
+    }
+}
+/// Plain row label with no icon (All items), 12px leading inset.
+pub(crate) fn sidebar_row_plain_label_x(row: Rect, label_w: f32, rtl: bool) -> f32 {
+    if rtl {
+        row.right() - 12.0 - label_w
+    } else {
+        row.left() + 12.0
+    }
+}
+
 impl App {
     // ---- library persistence ----------------------------------------------
     pub(crate) fn save_library(&self) {
@@ -381,10 +435,11 @@ impl App {
             t.text_muted,
         );
         if rows.is_empty() {
+            let hint = text.fit("Ctrl+Shift+F, then Ctrl+S", 11.5, SIDEBAR_W - 36.0);
             text.draw(
                 p,
-                &text.fit("Ctrl+Shift+F, then Ctrl+S", 11.5, SIDEBAR_W - 36.0),
-                18.0,
+                &hint,
+                sidebar_text_x(text, &hint, 11.5, self.win_w, 18.0),
                 header_y + 36.0,
                 11.5,
                 t.text_muted.with_alpha(170),
@@ -411,16 +466,18 @@ impl App {
                     },
                 );
             }
+            let rtl = i18n::is_rtl();
             crate::icons::glyph(
                 p,
-                Rect::new(r.left() + 10.0, r.center().y - 8.0, 16.0, 16.0),
+                Rect::new(sidebar_row_icon_x(r, rtl), r.center().y - 8.0, 16.0, 16.0),
                 crate::icons::Glyph::Star,
                 Color::rgb(245, 158, 11),
             );
+            let name = text.fit(&collection.name, 13.0, r.width() - 52.0);
             text.draw(
                 p,
-                &text.fit(&collection.name, 13.0, r.width() - 52.0),
-                r.left() + 30.0,
+                &name,
+                sidebar_row_label_x(r, text.width(&name, 13.0), rtl),
                 r.center().y + 5.0,
                 13.0,
                 t.text,
@@ -429,7 +486,7 @@ impl App {
                 text.draw(
                     p,
                     "✕",
-                    r.right() - 22.0,
+                    sidebar_row_trailing_x(r, rtl),
                     r.center().y + 5.0,
                     12.0,
                     t.text_muted,
@@ -445,7 +502,7 @@ impl App {
                 let Some(collection) = self.library.collections.get(i).cloned() else {
                     return true;
                 };
-                if x >= r.right() - 30.0 {
+                if sidebar_row_delete_zone(r, x, i18n::is_rtl()) {
                     // ✕ zone: delete the saved search.
                     self.library.remove_collection(&collection.name);
                     self.save_library();
@@ -506,10 +563,11 @@ impl App {
             t.text_muted,
         );
         if rows.is_empty() {
+            let hint = text.fit(&i18n::t("sidebar.tags_hint"), 11.5, SIDEBAR_W - 36.0);
             text.draw(
                 p,
-                &text.fit(&i18n::t("sidebar.tags_hint"), 11.5, SIDEBAR_W - 36.0),
-                18.0,
+                &hint,
+                sidebar_text_x(text, &hint, 11.5, self.win_w, 18.0),
                 header_y + 36.0,
                 11.5,
                 t.text_muted.with_alpha(170),
@@ -532,16 +590,18 @@ impl App {
                     },
                 );
             }
+            let rtl = i18n::is_rtl();
             match &tag {
                 None => {
+                    let label = text.fit(
+                        &format!("✕  {}", i18n::t("sidebar.all_items")),
+                        13.0,
+                        r.width() - 24.0,
+                    );
                     text.draw(
                         p,
-                        &text.fit(
-                            &format!("✕  {}", i18n::t("sidebar.all_items")),
-                            13.0,
-                            r.width() - 24.0,
-                        ),
-                        r.left() + 12.0,
+                        &label,
+                        sidebar_row_plain_label_x(r, text.width(&label, 13.0), rtl),
                         r.center().y + 5.0,
                         13.0,
                         t.text,
@@ -549,15 +609,16 @@ impl App {
                 }
                 Some(tag) => {
                     p.circle(
-                        Point::new(r.left() + 16.0, r.center().y),
+                        Point::new(sidebar_row_dot_cx(r, rtl), r.center().y),
                         5.0,
                         tag_color(tag),
                     );
                     let label = format!("{}  ({})", tag, counts.get(tag).copied().unwrap_or(0));
+                    let label = text.fit(&label, 13.0, r.width() - 44.0);
                     text.draw(
                         p,
-                        &text.fit(&label, 13.0, r.width() - 44.0),
-                        r.left() + 30.0,
+                        &label,
+                        sidebar_row_label_x(r, text.width(&label, 13.0), rtl),
                         r.center().y + 5.0,
                         13.0,
                         t.text,
@@ -1752,6 +1813,70 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_rows_mirror_in_rtl_seeded() {
+        // Seeded LCG: deterministic row geometry sweep. Every
+        // leading/trailing element of the Saved Searches and
+        // Tags rows must be the exact mirror image in RTL, and
+        // the delete (✕) click zone must follow the glyph.
+        let mut seed = 0x775_u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for _ in 0..512 {
+            let row_w = 120.0 + (next() % 200) as f32;
+            let row_x = (next() % 900) as f32;
+            let row = Rect::new(row_x, 100.0, row_w, 36.0);
+            let label_w = ((next() % 1000) as f32 / 1000.0) * (row_w - 52.0);
+            let mirror = |x: f32, width: f32| row.left() + row.right() - x - width;
+            // 16px leading icon (star), label after it.
+            assert_eq!(sidebar_row_icon_x(row, false), row.left() + 10.0);
+            assert_eq!(
+                sidebar_row_icon_x(row, true),
+                mirror(sidebar_row_icon_x(row, false), 16.0)
+            );
+            assert_eq!(sidebar_row_label_x(row, label_w, false), row.left() + 30.0);
+            assert_eq!(
+                sidebar_row_label_x(row, label_w, true),
+                mirror(sidebar_row_label_x(row, label_w, false), label_w)
+            );
+            // Label clears the icon in both directions.
+            assert!(sidebar_row_label_x(row, label_w, true) + label_w <= row.right() - 30.0);
+            // Trailing ✕ (~12px glyph) and its 30px click zone.
+            assert_eq!(sidebar_row_trailing_x(row, false), row.right() - 22.0);
+            assert_eq!(
+                sidebar_row_trailing_x(row, true),
+                mirror(sidebar_row_trailing_x(row, false), 12.0)
+            );
+            for dx in [0.0, 5.0, 15.0, 29.0, 30.0, 31.0, 60.0] {
+                assert_eq!(
+                    sidebar_row_delete_zone(row, row.left() + dx, true),
+                    sidebar_row_delete_zone(row, row.right() - dx, false),
+                    "delete zone not mirrored at dx={dx}"
+                );
+            }
+            assert!(sidebar_row_delete_zone(row, row.left() + 5.0, true));
+            assert!(!sidebar_row_delete_zone(row, row.right() - 5.0, true));
+            // Tag dot center and plain (All items) label.
+            assert_eq!(sidebar_row_dot_cx(row, false), row.left() + 16.0);
+            assert_eq!(
+                sidebar_row_dot_cx(row, true),
+                row.left() + row.right() - sidebar_row_dot_cx(row, false)
+            );
+            assert_eq!(
+                sidebar_row_plain_label_x(row, label_w, false),
+                row.left() + 12.0
+            );
+            assert_eq!(
+                sidebar_row_plain_label_x(row, label_w, true),
+                mirror(sidebar_row_plain_label_x(row, label_w, false), label_w)
+            );
+        }
+    }
 
     #[test]
     fn porcelain_parse_badges_and_renames() {

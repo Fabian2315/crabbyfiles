@@ -23,7 +23,11 @@ impl ZoomMode {
             // reachable via the public variant) encodes as
             // actual size, which decode accepts, instead of a
             // string decode would reject and silently drop.
-            ZoomMode::Custom(s) if s.is_finite() && *s > 0.0 => format!("custom:{s}"),
+            // Clamp to the renderable range: encoding 100
+            // would decode back as MAX_SCALE, a silent change.
+            ZoomMode::Custom(s) if s.is_finite() && *s > 0.0 => {
+                format!("custom:{}", s.clamp(MIN_SCALE, MAX_SCALE))
+            }
             ZoomMode::Custom(_) => "actual".into(),
         }
     }
@@ -45,7 +49,10 @@ impl ZoomMode {
             ZoomMode::FitWidth => "Fit width".into(),
             ZoomMode::ActualSize => "100%".into(),
             ZoomMode::Custom(s) if s.is_finite() && *s > 0.0 => {
-                format!("{}%", (s * 100.0).round() as i32)
+                format!(
+                    "{}%",
+                    (s.clamp(MIN_SCALE, MAX_SCALE) * 100.0).round() as i32
+                )
             }
             ZoomMode::Custom(_) => "100%".into(),
         }
@@ -122,20 +129,41 @@ impl ViewState {
         self.goto(self.page_count.saturating_sub(1))
     }
     pub fn can_next(&self) -> bool {
-        self.page + 1 < self.page_count
+        // Forged page at usize::MAX must not overflow.
+        self.page.saturating_add(1) < self.page_count
     }
     pub fn can_prev(&self) -> bool {
-        self.page > 0
+        // No pages (or a forged page past the end clamped
+        // to the only page) has nowhere to go back to.
+        self.page_count > 0 && self.page.min(self.page_count - 1) > 0
     }
 
     /// Parse a 1-based page number typed by the user ("3" -> page
     /// index 2). Out-of-range clamps; garbage returns None.
     pub fn goto_typed(&mut self, text: &str) -> Option<bool> {
-        let n: i64 = text.trim().parse().ok()?;
+        // Saturating parse: a typed number too large for
+        // i64 is still a number, and out-of-range clamps
+        // (the documented contract) instead of reading as
+        // garbage. Garbage (non-digits) is still None.
+        let text = text.trim();
+        let (negative, digits) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text.strip_prefix('+').unwrap_or(text)),
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if negative {
+            return Some(self.goto(0));
+        }
+        let mut n: usize = 0;
+        for b in digits.bytes() {
+            n = n.saturating_mul(10).saturating_add((b - b'0') as usize);
+        }
         if n < 1 {
             return Some(self.goto(0));
         }
-        Some(self.goto((n - 1) as usize))
+        Some(self.goto(n - 1))
     }
 
     /// View rotation is a right angle; a planted/restored
@@ -191,6 +219,9 @@ impl ViewState {
         {
             return 1.0;
         }
+        // Negative padding is forged geometry, not extra
+        // room: it inflated the fit scale to the cap.
+        let padding = padding.max(0.0);
         let avail_w = (viewport_w - padding).max(10.0);
         let avail_h = (viewport_h - padding).max(10.0);
         let scale = match self.zoom {
@@ -281,7 +312,14 @@ impl ViewState {
         if self.page_count == 0 {
             "No pages".into()
         } else {
-            format!("Page {} of {}", self.page + 1, self.page_count)
+            // Forged page past the end clamps to the last
+            // page instead of labelling a page that does
+            // not exist.
+            format!(
+                "Page {} of {}",
+                self.page.min(self.page_count - 1) + 1,
+                self.page_count
+            )
         }
     }
 }
@@ -394,5 +432,71 @@ mod tests {
         v.clamp_scroll(800.0, 600.0, 1000.0, 500.0);
         assert_eq!(v.scroll_x, 200.0);
         assert_eq!(v.scroll_y, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_forged_view_state_never_overflows_or_lies() {
+        let mut v = ViewState::new(3);
+        v.page = usize::MAX;
+        assert!(!v.can_next());
+        assert!(v.page_label().contains("of 3"), "{}", v.page_label());
+        // Custom zoom past the scale cap encodes/labels as the
+        // clamped scale it will actually render at.
+        assert_eq!(ZoomMode::Custom(100.0).label(), "800%");
+        assert_eq!(
+            ZoomMode::decode(&ZoomMode::Custom(100.0).encode()),
+            Some(ZoomMode::Custom(MAX_SCALE))
+        );
+        assert_eq!(ZoomMode::Custom(0.001).label(), "10%");
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    #[test]
+    fn proof17_forged_page_label_and_typed_overflow() {
+        let mut v = ViewState::new(3);
+        v.page = usize::MAX;
+        assert_eq!(v.page_label(), "Page 3 of 3");
+        // Out-of-range typed pages clamp (module contract),
+        // including numbers too large for i64.
+        let mut v = ViewState::new(3);
+        assert_eq!(v.goto_typed("99999999999999999999999"), Some(true));
+        assert_eq!(v.page, 2);
+        assert_eq!(v.goto_typed("-99999999999999999999999"), Some(true));
+        assert_eq!(v.page, 0);
+        assert_eq!(v.goto_typed("+2"), Some(true));
+        assert_eq!(v.page, 1);
+        assert_eq!(v.goto_typed("12a"), None);
+        assert_eq!(v.goto_typed(""), None);
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_negative_padding_cannot_inflate_fit_scale() {
+        let v = ViewState::new(1);
+        let honest = v.effective_scale(800.0, 1000.0, 612.0, 792.0, 0.0);
+        let forged = v.effective_scale(800.0, 1000.0, 612.0, 792.0, -10_000.0);
+        assert_eq!(forged, honest, "negative padding inflated fit scale");
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_can_prev_false_with_no_pages() {
+        let mut v = ViewState::new(0);
+        v.page = 5;
+        assert!(!v.can_prev());
+        assert!(!v.can_next());
     }
 }
