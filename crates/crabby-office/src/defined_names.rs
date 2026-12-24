@@ -272,6 +272,17 @@ impl DefinedNamesBook {
     }
 
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: run on a candidate clone and swap
+        // in only on success, so a record refused by
+        // book-level validation leaves the book unchanged
+        // instead of sticking the pushed entry.
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let entry = NameEntry::parse_spec(spec)?;
         let line = self.record(entry)?;
         self.validate()?;
@@ -608,6 +619,25 @@ mod tests {
         book.apply_delete("OldPromo").unwrap();
         book.apply_delete("force:Revenue").unwrap();
         assert_eq!(book.entries.len(), 2);
+    }
+
+    #[test]
+    fn refused_record_on_invalid_workbook_leaves_book_unchanged() {
+        let mut book = DefinedNamesBook::demo();
+        book.workbook = " Sales 2026".into();
+        let before = book.clone();
+        assert!(book.apply_record("NewName|Sales|C1|workbook|1|").is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+
+    #[test]
+    fn refused_record_on_duplicate_book_leaves_book_unchanged() {
+        let mut book = DefinedNamesBook::demo();
+        let dup = book.entries[0].clone();
+        book.entries.push(dup);
+        let before = book.clone();
+        assert!(book.apply_record("NewName|Sales|C1|workbook|1|").is_err());
+        assert_eq!(book, before, "refused record must not stick");
     }
 
     #[test]
