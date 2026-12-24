@@ -1248,14 +1248,28 @@ impl<'a> CborReader<'a> {
             5 => {
                 let mut pairs: Vec<(CborValue, CborValue)> = Vec::new();
                 let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+                let mut prev_key: Option<Vec<u8>> = None;
                 let read_pair = |reader: &mut Self,
                                  pairs: &mut Vec<(CborValue, CborValue)>,
-                                 seen: &mut std::collections::HashSet<Vec<u8>>|
+                                 seen: &mut std::collections::HashSet<Vec<u8>>,
+                                 prev_key: &mut Option<Vec<u8>>|
                  -> Res<()> {
                     let key = reader.value(depth + 1)?;
                     // Duplicate detection by canonical key
                     // encoding, charged to the node budget.
                     let encoded = cbor_encode(&key)?;
+                    if reader.options.strict_canonical {
+                        // Deterministic ordering (proof20:
+                        // strict mode accepted out-of-order
+                        // keys its own encoder would sort):
+                        // shorter encoding first, then bytewise.
+                        if let Some(prev) = prev_key.as_ref() {
+                            if (encoded.len(), &encoded) <= (prev.len(), prev) {
+                                return Err(err("cbor map keys out of canonical order"));
+                            }
+                        }
+                        *prev_key = Some(encoded.clone());
+                    }
                     if !seen.insert(encoded) {
                         return Err(err("duplicate cbor map key"));
                     }
@@ -1271,7 +1285,7 @@ impl<'a> CborReader<'a> {
                             return Err(err("cbor map length exceeds input"));
                         }
                         for _ in 0..len {
-                            read_pair(self, &mut pairs, &mut seen)?;
+                            read_pair(self, &mut pairs, &mut seen, &mut prev_key)?;
                         }
                     }
                     None => {
@@ -1282,7 +1296,7 @@ impl<'a> CborReader<'a> {
                             if self.pos >= self.bytes.len() {
                                 return Err(err("unterminated indefinite cbor map"));
                             }
-                            read_pair(self, &mut pairs, &mut seen)?;
+                            read_pair(self, &mut pairs, &mut seen, &mut prev_key)?;
                         }
                         self.pos += 1;
                     }
@@ -1310,21 +1324,35 @@ impl<'a> CborReader<'a> {
                 }
                 25 => {
                     let raw = self.take(2)?;
-                    Ok(CborValue::Float(half_to_f64(u16::from_be_bytes([
-                        raw[0], raw[1],
-                    ]))))
+                    let half = u16::from_be_bytes([raw[0], raw[1]]);
+                    // Canonical NaN is exactly 0x7e00.
+                    if self.options.strict_canonical && half_to_f64(half).is_nan() && half != 0x7e00
+                    {
+                        return Err(err("non-canonical cbor float"));
+                    }
+                    Ok(CborValue::Float(half_to_f64(half)))
                 }
                 26 => {
                     let raw = self.take(4)?;
-                    Ok(CborValue::Float(
-                        f32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64,
-                    ))
+                    let value = f32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64;
+                    // Shortest exact form (proof20: strict
+                    // mode accepted 1.0 as f32/f64).
+                    if self.options.strict_canonical && f64_to_half(value).is_some() {
+                        return Err(err("non-canonical cbor float"));
+                    }
+                    Ok(CborValue::Float(value))
                 }
                 27 => {
                     let raw = self.take(8)?;
                     let mut buf = [0u8; 8];
                     buf.copy_from_slice(raw);
-                    Ok(CborValue::Float(f64::from_be_bytes(buf)))
+                    let value = f64::from_be_bytes(buf);
+                    if self.options.strict_canonical
+                        && (f64_to_half(value).is_some() || (value as f32) as f64 == value)
+                    {
+                        return Err(err("non-canonical cbor float"));
+                    }
+                    Ok(CborValue::Float(value))
                 }
                 31 => Err(Leap19Error::at(head_pos, "unexpected cbor break")),
                 0..=19 => Ok(CborValue::Simple(info)),
@@ -1930,6 +1958,10 @@ pub fn serialize_http_message(message: &HttpMessage) -> Res<Vec<u8>> {
         // own parser rejects (proof19).
         if !is_token(name)
             || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+            // Parser trims values (proof20): emitting a
+            // padded value lost bytes on round-trip.
+            || value.starts_with([' ', '\t'])
+            || value.ends_with([' ', '\t'])
             || name.len().saturating_add(value.len()).saturating_add(2) > MAX_HTTP_HEADER_LINE
         {
             return Err(err("bad http trailer"));
@@ -1986,6 +2018,8 @@ pub fn serialize_http_message(message: &HttpMessage) -> Res<Vec<u8>> {
     for (name, value) in &message.headers {
         if !is_token(name)
             || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+            || value.starts_with([' ', '\t'])
+            || value.ends_with([' ', '\t'])
             || name.len().saturating_add(value.len()).saturating_add(2) > MAX_HTTP_HEADER_LINE
         {
             return Err(err("bad http header"));
@@ -2351,6 +2385,8 @@ pub fn quoted_printable_decode(text: &str) -> Res<Vec<u8>> {
 pub const MAX_MD_LINES: usize = 50_000;
 /// Most blocks (all nesting levels) in one document.
 pub const MAX_MD_BLOCKS: usize = 20_000;
+/// Most block+inline nodes one render walks (forged trees).
+pub const MAX_MD_NODES: usize = 1_000_000;
 /// Deepest block-quote/list nesting.
 pub const MAX_MD_DEPTH: usize = 16;
 /// Deepest inline nesting (emphasis inside links inside ...).
@@ -2487,10 +2523,15 @@ fn normalize_label(label: &str) -> String {
 }
 /// Parse `[label]: dest "title"` (also `'title'`, `(title)`,
 fn parse_link_definition(line: &str) -> Option<(String, String, Option<String>)> {
-    let line = line.trim_start();
-    if line.len() - line.trim_start_matches(' ').len() > 3 {
+    // Measure indent on the original line (proof20: the
+    // check ran after trim_start, so it was always 0 and
+    // 4-space-indented definitions registered). A leading
+    // tab is an indented code block too.
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 || line.starts_with('\t') {
         return None;
     }
+    let line = line.trim_start();
     let rest = line.strip_prefix('[')?;
     let close = rest.find("]:")?;
     let label = &rest[..close];
@@ -3572,11 +3613,22 @@ fn safe_dest(dest: &str, is_image: bool) -> bool {
         }
     }
 }
-fn render_inline(inline: &[MdInline], out: &mut String, depth: usize) -> Res<()> {
+fn render_inline(
+    inline: &[MdInline],
+    out: &mut String,
+    depth: usize,
+    budget: &mut usize,
+) -> Res<()> {
     if depth > MAX_MD_INLINE_DEPTH {
         return Err(err("markdown inline nesting too deep"));
     }
     for node in inline {
+        // Node budget (proof20: forged empty-text breadth
+        // produced no output, so the output cap never
+        // tripped and rendering walked the whole vec).
+        *budget = budget
+            .checked_sub(1)
+            .ok_or_else(|| err("markdown node count exceeds cap"))?;
         match node {
             MdInline::Text(t) => escape_html_into(out, t)?,
             MdInline::Code(c) => {
@@ -3586,17 +3638,17 @@ fn render_inline(inline: &[MdInline], out: &mut String, depth: usize) -> Res<()>
             }
             MdInline::Emph(children) => {
                 push_capped(out, "<em>")?;
-                render_inline(children, out, depth + 1)?;
+                render_inline(children, out, depth + 1, budget)?;
                 push_capped(out, "</em>")?;
             }
             MdInline::Strong(children) => {
                 push_capped(out, "<strong>")?;
-                render_inline(children, out, depth + 1)?;
+                render_inline(children, out, depth + 1, budget)?;
                 push_capped(out, "</strong>")?;
             }
             MdInline::Strikethrough(children) => {
                 push_capped(out, "<del>")?;
-                render_inline(children, out, depth + 1)?;
+                render_inline(children, out, depth + 1, budget)?;
                 push_capped(out, "</del>")?;
             }
             MdInline::Link {
@@ -3614,12 +3666,12 @@ fn render_inline(inline: &[MdInline], out: &mut String, depth: usize) -> Res<()>
                         push_capped(out, "\"")?;
                     }
                     push_capped(out, ">")?;
-                    render_inline(children, out, depth + 1)?;
+                    render_inline(children, out, depth + 1, budget)?;
                     push_capped(out, "</a>")?;
                 } else {
                     // Dangerous destination: keep the text,
                     // drop the link.
-                    render_inline(children, out, depth + 1)?;
+                    render_inline(children, out, depth + 1, budget)?;
                 }
             }
             MdInline::Image { dest, title, alt } => {
@@ -3653,21 +3705,34 @@ fn align_style(align: Option<&MdAlign>) -> &'static str {
         _ => "",
     }
 }
-fn render_blocks(blocks: &[MdBlock], out: &mut String, depth: usize) -> Res<()> {
+fn render_blocks(
+    blocks: &[MdBlock],
+    out: &mut String,
+    depth: usize,
+    budget: &mut usize,
+) -> Res<()> {
     if depth > MAX_MD_DEPTH + 8 {
         return Err(err("markdown block nesting too deep"));
     }
     for block in blocks {
+        *budget = budget
+            .checked_sub(1)
+            .ok_or_else(|| err("markdown node count exceeds cap"))?;
         match block {
             MdBlock::Heading { level, inline } => {
-                let level = (*level).clamp(1, 6);
+                // Refuse forged levels (proof20: silently
+                // clamped to 1..=6).
+                if !(1..=6).contains(level) {
+                    return Err(err("markdown heading level out of range"));
+                }
+                let level = *level;
                 push_capped(out, &format!("<h{level}>"))?;
-                render_inline(inline, out, 0)?;
+                render_inline(inline, out, 0, budget)?;
                 push_capped(out, &format!("</h{level}>\n"))?;
             }
             MdBlock::Paragraph(inline) => {
                 push_capped(out, "<p>")?;
-                render_inline(inline, out, 0)?;
+                render_inline(inline, out, 0, budget)?;
                 push_capped(out, "</p>\n")?;
             }
             MdBlock::CodeBlock { info, code } => {
@@ -3689,7 +3754,7 @@ fn render_blocks(blocks: &[MdBlock], out: &mut String, depth: usize) -> Res<()> 
             }
             MdBlock::BlockQuote(inner) => {
                 push_capped(out, "<blockquote>\n")?;
-                render_blocks(inner, out, depth + 1)?;
+                render_blocks(inner, out, depth + 1, budget)?;
                 push_capped(out, "</blockquote>\n")?;
             }
             MdBlock::List {
@@ -3707,6 +3772,9 @@ fn render_blocks(blocks: &[MdBlock], out: &mut String, depth: usize) -> Res<()> 
                     push_capped(out, "<ul>\n")?;
                 }
                 for item in items {
+                    *budget = budget
+                        .checked_sub(1)
+                        .ok_or_else(|| err("markdown node count exceeds cap"))?;
                     push_capped(out, "<li>")?;
                     if let Some(checked) = item.checked {
                         push_capped(
@@ -3721,16 +3789,16 @@ fn render_blocks(blocks: &[MdBlock], out: &mut String, depth: usize) -> Res<()> 
                     // Tight lists: a leading paragraph
                     // renders without its <p> wrapper.
                     if let Some(MdBlock::Paragraph(inline)) = item.blocks.first() {
-                        render_inline(inline, out, 0)?;
+                        render_inline(inline, out, 0, budget)?;
                         if item.blocks.len() > 1 {
                             push_capped(out, "\n")?;
-                            render_blocks(&item.blocks[1..], out, depth + 1)?;
+                            render_blocks(&item.blocks[1..], out, depth + 1, budget)?;
                         }
                         push_capped(out, "</li>\n")?;
                         continue;
                     }
                     push_capped(out, "\n")?;
-                    render_blocks(&item.blocks, out, depth + 1)?;
+                    render_blocks(&item.blocks, out, depth + 1, budget)?;
                     push_capped(out, "</li>\n")?;
                 }
                 push_capped(out, if *ordered { "</ol>\n" } else { "</ul>\n" })?;
@@ -3744,16 +3812,19 @@ fn render_blocks(blocks: &[MdBlock], out: &mut String, depth: usize) -> Res<()> 
                 for (idx, cell) in header.iter().enumerate() {
                     let style = align_style(align.get(idx));
                     push_capped(out, &format!("<th{style}>"))?;
-                    render_inline(cell, out, 0)?;
+                    render_inline(cell, out, 0, budget)?;
                     push_capped(out, "</th>\n")?;
                 }
                 push_capped(out, "</tr>\n</thead>\n<tbody>\n")?;
                 for row in rows {
+                    *budget = budget
+                        .checked_sub(1)
+                        .ok_or_else(|| err("markdown node count exceeds cap"))?;
                     push_capped(out, "<tr>\n")?;
                     for (idx, cell) in row.iter().enumerate() {
                         let style = align_style(align.get(idx));
                         push_capped(out, &format!("<td{style}>"))?;
-                        render_inline(cell, out, 0)?;
+                        render_inline(cell, out, 0, budget)?;
                         push_capped(out, "</td>\n")?;
                     }
                     push_capped(out, "</tr>\n")?;
@@ -3775,7 +3846,8 @@ pub fn render_markdown_html(blocks: &[MdBlock]) -> Res<String> {
         return Err(err("markdown block count exceeds cap"));
     }
     let mut out = String::new();
-    render_blocks(blocks, &mut out, 0)?;
+    let mut budget = MAX_MD_NODES;
+    render_blocks(blocks, &mut out, 0, &mut budget)?;
     check_output(&out)?;
     Ok(out)
 }

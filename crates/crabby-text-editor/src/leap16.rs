@@ -1019,6 +1019,12 @@ pub fn code_metrics(text: &str) -> CodeMetrics {
         });
         idx += 1;
     }
+    // Function cap (proof20): totals over a capped subset
+    // reported truncated=false. One more declaration past
+    // the cap marks the report truncated.
+    let truncated = truncated
+        || (functions.len() >= MAX_METRIC_FUNCTIONS
+            && (idx..n).any(|i| function_declaration(&stripped[i].code).is_some()));
     let total_decisions: usize = decisions.iter().sum();
     let (total_cyclomatic, max_cyclomatic, mean_cyclomatic) = if functions.is_empty() {
         let total = 1 + total_decisions;
@@ -1694,11 +1700,21 @@ fn segments_match(pattern: &[String], path: &[&str], budget: &mut u64) -> Option
 /// are dropped, `..` is kept literally (it matches nothing a
 /// sane pattern names, which is the safe answer).
 fn path_segments(path: &str) -> Vec<String> {
-    path.replace('\\', "/")
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .map(|s| s.to_string())
-        .collect()
+    // Early cap (proof20: replace+collect materialised
+    // millions of segment Strings before the segment cap
+    // was checked). One past the cap is enough for the
+    // caller to fail closed.
+    let mut out: Vec<String> = Vec::new();
+    for part in path.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        out.push(part.to_string());
+        if out.len() > MAX_IGNORE_PATH_SEGMENTS {
+            break;
+        }
+    }
+    out
 }
 
 impl IgnoreRule {
@@ -1733,7 +1749,15 @@ impl IgnoreSet {
     fn explain_budgeted(&self, path: &str, is_dir: bool, budget: &mut u64) -> IgnoreDecision {
         let segments = path_segments(path);
         let mut decision = IgnoreDecision {
-            path: path.to_string(),
+            // Echo bounded (proof20: a multi-MB path was
+            // cloned into every decision).
+            path: {
+                let mut end = path.len().min(8_192);
+                while end > 0 && !path.is_char_boundary(end) {
+                    end -= 1;
+                }
+                path[..end].to_string()
+            },
             is_dir,
             ignored: false,
             rule_line: None,

@@ -1148,6 +1148,9 @@ pub fn apply_events(
     for step in steps {
         match step {
             MacroEvent::Insert(insert) => {
+                if insert.is_empty() {
+                    continue;
+                }
                 if buf.len() + insert.len() > MAX_APPLY_BYTES {
                     return Err("macro result exceeds apply cap".into());
                 }
@@ -1156,31 +1159,58 @@ pub fn apply_events(
                 applied += 1;
             }
             MacroEvent::DeleteBackward(n) => {
+                // Forged counts refuse (proof20: silently
+                // clamped); zero is a no-op, not applied.
+                if *n > MAX_REPEAT * 10 {
+                    return Err("macro delete count out of range".into());
+                }
+                if *n == 0 {
+                    continue;
+                }
                 let mut start = caret;
-                for _ in 0..(*n).min(MAX_REPEAT * 10) {
+                for _ in 0..*n {
                     match buf.char_before(start) {
                         Some(c) => start -= c.len_utf8(),
                         None => break,
                     }
                 }
+                if start != caret {
+                    applied += 1;
+                }
                 buf.delete(start, caret)?;
                 caret = start;
-                applied += 1;
             }
             MacroEvent::DeleteForward(n) => {
+                if *n > MAX_REPEAT * 10 {
+                    return Err("macro delete count out of range".into());
+                }
+                if *n == 0 {
+                    continue;
+                }
                 let mut end = caret;
-                for _ in 0..(*n).min(MAX_REPEAT * 10) {
+                for _ in 0..*n {
                     match buf.char_at(end) {
                         Some(c) => end += c.len_utf8(),
                         None => break,
                     }
                 }
+                if end != caret {
+                    applied += 1;
+                }
                 buf.delete(caret, end)?;
-                applied += 1;
             }
             MacroEvent::Move { kind, count } => {
+                if *count > MAX_REPEAT * 10 {
+                    return Err("macro move count out of range".into());
+                }
+                if *count == 0 {
+                    continue;
+                }
+                let before = caret;
                 caret = buf.move_caret(caret, *kind, *count)?;
-                applied += 1;
+                if caret != before {
+                    applied += 1;
+                }
             }
             MacroEvent::Command(_) | MacroEvent::KeySequence(_) | MacroEvent::Invoke { .. } => {
                 skipped += 1;
@@ -1207,9 +1237,27 @@ impl LastChange {
     }
 
     pub fn record(&mut self, events: Vec<MacroEvent>) {
-        if !events.is_empty() && events.len() <= MAX_MACRO_EVENTS {
-            self.events = events;
+        if events.is_empty() {
+            return;
         }
+        // Oversize/invalid clears (proof20: silently
+        // keeping the previous change made dot-repeat
+        // replay a stale edit).
+        let insert_bytes: usize = events
+            .iter()
+            .map(|e| match e {
+                MacroEvent::Insert(text) => text.len(),
+                _ => 0,
+            })
+            .fold(0usize, usize::saturating_add);
+        if events.len() > MAX_MACRO_EVENTS
+            || insert_bytes > MAX_MACRO_INSERT_BYTES
+            || events.iter().any(|e| validate_event(e).is_err())
+        {
+            self.events.clear();
+            return;
+        }
+        self.events = events;
     }
 
     pub fn record_one(&mut self, event: MacroEvent) {

@@ -200,9 +200,19 @@ pub fn infer_schema(table: &Table, has_header: bool) -> Vec<ColumnSchema> {
 }
 
 /// Pad ragged rows to the widest row with empty cells.
+/// Over-cap forged shapes are returned unpadded (proof20:
+/// one 100k-wide row plus 10k empty rows padded to ~1e9
+/// cells). Result-returning callers check shape first.
 pub fn rectangular(table: &Table) -> Table {
     let cols = table.col_count();
     let mut out = table.clone();
+    if out.rows.len() > MAX_TABLE_ROWS
+        || cols > MAX_TABLE_COLS
+        || out.rows.len().saturating_mul(cols) > MAX_TABLE_ROWS * MAX_TABLE_COLS
+    {
+        out.truncated = true;
+        return out;
+    }
     for row in &mut out.rows {
         row.resize(cols, String::new());
     }
@@ -281,6 +291,7 @@ pub fn insert_column(table: &Table, at: usize, values: &[String]) -> Result<Tabl
 }
 
 pub fn delete_column(table: &Table, at: usize) -> Result<Table, String> {
+    check_shape(table.row_count(), table.col_count())?;
     if at >= table.col_count() {
         return Err(format!("column index {at} out of range"));
     }
@@ -292,6 +303,7 @@ pub fn delete_column(table: &Table, at: usize) -> Result<Table, String> {
 }
 
 pub fn move_column(table: &Table, from: usize, to: usize) -> Result<Table, String> {
+    check_shape(table.row_count(), table.col_count())?;
     if from >= table.col_count() || to >= table.col_count() {
         return Err(format!("column index out of range ({from} -> {to})"));
     }
@@ -304,6 +316,7 @@ pub fn move_column(table: &Table, from: usize, to: usize) -> Result<Table, Strin
 }
 
 pub fn set_cell(table: &Table, row: usize, col: usize, value: &str) -> Result<Table, String> {
+    check_shape(table.row_count(), table.col_count())?;
     if row >= table.row_count() || col >= table.col_count() {
         return Err(format!("cell ({row}, {col}) out of range"));
     }
@@ -507,18 +520,31 @@ fn aggregate(values: &[String], agg: Agg) -> String {
         Agg::First => values.first().cloned().unwrap_or_default(),
         Agg::Concat => {
             let mut parts: Vec<&str> = Vec::new();
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             let mut total = 0usize;
+            let mut dropped = false;
             for v in values {
-                if v.is_empty() || parts.contains(&v.as_str()) {
+                if v.is_empty() || !seen.insert(v.as_str()) {
                     continue;
                 }
                 total += v.len() + 2;
                 if total > 8_192 {
+                    // Marked, never silent (proof20: a
+                    // single >8 KiB first value yielded ""
+                    // and later values vanished).
+                    dropped = true;
                     break;
                 }
                 parts.push(v);
             }
-            parts.join(", ")
+            let mut out = parts.join(", ");
+            if dropped {
+                if !out.is_empty() {
+                    out.push_str(", ");
+                }
+                out.push('\u{2026}');
+            }
+            out
         }
         Agg::Sum | Agg::Mean | Agg::Min | Agg::Max => {
             let nums: Vec<f64> = values.iter().filter_map(|v| parse_cell_number(v)).collect();
@@ -527,7 +553,9 @@ fn aggregate(values: &[String], agg: Agg) -> String {
             }
             let v = match agg {
                 Agg::Sum => nums.iter().sum(),
-                Agg::Mean => nums.iter().sum::<f64>() / nums.len() as f64,
+                // Divide before summing (proof20: mean of
+                // [1e308, 1e308] overflowed to inf -> "").
+                Agg::Mean => nums.iter().map(|v| v / nums.len() as f64).sum(),
                 Agg::Min => nums.iter().copied().fold(f64::INFINITY, f64::min),
                 _ => nums.iter().copied().fold(f64::NEG_INFINITY, f64::max),
             };

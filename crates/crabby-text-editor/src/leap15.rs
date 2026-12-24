@@ -1474,6 +1474,10 @@ fn segment_kind(classes: &[WordClass]) -> SegmentKind {
 }
 
 pub fn word_segment_report(text: &str) -> WordSegReport {
+    word_segment_report_capped(text, MAX_WORD_SEGMENTS)
+}
+
+fn word_segment_report_capped(text: &str, store_cap: usize) -> WordSegReport {
     let mut offsets: Vec<usize> = Vec::new();
     let mut classes: Vec<WordClass> = Vec::new();
     let mut truncated = false;
@@ -1515,7 +1519,7 @@ pub fn word_segment_report(text: &str) -> WordSegReport {
             SegmentKind::Number => report.numbers += 1,
             _ => {}
         }
-        if report.segments.len() < MAX_WORD_SEGMENTS {
+        if report.segments.len() < store_cap {
             report.segments.push(WordSegment { start, end, kind });
         } else {
             report.truncated = true;
@@ -1544,7 +1548,10 @@ pub fn segment_words(text: &str) -> Vec<WordSegment> {
 /// All word-boundary byte offsets, including 0 and `text.len()`
 /// for non-empty text.
 pub fn word_boundaries(text: &str) -> Vec<usize> {
-    let report = word_segment_report(text);
+    // All boundaries (proof20: deriving from the capped
+    // segment list silently ended the text at 100k
+    // segments). Storage is bounded by the 1M-char scan.
+    let report = word_segment_report_capped(text, usize::MAX);
     let mut out: Vec<usize> = report.segments.iter().map(|s| s.start).collect();
     if let Some(last) = report.segments.last() {
         out.push(last.end);
@@ -1575,7 +1582,7 @@ pub fn prev_word_boundary(text: &str, offset: usize) -> Option<usize> {
 /// `None`.
 pub fn word_at(text: &str, offset: usize) -> Option<(usize, usize)> {
     let offset = snap_down(text, offset);
-    let report = word_segment_report(text);
+    let report = word_segment_report_capped(text, usize::MAX);
     for seg in &report.segments {
         let inside = offset >= seg.start
             && (offset < seg.end || (offset == seg.end && seg.end == text.len()));
@@ -2004,6 +2011,20 @@ pub fn expand_tabs(
     Ok(out)
 }
 
+/// Exact width, stopping as soon as `limit` is exceeded
+/// (string_width's capped scan hides wide chars past 1M
+/// zero-width marks).
+fn width_up_to(text: &str, limit: usize, ambiguous: AmbiguousWidth) -> usize {
+    let mut w = 0usize;
+    for c in text.chars() {
+        w = w.saturating_add(display_char_width(c, ambiguous));
+        if w > limit {
+            break;
+        }
+    }
+    w
+}
+
 /// Truncate to at most `max_width` columns, appending
 /// `ellipsis` (measured in columns) when truncation happens.
 /// Never splits a grapheme cluster: a cluster that would
@@ -2020,20 +2041,37 @@ pub fn truncate_to_width(
     // capped scan hid wide chars past 1M zero-width marks,
     // returning over-limit text untruncated). Stops as
     // soon as the limit is exceeded.
-    let width_up_to = |s: &str, limit: usize| {
-        let mut w = 0usize;
-        for c in s.chars() {
-            w = w.saturating_add(display_char_width(c, ambiguous));
-            if w > limit {
-                break;
-            }
-        }
-        w
-    };
-    if width_up_to(text, max_width) <= max_width {
+    if width_up_to(text, max_width, ambiguous) <= max_width {
         return text.to_string();
     }
-    let ell_w = width_up_to(ellipsis, max_width);
+    // Byte-bound the ellipsis (proof20: a zero-width-bloat
+    // ellipsis was appended whole, >1 MB for max_width 5).
+    // Long zero-width runs compress to 64 chars; width is
+    // unchanged.
+    let bounded_ellipsis;
+    let ellipsis = if ellipsis.len() > 8_192 {
+        let mut out = String::new();
+        let mut zero_run = 0usize;
+        for c in ellipsis.chars() {
+            if display_char_width(c, ambiguous) == 0 {
+                zero_run += 1;
+                if zero_run > 64 {
+                    continue;
+                }
+            } else {
+                zero_run = 0;
+            }
+            if out.len() + c.len_utf8() > 8_192 {
+                break;
+            }
+            out.push(c);
+        }
+        bounded_ellipsis = out;
+        &bounded_ellipsis
+    } else {
+        ellipsis
+    };
+    let ell_w = width_up_to(ellipsis, max_width, ambiguous);
     if ell_w > max_width {
         // Fit a prefix of the ellipsis itself.
         let mut out = String::new();
@@ -2100,7 +2138,10 @@ pub fn pad_to_width(
     ambiguous: AmbiguousWidth,
 ) -> String {
     let width = width.min(MAX_LEAP15_CHARS);
-    let w = string_width(text, ambiguous);
+    // Exact width up to the limit (proof20: capped scan
+    // measured 1M marks + wide text as width 0 and padded
+    // already-over-width text).
+    let w = width_up_to(text, width, ambiguous);
     if w >= width {
         return text.to_string();
     }
@@ -2478,6 +2519,13 @@ impl AhoCorasick {
                     }
                     state = self.nodes[state].fail;
                 }
+                // No match ending here can be whole-word
+                // when the next char is a word char
+                // (proof20: walking every dict-link output
+                // at every position was patterns x text).
+                if i + 1 < chars.len() && Self::is_word_char(chars[i + 1]) {
+                    continue;
+                }
                 let mut node = Some(state);
                 while let Some(n) = node {
                     for &pid in &self.nodes[n].out {
@@ -2485,8 +2533,7 @@ impl AhoCorasick {
                         let start_char = i + 1 - plen;
                         let before_ok =
                             start_char == 0 || !Self::is_word_char(chars[start_char - 1]);
-                        let after_ok = i + 1 >= chars.len() || !Self::is_word_char(chars[i + 1]);
-                        if !before_ok || !after_ok {
+                        if !before_ok {
                             continue;
                         }
                         report.total += 1;

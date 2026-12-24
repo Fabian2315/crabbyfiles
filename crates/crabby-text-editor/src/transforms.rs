@@ -844,10 +844,13 @@ fn adjust_token(token: &str, delta: i64) -> Option<String> {
         let units =
             (int_part.parse::<i128>().ok()? * scale + frac_part.parse::<i128>().ok()?) * sign;
         let new = units.checked_add(i128::from(delta))?;
+        // Integer zero-padding preserved too (proof20:
+        // 007.50 adjusted to 7.51).
         let rendered = format!(
-            "{}.{:0>width$}",
+            "{:0>int_width$}.{:0>width$}",
             new.unsigned_abs() / scale as u128,
             new.unsigned_abs() % scale as u128,
+            int_width = int_part.len(),
             width = frac_part.len()
         );
         // Preserve a leading zero the original had (`0.5`, not
